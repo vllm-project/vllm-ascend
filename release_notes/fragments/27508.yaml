@@ -1,0 +1,12 @@
+pr: 27508
+entries:
+  - category: config
+    text: >-
+      Added `additional_config.hisparse_cpu_gather.decode` (default `false`) and
+      `decode_scope` (`all`, `followers`, `multi_follower`, default `all`) to
+      record an in-graph HostTask for the HiSparse decode gather inside a FULL
+      decode ACL graph. Eager, PIECEWISE, warmup, incomplete-prefetch and
+      pre-check fallbacks keep the Triton kernel. This is a decode-only opt-in;
+      HiSparse prefill continues to use the Triton gather kernel and no prefill
+      CPU gather path is provided.
+    hardware: [A2, A3]

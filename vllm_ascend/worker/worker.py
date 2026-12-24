@@ -553,6 +553,16 @@ class NPUWorker(GPUWorker):
             # Release graphs before draining communicator cleanup, as in GPUWorker.
             if (sentinel := getattr(self, "worker_sentinel", None)) is not None:
                 sentinel.shutdown()
+        # All graphs are destroyed now (their destroy callbacks retired the
+        # decode HostTask payloads). Drain the device once more and release the
+        # decode HostTask arenas/pinned buffers; refused while any graph or
+        # callback is still live.
+        try:
+            from vllm_ascend.hisparse import decode_host_task
+
+            decode_host_task.release_all_after_shutdown()
+        except Exception:
+            logger.exception("Failed to release HiSparse decode HostTask arenas during shutdown")
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
         if engram_error is not None:

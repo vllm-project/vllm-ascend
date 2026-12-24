@@ -146,7 +146,9 @@ class MemFabricSharedHostRegion:
             local_device_ptr = device_ptr if device_ptr == address else offload.get_dva(address)
             if not local_device_ptr:
                 raise RuntimeError("MemFabric did not expose a device address for HiSparse Host Source")
-            mapping = MappedHostTensor(owner, memfabric_device_ptr=local_device_ptr)
+            # Metadata-only view: no follower CPU mapping exists, so the CPU
+            # gather path must keep the device-mapped kernel on followers.
+            mapping = MappedHostTensor(owner, memfabric_device_ptr=local_device_ptr, cpu_readable=False)
         if owner is None:
             raise RuntimeError("MemFabric shared HiSparse Host allocation is missing")
         self.base_tensor = owner
@@ -165,12 +167,17 @@ class MappedHostTensor:
     and been destroyed. No destructor unmaps memory behind asynchronous work.
     """
 
-    def __init__(self, tensor: torch.Tensor, *, memfabric_device_ptr: int | None = None) -> None:
+    def __init__(
+        self, tensor: torch.Tensor, *, memfabric_device_ptr: int | None = None, cpu_readable: bool = True
+    ) -> None:
         if tensor.device.type != "cpu" or not tensor.is_contiguous():
             raise ValueError("HiSparse host mapping requires a contiguous CPU tensor")
         self.tensor = tensor
         self.host_address = tensor.data_ptr()
         self.nbytes = tensor.numel() * tensor.element_size()
+        # False for a shared MemFabric follower, whose host tensor is a
+        # metadata-only view without a local CPU mapping.
+        self.cpu_readable = cpu_readable
         if not self.nbytes:
             raise ValueError("Cannot register an empty HiSparse host allocation")
         device_index = torch.npu.current_device()

@@ -41,6 +41,7 @@ from vllm_ascend.ascend_config import (
     DyntraLBConfig,
     EplbConfig,
     FinegrainedTPConfig,
+    HisparseCpuGatherConfig,
     KVPPConfig,
     QuantizedAllReduceConfig,
     RejectionSamplerConfig,
@@ -3174,3 +3175,66 @@ class TestEplbConfig(TestBase):
 
         self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
         self.assertEqual(test_vllm_config.additional_config, additional_config)
+
+
+class TestHisparseCpuGatherConfig(TestBase):
+    """The decode HostTask switch is opt-in and rejects unknown keys."""
+
+    def test_defaults_to_off(self):
+        config = HisparseCpuGatherConfig()
+        self.assertFalse(config.decode)
+        self.assertEqual(config.decode_scope, "all")
+        ascend = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+        self.assertFalse(ascend.hisparse_cpu_gather.decode)
+        self.assertEqual(ascend.hisparse_cpu_gather.decode_scope, "all")
+
+    def test_lax_bool_and_unknown_key(self):
+        self.assertTrue(HisparseCpuGatherConfig(decode="true").decode)  # type: ignore[arg-type]
+        self.assertFalse(HisparseCpuGatherConfig(decode="false").decode)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            HisparseCpuGatherConfig(enabled=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            HisparseCpuGatherConfig(decode=True, engine="hosttask")  # type: ignore[arg-type]
+
+    def test_decode_scope_is_a_closed_literal(self):
+        self.assertEqual(HisparseCpuGatherConfig(decode_scope="all").decode_scope, "all")
+        self.assertEqual(HisparseCpuGatherConfig(decode_scope="followers").decode_scope, "followers")
+        self.assertEqual(HisparseCpuGatherConfig(decode_scope="multi_follower").decode_scope, "multi_follower")
+        self.assertEqual(HisparseCpuGatherConfig(decode=False, decode_scope="followers").decode_scope, "followers")
+        self.assertEqual(
+            HisparseCpuGatherConfig(decode=False, decode_scope="multi_follower").decode_scope,
+            "multi_follower",
+        )
+        for value in ("leader", "FOLLOWERS", "", None, 1):
+            with self.assertRaises(ValueError):
+                HisparseCpuGatherConfig(decode=True, decode_scope=value)  # type: ignore[arg-type]
+
+    def test_parses_from_additional_config(self):
+        decode_only = AscendConfig(
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+            hisparse_cpu_gather={"decode": True},  # type: ignore[arg-type]
+        )
+        self.assertTrue(decode_only.hisparse_cpu_gather.decode)
+        self.assertEqual(decode_only.hisparse_cpu_gather.decode_scope, "all")
+        hybrid = AscendConfig(
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+            hisparse_cpu_gather={"decode": True, "decode_scope": "followers"},  # type: ignore[arg-type]
+        )
+        self.assertTrue(hybrid.hisparse_cpu_gather.decode)
+        self.assertEqual(hybrid.hisparse_cpu_gather.decode_scope, "followers")
+        steady = AscendConfig(
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+            hisparse_cpu_gather={"decode": True, "decode_scope": "multi_follower"},  # type: ignore[arg-type]
+        )
+        self.assertTrue(steady.hisparse_cpu_gather.decode)
+        self.assertEqual(steady.hisparse_cpu_gather.decode_scope, "multi_follower")
+        with self.assertRaises(ValueError):
+            AscendConfig(
+                sparse_kv_offload_config=SparseKVOffloadConfig(),
+                hisparse_cpu_gather={"decode": True, "unknown": 1},  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValueError):
+            AscendConfig(
+                sparse_kv_offload_config=SparseKVOffloadConfig(),
+                hisparse_cpu_gather={"decode": True, "decode_scope": "leaders"},  # type: ignore[arg-type]
+            )

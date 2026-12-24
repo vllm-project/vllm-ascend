@@ -9,11 +9,15 @@ replay. Workspaces are owned by the bound cache operations.
 from __future__ import annotations
 
 import math
+import sys
+from collections.abc import Callable
 
 import torch
+from vllm.logger import logger
 from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse import decode_host_task
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
     gather_resident_rows_kernel,
@@ -28,11 +32,111 @@ from vllm_ascend.ops.triton.hisparse import (
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
+# Staging slot size of the decode HostTask library (decode_host_task.cpp
+# kStagingBytesPerSlot); a single hot row must fit in one slot.
+_DECODE_STAGING_SLOT_BYTES = 256 * 1024
 # Bound sequential writes per tile on the arch22 decode path.
 _BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
 # Reserve an aligned record for the compact attention bitmap in each plan row.
 HOST_PLAN_BITMAP_WORDS = 8
+
+
+def _is_current_stream_capturing() -> bool:
+    """Whether the current stream is being captured, safe on a CPU-only host."""
+    npu = getattr(torch, "npu", None)
+    is_capturing = getattr(npu, "is_current_stream_capturing", None)
+    if is_capturing is None:
+        return False
+    is_available = getattr(npu, "is_available", None)
+    if is_available is not None and not is_available():
+        return False
+    return bool(is_capturing())
+
+
+def _decode_staged_by_group_prefetch() -> bool | None:
+    """Whether the current decode swap is being recorded from the leader's
+    index-group prefetch loop.
+
+    At capture time the only Python callers of ``HiSparseRuntime._swap_rows``
+    are the upstream ``_resolve_and_stage_group`` loop (the leader records all
+    followers' swaps together, so those callbacks are hidden behind the leader's
+    attention/MLP compute) and ``_stage_this_layer`` (a follower stages itself
+    from its own layer, so its callback would be exposed). Walking a few frames
+    lets hybrid (``decode_scope="followers"``/``"multi_follower"``) allow the
+    first and refuse the second without depending on the batch flag being populated during a dummy
+    capture forward. Returns None when the caller cannot be identified; the
+    caller then falls back to the cache handle's ``prefetch_decode_group`` flag.
+    """
+    try:
+        frame = sys._getframe(1)
+    except ValueError:
+        return None
+    for _ in range(10):
+        if frame is None:
+            break
+        name = frame.f_code.co_name
+        if name == "_resolve_and_stage_group":
+            return True
+        if name == "_stage_this_layer":
+            return False
+        frame = frame.f_back
+    return None
+
+
+def _decode_capture_gate() -> tuple[bool, str]:
+    """Whether this call may record a decode HostTask on the current stream.
+
+    Only a FULL decode ACL graph capture is served by the in-graph HostTask.
+    A2/V2 captures the FULL graph from ``forward_fn(CUDAGraphMode.NONE)``, so
+    ``cudagraph_runtime_mode == FULL`` must NOT be required: the Python gate is
+    ``capturing and not PIECEWISE`` and the C++ enqueue makes the final
+    ``aclmdlRICaptureGetInfo(stream) == ACTIVE`` call. PIECEWISE captures, eager
+    decode and the FULL warmup forward (outside the graph) all keep the Triton
+    kernel and return before any ctypes/stream query.
+    """
+    compiler = getattr(torch, "compiler", None)
+    is_compiling = getattr(compiler, "is_compiling", None)
+    if is_compiling is not None and is_compiling():
+        return False, "compiling"
+    forward_context = None
+    try:
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+
+        if is_forward_context_available():
+            forward_context = get_forward_context()
+    except Exception:
+        forward_context = None
+    mode = getattr(forward_context, "cudagraph_runtime_mode", None) if forward_context is not None else None
+    mode_name = getattr(mode, "name", None)
+    if mode is not None and (mode_name == "PIECEWISE" or str(mode) == "PIECEWISE"):
+        return False, "piecewise"
+    capturing = False
+    if forward_context is not None:
+        if bool(getattr(forward_context, "capturing", False)):
+            capturing = True
+        extra = getattr(forward_context, "additional_kwargs", None)
+        if isinstance(extra, dict) and extra.get("capturing"):
+            capturing = True
+    if not capturing:
+        try:
+            from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+
+            capturing = bool(_EXTRA_CTX.capturing)
+        except Exception:
+            capturing = False
+    if not capturing:
+        capturing = _is_current_stream_capturing()
+    if not capturing:
+        return False, "not_capturing"
+    try:
+        from vllm.forward_context import in_piecewise_cudagraph
+
+        if in_piecewise_cudagraph():
+            return False, "piecewise"
+    except Exception:
+        pass
+    return True, ""
 
 
 def _load_resolver():
@@ -135,6 +239,8 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        decode_host_task: bool = False,
+        decode_prefetch_guard: Callable[[], bool] | None = None,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
@@ -142,6 +248,30 @@ class HiSparseNPUOps:
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
         self.overlap_host_cache: torch.Tensor | None = None
+        # Opt-in in-graph HostTask for the decode swap; FULL decode graph
+        # capture only, with Triton fallback for every other case.
+        self.decode_host_task = decode_host_task
+        # Hybrid (decode_scope="followers"/"multi_follower") only. None means
+        # no prefetch requirement (decode_scope="all"/off or legacy callers). Hybrid
+        # followers always get a callable: a best-effort cache-handle probe,
+        # or a lambda: False sentinel when the upstream index group does not
+        # expose its cache handles. The capture call path is checked first;
+        # this probe is only the fallback for unidentifiable callers.
+        self.decode_prefetch_guard = decode_prefetch_guard
+        # A shared MemFabric follower has only a metadata-only CPU view of the
+        # host pool; reading it from CPU is not valid. Older/other mappings
+        # default to CPU-readable.
+        self.host_cpu_readable = bool(getattr(host_mapping, "cpu_readable", True))
+        # Observability for A/B runs and tests: how many plans the CPU path
+        # actually staged, and why the others fell back to the kernel.
+        self.decode_host_task_staged = 0
+        self.decode_host_task_fallbacks: dict[str, int] = {}
+
+    def _record_decode_fallback(self, reason: str) -> bool:
+        """Count a decode HostTask fallback reason and return False ("kernel")."""
+        self.decode_host_task_fallbacks[reason] = self.decode_host_task_fallbacks.get(reason, 0) + 1
+        logger.debug("HiSparse decode HostTask fell back to the kernel: %s", reason)
+        return False
 
     def hisparse_resolve_residency(
         self,
@@ -312,7 +442,134 @@ class HiSparseNPUOps:
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
+        if self.decode_host_task and self._try_decode_host_task(
+            host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
+        ):
+            return
         self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
+
+    def _try_decode_host_task(self, host_cache, hot_cache, source, destination, counts) -> bool:
+        """Record the decode HOST task; False means "keep the Triton kernel".
+
+        Called only from ``hisparse_gather_compact`` when
+        ``hisparse_cpu_gather.decode`` was enabled at startup and the
+        ``libgather_row_decode_host_task.so`` library prepared its arenas.
+        Expected refusals (eager/warmup/PIECEWISE capture, unavailable library,
+        unsupported geometry, budget) return False with a fallback reason; ACL
+        capture-query/launch failures raise so a half-recorded capture is never
+        silently mixed with the kernel.
+        """
+        if counts is None:
+            return self._record_decode_fallback("no_counts")
+        allowed, reason = _decode_capture_gate()
+        if not allowed:
+            return self._record_decode_fallback(reason)
+        if self.decode_prefetch_guard is not None:
+            # W2-07: in hybrid mode a follower HOST task is hidden behind the
+            # leader's compute only when the leader's _resolve_and_stage_group
+            # prefetch loop records it. If the follower stages itself from its
+            # own layer (_stage_this_layer) the callback would be exposed; keep
+            # the Triton kernel for that capture. The capture call path is the
+            # authoritative signal (a dummy capture forward may not populate the
+            # cache handle's prefetch_decode_group flag); the flag is only the
+            # fallback when the caller cannot be identified.
+            prefetched = _decode_staged_by_group_prefetch()
+            if prefetched is None:
+                prefetched = bool(self.decode_prefetch_guard())
+            if not prefetched:
+                logger.warning_once(
+                    "HiSparse decode HostTask (decode_scope=followers/multi_follower) fell back to the "
+                    "Triton kernel: "
+                    "followers are not prefetched by the leader for this capture."
+                )
+                return self._record_decode_fallback("decode_prefetch_off")
+        if not self.host_cpu_readable:
+            logger.warning_once(
+                "HiSparse decode HostTask disabled for a shared MemFabric host-pool follower: "
+                "its host cache is a metadata-only view without a local CPU mapping"
+            )
+            return self._record_decode_fallback("host_not_cpu_readable")
+        if not decode_host_task.available():
+            self.decode_host_task = False
+            logger.warning_once("HiSparse decode HostTask library is unavailable; keeping the Triton kernel.")
+            return self._record_decode_fallback("library_unavailable")
+        row_bytes, block_size, hot_rows, hot_stride, device, rows, topk = self._validate_gather_inputs(
+            host_cache, hot_cache, source, destination, counts, None, None, None, 0
+        )
+        if rows == 0 or topk == 0:
+            return True
+        # The HostTask writes hot cache bytes directly; the attention consumer
+        # reads those bytes through its dense row view. Require the stride to be
+        # whole attention blocks and whole rows so both views agree (HMA padded
+        # strides are supported; a PagedCacheView fallback to attention_block =
+        # hot_block is not, and keeps the kernel).
+        if row_bytes > _DECODE_STAGING_SLOT_BYTES or hot_stride % row_bytes != 0:
+            return self._record_decode_fallback("strided_hot_unsupported")
+        attention_rows = hot_stride // row_bytes
+        if attention_rows % block_size != 0:
+            return self._record_decode_fallback("strided_hot_unsupported")
+        attention_block_stride = self.attention_block_stride
+        if attention_block_stride is not None and attention_block_stride != attention_rows:
+            return self._record_decode_fallback("attention_stride_mismatch")
+        # hot.data_ptr() already includes the layer byte offset; the storage
+        # after that offset must cover every possible destination slot.
+        hot_storage_bytes = hot_cache.untyped_storage().nbytes() - hot_cache.storage_offset() * hot_cache.element_size()
+        last = hot_rows - 1
+        required_hot_bytes = (last // block_size) * hot_stride + (last % block_size + 1) * row_bytes
+        if hot_storage_bytes < required_hot_bytes:
+            return self._record_decode_fallback("geometry_rejected")
+        # OH-07: run the stream read and enqueue on the target device. The C++
+        # side verifies the current ACL device against the prepared target and
+        # returns DEVICE_MISMATCH (Triton fallback) instead of overriding it.
+        try:
+            with torch.npu.device(device):
+                device_index = device.index if device.index is not None else torch.npu.current_device()
+                stream = int(torch.npu.current_stream(device).npu_stream)
+        except Exception:
+            return self._record_decode_fallback("stream_unavailable")
+        with torch.npu.device(device):
+            status = decode_host_task.enqueue(
+                stream=stream,
+                device_index=device_index,
+                host_ptr=host_cache.data_ptr(),
+                hot_ptr=hot_cache.data_ptr(),
+                source_ptr=source.data_ptr(),
+                destination_ptr=destination.data_ptr(),
+                counts_ptr=counts.data_ptr(),
+                rows=rows,
+                topk=topk,
+                row_bytes=row_bytes,
+                hot_block=block_size,
+                hot_stride_bytes=hot_stride,
+                hot_rows=hot_rows,
+                host_rows=host_cache.size(0),
+                hot_bytes=hot_storage_bytes,
+                attention_block_stride=int(attention_block_stride or 0),
+            )
+        if status == decode_host_task.STATUS_ARMED:
+            self.decode_host_task_staged += 1
+            return True
+        if status == decode_host_task.STATUS_NOT_CAPTURING:
+            return self._record_decode_fallback("not_capturing")
+        if status == decode_host_task.STATUS_GEOMETRY_REJECTED:
+            logger.warning_once("HiSparse decode HostTask rejected the layer geometry; keeping the Triton kernel.")
+            return self._record_decode_fallback("geometry_rejected")
+        if status == decode_host_task.STATUS_BUDGET_REJECTED:
+            logger.warning_once("HiSparse decode HostTask budget/device is not prepared; keeping the Triton kernel.")
+            return self._record_decode_fallback("budget_rejected")
+        if status == decode_host_task.STATUS_DEVICE_MISMATCH:
+            logger.warning_once(
+                "HiSparse decode HostTask current device does not match the prepared target; keeping the Triton kernel."
+            )
+            return self._record_decode_fallback("device_mismatch")
+        if status == decode_host_task.STATUS_REGISTER_FAILED:
+            logger.warning_once("HiSparse decode HostTask could not bind graph lifetime; keeping the Triton kernel.")
+            return self._record_decode_fallback("register_failed")
+        if status == decode_host_task.STATUS_CAPTURE_QUERY_FAILED:
+            raise RuntimeError("HiSparse decode HostTask could not query the graph capture state; aborting capture.")
+        if status == decode_host_task.STATUS_LAUNCH_FAILED:
+            raise RuntimeError("HiSparse decode HostTask could not record the HOST task; aborting capture.")
+        raise RuntimeError(f"HiSparse decode HostTask returned an unexpected status: {status}")
 
     def hisparse_gather_plan(
         self,
@@ -338,27 +595,20 @@ class HiSparseNPUOps:
         )
 
     def _gather(
-        self, host_cache, hot_cache, source, destination, counts, mask, state, attention, attention_block
+        self,
+        host_cache,
+        hot_cache,
+        source,
+        destination,
+        counts,
+        mask,
+        state,
+        attention,
+        attention_block,
     ) -> None:
-        row_bytes, block_size, hot_rows, hot_stride = _cache_layout(host_cache, hot_cache)
-        device = hot_cache.device
-        if self.host_mapping.device != device:
-            raise ValueError("HiSparse host registration must belong to the cache device")
-        _check_tensor(source, "source", device, (torch.int32,), ndim=2)
-        _check_tensor(destination, "destination", device, (torch.int32,), shape=source.shape)
-        rows, topk = source.shape
-        if counts is not None:
-            _check_tensor(counts, "counts", device, (torch.int32,), shape=(rows,))
-        elif mask is not None:
-            _check_tensor(mask, "mask", device, (torch.uint8, torch.bool, torch.int32), shape=source.shape)
-        else:
-            raise ValueError("HiSparse gather requires compact counts or a miss mask")
-        if state is not None:
-            _check_tensor(state, "state", device, (torch.int32,), shape=(rows,))
-        if attention is not None:
-            _check_tensor(attention, "attention", device, (torch.int32,), shape=source.shape)
-            if attention_block < block_size:
-                raise ValueError("HiSparse attention block stride must cover a physical block")
+        row_bytes, block_size, hot_rows, hot_stride, device, rows, topk = self._validate_gather_inputs(
+            host_cache, hot_cache, source, destination, counts, mask, state, attention, attention_block
+        )
         if rows == 0 or topk == 0:
             return
         # Prefill staging sizes vary with context length. Pass those dimensions
@@ -389,6 +639,51 @@ class HiSparseNPUOps:
             prefill_plan_width=topk if is_prefill else None,
             multibuffer=False,
         )
+
+    def _validate_gather_inputs(
+        self,
+        host_cache,
+        hot_cache,
+        source,
+        destination,
+        counts,
+        mask,
+        state,
+        attention,
+        attention_block,
+    ) -> tuple[int, int, int, int, torch.device, int, int]:
+        """Validate the gather arguments without copying or synchronizing.
+
+        Shared by the Triton path and the decode HostTask path so both reject
+        the same inputs with the same ``ValueError`` messages. Returns
+        ``(row_bytes, block_size, hot_rows, hot_stride, device, rows, topk)``.
+        """
+        if counts is not None and mask is not None:
+            raise ValueError("HiSparse gather accepts either compact counts or a miss mask, not both")
+        if counts is not None and attention is not None:
+            # Triton's compact branch static-asserts no attention, and the C
+            # compact path has no defined attention semantics; reject explicitly.
+            raise ValueError("HiSparse compact counts gather does not accept attention indices")
+        row_bytes, block_size, hot_rows, hot_stride = _cache_layout(host_cache, hot_cache)
+        device = hot_cache.device
+        if self.host_mapping.device != device:
+            raise ValueError("HiSparse host registration must belong to the cache device")
+        _check_tensor(source, "source", device, (torch.int32,), ndim=2)
+        _check_tensor(destination, "destination", device, (torch.int32,), shape=source.shape)
+        rows, topk = source.shape
+        if counts is not None:
+            _check_tensor(counts, "counts", device, (torch.int32,), shape=(rows,))
+        elif mask is not None:
+            _check_tensor(mask, "mask", device, (torch.uint8, torch.bool, torch.int32), shape=source.shape)
+        else:
+            raise ValueError("HiSparse gather requires compact counts or a miss mask")
+        if state is not None:
+            _check_tensor(state, "state", device, (torch.int32,), shape=(rows,))
+        if attention is not None:
+            _check_tensor(attention, "attention", device, (torch.int32,), shape=source.shape)
+            if attention_block < block_size:
+                raise ValueError("HiSparse attention block stride must cover a physical block")
+        return row_bytes, block_size, hot_rows, hot_stride, device, rows, topk
 
     @staticmethod
     def hisparse_invalidate_written_slots(

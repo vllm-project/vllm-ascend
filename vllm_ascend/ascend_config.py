@@ -343,6 +343,22 @@ _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
 @config
+class HisparseCpuGatherConfig:
+    """Configuration for ``additional_config["hisparse_cpu_gather"]``.
+
+    ``decode`` enables the decode in-graph HostTask gather for FULL decode ACL
+    graph capture; eager, PIECEWISE and pre-check fallbacks keep the Triton
+    kernel. ``decode_scope`` selects the staged layers: ``"all"`` stages every
+    layer, ``"followers"`` only index-group followers and ``"multi_follower"``
+    only followers in groups with at least two followers. Both fields are read
+    when cache operations are created; changing either requires a restart.
+    """
+
+    decode: bool = False
+    decode_scope: Literal["all", "followers", "multi_follower"] = "all"
+
+
+@config
 class EplbConfig:
     """Ascend extensions to the upstream EPLB configuration."""
 
@@ -915,6 +931,7 @@ class AscendConfig:
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+    hisparse_cpu_gather: HisparseCpuGatherConfig = dataclasses.field(default_factory=HisparseCpuGatherConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
