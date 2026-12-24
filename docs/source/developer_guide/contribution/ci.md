@@ -178,21 +178,15 @@ require new tools. PRs validate both architectures without publishing.
 See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
 for pre-commit images and registry credentials.
 
-CodeQL container images are built per branch from
-`.github/workflows/dockerfiles/Dockerfile.codeql`.
+PR scans use the CodeQL image for the target branch (`codeql-main` or
+`codeql-releases-v*`). They reuse the bundled CLI when its version matches
+`github/codeql-action`. Python scans also reuse the image's overlay-base
+database for incremental analysis. If the database is missing, Python runs
+a full scan.
 
-- `.../vllm-ascend-ci:codeql-main` for main.
-- `.../vllm-ascend-ci:codeql-releases-v*` for release branches.
-
-Each branch pins the CodeQL bundle version compatible with its
-`github/codeql-action` version.
-
-Upgrading main does not change release-branch images.
-
-Run **Image Build CodeQL** manually (optionally with `release_branch`) to
-publish a new bundle version to Quay.
-
-Wait for the image to sync to SWR before merging the consumer workflow.
+To upgrade a branch, update the bundle version in `Dockerfile.codeql` and
+`pr_test.yaml`. Run **Image Build CodeQL** (set `release_branch` for a release)
+and wait for the image to sync from Quay to SWR before merging the workflow change.
 
 ### Authoring a workflow
 
