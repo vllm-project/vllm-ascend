@@ -31,7 +31,13 @@ from vllm.forward_context import ForwardContext
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+    _layer_name_type,
+    _moe_forward_shared,
+    _resolve_layer_name,
+    _unpack,
+    get_layer_from_name,
+)
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -134,6 +140,57 @@ def _plain_tail_add_enabled() -> bool:
     return not compilation_config.enable_super_kernel
 
 
+def _ascend_gmm_finalize_allreduce(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+) -> torch.Tensor:
+    layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    adapter = getattr(layer, "_fused_moe_allreduce", None)
+    # This decision must use real tensor metadata inside the opaque op. A
+    # Python B == 1 branch in forward can be specialized away by Dynamo when
+    # the first trace uses a larger batch, then reused for B1 graph capture.
+    if (
+        adapter is not None
+        and hidden_states.ndim == 2
+        and hidden_states.shape[0] == 1
+        and hidden_states.shape[1] == 6144
+        and hidden_states.dtype == torch.bfloat16
+    ):
+        return adapter.forward(hidden_states, router_logits, shared_experts_input, input_ids)
+    # Both branches return the complete MoE result. Do not run the already
+    # reduced output through the ordinary shared-combine/allreduce tail.
+    return layer._forward_ordinary(
+        hidden_states,
+        router_logits,
+        input_ids=input_ids,
+        shared_experts_input=shared_experts_input,
+        direct_impl=True,
+    )
+
+
+def _ascend_gmm_finalize_allreduce_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+# Keep batch-dependent dispatch and the direct ACL launch opaque to Dynamo.
+# Inputs are read-only: shared output and the mutable workspace are internal.
+direct_register_custom_op(
+    op_name="ascend_gmm_finalize_allreduce",
+    op_func=_ascend_gmm_finalize_allreduce,
+    fake_impl=_ascend_gmm_finalize_allreduce_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
 class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # Keeps the graph-safe path for instances built without ``__init__`` (tests
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
@@ -182,6 +239,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
         self._gate = gate
         self.hidden_size = moe_config.hidden_dim
+        self._fused_moe_allreduce = None  # Initialized after weight loading, before KV profiling.
         self._explicit_muls_add = (
             _explicit_muls_add_enabled() and self.routed_output_transform is None and self.routed_scaling_factor != 1.0
         )
@@ -299,6 +357,41 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         and match the original input's shape and dtype with contiguous layout.
         Callers must also handle the combined tensor when deferral is unsafe.
         """
+        if (
+            getattr(self, "_fused_moe_allreduce", None) is not None
+            and prequantized_mx is None
+            and image_token_mask is None
+        ):
+            # Only installation is static here; select B1 versus ordinary MoE
+            # inside the real op so prefill compilation cannot freeze the choice.
+            # This Tensor-only op completes the tail add even when the caller
+            # allows deferral; the ordinary entry retains can_defer_add.
+            return torch.ops.vllm.ascend_gmm_finalize_allreduce(
+                hidden_states, router_logits, shared_experts_input, input_ids, self._encode_layer_name()
+            )
+        return self._forward_ordinary(
+            hidden_states,
+            router_logits,
+            input_ids=input_ids,
+            shared_experts_input=shared_experts_input,
+            prequantized_mx=prequantized_mx,
+            image_token_mask=image_token_mask,
+            can_defer_add=can_defer_add,
+        )
+
+    def _forward_ordinary(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
+        shared_experts_input: torch.Tensor | None = None,
+        *,
+        direct_impl: bool = False,
+        prequantized_mx: tuple[torch.Tensor, ...] | None = None,
+        image_token_mask: torch.Tensor | None = None,
+        can_defer_add: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run the ordinary MoE including its shared combine and reduction."""
         defer_add_input = hidden_states if can_defer_add else None
         # Apply transform for routed experts (e.g., latent projection for
         # latent MoE). When the caller pre-applies the routed input transform
@@ -323,7 +416,18 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             hidden_dim_unpadded = self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0
 
         layer_name = self._encode_layer_name()
-        if prequantized_mx is None:
+        if direct_impl:
+            # The outer dispatch op already resolved this layer. Do not advance
+            # the implicit forward-context MoE layer index a second time.
+            result = self._forward_impl(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                prequantized_mx=prequantized_mx,
+                image_token_mask=image_token_mask,
+            )
+        elif prequantized_mx is None:
             result = self._forward_entry(
                 hidden_states,
                 router_logits,

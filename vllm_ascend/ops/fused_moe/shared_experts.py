@@ -1203,13 +1203,16 @@ class AscendSharedExperts:
         self,
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
-    ) -> torch.Tensor:
+        *,
+        return_down_input: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Finish the fused W8A8/W4A8 INT-activation shared MLP.
 
         Both quantization modes use INT8 activations. W8A8 supplies INT8
         weights, while W4A8 supplies INT4 weights. Gate-Up has already been
         submitted before routed TopK/dispatch; this stage performs fused
-        activation/requantization and the Down projection.
+        activation/requantization and the Down projection. The fused MoE
+        tail can request the quantized Down input instead.
         """
         pertoken_scale = submitted_gate_up.gate_up_input_scale
         assert pertoken_scale is not None
@@ -1251,6 +1254,8 @@ class AscendSharedExperts:
                     else {"glu_alpha": self.swiglu_alpha, "glu_bias": self.swiglu_beta}
                 ),
             )
+        if return_down_input:
+            return quantized_x, swiglu_out_scale
         self._wait_for_routed_stage(
             milestones,
             milestones.routed_combine_start,
@@ -1536,6 +1541,24 @@ class AscendSharedExperts:
         # inside an opaque custom op for ACL Graph, so a Python-side Event
         # assigned inside that op is not available while its fake path traces.
         torch.npu.current_stream().wait_stream(shared_experts_calculation_stream())
+
+    def prepare_down_for_fused_moe(
+        self,
+        milestones: RoutedMoEMilestones,
+        submitted_gate_up: SubmittedSharedExpertGateUp,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Finish the shared W8A8 prefix before the fused MoE kernel runs Down.
+
+        Shared Down fusion requires multistream overlap: the router path has
+        already submitted Gate-Up. Activation quantization waits on the routed
+        prefix milestone, then the calling stream joins the shared stream.
+        """
+        if submitted_gate_up.path is not SharedExpertMLPPath.A8_INT_FUSED:
+            raise ValueError("Fused MoE shared Down requires the validated W8A8 INT8 activation path")
+        with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
+            quantized_x, token_scale = self._run_a8_int_mlp(submitted_gate_up, milestones, return_down_input=True)
+        self.wait_for_output()
+        return quantized_x, token_scale
 
     def forward(
         self,
