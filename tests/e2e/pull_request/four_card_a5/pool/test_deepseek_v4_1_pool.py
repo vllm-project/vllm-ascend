@@ -47,6 +47,12 @@ POOL_PERF_PROMPT_TOKENS = 2 * POOL_LCM_BLOCK_SIZE + 2 * POOL_LCM_BLOCK_SIZE // 9
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 # Keep 4,096 chunked prefill on a5-8; DSpark still yields 16,384 reusable tokens.
 POOL_BATCHED_TOKENS = 4096
+# Pool-leg input throughput must stay above this fraction of the local
+# prefix-cache leg. Three CI runs on the 8-die A5 runners measured 0.73-0.79:
+# every pooled request loads its prefix from host memory, while the control
+# reuses blocks that are already on the device, so the shared 0.85 default
+# does not hold for this DP8 single-prefix workload.
+POOL_THROUGHPUT_RATIO = 0.7
 CASE_NAME = "dsv4_1_dp8_dspark_mooncake"
 
 # Tier-3 pool (DRAM -> SSD): 4GB of host memory across the eight DP ranks, so
@@ -327,6 +333,7 @@ def test_deepseek_v4_1_flash_dp8_tp1_dspark_pool_watch() -> None:
         # batch over the eight ranks, so every rank stores and then loads the
         # prefix before the first timed wave.
         perf_warmup_requests=DATA_PARALLEL_SIZE,
+        throughput_ratio=POOL_THROUGHPUT_RATIO,
         # Build the pool leg first so a pool-side pod kill surfaces without
         # paying for the control leg.
         pool_first=True,
