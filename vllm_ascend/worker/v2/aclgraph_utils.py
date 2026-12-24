@@ -16,6 +16,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import inspect
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
 from typing import Any
@@ -47,7 +48,6 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -192,8 +192,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
-        # vLLM main supplies a handler for layout-aware PP capture.
-        capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
+        # Development builds can backport layout-aware PP capture without
+        # changing the version. Follow the actual capture interface.
+        capture_kwargs: dict[str, Any] = {}
+        if "pp_handler" in inspect.signature(super().capture).parameters:
+            capture_kwargs["pp_handler"] = pp_handler
         try:
             with communicator_switch():
                 return super().capture(

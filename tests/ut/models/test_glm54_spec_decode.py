@@ -19,7 +19,7 @@ from vllm_ascend.models.glm54_spec_decode import (
 )
 
 BOUNDARIES = (82, 88, 94, 100, 106)
-LAYOUT = SimpleNamespace(coda_start=82, effective_layers=106)
+LAYOUT = SimpleNamespace(coda_start=82, effective_layers=106, cycles=2, loop_layers=28)
 
 
 def config():
@@ -234,6 +234,33 @@ def test_draft_context_parallel(method, architecture, pcp, dcp):
     spec.draft_decode_context_parallel_size = 3
     with pytest.raises(ValueError, match="draft DCP"):
         validate_ascend_draft(cfg, LAYOUT)
+
+
+@pytest.mark.parametrize("method", ["dflash", "dspark"])
+@pytest.mark.parametrize("pcp,dcp", [(1, 1), (1, 4), (2, 2), (2, 8)])
+def test_native_decode_graph(method, pcp, dcp):
+    cfg = config()
+    cfg.model_config.enforce_eager = False
+    cfg.parallel_config.pipeline_parallel_size = 4
+    cfg.parallel_config.data_parallel_size = 1
+    cfg.parallel_config.enable_expert_parallel = False
+    cfg.parallel_config.prefill_context_parallel_size = pcp
+    cfg.parallel_config.decode_context_parallel_size = dcp
+    cfg.speculative_config.draft_decode_context_parallel_size = 1
+    cfg.speculative_config.method = method
+    if method == "dspark":
+        draft = cfg.speculative_config.draft_model_config.hf_config
+        draft.architectures = ["Qwen3DSparkModel"]
+        draft.dflash_config = {}
+        draft.eagle_aux_hidden_state_layer_ids = None
+        draft.target_layer_ids = [0, 25, 53, 81, 105]
+    cfg.compilation_config = SimpleNamespace(cudagraph_mode=SimpleNamespace(name="FULL_DECODE_ONLY"))
+    validate_ascend_draft(cfg, LAYOUT, allow_acl_graph=True)
+    with pytest.raises(ValueError, match="eager"):
+        validate_ascend_draft(cfg, LAYOUT)
+    cfg.compilation_config.cudagraph_mode.name = "FULL"
+    with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
+        validate_ascend_draft(cfg, LAYOUT, allow_acl_graph=True)
 
 
 def test_local_eager_only():

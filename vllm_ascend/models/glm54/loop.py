@@ -502,7 +502,8 @@ class LoopKVCache(AscendMLAAttention):
 
     def _attend(self, hidden_states, main_cache, metadata, output):
         impl = self._source_ref().impl
-        num_tokens = metadata.num_actual_tokens
+        graph = getattr(metadata, "glm54_decode_graph", False)
+        num_tokens = metadata.num_input_tokens if graph else metadata.num_actual_tokens
         gather_kv = needs_pcp_kv_gather(metadata, impl.is_pcp_decode_sharded)
         input_tokens = metadata.num_input_tokens if gather_kv else num_tokens
         if input_tokens == 0:
@@ -539,8 +540,10 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
-        if isinstance(impl, AscendSFADCPImpl) or metadata.pcp_partitioned:
+        if isinstance(impl, AscendSFADCPImpl) or metadata.pcp_partitioned or graph:
             latent_output = self._attend_cp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
+            if graph:
+                latent_output.masked_fill_(local_metadata.positions[:num_tokens, None, None] < 0, 0)
         elif (
             impl.enable_sparse_sfa_c8
             and main_cache[0].dtype == torch.int8

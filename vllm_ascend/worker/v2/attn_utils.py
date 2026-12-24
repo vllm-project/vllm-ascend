@@ -553,6 +553,15 @@ def build_attn_metadata(
                         common_attn_metadata=variant_common,
                         **attn_metadata_extra_kwargs,
                     )
+                if (
+                    is_sfa_builder
+                    and (for_cudagraph_capture or full_graph_mode)
+                    and variant_common.copy_sfa_draft_index is None
+                    and is_glm54_model(attn_metadata_builder.vllm_config)
+                ):
+                    from vllm_ascend.models.glm54.acl_graph import refresh_decode_buffers
+
+                    refresh_decode_buffers(attn_metadata_builder, metadata)
                 if is_dsa_builder:
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.

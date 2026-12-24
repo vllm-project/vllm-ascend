@@ -167,8 +167,8 @@ def validate_glm54_config(vllm_config):
     if parallel.pipeline_parallel_size != 1:
         if parallel.pipeline_parallel_size != 4 or loop.cycles != 2 or (loop.end - loop.start) % 2:
             raise ValueError("GLM-5.4 ping-pong requires PP=4 and two equal loop halves")
-        if not model.enforce_eager or parallel.data_parallel_size != 1 or parallel.enable_expert_parallel:
-            raise ValueError("GLM-5.4 ping-pong requires eager TP with DP=1 and EP disabled")
+        if parallel.data_parallel_size != 1 or parallel.enable_expert_parallel:
+            raise ValueError("GLM-5.4 ping-pong requires TP with DP=1 and EP disabled")
     if (
         getattr(config, "position_embedding_type", "mrope-interleave") != "mrope-interleave"
         or not getattr(config, "rope_interleave", True)
@@ -198,7 +198,7 @@ def validate_glm54_config(vllm_config):
 
         if getattr(vllm_config.speculative_config, "method", None) not in ("dflash", "dspark"):
             raise ValueError("GLM-5.4 supports DFlash2 and DSpark speculative decoding")
-        validate_ascend_draft(vllm_config, Glm54Layout.from_config(config))
+        validate_ascend_draft(vllm_config, Glm54Layout.from_config(config), allow_acl_graph=True)
     if vllm_config.kv_transfer_config is not None:
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
     if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
@@ -206,7 +206,7 @@ def validate_glm54_config(vllm_config):
     if vllm_config.speculative_config is None:
         from vllm_ascend.models.glm54_spec_decode import validate_context_parallel
 
-        validate_context_parallel(vllm_config)
+        validate_context_parallel(vllm_config, allow_acl_graph=True)
     if getattr(parallel, "enable_eplb", False):
         raise ValueError("GLM-5.4 text generation does not support dynamic EPLB")
     if getattr(parallel, "enable_dbo", False):

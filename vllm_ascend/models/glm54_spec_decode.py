@@ -172,7 +172,16 @@ def expand_dflash2_weights(weights, copies, config):
         raise ValueError(f"Missing draft projections: {sorted(expected)}")
 
 
-def validate_context_parallel(vllm_config):
+def _validate_execution(config, allow_acl_graph):
+    if config.model_config.enforce_eager:
+        return
+    mode = getattr(getattr(config, "compilation_config", None), "cudagraph_mode", None)
+    # Legacy image patches do not install the V2 graph metadata hooks.
+    if not allow_acl_graph or getattr(mode, "name", None) != "FULL_DECODE_ONLY":
+        raise ValueError("GLM-5.4 requires eager execution or native FULL_DECODE_ONLY")
+
+
+def validate_context_parallel(vllm_config, *, allow_acl_graph=False):
     parallel = vllm_config.parallel_config
     pcp = parallel.prefill_context_parallel_size
     dcp = parallel.decode_context_parallel_size
@@ -182,8 +191,7 @@ def validate_context_parallel(vllm_config):
         raise ValueError(f"GLM-5.4 invalid context parallel layout: TP={tp}, PCP={pcp}, DCP={dcp}")
     if pcp == dcp == 1:
         return
-    if not vllm_config.model_config.enforce_eager:
-        raise ValueError("GLM-5.4 context parallelism requires eager execution")
+    _validate_execution(vllm_config, allow_acl_graph)
     spec = vllm_config.speculative_config
     if spec is None:
         return
@@ -196,7 +204,7 @@ def validate_context_parallel(vllm_config):
         raise ValueError("GLM-5.4 requires draft_decode_context_parallel_size=1 for this draft layout")
 
 
-def validate_ascend_draft(vllm_config, layout):
+def validate_ascend_draft(vllm_config, layout, *, allow_acl_graph=False):
     spec = vllm_config.speculative_config
     if spec is None or getattr(spec, "method", None) == "mtp":
         return
@@ -231,9 +239,10 @@ def validate_ascend_draft(vllm_config, layout):
             hidden_size=width,
             pipeline_parallel_size=parallel.pipeline_parallel_size,
         )
-    if pp not in (1, 4) or not vllm_config.model_config.enforce_eager:
-        raise ValueError("GLM-5.4 draft decoding requires eager execution with PP=1 or PP=4")
-    validate_context_parallel(vllm_config)
+    if pp not in (1, 4):
+        raise ValueError("GLM-5.4 draft decoding requires PP=1 or PP=4")
+    _validate_execution(vllm_config, allow_acl_graph)
+    validate_context_parallel(vllm_config, allow_acl_graph=allow_acl_graph)
     if (
         vllm_config.kv_transfer_config is not None
         or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None

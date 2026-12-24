@@ -65,6 +65,8 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         one the installed vLLM expects.
         """
         prepare_kwargs: dict[str, Any] = {"prepare_forward": prepare_forward}
+        if prepare_forward is None and precompute_context_kv is not None:
+            prepare_kwargs = {"precompute_context_kv": precompute_context_kv}
         with communicator_switch(), model_capture_wrapper(self.speculator, False):
             super().capture(
                 forward_fn,

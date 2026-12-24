@@ -242,6 +242,7 @@ class Glm54Model(DeepseekV2Model, interfaces.EagleModelMixin):
         if stage is not None and (
             self.vllm_config.speculative_config is not None
             or not hasattr(self, "_run_pingpong")
+            or not self.vllm_config.model_config.enforce_eager
             # A split slot would also need its own PCP permutation and DCP gather descriptors.
             or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
             or self.vllm_config.parallel_config.decode_context_parallel_size > 1

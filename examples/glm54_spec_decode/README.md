@@ -2,13 +2,26 @@
 
 This branch includes the GLM-5.4 target from [#28115](https://github.com/vllm-project/vllm-ascend/pull/28115)
 at `3fd0b273`. With this checkout installed, run the offline examples directly
-from the repository root, replacing `/pr` with the checkout path. Use eager
-colocated inference with PP=1 or PP=4. PCP and DCP default to 1. The decoder captures committed residuals
+from the repository root, replacing `/pr` with the checkout path. Use colocated inference with PP=1 or PP=4. PCP and DCP default to 1. The decoder captures committed residuals
 inside the loop pass context. The public target accepts DFlash2 and DSpark.
+
+### Experimental ACL Graph decode (native checkout only)
+
+With Model Runner V2, add `--acl-graph` to the offline example for either
+`--method dflash` or `--method dspark`. This requests `FULL_DECODE_ONLY`.
+Prefill and mixed batches run eagerly. Legacy A3/A5 image patches remain eager.
+PP4 uses one verification batch per pass with DP=1 and EP disabled.
+For C8, use `--w8a8c8` and keep the draft cache in its native dtype.
+
+On hardware, compare against an eager run with the same topology and weights.
+Check the profiler for both target and draft capture and repeat replays as
+requests finish. A resolved graph configuration alone cannot prove either
+graph ran. Unsupported draft backends may fall back to eager execution.
+NPU capture, HCCL replay and numerical parity are pending validation.
 
 ### Experimental context parallelism
 
-Use the public checkout with Model Runner V2 and eager execution. For example,
+Use the public checkout with Model Runner V2. For example,
 add `--tp 8 --pcp 2 --dcp 2` to a DFlash2 or DSpark run (16 devices at PP=1).
 With PCP=1, DCP must divide TP. With PCP enabled, use DCP=1, PCP or TP × PCP.
 For a fixed TP, adding DCP does not increase the device count.

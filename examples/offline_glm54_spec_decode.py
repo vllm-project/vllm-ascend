@@ -75,18 +75,22 @@ def generate(args, draft):
     spec = {"method": args.method, "model": draft, "num_speculative_tokens": args.tokens} if draft else None
     if draft and args.method == "dflash":
         spec["draft_tensor_parallel_size"] = args.tp
-    if args.probabilistic:
+    if draft and args.probabilistic:
         spec.update(draft_sample_method="probabilistic", rejection_sample_method="block", kv_cache_dtype="auto")
     if draft and args.dcp > 1:
         # Replicate draft KV independently of the sharded target history.
         spec["draft_decode_context_parallel_size"] = 1
     options = target_options(args.w8a8c8, spec)
+    if args.acl_graph:
+        options["compilation_config"] = {"cudagraph_mode": "FULL_DECODE_ONLY"}
+        if spec is not None:
+            spec["enforce_eager"] = False
     llm = LLM(
         **options,
         enable_prefix_caching=False,
         model=args.target,
         dtype="bfloat16",
-        enforce_eager=True,
+        enforce_eager=not args.acl_graph,
         max_model_len=4096,
         tensor_parallel_size=args.tp,
         pipeline_parallel_size=args.pp,
@@ -96,6 +100,14 @@ def generate(args, draft):
         speculative_config=spec,
     )
     resolved = llm.llm_engine.vllm_config.speculative_config
+    if args.acl_graph:
+        config = llm.llm_engine.vllm_config
+        if (
+            config.model_config.enforce_eager
+            or config.compilation_config.cudagraph_mode.name != "FULL_DECODE_ONLY"
+            or (resolved is not None and resolved.enforce_eager)
+        ):
+            raise RuntimeError("Engine did not retain the requested decode graph configuration")
     check_engine_draft(resolved, args.method if draft else None)
     prompts = ["The capital of France is", "Write a Python function that computes the Fibonacci sequence."]
     if args.probabilistic:
@@ -125,6 +137,7 @@ def generate(args, draft):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--acl-graph", action="store_true", help="Capture uniform decode batches only")
     parser.add_argument("--target", required=True)
     parser.add_argument("--w8a8c8", action="store_true", help="ModelSlim W8A8 target and INT8 MLA/indexer caches")
     parser.add_argument("--draft", required=True)

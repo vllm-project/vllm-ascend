@@ -40,10 +40,10 @@ def relay_positions(model, positions):
     if positions.ndim == 2 and model.stage in (1, 2):
         route = model.route
         if model.stage == 1:
-            dist.send(positions.contiguous(), dst=route.peer, group=route.group)
+            dist.isend(positions.contiguous(), dst=route.peer, group=route.group).wait()
         else:
             received = torch.empty_like(positions, memory_format=torch.contiguous_format)
-            dist.recv(received, src=route.peer, group=route.group)
+            dist.irecv(received, src=route.peer, group=route.group).wait()
             positions.copy_(received)
 
 
@@ -103,10 +103,10 @@ def pipeline_forward(model, positions, hidden, incoming):
         for i in ids:
             if owners[i] < 2:
                 if stage == 1:
-                    dist.send(features[i].contiguous(), dst=route.peer, group=route.group)
+                    dist.isend(features[i].contiguous(), dst=route.peer, group=route.group).wait()
                 else:
                     features[i] = hidden.new_empty(hidden.shape)
-                    dist.recv(features[i], src=route.peer, group=route.group)
+                    dist.irecv(features[i], src=route.peer, group=route.group).wait()
     if stage == 3:
         return (output, [features[i] for i in ids]) if ids else output
     tensors = {"hidden_states": output}
