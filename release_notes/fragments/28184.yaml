@@ -1,0 +1,10 @@
+pr: 28184
+entries:
+  - category: feature
+    text: >-
+      Users can now broadcast RLHF weights from multiple trainer ranks with
+      disjoint parameter ownership over the HCCL weight-transfer backend
+      (`--weight-transfer-config '{"backend": "hccl"}'`), eliminating
+      trainer-side all-gather aggregation for disjointly sharded parameters
+      while keeping existing single-source transfers unchanged.
+    hardware: [A3]
