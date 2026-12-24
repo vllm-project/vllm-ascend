@@ -36,6 +36,7 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
+from vllm_ascend.tree_config import TreeSpecDecodeConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -917,6 +918,13 @@ class AscendConfig:
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
+    tree_spec_decode: TreeSpecDecodeConfig = dataclasses.field(default_factory=TreeSpecDecodeConfig)
+
+    @field_validator("tree_spec_decode", mode="before")
+    @classmethod
+    def _parse_tree_config(cls, value):
+        return TreeSpecDecodeConfig.parse(value)
+
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 
     # ---- sub-configs declared later in this module ----
@@ -2426,6 +2434,8 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # vllm_config run here, explicitly, before the instance is usable. This is
     # the single legitimate entry point — bypassing the factory leaves derived
     # fields at their sentinel defaults.
+    if not is_draft:
+        new_config.tree_spec_decode.validate_backend(vllm_config.speculative_config)
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     new_config.rl_config.apply(new_config)
