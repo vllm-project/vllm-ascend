@@ -1,0 +1,5 @@
+pr: 28156
+entries:
+  - category: feature
+    text: >-
+      Ascend 950 users can try compressed recurrent state for compatible Qwen GDN models with `--additional-config '{"enable_gdn_leapquant": true}'` and a build with FLA chunk32 support. This experimental feature defaults to off and may change generated tokens.
