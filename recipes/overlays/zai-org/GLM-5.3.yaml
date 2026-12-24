@@ -57,7 +57,7 @@ strategy_hardware:
     npu: unsupported
   multi_node_dep:
     npu: unsupported
-    ascend_910b: supported
+    ascend_910b: unsupported
     ascend_910c: supported
   pd_cluster:
     npu: unsupported
@@ -68,7 +68,6 @@ strategy_min_gpus:
   ascend_950dt:
     pd_cluster: 32
   ascend_910b:
-    multi_node_dep: 32
     pd_cluster: 64
 features:
   spec_decoding:

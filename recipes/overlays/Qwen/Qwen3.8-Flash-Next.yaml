@@ -16,7 +16,7 @@ meta:
 strategy_hardware:
   single_node_tp:
     npu: unsupported
-    ascend_910b: supported
+    ascend_910b: unsupported
     ascend_910c: supported
     ascend_950dt: supported
   single_node_tep:
