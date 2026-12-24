@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import torch
 
 fake_engine = types.ModuleType("mooncake.engine")
@@ -26,6 +27,7 @@ from vllm.v1.request import RequestStatus  # noqa: E402
 
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (  # noqa: E402
+    DONE_RECVING_MSG,
     MAX_REQUESTS_PER_PEER_HANDLER,
     KVCacheRecvingThread,
     KVCacheSendingThread,
@@ -56,6 +58,52 @@ class MockRequest:
         self.kv_transfer_params = kv_transfer_params
         self.status = status
         self.output_token_ids = [101]
+
+
+class _StopBusyLoop(BaseException):
+    """Breaks KVCacheSendingThread.run_busy_loop, which otherwise loops forever."""
+
+
+class _DoneThenStopSocket:
+    """Delivers one DONE message keyed by the port the thread bound, then stops the loop."""
+
+    def __init__(self, path: str, request_id: str):
+        self.port = int(path.rsplit(":", 1)[1])
+        self.request_id = request_id
+        self._delivered = False
+
+    def recv_multipart(self):
+        if self._delivered:
+            raise _StopBusyLoop
+        self._delivered = True
+        done = msgspec.msgpack.Encoder().encode(
+            (DONE_RECVING_MSG, self.request_id, {self.port: {"num": 1, "host": "192.0.2.1"}})
+        )
+        return [b"peer", b"", done]
+
+    def send_multipart(self, frames, flags=0):
+        pass
+
+
+class _FakeZmqContext:
+    def __init__(self, socket: _DoneThenStopSocket):
+        self.socket = socket
+
+    def __enter__(self):
+        return self.socket
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+def _recording_zmq_ctx(sockets: list[_DoneThenStopSocket], request_id: str):
+    """Stand-in for zmq_ctx that records the socket bound for each path."""
+
+    def factory(socket_type, path):
+        sockets.append(_DoneThenStopSocket(path, request_id))
+        return _FakeZmqContext(sockets[-1])
+
+    return factory
 
 
 class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
@@ -407,7 +455,9 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
             worker = MooncakeConnectorWorker(config, engine_id, cache_config)
             worker.use_sparse = False
             if role == "kv_producer":
-                metadata = MooncakeAgentMetadata(engine_id, 7777, 128, [], 0, [], (0, 0), [], local_ip=host)
+                metadata = MooncakeAgentMetadata(
+                    engine_id, 7777, 128, [], 0, [], (0, 0), [], local_ip=host, handshake_port=worker.handshake_port
+                )
                 worker.kv_send_thread = KVCacheSendingThread(
                     config,
                     tp_rank,
@@ -537,6 +587,120 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
                             self.assertFalse(tracker.reqs_to_process)
 
 
+class TestMooncakeHybridHandshakePortLayout(unittest.TestCase):
+    """The port a rank binds, the port a DONE message is looked up under and the
+    offset the scheduler publishes for a worker must all agree."""
+
+    # (pp_rank, pcp_rank, tp_rank, tp_size, pcp_size) -> handshake port offset
+    RANK_CASES = (
+        ((0, 0, 0, 4, 1), 0),
+        ((0, 0, 1, 4, 1), 1),
+        ((0, 1, 0, 4, 2), 4),
+        ((0, 1, 3, 4, 2), 7),
+        ((1, 0, 0, 4, 1), 4),
+        ((1, 1, 0, 4, 2), 12),
+    )
+
+    def test_done_callback_looks_up_the_port_the_sending_thread_binds(self):
+        module = "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector"
+        base_port = 31000
+        for (pp_rank, pcp_rank, tp_rank, tp_size, pcp_size), offset in self.RANK_CASES:
+            with self.subTest(pp_rank=pp_rank, pcp_rank=pcp_rank, tp_rank=tp_rank, tp_size=tp_size, pcp_size=pcp_size):
+                request_id = "req-done"
+                with patch.multiple(
+                    module,
+                    get_pp_group=MagicMock(return_value=types.SimpleNamespace(rank_in_group=pp_rank)),
+                    get_pcp_group=MagicMock(
+                        return_value=types.SimpleNamespace(rank_in_group=pcp_rank, world_size=pcp_size)
+                    ),
+                    get_tensor_model_parallel_world_size=MagicMock(return_value=tp_size),
+                ):
+                    thread = KVCacheSendingThread(
+                        types.SimpleNamespace(parallel_config=types.SimpleNamespace(pipeline_parallel_size=1)),
+                        tp_rank,
+                        tp_size,
+                        "prefill",
+                        "127.0.0.1",
+                        base_port,
+                        MooncakeAgentMetadata("prefill", 7777, 128, [], 0, [], (0, 0), []),
+                        threading.Event(),
+                        {},
+                        pcp_rank,
+                    )
+                thread.task_tracker.add_req_to_process(request_id)
+                sockets: list[_DoneThenStopSocket] = []
+                with (
+                    patch(f"{module}.zmq_ctx", side_effect=_recording_zmq_ctx(sockets, request_id)),
+                    self.assertRaises(_StopBusyLoop),
+                ):
+                    thread.run()
+                self.assertEqual(sockets[0].port, base_port + offset)
+                # A lookup under any other port raises KeyError inside the busy
+                # loop, and the request is never marked done.
+                self.assertEqual(thread.get_and_clear_finished_requests(), {request_id})
+
+    def test_scheduler_keys_worker_metadata_by_the_offset_the_decode_side_looks_up(self):
+        kv_port = 30000
+        # (pp_size, pcp_size, tp_size, dp_rank). The worker rejects PP and PCP together.
+        for pp_size, pcp_size, tp_size, dp_rank in (
+            (1, 1, 4, 0),
+            (1, 2, 4, 0),
+            (2, 1, 4, 0),
+            (1, 1, 4, 1),
+            (1, 2, 4, 1),
+        ):
+            for publish_port in (True, False):
+                with self.subTest(
+                    pp_size=pp_size,
+                    pcp_size=pcp_size,
+                    tp_size=tp_size,
+                    dp_rank=dp_rank,
+                    publish_port=publish_port,
+                ):
+                    base_port = kv_port + dp_rank * tp_size * pp_size * pcp_size
+                    scheduler = object.__new__(MooncakeConnectorScheduler)
+                    scheduler.tp_size = tp_size
+                    scheduler.pcp_size = pcp_size
+                    scheduler.side_channel_port = base_port
+                    scheduler.multi_nodes_meta_mapping = {}
+                    hosts_by_port: dict[int, str] = {}
+                    worker_metadata: dict[tuple[int, ...], MooncakeAgentMetadata] = {}
+                    for pp_rank in range(pp_size):
+                        for pcp_rank in range(pcp_size):
+                            for tp_rank in range(tp_size):
+                                port = base_port + (pp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
+                                host = f"192.0.2.{len(hosts_by_port) + 1}"
+                                hosts_by_port[port] = host
+                                # The Ascend worker carries the PCP rank in the key only when PCP is on.
+                                key = (pp_rank, pcp_rank, tp_rank) if pcp_size > 1 else (pp_rank, tp_rank)
+                                worker_metadata[key] = MooncakeAgentMetadata(
+                                    "prefill",
+                                    7777,
+                                    128,
+                                    [],
+                                    0,
+                                    [],
+                                    (0, 0),
+                                    [],
+                                    local_ip=host,
+                                    handshake_port=port if publish_port else 0,
+                                )
+                    scheduler.set_xfer_handshake_metadata_from_workers(worker_metadata)
+
+                    decoder = object.__new__(MooncakeConnectorWorker)
+                    for port, host in hosts_by_port.items():
+                        self.assertEqual(
+                            decoder._get_remote_host_info_by_port(
+                                base_port,
+                                port,
+                                "scheduler-host",
+                                "scheduler-engine",
+                                scheduler.multi_nodes_meta_mapping,
+                            ),
+                            (host, "prefill"),
+                        )
+
+
 class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
     def test_dense_registration_preserves_logical_views_and_registers_storage_once(self):
         alignment = 2 * 1024 * 1024
@@ -640,6 +804,7 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
                     )
                 self.assertEqual(worker.kv_caches_base_addr, logical_ptrs)
                 self.assertEqual(worker.xfer_handshake_metadata.kv_caches_base_addr, logical_ptrs)
+                self.assertEqual(worker.xfer_handshake_metadata.handshake_port, worker.handshake_port)
                 self.assertEqual(worker.xfer_handshake_metadata.block_lens, [block_width * 2] * 2)
                 expected_strides = [cache.stride(0) * cache.element_size() for cache in caches]
                 self.assertEqual(worker.xfer_handshake_metadata.block_strides, expected_strides)
