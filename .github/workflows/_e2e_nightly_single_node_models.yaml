@@ -321,9 +321,9 @@ jobs:
               continue
             fi
             case "$model_type" in
-              vllm-asr) evaluator=asr ;;
-              vllm-rm)  evaluator=rm ;;
-              *)        evaluator=lm ;;
+              vllm-asr) evaluator="asr" ;;
+              vllm-rm)  evaluator="rm" ;;
+              *)        evaluator="lm" ;;
             esac
             test_script="./tests/e2e/models/${evaluator}_evaluator.py"
             # Older release branches and prebuilt images use the original filenames.
