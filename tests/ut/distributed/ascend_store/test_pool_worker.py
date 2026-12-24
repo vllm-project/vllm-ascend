@@ -38,6 +38,7 @@ from vllm.config.model import ModelConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -5769,7 +5770,11 @@ class TestLazyInitGate(unittest.TestCase):
         worker = KVPoolWorker.__new__(KVPoolWorker)
         worker.backend = "mooncake"
         worker.backend_name = worker.backend
-        worker.kv_cache_config = kv_cache_config
+        worker.kv_cache_config = (
+            kv_cache_config
+            if kv_cache_config is not None
+            else KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
+        )
         worker.kv_role = role
         worker.use_compress = use_compress
         worker.use_sparse = use_sparse
