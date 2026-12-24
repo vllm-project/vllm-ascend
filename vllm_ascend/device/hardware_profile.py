@@ -656,7 +656,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
-            # Explicit whitelist of Ascend 960 (A6) baseline and DeepSeek-V4 Flash
+            # Explicit whitelist of baseline and DeepSeek-V4 Flash
             # delivered-operator capabilities (E2E hardware validation tracked in
             # #27926). Other model-specific or unverified capabilities (graph
             # fusion, LoRA, TileLang, MegaMoE, Engram, Kimi/MiniMax/Qwen4Exp,

@@ -425,7 +425,7 @@ def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
     assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)
 
 
-def test_a6_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delivered_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import MagicMock
 
     from vllm_ascend.device import device_op
@@ -467,7 +467,7 @@ def test_a6_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     custom_post.assert_called_once()
 
 
-def test_a6_dsa_compressor_null_block_masking(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delivered_dsa_compressor_null_block_masking(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import MagicMock
 
     import torch_npu
@@ -523,7 +523,7 @@ def test_a6_dsa_compressor_null_block_masking(monkeypatch: pytest.MonkeyPatch) -
     assert masked_2d.tolist() == [[-1, -1], [1, 3]]
 
 
-def test_a6_moe_gating_top_k_hash_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pta_moe_gating_top_k_hash_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import MagicMock
 
     import torch_npu
@@ -536,7 +536,7 @@ def test_a6_moe_gating_top_k_hash_dispatch(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(torch.ops._C_ascend, "moe_gating_top_k_hash", custom_op, raising=False)
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
 
-    # Text-only on A6 routes to PTA.
+    # Text-only routes to PTA when MOE_GATING_TOP_K_HASH_PTA is enabled.
     device_op.BaseDeviceAdaptor.moe_gating_top_k_hash(
         x=torch.zeros(2, 4),
         k=2,
@@ -548,7 +548,7 @@ def test_a6_moe_gating_top_k_hash_dispatch(monkeypatch: pytest.MonkeyPatch) -> N
     pta_op.assert_called_once()
     custom_op.assert_not_called()
 
-    # VL bias falls back to custom op even on A6.
+    # VL bias falls back to custom op even when MOE_GATING_TOP_K_HASH_PTA is enabled.
     device_op.BaseDeviceAdaptor.moe_gating_top_k_hash(
         x=torch.zeros(2, 4),
         k=2,
@@ -560,7 +560,7 @@ def test_a6_moe_gating_top_k_hash_dispatch(monkeypatch: pytest.MonkeyPatch) -> N
     custom_op.assert_called_once()
 
 
-def test_a6_apply_partial_rotary_inplace_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delivered_apply_partial_rotary_inplace_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import MagicMock
 
     import torch_npu
@@ -593,7 +593,7 @@ def test_a6_apply_partial_rotary_inplace_and_fallback(monkeypatch: pytest.Monkey
     fallback_op.assert_called_once()
 
 
-def test_a6_qli_metadata_buffer_size(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delivered_qli_metadata_buffer_size(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
     from vllm_ascend.device import device_op
@@ -602,7 +602,7 @@ def test_a6_qli_metadata_buffer_size(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     assert device_op.A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 1024
 
-    # A6 sizes the buffer from (cube_core_num + vector_core_num) * 8, rounded up to 1024.
+    # Delivered QLI sizes the buffer from (cube_core_num + vector_core_num) * 8, rounded up to 1024.
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
     monkeypatch.setattr(
         torch.npu,
