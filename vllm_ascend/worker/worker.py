@@ -21,7 +21,7 @@ import copy
 import gc
 import logging
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
@@ -173,16 +173,9 @@ def _check_pp_tensors(
     num_tokens: int,
     *,
     padded_tokens: int | None = None,
-    pcp_manager: "AscendPCPManager | None" = None,
 ) -> int:
     """Check the local PP payload and return the common SP shard length."""
     pp_transport.check_intermediate_tensors(tensors, specs)
-    # PCP partitions inputs after posting the receive, before the lazy check.
-    if pcp_manager is not None:
-        local_batch = pcp_manager._local_batch
-        assert local_batch is not None
-        num_tokens = local_batch.num_tokens
-
     # Every plain tensor is sliced to the logical token count. SP keys share
     # one shard length, determined by the *sending* stage's graph padding.
     sp_rows = None
@@ -212,7 +205,6 @@ def _check_pp_tensors(
 # Non-tensor entries travel in the existing PP metadata message. A string
 # reports a rejected transfer, a pair gives the logical and SP row counts.
 _PP_STATUS = "__ascend_pp_status__"
-_PP_REJECTED = -1
 
 
 def _get_pp_send_specs(recv_specs: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -238,55 +230,28 @@ def _get_pp_send_specs(recv_specs: dict[str, Any] | None) -> dict[str, Any] | No
     return dict(sorted(downstream.items()))
 
 
-def _reject_pp_transfer(message: str) -> NoReturn:
-    # MP normally listens only to the last stage's TP0. Wake the next stage
-    # even on TP1, and relay the original reason across intermediate stages.
-    pp = get_pp_group()
-    if not pp.is_last_rank:
-        pp.isend_tensor_dict({_PP_STATUS: message})
-    raise RuntimeError(message)
-
-
-class _PPRowCheck:
-    """One pair of host counts per TP lane, reused once the previous check has finished."""
-
-    def __init__(self, tp_size: int):
-        self.local = torch.tensor([0, 0], dtype=torch.int32, device="cpu")
-        rows = torch.empty((tp_size, self.local.numel()), dtype=self.local.dtype, device="cpu")
-        self.peers = list(rows.unbind())
-        # Host views avoid allocating tensors or dispatching scalar ops per step.
-        self.counts = self.local.numpy()
-        self.received = rows.numpy()
-
-    def start(self, status: tuple[int, int] | str, *, sending: bool = False) -> Callable[[], None]:
-        """Overlap the CPU collective with HCCL sends or input preparation."""
-        tp = get_tp_group()
-        error = status if isinstance(status, str) else None
-        self.counts[:] = (_PP_REJECTED, _PP_REJECTED) if error is not None else status
-        work = tp.cpu_group.allgather(self.peers, self.local)
-
-        def finish() -> None:
-            work.wait()
-            if error is None and (self.received == self.counts).all():
-                return
-            if sending:
-                # This lane already posted its transfer. Receivers relay the reason.
-                raise RuntimeError(error or "PP intermediate tensors: TP ranks disagree on outgoing transfers")
-            if _PP_REJECTED in self.received[:, 0]:
-                errors: list[Any] = [None] * tp.world_size
-                torch.distributed.all_gather_object(errors, error, group=tp.cpu_group)
-                _reject_pp_transfer(next(reason for reason in errors if reason is not None))
-            _reject_pp_transfer(
-                f"PP intermediate tensors: TP ranks disagree on token and shard counts: {self.received.tolist()}"
-            )
-
-        return finish
+def _pp_send_error(tp: Any, error: str | None, tokens: int, shard: int) -> str | None:
+    """Reject the whole transfer before any lane starts reconstruction or sampling."""
+    # MP only polls the final stage's TP0. A local raise on TP1 strands TP0
+    # in reconstruction. Reduce once on the sender, using vLLM's on-node
+    # shared memory path. Only a rejected step needs the actual error text.
+    counts = torch.tensor(
+        [int(error is not None), tokens, shard, tokens**2 + shard**2], dtype=torch.int64, device="cpu"
+    )
+    failed, total_tokens, total_shards, squared = tp.cpu_all_reduce_(counts).tolist()
+    if failed:
+        errors: list[Any] = [None] * tp.world_size
+        torch.distributed.all_gather_object(errors, error, group=tp.cpu_group)
+        return next(reason for reason in errors if reason is not None)
+    # Zero variance in both counts gives every rank the same decision, even
+    # when a rank's own count happens to equal the group mean.
+    if tp.world_size * squared != total_tokens**2 + total_shards**2:
+        return "PP intermediate tensors: TP ranks disagree on token or shard counts"
+    return None
 
 
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
-
-    from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
@@ -448,8 +413,6 @@ class NPUWorker(GPUWorker):
         # Expected intermediate-tensor specs for non-first PP ranks, checked on every receive.
         self._pp_recv_specs: dict[str, Any] | None = None
         self._pp_send_specs: dict[str, Any] | None = None
-        self._pp_recv_check: _PPRowCheck | None = None
-        self._pp_send_check: _PPRowCheck | None = None
 
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
@@ -1153,6 +1116,13 @@ class NPUWorker(GPUWorker):
             self.torch_allocated / GiB_bytes,
         )
 
+    def _reject_pp_transfer(self, message: str) -> NoReturn:
+        self.model_runner.execute_model_state = None
+        pp = get_pp_group()
+        if not pp.is_last_rank:
+            self._pp_send_work = pp.isend_tensor_dict({_PP_STATUS: message})
+        raise RuntimeError(message)
+
     @fault_barrier_wrapper
     def execute_model(
         self,
@@ -1182,32 +1152,37 @@ class NPUWorker(GPUWorker):
                 all_gather_group=all_gather_group
             )
             assert tensor_dict is not None
-            # Check the reconstructed tensors after any TP all-gather and reshape.
-            comm_postprocess = list(comm_postprocess or ())
             header = tensor_dict.pop(_PP_STATUS, None)
-            if self._pp_recv_check is not None:
-                if header is None:
-                    header = "PP intermediate tensors: missing transfer status"
-                comm_postprocess.insert(0, self._pp_recv_check.start(header))
-            elif isinstance(header, str):
-                _reject_pp_transfer(header)
+            if isinstance(header, str):
+                self._reject_pp_transfer(header)
+            if not isinstance(header, tuple) or len(header) != 2:
+                self._reject_pp_transfer("PP intermediate tensors: missing or invalid transfer status")
 
             def validate_received() -> None:
+                # PCP partitions the batch after posting irecv. Check the sender's
+                # token count before reconstruction and its SP rows afterwards.
+                num_tokens = scheduler_output.total_num_scheduled_tokens
+                pcp = self.model_runner.pcp_manager
+                if pcp is not None:
+                    assert pcp._local_batch is not None
+                    num_tokens = pcp._local_batch.num_tokens
+                if header[0] != num_tokens:
+                    self._reject_pp_transfer(f"PP intermediate tensors: sent {header[0]} tokens, expected {num_tokens}")
+                for reconstruct in comm_postprocess or ():
+                    reconstruct()
                 try:
-                    _check_pp_tensors(
-                        tensor_dict,
-                        recv_specs,
-                        scheduler_output.total_num_scheduled_tokens,
-                        pcp_manager=self.model_runner.pcp_manager,
-                    )
+                    sp_rows = _check_pp_tensors(tensor_dict, recv_specs, num_tokens)
                 except (AttributeError, RuntimeError) as exc:
-                    _reject_pp_transfer(str(exc))
+                    self._reject_pp_transfer(str(exc))
+                if header[1] != sp_rows:
+                    self._reject_pp_transfer(
+                        f"PP intermediate tensors: sent {header[1]} shard rows, received {sp_rows}"
+                    )
 
-            comm_postprocess.append(validate_received)
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
                 comm_handles=comm_handles,
-                comm_postprocess=comm_postprocess,
+                comm_postprocess=[validate_received],
             )
 
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
@@ -1224,48 +1199,37 @@ class NPUWorker(GPUWorker):
         else:
             assert isinstance(output, IntermediateTensors) and not external and not get_pp_group().is_last_rank
 
-        # A missing output must follow the same protocol as a malformed one.
+        # Even a missing output must take part in the sender's failure check.
         state = self.model_runner.execute_model_state
-        status: tuple[int, int] | str
+        error = None
+        num_tokens = sp_rows = 0
         if output is None:
-            status = "PP intermediate tensors: missing output on a sending rank"
+            error = "PP intermediate tensors: missing output on a sending rank"
         elif self._pp_send_specs is None or state is None:
-            status = "PP intermediate tensors: missing send specs or input batch"
+            error = "PP intermediate tensors: missing send specs or input batch"
         else:
             batch = state.input_batch
+            num_tokens = batch.num_tokens
             try:
                 sp_rows = _check_pp_tensors(
-                    output.tensors, self._pp_send_specs, batch.num_tokens, padded_tokens=batch.num_tokens_after_padding
+                    output.tensors, self._pp_send_specs, num_tokens, padded_tokens=batch.num_tokens_after_padding
                 )
-                status = (batch.num_tokens, sp_rows)
             except (AttributeError, RuntimeError) as exc:
-                status = str(exc)
+                error = str(exc)
 
-        check = self._pp_send_check.start(status, sending=True) if self._pp_send_check is not None else None
-        tensors: dict[str, Any]
-        if isinstance(status, str):
-            tensors = {_PP_STATUS: status}
-        else:
-            assert output is not None and self._pp_send_specs is not None
-            tensors = output.tensors
-            if check is not None:
-                # Matching order for TP reconstruction without mutating the model output.
-                tensors = {key: tensors[key] for key in self._pp_send_specs}
-                tensors[_PP_STATUS] = status
+        tp = get_tp_group()
+        if tp.world_size > 1:
+            error = _pp_send_error(tp, error, num_tokens, sp_rows)
+        if error is not None:
+            self._reject_pp_transfer(error)
+
+        assert output is not None and self._pp_send_specs is not None
+        # Keep TP reconstruction order consistent without changing the model output.
+        tensors: dict[str, Any] = {key: output.tensors[key] for key in self._pp_send_specs}
+        tensors[_PP_STATUS] = (num_tokens, sp_rows)
         self._pp_send_work = get_pp_group().isend_tensor_dict(
-            tensors, all_gather_group=None if enable_sp(self.vllm_config) else get_tp_group()
+            tensors, all_gather_group=None if enable_sp(self.vllm_config) else tp
         )
-
-        # Post the transfer before waiting. A queued sample_tokens must not
-        # receive a broadcast from a stage that rejected this step.
-        try:
-            if check is not None:
-                check()
-            elif isinstance(status, str):
-                raise RuntimeError(status)
-        except RuntimeError:
-            self.model_runner.execute_model_state = None
-            raise
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.
@@ -1312,15 +1276,8 @@ class NPUWorker(GPUWorker):
 
         self._pp_recv_specs = _build_pp_recv_specs(self.model_runner)
         self._pp_send_specs = None
-        self._pp_recv_check = self._pp_send_check = None
         if self.vllm_config.parallel_config.pipeline_parallel_size > 1:
             self._pp_send_specs = _get_pp_send_specs(self._pp_recv_specs)
-            tp_size = get_tp_group().world_size
-            if tp_size > 1:
-                if self._pp_recv_specs is not None:
-                    self._pp_recv_check = _PPRowCheck(tp_size)
-                if self._pp_send_specs is not None:
-                    self._pp_send_check = _PPRowCheck(tp_size)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner

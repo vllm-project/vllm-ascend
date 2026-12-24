@@ -293,109 +293,91 @@ class TestNPUWorkerV2(TestBase):
         specs = worker_module._build_pp_recv_specs(SimpleNamespace(intermediate_tensors=output))
         worker._pp_send_specs = dict(sorted(specs.items()))
         scheduler = SimpleNamespace(total_num_scheduled_tokens=1)
-        worker._pp_send_check = worker_module._PPRowCheck(tp.world_size)
-        worker._pp_recv_check = worker_module._PPRowCheck(tp.world_size)
         status = worker_module._PP_STATUS
+        tp.cpu_all_reduce_.side_effect = lambda counts: counts * tp.world_size
+
+        def exchange_errors(errors, error, group):
+            errors[:] = [error, error]
+
         events = []
-        peer_rejected = False
-
-        def gather(rows, local):
-            events.append("start")
-            for row in rows:
-                row.copy_(local)
-            if peer_rejected:
-                rows[1].fill_(worker_module._PP_REJECTED)
-            return SimpleNamespace(wait=lambda: events.append("wait"))
-
-        def send(*args, **kwargs):
-            events.append("send")
-            return []
-
-        pp.isend_tensor_dict.side_effect = send
 
         def run_step(_, received):
             events.append("prepare")
             torch.testing.assert_close(received["hidden_states"], hidden)
             return output
 
+        pp.isend_tensor_dict.return_value = []
         pp.irecv_tensor_dict.return_value = (
             {"hidden_states": hidden, status: (1, 0)},
             [],
             [lambda: events.append("reconstruct")],
         )
         worker.model_runner.execute_model.side_effect = run_step
-        with patch.object(tp.cpu_group, "allgather", side_effect=gather):
-            self.assertIsNone(worker.execute_model(scheduler))
-        self.assertEqual(events, ["start", "prepare", "wait", "reconstruct", "start", "send", "wait"])
+        self.assertIsNone(worker.execute_model(scheduler))
+        self.assertEqual(events, ["prepare", "reconstruct"])
+        tp.cpu_group.allgather.assert_not_called()
+        self.assertEqual(tp.cpu_all_reduce_.call_count, 1)
         sent = pp.isend_tensor_dict.call_args.args[0]
         self.assertEqual(sent[status], (1, 0))
         self.assertEqual(list(sent), ["hidden_states", "residual", status])
         self.assertEqual(list(output.tensors), ["residual", "hidden_states"])
 
-        # The next stage is already waiting, including when one TP lane has no output.
+        # PCP partitions after the receive is posted. Reject a wrong token
+        # count before TP reconstruction, and check shard rows afterwards.
+        scheduler.total_num_scheduled_tokens = 2
+        worker.model_runner.pcp_manager = SimpleNamespace(_local_batch=SimpleNamespace(num_tokens=1))
+        for header, reason, reconstructed in (
+            (None, "transfer status", False),
+            ("upstream failure", "upstream failure", False),
+            ((2, 0), "sent 2 tokens", False),
+            ((1, 1), "shard rows", True),
+        ):
+            with self.subTest(header=header):
+                events.clear()
+                pp.irecv_tensor_dict.return_value = (
+                    {"hidden_states": hidden, status: header},
+                    [],
+                    [lambda: events.append("reconstruct")],
+                )
+                with self.assertRaisesRegex(RuntimeError, reason) as exc:
+                    worker.execute_model(scheduler)
+                self.assertEqual("reconstruct" in events, reconstructed)
+                self.assertEqual(pp.isend_tensor_dict.call_args.args[0], {status: str(exc.exception)})
+
         pp.is_first_rank = True
         worker.model_runner.execute_model.side_effect = None
-        state = worker.model_runner.execute_model_state
-        with patch.object(tp.cpu_group, "allgather", side_effect=gather):
-            for result in (IntermediateTensors({"hidden_states": hidden}), None, output):
-                peer_rejected = result is output
-                with self.subTest(result=result, peer_rejected=peer_rejected):
-                    worker.model_runner.execute_model_state = state
-                    worker.model_runner.execute_model.return_value = result
-                    with self.assertRaisesRegex(RuntimeError, "PP intermediate tensors") as exc:
-                        worker.execute_model(scheduler)
-                    # Neither sender may wait for a sample that will never be broadcast.
-                    self.assertIsNone(worker.model_runner.execute_model_state)
-                    payload = pp.isend_tensor_dict.call_args.args[0]
-                    if peer_rejected:
-                        self.assertEqual(payload[status], (1, 0))
-                    else:
-                        self.assertEqual(payload, {status: str(exc.exception)})
+        for result in (IntermediateTensors({"hidden_states": hidden}), None):
+            with self.subTest(result=result):
+                worker.model_runner.execute_model_state = SimpleNamespace(
+                    input_batch=SimpleNamespace(num_tokens=1, num_tokens_after_padding=1)
+                )
+                worker.model_runner.execute_model.return_value = result
+                with (
+                    patch("torch.distributed.all_gather_object", side_effect=exchange_errors),
+                    self.assertRaisesRegex(RuntimeError, "PP intermediate tensors") as exc,
+                ):
+                    worker.execute_model(scheduler)
+                self.assertIsNone(worker.model_runner.execute_model_state)
+                self.assertEqual(pp.isend_tensor_dict.call_args.args[0], {status: str(exc.exception)})
 
-    @patch("vllm_ascend.worker.worker.get_pp_group")
-    @patch("vllm_ascend.worker.worker.get_tp_group")
-    def test_pp_rejection_reaches_last_stage_before_tp_reconstruction(self, tp_group, pp_group):
-        tp = tp_group.return_value
-        tp.world_size = 2
-        pp = pp_group.return_value
-        pp.is_last_rank = False
-        message = "PP intermediate tensors: residual has 0 rows, expected 1"
-        row_check = worker_module._PPRowCheck(tp.world_size)
-
-        def gather(rows, local, **kwargs):
-            for row in rows:
-                row.copy_(local)
-            rows[1].copy_(peer)
-            return MagicMock()
-
-        def errors(reasons, error, group):
-            reasons[:] = [error, message]
-
-        with (
-            patch.object(tp.cpu_group, "allgather", side_effect=gather),
-            patch("torch.distributed.all_gather_object", side_effect=errors),
+    def test_pp_send_rejects_disagreement_even_on_the_mean_rank(self):
+        tp = MagicMock(world_size=3)
+        for peers in (
+            [(3, 2), (4, 2), (5, 2)],
+            [(4, 1), (4, 2), (4, 3)],
         ):
-            for counts, reason in (
-                ((worker_module._PP_REJECTED,) * 2, message),
-                ((2, 0), "TP ranks disagree"),
-                ((1, 1), "TP ranks disagree"),
-            ):
-                with self.subTest(counts=counts):
-                    # TP0 has a valid shard. It must stop before gathering with TP1.
-                    peer = torch.tensor(counts)
-                    check = row_check.start((1, 0))
-                    with self.assertRaisesRegex(RuntimeError, reason) as exc:
-                        check()
-                    self.assertEqual(
-                        pp.isend_tensor_dict.call_args.args[0], {worker_module._PP_STATUS: str(exc.exception)}
-                    )
+            with self.subTest(peers=peers):
+                tp.cpu_all_reduce_.return_value = torch.tensor(
+                    [[0, tokens, rows, tokens**2 + rows**2] for tokens, rows in peers]
+                ).sum(0)
+                self.assertIn("TP ranks disagree", worker_module._pp_send_error(tp, None, 4, 2))
 
-            pp.is_last_rank = True
-            pp.isend_tensor_dict.reset_mock()
-            peer = torch.tensor([worker_module._PP_REJECTED] * tp.world_size)
-            with self.assertRaisesRegex(RuntimeError, message):
-                row_check.start(message)()
-            pp.isend_tensor_dict.assert_not_called()
+        def exchange_errors(errors, error, group):
+            errors[:] = [error, "short residual", None]
+
+        tp.cpu_all_reduce_.return_value = torch.tensor([1, 8, 4, 40])
+        with patch("torch.distributed.all_gather_object", side_effect=exchange_errors):
+            self.assertEqual(worker_module._pp_send_error(tp, None, 4, 2), "short residual")
 
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=False)
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
@@ -501,6 +483,7 @@ class TestNPUWorkerV2(TestBase):
 
         # Step 1: postprocess reshapes a sharded 1D slice into (2, 8) before validation runs.
         step1_tensors = {
+            worker_module._PP_STATUS: (2, 0),
             "hidden_states": torch.ones(16, dtype=torch.bfloat16),
             "residual": torch.ones(2, 8, dtype=torch.bfloat16),
         }
@@ -542,7 +525,11 @@ class TestNPUWorkerV2(TestBase):
         }
         for case_name, bad_tensors in mismatch_cases.items():
             with self.subTest(case=case_name):
-                mock_pp_group.irecv_tensor_dict.return_value = (bad_tensors, [], None)
+                mock_pp_group.irecv_tensor_dict.return_value = (
+                    {**bad_tensors, worker_module._PP_STATUS: (2, 0)},
+                    [],
+                    None,
+                )
                 with self.assertRaisesRegex(RuntimeError, "PP intermediate tensors"):
                     worker.execute_model(scheduler_output)
                 for _, dst in persistent.items():
@@ -565,39 +552,33 @@ class TestNPUWorkerV2(TestBase):
             pp_handler=SimpleNamespace(sequence_parallel=frozenset(keys)),
         )
         specs = worker_module._build_pp_recv_specs(runner)
-        pcp = SimpleNamespace(_local_batch=SimpleNamespace(num_tokens=5))
         # Only main declares sharded rows. Positions always contain every local token.
         rows = 5 if vllm_version_is("0.35.0") else 3
         received = {k: torch.ones(rows, 4) for k in keys} | {"positions": torch.ones(5)}
-        worker_module._check_pp_tensors(received, specs, 10, pcp_manager=pcp)
+        worker_module._check_pp_tensors(received, specs, 5)
         for key in received:
             with self.assertRaisesRegex(RuntimeError, key):
-                worker_module._check_pp_tensors({**received, key: received[key][:-1]}, specs, 10, pcp_manager=pcp)
+                worker_module._check_pp_tensors({**received, key: received[key][:-1]}, specs, 5)
         with self.assertRaisesRegex(RuntimeError, "positions"):
-            worker_module._check_pp_tensors({**received, "positions": torch.tensor(1.0)}, specs, 10, pcp_manager=pcp)
+            worker_module._check_pp_tensors({**received, "positions": torch.tensor(1.0)}, specs, 5)
 
         if not vllm_version_is("0.35.0"):
             # A different sender graph is valid, but all SP keys must use its padding.
             padded = {**received, **{k: torch.ones(4, 4) for k in keys}}
-            worker_module._check_pp_tensors(padded, specs, 10, pcp_manager=pcp)
+            worker_module._check_pp_tensors(padded, specs, 5)
             worker_module._check_pp_tensors(padded, specs, 5, padded_tokens=8)
             worker_module._check_pp_tensors(received, specs, 5, padded_tokens=6)
             with self.assertRaisesRegex(RuntimeError, "residual"):
-                worker_module._check_pp_tensors(
-                    {**padded, "residual": received["residual"]}, specs, 10, pcp_manager=pcp
-                )
+                worker_module._check_pp_tensors({**padded, "residual": received["residual"]}, specs, 5)
             with self.assertRaisesRegex(RuntimeError, "hidden_states"):
                 worker_module._check_pp_tensors(received, specs, 5, padded_tokens=8)
             with self.assertRaisesRegex(RuntimeError, "hidden_states"):
-                worker_module._check_pp_tensors(
-                    {**received, "hidden_states": torch.ones(6, 4)}, specs, 10, pcp_manager=pcp
-                )
+                worker_module._check_pp_tensors({**received, "hidden_states": torch.ones(6, 4)}, specs, 5)
 
-        pcp._local_batch.num_tokens = 0
         empty = {k: v[:0] for k, v in received.items()}
-        worker_module._check_pp_tensors(empty, specs, 10, pcp_manager=pcp)
+        worker_module._check_pp_tensors(empty, specs, 0)
         with self.assertRaisesRegex(RuntimeError, "positions"):
-            worker_module._check_pp_tensors({**empty, "positions": torch.ones(1)}, specs, 10, pcp_manager=pcp)
+            worker_module._check_pp_tensors({**empty, "positions": torch.ones(1)}, specs, 0)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_pp_group")

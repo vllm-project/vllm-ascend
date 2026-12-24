@@ -47,7 +47,6 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
         pp_group.return_value.is_first_rank = False
         pp_group.return_value.is_last_rank = False
         tp_group.return_value.world_size = 1
-        pp_group.return_value.irecv_tensor_dict.return_value = ({"hidden_states": torch.ones(2, 4)}, [], [])
         for sp_enabled in (False, True):
             for forward_pass in (False, True):
                 with self.subTest(sp=sp_enabled, forward=forward_pass):
@@ -69,7 +68,11 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                     worker.model_runner.pp_handler.sequence_parallel = frozenset()
                     worker._pp_recv_specs = worker_module._build_pp_recv_specs(worker.model_runner)
                     worker._pp_send_specs = worker._pp_recv_specs
-                    worker._pp_recv_check = worker._pp_send_check = None
+                    pp_group.return_value.irecv_tensor_dict.return_value = (
+                        {**output.tensors, worker_module._PP_STATUS: (2, 0)},
+                        [],
+                        [],
+                    )
                     worker.model_runner.execute_model_state.input_batch = SimpleNamespace(
                         num_tokens=2, num_tokens_after_padding=2
                     )
@@ -83,7 +86,7 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                     if forward_pass:
                         pp_group.return_value.irecv_tensor_dict.assert_called_once_with(all_gather_group=group)
                         pp_group.return_value.isend_tensor_dict.assert_called_once_with(
-                            output.tensors, all_gather_group=group
+                            {**output.tensors, worker_module._PP_STATUS: (2, 0)}, all_gather_group=group
                         )
                     else:
                         pp_group.return_value.irecv_tensor_dict.assert_not_called()
@@ -1183,12 +1186,15 @@ class TestNPUWorker(TestBase):
             worker.model_runner.intermediate_tensors = received
             worker.model_runner.pp_handler.sequence_parallel = frozenset()
             worker._pp_recv_specs = worker_module._build_pp_recv_specs(worker.model_runner)
-            mock_pp_group.irecv_tensor_dict.return_value = (received.tensors, None, None)
+            mock_pp_group.irecv_tensor_dict.return_value = (
+                {**received.tensors, worker_module._PP_STATUS: (1, 0)},
+                None,
+                None,
+            )
             mock_pp_group.isend_tensor_dict.return_value = []
 
             mock_get_tp_group.return_value.world_size = 1
             worker._pp_send_specs = worker._pp_recv_specs
-            worker._pp_recv_check = worker._pp_send_check = None
             worker.model_runner.execute_model_state.input_batch = SimpleNamespace(
                 num_tokens=1, num_tokens_after_padding=1
             )
