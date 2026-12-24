@@ -190,6 +190,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | [qwen4_exp/prepare_qli_metadata_inputs.py](qwen4_exp/prepare_qli_metadata_inputs.py) | [A2/A3 INT8 QLI-v2 per-token TND metadata input preparation](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3 INT8 QLI-v2 query quantization and head padding](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
+| [qwen4_exp/qsa_c8_post_qli.py](qwen4_exp/qsa_c8_post_qli.py) | [Fused QLIv2 group packing and sorted GBSA input preparation](docs/qsa_c8_post_qli.md) |
+| [qwen4_exp/qsa_c8_prepare.py](qwen4_exp/qsa_c8_prepare.py) | [Fused INT8 C8 QSA pre-indexer, ring-buffer commit, QLI query quant, and decode KV/Q preparation](docs/qsa_c8_prepare.md) |
 | [qwen4_exp/qsa_compressed_cache.py](qwen4_exp/qsa_compressed_cache.py) | [Fused ratio-4 QSA key pooling, RMSNorm, MRoPE and BF16/INT8 C8 cache writes](docs/qsa_compressed_cache.md) |
 | [qwen4_exp/qsa_hisparse.py](qwen4_exp/qsa_hisparse.py) | [QSA HiSparse index expansion](docs/qsa_hisparse.md) |
 | [qwen4_exp/quantize_qsa_query.py](qwen4_exp/quantize_qsa_query.py) | [A2/A3 INT8 GBSA query quantization](docs/qwen4_exp_c8.md) |

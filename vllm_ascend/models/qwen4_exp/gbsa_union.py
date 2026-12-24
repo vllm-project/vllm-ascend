@@ -59,7 +59,7 @@ def _run_union_gbsa(
     output: torch.Tensor,
     *,
     max_query_length: int,
-    on_before_gbsa: Callable[[], None] | None = None,
+    on_before_gbsa=None,
     allow_separate_result: bool = False,
 ) -> torch.Tensor:
     """Use the same native attention contract for single and packed requests."""

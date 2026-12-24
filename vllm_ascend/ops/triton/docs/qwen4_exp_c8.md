@@ -7,12 +7,15 @@ checkpoints store main QSA attention K/V in 128-token NHD or HND INT8 kernel pag
 with dynamic FP32 K scales (`[P, H, 128, 1]`) and calibrated per-channel FP32 V
 scales (`[H, D]`), while `QuantLightningIndexerV2` (`quant_mode=2`) stores
 compressed 128-channel INT8 keys and FP16 scales in `[P, 32, 1, 132]` pages.
-The single-operator modules [quantize_qsa_query.py](../qwen4_exp/quantize_qsa_query.py),
+The single-operator modules [qsa_c8_prepare.py](../qwen4_exp/qsa_c8_prepare.py),
+[qsa_c8_post_qli.py](../qwen4_exp/qsa_c8_post_qli.py),
+[quantize_qsa_query.py](../qwen4_exp/quantize_qsa_query.py),
 [prepare_qli_query.py](../qwen4_exp/prepare_qli_query.py),
 [prepare_qli_metadata_inputs.py](../qwen4_exp/prepare_qli_metadata_inputs.py),
 [store_qsa_c8_kv_rows.py](../qwen4_exp/store_qsa_c8_kv_rows.py), and
-[store_qsa_c8_rows.py](../qwen4_exp/store_qsa_c8_rows.py) quantize GBSA and indexer queries,
-prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
+[store_qsa_c8_rows.py](../qwen4_exp/store_qsa_c8_rows.py) fuse pre-indexer/post-indexer
+INT8 C8 preparation, quantize GBSA and indexer queries, prepare TND metadata
+inputs when needed, and fuse paged INT8 cache writes.
 
 ## Parameters
 

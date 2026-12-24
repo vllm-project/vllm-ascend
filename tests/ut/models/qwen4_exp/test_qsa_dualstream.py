@@ -563,3 +563,183 @@ def test_contiguous_union_blocks_and_broadcast_union_inputs():
     for out_t, in_t in zip(broadcast_union_inputs(inputs, 2), inputs):
         assert torch.equal(out_t, in_t.expand(2, *in_t.shape[1:]).contiguous())
     assert broadcast_union_inputs(inputs, 1) == inputs
+
+
+@pytest.mark.parametrize("mode", ["decode", "skip_topk", "union_prefill"])
+def test_c8_fused_prepare_and_post_qli_dispatch(monkeypatch, mode):
+    events: list[str] = []
+    layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = "model.layers.0.self_attn"
+    layer.qsa_kv_format = qsa.QSAKVCacheFormat.INT8_C8
+    layer.hisparse_cache = None
+    layer.num_heads, layer.num_kv_heads, layer.head_dim = 16, 2, 256
+    layer.q_size, layer.kv_size = 4096, 512
+    layer.q_norm = SimpleNamespace(weight=torch.zeros(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.k_norm = SimpleNamespace(weight=torch.zeros(256, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    layer.rotary_emb = SimpleNamespace(
+        mrope_section=[11, 11, 10],
+        rotary_dim=64,
+        _match_cos_sin_cache_dtype=lambda _: torch.zeros(16, 64, dtype=torch.bfloat16),
+    )
+    layer.fa_v = SimpleNamespace(scale=torch.ones(2, 256))
+    layer.c8_p_scale = torch.tensor([127.0])
+    layer.kv_cache = (
+        torch.zeros(2, 128, 2, 256, dtype=torch.int8),
+        torch.zeros(2, 128, 2, 256, dtype=torch.int8),
+        torch.zeros(2, 2, 128, 1),
+    )
+    rows = 4
+    layer.topk_indices_buffer = torch.full((rows, 515), -1, dtype=torch.int32)
+
+    idx = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(idx)
+    idx.qsa_indexer_format = qsa.QSAIndexerFormat.INT8_DYNAMIC
+    idx.hisparse_enabled = False
+    idx.index_n_heads, idx.index_kv_heads, idx.index_head_dim = 4, 1, 128
+    idx.token_topk, idx.compress_ratio = 2048, 4
+    idx.skip_topk = mode == "skip_topk"
+    idx.q_layernorm = SimpleNamespace(weight=torch.zeros(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    idx.k_layernorm = SimpleNamespace(weight=torch.zeros(128, dtype=torch.bfloat16), variance_epsilon=1e-6)
+    idx.raw_key_cache = SimpleNamespace(
+        prefix="raw",
+        key_cache=torch.zeros(2, 4, 1, 128, dtype=torch.bfloat16),
+        rope_position_cache=torch.zeros(2, 4, 1, 3, dtype=torch.int64),
+    )
+    idx.compressed_key_cache = SimpleNamespace(
+        prefix="comp",
+        kv_cache=torch.zeros(2, 32, 1, 132, dtype=torch.int8),
+    )
+    layer.indexer = idx
+    layer.impl = qsa.AscendQSAImpl(16, 256, 1.0 / 16.0, 2, "auto")
+
+    plan = (
+        qsa.QSARequestPlan(
+            requests=(SimpleNamespace(request_index=0, query_start=0, query_end=rows, is_prefill=True),),
+            union_batches=(SimpleNamespace(query_start=0, query_end=rows, query_starts=(0, rows), request_indices=(0,)),),
+            decode_spans=(),
+            prepared_union_batches=(object(),),
+            covered_rows=rows,
+        )
+        if mode == "union_prefill"
+        else None
+    )
+    main_meta = SimpleNamespace(
+        num_actual_tokens=rows,
+        slot_mapping=torch.arange(rows, dtype=torch.int64),
+        block_table=torch.zeros(1, 2, dtype=torch.int32),
+        qsa_request_plan=plan,
+    )
+    side_meta = SimpleNamespace(
+        num_actual_tokens=rows,
+        block_table=torch.ones(1, 1, dtype=torch.int32),
+        slot_mapping=torch.arange(rows, dtype=torch.int64),
+        token_to_req=torch.zeros(rows, dtype=torch.int32),
+        logical_positions=torch.arange(rows, dtype=torch.int64),
+        seq_lens=torch.tensor([rows], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, rows], dtype=torch.int32),
+    )
+    comp_meta = SimpleNamespace(
+        num_actual_tokens=rows,
+        block_table=torch.zeros(1, 2, dtype=torch.int32),
+        slot_mapping=torch.tensor([-1, -1, -1, 0], dtype=torch.int64),
+        token_to_req=side_meta.token_to_req,
+        logical_positions=side_meta.logical_positions,
+        seq_lens=side_meta.seq_lens,
+        query_start_loc=side_meta.query_start_loc,
+        k_work_metadata=torch.tensor([[0, 0]], dtype=torch.int32),
+    )
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda _: None)
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    monkeypatch.setattr(
+        qsa,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={layer.layer_name: main_meta, "raw": side_meta, "comp": comp_meta}
+        ),
+    )
+    monkeypatch.setattr(qsa, "can_run_qsa_c8_prepare", lambda *a, **kw: True)
+    monkeypatch.setattr(qsa, "request_batched_decode_width", lambda *_: 1)
+
+    c8_q_pair = (torch.zeros(rows, 16, 256, dtype=torch.int8), torch.ones(rows, 16))
+    qli_tuple = (
+        torch.zeros(rows, 4, 128, dtype=torch.int8),
+        torch.ones(rows, 4, dtype=torch.float16),
+        torch.ones(rows, 4, dtype=torch.float16),
+    )
+    raw_groups = torch.zeros(rows, 512, dtype=torch.int32)
+
+    def fake_prepare(proj, **kw):
+        events.append("qsa_c8_prepare")
+        is_dec = mode != "union_prefill"
+        assert kw["write_bf16_qkv"] is (not is_dec)
+        assert kw["fuse_main_c8_query"] is is_dec
+        assert kw["fuse_qli_query"] is (mode != "skip_topk")
+        assert (kw["main_key_cache"] is not None) is is_dec
+        q_bf16 = None if is_dec else torch.zeros(rows, 4096, dtype=torch.bfloat16)
+        kv_bf16 = None if is_dec else torch.zeros(rows, 2, 512, dtype=torch.bfloat16)
+        return q_bf16, kv_bf16, (c8_q_pair if is_dec else None), (None if mode == "skip_topk" else qli_tuple)
+
+    def fake_qli(q_in, cache, meta, topk, ratio, out, **kw):
+        events.append("qli_v2")
+        assert kw["prequantized_qli_query"] is qli_tuple
+        if mode == "decode":
+            assert kw["return_raw_groups"] is True
+            return raw_groups
+        assert kw["return_raw_groups"] is False
+        return out
+
+    monkeypatch.setattr(qsa, "qsa_c8_prepare", fake_prepare)
+    monkeypatch.setattr(qsa, "qsa_select_paged_tokens_lightning_v2", fake_qli)
+    layer.impl.do_kv_cache_update = Mock(side_effect=lambda *a, **kw: events.append("do_kv_update"))
+    monkeypatch.setattr(
+        qsa,
+        "qsa_int8_c8_attention",
+        lambda *a, **kw: (
+            events.append("c8_gbsa")
+            or (
+                kw["prequantized_c8_query"] is c8_q_pair
+                and kw["raw_qli_groups"] is (raw_groups if mode == "decode" else None)
+            )
+            or (_ for _ in ()).throw(AssertionError("unexpected c8_gbsa kwargs"))
+        )
+        and a[8].zero_(),
+    )
+    if mode == "union_prefill":
+        monkeypatch.setattr(
+            qsa,
+            "_prepare_step_union_layout",
+            lambda *a, **kw: SimpleNamespace(
+                block_table=main_meta.block_table,
+                request_plan=plan,
+                pages=torch.zeros(1, dtype=torch.int64),
+                current_destinations=torch.arange(rows, dtype=torch.int64),
+                restore_indices=None,
+            ),
+        )
+        monkeypatch.setattr(
+            qsa,
+            "materialize_prepared_pages",
+            lambda *a, **kw: (
+                torch.zeros(1, 128, 2, 256, dtype=torch.bfloat16),
+                torch.zeros(1, 128, 2, 256, dtype=torch.bfloat16),
+            ),
+        )
+        monkeypatch.setattr(
+            qsa,
+            "dispatch_qsa_attention",
+            lambda *a, **kw: events.append("union_gbsa") or torch.zeros(rows, 16, 256, dtype=torch.bfloat16),
+        )
+
+    proj = torch.zeros(rows, 2 * 4096 + 2 * 512 + 512 + 128, dtype=torch.bfloat16)
+    out = torch.empty(rows, 16, 256, dtype=torch.bfloat16)
+    gate = torch.zeros(rows, 16, 256, dtype=torch.bfloat16)
+    layer._run_qsa(torch.zeros(rows, 8), torch.arange(rows), None, None, None, out, gate=gate, fused_projection=proj)
+
+    if mode == "decode":
+        assert events == ["qsa_c8_prepare", "qli_v2", "c8_gbsa"]
+    elif mode == "skip_topk":
+        assert events == ["qsa_c8_prepare", "c8_gbsa"]
+    else:
+        assert events == ["qsa_c8_prepare", "qli_v2", "do_kv_update", "union_gbsa"]

@@ -10,6 +10,7 @@ from vllm_ascend.ops.gbsa import (
 )
 from vllm_ascend.ops.triton.qwen4_exp.gate import qsa_masked_sigmoid_mul_out
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
+from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_post_qli import pack_and_prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
@@ -52,6 +53,8 @@ def qsa_gbsa_attention(
     has_visible: torch.Tensor | None = None,
     gate_out: torch.Tensor | None = None,
     full_output: torch.Tensor | None = None,
+    prequantized_c8_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+    raw_qli_groups: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute BF16, A5 MXFP8/MXFP4, or A2/A3 INT8 GBSA attention over 128-token paged QSA caches."""
     if key_cache.ndim != 4 or value_cache.ndim != 4:
@@ -181,8 +184,10 @@ def qsa_gbsa_attention(
         and query.shape[0] >= block_table.shape[0]
         else None
     )
+    has_prequant_c8_q = is_int8 and prequantized_c8_query is not None
     fuse_c8_q = (
         is_int8
+        and not has_prequant_c8_q
         and query.device.type == "npu"
         and 0 < query.shape[0] <= _MAX_FUSED_C8_QUERY_ROWS
         and (compact_indices.shape[1] - GBSA_RESIDUAL_TOKENS) >= _MIN_SORTED_GROUPS
@@ -197,16 +202,29 @@ def qsa_gbsa_attention(
         q_input = torch.empty(query.shape, dtype=torch.int8, device=query.device)
         q_scale = torch.empty(query.shape[:2], dtype=torch.float32, device=query.device)
         prep_kwargs.update(c8_query=query, q_codes_out=q_input, q_scales_out=q_scale)
-    sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
-        compact_indices,
-        logical_positions,
-        seq_lens,
-        token_to_req,
-        block_table,
-        num_kv_heads,
-        query_start_loc,
-        **prep_kwargs,
-    )
+    if is_int8 and raw_qli_groups is not None:
+        sparse_idx, sparse_count, kv_lengths, cu_q, page_table = pack_and_prepare_qsa_gbsa_inputs(
+            raw_qli_groups,
+            compact_indices,
+            logical_positions,
+            seq_lens,
+            token_to_req,
+            block_table,
+            num_kv_heads,
+            query_start_loc,
+            **prep_kwargs,
+        )
+    else:
+        sparse_idx, sparse_count, kv_lengths, cu_q, page_table = prepare_qsa_gbsa_inputs(
+            compact_indices,
+            logical_positions,
+            seq_lens,
+            token_to_req,
+            block_table,
+            num_kv_heads,
+            query_start_loc,
+            **prep_kwargs,
+        )
     if fused_used_q is not None:
         used_q = fused_used_q
     # FULL graph slots can reserve more queries than a padded request has KV.
@@ -229,7 +247,10 @@ def qsa_gbsa_attention(
         is_consistent_topk=False,
     )
     if is_int8:
-        if not fuse_c8_q:
+        if has_prequant_c8_q:
+            assert prequantized_c8_query is not None
+            q_input, q_scale = prequantized_c8_query
+        elif not fuse_c8_q:
             q_input, q_scale = quantize_qsa_query(query)
     else:
         q_input = query.contiguous()
@@ -314,6 +335,8 @@ def qsa_int8_c8_attention(
     attn_metadata: object = None,
     gate_out: torch.Tensor | None = None,
     full_output: torch.Tensor | None = None,
+    prequantized_c8_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+    raw_qli_groups: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Resolve prepared/draft query boundaries and execute A2/A3 INT8 GBSA (`quant_mode=7`)."""
     if attn_metadata is not None and getattr(attn_metadata, "qsa_idle_eager", False):
@@ -385,6 +408,8 @@ def qsa_int8_c8_attention(
         has_visible=has_vis,
         gate_out=gate_out,
         full_output=full_output,
+        prequantized_c8_query=prequantized_c8_query,
+        raw_qli_groups=raw_qli_groups,
     )
 
 
