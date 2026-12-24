@@ -69,8 +69,8 @@ def test_draft_constructor_shares_and_reserves_oproj_buffers(monkeypatch, contex
         assert set(model.context_kv_modules()) == expected
 
     assert model._rope_layers == [f"model.mtp.{i}.attn" for i in range(3)]
-    for i, layer in enumerate(model.layers.values()):
-        wrapper = layer.self_attn.dsa_attn
+    for i, draft_layer in enumerate(model.layers.values()):
+        wrapper = draft_layer.self_attn.dsa_attn
         impl = wrapper.dsa_attn.impl
         assert wrapper.rope_update_layer_names == (model._rope_layers if not context_only and i == 0 else None)
         assert wrapper.dsa_attn.uses_dspark_rope == (not context_only)
