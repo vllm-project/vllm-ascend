@@ -33,7 +33,7 @@ test_cases:
       - --max-model-len
       - "20480"
       - --max-num-seqs
-      - "8"
+      - "32"
       - --max-num-batched-tokens
       - "4096"
       - --no-enable-prefix-caching
