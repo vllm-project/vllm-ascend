@@ -29,7 +29,7 @@ deployment:
       --max-model-len 4096 --max-num-batched-tokens 4096 --max-num-seqs 32
       --gpu-memory-utilization 0.93 --no-enable-prefix-caching --block-size 128
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[7,14,28,56,112,224]}'
-      --speculative-config '{"method":"dflash","model":"incoai/GLM-5.3-DFlash2","num_speculative_tokens":6,"draft_tensor_parallel_size":2,"enforce_eager":true,"kv_cache_dtype":"auto"}'
+      --speculative-config '{"method":"dflash","model":"/root/.cache/modelscope/hub/models/incoai/GLM-5___3-DFlash2","num_speculative_tokens":6,"draft_tensor_parallel_size":2,"enforce_eager":true,"kv_cache_dtype":"auto"}'
       --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":29300,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":8},"decode":{"dp_size":16,"tp_size":2}}}'
   - envs: *env_common
     server_cmd: >-
@@ -42,7 +42,7 @@ deployment:
       --max-model-len 4096 --max-num-batched-tokens 4096 --max-num-seqs 32
       --gpu-memory-utilization 0.93 --no-enable-prefix-caching --block-size 128
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[7,14,28,56,112,224]}'
-      --speculative-config '{"method":"dflash","model":"incoai/GLM-5.3-DFlash2","num_speculative_tokens":6,"draft_tensor_parallel_size":2,"enforce_eager":true,"kv_cache_dtype":"auto"}'
+      --speculative-config '{"method":"dflash","model":"/root/.cache/modelscope/hub/models/incoai/GLM-5___3-DFlash2","num_speculative_tokens":6,"draft_tensor_parallel_size":2,"enforce_eager":true,"kv_cache_dtype":"auto"}'
       --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":29300,"kv_connector_extra_config":{"prefill":{"dp_size":2,"tp_size":8},"decode":{"dp_size":16,"tp_size":2}}}'
 
 benchmarks:
