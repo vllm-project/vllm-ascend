@@ -1,0 +1,8 @@
+pr: 26793
+entries:
+  - category: performance
+    text: >-
+      Pipeline-parallel inference can overlap activation transfers with the
+      next forward pass by setting `pp_comm_overlap` to `true` in
+      `--additional-config` on all stages. This option defaults to off and
+      uses extra device memory for one outgoing batch per sending rank.

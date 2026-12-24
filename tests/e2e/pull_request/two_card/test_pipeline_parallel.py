@@ -32,7 +32,7 @@ MOE_MODELS = [
 
 TENSOR_PARALLELS = [1]
 PIPELINE_PARALLELS = [2]
-DIST_EXECUTOR_BACKEND = ["mp", "ray"]
+PP_CASES = [("mp", False), ("ray", False), ("mp", True)]
 
 prompts = [
     "Hello, my name is",
@@ -97,14 +97,17 @@ GOLDEN = [
 @pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("tp_size", TENSOR_PARALLELS)
 @pytest.mark.parametrize("pp_size", PIPELINE_PARALLELS)
-@pytest.mark.parametrize("distributed_executor_backend", DIST_EXECUTOR_BACKEND)
+@pytest.mark.parametrize("distributed_executor_backend,pp_comm_overlap", PP_CASES)
 @patch.dict(os.environ, {"OMP_NUM_THREADS": "1"})
 @wait_until_npu_memory_free(target_free_percentage=0.6)
-def test_models_pp2_tp2(model: str, tp_size: int, pp_size: int, distributed_executor_backend: str) -> None:
+def test_models_pp2_tp2(
+    model: str, tp_size: int, pp_size: int, distributed_executor_backend: str, pp_comm_overlap: bool
+) -> None:
     with VllmRunner(
         model,
         tensor_parallel_size=tp_size,
         pipeline_parallel_size=pp_size,
+        additional_config={"pp_comm_overlap": True} if pp_comm_overlap else {},
         compilation_config={
             "cudagraph_capture_sizes": [1, 2, 4],
         },
