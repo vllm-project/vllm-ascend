@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Ascend TextGatedResidual integration for Qwen4Exp HyperConnections.
+"""Ascend TextGatedResidual and A3 CV-fusion integration for Qwen4Exp HyperConnections.
 
-Keep checkpoint names and layouts inherited from upstream. The matching CANN
-package provides the stock path. The A3 candidate uses private prepacked NZ
-weights, and both Ascend paths produce final injection weights.
+Keep checkpoint names and layouts inherited from upstream (supporting both native
+BF16 checkpoints and quantized W4A8/W8A8/C8 checkpoints). On Ascend A3, the deep
+Cube-Vector (CV) fusion and tapered multi-stream pipeline runs directly on native
+BF16 HyperConnection weights without requiring the optional ``cann_ops_transformer``
+extension; other Ascend devices use the decomposed NZ / stock TextGatedResidual path.
 """
 
+import os
 from functools import lru_cache
 
 import torch
@@ -31,6 +34,13 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_gate_mix,
     hc_silu,
+)
+from vllm_ascend.ops.triton.qwen4_exp.hc_cv_fusion import (
+    CANN_EXT_AVAILABLE,
+    bind_up_derived_data_ptr_safe,
+    hc_cv_op,
+    interleave_up_weight,
+    prewarm_hc_cv_arenas,
 )
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
@@ -64,6 +74,12 @@ _HC_SEGMENTED_NORM_MIN_ROWS = 80
 @lru_cache(maxsize=1)
 def _textgr_decomposed_nz_supported() -> bool:
     return get_ascend_device_type() in {AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5}
+
+
+def _hc_cv_fusion_supported() -> bool:
+    if os.environ.get("VLLM_ASCEND_QWEN4_HC_CV_FUSION", "1") == "0":
+        return False
+    return CANN_EXT_AVAILABLE and get_ascend_device_type() == AscendDeviceType.A3
 
 
 def _hc_decomposed_scope_active() -> bool:
@@ -104,7 +120,7 @@ def _textgr_decomposed_mix(
 
 
 class AscendTextGatedResidual(GatedResidual):
-    """Preserve the upstream checkpoint and prepare both Ascend weight layouts."""
+    """Preserve the upstream checkpoint and prepare Ascend HC weight layouts."""
 
     _textgr_gamma: torch.Tensor | None
     _textgr_down: torch.Tensor | None
@@ -112,27 +128,50 @@ class AscendTextGatedResidual(GatedResidual):
     _textgr_gate: torch.Tensor | None
     _textgr_nz_down: torch.Tensor | None
     _textgr_nz_up: torch.Tensor | None
+    _hc_cv_gamma: torch.Tensor | None
+    _hc_cv_scale: torch.Tensor | None
+    _hc_cv_down_nd: torch.Tensor | None
+    _hc_cv_dt_nz: torch.Tensor | None
+    _hc_cv_up_nd: torch.Tensor | None
+    _hc_cv_ut_nd: torch.Tensor | None
+    _hc_cv_ut_nz: torch.Tensor | None
+    _hc_cv_u_int32: torch.Tensor | None
+    _hc_cv_u_int128: torch.Tensor | None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._textgr_enabled = bool(getattr(self.config, "hc_per_branch_norm", True))
+        per_branch_norm = bool(getattr(self.config, "hc_per_branch_norm", True))
+        self._textgr_enabled = per_branch_norm
+        self._hc_cv_enabled = per_branch_norm
         # Derived FP32 norm affine kept as a plain attribute so level-2 sleep
         # skips redundant buffer backups while refill_derived preserves its
         # ACLGraph address across weight reloads.
         self._textgr_gamma = None
-        # Must be set before Linear post-load processing; the vendor ABI
-        # consumes ND weights, not linear-layer NZ storage.
-        if self._textgr_enabled:
+        # Must be set before Linear post-load processing; both the vendor ABI
+        # and A3 CV-fusion consume ND BF16 weights rather than Linear-layer NZ storage.
+        if per_branch_norm:
             down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
             down.skip_weight_nz_conversion = True
             self.input_mix_weight_up.skip_weight_nz_conversion = True
         # Weight views and derived layouts must not be backed up as buffers
-        # during level-2 sleep; prepare_textgr_weights refreshes them on reload.
+        # during level-2 sleep; prepare_*_weights refreshes them on reload.
         self._textgr_down = None
         self._textgr_up = None
         self._textgr_gate = None
         self._textgr_nz_down = None
         self._textgr_nz_up = None
+        self._clear_hc_cv_weights()
+
+    def _clear_hc_cv_weights(self) -> None:
+        self._hc_cv_gamma = None
+        self._hc_cv_scale = None
+        self._hc_cv_down_nd = None
+        self._hc_cv_dt_nz = None
+        self._hc_cv_up_nd = None
+        self._hc_cv_ut_nd = None
+        self._hc_cv_ut_nz = None
+        self._hc_cv_u_int32 = None
+        self._hc_cv_u_int128 = None
 
     def prepare_textgr_weights(self) -> None:
         """Prepare immutable inference views after normal checkpoint loading."""
@@ -151,7 +190,7 @@ class AscendTextGatedResidual(GatedResidual):
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
             self._textgr_enabled = False
             logger.warning_once(
-                "CANN TextGatedResidual is unavailable; falling back to the upstream HC implementation: %s",
+                "CANN TextGatedResidual is unavailable; falling back to Ascend Triton/upstream HC path: %s",
                 exc,
             )
             return
@@ -172,8 +211,92 @@ class AscendTextGatedResidual(GatedResidual):
             return self.input_mix_weight_down_block_inject.weight.detach()
         return self.input_mix_weight_down.weight.detach()
 
+    def prepare_hc_cv_weights(self) -> bool:
+        """Prepare A3 CV-fusion weights directly from native BF16 / quantized model HC parameters.
+
+        Decoupled from ``cann_ops_transformer`` so both native BF16 checkpoints
+        (``quant_config=None``) and quantized checkpoints take the A3 CV-fusion
+        fast path regardless of whether the optional vendor extension is installed.
+        """
+        if not getattr(self, "_hc_cv_enabled", False) or not _hc_cv_fusion_supported():
+            self._clear_hc_cv_weights()
+            return False
+
+        raw_norm = self.hc_norm.weight.detach()
+        raw_down = self._merged_textgr_down()
+        raw_up = self.input_mix_weight_up.weight.detach()
+        expected_down_rows = 260 if self.use_combine else 256
+        if (
+            self.hc_count != 4
+            or self.hyper_hidden_size != 8192
+            or getattr(self.config, "hc_lowrank", 0) != 256
+            or abs(float(getattr(self.config, "rms_norm_eps", 1e-6)) - 1e-6) > 1e-9
+            or raw_norm.device.type != "npu"
+            or raw_norm.dtype not in (torch.bfloat16, torch.float32)
+            or raw_down.device != raw_norm.device
+            or raw_up.device != raw_norm.device
+            or raw_down.dtype != torch.bfloat16
+            or raw_up.dtype != torch.bfloat16
+            or tuple(raw_down.shape) != (expected_down_rows, 8192)
+            or tuple(raw_up.shape) != (8192, 256)
+        ):
+            self._clear_hc_cv_weights()
+            return False
+
+        gamma = raw_norm.to(dtype=torch.float32, copy=True).reshape(-1).contiguous()
+        if gamma.numel() == 2048:
+            scale = (1.0 + gamma).repeat(4).contiguous()
+        elif gamma.numel() == 8192:
+            scale = (1.0 + gamma).contiguous()
+        else:
+            self._clear_hc_cv_weights()
+            return False
+
+        import torch_npu
+
+        try:
+            down_nd = F.pad(raw_down, (0, 0, 0, 288 - raw_down.shape[0])).clone().contiguous()
+            dt_full_nz = torch_npu.npu_format_cast(down_nd.clone(), ACL_FORMAT_FRACTAL_NZ)
+            up_nd = raw_up.clone().contiguous()
+            ut_nz = torch_npu.npu_format_cast(up_nd.t().contiguous().clone(), ACL_FORMAT_FRACTAL_NZ)
+            if any(torch_npu.get_npu_format(weight) != ACL_FORMAT_FRACTAL_NZ for weight in (dt_full_nz, ut_nz)):
+                self._clear_hc_cv_weights()
+                return False
+            dt_nz = dt_full_nz.t()
+            u_int32 = interleave_up_weight(up_nd, bn_c=64)
+            u_int128 = interleave_up_weight(up_nd, bn_c=128)
+        except RuntimeError as exc:
+            logger.warning_once("Qwen4 HC CV-fusion weight preparation failed, retaining stock path: %s", exc)
+            self._clear_hc_cv_weights()
+            return False
+
+        refill_derived(self, "_hc_cv_gamma", gamma)
+        refill_derived(self, "_hc_cv_scale", scale)
+        refill_derived(self, "_hc_cv_down_nd", down_nd)
+        refill_derived(self, "_hc_cv_dt_nz", dt_nz)
+        bind_up_derived_data_ptr_safe(self, refill_derived, up_nd, ut_nz)
+        refill_derived(self, "_hc_cv_u_int32", u_int32)
+        refill_derived(self, "_hc_cv_u_int128", u_int128)
+        return True
+
+    def _can_use_hc_cv(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            self._hc_cv_scale is not None
+            and self._hc_cv_gamma is not None
+            and self._hc_cv_down_nd is not None
+            and self._hc_cv_dt_nz is not None
+            and self._hc_cv_ut_nd is not None
+            and self._hc_cv_ut_nz is not None
+            and self._hc_cv_u_int32 is not None
+            and self._hc_cv_u_int128 is not None
+            and hidden_states.device == self._hc_cv_scale.device
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 8192
+        )
+
     def prepare_textgr_nz_weights(self) -> bool:
-        """Build an immutable BF16 NZ pair for the A3 decomposed backend."""
+        """Build an immutable BF16 NZ pair for the decomposed backend."""
         if not self._textgr_enabled or self._textgr_up is None:
             self._textgr_nz_down = self._textgr_nz_up = None
             return False
@@ -270,6 +393,21 @@ class AscendTextGatedResidual(GatedResidual):
         return hidden_states, mixed, injection
 
     def mix(self, hidden_states: torch.Tensor):
+        if self._can_use_hc_cv(hidden_states):
+            return hc_cv_op(
+                hidden_states,
+                None,
+                None,
+                self._hc_cv_scale,
+                self._hc_cv_down_nd,
+                self._hc_cv_dt_nz,
+                self._hc_cv_ut_nd,
+                self._hc_cv_ut_nz,
+                self._hc_cv_u_int32,
+                self._hc_cv_u_int128,
+                self.use_combine,
+                self._hc_cv_gamma,
+            )
         if not getattr(self, "_textgr_enabled", True):
             return super().mix(hidden_states)
 
@@ -302,6 +440,21 @@ class AscendTextGatedResidual(GatedResidual):
         return hidden_states, mixed.squeeze(0), injection
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
+        if self._can_use_hc_cv(hidden_states) and prev_block_output is not None and prev_injection is not None:
+            return hc_cv_op(
+                hidden_states,
+                prev_block_output,
+                prev_injection,
+                self._hc_cv_scale,
+                self._hc_cv_down_nd,
+                self._hc_cv_dt_nz,
+                self._hc_cv_ut_nd,
+                self._hc_cv_ut_nz,
+                self._hc_cv_u_int32,
+                self._hc_cv_u_int128,
+                self.use_combine,
+                self._hc_cv_gamma,
+            )
         if not getattr(self, "_textgr_enabled", True):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         # Fused norm consumes a full row of block output for every residual row.
@@ -325,6 +478,8 @@ class AscendTextGatedResidual(GatedResidual):
         return self.mix(hidden_states)
 
     def combine(self, hidden_states, block_output, injection):
+        if getattr(self, "_hc_cv_enabled", False) and hidden_states.device.type == "npu":
+            return combine_final(hidden_states, block_output, injection, self.hc_count)
         if not getattr(self, "_textgr_enabled", True):
             return super().combine(hidden_states, block_output, injection)
         return combine_final(hidden_states, block_output, injection, self.hc_count)
@@ -333,14 +488,25 @@ class AscendTextGatedResidual(GatedResidual):
 def prepare_model_textgr_weights(model: torch.nn.Module) -> None:
     nz_bytes = 0
     nz_modules = 0
+    cv_modules = 0
+    first_cv_scale: torch.Tensor | None = None
     for module in model.modules():
         if isinstance(module, AscendTextGatedResidual):
             module.prepare_textgr_weights()
+            if module.prepare_hc_cv_weights():
+                cv_modules += 1
+                if first_cv_scale is None:
+                    first_cv_scale = module._hc_cv_scale
+                continue
             if module.prepare_textgr_nz_weights():
                 nz_down, nz_up = module._textgr_nz_down, module._textgr_nz_up
                 if nz_down is None or nz_up is None:
                     raise RuntimeError("TextGR NZ preparation succeeded without both weights")
                 nz_modules += 1
                 nz_bytes += sum(weight.untyped_storage().nbytes() for weight in (nz_down, nz_up))
+    if first_cv_scale is not None:
+        prewarm_hc_cv_arenas(first_cv_scale)
+    if cv_modules:
+        logger.info("Prepared Qwen4 HC CV-fusion weights for %d modules", cv_modules)
     if nz_modules:
         logger.info("Prepared TextGR FRACTAL_NZ copies for %d modules (%d bytes)", nz_modules, nz_bytes)
