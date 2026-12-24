@@ -17,7 +17,7 @@
 
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch_npu
@@ -47,7 +47,8 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec, is_dense_kv_spec
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -84,6 +85,22 @@ def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
+
+    @classmethod
+    def get_dense_kv_cache_layout(
+        cls, spec: AttentionSpec, layout: KVCacheLayout, *, shared: bool = False
+    ) -> Literal["planes", "page"] | None:
+        """Describe how the kernel reads K/V within the span assigned by Core."""
+        if cls is not AscendAttentionBackend or not is_dense_kv_spec(spec):
+            return None
+        if shared:
+            if spec.dtype not in (torch.float16, torch.bfloat16) or spec.head_size != spec.head_size_v:
+                return None
+        elif not isinstance(spec, SlidingWindowSpec) and not getattr(spec, "contiguous_cache_components", False):
+            return "page"
+        elif layout is not KVCacheLayout.LBNHC:
+            return None
+        return "planes" if spec.page_size_bytes == spec.real_page_size_bytes else None
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so GQA (and its
     # fa_v1.AscendFlashAttentionBackend subclass) stays compatible with

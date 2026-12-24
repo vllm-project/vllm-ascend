@@ -15,6 +15,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.kv_cache_utils import allocate_cache, cache_groups
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -87,7 +88,9 @@ def _native_groups(cache_config):
     ],
 )
 def test_partial_model_configs_keep_existing_path(config):
-    assert not can_share_full_and_sliding_kv_cache(config, _specs(_cache_config()).values())
+    assert not can_share_full_and_sliding_kv_cache(
+        config, ((spec, AscendAttentionBackend) for spec in _specs(_cache_config()).values())
+    )
 
 
 @pytest.mark.parametrize("sliding_groups", [4, 5])
@@ -101,17 +104,22 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, i
     config = _config()
     config.model_config.hf_text_config.model_type = model_type
     cache = _cache_config(sliding_groups)
-    profile = get_hardware_profile(AscendDeviceType._310P if is_310p else AscendDeviceType.A3)
-    monkeypatch.setattr(builder_module, "get_current_hardware_profile", lambda: profile)
-    builder = builder_module.AscendKVCacheConfigBuilder()
-    groups = _native_groups(cache)
-    per_group_bytes = sum(spec.page_size_bytes for spec in _specs(cache).values()) // (sliding_groups + 1)
-    shares_pool = not is_310p and model_type in ("step3p5", "step3p7", "gemma4_text")
-    expected = None if shares_pool else per_group_bytes * (sliding_groups + 1)
-    assert builder._get_pool_bytes_per_block(config, groups) == expected
-    if not is_310p and model_type == "gemma4_text":
-        config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnector")
-        assert builder._get_pool_bytes_per_block(config, groups) == per_group_bytes * (sliding_groups + 1)
+    config.compilation_config = SimpleNamespace()
+    owners = dict.fromkeys(_specs(cache), SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend))
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: owners)
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.vllm_config = config
+    worker.model_config = config.model_config
+    worker.get_kv_cache_spec = lambda: _specs(cache)
+    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
+    worker.model_runner = SimpleNamespace(
+        supports_standardized_shared_kv_backing=supports_shared, use_sparse=False, use_compress=False
+    )
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
+    # Divisible by both five and six; the unsupported runner must retain scaling.
+    available = 60 * cache.kv_cache_tensors[0].size
+    expected = available if supports_shared else available // (sliding_groups + 1)
+    assert worker._scale_kv_cache_memory_for_multi_group(available) == expected
 
 
 def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
@@ -146,7 +154,7 @@ def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
         supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False
     )
     available = cache.kv_cache_tensors[0].size
-    layout = config.cache_config.get_resolved_kv_cache_layout()
+    layout = KVCacheLayout.LBNHC
     attn_groups = cache_groups(cache, owners)
     assert worker._scale_kv_cache_memory_for_multi_group(available) == available
     assert cache_storage._can_use_unified_kv_cache(config, cache, layout, attn_groups)
@@ -172,6 +180,9 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     config = _config()
     config.model_config.hf_text_config.model_type = model_type
     cache = _cache_config(sliding_groups)
+    config.compilation_config = SimpleNamespace()
+    owners = dict.fromkeys(_specs(cache), SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend))
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: owners)
     # Use the same physical headroom for all three sources, divisible by six.
     available = 60 * cache.kv_cache_tensors[0].size
     config.cache_config.kv_cache_memory_bytes = available if budget_source == "explicit" else None
@@ -208,9 +219,10 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
 
     result = worker.determine_available_memory()
 
-    assert result == available
-    assert worker.available_kv_cache_memory_bytes == available
-    worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(available)
+    expected = available
+    assert result == expected
+    assert worker.available_kv_cache_memory_bytes == expected
+    worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
     worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=False)
     assert memory_profiling.call_count == (budget_source == "profiled")
 
@@ -223,9 +235,8 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
 
 def _allocate_shared(monkeypatch, cache, allocate, kernel_block_size=2):
     config = _config()
-    backend = SimpleNamespace(
-        get_kv_cache_shape=lambda blocks, block_size, heads, head_size: (2, blocks, block_size, heads, head_size)
-    )
+    config.model_config.hf_text_config.model_type = "unregistered_dense_model"
+    backend = AscendAttentionBackend
     owners = {
         name: SimpleNamespace(get_attn_backend=lambda: backend) for g in cache.kv_cache_groups for name in g.layer_names
     }
@@ -319,13 +330,15 @@ def test_group_descriptors_with_multiple_layers(monkeypatch):
         "padding",
         "quantized",
         "unequal_kv",
-        "other_model",
+        "unsupported_backend",
+        "unequal_pages",
         "custom_cache_dtype",
     ],
 )
 def test_unsupported_layouts_keep_private_allocation(unsupported):
     config = _config()
     specs = list(_specs(_cache_config()).values())
+    backend = AscendAttentionBackend
     if unsupported == "empty":
         specs = []
     elif unsupported == "full_only":
@@ -341,13 +354,18 @@ def test_unsupported_layouts_keep_private_allocation(unsupported):
         specs = [replace(spec, page_size_padded=spec.page_size_bytes * 2) for spec in specs]
     elif unsupported == "quantized":
         specs = [replace(spec, kv_quant_mode=KVQuantMode.FP8_PER_TENSOR) for spec in specs]
-    elif unsupported == "other_model":
-        config.model_config.hf_text_config.model_type = "other_full_sliding_model"
+    elif unsupported == "unsupported_backend":
+        assert not can_share_full_and_sliding_kv_cache(
+            config, [(spec, backend) for spec in specs[:-1]] + [(specs[-1], object)]
+        )
+        return
+    elif unsupported == "unequal_pages":
+        specs[0] = replace(specs[0], block_size=specs[0].block_size * 2)
     elif unsupported == "custom_cache_dtype":
         config.cache_config.cache_dtype = "mxfp8"
     else:
         specs[0] = replace(specs[0], head_size_v=4)
-    assert not can_share_full_and_sliding_kv_cache(config, specs)
+    assert not can_share_full_and_sliding_kv_cache(config, ((spec, backend) for spec in specs))
 
 
 @pytest.mark.parametrize("invalid", ["size", "layer_stride", "block_stride", "zero"])

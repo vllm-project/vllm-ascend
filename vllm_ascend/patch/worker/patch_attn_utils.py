@@ -18,6 +18,7 @@ from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2.kv_cache import (
     _ascend_cache_view,
+    _cache_owners,
     _runtime_cache_groups,
     can_share_full_and_sliding_kv_cache,
 )
@@ -112,9 +113,8 @@ def bind_kv_caches(
     hisparse = vllm_config.attention_config.hisparse_config is not None
     if not hisparse and attn_groups:
         layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-        shared_planes = can_share_full_and_sliding_kv_cache(
-            vllm_config, (spec for group in kv_cache_config.kv_cache_groups for spec in group.kv_cache_specs.values())
-        )
+        attn_groups = tuple(attn_groups)
+        shared_planes = can_share_full_and_sliding_kv_cache(vllm_config, _cache_owners(kv_cache_config, attn_groups))
         sizes = getattr(kv_caches, "kernel_block_sizes", None)
         if sizes is None:  # v0.35 returns a plain dictionary.
             sizes = [group.block_size for group in kv_cache_config.kv_cache_groups]
