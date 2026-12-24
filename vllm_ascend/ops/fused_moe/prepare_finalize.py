@@ -285,8 +285,15 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         ):
             return mc2_mask
 
+        # Device ops are recorded but not executed while the current NPU stream
+        # is capturing, so the mask built below holds an uninitialized value.
+        # Include the capture flag in the cache key: a mask computed during a
+        # host-only capture (e.g. static-kernel dump) must not be reused by the
+        # eager forward that follows, while layers within the same capture (or
+        # the same eager forward) still share one mask.
+        capturing = torch.npu.is_current_stream_capturing()
         cache = forward_context.additional_kwargs.setdefault(_MC2_RUNNER_PADDING_MASK_KEY, {})
-        key = (dbo_current_ubatch_id(), self.replace_allreduce, mc2_mask.shape[0])
+        key = (capturing, dbo_current_ubatch_id(), self.replace_allreduce, mc2_mask.shape[0])
         if key in cache:
             return cache[key]
 
