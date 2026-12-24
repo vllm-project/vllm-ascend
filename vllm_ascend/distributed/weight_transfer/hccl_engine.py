@@ -7,7 +7,8 @@ the reload lifecycle and load planner with HCCL broadcasts and NPU streams.
 """
 
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from copy import copy
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -93,8 +94,9 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         from "left to the update", which is what legacy trainers rely on.
         """
         self.shutdown()
-        # Only the wire parameters are needed after parsing the checkpoint metadata.
-        self._init_info = replace(init_info, metadata=None)
+        # Keep the wire settings without retaining the raw manifest or mutating the caller's input.
+        self._init_info = copy(init_info)
+        self._init_info.metadata = None
         self.rank_offset = init_info.rank_offset
         # Preserve the parent's handshake attributes, resetting omitted values
         # on re-init. _wire_params still supports legacy per-update overrides.
