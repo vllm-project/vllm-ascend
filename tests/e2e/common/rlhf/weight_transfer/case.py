@@ -22,6 +22,7 @@ from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
     expand_minimax_m3_params,
     glm53_flash_checkpoint_name,
     kimi_k3_parameter_shapes,
+    language_model_checkpoint_name,
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
@@ -433,6 +434,48 @@ KIMI_K3_CASE = WeightUpdateModelCase(
 )
 
 
+_KIMI_K31_MODEL = "moonshotai/Kimi-K3.1-Pro"
+_KIMI_K31_INDEX_TOPK = 512
+KIMI_K31_CASE = replace(
+    KIMI_K3_CASE,
+    id="kimi-k3.1-pro-kda-dsa",
+    model=_KIMI_K31_MODEL,
+    checkpoint_name_map=language_model_checkpoint_name,
+    hf_overrides={
+        "quantization_config": None,
+        # Both configs copy index_topk from dsa_config before HF overrides are applied.
+        "index_topk": _KIMI_K31_INDEX_TOPK,
+        "text_config": {
+            **KIMI_K3_CASE.hf_overrides["text_config"],
+            "index_topk": _KIMI_K31_INDEX_TOPK,
+            "dsa_config": {
+                "dsa_layers": [4],
+                "index_topk": _KIMI_K31_INDEX_TOPK,
+                "index_head_dim": 128,
+                "index_num_heads": 32,
+                "index_rope_dim": 0,
+                "index_k_norm_type": "layernorm",
+                "index_topk_freq": 1,
+                "index_skip_topk_offset": 1,
+            },
+        },
+    },
+    # Exercise DSA selection with 64 more tokens than the indexer can keep.
+    prompts=(*KIMI_K3_CASE.prompts, tuple(range(1000, 1000 + _KIMI_K31_INDEX_TOPK + 64))),
+    extra_server_args=(
+        *KIMI_K3_CASE.extra_server_args,
+        "--language-model-only",
+        # Load the custom config from the model repo for both servers.
+        "--hf-config-path",
+        _KIMI_K31_MODEL,
+        "--max-num-seqs",
+        "1",
+        "--kv-cache-memory-bytes",
+        str(256 * 2**20),
+    ),
+)
+
+
 # Bound KV allocation to leave room for the sparse-attention graph workspace.
 MINIMAX_M3_KV_CACHE_BYTES = 128 * 2**20
 
@@ -518,6 +561,7 @@ MODEL_CASES = (
     *DEEPSEEK_V41_CASES,
     GLM51_CASE,
     KIMI_K3_CASE,
+    KIMI_K31_CASE,
     MINIMAX_M3_CASE,
     MINIMAX_M31_FLASH_CASE,
 )

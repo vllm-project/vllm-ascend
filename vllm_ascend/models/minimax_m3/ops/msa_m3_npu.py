@@ -262,6 +262,16 @@ def _sort_valid_gbsa_prefix(
     return torch.where(ordered == sentinel, -1, ordered).to(dtype=torch.int32).contiguous()
 
 
+def _supports_gbsa_metadata_reuse(q_dtype: torch.dtype, kv_dtype: torch.dtype) -> bool:
+    if q_dtype != kv_dtype:
+        return kv_dtype == torch.uint8 and q_dtype == torch.float8_e4m3fn
+    if kv_dtype == torch.int8:
+        return get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
+    if kv_dtype == torch.float8_e4m3fn:
+        return get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+    return kv_dtype in (torch.uint8, torch.bfloat16)
+
+
 @torch.no_grad()
 def _run_generic_block_sparse_attention(
     q: torch.Tensor,
@@ -339,27 +349,13 @@ def _run_generic_block_sparse_attention(
     block_shape = [1, block_size]
     from cann_ops_transformer.ops import generic_block_sparse_attention
 
-    # Only model paths with layer-independent counts opt in: uniform decode
-    # and native FP8 prefill with fused IndexScore. Each cache belongs to one
-    # batch with fixed sequence lengths and query offsets.
+    # Fused C8 IndexScore provides layer-independent counts even for ragged prefill.
     reuse_metadata = (
         gbsa_metadata_cache is not None
-        and (
-            key.dtype == torch.uint8
-            or torch.bfloat16 == key.dtype
-            or (
-                torch.float8_e4m3fn == key.dtype
-                and get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
-            )
-            or (
-                torch.int8 == key.dtype
-                and get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
-            )
-        )
-        and (q.dtype == key.dtype or (key.dtype == torch.uint8 and q.dtype == torch.float8_e4m3fn))
         and block_size == _MSA_INDEX_BLOCK_SIZE
         and max_query_len > 0
-        and q.shape[0] == seq_lens.numel() * max_query_len
+        and (q.shape[0] == seq_lens.numel() * max_query_len or (indices_are_sorted and key.dtype == torch.int8))
+        and _supports_gbsa_metadata_reuse(q.dtype, key.dtype)
     )
     cache = gbsa_metadata_cache if reuse_metadata else None
     cache_key = (

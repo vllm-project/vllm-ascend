@@ -489,8 +489,7 @@ class Qwen38WeightSource(FixedRandomWeightSource):
 # then the public mirror, then huggingface.co.
 _DSV41_HEADER_CACHE = Path(os.environ.get("DSV41_HEADER_CACHE", "/tmp/dsv41_safetensors_headers"))
 _DSV41_HF_REPO = os.environ.get("DSV41_HF_REPO", "deepseek-ai/DeepSeek-V4.1-Flash")
-# The layout comes from the V4.1 export the cluster already synced, resolved the way
-# `kv_pool/test_deepseek_v41_flash_kv_pool_ab_a2.py` resolves its model: a local
+# The layout comes from the V4.1 export the cluster already synced: a local
 # directory (DSV41_HF_REPO pointing at one, or the shared export), else the released
 # ModelScope id (whose snapshot the runner caches offline), else the published repo.
 # The export is quantized; only its index and shard headers are read - the payload is

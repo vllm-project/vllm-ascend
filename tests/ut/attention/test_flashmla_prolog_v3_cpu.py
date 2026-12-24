@@ -67,6 +67,7 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
     attention_output[:, -1, :4] = torch.tensor([7.0, torch.nan, torch.inf, -torch.inf])
     flash = SimpleNamespace(
         slots=slots,
+        draft_window=None,
         current=object() if split else None,
         query=torch.empty(tokens, heads, 576),
         adapter=SimpleNamespace(attention=Mock(return_value=(attention_output, None))),
@@ -137,6 +138,7 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
         "_supports_prolog_v3_input_size",
         "_supports_strided_mla_projection",
         "supports_prolog_v3_writer",
+        "_is_token_fused_mla_cache",
         "_validate_mla_cache_layout",
         "_cache_requires_prolog_v3_writer",
         "_unpack_prolog_decode_q",
@@ -283,6 +285,7 @@ def test_prolog_writer_stages_interleaved_cache_and_preserves_guards(interleaved
     for name in (
         "_prolog_v3_writer_workspace",
         "_run_prolog_v3",
+        "_is_token_fused_mla_cache",
         "_validate_mla_cache_layout",
         "exec_context_kv_prolog_v3",
     ):
@@ -386,6 +389,7 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     history = torch.full((2, 128, 1, 576), -8.0).to(fp8)
     flash = SimpleNamespace(
         slots=torch.tensor([1, 128, -1]),
+        draft_window=None,
         query=torch.zeros(tokens, heads, 576).to(fp8),
         adapter=SimpleNamespace(attention=Mock(return_value=(torch.ones(heads, tokens, 512), None))),
         block_table=object(),
@@ -496,6 +500,7 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
         "_prolog_v3_writer_workspace",
         "_run_prolog_v3",
         "_validate_mla_cache_layout",
+        "_is_token_fused_mla_cache",
         "forward",
     ):
         setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))

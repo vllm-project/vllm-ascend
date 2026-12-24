@@ -761,9 +761,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         norm_scatter_out: torch.Tensor | None = None,
         norm_scatter_idx: torch.Tensor | None = None,
         norm_scatter_mask: torch.Tensor | None = None,
-    ):
+        *,
+        skip_spec: bool = False,
+    ) -> None:
         """
         Core attention computation (called by custom op).
+
+        ``skip_spec`` matches the upstream signature; the CUDA fused-MTP
+        caller that sets it is never selected on Ascend.
         """
         forward_context = get_forward_context()
         attn_metadata: AttentionMetadata = forward_context.attn_metadata

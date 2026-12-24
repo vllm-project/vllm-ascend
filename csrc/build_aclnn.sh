@@ -229,6 +229,20 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
+elif [[ "$SOC_VERSION" =~ ^ascend960 ]]; then
+    log "matched SOC branch: ascend960"
+
+    CUSTOM_OPS_ARRAY=(
+        "compressor_metadata"
+    )
+
+    SOC_ARG="${SOC_VERSION%%_*}"
+    SOC_ARG="${SOC_ARG,,}"
+    if [[ ! "$SOC_ARG" =~ ^ascend960(dt|pr)$ ]]; then
+        log "WARN: unrecognized ascend960 variant '${SOC_VERSION}', falling back to ascend960dt"
+        SOC_ARG="ascend960dt"
+    fi
+    CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
 else
     # others
     # currently, no custom aclnn ops for other series
