@@ -78,16 +78,14 @@ from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-e
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.attention.kv_cache_compat import (
+    KVCacheGroupSpec,
+    get_group_layer_layouts,
+)
+from vllm_ascend.attention.kv_cache_interface import get_shared_backing_layers
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
-from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
-from vllm_ascend.core.kv_cache_placement import (
-    KVPPPhysicalCachePlan,
-    apply_kvpp_kv_cache_plan,
-    create_kvpp_cache_allocation_plan,
-    register_kvpp_draft_layers,
-)
 from vllm_ascend.cpu_binding import bind_cpus
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -116,6 +114,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.quantization import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -128,6 +127,12 @@ from vllm_ascend.utils import (
     shared_expert_tp_enable,
     speculator_uses_target_hidden_states,
     vllm_version_is,
+)
+from vllm_ascend.worker.kv_cache_placement import (
+    KVPPPhysicalCachePlan,
+    apply_kvpp_kv_cache_plan,
+    create_kvpp_cache_allocation_plan,
+    register_kvpp_draft_layers,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
@@ -142,6 +147,20 @@ if TYPE_CHECKING:
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
 _NPU_SMI_TIMEOUT_SECONDS = timedelta(seconds=10).total_seconds()
+
+
+# Both supported versions resolve grouping through the platform's builder.
+def get_kv_cache_groups(
+    vllm_config: VllmConfig,
+    kv_cache_spec: dict[str, KVCacheSpec],
+) -> list[KVCacheGroupSpec]:
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+
+    builder = get_kv_cache_config_builder(vllm_config)
+    if isinstance(builder, AscendKVCacheConfigBuilder):
+        # Worker memory profiling groups local layers. Keep the global interleave.
+        return builder.get_kv_cache_groups(vllm_config, kv_cache_spec, resolve_dcp_interleave=False)
+    return builder.get_kv_cache_groups(vllm_config, kv_cache_spec)
 
 
 torch._dynamo.trace_rules.clear_lru_cache()  # noqa: E402
@@ -1298,7 +1317,7 @@ class NPUWorker(GPUWorker):
         """Return native declarations to Core after Ascend profiles the layouts."""
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
-        from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
+        from vllm_ascend.attention.kv_cache_compat import bridge_attention_layout
 
         configs = super().get_kv_cache_layer_configs()
         layouts = {name: config.spec for name, config in configs.items()}

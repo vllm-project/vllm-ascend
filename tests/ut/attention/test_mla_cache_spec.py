@@ -12,14 +12,14 @@ from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, KVQuantMode, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.kv_cache_utils import allocate_cache
+from tests.kv_cache_utils import allocate_cache, get_kv_cache_spec
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, LegacyMLAAttentionSpec
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2 import attn_utils
 
@@ -404,7 +404,7 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
         cache_config=SimpleNamespace(cache_dtype="auto"),
         attention_config=SimpleNamespace(indexer_kv_dtype="auto", hisparse_config=None),
     )
-    actual = attn_utils.get_kv_cache_spec(config)["main"]
+    actual = get_kv_cache_spec(config)["main"]
     assert calls == [source]
     assert actual.head_size == source.head_size + 1
     expected_alignment = alignment if alignment is not None else MultipleOf(128)

@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import can_batch, flush_swa_groups
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,

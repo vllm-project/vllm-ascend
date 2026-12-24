@@ -98,26 +98,6 @@ class CircularBufferSpec(kvi.AttentionSpec):
         return first
 
 
-@dataclass(frozen=True, kw_only=True)
-class CrossAttentionSpec(kvi.AttentionSpec):
-    pass
-
-
-@dataclass(frozen=True, kw_only=True)
-class ChunkedLocalAttentionSpec(kvi.AttentionSpec):
-    attention_chunk_size: int
-
-
-@dataclass(frozen=True, kw_only=True)
-class EncoderOnlyAttentionSpec(kvi.AttentionSpec):
-    pass
-
-
-@dataclass(frozen=True, kw_only=True)
-class RSWASpec(FullAttentionSpec):
-    rswa_window: int
-
-
 @dataclass(frozen=True)
 class UniformTypeKVCacheSpecs(kvi.KVCacheSpec):
     kv_cache_specs: dict[str, kvi.KVCacheSpec]
@@ -234,52 +214,23 @@ class KVCacheGroupSpec:
         )
 
 
-class KVCacheSpecRegistry:
-    """Keep registrations local to Ascend's legacy spec consumers."""
-
-    _managers: dict[type, type] = {}
-    _uniform_types: dict[type, type] = {}
-
-    @classmethod
-    def register(cls, kvcache_spec_cls, manager_class, uniform_type_base_spec=None):
-        cls._managers[kvcache_spec_cls] = manager_class
-        cls._uniform_types[kvcache_spec_cls] = uniform_type_base_spec or kvcache_spec_cls
-
-    @classmethod
-    def get_manager_class(cls, spec):
-        for base in type(spec).__mro__:
-            if base in cls._managers:
-                return cls._managers[base]
-        return None
-
-    @classmethod
-    def get_uniform_type_base_spec(cls, spec):
-        for base in type(spec).__mro__:
-            if base in cls._uniform_types:
-                return cls._uniform_types[base]
-        return None
-
-
 def legacy_manager_config(spec: kvi.KVCacheSpec) -> kvi.ManagerConfig:
     """Resolve a legacy declaration through the main cache managers."""
     from vllm.v1.core.single_type_kv_cache_manager import (
-        ChunkedLocalAttentionManager,
         CircularBufferManager,
-        CrossAttentionManager,
         FullAttentionManager,
         MambaManager,
-        RSWAManager,
         SlidingWindowManager,
     )
 
-    from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec, AscendIndexerKPoolTailSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendCircularBufferSpec, AscendIndexerKPoolTailSpec
 
     if isinstance(spec, AscendIndexerKPoolTailSpec):
         from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
         return KpoolTailManager.config()
     if isinstance(spec, AscendCircularBufferSpec):
-        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+        from vllm_ascend.models.deepseek_v41.cache_config import AscendCircularBufferManager
 
         return AscendCircularBufferManager.config()
     if isinstance(spec, CircularBufferSpec):
@@ -290,12 +241,6 @@ def legacy_manager_config(spec: kvi.KVCacheSpec) -> kvi.ManagerConfig:
             extra_retained_tokens=spec.extra_retained_tokens,
             bounded_replay=spec.bounded_replay,
         )
-    if isinstance(spec, ChunkedLocalAttentionSpec):
-        return ChunkedLocalAttentionManager.config(attention_chunk_size=spec.attention_chunk_size)
-    if isinstance(spec, RSWASpec):
-        return RSWAManager.config(rswa_window=spec.rswa_window)
-    if isinstance(spec, CrossAttentionSpec):
-        return CrossAttentionManager.config()
     if isinstance(spec, LegacyMambaSpec):
         return MambaManager.config(
             enable_prefix_caching=spec.mamba_cache_mode == "align",
@@ -305,7 +250,7 @@ def legacy_manager_config(spec: kvi.KVCacheSpec) -> kvi.ManagerConfig:
         )
     if isinstance(spec, kvi.MambaSpec):
         return MambaManager.config()
-    if isinstance(spec, kvi.AttentionSpec) and not isinstance(spec, EncoderOnlyAttentionSpec):
+    if isinstance(spec, kvi.AttentionSpec):
         return FullAttentionManager.config()
     raise TypeError(f"Unsupported legacy KV cache spec: {type(spec).__name__}")
 
@@ -367,33 +312,6 @@ def bridge_attention_layout(
     return spec
 
 
-def register_all_kvcache_specs(vllm_config) -> None:
-    """Seed the Ascend registry used by remaining spec-based consumers."""
-
-    from vllm.v1.core.single_type_kv_cache_manager import (
-        ChunkedLocalAttentionManager,
-        CircularBufferManager,
-        CrossAttentionManager,
-        FullAttentionManager,
-        MambaManager,
-        RSWAManager,
-        SlidingWindowManager,
-    )
-
-    for spec, manager in (
-        (FullAttentionSpec, FullAttentionManager),
-        (kvi.MLAAttentionSpec, FullAttentionManager),
-        (kvi.MambaSpec, MambaManager),
-        (SlidingWindowSpec, SlidingWindowManager),
-        (SlidingWindowMLASpec, SlidingWindowManager),
-        (CircularBufferSpec, CircularBufferManager),
-        (RSWASpec, RSWAManager),
-        (ChunkedLocalAttentionSpec, ChunkedLocalAttentionManager),
-        (CrossAttentionSpec, CrossAttentionManager),
-    ):
-        KVCacheSpecRegistry.register(spec, manager)
-
-
 def create_legacy_cache_groups(
     specs: dict[str, kvi.KVCacheSpec],
     grouped_layer_names: list[list[str]],
@@ -407,7 +325,7 @@ def create_legacy_cache_groups(
 
 
 def _merge_legacy_layouts(layouts: list[kvi.KVCacheSpec]) -> kvi.KVCacheSpec:
-    from vllm_ascend.core.kv_cache_interface import (
+    from vllm_ascend.attention.kv_cache_interface import (
         AscendIndexerKPoolTailSpec,
         AscendMLAAttentionSpec,
         AscendSFAIndexerCacheSpec,

@@ -9,8 +9,13 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec, KVCacheTensor, MambaSpec, ManagerConfig
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, LegacyMambaSpec, SlidingWindowSpec
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_compat import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    LegacyMambaSpec,
+    SlidingWindowSpec,
+)
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendSFAIndexerCacheSpec,
 )

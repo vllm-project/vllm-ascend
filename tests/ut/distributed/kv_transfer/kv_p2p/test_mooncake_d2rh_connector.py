@@ -30,7 +30,7 @@ if "mooncake.engine" not in sys.modules:
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager  # noqa: E402
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup  # noqa: E402
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector as d2rh  # noqa: E402
 
 

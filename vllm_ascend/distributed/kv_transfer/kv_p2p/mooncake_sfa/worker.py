@@ -15,8 +15,8 @@ from vllm.logger import logger
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, SlidingWindowMLASpec, SlidingWindowSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePPTransferMetadata,
     MooncakeTransferMetadata,

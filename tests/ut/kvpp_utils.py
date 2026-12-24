@@ -18,12 +18,9 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.core.kv_cache_placement import (
-    apply_kvpp_kv_cache_plan,
-    create_kvpp_cache_allocation_plan,
-    register_kvpp_draft_layers,
-)
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.worker.kv_cache_placement import register_kvpp_draft_layers
 
 
 def layer_name(index):
@@ -116,7 +113,7 @@ def make_layer_cache_configs(specs, draft_names=(), manager_config=None):
             name: KVCacheLayerConfig(manager_config, spec, is_draft=name in draft_names) for name, spec in specs.items()
         }
 
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+    from vllm_ascend.attention.kv_cache_compat import legacy_manager_config
 
     return {
         name: KVCacheLayerConfig(

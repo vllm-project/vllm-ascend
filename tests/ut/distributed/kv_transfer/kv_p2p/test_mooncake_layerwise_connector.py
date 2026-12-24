@@ -50,7 +50,7 @@ for _m in _to_remove:
     _saved_modules[_m] = sys.modules.pop(_m)
 
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (  # noqa: E402
     KVCacheRecvingLayerThread,
     KVCacheSendingLayerThread,

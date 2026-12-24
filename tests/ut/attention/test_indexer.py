@@ -14,6 +14,7 @@ from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.ops import pcp
 from vllm.v1.kv_cache_interface import SparseCacheRole
 
+from tests.kv_cache_utils import get_kv_cache_spec
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
@@ -23,9 +24,9 @@ from vllm_ascend.attention.indexer import (
     QLIMetadataBuffers,
     QLIMetadataConfig,
 )
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor
 
 _KERNEL_BLOCK_SIZE = 128
@@ -990,7 +991,7 @@ def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
         impl.skip_topk = skip_topk
         enabled = not skip_topk or mtp
         assert owner.cache_enabled is enabled
-        specs = attn_utils.get_kv_cache_spec(config)
+        specs = get_kv_cache_spec(config)
         assert ("cache_owner" in specs) is enabled
         if enabled:
             assert specs["cache_owner"] == replace(spec, block_stride_alignment=MultipleOf(_KERNEL_BLOCK_SIZE))

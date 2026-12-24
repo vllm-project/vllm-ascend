@@ -14,16 +14,15 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
-from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     SlidingWindowSpec,
-    register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     requires_padded_page_layout,
 )
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
@@ -115,8 +114,6 @@ def _make_layers():
 
 
 def _make_plan(num_blocks=3, main_head_size=4, model_type: str | None = "glm5_next_text"):
-    # Match production: vLLM registers built-in specs before the Ascend hook.
-    register_all_kvcache_specs(None)
     config = _make_config(model_type=model_type)
     specs = _make_specs(main_head_size)
     groups = get_glm5_next_kv_cache_groups(config, specs)
@@ -199,7 +196,6 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
         scale_dtype=torch.float32,
         page_size_padded=640,
     )
-    register_all_kvcache_specs(None)
     groups = get_glm5_next_kv_cache_groups(config, specs)
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=3)
     layers = _make_layers()
@@ -251,8 +247,8 @@ def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     from vllm.v1.worker.utils import allocate_kv_cache
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-    from vllm_ascend.core.kv_cache_config_builder import _DSparkKVCacheGroup
     from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+    from vllm_ascend.models.kv_cache_config_builder import _DSparkKVCacheGroup
 
     draft = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
     indexer = AscendMLAAttentionSpec(
@@ -340,9 +336,9 @@ def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups, get_hisparse_page_layer_configs
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.binding import _validate_indexer_spec
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = _make_config()
     config.model_config.supports_kv_cache_grouping = False
@@ -415,10 +411,10 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole, prefix_lookup_groups
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
     from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = _make_config()
     config.model_config.supports_kv_cache_grouping = False
@@ -563,7 +559,7 @@ def test_hisparse_dspark_evaluates_total_request_cost(target_head_sizes, baselin
     from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheGroupRole, SparseCacheRole
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse import dspark
 
     config = _make_config()

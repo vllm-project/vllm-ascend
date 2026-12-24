@@ -30,10 +30,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
-from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
-from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.35.0"):

@@ -23,7 +23,7 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
     if mode == "skip-verify" and vllm_version_is("0.35.0"):
@@ -108,7 +108,7 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
 def test_hisparse_maps_target_and_draft_once_and_preserves_indexer_tuple():
     from vllm.v1.worker.gpu import attn_utils as core_attn
 
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     layers = {name: SimpleNamespace() for name in ("target", "draft", "indexer")}
     pages = {"target": torch.zeros(2), "draft": torch.zeros(3), "indexer": (torch.zeros(4),)}
@@ -141,7 +141,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     from vllm.v1.hisparse import binding
     from vllm.v1.kv_cache_interface import KVCacheLayout, KVCacheTensor, SparseCacheRole
 
-    from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.backend import AscendHiSparseBackend
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 

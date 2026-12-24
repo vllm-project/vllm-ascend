@@ -77,9 +77,9 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -139,6 +139,7 @@ from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_comp
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
+    adapt_kv_cache_layer_configs,
     build_attn_state,
     initialize_kernel_block_table_buffers,
 )
@@ -455,7 +456,7 @@ class NPUModelRunner(GPUModelRunner):
         return output
 
     def get_kv_cache_layer_configs(self):
-        configs = super().get_kv_cache_layer_configs()
+        configs = adapt_kv_cache_layer_configs(self.vllm_config, super().get_kv_cache_layer_configs())
         if not self.ascend_config.sparse_kv_offload_config.enabled:
             return configs
         specs = apply_dspark_resident_kv_specs(

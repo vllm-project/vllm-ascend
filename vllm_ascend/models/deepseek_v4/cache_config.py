@@ -27,7 +27,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import _approximate_gcd
 from vllm.v1.kv_cache_interface import KVCacheSpec, KVCacheTensor, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, SlidingWindowMLASpec, UniformTypeKVCacheSpecs
 from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
@@ -224,8 +224,12 @@ def get_deepseek_v4_cache_layout(
     at tuple_idx = position-within-bucket.
     """
     full_mla_spec = kv_cache_groups[0].kv_cache_spec
-    assert isinstance(full_mla_spec, UniformTypeKVCacheSpecs)
-    sorted_page_sizes = sorted(_page_sizes(full_mla_spec))
+    # Projected groups retain the full bucket set even on MTP-only ranks.
+    sorted_page_sizes = (
+        sorted(_page_sizes(full_mla_spec))
+        if isinstance(full_mla_spec, UniformTypeKVCacheSpecs)
+        else [full_mla_spec.page_size_bytes]
+    )
 
     # Pre-bucket each group's layers by page_size (registration order within
     # bucket). bucketed[g_idx][page_size] = [layer_name, ...].
@@ -233,8 +237,7 @@ def get_deepseek_v4_cache_layout(
     mtp_page_sizes: set[int] = set()
     bucketed: list[Mapping[int, tuple[str, ...]]] = []
     for group in kv_cache_groups:
-        assert isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-        specs = group.kv_cache_spec.kv_cache_specs
+        specs = group.kv_cache_specs
         b: dict[int, list[str]] = defaultdict(list)
         for name in group.layer_names:
             padded = getattr(specs[name], "page_size_padded", None)
@@ -245,7 +248,7 @@ def get_deepseek_v4_cache_layout(
                 b[page_size].append(name)
             else:
                 mtp_layer_names.append(name)
-                mtp_page_sizes.add(specs[name].page_size_bytes)
+                mtp_page_sizes.add(page_size)
         bucketed.append(MappingProxyType({page_size: tuple(names) for page_size, names in b.items()}))
 
     # num_layer_tuples = longest bucket list across all groups. For the

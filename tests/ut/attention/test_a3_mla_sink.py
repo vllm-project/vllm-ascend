@@ -65,7 +65,7 @@ def ast_method(path, owner, name, scope):
 
 
 supports_component_major_mla_pd = ast_symbols(
-    "vllm_ascend/core/kv_cache_interface.py",
+    "vllm_ascend/attention/kv_cache_interface.py",
     {"supports_component_major_mla_pd"},
     {"VllmConfig": object},
 )["supports_component_major_mla_pd"]
@@ -592,7 +592,7 @@ def test_current_and_persistent_caches_preserve_packed_components():
         "kvi": SimpleNamespace(),
         "get_dtype_size": lambda dtype: torch.empty(0, dtype=dtype).element_size(),
     }
-    ast_symbols("vllm_ascend/core/kv_cache_interface.py", ["create_cache_component_views"], scope)
+    ast_symbols("vllm_ascend/attention/kv_cache_interface.py", ["create_cache_component_views"], scope)
     ast_symbols("vllm_ascend/worker/v2/attn_utils.py", ["_reshape_combined_kv_cache"], scope)
     page_bytes = 128 * 576 * 2 + 64
     raw = torch.full((12 * page_bytes,), 91, dtype=torch.uint8)

@@ -39,23 +39,24 @@ from vllm_ascend.attention.dsa_v1 import (
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
 )
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendCircularBufferSpec,
+    AscendMLAAttentionSpec,
+    AscendSlidingWindowMLASpec,
+    get_kv_cache_compression_ratio,
+)
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
-from vllm_ascend.core.kv_cache_interface import (
-    AscendCircularBufferSpec,
-    AscendMLAAttentionSpec,
-    AscendSlidingWindowMLASpec,
-    get_kv_cache_compression_ratio,
-)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
+    AscendCircularBufferManager,
     uses_a5_packed_cache,
 )
 from vllm_ascend.ops.rope_dsv4 import (
@@ -2247,8 +2248,6 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
             FullAttentionManager,
             SlidingWindowManager,
         )
-
-        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 
         spec = self.get_kv_cache_spec(vllm_config)
         if isinstance(spec, CircularBufferSpec):

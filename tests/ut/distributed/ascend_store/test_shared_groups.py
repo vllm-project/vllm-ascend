@@ -97,7 +97,7 @@ def test_worker_ownership_survives_scheduler_projection(draft_first):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import target_group_specs
 
     target = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)

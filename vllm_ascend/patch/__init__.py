@@ -798,22 +798,16 @@
 #
 # ** 22. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs`
+#   1. `vllm.v1.worker.gpu.attn_utils.resolve_hisparse_specs`
 #    Why:
-#       The current v2 worker goes through the shared upstream helper to build
-#       KV cache layer configs. For Ascend MLA layers that helper returns the
-#       generic `MLAAttentionSpec`, but NPU-side cache allocation and reshape
-#       logic expects `AscendMLAAttentionSpec`.
-#    How：
-#       Monkey-patch `get_kv_cache_layer_configs` so regular attention layers
-#       keep the upstream behavior while MLA layers are rewritten to
-#       `AscendMLAAttentionSpec`, including the FA-quant head-size adjustment.
-#    Related PR (if no, explain why):
-#       No. This is a plugin-side compatibility patch for the current upstream
-#       helper path.
+#       HiSparse derives hot pages from C8 source rows that require Ascend tile alignment.
+#    How:
+#       Adapt the collector's HiSparse resolver to align sources before Core resolution
+#       and finalize indexer and recurrent layouts afterwards.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/61452
 #    Future Plan:
-#       Remove this patch once upstream adds a backend hook for KV cache spec
-#       construction or v2 worker no longer depends on the shared v1 helper.
+#       Remove when Core supports backend-specific HiSparse source and indexer alignment.
 #
 #   2. `DeepseekV32IndexerCache.get_attn_backend`
 #    Why:

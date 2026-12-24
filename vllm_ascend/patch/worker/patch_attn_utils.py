@@ -13,9 +13,10 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import attn_utils as core_attn
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
+from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
-from vllm_ascend.worker.v2.attn_utils import _ascend_cache_view, _runtime_cache_groups, get_kv_cache_layer_configs
+from vllm_ascend.worker.v2.attn_utils import _ascend_cache_view, _runtime_cache_groups
 
 
 def _get_ascend_sfa_indexer_backend(self):
@@ -132,7 +133,8 @@ def bind_kv_caches(
 
 core_attn.bind_kv_cache_to_layers = bind_kv_cache_to_layers
 core_attn.bind_kv_caches = bind_kv_caches
-vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs = get_kv_cache_layer_configs
+# Keep Core's canonical resolver intact for the Ascend layout to delegate to.
+core_attn.resolve_hisparse_specs = resolve_ascend_hisparse_specs
 
 
 if hasattr(v1_worker_utils.AttentionGroup, "_with_kernel_block_table"):

@@ -17,9 +17,9 @@ import vllm_ascend.attention.indexer_kpool as kpool
 import vllm_ascend.attention.sfa_v1 as sfa
 from tests.kv_cache_utils import create_kv_cache_runtime_views
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolMetadataBuilder
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer
 
 

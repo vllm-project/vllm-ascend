@@ -19,7 +19,7 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import (
     run_pull_request,
     serve_producer_metadata,
 )
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _HiSparsePDWorker, _HiSparsePullThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker, transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import ReqMeta

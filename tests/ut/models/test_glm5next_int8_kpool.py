@@ -9,8 +9,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import create_kv_cache_runtime_views
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, Glm5NextKPoolIndexerBackend
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.attention import Indexer
 
 

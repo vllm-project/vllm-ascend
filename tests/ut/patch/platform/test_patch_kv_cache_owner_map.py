@@ -10,7 +10,7 @@ from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.engine import core as engine_core
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
 from vllm_ascend.patch.platform.patch_kv_cache_owner_map import attach_group_owner_stages, collect_group_owner_stages
 from vllm_ascend.utils import vllm_version_is

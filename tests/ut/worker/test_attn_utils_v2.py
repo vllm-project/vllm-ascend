@@ -32,7 +32,12 @@ from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.utils import AttentionGroup
 
-from tests.kv_cache_utils import allocate_cache, create_kv_cache_runtime_views
+from tests.kv_cache_utils import (
+    allocate_cache,
+    create_kv_cache_runtime_views,
+    get_kv_cache_layer_configs,
+    get_kv_cache_spec,
+)
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
@@ -60,26 +65,26 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSASWABackend,
 )
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
-from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMiniMaxM3Int8CacheSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
+from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
+from vllm_ascend.models.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
@@ -240,7 +245,7 @@ def test_main_allocator_attention_layout(
         for owner in (layer, second_layer):
             owner.is_draft_layer = False
             owner.get_kv_cache_config = _mock_full_cache(spec)["get_kv_cache_config"]
-        spec = attn_utils.get_kv_cache_layer_configs(vllm_config)[layer_name].spec
+        spec = get_kv_cache_layer_configs(vllm_config)[layer_name].spec
         assert spec.contiguous_cache_components == (pa_enabled and cache_kind != "c8")
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -1338,7 +1343,7 @@ def test_gqa_pcp_cache_keeps_tp_local_kv_heads(monkeypatch):
         lambda *_args, **_kwargs: {"model.layers.0.self_attn.attn": layer},
     )
 
-    specs = attn_utils.get_kv_cache_spec(vllm_config)
+    specs = get_kv_cache_spec(vllm_config)
 
     assert specs["model.layers.0.self_attn.attn"].num_kv_heads == 1
 
@@ -1378,22 +1383,22 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
     )
-    monkeypatch.setattr(
-        attn_utils,
-        "get_layers_from_vllm_config",
-        lambda *_args, **_kwargs: {"model.layers.0.self_attn.attn": layer},
-    )
-
     # Ascend delegates to the upstream runner, which marks replicated draft
     # groups using the speculator's effective DCP size before cache planning.
     name = "model.layers.0.self_attn.attn"
     speculator = object.__new__(AscendEagleSpeculator)
     speculator.dcp_size = 1
     speculator.draft_attn_layer_names = {name} if is_draft_layer else set()
-    runner = SimpleNamespace(vllm_config=vllm_config, speculator=speculator, dcp_size=2)
+    layers = {name: layer}
+    vllm_config.compilation_config = SimpleNamespace(static_forward_context=layers)
+    monkeypatch.setattr(upstream_attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.vllm_config = vllm_config
+    runner.speculator = speculator
+    runner.dcp_size = 2
+    runner.ascend_config = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     expected_blocks = 8 if is_draft_layer else 4
-    monkeypatch.setattr(upstream_model_runner, "get_kv_cache_layer_configs", attn_utils.get_kv_cache_layer_configs)
-    config = upstream_model_runner.GPUModelRunner.get_kv_cache_layer_configs(runner)[name]
+    config = runner.get_kv_cache_layer_configs()[name]
     assert config.is_draft is is_draft_layer
     assert config.spec.dcp_sharded is (not is_draft_layer)
     assert (
@@ -1527,7 +1532,7 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     )
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: False)
 
-    spec = attn_utils.get_kv_cache_spec(vllm_config)["model.layers.0.self_attn.attn"]
+    spec = get_kv_cache_spec(vllm_config)["model.layers.0.self_attn.attn"]
 
     assert isinstance(spec, AscendMLAAttentionSpec)
     assert spec.num_heads == source_spec.num_heads == 1
@@ -1556,7 +1561,7 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
 def test_get_kv_cache_spec_without_hisparse_config(monkeypatch, config):
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
 
-    assert attn_utils.get_kv_cache_spec(config) == {}
+    assert get_kv_cache_spec(config) == {}
 
 
 @pytest.mark.parametrize(
@@ -1636,11 +1641,11 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
 
     if not supported_width:
         with pytest.raises(ValueError, match="Ascend HiSparse C8 layer main requires"):
-            attn_utils.get_kv_cache_spec(config)
+            get_kv_cache_spec(config)
         resolved.assert_not_called()
         return
 
-    configs = attn_utils.get_kv_cache_layer_configs(config)
+    configs = get_kv_cache_layer_configs(config)
     specs = {name: layer.spec for name, layer in configs.items()}
     assert specs["indexer"].block_size == block_size
     if hisparse_enabled:
@@ -1734,7 +1739,7 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
         lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
     )
 
-    spec = attn_utils.get_kv_cache_spec(vllm_config)["model.layers.93.self_attn.attn"]
+    spec = get_kv_cache_spec(vllm_config)["model.layers.93.self_attn.attn"]
 
     assert isinstance(spec, AscendMLAAttentionSpec)
     assert spec.is_draft is is_draft
@@ -1820,7 +1825,7 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
         lambda: vllm_config,
     )
 
-    discovered_specs = attn_utils.get_kv_cache_spec(vllm_config)
+    discovered_specs = get_kv_cache_spec(vllm_config)
     assert set(discovered_specs) == {layer_name}
     spec = discovered_specs[layer_name]
     assert isinstance(spec, AscendMLAAttentionSpec)
@@ -2754,17 +2759,9 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     ids=["sfa-bf16", "sfa-c8", "dense-mla-component-major", "dense-mla-token-interleaved"],
 )
 def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_cache_layout):
-    from vllm.v1.worker.gpu import model_runner as upstream_model_runner
-
-    from tests.ut.kvpp_utils import (
-        indexer_name,
-        layer_name,
-        make_attention_cache_case,
-        make_cache_config,
-        make_layer_cache_configs,
-    )
-    from vllm_ascend.core import kv_cache_placement
+    from tests.ut.kvpp_utils import indexer_name, layer_name, make_attention_cache_case, make_cache_config
     from vllm_ascend.patch.worker import patch_attn_utils
+    from vllm_ascend.worker import kv_cache_placement
 
     dense_mla = mla_cache_layout is not None
     config, specs, layers = make_attention_cache_case(packed, mla_cache_layout=mla_cache_layout)
@@ -2780,7 +2777,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
     config.compilation_config.static_forward_context = layers
-    assert upstream_model_runner.get_kv_cache_layer_configs is patch_attn_utils.get_kv_cache_layer_configs
+    assert upstream_model_runner.get_kv_cache_layer_configs is upstream_attn_utils.get_kv_cache_layer_configs
     assert upstream_model_runner.init_kv_cache is upstream_attn_utils.init_kv_cache
     assert upstream_model_runner.init_kv_cache.__globals__ is vars(upstream_attn_utils)
     assert upstream_attn_utils.bind_kv_caches is patch_attn_utils.bind_kv_caches
@@ -2905,7 +2902,7 @@ def test_kpool_sfa_c8_main_cache_spec(monkeypatch):
     )
 
     assert attn_utils.enable_sfa(vllm_config)
-    spec = attn_utils.get_kv_cache_spec(vllm_config)[layer_name]
+    spec = get_kv_cache_spec(vllm_config)[layer_name]
     assert isinstance(spec, AscendMLAAttentionSpec)
     assert spec.cache_sparse_sfa_c8
     assert spec.head_size == 528
@@ -2935,9 +2932,9 @@ def test_v2_sparse_offload_marks_main_mla_cache_host_resident(monkeypatch):
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _cfg: True)
     monkeypatch.setattr(attn_utils, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=sparse_cfg))
 
-    assert attn_utils.get_kv_cache_spec(vllm_config)[layer_name].store_on_host
+    assert get_kv_cache_spec(vllm_config)[layer_name].store_on_host
     layer.impl.store_kv_cache_on_host = False
-    assert not attn_utils.get_kv_cache_spec(vllm_config)[layer_name].store_on_host
+    assert not get_kv_cache_spec(vllm_config)[layer_name].store_on_host
 
 
 @pytest.mark.parametrize("hybrid_backing", [False, True])
@@ -3238,7 +3235,7 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
         "get_ascend_config",
         lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
     )
-    specs = attn_utils.get_kv_cache_spec(vllm_config)
+    specs = get_kv_cache_spec(vllm_config)
     assert set(specs) == {"fa", "sfa"}
     assert specs["fa"].head_size == 128
     assert specs["fa"].num_heads == 1
@@ -3411,7 +3408,7 @@ def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec, backend=AscendAttenti
         **_mock_full_cache(spec),
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: {"attn": attn_module})
-    return attn_utils.get_kv_cache_spec(vllm_config)
+    return get_kv_cache_spec(vllm_config)
 
 
 @pytest.mark.parametrize("head_size_v", [64, 128])
@@ -3465,7 +3462,7 @@ def test_qfa_int8_only_packs_plain_full_attention(monkeypatch):
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     with set_current_vllm_config(config):
         assert AscendAttentionBackend.customize_spec(spec) == spec
-    planned = attn_utils.get_kv_cache_layer_configs(config)
+    planned = get_kv_cache_layer_configs(config)
     assert isinstance(planned["full"].spec, AscendQFAInt8CacheSpec)
     assert planned["full"].spec.state_content_bytes == 2 * spec.head_size + 4
     assert isinstance(planned["sliding"].spec, SlidingWindowSpec)
@@ -3508,7 +3505,7 @@ def test_qfa_int8_preserves_dense_draft_cache(monkeypatch, model_type, layout, d
     # The packed target and dense draft can share Core storage on all three models.
     monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_: True)
     with set_current_vllm_config(config):
-        planned = attn_utils.get_kv_cache_layer_configs(config)
+        planned = get_kv_cache_layer_configs(config)
         assert isinstance(planned["target"].spec, AscendQFAInt8CacheSpec)
         assert type(planned["draft"].spec) is FullAttentionSpec
         assert planned["draft"].spec.dtype == draft_dtype
@@ -4584,9 +4581,9 @@ def test_hisparse_get_kv_cache_spec_end_to_end_characterization(monkeypatch, use
     )
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda _cfg, _type: layers)
 
-    resolved_configs = attn_utils.get_kv_cache_layer_configs(config)
+    resolved_configs = get_kv_cache_layer_configs(config)
     specs = {name: layer.spec for name, layer in resolved_configs.items()}
-    assert attn_utils.get_kv_cache_spec(config) == specs
+    assert get_kv_cache_spec(config) == specs
     hot_name = f"layer_0.self_attn{HISPARSE_HOT_SUFFIX}"
     resident_name = f"layer_0.self_attn{device_suffix}"
     assert set(specs) == {"layer_0.self_attn", "layer_0.indexer", hot_name, resident_name}

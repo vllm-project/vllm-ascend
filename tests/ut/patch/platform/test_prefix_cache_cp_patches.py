@@ -20,29 +20,24 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core import kv_cache_config_builder
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
-    register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_config_builder import (
-    AscendKVCacheConfigBuilder,
-    _get_kimi_k3_dspark_mixed_kv_cache_groups,
-    _get_kv_cache_config_deepseek_v4_main,
-    get_ascend_kv_cache_config_from_groups,
-)
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
 )
-from vllm_ascend.models.deepseek_v4.cache_config import (
-    _get_kv_cache_groups_uniform_groups,
+from vllm_ascend.models import kv_cache_config_builder
+from vllm_ascend.models.kv_cache_config_builder import (
+    AscendKVCacheConfigBuilder,
+    _get_kimi_k3_dspark_mixed_kv_cache_groups,
+    _get_kv_cache_config_deepseek_v4_main,
     group_and_unify_kv_cache_specs,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
@@ -72,7 +67,7 @@ def get_kv_cache_coordinator(config, **kwargs):
 
 
 def cache_lookup_params(spec):
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+    from vllm_ascend.attention.kv_cache_compat import legacy_manager_config
 
     return {"block_size": spec.block_size, "manager_config": legacy_manager_config(spec)}
 
@@ -80,7 +75,7 @@ def cache_lookup_params(spec):
 def _native_groups_from_layouts(groups):
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+    from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts
 
     return [KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(group))) for group in groups]
 
@@ -101,7 +96,6 @@ def _native_manager(group, dcp, scheduler_block_size, enable_caching=True):
 
 
 def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
-    register_all_kvcache_specs(None)
     specs = [
         FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.bfloat16),
         AscendSlidingWindowMLASpec(
@@ -150,7 +144,6 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
 @pytest.mark.parametrize("group_count", [1, 2])
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_swa_only_replay_keeps_private_blocks_without_prefix_hits(group_count, wrapped):
-    register_all_kvcache_specs(None)
     spec = AscendSlidingWindowMLASpec(
         block_size=16,
         num_kv_heads=1,
@@ -187,7 +180,6 @@ def test_swa_only_replay_keeps_private_blocks_without_prefix_hits(group_count, w
 
 @pytest.mark.parametrize("with_private_tail", [False, True])
 def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_tail):
-    register_all_kvcache_specs(None)
     full = FullAttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     groups = [KVCacheGroupSpec(["full"], full)]
     if with_private_tail:
@@ -254,7 +246,6 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
 def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrapped, scheduler_size, ring_capacity):
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
-    register_all_kvcache_specs(None)
     full = FullAttentionSpec(block_size=scheduler_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
@@ -319,7 +310,6 @@ def _make_kv_cache_tensor(size: int, layer_names: list[str]) -> KVCacheTensor:
 
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp):
-    register_all_kvcache_specs(None)
     full = FullAttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
@@ -356,7 +346,6 @@ def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp)
 
 
 def test_partial_hash_alignment_reaches_real_managers_and_cached_blocks():
-    register_all_kvcache_specs(None)
     specs = [
         FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=8, dtype=torch.bfloat16),
         LegacyMambaSpec(block_size=64, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
@@ -895,9 +884,9 @@ def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> No
     )
 
     assert grouped_specs is not None
-    groups = _get_kv_cache_groups_uniform_groups(grouped_specs)
-    assert [group.block_size for group in groups[:2]] == [512, 16384]
-    assert all(group.manager_cls is FullAttentionManager for group in groups[:2])
+    assert [group.block_size for group in grouped_specs[:2]] == [512, 16384]
+    for group in grouped_specs[:2]:
+        assert KVCacheGroupSpec(list(group.kv_cache_specs), group).manager_cls is FullAttentionManager
 
 
 @pytest.mark.parametrize(
@@ -923,7 +912,7 @@ def test_kimi_k3_dspark_uses_four_mixed_kv_groups(block_size, page_size, draft_u
     mixed_specs = groups[0].kv_cache_spec.kv_cache_specs
     expected_mla_count = 29 if draft_uses_mla else 24
     assert sum(isinstance(spec, MLAAttentionSpec) for spec in mixed_specs.values()) == expected_mla_count
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+    from vllm_ascend.attention.kv_cache_compat import legacy_manager_config
 
     assert all(legacy_manager_config(spec).manager_cls is FullAttentionManager for spec in mixed_specs.values())
 
@@ -1156,7 +1145,9 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
     planner = MagicMock(return_value=planned_config)
     monkeypatch.setattr(kv_cache_config_builder, "_get_kv_cache_config_deepseek_v4_main", planner)
 
-    result = get_ascend_kv_cache_config_from_groups(vllm_config, kv_cache_config.kv_cache_groups, num_blocks=7)
+    result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
+        vllm_config, kv_cache_config.kv_cache_groups, num_blocks=7
+    )
 
     planner.assert_called_once_with(vllm_config, kv_cache_config.kv_cache_groups, 7)
     assert result is planned_config
@@ -1597,7 +1588,6 @@ def test_mamba_cache_lookup_uses_native_manager() -> None:
 
 
 def test_native_hybrid_cache_lookup_uses_mamba_group_dcp_size() -> None:
-    register_all_kvcache_specs(None)
     dcp_world_size = 8
     mamba_block_size = 128
     full = FullAttentionSpec(
