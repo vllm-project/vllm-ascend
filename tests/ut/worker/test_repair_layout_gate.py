@@ -104,13 +104,18 @@ def _model(token_axis):
     return SimpleNamespace(model=_stack([_FakeDecoderLayer(SimpleNamespace(kv_cache=_per_kv_views(token_axis)))]))
 
 
-def _make_runner(model=None, policy="repair", block_size=_BLOCK_SIZE, kv_cache_layout="LBHNC") -> NPUModelRunner:
+def _make_runner(
+    model=None, policy="repair", block_size=_BLOCK_SIZE, kv_cache_layout="LBNHC", cudagraph_mode=None
+) -> NPUModelRunner:
     runner = object.__new__(NPUModelRunner)
     kv = None if policy is None else SimpleNamespace(kv_load_failure_policy=policy)
-    runner.vllm_config = SimpleNamespace(
-        kv_transfer_config=kv,
-        cache_config=SimpleNamespace(block_size=block_size, kv_cache_layout=kv_cache_layout),
-    )
+    config = {
+        "kv_transfer_config": kv,
+        "cache_config": SimpleNamespace(block_size=block_size, kv_cache_layout=kv_cache_layout),
+    }
+    if cudagraph_mode is not None:
+        config["compilation_config"] = SimpleNamespace(cudagraph_mode=cudagraph_mode)
+    runner.vllm_config = SimpleNamespace(**config)
     # _repair_view_binding reads the runner's resolved kv cache config
     # (the gate runs at the end of initialize_kv_cache).
     runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(block_size=block_size)])
@@ -279,49 +284,53 @@ def test_gate_admits_token_major_layout_through_binding_contract(monkeypatch, kv
 
 
 @pytest.mark.parametrize("kv_cache_layout", _HEAD_MAJOR_LAYOUTS)
-def test_gate_admits_head_major_layout_through_binding_contract(monkeypatch, kv_cache_layout):
-    """The head-major (LBHNC, alias HND) control: admitted through the same
-    contract on head-major views, with the dim-2 token axis and the canonical
-    name in the binding."""
-    _inject_repair_executor(monkeypatch)
+def test_gate_refuses_head_major_layout_before_views(monkeypatch, kv_cache_layout):
+    """Base release: head-major LBHNC/HND is refused at init without
+    consulting buffer geometry, because the head-major attention read (#22649)
+    and its FULL-graph guard (#23065) are not integrated. Valid geometry alone
+    must never be treated as proof of a valid attention path."""
+    _inject_repair_executor(monkeypatch, geometry_raises=AssertionError("geometry must not be consulted"))
     runner = _make_runner(model=_model(token_axis=2), kv_cache_layout=kv_cache_layout)
 
-    runner._check_repair_kv_layout_capability()
+    with pytest.raises(RuntimeError, match="head-major KV cache layout") as excinfo:
+        runner._check_repair_kv_layout_capability()
 
-    assert NPUModelRunner._repair_view_binding(runner) == _binding(_BLOCK_SIZE, 2, "LBHNC")
+    message = str(excinfo.value)
+    assert "#22649" in message and "#23065" in message
+    assert "geometry must not be consulted" not in message
+    with pytest.raises(ValueError, match="head-major KV cache layout"):
+        NPUModelRunner._repair_view_binding(runner)
 
 
-def test_gate_passes_on_hnd_binding_contract(monkeypatch):
-    """The per-K/V binding contract validates against the fence layer's
-    views: the gate passes without consulting any shape-derived guess."""
+def test_gate_passes_on_token_major_binding_contract(monkeypatch):
+    """The per-K/V binding contract validates the token-major views against
+    the fence layer's views: the gate passes for the base-release layout."""
     _inject_repair_executor(monkeypatch)
-    _make_runner()._check_repair_kv_layout_capability()
+    _make_runner(model=_model(token_axis=1))._check_repair_kv_layout_capability()
 
 
-@pytest.mark.parametrize("kv_cache_layout", _HEAD_MAJOR_LAYOUTS + _TOKEN_MAJOR_LAYOUTS)
+@pytest.mark.parametrize("kv_cache_layout", _TOKEN_MAJOR_LAYOUTS)
 def test_gate_refuses_binding_view_contradiction(monkeypatch, kv_cache_layout):
-    """A fence layer whose bound views contradict the binding (the
-    binding-contract verification refuses) fails the init gate with the
-    same guidance as the repair-time fence -- for either layout family."""
+    """A fence layer whose bound views contradict the token-major binding
+    fails the init gate with the same guidance as the repair-time fence."""
     _inject_repair_executor(
         monkeypatch,
         geometry_raises=ValueError("the views contradict the per-K/V binding contract"),
     )
-    with pytest.raises(RuntimeError, match="VLLM_KV_CACHE_LAYOUT=HND") as excinfo:
-        _make_runner(kv_cache_layout=kv_cache_layout)._check_repair_kv_layout_capability()
+    with pytest.raises(RuntimeError, match="supports the token-major") as excinfo:
+        _make_runner(model=_model(token_axis=1), kv_cache_layout=kv_cache_layout)._check_repair_kv_layout_capability()
     assert "views contradict the per-K/V binding contract" in str(excinfo.value)
     assert "VLLM_KV_CACHE_LAYOUT=NHD or LBNHC" in str(excinfo.value)
 
 
-@pytest.mark.parametrize("bound_layout", _TOKEN_MAJOR_LAYOUTS + _HEAD_MAJOR_LAYOUTS)
+@pytest.mark.parametrize("bound_layout", _TOKEN_MAJOR_LAYOUTS)
 def test_gate_refuses_views_of_the_other_layout_family(monkeypatch, bound_layout):
-    """The runner declares one layout family, the fence layer bound the
-    other's views: the shape on the bound token axis contradicts the binding
-    and the init gate refuses -- token-major on head-major views and the
-    head-major control the other way round."""
+    """The runner declares the token-major family, the fence layer bound
+    head-major views: the shape on the bound token axis contradicts the
+    binding and the init gate refuses."""
     _inject_repair_executor(monkeypatch)
-    bound_axis = 2 if bound_layout in _HEAD_MAJOR_LAYOUTS else 1
-    runner = _make_runner(model=_model(token_axis=3 - bound_axis), kv_cache_layout=bound_layout)
+    bound_axis = 1
+    runner = _make_runner(model=_model(token_axis=2), kv_cache_layout=bound_layout)
 
     with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
         runner._check_repair_kv_layout_capability()
@@ -350,10 +359,10 @@ def test_gate_refuses_layouts_without_a_per_kv_view_convention(monkeypatch, kv_c
     _inject_repair_executor(monkeypatch, geometry_raises=AssertionError("the views must not be consulted"))
     runner = _make_runner(model=_model(token_axis=1), kv_cache_layout=kv_cache_layout)
 
-    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+    with pytest.raises(RuntimeError, match="no per-K/V") as excinfo:
         runner._check_repair_kv_layout_capability()
 
-    assert f"the KV cache layout '{kv_cache_layout}' has no per-K/V view convention" in str(excinfo.value)
+    assert f"the KV cache layout '{kv_cache_layout}' has no per-K/V" in str(excinfo.value)
     assert "must not be consulted" not in str(excinfo.value)
 
 
@@ -364,7 +373,7 @@ def test_gate_names_the_blhnc_refusal_as_a_validation_restriction(monkeypatch):
     _inject_repair_executor(monkeypatch, geometry_raises=AssertionError("the views must not be consulted"))
     runner = _make_runner(model=_model(token_axis=1), kv_cache_layout="BLHNC")
 
-    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+    with pytest.raises(RuntimeError, match="no per-K/V") as excinfo:
         runner._check_repair_kv_layout_capability()
 
     message = str(excinfo.value)
@@ -376,9 +385,11 @@ def test_gate_names_the_blhnc_refusal_as_a_validation_restriction(monkeypatch):
 
     # The explanation is BLHNC's own: another name without a convention gets the plain refusal.
     other = _make_runner(model=_model(token_axis=1), kv_cache_layout="BHLNC")
-    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+    with pytest.raises(RuntimeError, match="no per-K/V") as excinfo:
         other._check_repair_kv_layout_capability()
-    assert "the KV cache layout 'BHLNC' has no per-K/V view convention on Ascend; the repair path" in str(excinfo.value)
+    assert "the KV cache layout 'BHLNC' has no per-K/V repair view convention on Ascend; only the token-major" in str(
+        excinfo.value
+    )
     assert "validation restriction" not in str(excinfo.value)
 
 
@@ -388,24 +399,22 @@ def test_gate_refuses_an_unresolved_layout(monkeypatch):
     _inject_repair_executor(monkeypatch)
     _pin_env_layout(monkeypatch, None)
 
-    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
+    with pytest.raises(RuntimeError, match="unresolved KV cache layout") as excinfo:
         _make_runner(model=_model(token_axis=1), kv_cache_layout=None)._check_repair_kv_layout_capability()
-    assert "an unresolved KV cache layout has no per-K/V view convention" in str(excinfo.value)
+    assert "no per-K/V repair view convention on Ascend" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
     "env_layout,token_axis,canonical",
     [
-        ("HND", 2, "LBHNC"),
-        ("LBHNC", 2, "LBHNC"),
         ("NHD", 1, "LBNHC"),
         ("LBNHC", 1, "LBNHC"),
     ],
 )
 def test_gate_admits_unresolved_layout_from_the_env_request(monkeypatch, env_layout, token_axis, canonical):
-    """Pre-resolution (direct worker construction) the gate falls back to
-    the VLLM_KV_CACHE_LAYOUT request and canonicalizes it: the alias and the
-    canonical name of a family bind the same views the same way."""
+    """Pre-resolution (direct worker construction) the token-major gate
+    falls back to the VLLM_KV_CACHE_LAYOUT request and canonicalizes it: the
+    alias and the canonical name bind the same views the same way."""
     _inject_repair_executor(monkeypatch)
     _pin_env_layout(monkeypatch, env_layout)
     runner = _make_runner(model=_model(token_axis=token_axis), kv_cache_layout=None)
@@ -413,6 +422,14 @@ def test_gate_admits_unresolved_layout_from_the_env_request(monkeypatch, env_lay
     runner._check_repair_kv_layout_capability()
 
     assert NPUModelRunner._repair_view_binding(runner) == _binding(_BLOCK_SIZE, token_axis, canonical)
+
+
+@pytest.mark.parametrize("env_layout", _HEAD_MAJOR_LAYOUTS)
+def test_gate_refuses_head_major_layout_from_the_env_request(monkeypatch, env_layout):
+    _inject_repair_executor(monkeypatch, geometry_raises=AssertionError("geometry must not be consulted"))
+    _pin_env_layout(monkeypatch, env_layout)
+    with pytest.raises(RuntimeError, match="head-major KV cache layout"):
+        _make_runner(model=_model(token_axis=2), kv_cache_layout=None)._check_repair_kv_layout_capability()
 
 
 def test_gate_reads_the_canonical_layout_through_the_cache_config(monkeypatch):
@@ -431,71 +448,81 @@ def test_gate_reads_the_canonical_layout_through_the_cache_config(monkeypatch):
     assert NPUModelRunner._repair_view_binding(runner) == _binding(_BLOCK_SIZE, 1, "LBNHC")
 
 
-def test_gate_noop_when_repair_executor_absent(monkeypatch):
-    """Stock vLLM builds carry no repair executor; the gate warns and
-    stays dormant (the explicit layout check still applied above)."""
+def test_gate_refuses_when_repair_executor_absent(monkeypatch):
+    """A repair policy without the linked Core repair stack must fail closed
+    at init, never silently skip the layout/binding verification."""
     monkeypatch.setitem(sys.modules, _REPAIR_EXECUTOR, None)
-    _make_runner()._check_repair_kv_layout_capability()
+    with pytest.raises(RuntimeError, match="repair view-binding contract"):
+        _make_runner(model=_model(token_axis=1))._check_repair_kv_layout_capability()
 
 
 @pytest.mark.parametrize("kv_cache_layout,env_layout", [("LBNHC", None), ("NHD", None), (None, "LBNHC"), (None, "NHD")])
 def test_gate_refuses_token_major_when_repair_executor_absent(monkeypatch, kv_cache_layout, env_layout):
-    """Without a repair executor nothing can validate a token-major binding:
-    the explicit head-major-only refusal keeps applying, by canonical name
-    and alias, from the CacheConfig and from the environment request."""
+    """Without the linked repair executor/binding contract nothing can
+    validate a token-major binding, so the repair policy fails closed."""
     monkeypatch.setitem(sys.modules, _REPAIR_EXECUTOR, None)
     _pin_env_layout(monkeypatch, env_layout)
 
-    with pytest.raises(RuntimeError, match="head-major KV cache layouts") as excinfo:
+    with pytest.raises(RuntimeError, match="repair view-binding contract"):
         _make_runner(model=_model(token_axis=1), kv_cache_layout=kv_cache_layout)._check_repair_kv_layout_capability()
 
-    assert "the resolved layout is 'LBNHC'" in str(excinfo.value)
-    assert "VLLM_KV_CACHE_LAYOUT=HND or LBHNC" in str(excinfo.value)
 
-
-def test_gate_legacy_fallback_refuses_mismatched_block_size(monkeypatch):
-    """The reverse pair -- a vLLM base without the binding contract: the
-    legacy shape-based derivation keeps the check active and refuses the
-    default BNSD geometry (it derives num_kv_heads)."""
-    _inject_legacy_repair_executor(monkeypatch, derived=8)
-    with pytest.raises(RuntimeError, match="VLLM_KV_CACHE_LAYOUT=HND"):
-        _make_runner()._check_repair_kv_layout_capability()
-
-
-def test_gate_legacy_fallback_passes_on_hnd_geometry(monkeypatch):
-    """The legacy derivation that reproduces the manager block size
-    admits the repair policy on the old API."""
-    _inject_legacy_repair_executor(monkeypatch, derived=_BLOCK_SIZE)
-    _make_runner()._check_repair_kv_layout_capability()
+def test_gate_without_binding_contract_refuses_legacy_derivation(monkeypatch):
+    """A Core build without the repair view-binding contract cannot verify
+    token-major views; the repair policy fails closed rather than falling
+    back to a shape-only legacy derivation."""
+    module = _inject_legacy_repair_executor(monkeypatch, derived=_BLOCK_SIZE)
+    module._repair_block_size = lambda layer: pytest.fail("legacy derivation must not be consulted")  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="repair view-binding contract"):
+        _make_runner(model=_model(token_axis=1))._check_repair_kv_layout_capability()
 
 
 @pytest.mark.parametrize("kv_cache_layout,env_layout", [("LBNHC", None), ("NHD", None), (None, "LBNHC"), (None, "NHD")])
 def test_gate_without_binding_contract_refuses_token_major_layout(monkeypatch, kv_cache_layout, env_layout):
-    """The explicit policy-level refusal where it belongs: a repair executor
-    that predates the binding contract can neither validate a token-major
-    binding here nor fence it at repair time, so LBNHC/NHD is refused by
-    canonical name and alias, from the CacheConfig and from the environment
-    request -- whatever the bound views would admit."""
+    """A repair executor that predates the binding contract can neither
+    validate a token-major binding here nor fence it at repair time, so the
+    repair policy fails closed by canonical name and alias, from the
+    CacheConfig and from the environment request."""
     module = _inject_legacy_repair_executor(monkeypatch, derived=_BLOCK_SIZE)
-    module._repair_block_size = lambda layer: pytest.fail("the legacy derivation must not be consulted")  # type: ignore[attr-defined]
+    module._repair_block_size = lambda layer: pytest.fail("legacy derivation must not be consulted")  # type: ignore[attr-defined]
     _pin_env_layout(monkeypatch, env_layout)
 
-    with pytest.raises(RuntimeError, match="head-major KV cache layouts") as excinfo:
+    with pytest.raises(RuntimeError, match="repair view-binding contract"):
         _make_runner(model=_model(token_axis=1), kv_cache_layout=kv_cache_layout)._check_repair_kv_layout_capability()
 
-    message = str(excinfo.value)
-    assert "carries no repair view-binding contract to validate the token-major" in message
-    assert "the resolved layout is 'LBNHC'" in message
-    assert "VLLM_KV_CACHE_LAYOUT=HND or LBHNC" in message
 
-
-def test_gate_loud_when_neither_api_exists(monkeypatch):
-    """A repair executor with neither the binding contract nor the
-    legacy derivation must warn, never silently pass the check."""
+def test_gate_refuses_when_neither_api_exists(monkeypatch):
+    """A repair executor with neither the binding contract nor the legacy
+    derivation must fail closed, never silently pass the check."""
     module = ModuleType("repair_executor")
     module.find_repair_fence_layer = _core_fence_resolver()  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, _REPAIR_EXECUTOR, module)
-    _make_runner()._check_repair_kv_layout_capability()
+    with pytest.raises(RuntimeError, match="repair view-binding contract"):
+        _make_runner(model=_model(token_axis=1))._check_repair_kv_layout_capability()
+
+
+def test_gate_admits_qualified_cudagraph_modes(monkeypatch):
+    from vllm.config.compilation import CUDAGraphMode
+
+    _inject_repair_executor(monkeypatch)
+    for mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL):
+        _make_runner(
+            model=_model(token_axis=1), kv_cache_layout="LBNHC", cudagraph_mode=mode
+        )._check_repair_kv_layout_capability()
+
+
+@pytest.mark.parametrize("mode_name", ["PIECEWISE", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"])
+def test_gate_refuses_unqualified_cudagraph_modes(monkeypatch, mode_name):
+    from vllm.config.compilation import CUDAGraphMode
+
+    mode = getattr(CUDAGraphMode, mode_name, None)
+    if mode is None:
+        pytest.skip(f"CUDAGraphMode.{mode_name} is absent from this Core build")
+    _inject_repair_executor(monkeypatch, geometry_raises=AssertionError("views must not be consulted"))
+    with pytest.raises(RuntimeError, match="cudagraph_mode="):
+        _make_runner(
+            model=_model(token_axis=1), kv_cache_layout="LBNHC", cudagraph_mode=mode
+        )._check_repair_kv_layout_capability()
 
 
 @pytest.mark.parametrize(
@@ -538,7 +565,7 @@ def test_discovery_skips_stacks_without_the_fence_seam(monkeypatch):
     _make_runner(model=model)._check_repair_kv_layout_capability()
 
 
-@pytest.mark.parametrize("kv_cache_layout", _HEAD_MAJOR_LAYOUTS + _TOKEN_MAJOR_LAYOUTS)
+@pytest.mark.parametrize("kv_cache_layout", _TOKEN_MAJOR_LAYOUTS)
 def test_discovery_refuses_when_no_decoder_layer_exists(monkeypatch, kv_cache_layout):
     """No seam anywhere: a clear, actionable refusal - never a wrong block size."""
     _inject_repair_executor(monkeypatch)
@@ -548,3 +575,40 @@ def test_discovery_refuses_when_no_decoder_layer_exists(monkeypatch, kv_cache_la
         )._check_repair_kv_layout_capability()
     assert "unsupported" in str(excinfo.value)
     assert "'fail' or 'recompute'" in str(excinfo.value)
+
+
+def test_gate_head_major_refusal_precedes_layer_discovery(monkeypatch):
+    """Scope refusal happens before the model is searched for a fence layer;
+    a head-major request with no decoder layer still names the unsupported
+    layout rather than a missing seam."""
+    _inject_repair_executor(monkeypatch, geometry_raises=AssertionError("must not be consulted"))
+    runner = _make_runner(
+        model=SimpleNamespace(transformer=SimpleNamespace(encoder=_stack([]))),
+        kv_cache_layout="HND",
+    )
+    with pytest.raises(RuntimeError, match="head-major KV cache layout") as excinfo:
+        runner._check_repair_kv_layout_capability()
+    assert "self_attn" not in str(excinfo.value)
+
+
+def test_gate_refuses_head_major_even_without_binding_contract(monkeypatch):
+    """The head-major refusal is policy-level and does not depend on the
+    Core binding helper being present."""
+    _inject_legacy_repair_executor(monkeypatch, derived=_BLOCK_SIZE)
+    runner = _make_runner(model=_model(token_axis=2), kv_cache_layout="LBHNC")
+    with pytest.raises(RuntimeError, match="head-major KV cache layout"):
+        runner._check_repair_kv_layout_capability()
+
+
+def test_gate_refuses_unqualified_graph_mode_before_view_validation(monkeypatch):
+    """An unqualified cudagraph mode is refused before a view binding is
+    consulted, so an unsupported graph path cannot pass on geometry."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    mode = getattr(CUDAGraphMode, "PIECEWISE", None)
+    if mode is None:
+        pytest.skip("CUDAGraphMode.PIECEWISE is absent from this Core build")
+    _inject_repair_executor(monkeypatch, geometry_raises=AssertionError("must not be consulted"))
+    runner = _make_runner(model=_model(token_axis=1), kv_cache_layout="LBNHC", cudagraph_mode=mode)
+    with pytest.raises(RuntimeError, match="cudagraph_mode="):
+        runner._check_repair_kv_layout_capability()
