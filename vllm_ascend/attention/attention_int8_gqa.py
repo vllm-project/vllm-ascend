@@ -482,8 +482,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         batch_size = cu_seqlens_q.shape[0] - 1
         cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
         seqused_kv = seqused_kv[:batch_size]
-        options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
         with attention_transfer_window():
+            options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             paged_metadata = self._step_paged_metadata(attn_metadata, options)
             attn_out, _ = flashinfer.quant_flash_attn(
                 q_int8,
