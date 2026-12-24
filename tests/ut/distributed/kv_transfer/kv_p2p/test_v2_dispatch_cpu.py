@@ -16,6 +16,7 @@ from vllm_ascend.ascend_config import SparseKVOffloadConfig
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.config import validate_mooncake_sfa_config
+from vllm_ascend.models.deepseek_v41.encoder_only_prefill import is_dsv41_encoder_only_p_enabled
 from vllm_ascend.utils import vllm_version_is
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -44,6 +45,7 @@ def facade():
             "MooncakeKVCacheMixin": type("MooncakeKVCacheMixin", (), {}),
             "KVConnectorBase_V1": type("Base", (), {}),
             "SupportsHMA": type("HMA", (), {}),
+            "is_dsv41_encoder_only_p_enabled": is_dsv41_encoder_only_p_enabled,
         },
     )
 
