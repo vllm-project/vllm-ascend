@@ -78,10 +78,20 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
 }
 
 
+def tree_enabled(vllm_config):
+    from vllm_ascend.tree_config import TreeSpecDecodeConfig
+
+    cfg = TreeSpecDecodeConfig.parse((vllm_config.additional_config or {}).get("tree_spec_decode", {}))
+    cfg.validate_backend(vllm_config.speculative_config)
+    return cfg.enabled
+
+
 def can_reuse_speculator(vllm_config: VllmConfig) -> bool:
     """Keep vLLM's instance when Ascend changes neither its class nor its compilation mode."""
     spec = vllm_config.speculative_config
     assert spec is not None
+    if tree_enabled(vllm_config):
+        return False
     if spec.enforce_eager and vllm_config.compilation_config.mode != CompilationMode.NONE:
         return False
     qualname = spec.speculator_config.speculator_class
@@ -104,6 +114,13 @@ def init_speculator(
         vllm_config = copy.copy(vllm_config)
         vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)
         vllm_config.compilation_config.mode = CompilationMode.NONE
+
+    if tree_enabled(vllm_config):
+        from .tree.speculator import AscendDSparkTreeSpeculator, AscendTreeSpeculator
+
+        if speculative_config.method == "dflash":
+            return AscendTreeSpeculator(vllm_config, device)
+        return AscendDSparkTreeSpeculator(vllm_config, device)
 
     speculator_config = speculative_config.speculator_config
     qualname = speculator_config.speculator_class

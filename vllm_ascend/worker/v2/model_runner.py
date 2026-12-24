@@ -164,6 +164,10 @@ if TYPE_CHECKING:
 
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
+    from vllm_ascend.worker.v2.spec_decode import tree_enabled
+
+    if tree_enabled(config):
+        return False
     if collective_draft:
         spec = config.speculative_config
         assert spec is not None
@@ -287,6 +291,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
+            if self.ascend_config.tree_spec_decode.enabled:
+                self.speculator.bind_runner(self)
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -311,6 +317,8 @@ class NPUModelRunner(GPUModelRunner):
         verification_width = (
             self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
         )
+        if self.ascend_config.tree_spec_decode.enabled:
+            verification_width = self.speculator.tree_shape.budget
         self.decode_query_len = verification_width + state_cls.num_new_sampled_tokens_per_step
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
@@ -390,6 +398,12 @@ class NPUModelRunner(GPUModelRunner):
                     # Ascend's verified GEMM input rank and the new 2D logits.
                     classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
 
+        if self.ascend_config.tree_spec_decode.enabled:
+            from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+
+            self.decode_query_len = self.speculator.tree_shape.target_query_len
+            self.batch_sharder = None  # Path pointers index the original batch.
+            self.rejection_sampler = TreeRejectionSampler(self.sampler, self.speculative_config, self.device)
         expert_offload.initialize(self)
 
         # In cudagraph modes the dumper must be started before graph capture so
@@ -1349,6 +1363,11 @@ class NPUModelRunner(GPUModelRunner):
         # helper; PCPManager.partition_batch now takes the batch descriptor.
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+
+        if self.ascend_config.tree_spec_decode.enabled:
+            from vllm_ascend.worker.v2.spec_decode.tree.chain_pack import stage_tree_batch
+
+            stage_tree_batch(input_batch, self.speculator.pool, self.speculator.tree_shape)
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
