@@ -54,7 +54,7 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
-from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
+from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
@@ -810,7 +810,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Select the input layout before splitting QKV. The original Triton
         # path keeps contiguous heads and a separate output buffer.
         use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
-        use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(self)
+        use_tilelang = use_recoverssm and getattr(self, "use_tilelang_gdn_recoverssm", False)
         use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
         recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
         fuse_recurrent = (

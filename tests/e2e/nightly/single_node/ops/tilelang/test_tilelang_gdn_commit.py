@@ -34,13 +34,12 @@ def _check_pages(actual, expected):
         (torch.bfloat16, True, "exact", False, True),
     ],
 )
-def test_commit_and_compact(monkeypatch, state_dtype, align, pattern, mapped, heterogeneous_conv_stride):
+def test_commit_and_compact(state_dtype, align, pattern, mapped, heterogeneous_conv_stride):
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang.ascend.language")
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
     from vllm_ascend.attention.recoverssm_gdn import GDNRecoverSSMCommitContext
-    from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as gdn_recoverssm
 
     device = "npu"
     torch.manual_seed(22552)
@@ -74,16 +73,7 @@ def test_commit_and_compact(monkeypatch, state_dtype, align, pattern, mapped, he
             computed = reordered_computed
 
     expected = None
-    dtype_name = "bfloat16" if state_dtype == torch.bfloat16 else "float32"
-    tilelang = gdn_recoverssm.resolve_tilelang_ops(
-        dict(local_num_k_heads=4, local_num_v_heads=heads, state_dtype=dtype_name, spec_query_len=window)
-    )
-    for backend in ("triton", "tilelang"):
-        # Force parity on the same device through the public commit context.
-        monkeypatch.setattr(gdn_recoverssm, "uses_tilelang_gdn_recovery", lambda _: True)
-        monkeypatch.setattr(
-            gdn_recoverssm, "_resolve_ops", lambda *args, name=backend: tilelang if name == "tilelang" else None
-        )
+    for use_tilelang in (False, True):
         layers = []
         for layer_index in range(2):
             c = conv.clone()
@@ -91,12 +81,14 @@ def test_commit_and_compact(monkeypatch, state_dtype, align, pattern, mapped, he
                 c = c.contiguous()
             layers.append(
                 SimpleNamespace(
+                    use_tilelang_gdn_recoverssm=use_tilelang,
                     kv_cache=[c if is_conv_state_dim_first() else c.transpose(-1, -2), state.clone(), replay.clone()],
                     num_k_heads=4,
                     tp_size=1,
                 )
             )
         ctx = GDNRecoverSSMCommitContext.create(layers, spec_query_len=window, max_num_reqs=8)
+        assert (ctx.commit_layout is not None) == use_tilelang
 
         def commit(ctx=ctx):
             ctx.commit(accepted, indices, offsets, mapping, table, computed, 1024 if align else None)

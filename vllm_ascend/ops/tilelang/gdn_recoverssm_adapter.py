@@ -34,22 +34,11 @@ _SHORT_WINDOWS = (2, 3)
 _TILELANG_WINDOWS = (*_SHORT_WINDOWS, 4)
 
 
-def _use_tilelang(window: int) -> bool:
+def can_use_tilelang_gdn_recovery(window: int) -> bool:
+    """Check package, window and hardware support once during GDN layer initialization."""
     if not HAS_TILELANG or window not in _TILELANG_WINDOWS:
         return False
     return get_current_hardware_profile().supports(HardwareCapability.SUPPORT_TILELANG)
-
-
-def uses_tilelang_gdn_recovery(layer: Any) -> bool:
-    """Apply the same runtime gates to each eligible layer for warmup, Verify and Commit."""
-    if not getattr(layer, "supports_tilelang_gdn_recoverssm", False):
-        return False
-    config = layer.vllm_config
-    spec = getattr(config, "speculative_config", None)
-    if spec is None or not getattr(getattr(config, "cache_config", None), "use_replayssm", False):
-        return False
-    num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
-    return _use_tilelang(num_spec + 1)
 
 
 def _gdn_checkpoint_dtype(config: Any) -> torch.dtype:
@@ -107,11 +96,9 @@ def _tilelang_ops(device: torch.device, hk: int, hv: int, state_dtype: torch.dty
 
 
 def _resolve_ops(checkpoint: torch.Tensor, hk: int, window: int):
-    """Called only for active GDN recovery. The hardware policy is shared by warmup, Verify and Commit."""
+    """Resolve kernels for a TileLang candidate using the actual checkpoint."""
     # Only BF16 short windows have been validated for TileLang Commit.
     if window in _SHORT_WINDOWS and checkpoint.dtype != torch.bfloat16:
-        return None
-    if not _use_tilelang(window):
         return None
     return _tilelang_ops(checkpoint.device, hk, checkpoint.shape[1], checkpoint.dtype, window)
 

@@ -199,6 +199,7 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     if use_recovery:
         mocks["recurrent_gated_delta_rule"].assert_not_called()
         mocks["gdn_recoverssm_verify"].assert_called_once()
+        assert not mocks["gdn_recoverssm_verify"].call_args.kwargs["use_tilelang"]
         verify = mocks["gdn_recoverssm_verify"].call_args.args
         torch.testing.assert_close(verify[1], a[decode_tokens])
         torch.testing.assert_close(verify[2], b[decode_tokens])
@@ -784,6 +785,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
     query_len = 9 if mode == "spec_wide" else 8 if mode == "spec_eight" else 2
     layer = _make_layer()
     layer.use_gdn_recoverssm = use_recovery
+    layer.use_tilelang_gdn_recoverssm = use_recovery
     if missing_bias:
         layer._recurrent_dt_bias_fp32 = None
     layer.head_k_dim = layer.head_v_dim = 128
@@ -874,7 +876,6 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
         )
         stack.enter_context(patch("vllm_ascend.attention.gdn.causal_conv1d_fn", side_effect=prefill_conv))
         stack.enter_context(patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=recurrent))
-        stack.enter_context(patch("vllm_ascend.attention.gdn.uses_tilelang_gdn_recovery", return_value=use_recovery))
         recovery = stack.enter_context(
             patch("vllm_ascend.attention.gdn.gdn_recoverssm_verify", side_effect=lambda *args, **kw: args[6].clone())
         )
@@ -896,6 +897,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
 
     if use_recovery:
         recovery.assert_called_once()
+        assert recovery.call_args.kwargs["use_tilelang"]
         fallback.assert_not_called()
         gate.assert_not_called()
         norm.assert_not_called()

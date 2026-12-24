@@ -40,6 +40,19 @@ def _config(tp=8, *, dense=False):
     )
 
 
+def _init_gdn_layer(monkeypatch, cfg, **kwargs):
+    """Exercise the shared Qwen GDN constructor without loading weights."""
+    from vllm_ascend.patch.worker import patch_qwen3_5
+
+    monkeypatch.setattr(patch_qwen3_5, "_GDN_ORIGINAL_INIT", lambda layer: None)
+    monkeypatch.setattr(patch_qwen3_5, "initialize_packed_conv_weight", lambda layer: None)
+    monkeypatch.setattr(patch_qwen3_5, "initialize_gdn_checkpoints", lambda layer: None)
+    num_spec = cfg.speculative_config.num_speculative_tokens if cfg.speculative_config else 0
+    layer = NS(vllm_config=cfg, num_spec=num_spec, **kwargs)
+    patch_qwen3_5._gdn_init_with_packed_weight(layer)
+    return layer
+
+
 @pytest.mark.parametrize("dense,tp", [(False, 8), (True, 1), (True, 2)], ids=["qwen4", "27b-tp1", "27b-tp2"])
 @pytest.mark.parametrize(
     "device_type,has_tilelang",
@@ -56,29 +69,29 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
     from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
     from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
-    from vllm_ascend.patch.worker import patch_qwen3_5
     from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
-    monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    profile = Mock(return_value=get_hardware_profile(device_type))
+    monkeypatch.setattr(provider, "get_current_hardware_profile", profile)
     monkeypatch.setattr(provider, "HAS_TILELANG", has_tilelang)
     cfg = _config(tp, dense=dense)
     hk, hv = 16 // tp, (48 if dense else 64) // tp
     conv = torch.empty(4, 6, (2 * hk + hv) * 128, dtype=torch.bfloat16)
     checkpoint = torch.empty(4, hv, 128, 128, dtype=torch.bfloat16)
     replay = torch.empty(4, hv, 4, 257)
-    layer = NS(
-        vllm_config=cfg,
+    layer = _init_gdn_layer(
+        monkeypatch,
+        cfg,
         num_k_heads=16,
         tp_size=tp,
         kv_cache=(),
         A_log=torch.zeros(hv),
         dt_bias=torch.zeros(hv, dtype=torch.bfloat16),
     )
-    # Exercise the shared Qwen GDN constructor without loading weights.
-    monkeypatch.setattr(patch_qwen3_5, "_GDN_ORIGINAL_INIT", lambda layer: None)
-    monkeypatch.setattr(patch_qwen3_5, "initialize_packed_conv_weight", lambda layer: None)
-    monkeypatch.setattr(patch_qwen3_5, "initialize_gdn_checkpoints", lambda layer: None)
-    patch_qwen3_5._gdn_init_with_packed_weight(layer)
+    expected_tilelang = device_type == AscendDeviceType.A5 and has_tilelang
+    assert layer.use_tilelang_gdn_recoverssm is expected_tilelang
+    assert profile.call_count == int(has_tilelang)
+    profile.side_effect = AssertionError("Only layer initialization should query TileLang hardware support")
     cfg.compilation_config = NS(static_forward_context={"gdn": layer, "full_attn": NS()})
     cfg.scheduler_config = NS(max_num_seqs=16)
     tilelang, triton = Mock(), Mock()
@@ -107,7 +120,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
     out = torch.empty_like(v, memory_format=torch.contiguous_format)
     gates = torch.empty(4, hv, dtype=torch.bfloat16)
     indices, offsets, accepted = (torch.tensor(values, dtype=torch.int32) for values in ([1], [0, 4], [2]))
-    selected = tilelang if device_type == AscendDeviceType.A5 and has_tilelang else triton
+    selected = tilelang if expected_tilelang else triton
     tilelang.can_use_chunked_verify.return_value = True
     tilelang.verify.return_value = triton.verify.return_value = out
     verify = partial(
@@ -126,7 +139,7 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
         spec_query_len=4,
         out=out,
     )
-    assert verify(use_tilelang=provider.uses_tilelang_gdn_recovery(layer)) is out
+    assert verify(use_tilelang=layer.use_tilelang_gdn_recoverssm) is out
     assert selected.verify.call_args.args[4] is q
     assert selected.verify.call_args.kwargs["out"] is out
     context = GDNRecoverSSMCommitContext.create([layer], spec_query_len=4, max_num_reqs=16)
@@ -156,6 +169,10 @@ def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_til
         resolve.return_value = replacement
         context.commit(accepted, indices, offsets, commit_conv=False)
         assert replacement.commit.call_args.args[0] is tilelang.prepare_commit.return_value
+        # One layer without a TileLang candidate keeps the entire Commit group on Triton.
+        other = NS(kv_cache=layer.kv_cache, num_k_heads=16, tp_size=tp)
+        mixed = GDNRecoverSSMCommitContext.create([layer, other], spec_query_len=4, max_num_reqs=16)
+        assert mixed.commit_layout is None
     else:
         resolve.assert_not_called()
         assert triton.plan.call_args.kwargs["request_indices"] is mapping
@@ -186,16 +203,20 @@ def test_dense_mtp_target_requires_supported_gdn_layout(field, value):
     assert not supports_tilelang_gdn_recoverssm(cfg)
 
 
-def test_tilelang_dispatch_requires_layer_opt_in_and_replayssm(monkeypatch):
+def test_tilelang_candidate_requires_supported_model_and_recovery(monkeypatch):
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     monkeypatch.setattr(provider, "HAS_TILELANG", True)
-    cfg = NS(cache_config=NS(use_replayssm=True), speculative_config=NS(num_speculative_tokens=3))
-    layer = NS(vllm_config=cfg)
-    assert not provider.uses_tilelang_gdn_recovery(layer)
-    layer.supports_tilelang_gdn_recoverssm = True
-    assert provider.uses_tilelang_gdn_recovery(layer)
+    cfg = _config(dense=True)
+    assert _init_gdn_layer(monkeypatch, cfg).use_tilelang_gdn_recoverssm
+    cfg.model_config.hf_text_config.linear_num_value_heads = 32
+    layer = _init_gdn_layer(monkeypatch, cfg)
+    assert layer.use_gdn_recoverssm and not layer.use_tilelang_gdn_recoverssm
+    cfg = _config(dense=True)
     cfg.cache_config.use_replayssm = False
-    assert not provider.uses_tilelang_gdn_recovery(layer)
+    assert not _init_gdn_layer(monkeypatch, cfg).use_tilelang_gdn_recoverssm
+    cfg.cache_config.use_replayssm = True
+    cfg.speculative_config = None
+    assert not _init_gdn_layer(monkeypatch, cfg).use_tilelang_gdn_recoverssm
 
 
 @pytest.mark.parametrize("dense,hk,hv", [(False, 2, 8), (True, 16, 48)])
@@ -203,30 +224,30 @@ def test_short_windows_use_tilelang_for_bf16(monkeypatch, dense, hk, hv):
     monkeypatch.setattr(provider, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
     monkeypatch.setattr(provider, "HAS_TILELANG", True)
     config = _config(16 // hk, dense=dense)
-    layer = NS(vllm_config=config, supports_tilelang_gdn_recoverssm=supports_tilelang_gdn_recoverssm(config))
     state = torch.empty(1, hv, 128, 128, dtype=torch.bfloat16)
     monkeypatch.setattr(provider, "_tilelang_ops", lambda *args: "selected")
     for drafts in (1, 2):
         config.speculative_config.num_speculative_tokens = drafts
-        assert provider.uses_tilelang_gdn_recovery(layer)
+        assert _init_gdn_layer(monkeypatch, config).use_tilelang_gdn_recoverssm
         assert provider._resolve_ops(state, hk, drafts + 1) == "selected"
         assert provider._resolve_ops(state.float(), hk, drafts + 1) is None
     config.speculative_config.num_speculative_tokens = 4
-    assert not provider.uses_tilelang_gdn_recovery(layer)
+    assert not _init_gdn_layer(monkeypatch, config).use_tilelang_gdn_recoverssm
     config.speculative_config.num_speculative_tokens = 3
     assert provider._resolve_ops(state.float(), hk, 4) == "selected"
     if dense:
         config.speculative_config.method = "qwen3_5_mtp"
-    assert supports_tilelang_gdn_recoverssm(config)
+    assert _init_gdn_layer(monkeypatch, config).use_tilelang_gdn_recoverssm
+    monkeypatch.setattr(provider, "HAS_TILELANG", False)
+    for drafts in (1, 2):
+        config.speculative_config.num_speculative_tokens = drafts
+        assert not _init_gdn_layer(monkeypatch, config).use_tilelang_gdn_recoverssm
     config.speculative_config.draft_model_config = config.model_config
     assert not supports_tilelang_gdn_recoverssm(config)
     config.speculative_config.draft_model_config = None
     config.model_config.architecture = "Qwen3NextForCausalLM"
     config.model_config.hf_text_config.model_type = "qwen3_next"
     assert not supports_tilelang_gdn_recoverssm(config)
-    monkeypatch.setattr(provider, "HAS_TILELANG", False)
-    for window in (2, 3):
-        assert provider._resolve_ops(state, hk, window) is None
 
 
 def test_checkpoint_contract_and_invalid_geometry(monkeypatch):
