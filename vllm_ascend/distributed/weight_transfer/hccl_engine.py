@@ -25,7 +25,12 @@ from vllm.distributed.weight_transfer.nccl_engine import (
     NCCLWeightTransferEngine,
     NCCLWeightTransferUpdateInfo,
 )
-from vllm.distributed.weight_transfer.packed_tensor import chunks as packed_chunks
+from vllm.distributed.weight_transfer.packed_tensor import (
+    chunk_capacity,
+)
+from vllm.distributed.weight_transfer.packed_tensor import (
+    chunks as packed_chunks,
+)
 
 from vllm_ascend.distributed.weight_transfer import hccl_common
 from vllm_ascend.distributed.weight_transfer.hccl_common import (
@@ -302,21 +307,30 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             stream = torch.npu.current_stream()
             if self.packed:
                 buf: torch.Tensor | None = None
+                capacity = chunk_capacity(self.packed_buffer_size_bytes)
                 specs = ((m.shape, m.dtype) for m in meta)
                 for chunk in packed_chunks(specs, self.packed_buffer_size_bytes):
                     if not chunk.sent:
                         continue
                     if buf is None or buf.numel() < chunk.nbytes:
-                        buf = torch.empty(chunk.nbytes, dtype=torch.uint8, device=self.device)
+                        buf = None
+                        alloc_bytes = capacity if chunk.full else chunk.nbytes
+                        buf = torch.empty(alloc_bytes, dtype=torch.uint8, device=self.device)
                     self.model_update_group.broadcast(buf[: chunk.nbytes], src=src, stream=stream)
                     # Keep the receive buffer alive until HCCL has finished writing it.
                     stream.synchronize()
             else:
+                # TODO: vLLM v0.35.0 does not include https://github.com/vllm-project/vllm/pull/73834
+                # (commit: 888a1e1ea84a712458257b6b0030c8da2655f563), so upstream unpacked
+                # _discard still calls torch.cuda.current_stream(). Keep this local NPU
+                # path until all supported vLLM pairings include that commit (and verify
+                # async HCCL storage safety without per-tensor sync before delegating).
                 for m in meta:
                     weight = torch.empty(m.shape, dtype=m.dtype, device=self.device)
                     self.model_update_group.broadcast(weight, src=src, stream=stream)
                     # Keep the receive buffer alive until HCCL has finished writing it.
                     stream.synchronize()
+                    del weight
 
     def _post_send_sync(self) -> None:
         """Wait for this rank's transfer work to land before returning."""

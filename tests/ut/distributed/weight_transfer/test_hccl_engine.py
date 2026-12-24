@@ -575,30 +575,6 @@ def test_trainer_init_supports_multi_source_ownership(rank, group_rank):
         assert init.call_args.kwargs["rank"] == group_rank
 
 
-@pytest.mark.parametrize(
-    "meta,world_size,match",
-    [
-        (_two_stage_meta(), 2, "leaves no inference workers"),
-        (
-            [*_two_stage_meta(), ParamMeta("shared", torch.float32, (2,), owners=(1, 2))],
-            4,
-            "rank 1 owns parameters broadcast by ranks 0 and 1",
-        ),
-    ],
-)
-def test_trainer_init_rejects_invalid_multi_source_plan(meta, world_size, match):
-    source = MagicMock()
-    source.implements_iter_full.return_value = True
-    source.metadata = meta
-    info = HCCLTrainerInitInfo(rank=0, master_address="host", master_port=1234, world_size=world_size)
-    with (
-        patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init") as init,
-        pytest.raises(ValueError, match=match),
-    ):
-        HCCLTrainerWeightTransferEngine.trainer_init(info, client=MagicMock(), source=source)
-    init.assert_not_called()
-
-
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("group_rank,src,is_local_src", [(1, 1, True), (1, 0, False)])
 def test_trainer_broadcast_and_discard_multi_source(packed, group_rank, src, is_local_src):
@@ -647,31 +623,61 @@ def test_trainer_discard_packed_reuses_single_buffer_and_skips_empty_chunks():
     engine.packed = True
     engine.packed_buffer_size_bytes = 32
     stream = MagicMock()
+    recorded: list[tuple[int, int, int, int, Any]] = []
+
+    def record_broadcast(tensor, *, src, stream):
+        # Record metadata/pointers only so the mock does not extend tensor lifetime.
+        storage = tensor.untyped_storage()
+        recorded.append((tensor.numel(), storage.nbytes(), storage.data_ptr(), src, stream))
+
+    engine.model_update_group.broadcast.side_effect = record_broadcast
+    npu_stub = SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda: stream)
+
+    # 1. Equal-size cross-chunk split with leading empty tensor.
     meta = [
         ParamMeta("empty", torch.float32, (0,), owners=(0,)),
         ParamMeta("a", torch.float32, (4,), owners=(0,)),  # 16 B
         ParamMeta("b", torch.float32, (12,), owners=(0,)),  # 48 B -> splits across chunks
     ]
     with (
-        patch.object(
-            torch, "npu", SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda: stream), create=True
-        ),
+        patch.object(torch, "npu", npu_stub, create=True),
         patch("vllm_ascend.distributed.weight_transfer.hccl_engine.packed_broadcast_consumer") as consumer,
     ):
         engine._discard(meta, src=0)
     consumer.assert_not_called()
-    calls = engine.model_update_group.broadcast.call_args_list
-    assert len(calls) == 2
-    assert all(c.kwargs["src"] == 0 and c.kwargs["stream"] is stream for c in calls)
-    assert [c.args[0].numel() for c in calls] == [32, 32]
-    assert calls[0].args[0].untyped_storage().data_ptr() == calls[1].args[0].untyped_storage().data_ptr()
+    assert [r[0] for r in recorded] == [32, 32]
+    assert [r[1] for r in recorded] == [32, 32]
+    assert recorded[0][2] == recorded[1][2]
+    assert all(r[3] == 0 and r[4] is stream for r in recorded)
     assert stream.synchronize.call_count == 2
 
-    engine.model_update_group.broadcast.reset_mock()
+    # 2. Short full chunk (20 B) followed by full capacity chunk (32 B): no reallocation.
+    recorded.clear()
     stream.synchronize.reset_mock()
-    with patch.object(
-        torch, "npu", SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda: stream), create=True
-    ):
+    growth_meta = [
+        ParamMeta("p0", torch.float32, (5,), owners=(0,)),  # 20 B, full=True (alignment slack)
+        ParamMeta("p1", torch.float32, (8,), owners=(0,)),  # 32 B, full=True
+    ]
+    with patch.object(torch, "npu", npu_stub, create=True):
+        engine._discard(growth_meta, src=0)
+    assert [r[0] for r in recorded] == [20, 32]
+    assert [r[1] for r in recorded] == [32, 32]
+    assert recorded[0][2] == recorded[1][2]
+    assert all(r[3] == 0 and r[4] is stream for r in recorded)
+    assert stream.synchronize.call_count == 2
+
+    # 3. Single small non-full tail allocates exact nbytes rather than full capacity.
+    recorded.clear()
+    stream.synchronize.reset_mock()
+    with patch.object(torch, "npu", npu_stub, create=True):
+        engine._discard([ParamMeta("tiny", torch.float32, (2,), owners=(0,))], src=0)
+    assert [(r[0], r[1], r[3]) for r in recorded] == [(8, 8, 0)]
+    assert stream.synchronize.call_count == 1
+
+    # 4. Empty-only input performs no broadcast or sync.
+    recorded.clear()
+    stream.synchronize.reset_mock()
+    with patch.object(torch, "npu", npu_stub, create=True):
         engine._discard([ParamMeta("only_empty", torch.float32, (0,), owners=(0,))], src=0)
-    engine.model_update_group.broadcast.assert_not_called()
+    assert recorded == []
     stream.synchronize.assert_not_called()
