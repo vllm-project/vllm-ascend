@@ -2,6 +2,8 @@
 # Source head: 57f458067d08c8d86a04131f1c6fe3e47f5db109
 meta:
   date_updated: '2026-11-27'
+  supported_variants:
+    ascend_950dt: [w4a8_ascend]
   hardware:
     ascend_950dt: supported
     ascend_910c: verified
@@ -12,8 +14,7 @@ hardware_notes:
       Ascend.
   ascend_950dt:
     title: W4A8 checkpoint required
-    body: Select W4A8 (Ascend). Only the Eco-Tech/Kimi-K2.6-w4a8 checkpoint is covered by this Ascend recipe. Other inherited variants may remain visible in the current renderer and are not validated for
-      Ascend.
+    body: Use the Eco-Tech/Kimi-K2.6-w4a8 checkpoint on 950DT.
 hardware_opt_in_features:
   ascend_950dt:
   - spec_decoding

@@ -5,6 +5,8 @@
 # while guide_sections.ascend keeps the verified 310P serve recipe.
 meta:
   date_updated: 2026-11-27
+  supported_variants:
+    ascend_910b: [ascend_fp16]
   hardware:
     ascend_910b: supported
 
