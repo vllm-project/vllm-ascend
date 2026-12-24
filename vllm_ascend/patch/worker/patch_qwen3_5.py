@@ -140,7 +140,6 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
         if _uses_multimodal_rope(self):
             cos_sin = self.rotary_emb.cos_sin_cache
             q_weight, k_weight = self.q_norm.weight, self.k_norm.weight
-            # Direct lookup also adds the RMSNorm unit offset inside the kernel.
             gather_in_kernel = (
                 "mtp" not in self.attn.layer_name.split(".")
                 and qkv.is_contiguous()
@@ -151,6 +150,11 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
                 if positions.ndim == 1:
                     positions = positions.unsqueeze(0).expand(3, -1)
                 cos_sin = cos_sin[positions].to(qkv)
+
+            # Match GemmaRMSNorm: rounding 1 + weight to BF16 can erase small
+            # offsets before the Q/K multiply, regardless of how RoPE is gathered.
+            fp32_unit_offset = q_weight.dtype == k_weight.dtype == torch.bfloat16
+            if not (gather_in_kernel or fp32_unit_offset):
                 q_weight, k_weight = 1.0 + q_weight, 1.0 + k_weight
 
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
@@ -159,6 +163,7 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
                 k_weight=k_weight,
                 cos_sin=cos_sin,
                 positions=positions if gather_in_kernel else None,
+                fp32_unit_offset=fp32_unit_offset,
                 num_q_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
                 head_size=self.head_dim,
