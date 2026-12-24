@@ -550,92 +550,68 @@ class TestDSAMetadataBuilders(TestCase):
                     ) as mock_vision_swa,
                 ):
                     req = builder.build(0, common, common_ratio_to_sas_metadata={}, build_query=False).req_metadata
-                    post_img_req = builder.build(
-                        0,
-                        common.replace(mm_req_doc_ranges={0: [(0, 3)]}),
-                        common_ratio_to_sas_metadata={},
-                        build_query=False,
-                    ).req_metadata
-                    empty_req = builder.build(
-                        0, common.replace(mm_req_doc_ranges={0: []}), common_ratio_to_sas_metadata={}, build_query=False
-                    ).req_metadata
+                    for ranges in ([(0, 3)], []):
+                        skipped = common.replace(mm_req_doc_ranges={0: ranges})
+                        meta = builder.build(0, skipped, common_ratio_to_sas_metadata={}, build_query=False)
+                        self.assertIsNone(meta.req_metadata.vision_swa_indices)
                 mock_vision_swa.assert_called_once()
                 self.assertIsNotNone(req.sas_metadata)
                 self.assertIsNotNone(req.qli_metadata)
                 self.assertIsNotNone(req.start_pos)
                 self.assertIs(req.vision_swa_indices, indices)
-                self.assertIsNone(post_img_req.vision_swa_indices)
-                self.assertIsNone(empty_req.vision_swa_indices)
 
     def test_short_extend_in_decode_partition_is_batch_invariant(self):
         builder = self.builder
-        builder.decode_threshold = 1
         builder.model_config.hf_config.vision_n_layers = 1
         builder.model_config.hf_config.vision_max_n_token = 8
         builder.set_num_actual_tokens = dsa_v1.AscendDSAMetadataBuilder.set_num_actual_tokens.__get__(builder)
 
         def build(
-            batch: BatchSpec,
+            layout: tuple[BatchSpec, list[int], list[int]],
             ranges: dict[int, list[tuple[int, int]]],
             *,
             causal: bool = True,
             seq_lens_cpu: list[int] | None = None,
             decode_threshold: int = 1,
         ):
+            batch, positions, slots = layout
             builder.decode_threshold = decode_threshold
             common = create_common_attn_metadata(batch, builder.storage_block_size, torch.device("cpu"))
-            n = common.num_actual_tokens
-            post_img_prefill = batch.query_lens == [2] and batch.seq_lens == [9]
             cpu_lens = torch.tensor(seq_lens_cpu, dtype=torch.int32) if seq_lens_cpu is not None else common.seq_lens
             common = common.replace(
-                num_input_tokens=n,
+                num_input_tokens=common.num_actual_tokens,
                 seq_lens_cpu=cpu_lens,
                 _seq_lens_cpu=cpu_lens,
                 num_computed_tokens_cpu=common._num_computed_tokens_cpu,
                 _num_computed_tokens_cpu=None,
                 block_table_tensor=torch.tensor([[10, 11, 12], [20, 0, 0]][: batch.batch_size], dtype=torch.int32),
-                slot_mapping=torch.tensor(
-                    [47, 48] if post_img_prefill else [48, 49][:n] if batch.batch_size == 1 else [48, 80, 81][:n],
-                    dtype=torch.int32,
-                ),
-                positions=torch.tensor(
-                    [7, 8] if post_img_prefill else [8, 9][:n] if batch.batch_size == 1 else [8, 0, 1][:n]
-                ),
+                slot_mapping=torch.tensor(slots, dtype=torch.int32),
+                positions=torch.tensor(positions),
                 causal=causal,
                 mm_req_doc_ranges=ranges,
             )
             return builder.build(0, common, common_ratio_to_sas_metadata={})
 
-        solo, mixed = BatchSpec(seq_lens=[9], query_lens=[1]), BatchSpec(seq_lens=[9, 2], query_lens=[1, 2])
+        # Batch shape, query positions and physical slots.
+        solo = (BatchSpec(seq_lens=[9], query_lens=[1]), [8], [48])
+        draft = (BatchSpec(seq_lens=[10], query_lens=[2]), [8, 9], [48, 49])
+        mixed = (BatchSpec(seq_lens=[9, 2], query_lens=[1, 2]), [8, 0, 1], [48, 80, 81])
+        post_chunk = (BatchSpec(seq_lens=[9], query_lens=[2]), [7, 8], [47, 48])
+        image, multi, both_images = {0: [(1, 8)]}, {0: [(1, 8), (20, 25)]}, {0: [(1, 8)], 1: [(0, 1)]}
         in_img = [41, 42, 43, 44, 45, 46, 47, 48, -1]
+        cases = (
+            ("solo", solo, image, (1, 0), [in_img], None, 1),
+            ("multi_image_filtered", solo, multi, (1, 0), [in_img], None, 1),
+            ("adaptive_compacted_0_drafts", solo, image, (1, 0), [in_img], [11], 3),
+            ("adaptive_compacted_1_draft", draft, image, (1, 0), [in_img, [46, 47, 48, 49, -1]], [11], 3),
+            ("mixed_text", mixed, image, (1, 1), [in_img, [80, -1], [80, 81, -1]], None, 1),
+            ("mixed_image", mixed, both_images, (1, 1), [in_img, [80, 81, -1], [80, 81, -1]], None, 1),
+        )
         with patch.object(dsa_v1, "split_decodes_and_prefills", side_effect=split_decodes_and_prefills):
-            for name, batch, ranges, split, rows, cpu_lens, threshold in (
-                ("solo", solo, {0: [(1, 8)]}, (1, 0), [in_img], None, 1),
-                ("multi_image_filtered", solo, {0: [(1, 8), (20, 25)]}, (1, 0), [in_img], None, 1),
-                ("adaptive_compacted_0_drafts", solo, {0: [(1, 8)]}, (1, 0), [in_img], [11], 3),
-                (
-                    "adaptive_compacted_1_draft",
-                    BatchSpec(seq_lens=[10], query_lens=[2]),
-                    {0: [(1, 8)]},
-                    (1, 0),
-                    [in_img, [46, 47, 48, 49, -1]],
-                    [11],
-                    3,
-                ),
-                ("mixed_text", mixed, {0: [(1, 8)]}, (1, 1), [in_img, [80, -1], [80, 81, -1]], None, 1),
-                (
-                    "mixed_image",
-                    mixed,
-                    {0: [(1, 8)], 1: [(0, 1)]},
-                    (1, 1),
-                    [in_img, [80, 81, -1], [80, 81, -1]],
-                    None,
-                    1,
-                ),
-            ):
+            for name, layout, ranges, split, rows, cpu_lens, threshold in cases:
                 with self.subTest(case=name):
                     self.sas_op.reset_mock()
-                    meta = build(batch, ranges, seq_lens_cpu=cpu_lens, decode_threshold=threshold)
+                    meta = build(layout, ranges, seq_lens_cpu=cpu_lens, decode_threshold=threshold)
                     self.assertEqual((meta.num_decodes, meta.num_prefills), split)
                     indices = meta.req_metadata.vision_swa_indices
                     self.assertIsNotNone(indices)
@@ -645,23 +621,24 @@ class TestDSAMetadataBuilders(TestCase):
 
             self.assertEqual(
                 dsa_v1._active_vision_mm_ranges(
-                    {0: [(1, 8), (20, 25)]},
+                    multi,
                     torch.tensor([0, 1], dtype=torch.int32),
                     torch.tensor([11], dtype=torch.int32),
                     torch.tensor([8], dtype=torch.int32),
                     1,
                 ),
-                {0: [(1, 8)]},
+                image,
             )
 
             # Post-image prefill chunks, post-image decodes, and non-causal DSpark draft skip vision indices.
-            post_img_chunk = build(BatchSpec(seq_lens=[9], query_lens=[2]), {0: [(0, 6)]})
-            self.assertEqual((post_img_chunk.num_decodes, post_img_chunk.num_prefills), (0, 1))
-            self.assertIsNone(post_img_chunk.req_metadata.vision_swa_indices)
-            post_image = build(solo, {0: [(0, 7)]})
-            self.assertEqual((post_image.num_decodes, post_image.num_prefills), (1, 0))
-            self.assertIsNone(post_image.req_metadata.vision_swa_indices)
-            self.assertIsNone(build(solo, {0: [(1, 8)]}, causal=False).req_metadata.vision_swa_indices)
+            for layout, ranges, split, causal in (
+                (post_chunk, {0: [(0, 6)]}, (0, 1), True),
+                (solo, {0: [(0, 7)]}, (1, 0), True),
+                (solo, image, (1, 0), False),
+            ):
+                meta = build(layout, ranges, causal=causal)
+                self.assertEqual((meta.num_decodes, meta.num_prefills), split)
+                self.assertIsNone(meta.req_metadata.vision_swa_indices)
 
     def test_pcp_role_outputs_and_sharing_across_real_builders(self):
         for role, ratio in (("State", 4), ("SWA", 0), ("Attention", 4), ("Attention", 128), ("Indexer", 4)):

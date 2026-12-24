@@ -4859,14 +4859,11 @@ def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_erro
 @pytest.mark.parametrize("has_encoder_cache", [True, False], ids=["first-pp-rank", "later-pp-rank"])
 def test_ascend_model_state_forwards_mm_prefix_ranges_across_pp_stages(monkeypatch, has_encoder_cache):
     """Regression for vLLM #65996: every PP stage must forward mm_req_doc_ranges."""
-    monkeypatch.setattr(
-        model_state_module,
-        "get_ascend_config",
-        lambda: SimpleNamespace(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False),
-            xlite_graph_config=SimpleNamespace(enabled=False),
-        ),
+    ascend_cfg = SimpleNamespace(
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+        xlite_graph_config=SimpleNamespace(enabled=False),
     )
+    monkeypatch.setattr(model_state_module, "get_ascend_config", lambda: ascend_cfg)
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
             get_inputs_embeds_size=lambda: 8,
@@ -4889,14 +4886,9 @@ def test_ascend_model_state_forwards_mm_prefix_ranges_across_pp_stages(monkeypat
     state = AscendModelState(
         vllm_config, torch.nn.Linear(8, 8), EncoderCache() if has_encoder_cache else None, torch.device("cpu")
     )
+    image = SimpleNamespace(modality="image", mm_position=PlaceholderRange(offset=4, length=6))
     state.add_request(0, SimpleNamespace(req_id="text-req", mm_features=[]))
-    state.add_request(
-        1,
-        SimpleNamespace(
-            req_id="img-req",
-            mm_features=[SimpleNamespace(modality="image", mm_position=PlaceholderRange(offset=4, length=6))],
-        ),
-    )
+    state.add_request(1, SimpleNamespace(req_id="img-req", mm_features=[image]))
 
     buffers = AscendInputBuffers(4, 32, torch.device("cpu"))
     builder = _CaptureStateBuilder()
@@ -4920,7 +4912,6 @@ def test_ascend_model_state_forwards_mm_prefix_ranges_across_pp_stages(monkeypat
             base,
             req_ids=req_ids,
             num_reqs=actual,
-            num_reqs_after_padding=n,
             num_computed_tokens_np=computed_np,
             seq_lens=torch.from_numpy(seq_lens_np),
             seq_lens_np=seq_lens_np,
@@ -4936,15 +4927,14 @@ def test_ascend_model_state_forwards_mm_prefix_ranges_across_pp_stages(monkeypat
             kv_cache_config,
             for_capture=for_capture,
         )
-        assert builder.common_attn_metadata is not None
-        return builder.common_attn_metadata.mm_req_doc_ranges, builder.common_attn_metadata.num_computed_tokens_cpu
+        common = builder.common_attn_metadata
+        assert common is not None
+        return common.mm_req_doc_ranges, common.num_computed_tokens_cpu
 
-    ranges, computed_cpu = run(["text-req", "img-req"], [3, 7])
-    assert ranges == {1: [(4, 9)]}
-    assert computed_cpu is not None and torch.equal(computed_cpu, torch.tensor([3, 7], dtype=torch.int32))
-    padded_ranges, padded_computed = run(["text-req", "img-req", "pad-req"], [3, 7, 99], num_actual_reqs=2)
-    assert padded_ranges == {1: [(4, 9)]}
-    assert padded_computed is not None and torch.equal(padded_computed, torch.tensor([3, 7], dtype=torch.int32))
+    for ids, counts in ((["text-req", "img-req"], [3, 7]), (["text-req", "img-req", "pad-req"], [3, 7, 99])):
+        ranges, computed_cpu = run(ids, counts, num_actual_reqs=2)
+        assert ranges == {1: [(4, 9)]}
+        assert computed_cpu is not None and torch.equal(computed_cpu, torch.tensor([3, 7], dtype=torch.int32))
     assert run(["text-req", "img-req"], [3, 7], num_actual_reqs=1) == (None, None)
     assert run(["text-req"], [5]) == (None, None)
     assert run(["text-req", "img-req"], [3, 7], for_capture=True) == (None, None)
