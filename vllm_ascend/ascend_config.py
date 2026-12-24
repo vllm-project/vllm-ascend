@@ -733,6 +733,7 @@ class AscendConfig:
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
+            "mxfp4_moe_activation_mode": "default",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
@@ -908,6 +909,7 @@ class AscendConfig:
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
+    mxfp4_moe_activation_mode: Literal["default", "clip_7_8"] = "default"
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
     npu_op_timeout_seconds: int = Field(default=60, ge=1)
 

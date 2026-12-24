@@ -639,6 +639,16 @@ class TestAscendConfig(TestBase):
         self.assertTrue(ascend_fusion_config.fusion_ops_gmmswigluquant)
         self.assertFalse(ascend_config.rl_config.enabled)
         self.assertEqual(ascend_config.fp8_mode, "mxfp8")
+        self.assertEqual(ascend_config.mxfp4_moe_activation_mode, "default")
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_mxfp4_moe_activation_mode(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        config.additional_config = {"mxfp4_moe_activation_mode": "clip_7_8"}
+        self.assertEqual(init_ascend_config(config).mxfp4_moe_activation_mode, "clip_7_8")
+        with self.assertRaisesRegex(ValueError, "mxfp4_moe_activation_mode"):
+            AscendConfig(mxfp4_moe_activation_mode="invalid")
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

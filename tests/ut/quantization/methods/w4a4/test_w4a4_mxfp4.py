@@ -22,6 +22,47 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, COMPRESSED_TENSORS_METHOD
 
 
+class TestQwenBF16KVExperts(TestBase):
+    def test_mxfp4_expert_activations(self):
+        from vllm_ascend.models.qwen4_exp import moe_bf16kv as module
+
+        scheme = module.QwenBF16KVExperts.__new__(module.QwenBF16KVExperts)
+        self.assertFalse(scheme.supports_fused_activation(MoEActivation.SILU))
+        with patch.object(module.torch_npu, "npu_dynamic_mx_quant") as quant:
+            for width, project in (
+                (2048, scheme._quant_hidden_states),
+                (512, lambda x: scheme.apply_act_quant(Mock(), x)),
+            ):
+                with self.subTest(width=width):
+                    packed, scales = project(torch.empty((0, width), dtype=torch.bfloat16))
+                    self.assertEqual(packed.shape, (0, width // 2))
+                    self.assertEqual(scales.shape, (0, width // 64, 2))
+                    quant.assert_not_called()
+                    x = torch.ones((1, width), dtype=torch.bfloat16)
+                    quant.return_value = (
+                        torch.empty((1, width // 2), dtype=torch.uint8),
+                        torch.empty((1, width // 64, 2), dtype=torch.uint8),
+                    )
+                    packed, scales = project(x)
+                    self.assertIs(packed, quant.return_value[0])
+                    self.assertIs(scales, quant.return_value[1])
+                    quant.assert_called_once_with(
+                        x,
+                        dst_type=module.torch_npu.float4_e2m1fn_x2,
+                        block_size=32,
+                        scale_alg=DynamicMXQuantScaleAlg.FP4_CEIL,
+                        dst_type_max=7.0,
+                        round_mode="round",
+                    )
+                    quant.reset_mock()
+            packed = torch.empty((1, 1024), dtype=torch.uint8)
+            scales = torch.empty((1, 32, 2), dtype=torch.uint8)
+            reused, reused_scales = scheme._quant_hidden_states(packed, scales)
+            self.assertIs(reused, packed)
+            self.assertIs(reused_scales, scales)
+            quant.assert_not_called()
+
+
 class TestAscendW4A4MXFP4LinearMethod(TestBase):
     @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.get_current_vllm_config")
     def setUp(self, mock_vllm):

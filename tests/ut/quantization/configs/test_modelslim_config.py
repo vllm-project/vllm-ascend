@@ -259,6 +259,46 @@ class TestAscendModelSlimConfig(TestBase):
             return_success=True,
         )
 
+    def test_qwen_mxfp4_bf16_kv_expert_selection(self):
+        from vllm_ascend.quantization.configs import modelslim_config as module
+
+        config = MagicMock()
+        config.model_config.dtype = torch.bfloat16
+        config.model_config.hf_text_config = SimpleNamespace(
+            hidden_size=2048, moe_intermediate_size=512, hidden_act="silu"
+        )
+        config.parallel_config = SimpleNamespace(tensor_parallel_size=1, enable_expert_parallel=False)
+        config.quant_config.quant_description = {}
+        config.cache_config.cache_dtype = "auto"
+        with (
+            patch.object(module, "get_ascend_config") as get_config,
+            patch.object(module, "get_current_hardware_profile") as profile,
+        ):
+            profile.return_value.supports.return_value = True
+            get_config.return_value.mxfp4_moe_activation_mode = "default"
+            select = module._use_qwen_bf16_kv_moe
+            self.assertFalse(select(config, "qwen4_exp", "W4A4_MXFP4"))
+            get_config.return_value.mxfp4_moe_activation_mode = "clip_7_8"
+            for model, cache, tp, ep, group, expected in (
+                ("qwen4_exp", "auto", 1, False, 32, True),
+                ("qwen4_exp_mtp", "bfloat16", 1, False, 32, True),
+                ("qwen4_moe", "auto", 1, False, 32, True),
+                ("qwen4_exp", "mxfp4", 1, False, 32, False),
+                ("qwen4_exp", "auto", 2, False, 32, False),
+                ("qwen4_exp", "auto", 1, True, 32, False),
+                ("qwen4_exp", "auto", 1, False, 16, False),
+                ("other", "auto", 1, False, 32, False),
+            ):
+                with self.subTest(model=model, cache=cache, tp=tp, ep=ep, group=group):
+                    config.cache_config.cache_dtype = cache
+                    config.parallel_config.tensor_parallel_size = tp
+                    config.parallel_config.enable_expert_parallel = ep
+                    config.quant_config.quant_description = {"group_size": group}
+                    self.assertEqual(select(config, model, "W4A4_MXFP4"), expected)
+            self.assertFalse(select(config, "qwen4_exp", "W4A8_MXFP4"))
+            profile.return_value.supports.return_value = False
+            self.assertFalse(select(config, "qwen4_exp", "W4A4_MXFP4"))
+
     def test_get_quant_method_for_moe_installs_modelslim_weight_loader(self):
         layer = RoutedExperts.__new__(RoutedExperts)
         torch.nn.Module.__init__(layer)
