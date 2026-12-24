@@ -35,6 +35,10 @@ try:
 except ImportError:
     Qwen3_5MultiTokenPredictor = None
     IntermediateTensors = None
+try:
+    from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MTP
+except ImportError:
+    Qwen3_5MTP = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
@@ -47,6 +51,11 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.quantization.quarot_mtp_boundary import (
+    prepare_quarot_target_hidden_states,
+    quarot_mtp_packed_final_states,
+    wrap_quarot_mtp_load_weights,
+)
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -341,7 +350,7 @@ if Qwen3_5MultiTokenPredictor is not None:
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Backport upstream Qwen3.5 MTP behavior: the local drafter runs on the
         # last PP stage and should always combine token embeddings with the
         # target hidden states instead of consuming PP intermediate tensors.
@@ -377,6 +386,14 @@ if Qwen3_5MultiTokenPredictor is not None:
                     "residual": residual,
                 }
             )
+
+        output = getattr(self, "quarot_mtp_output", None)
+        if output is not None:
+            combined = quarot_mtp_packed_final_states(hidden_states, residual, self.norm.variance_epsilon, output)
+            if mtp_layer.use_attn_reduce_scatter_for_moe:
+                combined = tensor_model_parallel_all_gather(combined, 0)[: positions.shape[-1]]
+            logits_hidden, feedback_hidden = combined.chunk(2, dim=-1)
+            return logits_hidden, feedback_hidden
 
         hidden_states, _ = self.norm(hidden_states, residual)
         if mtp_layer.use_attn_reduce_scatter_for_moe:
@@ -418,6 +435,9 @@ def _patch_gdn_model_state_classmethods(target):
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
     if Qwen3_5MultiTokenPredictor is not None:
         Qwen3_5MultiTokenPredictor.forward = qwen3_5_mtp_forward
+    if Qwen3_5MTP is not None:
+        Qwen3_5MTP.load_weights = wrap_quarot_mtp_load_weights(Qwen3_5MTP.load_weights)
+        Qwen3_5MTP.prepare_target_hidden_states = prepare_quarot_target_hidden_states
 
     Qwen3NextAttention.forward = AscendQwen3NextAttention.forward
     # Sequence-parallel decoder layout (upstream SP-MoE contract plus the dense

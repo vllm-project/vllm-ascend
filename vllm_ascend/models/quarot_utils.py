@@ -17,6 +17,7 @@ from torch import nn
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 
+from vllm_ascend.quantization.quarot import rotate_blocks
 from vllm_ascend.utils import (
     get_rotation_matrix,
     get_rotation_path,
@@ -115,8 +116,8 @@ def load_quarot_target_layer(
     )
 
 
-# Process the first linear weight with rotation matrix, if the target model uses rotary quantization
-def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor):
+def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor) -> torch.Tensor:
+    """Align the draft projection one input block at a time to bound FP32 temporary memory."""
     assert linear_weight.shape[1] % rotation_weight.shape[0] == 0, (
         f"Linear weight shape[1] must be a multiple of rotation weight shape[0],"
         f" but get {linear_weight.shape[1]=} and {rotation_weight.shape[0]=}"
@@ -128,7 +129,7 @@ def process_weight(linear_weight: torch.Tensor, rotation_weight: torch.Tensor):
     for start_pos in range(0, linear_weight.shape[1], hidden_size):
         linear_weight_chunked = linear_weight[:, start_pos : start_pos + hidden_size].to(torch.float32)
         processed_weight[:, start_pos : start_pos + hidden_size].copy_(
-            torch.matmul(linear_weight_chunked, rotation_weight)
+            rotate_blocks(linear_weight_chunked, rotation_weight)
         )
     return processed_weight.to(ori_dtype)
 
