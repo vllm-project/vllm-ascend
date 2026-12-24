@@ -1026,6 +1026,13 @@ class D2RHThread(threading.Thread):
             logger.debug("[D2RH Thread] block_map entries=%d", len(block_map))
 
         if not any(remote_block_ids):
+            # A rejected draft still owns producer references. Complete the
+            # handshake without reading or publishing any host pages.
+            for port in remote_handshake_ports:
+                host, _ = resolve_remote_host_for_handshake_port(
+                    remote_port, port, remote_host, remote_engine_id, remote_multi_nodes_meta_mapping
+                )
+                self._send_done_recv_signal(remote_request_id, host, port, remote_port_send_num)
             return
 
         # Validate the complete PP plan before any transfer/producer release.
@@ -1345,11 +1352,24 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
             self.vllm_config.kv_transfer_config.get_from_extra_config("d2rh_log_full_block_map", True)
         )
         self.cpu_host = get_ip()
+        self._host_page_scales = self._get_host_page_scales(self.kv_group2layeridx, cpu_block_size_scale)
         self.kv_caches_base_addr[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_kv_caches_base_addr
         self.remote_te_port[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_te_rpc_port
         self.remote_block_size_scale[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_block_size_scale
         self.remote_block_stride_per_addr[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_block_stride_per_addr
         self.remote_kv_group2layeridx[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = self.kv_group2layeridx
+
+    @staticmethod
+    def _get_host_page_scales(
+        groups: dict[int, tuple[dict[str, Any], list[int]]], scales: list[list[int]]
+    ) -> dict[int, int]:
+        # Mirror V1's _get_kernel_block_ids. Mamba and circular groups keep
+        # physical IDs even when their underlying tensors have multiple slots.
+        return {
+            group_id: scales[layers[0]][0]
+            for group_id, (spec, layers) in groups.items()
+            if layers and spec["kv_cache_spec_type"] != "MambaSpec" and not spec.get("is_circular", False)
+        }
 
     def _transfer_kv_cache_all_groups(self, req_meta: dict[str, Any]) -> None:
         request_id = req_meta["request_id"]
@@ -1357,6 +1377,8 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         block_map = self.remote_local_block_map.get(remote_request_id) or self.remote_local_block_map.get(request_id)
         if block_map is None:
             raise RuntimeError(f"CPU staging block map missing for request {remote_request_id}.")
+        if not block_map and not any(req_meta["local_block_ids"]):
+            return
         if self.log_full_block_map:
             logger.info("[H2D Thread] block_map: %s", block_map)
         else:
@@ -1370,18 +1392,21 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         cpu_remote_block_ids_groups: list[list[int]] = []
         for group_id, group_block_ids in enumerate(remote_block_ids):
             group_remote_tp_offset = offset_by_group.get(group_id, 0)
+            scale = self._host_page_scales.get(group_id, 1)
             mapped_group_block_ids: list[int] = []
-            for block_id in group_block_ids:
+            for kernel_id in group_block_ids:
+                block_id, offset = divmod(kernel_id, scale)
                 key_with_offset = (group_id, block_id, group_remote_tp_offset)
                 key_legacy = (group_id, block_id)
                 if key_with_offset in block_map:
-                    mapped_group_block_ids.append(block_map[key_with_offset])
+                    host_page = block_map[key_with_offset]
                 elif key_legacy in block_map:
-                    mapped_group_block_ids.append(block_map[key_legacy])
+                    host_page = block_map[key_legacy]
                 else:
                     raise RuntimeError(
                         f"CPU staging block map missing key {(group_id, block_id)} for request {remote_request_id}."
                     )
+                mapped_group_block_ids.append(host_page * scale + offset)
             cpu_remote_block_ids_groups.append(mapped_group_block_ids)
         cpu_remote_block_ids: BlockIds = tuple(cpu_remote_block_ids_groups)
         cpu_req_meta = dict(req_meta)
@@ -2199,6 +2224,19 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             # START_PULL serializes a copy of params. Publish the D-local
             # prefix hit before that message is built and sent.
             params["num_computed_tokens"] = num_computed_tokens
+            actual = self._state_prefill_token_count(len(request.prompt_token_ids or []))
+            count = remote_prefix_tokens(
+                request,
+                actual,
+                num_computed_tokens,
+                self.kv_cache_config.hash_block_size,
+                self.vllm_config.num_hash_lookahead_tokens,
+            )
+            # A delayed retry must not turn a release-only pull into a hit.
+            release_only = not count or params.get("_d2rh_release_only", False)
+            if release_only:
+                params["_d2rh_release_only"] = True
+                count = 0
             if request.request_id not in self.all_requests:
                 block_hashes = request.block_hashes
                 first_hash = bytes(block_hashes[0]).hex()[:16] if block_hashes else "none"
@@ -2214,7 +2252,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
                 )
                 got_staging_full = False
                 decode_block_hashes = None
-                if self.host_cache_hash_source == "decode":
+                if not release_only and self.host_cache_hash_source == "decode":
                     decode_block_hashes = self._d2rh_get_decode_block_hashes(
                         request,
                         tuple(params.get("remote_block_ids") or ()),
@@ -2222,7 +2260,10 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
                 for decode_tp_rank in range(self._decode_tp_size):
                     d2rh_port = get_d2rh_zmq_port(self.vllm_config, decode_tp_rank)
                     pull_params = self._build_start_pull_params(request.request_id, params, decode_tp_rank)
-                    if decode_block_hashes is not None:
+                    if release_only:
+                        pull_params["remote_block_ids"] = ()
+                        pull_params["d2rh_block_hashes"] = ()
+                    elif decode_block_hashes is not None:
                         pull_params["d2rh_block_hashes"] = decode_block_hashes
                     resp = self._send_start_pull(request.request_id, pull_params, d2rh_port)
                     if resp == STAGING_FULL:
@@ -2240,16 +2281,6 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             with self.listeningthread.ready_lock:
                 if request.request_id not in self.listeningthread.ready_request:
                     return None, False  # type: ignore[return-value]
-                token_ids = request.prompt_token_ids or []
-                actual = self._state_prefill_token_count(len(token_ids))
-                params["num_computed_tokens"] = num_computed_tokens
-                count = remote_prefix_tokens(
-                    request,
-                    actual,
-                    num_computed_tokens,
-                    self.kv_cache_config.hash_block_size,
-                    self.vllm_config.num_hash_lookahead_tokens,
-                )
                 return count, count > 0
 
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
@@ -2608,6 +2639,7 @@ class MooncakeD2RHConnectorV1(BaseMooncakeConnector):
     ):
         assert vllm_config.kv_transfer_config is not None
         self._kv_transfer_config = vllm_config.kv_transfer_config
+        self._kv_cache_config = kv_cache_config
         self.engine_id = self._kv_transfer_config.engine_id
         self._connector_metadata = MooncakeConnectorMetadata()
         self.connector_scheduler: MooncakeConnectorScheduler | None

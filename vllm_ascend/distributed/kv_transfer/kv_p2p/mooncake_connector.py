@@ -2370,6 +2370,9 @@ class MooncakeConnectorWorker:
         if kv_cache_group_id is not None:
             serialized["kv_cache_group_id"] = kv_cache_group_id
         if isinstance(kv_cache_spec, MambaSpec):
+            # Consumers dispatch by wire type. LegacyMambaSpec also carries
+            # a final state, not a dense table indexed by prompt position.
+            serialized["kv_cache_spec_type"] = "MambaSpec"
             serialized["shapes"] = [list(shape) for shape in kv_cache_spec.shapes]
             serialized["dtype_sizes"] = [
                 torch.tensor([], dtype=dtype).element_size()
