@@ -1,0 +1,6 @@
+pr: 28268
+entries:
+  - category: bugfix
+    text: >-
+      Fixed packed HCCL and NPU IPC weight updates failing with a byte-view
+      stride error when a weight shard is an empty or single-element slice.
