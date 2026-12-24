@@ -354,6 +354,18 @@ class SFAPDRD2HScheduler:
         # (main MLA) / HBM (indexer). Async relative to engine execution.
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_prefill"):
+            metaserver = params.get("metaserver")
+            if metaserver is not None and not params.get("do_virtual", False):
+                try:
+                    _validate_metaserver_url(metaserver)
+                except ValueError as error:
+                    logger.error(
+                        "Invalid metaserver URL for request %s; skipping remote prefill: %s",
+                        request.request_id,
+                        error,
+                    )
+                    params["do_remote_prefill"] = False
+                    return 0, False
             if getattr(self, "_dspark_context_groups", ()):
                 contexts = self._dspark_context_requests
                 # Remote-prefill waiters do not count against RUNNING. Bound
@@ -401,6 +413,10 @@ class SFAPDRD2HScheduler:
         params = request.kv_transfer_params
         if params is None or not params.get("do_remote_prefill"):
             return
+
+        metaserver = params.get("metaserver")
+        if metaserver is not None and not params.get("do_virtual", False):
+            _validate_metaserver_url(metaserver)
 
         block_ids_by_group = SFAPDRD2HProducerScheduler._normalize_block_ids(blocks.get_block_ids())
         required_group = max(self.main_group_idx, self.indexer_group_idx)
@@ -480,7 +496,6 @@ class SFAPDRD2HScheduler:
         # HTTP result; old proxies return 500 for extra prompt-list children
         # even though the first child has already dispatched the whole batch.
         params["do_remote_prefill"] = False
-        metaserver = params.get("metaserver")
         if metaserver is not None and not params.get("do_virtual", False):
             with self._metaserver_lock:
                 self._cancelled_metaserver_requests.discard(request.request_id)
@@ -735,6 +750,7 @@ class SFAPDRD2HScheduler:
                     request_id,
                     error,
                 )
+                self._cleanup_finished_request(request_id)
                 return
             logger.error(
                 "Access metaserver failed for request %s; retrying in %.1f seconds: %s",

@@ -1022,6 +1022,18 @@ class MooncakeLayerwiseConnectorScheduler:
         )
 
         if params is not None and params.get("do_remote_prefill"):
+            metaserver = params.get("metaserver")
+            if metaserver is not None and not params.get("do_virtual", False):
+                try:
+                    _validate_metaserver_url(metaserver)
+                except ValueError as error:
+                    logger.error(
+                        "Invalid metaserver URL for request %s; skipping remote prefill: %s",
+                        request.request_id,
+                        error,
+                    )
+                    params["do_remote_prefill"] = False
+                    return 0, False
             # Remote prefill: get all prompt blocks from remote.
             assert num_computed_tokens % min(self.block_size) == 0
             count = max(self._hybrid_prefill_token_count(len(request.prompt_token_ids)) - num_computed_tokens, 0)
@@ -1043,6 +1055,9 @@ class MooncakeLayerwiseConnectorScheduler:
 
         if params is not None and params.get("do_remote_prefill"):
             do_virtual = params.get("do_virtual", False)
+            metaserver = params.get("metaserver")
+            if metaserver is not None and not do_virtual:
+                _validate_metaserver_url(metaserver)
             local_block_ids = (blocks.get_block_ids()) if num_external_tokens > 0 else []
             remote_block_ids = self._trim_hybrid_remote_block_ids(local_block_ids, len(request.prompt_token_ids))
             remote_cached_tokens = request.num_computed_tokens

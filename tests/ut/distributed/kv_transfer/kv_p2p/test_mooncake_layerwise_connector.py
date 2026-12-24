@@ -1001,6 +1001,38 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
             json={"request_id": "req-1"},
         )
 
+    def test_get_num_new_matched_tokens_rejects_invalid_metaserver_url(self):
+        self.scheduler.executor.submit = MagicMock()
+        blocks = _MockBlocks(unhashed=[], block_ids_tuple=([4, 5],))
+        for bad_url in ("", "/relative/path", "file:///etc/passwd", "http://[::1"):
+            with self.subTest(bad_url=bad_url):
+                request = MockRequest(
+                    "req1",
+                    prompt_token_ids=list(range(16)),
+                    kv_transfer_params={"do_remote_prefill": True, "metaserver": bad_url},
+                )
+                self.assertEqual(self.scheduler.get_num_new_matched_tokens(request, 0), (0, False))
+                self.assertFalse(request.kv_transfer_params["do_remote_prefill"])
+                self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens=16)
+                self.assertNotIn("req1", self.scheduler._reqs_need_recv)
+        self.scheduler.executor.submit.assert_not_called()
+
+    def test_update_state_after_alloc_rejects_invalid_metaserver_url_before_registering(self):
+        self.scheduler.executor.submit = MagicMock()
+        request = MockRequest(
+            "req1",
+            prompt_token_ids=list(range(16)),
+            kv_transfer_params={"do_remote_prefill": True, "metaserver": "/relative/path"},
+        )
+        blocks = _MockBlocks(unhashed=[], block_ids_tuple=([4, 5],))
+
+        with self.assertRaises(ValueError):
+            self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens=16)
+
+        self.assertTrue(request.kv_transfer_params["do_remote_prefill"])
+        self.assertNotIn("req1", self.scheduler._reqs_need_recv)
+        self.scheduler.executor.submit.assert_not_called()
+
 
 class _MockBlocks:
     def __init__(self, unhashed, block_ids_tuple=None):
