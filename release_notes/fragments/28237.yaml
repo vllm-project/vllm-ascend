@@ -1,0 +1,8 @@
+pr: 28237
+entries:
+  - category: feature
+    text: >-
+      Users running Qwen3.6-35B on Ascend A3 with TP1, TP2 or TP4 can
+      enable MegaGDN for pure speculative decode by setting
+      `enable_mega_gdn_decode` to true. This requires RecoverSSM and
+      a compatible FlashInfer Ascend wheel.
