@@ -1,0 +1,10 @@
+pr: 28326
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a worker startup crash (ModuleNotFoundError: No module named
+      'fla_npu') when serving non-GDN/KDA models without the optional
+      flash-linear-attention-npu package installed. Users running models that
+      do not use GDN or KDA layers no longer need to install fla_npu; invoking
+      GDN/KDA operators without it now raises an ImportError with installation
+      guidance.
