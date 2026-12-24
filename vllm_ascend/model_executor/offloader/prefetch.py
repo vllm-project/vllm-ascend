@@ -393,6 +393,7 @@ class _ModuleOffloader(VllmModuleOffloader):
         copy_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
         nd_copies: list[tuple[str, torch.Tensor, torch.Tensor]] = []
         missing_raw: list[str] = []
+        unpinned_raw: list[str] = []
         raw_bytes = 0
 
         for name, offloader in self._param_offloaders.items():
@@ -430,6 +431,8 @@ class _ModuleOffloader(VllmModuleOffloader):
                     dst_views.append(dst_view)
                 self._nz_host_storages[name] = host_storage
                 raw_bytes += buffer_bytes
+                if not host_storage.is_pinned():
+                    unpinned_raw.append(name)
                 # The ND host copy is superseded by the raw NZ bytes.
                 offloader._cpu_storage = None
             else:
@@ -453,6 +456,18 @@ class _ModuleOffloader(VllmModuleOffloader):
                 f"(enable_custom_op()={enable_custom_op()}), so the prefetch would fall "
                 f"back to an ND->NZ aclop Cast that cannot run during NPU graph capture. "
                 f"Use enforce_eager=True, or disable NZ weights "
+                f"(additional_config={{'weight_nz_mode': 0}})."
+            )
+
+        if unpinned_raw and _graph_capture_enabled():
+            raise RuntimeError(
+                f"CPU weight offload is incompatible with ACL graph capture for "
+                f"{len(unpinned_raw)} parameter(s) stored in FRACTAL_NZ: the pinned "
+                f"host storage is required because aclrtMemcpyAsync on pageable "
+                f"memory is not allowed during ACL graph capture "
+                f"(should_pin_memory()={should_pin_memory()}). Unset "
+                f"VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY, or use "
+                f"enforce_eager=True, or disable NZ weights "
                 f"(additional_config={{'weight_nz_mode': 0}})."
             )
 
@@ -481,6 +496,10 @@ class _ModuleOffloader(VllmModuleOffloader):
                 )
                 dst_view.copy_(src_view, non_blocking=True)
             for src_view, dst_view in zip(self._nz_memcpy_src_views, self._nz_memcpy_dst_views):
+                assert not should_pin_memory() or src_view.is_pinned(), (
+                    "host NZ storage is not pinned! raw H2D memcpy from non-pinned "
+                    "memory is unsafe during ACL graph capture."
+                )
                 _raw_memcpy(src_view, dst_view)
             for name, cpu_storage, gpu_buffer in self._nd_copies:
                 assert not should_pin_memory() or cpu_storage.is_pinned(), (

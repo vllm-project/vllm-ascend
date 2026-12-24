@@ -231,6 +231,11 @@ def prefetch():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
+    # Pin-memory allocation is unavailable on this CPU harness; treat
+    # harness host storages as pinned so the pin assertions exercise the guard.
+    real_is_pinned = torch.Tensor.is_pinned
+    torch.Tensor.is_pinned = lambda self: True
+
     # Raw memcpy is a real host-to-host byte move in this CPU harness.
     def fake_raw_memcpy(src, dst):
         assert src.numel() == dst.numel()
@@ -242,6 +247,7 @@ def prefetch():
         yield module
     finally:
         module._raw_memcpy = real_raw_memcpy
+        torch.Tensor.is_pinned = real_is_pinned
         for name, value in old_cuda.items():
             setattr(torch.cuda, name, value)
         for name, value in saved.items():
@@ -371,3 +377,12 @@ def test_eager_mode_without_raw_memcpy_keeps_legacy_copy(prefetch):
     assert len(inst._nz_src_views) == 0
     assert len(inst._nd_copies) == 1
     assert inst._param_offloaders["w13_weight"]._cpu_storage is cpu_storage
+
+
+def test_graph_mode_without_pinned_host_fails_fast(prefetch):
+    inst, _, _, _ = _make_instance(prefetch, "w13_weight", (2, 4, 8), is_nz=True)
+    prefetch._graph_capture_enabled = lambda: True
+    torch.Tensor.is_pinned = lambda self: False
+    # A non-pinned host storage is unsafe for aclrtMemcpyAsync inside graph capture.
+    with pytest.raises(RuntimeError, match="pinned host storage is required"):
+        inst.post_init()
