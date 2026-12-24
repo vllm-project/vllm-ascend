@@ -8,12 +8,14 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVCacheStoreSendingThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
@@ -497,17 +499,17 @@ def test_aligned_boundary_put_uses_exact_state_without_positional_mamba_save(par
     ],
 )
 def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exists, exists, expected_keys):
-    send = object.__new__(KVCacheStoreSendingThread)
-    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
-    send.m_store = SimpleNamespace(
+    db = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-", group_block_len=[[16], [16]])
+    store = SimpleNamespace(
         requires_exists_before_put=requires_exists,
         exists=Mock(return_value=exists),
         put=Mock(return_value=True),
     )
-    send._get_block_size = Mock(return_value=16)
+    send = KVCacheStoreSendingThread(store, db, 16, tp_rank=0)
     send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
     req = metadata.ReqMeta(
         "boundary",
+        session_id=None if requires_exists else "conversation-A",
         block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
         boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8), metadata.BoundaryPut(0, 1, 4)],
     )
@@ -517,26 +519,45 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
         assert actual_keys == expected_keys
         assert addrs == ([[200]] if requires_exists else [[100], [200]])
         assert sizes == [[16]] * len(expected_keys)
-        # No session id on this meta: affinity falls back to the request id.
-        assert session_ids == ["boundary"] * len(expected_keys)
+        assert session_ids == (["boundary"] if requires_exists else ["conversation-A"] * 2)
     else:
         send.m_store.put.assert_not_called()
     if not requires_exists:
         send.m_store.exists.assert_not_called()
 
 
-def test_boundary_put_keeps_session_affinity():
-    send = object.__new__(KVCacheStoreSendingThread)
-    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
-    send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
-    send._get_block_size = Mock(return_value=16)
-    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
-    req = metadata.ReqMeta(
-        "turn-2",
-        session_id="conversation-A",
-        block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
-        boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8)],
-    )
-    assert send._store_boundary_puts(req) is True
-    _, _, _, session_ids = send.m_store.put.call_args.args
-    assert session_ids == ["conversation-A", "conversation-A"]
+def test_shared_host_boundary_puts_keep_indexer_on_follower(finishing_tail):
+    scheduler, request = finishing_tail
+    scheduler.enable_partial_hash_hits = False
+    scheduler.grouped_block_size = sizes = [4, 16, 4]
+    scheduler.cacheable_group_ids = [0, 1, 2]
+    scheduler.host_group_id = 2
+    device, host = BlockPool(51, True, 4), BlockPool(102, True, 4)
+    scheduler.bind_gpu_block_pool(device)
+    manager = Mock()
+    manager.coordinator.single_type_managers = [None, None, Mock(block_pool=host)]
+    scheduler.bind_kv_cache_manager(manager)
+    # Host and Indexer block IDs overlap, but each pool owns its references.
+    tables = ([0] * 8 + [5, 6, 7], [50], [0] * 8 + [5, 101, 7])
+    scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)])
+    req = scheduler._finished_partial_tail_metas["tail"]
+    keys = [metadata.KeyMetadata("model", 0, 0, 0, i) for i in range(3)]
+    for rank in (0, 1):
+        db = metadata.ChunkedTokenDatabase(keys, sizes, None, 4)
+        db.set_group_buffers(
+            {0: [1000], 1: [2000], 2: [] if rank else [3000]}, {0: [4], 1: [16], 2: [] if rank else [4]}
+        )
+        store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
+        host_ids = frozenset() if rank else frozenset({2})
+        send = KVCacheStoreSendingThread(store, db, sizes, tp_rank=rank, tp_size=2, host_memory_group_ids=host_ids)
+        assert send._store_boundary_puts(req)
+        calls = store.put.call_args_list
+        assert calls[0].args[1] == [[1020], [1024], [1028], [2800]]
+        if rank:
+            assert len(calls) == 1
+        else:
+            assert calls[0].kwargs["memory_location"] == MemoryLocation.DEVICE
+            assert calls[1].kwargs["memory_location"] == MemoryLocation.HOST
+            assert calls[1].args[1] == [[3020], [3404], [3028]]
+        scheduler._in_flight_save_blocks.complete({req.event_id: 1}, device)
+        assert device.blocks[5].ref_cnt == host.blocks[5].ref_cnt == host.blocks[101].ref_cnt == 1 - rank

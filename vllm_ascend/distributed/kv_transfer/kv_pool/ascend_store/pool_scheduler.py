@@ -897,6 +897,8 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
 class KVPoolScheduler(BaseKVPoolScheduler):
     """Scheduler for whole-block KV pool transfers."""
 
+    host_group_id: int | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -905,6 +907,10 @@ class KVPoolScheduler(BaseKVPoolScheduler):
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self._failed_external_load_req_ids: set[str] = set()
+        if kv_cache_config is not None and has_hisparse_cache_layout(kv_cache_config):
+            self.host_group_id = next(
+                (i for i, group in enumerate(kv_cache_config.kv_cache_groups) if group.host_resident), None
+            )
         self._in_flight_save_blocks = InFlightSaveBlockTracker(
             vllm_config.parallel_config.world_size, self.swa_group_ids
         )
@@ -945,10 +951,12 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
-        self._in_flight_save_blocks.retain(
-            req_meta,
-            self._block_pool,
-        )
+        host_pool = None
+        if self.host_group_id is not None and req_meta.boundary_puts:
+            # HiSparse binds the Host pool after the KV cache manager is created.
+            assert self._kv_cache_manager is not None
+            host_pool = self._kv_cache_manager.coordinator.single_type_managers[self.host_group_id].block_pool
+        self._in_flight_save_blocks.retain(req_meta, self._block_pool, self.host_group_id, host_pool)
 
     def _partial_tail_non_mamba_puts(self, req_meta: ReqMeta) -> list[BoundaryPut]:
         """Locate the non-Mamba blocks a partial-tail save publishes.
@@ -1059,10 +1067,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             completed_token_len=request.num_computed_tokens,
             boundary_puts=mamba_puts,
         )
-        req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *mamba_puts]
         assert request.request_id not in self._finished_partial_tail_metas
         # This job has no normal save range. Pin only its exact boundary sources.
-        self._in_flight_save_blocks.retain(req_meta, self._block_pool)
+        self.retain_blocks_for_save(req_meta)
         self._finished_partial_tail_metas[request.request_id] = req_meta
         # The store job owns exact block refs, so request cleanup need not wait.
         return False
