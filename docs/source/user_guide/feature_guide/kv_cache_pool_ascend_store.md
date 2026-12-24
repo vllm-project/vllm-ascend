@@ -86,6 +86,26 @@ on the same instances that previously exported the environment variable.
 
 With whole-block Mooncake pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
+### Choose a transport for Mooncake
+
+Keep `"protocol": "ascend"` in the Mooncake Store configuration. HIXL can discover endpoints automatically. To select a specific link, set `comm_resource_config.protocol_desc` in `ASCEND_GLOBAL_RESOURCE_CONFIG` before starting the transfer engine.
+
+| Hardware and network | HIXL setting | When to use it |
+| --- | --- | --- |
+| A2 or A3 with device RoCE | `roce:device` | Set `HCCL_INTRA_ROCE_ENABLE=1` on all participating nodes. |
+| A3 within a SuperPoD | `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Use FabricMem for pooled host DRAM over HCCS. The `hccs:device` descriptor alone does not enable FabricMem. |
+| A5 (950PR/950DT) with UB | `ub_ctp:device` | For native device and host UB endpoints, specify both `ub_ctp:device` and `ub_ctp:host`. |
+| A5 (950PR/950DT) with UBoE | `uboe:device` | Use the device bond IP on a UBoE network. |
+| A5 (950PR/950DT) with UB-RTP or host RoCE | `ub_rtp:device` or `roce:host` | For host RoCE, also set `"roce_config.hixl_backend": true` in the same JSON object. |
+
+For example, to select UBoE explicitly on both ends of the transfer:
+
+```bash
+export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
+```
+
+If Prefill-to-Decode transfers and pool traffic use different links, see [ASCEND_GLOBAL_RESOURCE_CONFIG](#ascend_global_resource_config) for the Store override. For endpoint discovery and hardware requirements, see the [HIXL user guide, Section 3.1](https://gitcode.com/cann/hixl/wiki/HIXL%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97(%E6%9E%84%E5%BB%BA%E4%B8%AD).md) and the [Mooncake deployment guide](https://gitcode.com/cann/hixl/wiki/Mooncake%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md).
+
 ### Configuration Examples
 
 #### Environment Preparation
@@ -335,10 +355,9 @@ mooncake_client --host=192.0.2.11 --port=50052 \
             export ACL_OP_INIT_MODE=1
             export ASCEND_ENABLE_USE_FABRIC_MEM=1
         elif [ "$HARDWARE_SERIES" == "A5" ]; then
-            # 950PR&950DT Products UBOE
-            export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
-            # 950PR&950DT Products UB
+            # HIXL auto-discovery. To force UBoE instead, use the commented export.
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+            # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
         else
             echo "Error: Invalid HARDWARE_SERIES. Set to 'A2', 'A3', or 'A5'."
             exit 1
@@ -472,10 +491,9 @@ mooncake_client --host=192.0.2.11 --port=50052 \
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
     elif [ "$HARDWARE_SERIES" == "A5" ]; then
-        # 950PR&950DT Products UBOE
-        export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
-        # 950PR&950DT Products UB
+        # HIXL auto-discovery. To force UBoE instead, use the commented export.
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+        # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
     else
         echo "Error: Invalid HARDWARE_SERIES. Set to 'A2', 'A3', or 'A5'."
         exit 1
@@ -717,6 +735,21 @@ For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase bef
 
 With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
+### Choose a transport for Memcache
+
+Set `ock.mmc.local_service.protocol` in `mmc-local.conf`. Use the same value for all clients and any standalone providers in the pool. HIXL settings for Mooncake transfers do not select the Memcache transport.
+
+| Hardware and network | Memcache protocol | Requirements |
+| --- | --- | --- |
+| A2 with RoCE | `device_rdma` | Use the device RoCE network. |
+| A3 with HCCS | `device_sdma` | Use LingQu Computing Network 1.5.0 or later. Stay within one SuperPoD or one directly connected Atlas 800I A3 server pair. |
+| A3 with RoCE | `device_rdma` | All participating NPUs need RoCE connectivity. |
+| A5 with UB, including Atlas 950 SuperPoD | `device_urma` | Verify UB connectivity within the SuperPoD. |
+| A5 with UBoE on Atlas 850(E) or 650(E) | `device_uboe` or `device_urma` | In the MemFabric 1.3 series, use `device_uboe` starting with 1.3.1. For 1.5.0 or later, use `device_urma` and export `MF_DEVICE_URMA_ENABLE_UBOE=1` before starting each LocalService. |
+| Atlas 850(E), Atlas 650(E) or A5 UBX with 1825 RoCE | `device_rdma` | Verify the 1825 RoCE network on each host. |
+
+For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
+
 ### Configuration Examples
 
 #### Environment Preparation
@@ -928,8 +961,7 @@ The `ubsio.*` defaults above follow [UBS IO release/1.3](https://gitcode.com/ope
 
 - `host_rdma` uses host RDMA NICs for low-latency transfers across hosts. `host_urma` uses host UB on URMA-capable systems such as Kunpeng K5. `host_tcp` works over TCP/IP without RDMA hardware. All three require HCOM.
 - `host_shm` uses shared memory on one host without HCOM. It requires DRAM > 0 and HBM = 0.
-- Use `device_rdma` for A2 RoCE or `device_sdma` for A3 HCCS within a SuperPoD (LingQu Computing Network 1.5 or later).
-- On 950PR and 950DT, use `device_urma` for device-side UB or `device_uboe` for servers with a UBoE parameter network. Verify connectivity for the selected link.
+- For device protocols and version-specific UBoE settings, see [Choose a transport for Memcache](#choose-a-transport-for-memcache).
 
 </details>
 
@@ -1006,10 +1038,9 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
     elif [ "$HARDWARE_SERIES" == "A5" ]; then
-        # 950PR&950DT Products UBOE
-        export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
-        # 950PR&950DT Products UB
+        # HIXL auto-discovery. To force UBoE instead, use the commented export.
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+        # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
     else
         echo "Error: Invalid HARDWARE_SERIES. Set to 'A2', 'A3', or 'A5'."
         exit 1
@@ -1120,10 +1151,9 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
     elif [ "$HARDWARE_SERIES" == "A5" ]; then
-        # 950PR&950DT Products UBOE
-        export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
-        # 950PR&950DT Products UB
+        # HIXL auto-discovery. To force UBoE instead, use the commented export.
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+        # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
     else
         echo "Error: Invalid HARDWARE_SERIES. Set to 'A2', 'A3', or 'A5'."
         exit 1
