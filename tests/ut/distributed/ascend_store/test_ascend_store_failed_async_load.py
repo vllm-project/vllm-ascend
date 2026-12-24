@@ -49,14 +49,19 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.distributed.kv_transfer.kv_connector_utils import _fake_opt_model_info
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, register_all_kvcache_specs
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+    register_all_kvcache_specs,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import Backend
@@ -133,7 +138,7 @@ def payload_value(tokens, end, name, plane):
     return (sum(tokens[:end]) + sum(name.encode()) + plane * 11) % 101 + 1
 
 
-def make_vllm_config(policy: str, load_async: bool = True) -> VllmConfig:
+def make_vllm_config(policy: str, load_async: bool = True, layout: str = "single") -> VllmConfig:
     fake_weight_path = os.path.join(os.path.dirname(__file__), "..", "..", "_fake_weight")
     model_info = _fake_opt_model_info()
     with patch.object(ModelRegistry, "inspect_model_cls", return_value=(model_info, model_info.architecture)):
@@ -150,17 +155,21 @@ def make_vllm_config(policy: str, load_async: bool = True) -> VllmConfig:
         is_encoder_decoder=False,
     )
     scheduler_config.async_scheduling = False
+    scheduler_config.disable_hybrid_kv_cache_manager = False
+    cache_config = CacheConfig(
+        block_size=BLOCK,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+    )
+    if layout == "attention_mamba":
+        cache_config.mamba_cache_mode = "align"
     return VllmConfig(
         scheduler_config=scheduler_config,
         model_config=model_config,
         parallel_config=ParallelConfig(),
         speculative_config=None,
-        cache_config=CacheConfig(
-            block_size=BLOCK,
-            gpu_memory_utilization=0.9,
-            cache_dtype="auto",
-            enable_prefix_caching=True,
-        ),
+        cache_config=cache_config,
         kv_transfer_config=KVTransferConfig(
             kv_connector="AscendStoreConnector",
             kv_role="kv_both",
@@ -175,14 +184,45 @@ def make_vllm_config(policy: str, load_async: bool = True) -> VllmConfig:
 class Engine:
     """One scheduler, one worker process role, one scripted store."""
 
-    def __init__(self, policy: str = "recompute", load_async: bool = True):
-        self.config = make_vllm_config(policy, load_async)
-        spec = FullAttentionSpec(block_size=BLOCK, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    def __init__(self, policy: str = "recompute", load_async: bool = True, layout: str = "single"):
+        self.config = make_vllm_config(policy, load_async, layout)
+        attention = lambda block_size=BLOCK: FullAttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+        )
         layer_names = [f"model.layers.{index}.attn" for index in range(NUM_LAYERS)]
+        if layout == "single":
+            groups = [KVCacheGroupSpec(layer_names, attention())]
+        elif layout == "two_attention":
+            middle = len(layer_names) // 2
+            groups = [
+                KVCacheGroupSpec(layer_names[:middle], attention()),
+                KVCacheGroupSpec(layer_names[middle:], attention(block_size=BLOCK // 2)),
+            ]
+        elif layout == "attention_mamba":
+            attention_layers = [layer_names[index] for index in (0, 2)]
+            mamba_layers = [layer_names[index] for index in (1, 3)]
+            groups = [
+                KVCacheGroupSpec(attention_layers, attention()),
+                KVCacheGroupSpec(
+                    mamba_layers,
+                    LegacyMambaSpec(
+                        block_size=BLOCK // 4,
+                        shapes=((8,),),
+                        dtypes=(torch.float32,),
+                        mamba_cache_mode="align",
+                    ),
+                ),
+            ]
+        else:
+            raise AssertionError(layout)
+        self.layout = layout
+        self.group_layer_names = [list(group.layer_names) for group in groups]
+        self.group_block_sizes = [group.kv_cache_spec.block_size for group in groups]
+        self.num_groups = len(groups)
         plan = KVCacheConfig(
             num_blocks=NUM_BLOCKS,
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(layer_names, spec)],
+            kv_cache_groups=groups,
         )
         self.config.cache_config.num_gpu_blocks = NUM_BLOCKS
         plan.kv_transfer_config = self.config.kv_transfer_config
@@ -190,12 +230,22 @@ class Engine:
         plan = make_resolved_cache_config(self.config, plan)
         self.plan = plan
 
-        shape = (NUM_BLOCKS, BLOCK, 1, spec.head_size)
         self.caches = {}
-        for name in layer_names:
-            elements = 2 * int(np.prod(shape))
-            raw = aligned_buffer(elements * torch.empty((), dtype=spec.dtype).element_size())
-            self.caches[name] = tuple(raw.view(spec.dtype).view(2, *shape))
+        for group in groups:
+            spec = group.kv_cache_spec
+            for name in group.layer_names:
+                if isinstance(spec, MambaSpec):
+                    self.caches[name] = tuple(
+                        aligned_buffer(int(np.prod((NUM_BLOCKS, *shape))) * torch.empty((), dtype=dtype).element_size())
+                        .view(dtype)
+                        .view(NUM_BLOCKS, *shape)
+                        for shape, dtype in zip(spec.shapes, spec.dtypes, strict=True)
+                    )
+                else:
+                    shape = (NUM_BLOCKS, spec.block_size, 1, spec.head_size)
+                    elements = 2 * int(np.prod(shape))
+                    raw = aligned_buffer(elements * torch.empty((), dtype=spec.dtype).element_size())
+                    self.caches[name] = tuple(raw.view(spec.dtype).view(2, *shape))
 
         self.worker = KVConnectorFactory.create_connector(self.config, KVConnectorRole.WORKER, plan)
         self.worker.register_kv_caches(self.caches)
@@ -259,11 +309,14 @@ class Engine:
     def compute(self, request: Request, start: int, end: int):
         tokens = list(request.all_token_ids) + list(request.spec_token_ids)
         table = self.scheduler.kv_cache_manager.get_block_ids(request.request_id)
-        for name, tensors in self.caches.items():
-            for plane, tensor in enumerate(tensors):
-                for index, block_id in enumerate(table[0]):
-                    if block_id and start < (index + 1) * BLOCK <= end:
-                        tensor[block_id].fill_(payload_value(tokens, (index + 1) * BLOCK, name, plane))
+        for group_id, group_layers in enumerate(self.group_layer_names):
+            group_table = table[group_id]
+            group_block_size = self.group_block_sizes[group_id]
+            for name in group_layers:
+                for plane, tensor in enumerate(self.caches[name]):
+                    for index, block_id in enumerate(group_table):
+                        if block_id and start < (index + 1) * group_block_size <= end:
+                            tensor[block_id].fill_(payload_value(tokens, (index + 1) * group_block_size, name, plane))
 
     def wait_recv_idle(self):
         thread = self.pool.kv_recv_thread
@@ -284,6 +337,7 @@ class Engine:
             finished_recving=transfer.finished_recving or None,
             failed_recving=transfer.failed_recving,
             invalid_block_ids=self.worker.get_block_ids_with_load_errors(),
+            kv_connector_worker_meta=self.worker.build_connector_worker_meta(),
         )
         self.last_connector_output = connector_output
         reqs = [tables[req_id] for req_id in out.num_scheduled_tokens]
@@ -387,7 +441,10 @@ def seed_store(engine: Engine) -> None:
     load it from the store."""
     for name, tokens in (("producer-a", PREFIX_A), ("producer-b", PREFIX_B)):
         finish(engine, engine.request(name, tokens, max_tokens=2))
-    assert len(engine.store.payloads) == 2 * len(PREFIX_A) // BLOCK
+    if engine.layout == "attention_mamba":
+        assert engine.store.payloads
+    else:
+        assert len(engine.store.payloads) == 2 * sum(len(PREFIX_A) // size for size in engine.group_block_sizes)
     assert engine.scheduler.reset_prefix_cache()
     engine.timeline.clear()
 
@@ -395,6 +452,14 @@ def seed_store(engine: Engine) -> None:
 def consumer_tokens(prefix: list[int], last: int) -> list[int]:
     # One token past the stored prefix: the hit is the whole four-block prefix.
     return prefix + [last]
+
+
+def seed_store_sequences(engine: Engine, sequences: Sequence[list[int]]) -> None:
+    for index, tokens in enumerate(sequences):
+        finish(engine, engine.request(f"producer-{index}", tokens, max_tokens=2))
+    assert engine.store.payloads
+    assert engine.scheduler.reset_prefix_cache()
+    engine.timeline.clear()
 
 
 def codes_leaving_unwritten(request: Request, *blocks: int) -> Callable:
@@ -457,6 +522,112 @@ class TestFailedAsyncLoadIsNotOfferedAgain:
 
         assert_recomputed_locally(engine, x)
         engine.print_timeline("whole-batch failure")
+
+    def test_two_full_attention_groups_failed_recving_recomputes_locally(self, engine_factory):
+        engine = engine_factory(layout="two_attention")
+        assert engine.num_groups == 2
+        seed_store(engine)
+        x = engine.request("X", consumer_tokens(PREFIX_A, 9001))
+        engine.store.behaviour = batch_failure
+        (failed,) = run(engine, 1, track=[x])
+        assert failed["failed"] == ["X"]
+        assert failed["invalid"] == []
+        assert len(engine.store.get_calls) == 1
+
+        assert_recomputed_locally(engine, x)
+        engine.print_timeline("two FullAttention groups: failed_recving")
+
+    def test_attention_mamba_failed_recving_recomputes_locally(self, engine_factory):
+        engine = engine_factory(layout="attention_mamba")
+        assert engine.num_groups == 2
+        seed_store(engine)
+        x = engine.request("X", consumer_tokens(PREFIX_A, 9001))
+        engine.store.behaviour = batch_failure
+        (failed,) = run(engine, 1, track=[x])
+        assert failed["failed"] == ["X"]
+        assert failed["invalid"] == []
+        assert len(engine.store.get_calls) == 1
+
+        assert_recomputed_locally(engine, x)
+        engine.print_timeline("attention + Mamba: failed_recving")
+
+    def test_healthy_external_hit_reuses_store_without_fault(self, engine_factory):
+        engine = engine_factory()
+        seed_store(engine)
+        x = engine.request("X", consumer_tokens(PREFIX_A, 9001))
+        (loaded,) = run(engine, 1, track=[x])
+        assert loaded["recv"] == ["X"]
+        assert loaded["failed"] == []
+        assert loaded["invalid"] == []
+        assert len(engine.store.get_calls) == 1
+        finish(engine, x)
+        assert x.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert len(engine.store.get_calls) == 1
+
+    def test_lookup_miss_does_not_issue_get(self, engine_factory):
+        engine = engine_factory()
+        seed_store(engine)
+        x = engine.request("X", [9001] * 64)
+        run(engine, 1, track=[x])
+        assert engine.store.get_calls == []
+        finish(engine, x)
+        assert x.status == RequestStatus.FINISHED_LENGTH_CAPPED
+
+    def test_fail_policy_keeps_terminal_failure(self, engine_factory):
+        engine = engine_factory(policy="fail")
+        seed_store(engine)
+        x = engine.request("X", consumer_tokens(PREFIX_A, 9001))
+        engine.store.behaviour = batch_failure
+        run(engine, 1, track=[x])
+        assert len(engine.store.get_calls) == 1
+        assert x.status == RequestStatus.FINISHED_ERROR
+
+    def test_shared_local_prefix_peer_load_succeeds_when_one_target_fails(self, engine_factory):
+        engine = engine_factory()
+        shared = list(range(5000, 5000 + BLOCK))
+        prefix_x = shared + list(range(6000, 6000 + 3 * BLOCK))
+        prefix_y = shared + list(range(7000, 7000 + 3 * BLOCK))
+        seed_store_sequences(engine, [prefix_x, prefix_y])
+        scheduler = engine.scheduler.connector.connector_scheduler
+        scheduler.enable_lookup = False
+        finish(engine, engine.request("local-prefix", shared, max_tokens=2))
+        scheduler.enable_lookup = True
+        engine.timeline.clear()
+
+        x = engine.request("X", prefix_x + [9001])
+        y = engine.request("Y", prefix_y + [9002])
+        engine.store.behaviour = codes_leaving_unwritten(x, 1)
+        gets0 = len(engine.store.get_calls)
+        lookup_calls = []
+        original_lookup = scheduler.client.lookup
+        scheduler.client.lookup = lambda *args, **kwargs: (
+            lookup_calls.append((args, kwargs)),
+            original_lookup(*args, **kwargs),
+        )[1]
+        (step,) = run(engine, 1, track=[x, y])
+        assert len(engine.store.get_calls) == gets0 + 2
+        assert len(lookup_calls) == 2
+        assert step["invalid"]
+        assert step["failed"] == []
+        assert step["X"] == ("WAITING_FOR_REMOTE_KVS", BLOCK, 0)
+        assert engine.block_ids(x)[0] == engine.block_ids(y)[0]
+        gets = len(engine.store.get_calls)
+        lookups = len(lookup_calls)
+        for _ in range(64):
+            engine.step(track=[x, y])
+            if y.request_id not in engine.scheduler.requests:
+                break
+        else:
+            raise AssertionError("Y did not finish")
+        assert y.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert len(engine.store.get_calls) == gets
+        assert len(lookup_calls) == lookups
+        assert_recomputed_locally(engine, x)
+        assert len(engine.store.get_calls) == gets
+        assert len(lookup_calls) == lookups
+        x_rows = [row["X"] for row in engine.timeline if "X" in row and row["X"][1] is not None]
+        assert any(computed > BLOCK for _status, computed, _scheduled in x_rows)
+        engine.print_timeline("shared local prefix, one target failed")
 
     def test_first_block_failure_recomputes_locally(self, engine_factory):
         engine = engine_factory()
