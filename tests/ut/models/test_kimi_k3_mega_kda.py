@@ -57,6 +57,7 @@ def _make_layer(*, local_num_heads: int = 12, tp_size: int = 8, mega_requested: 
     layer._mega_kda_requested = mega_requested
     layer._mega_kda_ready = False
     layer._mega_replay_scratch = None
+    layer._mega_accepted_ones = None
     return layer
 
 
@@ -123,9 +124,15 @@ def test_mega_kda_bsh_decode_routes_and_reuses_buffers(monkeypatch):
     kw2 = mega_mock.call_args_list[1].kwargs
     assert kw1["hidden_states"].shape == (4, 1, 7168)
     assert kw1["cu_seqlens"] is None
-    # Static replay scratch and accepted-ones buffers are reused with 0 per-step allocations.
+    # Static replay scratch and instance-level accepted-ones buffers are reused with 0 per-step allocations.
     assert kw1["replay_u"] is kw2["replay_u"]
-    assert kw1["conv_num_accepted_tokens"] is kw2["conv_num_accepted_tokens"]
+    assert kw1["conv_num_accepted_tokens"].data_ptr() == kw2["conv_num_accepted_tokens"].data_ptr()
+
+    # Graph-padded batch must zero-fill inactive tail tokens (no uninitialized NaN propagation).
+    padded_hidden = torch.zeros((8, 7168), dtype=torch.bfloat16)
+    padded_out = layer._try_forward_mega_kda(padded_hidden)
+    assert padded_out is not None and padded_out.shape == (8, 7168)
+    assert torch.all(padded_out[4:] == 0)
 
 
 def test_mega_kda_th_dcp_decode_passes_cu_seqlens(monkeypatch):

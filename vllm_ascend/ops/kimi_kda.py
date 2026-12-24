@@ -80,17 +80,6 @@ _F_PROJ_SHARD_ID = 1
 _KDA_BFG_STREAM: torch.npu.Stream | None = None
 _MEGA_KDA_SUPPORTED_HEADS = (6, 12, 96)
 _MEGA_KDA_MAX_TOKENS = 384
-_MEGA_ACCEPTED_ONES_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
-
-
-def _get_mega_accepted_ones(device: torch.device, batch: int) -> torch.Tensor:
-    """Return a cached device INT32 ones vector shared across all KDA layers."""
-    key = (device, batch)
-    cached = _MEGA_ACCEPTED_ONES_CACHE.get(key)
-    if cached is None:
-        cached = torch.ones((batch,), dtype=torch.int32, device=device)
-        _MEGA_ACCEPTED_ONES_CACHE[key] = cached
-    return cached
 
 
 def _kda_bfg_stream() -> torch.npu.Stream:
@@ -461,6 +450,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self._mega_a_log: torch.Tensor | None = None
         self._mega_dt_bias: torch.Tensor | None = None
         self._mega_replay_scratch: tuple[int, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._mega_accepted_ones: torch.Tensor | None = None
 
     def _init_pcp_projections(self, vllm_config, prefix: str) -> None:
         """Bind every KDA head parameter and cache to the same TP x PCP shard."""
@@ -641,6 +631,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if num_actual_tokens < 1 or num_actual_tokens > _MEGA_KDA_MAX_TOKENS:
             return None
 
+        if self.kv_cache is None:
+            return None
         conv_state, recurrent_state = self.kv_cache
         if conv_state is None or recurrent_state is None or conv_state.ndim != 3 or conv_state.shape[1] < 3:
             return None
@@ -658,7 +650,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         pool_slots = conv_state.shape[0]
         replay_u, replay_k, replay_decay = self._get_mega_replay_scratch(pool_slots, hidden_states.device)
-        accepted = _get_mega_accepted_ones(hidden_states.device, num_decodes)
+        if (
+            self._mega_accepted_ones is None
+            or self._mega_accepted_ones.shape[0] < num_decodes
+            or self._mega_accepted_ones.device != hidden_states.device
+        ):
+            self._mega_accepted_ones = torch.ones((num_decodes,), dtype=torch.int32, device=hidden_states.device)
+        accepted = self._mega_accepted_ones[:num_decodes]
 
         x_active = hidden_states[:num_actual_tokens]
         if num_actual_tokens == num_decodes:
@@ -706,7 +704,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             out_2d = tensor_model_parallel_all_reduce(out_2d)
         if num_actual_tokens == hidden_states.shape[0]:
             return out_2d
-        out_full = hidden_states.new_empty(hidden_states.shape)
+        out_full = hidden_states.new_zeros(hidden_states.shape)
         out_full[:num_actual_tokens].copy_(out_2d)
         return out_full
 
