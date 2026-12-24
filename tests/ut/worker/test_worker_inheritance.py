@@ -4,6 +4,7 @@
 import importlib
 import inspect
 import sys
+from contextlib import nullcontext
 from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import ANY, MagicMock, Mock, call
 
@@ -563,6 +564,40 @@ def test_init_device_selects_runner_and_orders_registration(
     assert worker.model_runner is runner
     if xlite:
         assert worker.xlite_runner is runner
+
+
+@pytest.mark.parametrize(
+    ("enable_sleep_mode", "connector_pool"),
+    [
+        pytest.param(False, nullcontext(), id="connector-pool"),
+        pytest.param(True, None, id="camem-fallback"),
+    ],
+)
+def test_initialize_from_config_selects_kv_pool(worker_constructor, monkeypatch, enable_sleep_mode, connector_pool):
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker import gpu_worker
+
+    worker = construct_worker(worker_constructor)
+    worker.model_config.enable_sleep_mode = enable_sleep_mode
+    worker.cache_config.enable_extensible_kv_cache = False
+    worker.vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="ExampleConnector", kv_connector_extra_config={}
+    )
+    worker.model_runner = Mock(speculator=None)
+    connector = Mock()
+    connector.get_mem_pool_context.return_value = connector_pool
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_initialized", Mock())
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(gpu_worker, "get_kv_transfer_group", lambda: connector)
+    pools = {"kv_cache": nullcontext(), "runtime": nullcontext()}
+    allocator = SimpleNamespace(use_memory_pool=lambda tag: pools[tag])
+    monkeypatch.setattr(worker_constructor.module.CaMemAllocator, "get_instance", lambda: allocator)
+
+    worker.initialize_from_config(KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=[]))
+
+    connector.get_mem_pool_context.assert_called_once_with()
+    selected = worker.model_runner.initialize_kv_cache.call_args.kwargs["kv_cache_allocation_context"]
+    assert selected is (connector_pool if connector_pool is not None else pools["kv_cache"])
 
 
 @pytest.mark.parametrize("runner_fails", [False, True])
