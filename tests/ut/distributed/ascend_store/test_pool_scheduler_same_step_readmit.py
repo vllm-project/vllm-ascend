@@ -340,6 +340,9 @@ def test_preempt_without_readmit_still_treats_request_as_abandoned(
     request = _make_request()
     _admit_request(scheduler, request)
     assert REQ_ID in scheduler._unfinished_requests
+    # The admission belongs to an earlier completed step; current main clears
+    # its per-step allocation tracker when that step builds its metadata.
+    scheduler._newly_allocated_req_ids.clear()
 
     output = _make_scheduler_output([], {REQ_ID})
     meta = scheduler.build_connector_meta(output)
@@ -360,6 +363,8 @@ def test_mixed_preempt_output_isolates_readmitted_request_from_abandoned(
     other = _make_request(OTHER_REQ_ID)
     _admit_request(scheduler, request)
     _admit_request(scheduler, other)
+    # Both admissions belong to earlier completed steps.
+    scheduler._newly_allocated_req_ids.clear()
 
     # R was preempted out of band and re-admitted this step; Q was preempted
     # in the ordinary way and stays in waiting.
@@ -386,6 +391,7 @@ def test_ordinary_step_touches_no_preemption_bookkeeping():
     scheduler._request_trackers = {}
     scheduler._unfinished_requests = {}
     scheduler._async_loading_req_ids = set()
+    scheduler._newly_allocated_req_ids = set()
     # Attributes main's own metadata stubs carry; older bases never read them.
     scheduler.use_layerwise = False
     scheduler._finished_partial_tail_metas = {}
