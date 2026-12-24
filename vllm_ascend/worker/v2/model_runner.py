@@ -304,6 +304,10 @@ class NPUModelRunner(GPUModelRunner):
             self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
+            # Draft prefill graph dispatch guard (see
+            # AutoRegressiveAclGraphManager.dispatch) reads the target batch
+            # phase flag maintained by this runner's gather_batch_req_state.
+            self.speculator.model_runner = self
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
