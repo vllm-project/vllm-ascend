@@ -70,7 +70,7 @@ def _build_a5_scratch_slots_kernel(
     lane_off = tl.load(ReqLaneOffsets + req, mask=mask, other=0).to(tl.int64)
     row = lane_off + local_u
 
-    valid = mask & tl.load(ValidRows + offs, mask, other=False)
+    valid = mask & (tl.load(ValidRows + offs, mask, other=0) != 0)
     if RATIO == 2:
         start = tl.load(Starts + offs, mask=mask, other=0).to(tl.int64)
         depth = tl.load(Depths + offs, mask=mask, other=0).to(tl.int64)
@@ -163,7 +163,7 @@ def _fixed_tail_rows_kernel(
     start = tl.load(Starts + row).to(tl.int32)
     depth = tl.load(Depths + row).to(tl.int32)
     req = tl.load(ReqIds + row).to(tl.int32)
-    valid = live & tl.load(ReqValid + row)
+    valid = live & (tl.load(ReqValid + row) != 0)
     root = tl.load(Qsl + req).to(tl.int32)
     base = TAIL_BASE + (req % LANES_PER_PAGE) * LANE_STRIDE - root
     end = start + depth + 1

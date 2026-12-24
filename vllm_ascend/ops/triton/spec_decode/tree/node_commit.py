@@ -28,7 +28,7 @@ def commit_packed_scratch_rows_direct(
     job = tl.program_id(0)
     d = Desc + job * 12
     req = tl.load(d + 8).to(tl.int64)
-    if not tl.load(Active + req):
+    if tl.load(Active + req) == 0:
         return
     cache_base = tl.load(d + 0).to(tl.pointer_type(tl.uint8))
     row_stride = tl.load(d + 1)

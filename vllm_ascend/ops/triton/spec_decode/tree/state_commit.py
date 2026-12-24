@@ -32,7 +32,7 @@ def commit_ring_rows(
     tree = tl.load(Counts + req) > 0
     winner = tl.load(Winners + req)
     if tree:
-        if not tl.load(Active + req):
+        if tl.load(Active + req) == 0:
             return
         length = tl.load(Depths + winner).to(tl.int32) + 1
     depth = length - back - 1

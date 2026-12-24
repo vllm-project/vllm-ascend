@@ -74,7 +74,7 @@ def _score_private_kernel(
     start = tl.load(Starts + node).to(tl.int32)
     depth = tl.load(Depths + node).to(tl.int32)
     req = tl.load(ReqIds + node).to(tl.int32)
-    valid_req = tl.load(ReqValid + node)
+    valid_req = tl.load(ReqValid + node) != 0
     root = tl.load(Qsl + req).to(tl.int32)
     page = tl.load(Pages + req).to(tl.int64)
     lane = tl.load(Lanes + req).to(tl.int32)
@@ -128,7 +128,7 @@ def _merge_private_kernel(
     node = tl.program_id(0)
     lane = tl.arange(0, TOPK)
     base = node * TOPK
-    valid_req = tl.load(ReqValid + node)
+    valid_req = tl.load(ReqValid + node) != 0
     prefix = tl.load(Starts + node).to(tl.int32) // RATIO
     ids = tl.load(PrefixIds + base + lane).to(tl.int32)
     values = tl.load(PrefixScores + base + lane).to(tl.float32)

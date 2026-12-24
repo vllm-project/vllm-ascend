@@ -1,14 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Verify R(A(C), B(D)) at odd prefix 1, then continue from R/A/C."""
+"""Verify R(A(C), B(D)) at odd prefix 1, then continue from R/A/C.
 
+Before starting Python, set VENDOR to the installed
+vllm_ascend/_cann_ops_custom/vendors/custom_transformer directory and run
+    export ASCEND_CUSTOM_OPP_PATH="$VENDOR:${ASCEND_CUSTOM_OPP_PATH:-}"
+    export LD_LIBRARY_PATH="$VENDOR/op_api/lib:${LD_LIBRARY_PATH:-}"
+The dynamic loader needs the library path at process startup.
+"""
+
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 import torch_npu  # noqa: F401
+import vllm_ascend.vllm_ascend_C  # noqa: F401
 from smoke1_qli_qm5 import PAGE, i32, ops
 
-from vllm_ascend import _C_ascend  # noqa: F401
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import qsmla, write_attention_cache
@@ -158,6 +167,14 @@ def commit_and_continue(buffers, paths, x, score, q):
 
 
 def main():
+    vendor = Path(vllm_ascend.__file__).resolve().parent / "_cann_ops_custom/vendors/custom_transformer"
+    for name, directory in (("ASCEND_CUSTOM_OPP_PATH", vendor), ("LD_LIBRARY_PATH", vendor / "op_api/lib")):
+        if not directory.is_dir() or directory.resolve() not in {
+            Path(p).resolve() for p in os.environ.get(name, "").split(os.pathsep) if p
+        }:
+            raise RuntimeError(f"Add {directory} to {name} before starting Python")
+    if not hasattr(torch.ops._C_ascend, "kv_compress_epilog_v2"):
+        raise RuntimeError("vllm_ascend_C did not register kv_compress_epilog_v2")
     torch.manual_seed(7)
     x, score = torch.randn(2, 8, 512, device="npu", dtype=torch.float32).unbind()
     q = torch.randn(7, 64, 512, device="npu", dtype=torch.bfloat16)
