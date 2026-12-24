@@ -37,7 +37,7 @@ from vllm_ascend.attention.kv_cache_compat import (
 def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
     """Dense GQA stores one uncompressed K vector and V vector per head and token."""
     return (
-        type(spec) in (FullAttentionSpec, SlidingWindowSpec)
+        type(spec) in (kvi.AttentionSpec, FullAttentionSpec, SlidingWindowSpec)
         and spec.kv_quant_mode == kvi.KVQuantMode.NONE
         and spec.num_head_slots is None
         and spec.state_content_bytes is None

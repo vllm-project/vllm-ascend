@@ -45,7 +45,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
-    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
     create_kv_cache_views,
@@ -55,7 +54,6 @@ from vllm.v1.worker.utils import AttentionGroup, customize_layer_config
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_int8_gqa import AscendQFAInt8CacheSpec, qfa_int8_cache_spec
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -265,23 +263,19 @@ def _uses_single_raw_mla_cache(
     return not enable_sfa(vllm_config) and supports_strided_mla_cache(vllm_config, attn_module, kv_cache_spec)
 
 
-def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable[KVCacheSpec]) -> bool:
-    """Keep Gemma 4's budget and the V2 runner on the same dense layout.
+def _dense_kv_layout(backend, spec, layout, *, shared=False):
+    describe = getattr(backend, "get_dense_kv_cache_layout", None)
+    kind = describe(spec, layout, shared=shared) if callable(describe) else None
+    return kind if kind in ("page", "planes") else None
 
-    Equal physical pages let full and sliding-window groups overlay the same
-    pool even when their head dimensions and tokens per block differ. Keep
-    specialized/quantized caches and distributed transfer on their existing
-    allocation paths. Limit this regression fix to Gemma 4 so other models
-    retain their existing allocation behavior.
-    """
-    model_config = getattr(vllm_config, "model_config", None)
-    text_config = getattr(model_config, "hf_text_config", None)
-    if getattr(text_config, "model_type", None) != "gemma4_text":
+
+def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, owners: Iterable[tuple[KVCacheSpec, Any]]) -> bool:
+    """Check that all owners agree on a single physical page size and layout."""
+    owners = tuple(owners)
+    if {type(spec) for spec, _ in owners} != {FullAttentionSpec, SlidingWindowSpec}:
         return False
-    if vllm_config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
-        return False
-    specs = tuple(specs)
-    if {type(spec) for spec in specs} != {FullAttentionSpec, SlidingWindowSpec}:
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if getattr(cache_config, "cache_dtype", None) not in ("auto", "float16", "bfloat16"):
         return False
     if vllm_config.kv_transfer_config is not None:
         return False
@@ -291,16 +285,18 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not (layout.is_layer_compact and layout.is_block_compact):
         return False
-    return len({spec.page_size_bytes for spec in specs}) == 1 and all(
-        spec.dtype in (torch.float16, torch.bfloat16)
-        and spec.kv_quant_mode == KVQuantMode.NONE
-        and spec.head_size == spec.head_size_v
-        and spec.page_size_bytes == spec.real_page_size_bytes
-        and spec.tokens_per_state == 1
-        and spec.num_head_slots is None
-        and spec.state_content_bytes is None
-        for spec in specs
+    return len({spec.page_size_bytes for spec, _ in owners}) == 1 and all(
+        _dense_kv_layout(backend, spec, layout, shared=True) == "planes" for spec, backend in owners
     )
+
+
+def _cache_owners(config, attn_groups):
+    if len(config.kv_cache_groups) < 2:
+        return
+    backends = {name: group.backend for group in attn_groups for name in group.layer_names}
+    for group in config.kv_cache_groups:
+        for name in group.layer_names:
+            yield group.kv_cache_specs[name], backends.get(name)
 
 
 def _allocate_kv_cache(
@@ -478,10 +474,6 @@ def _runtime_cache_groups(
             yield group, group.kernel_block_size or kernel_block_sizes[group.kv_cache_group_id]
 
 
-def _requires_dense_kv_planes(spec: KVCacheSpec) -> bool:
-    return type(spec) is SlidingWindowSpec or (type(spec) is FullAttentionSpec and spec.contiguous_cache_components)
-
-
 def _uses_contiguous_cache_components(backend: Any, layer_spec: KVCacheSpec) -> bool:
     hook = getattr(backend, "uses_contiguous_cache_components", None)
     return bool(hook(layer_spec)) if callable(hook) else bool(hook)
@@ -544,13 +536,6 @@ def _ascend_cache_view(
     shared_planes: bool = False,
 ) -> Any:
     """Interpret Core's layer view without looking up the layer or its placement."""
-    if shared_planes:
-        # Core owns the layer offset. PA addresses two contiguous planes within that span.
-        assert isinstance(spec, AttentionSpec)
-        shape = backend.get_kv_cache_shape(
-            num_blocks * (spec.block_size // kernel_block_size), kernel_block_size, spec.num_kv_heads, spec.head_size
-        )
-        return page.as_strided((page.numel(),), (1,)).view(shape).unbind(0)
     if isinstance(spec, MambaSpec):
         return _split_mamba_states(page, spec)
     if not hasattr(backend, "get_runtime_shapes_and_dtypes") and _uses_upstream_cache_view(backend, spec):
@@ -580,14 +565,9 @@ def _ascend_cache_view(
         num_blocks,
         block_stride,
         spec.page_size_bytes,
-        _uses_contiguous_cache_components(backend, spec)
-        or (
-            single_group
-            and backend is AscendAttentionBackend
-            and layout == KVCacheLayout.LBNHC
-            and _requires_dense_kv_planes(spec)
-            and spec.page_size_bytes == spec.real_page_size_bytes
-        ),
+        shared_planes
+        or _uses_contiguous_cache_components(backend, spec)
+        or (single_group and _dense_kv_layout(backend, spec, layout) == "planes"),
     )
 
 
@@ -614,19 +594,6 @@ if not vllm_version_is("0.35.0"):
 
 STEP_SHARED_CACHE_MODELS = ("step3p5", "step3p7", "step5", "step5_vl", "step5_mtp")
 
-_UNIFIED_KV_CACHE_MODEL_TYPES = (
-    "deepseek_v4",
-    "deepseek_v41",
-    "deepseek_v41_text",
-    "glm5_next",
-    "glm5_next_mtp",
-    "glm5_next_text",
-    "glm_moe_dsa",
-    "kimi_linear",
-    "qwen3_5_text",
-    "qwen3_5_moe_text",
-)
-
 
 def _has_compatible_unified_cache_layout(
     kv_cache_groups: Sequence["KVCacheGroup"],
@@ -644,9 +611,6 @@ def can_use_unified_kv_cache(
     kv_cache_groups: Sequence["KVCacheGroup"],
 ) -> bool:
     """Return whether cache owners declare unified KV backing compatibility."""
-    names = [name for group in kv_cache_groups for name in group.layer_names]
-    if not names:
-        return False
     resolved_layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not _has_compatible_unified_cache_layout(kv_cache_groups, resolved_layout):
         return False
@@ -654,10 +618,17 @@ def can_use_unified_kv_cache(
     if getattr(vllm_config, "compilation_config", None) is None:
         return False
     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-    return all(
-        (layer := attn_layers.get(name)) is not None
-        and getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is True
-        for name in names
+    owners = []
+    for group in kv_cache_groups:
+        for name in group.layer_names:
+            layer = attn_layers.get(name)
+            if layer is None:
+                return False
+            owners.append((group.kv_cache_specs[name], layer.get_attn_backend()))
+    if not owners:
+        return False
+    return all(getattr(backend, "supports_unified_kv_cache", False) is True for _, backend in owners) or (
+        can_share_full_and_sliding_kv_cache(vllm_config, owners)
     )
 
 
@@ -672,10 +643,7 @@ def _can_use_unified_kv_cache(
     if not attn_groups or not _has_compatible_unified_cache_layout(groups, layout):
         return False
 
-    model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if can_share_full_and_sliding_kv_cache(
-        vllm_config, (spec for group in groups for spec in group.kv_cache_specs.values())
-    ):
+    if can_share_full_and_sliding_kv_cache(vllm_config, _cache_owners(kv_cache_config, attn_groups)):
         # Contiguous K/V planes cannot consume padding between layers or blocks.
         page_size = next(spec.page_size_bytes for group in groups for spec in group.kv_cache_specs.values())
         if (
@@ -689,45 +657,62 @@ def _can_use_unified_kv_cache(
             raise ValueError("Invalid shared attention KV cache descriptor.")
         return True
 
-    if model_type in _UNIFIED_KV_CACHE_MODEL_TYPES or get_kvpp_allocation_plan(kv_cache_config) is not None:
-        return all(
-            _supports_kv_cache_runtime_views(group.backend, group.kv_cache_spec) for group in attn_groups
-        ) and not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
+    kvpp = get_kvpp_allocation_plan(kv_cache_config) is not None
+    declarations = [getattr(g.backend, "supports_unified_kv_cache", None) for g in attn_groups]
+    if not kvpp and any(value is True or value is False for value in declarations):
+        return all(value is True for value in declarations)
 
-    if all(getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups):
-        return True
-
-    # Per-layer transfer alignment and sharded layouts stay separate.
-    if (
+    # Disjoint allocations and rotating layerwise buffers have their own placement.
+    if not kvpp and (
         not groups
-        or len({tensor.size for tensor in kv_cache_config.kv_cache_tensors}) != 1
+        or len({tensor.size for tensor in kv_cache_config.kv_cache_tensors}) > 1
         or layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-        or getattr(vllm_config, "kv_transfer_config", None) is not None
-        or getattr(getattr(vllm_config, "parallel_config", None), "decode_context_parallel_size", 1) != 1
         or get_layerwise_reuse_layout(kv_cache_config) is not None
         or get_shared_backing_layers(groups)
     ):
         return False
-    if model_type in STEP_SHARED_CACHE_MODELS and layout == KVCacheLayout.LBNHC:
-        # Step's planner overlays groups in a single envelope. Auxiliary owners
-        # consume Core pages directly, while attention splits each page into K/V.
-        return all(_supports_kv_cache_runtime_views(g.backend, g.kv_cache_spec) for g in attn_groups)
+    # Compressed backends declare their supported page orders. MLA records
+    # component order on its spec. Check every owner before sharing the pool.
+    explicit_layout = kvpp
+    auxiliary = False
+    for group in attn_groups:
+        backend, spec = group.backend, group.kv_cache_spec
+        if not _supports_kv_cache_runtime_views(backend, spec):
+            return False
+        supported = getattr(backend, "supported_kv_cache_layouts", None)
+        layouts = supported() if supported is not None else None
+        if layouts is not None and layout not in layouts:
+            return False
+        explicit_layout |= layouts is not None or (
+            isinstance(spec, AscendMLAAttentionSpec) and spec.mla_cache_layout is not None
+        )
+        auxiliary |= isinstance(spec, CircularBufferSpec) or getattr(backend, "uses_upstream_cache_view", False) is True
+    if not explicit_layout and getattr(vllm_config, "kv_transfer_config", None) is not None:
+        return False
+    if explicit_layout or (auxiliary and layout == KVCacheLayout.LBNHC):
+        return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
     if len(groups) > 1:
         # Only dense attention and recurrent states can share arbitrary block IDs
         # here. Hidden-state dumps and compressed layouts have separate lifetimes.
         return (
             kv_cache_config.has_mamba_layers
             and any(isinstance(g.kv_cache_spec, AttentionSpec) for g in attn_groups)
-            and all(isinstance(s, MambaSpec) or is_dense_kv_spec(s) for g in groups for s in g.kv_cache_specs.values())
-            and all(isinstance(g.kv_cache_spec, MambaSpec) or g.backend is AscendAttentionBackend for g in attn_groups)
+            and all(
+                isinstance(s, (MambaSpec, AscendPackedAttentionSpec)) or is_dense_kv_spec(s)
+                for g in groups
+                for s in g.kv_cache_specs.values()
+            )
+            and all(
+                isinstance(g.kv_cache_spec, (MambaSpec, AscendPackedAttentionSpec))
+                or _dense_kv_layout(g.backend, g.kv_cache_spec, layout) is not None
+                for g in attn_groups
+            )
         )
     specs = groups[0].kv_cache_specs
     if not specs:
         return False
     if all(isinstance(spec, (MambaSpec, AscendPackedAttentionSpec)) for spec in specs.values()):
         return True
-    if all(type(spec) is AscendMLAAttentionSpec and spec.has_dense_component_planes for spec in specs.values()):
-        return all(hasattr(group.backend, "get_runtime_shapes_and_dtypes") for group in attn_groups)
     if enable_sfa(vllm_config):
         return False
     for group in attn_groups:
@@ -736,11 +721,7 @@ def _can_use_unified_kv_cache(
             spec = specs.get(name, group.kv_cache_spec)
             if isinstance(spec, AscendPackedAttentionSpec):
                 continue
-            if group.backend is not AscendAttentionBackend or not is_dense_kv_spec(spec):
-                return False
-            if _requires_dense_kv_planes(spec) and (
-                layout != KVCacheLayout.LBNHC or spec.page_size_bytes != spec.real_page_size_bytes
-            ):
+            if _dense_kv_layout(group.backend, spec, layout) is None:
                 return False
     return True
 

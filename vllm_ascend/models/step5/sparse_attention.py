@@ -85,8 +85,12 @@ class AscendStep5CSATailRing(Step5CSATailRing):
     per start address, so no per-class stack shift is needed.
     """
 
+    binds_materialized_kv_cache = True
+
 
 class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
+    binds_materialized_kv_cache = True
+
     def __init__(
         self,
         *,

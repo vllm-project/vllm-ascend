@@ -1445,10 +1445,11 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
     )
 
 
-def test_kimi_uses_unified_cache_only_for_supported_placements():
+@pytest.mark.parametrize("model_type", ["kimi_linear", "unknown_mla"])
+def test_mla_uses_unified_cache_only_for_supported_placements(model_type):
     config = SimpleNamespace(
         additional_config={},
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_linear")),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
     )
     spec = AscendMLAAttentionSpec(
         block_size=128,
@@ -3793,6 +3794,8 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
 @pytest.mark.parametrize(
     "model_type,pcp_size,dcp_size,use_fa3,expected",
     [
+        ("unknown_dense", 1, 2, False, True),
+        ("unknown_dense", 1, 1, True, False),
         ("qwen3_5_text", 1, 1, False, True),
         ("qwen3_5_text", 2, 1, False, True),
         ("qwen3_5_text", 1, 2, False, True),

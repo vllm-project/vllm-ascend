@@ -924,11 +924,9 @@ class NPUWorker(GPUWorker):
         layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
         from vllm_ascend.worker.v2.kv_cache import (
             STEP_SHARED_CACHE_MODELS,
-            can_share_full_and_sliding_kv_cache,
             can_use_unified_kv_cache,
         )
 
-        shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
         # Use the allocator's backend declaration for overlaid group storage;
         # model names alone do not establish that a shared pool is supported.
         declared_shared_pool = can_use_unified_kv_cache(self.vllm_config, kv_cache_groups)
@@ -940,7 +938,7 @@ class NPUWorker(GPUWorker):
         # sparse or compressed runners keep the existing per-layer budget calculation.
         if (
             has_attention
-            and (has_mamba or is_step_model or shares_attention_pool or declared_shared_pool)
+            and (has_mamba or is_step_model or declared_shared_pool)
             and layout.is_block_compact
             and getattr(model_runner, "supports_standardized_shared_kv_backing", False)
             and not getattr(model_runner, "use_sparse", False)
