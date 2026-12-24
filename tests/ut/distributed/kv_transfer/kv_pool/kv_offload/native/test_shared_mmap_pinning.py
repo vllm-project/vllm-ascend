@@ -30,7 +30,7 @@ def pin_ops(monkeypatch):
     )
     monkeypatch.setattr(torch.ops, "_C_ascend", ops)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(synchronize=Mock()), raising=False)
-    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", Mock())
+    monkeypatch.setattr(cpu_npu_mod, "register_host_offload_memory", Mock())
     yield ops
     assert not getattr(cpu_npu_mod, "_PINNED_MMAP_REGISTRATIONS", ())
 
@@ -88,7 +88,7 @@ def test_registers_real_mmap_ranges_without_copy(pin_ops, slot_only):
 
 def test_pinning_marks_process_for_process_wide_migration_skip(pin_ops, monkeypatch):
     marked = []
-    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    monkeypatch.setattr(cpu_npu_mod, "register_host_offload_memory", lambda: marked.append(True))
     region = SimpleNamespace(base_tensor=torch.empty(8, dtype=torch.int8))
     worker = _worker(region)
 
@@ -101,7 +101,7 @@ def test_pinning_marks_process_for_process_wide_migration_skip(pin_ops, monkeypa
 
 def test_failed_pinning_does_not_mark_migration_guard(pin_ops, monkeypatch):
     marked = []
-    monkeypatch.setattr(cpu_npu_mod, "register_pinned_host_memory", lambda: marked.append(True))
+    monkeypatch.setattr(cpu_npu_mod, "register_host_offload_memory", lambda: marked.append(True))
     pin_ops.register_pinned_host_mmap.side_effect = RuntimeError("registration limit")
     region = SimpleNamespace(base_tensor=torch.empty(8, dtype=torch.int8))
     worker = _worker(region)
@@ -180,6 +180,39 @@ def test_shutdown_retains_mapping_until_unpin_can_succeed(pin_ops, failure):
     region.cleanup.assert_called_once()
     assert worker._mmap_region is None
     assert not worker._pinned_tensors
+
+
+@pytest.mark.parametrize("pin_shared_mmap", [False, True])
+def test_shared_mmap_marks_process_for_migration_skip(pin_ops, monkeypatch, pin_shared_mmap):
+    marked = []
+    monkeypatch.setattr(cpu_npu_mod, "register_host_offload_memory", lambda: marked.append(True))
+    region = SimpleNamespace(
+        base_tensor=torch.empty(8, dtype=torch.int8),
+        create_next_worker_view=lambda size: torch.empty((2, size), dtype=torch.int8),
+        cleanup=lambda: None,
+        _created_for_peers=False,
+    )
+    monkeypatch.setattr(
+        cpu_npu_mod,
+        "SingleDirectionNPUOffloadingHandler",
+        lambda **kwargs: SimpleNamespace(shutdown=lambda: None),
+    )
+    monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: False)
+    kv_caches = SimpleNamespace(
+        tensors=[SimpleNamespace(tensor=torch.empty((4, 4), dtype=torch.int8), page_size_bytes=4)],
+        group_data_refs=[],
+    )
+
+    worker = cpu_npu_mod.NPUOffloadingWorker(
+        kv_caches=kv_caches,
+        blocks_per_chunk=2,
+        num_cpu_blocks=2,
+        mmap_region=region,
+        pin_shared_mmap=pin_shared_mmap,
+    )
+
+    assert marked == [True]
+    worker.shutdown()
 
 
 @pytest.mark.parametrize("handler_failure", [False, True])
