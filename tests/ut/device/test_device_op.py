@@ -26,7 +26,7 @@ def test_megamhc_custom_op_availability(registered):
         mock.patch.object(torch.ops, "_C_ascend", ops),
         mock.patch("vllm_ascend.utils.enable_custom_op", return_value=True),
     ):
-        result = BaseDeviceAdaptor.megamhc(
+        outputs, fp32, ffn_done, packed_qkv = BaseDeviceAdaptor.megamhc(
             x,
             residual,
             SimpleNamespace(post=None, comb=None, pre=None),
@@ -39,8 +39,10 @@ def test_megamhc_custom_op_availability(registered):
             3,
             hc_post=hc_post,
         )
-    assert result.residual is residual
-    assert (result.hidden is x) == registered
+    updated, hidden, _, _, _ = outputs
+    assert updated is residual
+    assert fp32 is None and not ffn_done and packed_qkv is None
+    assert (hidden is x) == registered
     assert hc_post.call_count == int(not registered)
     assert op.call_count == int(registered)
 

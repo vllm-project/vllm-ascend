@@ -18,7 +18,7 @@
 import os
 from functools import lru_cache
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
@@ -68,25 +68,13 @@ def _mistral_ssmax(query: torch.Tensor, ssmax: SSMaxInputs) -> torch.Tensor:
     return query * scale
 
 
-class MegaMHCResult(NamedTuple):
-    # A deferred attention Pre consumes the updated residual in the next layer.
-    residual: torch.Tensor
-    hidden: torch.Tensor | None
-    post: torch.Tensor
-    comb: torch.Tensor
-    pre: torch.Tensor
-    fp32: torch.Tensor | None = None
-    ffn_done: bool = False
-    packed_qkv: tuple[torch.Tensor, torch.Tensor] | None = None
-
-
 def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre):
     residual = hc_post(x, residual, mixes.post, mixes.comb)
     if hc_pre is None:
         # Keep the original FFN Post / next-layer Attention Pre execution order.
-        return MegaMHCResult(residual, None, mixes.post, mixes.comb, mixes.pre)
+        return (residual, None, mixes.post, mixes.comb, mixes.pre), None, False, None
     hidden, post, comb, pre = hc_pre(residual, projection, scale, base, mixes.pre)
-    return MegaMHCResult(residual, norm(hidden), post, comb, pre)
+    return (residual, norm(hidden), post, comb, pre), None, False, None
 
 
 class BaseDeviceAdaptor:
@@ -293,8 +281,12 @@ class BaseDeviceAdaptor:
         input_ids=None,
         image_token_mask=None,
         can_pack_qkv=None,
-    ) -> MegaMHCResult:
-        """Use HcPostPreNorm on A2/A3 for supported colocated workloads."""
+    ):
+        """Use HcPostPreNorm on A2/A3 for supported colocated workloads.
+
+        Return the standard (residual, hidden, post, comb, pre) outputs,
+        optional FP32 router input, FFN completion flag and optional packed QKV.
+        """
         from vllm_ascend.utils import enable_custom_op
 
         disaggregated = False
@@ -342,7 +334,7 @@ class BaseDeviceAdaptor:
             hidden.add_(norm.bias)
             if return_fp32:
                 fp32 = hidden.float()
-        return MegaMHCResult(residual, hidden, post, comb, pre, fp32)
+        return (residual, hidden, post, comb, pre), fp32, False, None
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
@@ -1347,7 +1339,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         input_ids=None,
         image_token_mask=None,
         can_pack_qkv=None,
-    ) -> MegaMHCResult:
+    ):
         """Use DeepGEMM on A5, preserving the optional MegaMoE and packed QKV paths."""
         if not deepgemm_enabled or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
             return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
@@ -1380,11 +1372,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             ):
                 outputs = fused_ffn(*args, input_ids=input_ids, image_token_mask=image_token_mask)
                 if outputs is not None:
-                    return MegaMHCResult(*outputs, ffn_done=True)
+                    return outputs, None, True, None
         elif can_pack_qkv is not None and can_pack_qkv(x):
             residual, hidden, post, comb, pre, activation, qkv_scale = mega_mhc_qkv(*args)
-            return MegaMHCResult(residual, hidden, post, comb, pre, packed_qkv=(activation, qkv_scale))
-        return MegaMHCResult(*mega_mhc(*args))
+            return (residual, hidden, post, comb, pre), None, False, (activation, qkv_scale)
+        return mega_mhc(*args), None, False, None
 
     @staticmethod
     def mistral_mla_query(
