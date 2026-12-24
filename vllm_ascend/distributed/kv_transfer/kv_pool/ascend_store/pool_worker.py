@@ -763,8 +763,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self._transfer_layout = None
         if has_hisparse_cache_layout(self.kv_cache_config):
             if self.capacity_only:
-                # Pull owns the request buffers. MemCache already joined during backend initialization.
-                logger.info("AscendStoreConnector joined MemCache in capacity-only mode without HiSparse buffers.")
+                # PD owns the request buffers. The Store backend manages the capacity separately.
+                logger.info("Skipping HiSparse buffer registration for capacity-only AscendStoreConnector.")
                 return
             assert self.kv_cache_config is not None
             self._transfer_layout, kv_caches, excluded_layer_names = plan_hisparse_store_views(

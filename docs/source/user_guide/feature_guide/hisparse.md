@@ -34,6 +34,9 @@ On a single A3 or Ascend 950PR&950DT node with colocated Prefill and Decode, you
 to reuse full KV blocks across requests with MemCache. Ascend 950 also
 supports experimental [Mooncake Store transfers over HIXL](#experimental-direct-mooncake-store-transfers-over-hixl).
 
+For disaggregated serving, [contribute spare Decode DRAM](#contributing-decode-dram-to-the-kv-pool)
+for prefix reuse on Prefill with MemCache or Mooncake Store.
+
 ### Constraints and Limitations
 
 | Category | Constraint |
@@ -371,17 +374,27 @@ Recheck `/proc/meminfo` before startup. Verify that
 For example, eight 56 GiB pools on one Decode host require 448 GiB
 (229,376 free 2 MiB pages).
 
-#### Contributing Decode DRAM to MemCache
+#### Contributing Decode DRAM to the KV pool
 
 With disaggregated SFA serving, Prefill can reuse prefixes stored in spare Decode
-DRAM while HiSparse maintains its own Host mirror. Follow the
-[MemCache deployment guide](kv_cache_pool_ascend_store.md) to configure the
-MetaService and LocalServices. Budget the MemCache contribution separately
-from HiSparse's `host_pool_gib` on each worker.
+DRAM while HiSparse maintains its own Host mirror. Budget pool capacity
+separately from HiSparse's `host_pool_gib` on each worker.
+
+Use the same [AscendStore backend](kv_cache_pool_ascend_store.md) on both endpoints.
+
+- **MemCache** — Set `backend=memcache` as in the example below. Configure the
+  MetaService and LocalServices. In standalone mode, the LocalService provides
+  capacity and the worker must contribute zero DRAM and HBM.
+- **Mooncake Store** — Set `backend=mooncake` (the AscendStore default). Point
+  both clients at the same Mooncake master. Set `protocol=ascend` and configure
+  the per-worker `global_segment_size` in the file selected by `MOONCAKE_CONFIG_PATH`.
+  For example, use `"0"` on Prefill and `"8GB"` on Decode for a 32 GiB pool with
+  four Decode workers. Check for a `MOONCAKE_GLOBAL_SEGMENT_SIZE` override.
 
 On Prefill, use a `kv_producer` MultiConnector with `MooncakeConnectorV2`
 (`transfer_backend=memfabric`, `use_layerwise=false`) and `AscendStoreConnector`
-(`backend=memcache`, `enable_lookup=true`). Keep HiSparse on Decode only.
+(`enable_lookup=true`). Keep HiSparse on Decode only. Changing the pool backend
+does not change the MemFabric P/D transport.
 Use the same block size and MemFabric protocol on both endpoints. The example
 uses Pull. For Push, set Mooncake's `use_layerwise` to `true` on both endpoints,
 use eager Prefill and matching TP sizes, and set `PP=PCP=DCP=1` on both endpoints.
@@ -430,18 +443,16 @@ Use the following built-in connectors in this order with
 }
 ```
 
-The Decode Store joins MemCache without looking up prefixes, saving generated
-KV or registering model buffers. Leave `load_async` disabled and omit
-`store_tp_size`. Mooncake handles request transfers to Decode. With standalone
-MemCache, the separate LocalService owns the capacity and the worker must
-contribute zero DRAM and HBM.
+The Decode Store contributes capacity without looking up prefixes, saving
+generated KV or registering model buffers. Leave `load_async` disabled and
+omit `store_tp_size`. MooncakeConnectorV2 handles the request transfer.
 
-To check where requests hit, temporarily set the Prefill pool contribution to
-zero and use only the Decode node as a capacity provider. Disable local prefix
-caching, send the same prompt twice and check the Prefill
-[pool counters](#monitoring-ascendstore-prefix-reuse). Confirm that the
-MetaService reports the expected Decode DRAM. Decode external hits can count
-P/D transfers, so they do not establish a MemCache hit.
+To verify reuse, set the Prefill contribution to zero and use only the Decode
+node as a capacity provider. Confirm the expected capacity on the Mooncake
+master or MemCache MetaService. Clear the local Prefill prefix cache between
+two identical requests and check the Prefill
+[pool counters](#monitoring-ascendstore-prefix-reuse). Decode external hits
+can include P/D transfers and do not establish a pool hit.
 
 #### Prefill DCP with HiSparse on Decode
 

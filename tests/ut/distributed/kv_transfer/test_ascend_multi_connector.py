@@ -975,7 +975,8 @@ def _decode_capacity_config():
         (1, "transfer_backend", None),
         (1, "transfer_backend", "mooncake"),
         (2, "load_async", True),
-        (2, "backend", "mooncake"),
+        (2, "backend", "mooncake_memfabric"),
+        (2, "backend", "yuanrong"),
         (2, "enable_lookup", True),
         (2, "save_decode_cache", True),
         (2, "use_layerwise", True),
@@ -1077,7 +1078,8 @@ def test_decode_capacity_requires_transfer_config():
     ("method", "benchmark", "host_backend"),
     [(None, None, None), (None, False, "memfabric"), (None, True, "acl"), ("mtp", None, None), ("ngram", None, None)],
 )
-def test_decode_capacity_uses_native_pd_without_store_views(layerwise, method, benchmark, host_backend):
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+def test_decode_capacity_uses_native_pd_without_store_views(layerwise, method, benchmark, host_backend, backend):
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
     from vllm_ascend.core.kv_cache_config_builder import _apply_hisparse_ascendstore_admission
@@ -1101,8 +1103,11 @@ def test_decode_capacity_uses_native_pd_without_store_views(layerwise, method, b
         pd["use_layerwise"] = layerwise
     if benchmark is not None:
         pd["local_decode_benchmark"] = benchmark
+    store = entries[2]["kv_connector_extra_config"]
     if method is None:
-        entries[2]["kv_connector_extra_config"] = {"backend": "memcache"}
+        store.clear()
+    if method is not None or backend != "mooncake":
+        store["backend"] = backend
     validate_hisparse_decode_topology(config)
     groups = [object()]
     assert _apply_hisparse_ascendstore_admission(config, groups) is groups
@@ -1134,6 +1139,7 @@ def test_decode_capacity_uses_native_pd_without_store_views(layerwise, method, b
     with patch(f"{module}.create_kv_pool_scheduler"):
         scheduler = AscendStoreConnector(child_config, KVConnectorRole.SCHEDULER, cache)
         assert not scheduler.can_put
+        assert scheduler.backend_name == backend
         assert not scheduler.has_pending_bulk_save()
         assert not scheduler.requires_mamba_state_copy_after_load
         scheduler.shutdown()

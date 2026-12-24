@@ -57,12 +57,13 @@ def validate_hisparse_decode_store(config: "VllmConfig") -> None:
     assert transfer is not None
     store = transfer.kv_connector_extra_config
     if (
-        str(store.get("backend", "")).lower() != "memcache"
+        str(store.get("backend", "mooncake")).lower() not in ("memcache", "mooncake")
         or store.get("use_layerwise", False) is not False
         or store.get("load_async", False) is not False
         or "consumer_is_to_put" in store
         or "consumer_is_to_load" in store
     ):
         raise ValueError(
-            "HiSparse Decode requires backend=memcache, use_layerwise=false, load_async=false without legacy options"
+            "HiSparse Decode requires backend=memcache or mooncake, "
+            "use_layerwise=false, load_async=false without legacy options"
         )
