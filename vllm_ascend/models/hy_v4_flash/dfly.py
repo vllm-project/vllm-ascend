@@ -163,7 +163,7 @@ class FlashDFlyDraft(nn.Module):
 
     def _init_prediction(self, config: HYV4Config) -> None:
         self.mtp_fusion = DFlyFusion(config, prefix=f"{MODEL_PREFIX}.mtp_fusion", quant_config=self.quant_config)
-        self.logit_correction = None
+        self.logit_correction: nn.Module | None = None
         self.hidden_correction = DFlyHiddenCorrection(
             config, prefix=f"{MODEL_PREFIX}.hidden_correction", quant_config=self.quant_config
         )

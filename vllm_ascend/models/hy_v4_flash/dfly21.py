@@ -97,6 +97,7 @@ class LocalHeadInputs(NamedTuple):
 
 class Fuse012DFlyDraft(FlashDFlyDraft):
     sample_from_anchor = True
+    logit_correction: DFlyLogitCorrection
 
     def _init_prediction(self, config: HYV4Config) -> None:
         self.mtp_fusion = DFlyFusion012(config)
