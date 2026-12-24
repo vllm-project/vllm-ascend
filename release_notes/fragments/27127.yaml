@@ -1,0 +1,8 @@
+pr: 27127
+entries:
+  - category: bugfix
+    text: >-
+      When you enable `--enable-return-routed-experts` on Model Runner V2,
+      MTP, EAGLE and HY4 DFly draft configurations no longer inherit
+      the target's auxiliary output settings. The target still returns
+      routed experts.

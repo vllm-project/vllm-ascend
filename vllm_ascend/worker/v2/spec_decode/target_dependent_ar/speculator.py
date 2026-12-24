@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 from vllm.config import VllmConfig, replace, set_current_vllm_config
+from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dcp_group
@@ -163,6 +164,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             self.vllm_config,
             parallel_config=parallel_config,
             cache_config=replace(self.vllm_config.cache_config),
+            aux_output_config=AuxOutputConfig(),
         )
         # V1 parity: swap in the draft model config after validation —
         # re-validating would reject the dense head (fine-grained TP is MoE-only).
@@ -204,6 +206,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
     ) -> torch.nn.Module:
         target_config = self.vllm_config
         loading_config = copy(target_config)
+        loading_config.aux_output_config = AuxOutputConfig()
         loading_config.parallel_config = self.draft_vllm_config.parallel_config
         self.vllm_config = loading_config
         try:

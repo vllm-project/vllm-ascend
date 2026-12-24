@@ -21,6 +21,7 @@ from vllm.config import (
     VllmConfig,
     replace,
 )
+from vllm.config.aux_output import AuxOutputConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -385,6 +386,8 @@ def test_mtp_eplb_draft_reaches_inherited_loader(eplb_worker_config, validate_ep
     eplb_worker_config = replace(
         eplb_worker_config, additional_config={"eplb_config": {"load_collection_phase": phase}}
     )
+    target_aux = AuxOutputConfig(enable_return_routed_experts=True)
+    eplb_worker_config.aux_output_config = target_aux
     spec_config = eplb_worker_config.speculative_config
     # Exercise every loader override that reconstructs the config.
     spec_config.moe_backend = "auto"
@@ -411,6 +414,10 @@ def test_mtp_eplb_draft_reaches_inherited_loader(eplb_worker_config, validate_ep
     assert loading_config.parallel_config.enable_eplb
     assert loading_config.parallel_config.enable_expert_parallel
     assert loading_config.parallel_config.prefill_context_parallel_size == 8
+    assert not speculator.draft_vllm_config.aux_output_config.enabled
+    assert not loading_config.aux_output_config.enabled
+    assert eplb_worker_config.aux_output_config is target_aux
+    assert target_aux.enable_return_routed_experts
     assert loading_config.kernel_config.moe_backend == "auto"
     assert loading_config.cache_config.cache_dtype == "bfloat16"
     assert loading_config.attention_config.backend == AttentionBackendEnum.CUSTOM

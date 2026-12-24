@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.config.aux_output import AuxOutputConfig
 
 from vllm_ascend.utils import vllm_version_is
 
@@ -178,6 +179,7 @@ def test_auto_fit_uses_finalized_target_table_width():
 def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch):
     target = make_speculator()
     draft_model_config = SimpleNamespace(name="draft")
+    target.vllm_config.aux_output_config = AuxOutputConfig(enable_return_routed_experts=True)
 
     def base_init(spec, config, device):
         spec.vllm_config = config
@@ -194,6 +196,8 @@ def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch
     monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: False)
     spec = dfly_speculator.AscendFlashDFlySpeculator(target.vllm_config, torch.device("cpu"))
     assert spec._draft_vllm_config.model_config is draft_model_config
+    assert not spec._draft_vllm_config.aux_output_config.enabled
+    assert target.vllm_config.aux_output_config.enable_return_routed_experts
     assert spec._draft_vllm_config.parallel_config is not target.speculative_config.draft_parallel_config
     assert spec._draft_vllm_config.parallel_config.is_moe_model is False
     assert spec._draft_vllm_config.parallel_config.enable_expert_parallel is False
