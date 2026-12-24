@@ -149,8 +149,8 @@ TITLES = {
     "tutorials/models/Hy4-preview.md": {"en": "Hy4-preview (Experimental)", "zh": "Hy4-preview (实验性支持)"},
     "tutorials/models/Hy4.md": {"en": "Hy4 (Experimental)", "zh": "Hy4 (实验性支持)"},
     "tutorials/models/HY4.1-Flash.md": {
-        "en": "Hy4.1-Flash (Experimental)",
-        "zh": "Hy4.1-Flash (实验性支持)",
+        "en": "Hy4.1-Flash",
+        "zh": "Hy4.1-Flash",
     },
     "tutorials/models/HY4-Flash.md": {
         "en": "Hy4-Flash",

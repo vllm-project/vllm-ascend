@@ -1,4 +1,4 @@
-# Hy4.1-Flash (Experimental)
+# Hy4.1-Flash
 
 !!! warning "Draft deployment guide: validation pending"
 
