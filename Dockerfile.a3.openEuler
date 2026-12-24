@@ -16,7 +16,7 @@
 #
 # 基于空白麒麟 V10 SP3（glibc 2.28）自建 vLLM v0.23.0 + vllm-ascend 0.23.0 环境。
 #
-# 交付形态：完全离线镜像。构建期允许联网（麒麟 dnf 源 / PyPI / CANN 下载），
+# 交付形态：完全离线镜像。构建期允许联网（conda-forge / PyPI / CANN 下载），
 # 运行期所需依赖全部固化进镜像，不依赖外网。
 #
 # 构建上下文要求：无（CANN/etcd 在镜像内下载，motor wheel 走 build secret）
@@ -30,17 +30,17 @@
 # etcd 由官方 release 下载后内置，供 MindIE-Motor 做服务发现。
 #
 # 可选参数：
-#   --build-arg KYLIN_REPO_URL=<麒麟 dnf 源 .repo 地址>   基础镜像已内置源，缺省即用镜像内配置
 #   --build-arg CANN_BASE_URL=<内网 CANN 包地址>          外网不可达时改为内网镜像
-#   --build-arg CANN_PKG_ARCH=aarch64|x86_64             缺省按构建架构自动选择
 #   --build-arg ETCD_VERSION=v3.5.21                     内置 etcd 版本
-#   --build-arg GCC_VERSION=12.3.0                       软件源无 C++20 工具链时源码编译的 GCC 版本
-#   --build-arg GCC_TARBALL_URL=<内网 gcc 源码 tar 地址>   可选，优先于公网地址
 #   --build-arg MAX_JOBS=32
+#   --build-arg TOOLCHAIN_PREFIX=/opt/toolchain          conda 工具链安装位置
 #
 # 本仓库源码必须是 releases/v0.23.0 分支（main 为 vLLM 0.33 世代，无法在此环境运行）。
 
-ARG OS_IMAGE=cr.kylinos.cn/kylin/kylin-server-init:v10sp3-2403
+# 该镜像为裁剪过的麒麟 V10 运行基座：glibc 2.28、libstdc++ 6.0.24，但只提供
+# python3/tar/gzip/bash，没有 dnf/yum/rpm/curl/git/make/gcc，/etc/yum.repos.d 为空，
+# 且只有 arm64 架构（本文件只支持 linux/arm64）。
+ARG OS_IMAGE=swr.cn-north-4.myhuaweicloud.com/atlas-ci/kylin-base:2303
 
 # 下面这个 stage 不会被构建，只用于让 CI 的版本提取逻辑读到 CANN 版本号：
 # .github/workflows/_nightly_image_build.yaml 的 read_cann_version 从
@@ -52,7 +52,6 @@ FROM quay.io/ascend/cann:9.1.0_20260731131545-a3-openeuler24.03-py3.12 AS cann_v
 FROM ${OS_IMAGE}
 
 ARG PYTHON_VERSION=3.12.4
-ARG KYLIN_REPO_URL=""
 ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
 ARG VLLM_TAG=v0.23.0
 ARG VLLM_COMMIT=""
@@ -81,43 +80,86 @@ ARG CANN_PKG_ARCH=""
 WORKDIR /workspace
 SHELL ["/bin/bash", "-c"]
 
-# 1) 系统依赖：基础镜像已内置 kylin_aarch64.repo（V10SP3-2403 base/updates），
-#    这里只校验 dnf 可用；KYLIN_REPO_URL 非空时用外部 .repo 覆盖。
-RUN set -e; \
-    PM="$(command -v dnf || command -v yum || true)"; \
-    if [ -z "$PM" ]; then \
-        echo "ERROR: 基础镜像无 dnf/yum，需换带包管理器的麒麟基础镜像"; \
-        exit 1; \
-    fi; \
-    if [ -n "${KYLIN_REPO_URL}" ]; then \
-        curl -fsSL "${KYLIN_REPO_URL}" -o /etc/yum.repos.d/kylin.repo; \
-    fi; \
-    $PM makecache || { echo "ERROR: dnf 无可用软件源，请配置 .repo 或传 KYLIN_REPO_URL"; exit 1; }; \
-    $PM install -y git vim wget curl make patch tar gzip gawk sed grep findutils gcc gcc-c++ m4 \
-        openssl-devel bzip2-devel libffi-devel zlib-devel xz xz-devel \
-        sqlite-devel readline-devel ncurses-devel \
-        numactl numactl-devel libibverbs-devel hiredis-devel libcurl-devel \
-        yaml-cpp-devel gflags-devel boost-devel \
-        zstd libzstd-devel \
-        jemalloc clang && \
-    for p in libaio-devel libunwind-devel jsoncpp-devel liburing-devel xxhash xxhash-devel msgpack-devel \
-             protobuf protobuf-compiler protobuf-devel; do \
-        $PM install -y "$p" || echo "WARN: 可选依赖 $p 不可用，稍后由源码编译环节兜底"; \
-    done; \
-    if ! command -v mpicc >/dev/null 2>&1; then \
-        $PM install -y mpich mpich-devel >/dev/null 2>&1 || \
-        $PM install -y openmpi openmpi-devel >/dev/null 2>&1 || \
-        echo "WARN: 软件源无 MPI 开发包，mooncake 的 USE_ASCEND 传输层将无法编译"; \
-    fi; \
-    rm -rf /var/cache/yum/* /var/cache/dnf/*
+# 1) 系统依赖：该基础镜像没有 dnf/yum/rpm/curl/git/make，/etc/yum.repos.d 为空，
+#    唯一可用的是 python3 + 外网。因此先用 python 下载 micromamba（静态二进制，
+#    除 glibc 外无其他依赖），再由 conda-forge 提供构建工具与各 -devel 库。
+ENV MAMBA_ROOT_PREFIX=/opt/mamba \
+    TOOLCHAIN_PREFIX=/opt/toolchain
 
-# 1b) C++20 工具链：vllm-ascend 的依赖 arctic-inference 用 nanobind 构建，要求 C++20，
-#     麒麟自带 GCC 7.3 不支持。优先安装软件源里的新版工具链（gcc-toolset-*/gcc-NN），
-#     源里没有则源码编译 GCC 到 /usr/local。最终统一软链到 /usr/local/bin，供后续所有编译使用。
+RUN set -eo pipefail; \
+    printf '%s\n' \
+        'import io, os, tarfile, urllib.request' \
+        'url = "https://micro.mamba.pm/api/micromamba/linux-aarch64/latest"' \
+        'data = urllib.request.urlopen(url, timeout=300).read()' \
+        'tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:bz2")' \
+        'open("/usr/local/bin/micromamba", "wb").write(tf.extractfile("bin/micromamba").read())' \
+        'os.chmod("/usr/local/bin/micromamba", 0o755)' \
+        > /tmp/bootstrap_mamba.py && \
+    python3 /tmp/bootstrap_mamba.py && rm -f /tmp/bootstrap_mamba.py && \
+    micromamba --version && \
+    micromamba create -y -p "${TOOLCHAIN_PREFIX}" -c conda-forge --override-channels \
+        gcc_linux-aarch64=12 gxx_linux-aarch64=12 \
+        make "cmake>=3.26,<4" git curl wget patch m4 pkg-config \
+        gawk grep sed findutils diffutils coreutils binutils \
+        openssl bzip2 libffi zlib xz sqlite readline ncurses \
+        numactl libcurl zstd jemalloc xxhash \
+        yaml-cpp gflags libboost-devel msgpack-c libprotobuf mpich 2>&1 | tail -n 20; \
+    for p in hiredis liburing jsoncpp libaio libunwind clang; do \
+        micromamba install -y -p "${TOOLCHAIN_PREFIX}" -c conda-forge --override-channels "$p" \
+            || echo "WARN: conda 包 $p 不可用，稍后由源码编译环节兜底"; \
+    done; \
+    micromamba clean -a -y && \
+    "${TOOLCHAIN_PREFIX}/bin/make" --version | head -1
+
+ENV PATH=/usr/local/bin:${TOOLCHAIN_PREFIX}/bin:$PATH
+
+# 1a-1) 补齐 glibc 开发文件：kylin-base 只是运行时基座，/usr/include 为空且没有
+#     libc.so 链接 stub，CANN 编译 AscendC 算子时会报
+#     "<built-in>:5:10: fatal error: 'stdio.h' file not found"。
+#     conda 的 gcc 自带 sysroot（glibc 头 + 链接 stub），铺到系统默认搜索路径即可。
+#     只铺头文件和 *.so 链接脚本，不动 libc.so.6 等真实运行库（保持系统 glibc 2.28）。
+RUN set -e; \
+    SYSROOT="$(ls -d "${TOOLCHAIN_PREFIX}"/*-conda-linux-gnu/sysroot 2>/dev/null | head -1)"; \
+    if [ -z "${SYSROOT}" ] || [ ! -f "${SYSROOT}/usr/include/stdio.h" ]; then \
+        echo "ERROR: 未在 ${TOOLCHAIN_PREFIX} 下找到含 stdio.h 的 conda sysroot"; exit 1; \
+    fi; \
+    echo "INFO: 使用 sysroot ${SYSROOT}"; \
+    mkdir -p /usr/include /usr/lib64; \
+    cp -a "${SYSROOT}/usr/include/." /usr/include/; \
+    for l in libc.so libm.so libpthread.so libdl.so librt.so libutil.so libresolv.so libcrypt.so libnsl.so; do \
+        if [ -e "${SYSROOT}/usr/lib64/${l}" ]; then cp -a "${SYSROOT}/usr/lib64/${l}" /usr/lib64/; fi; \
+    done; \
+    ln -sf /usr/lib64/libstdc++.so.6 /usr/lib64/libstdc++.so; \
+    GCC_FULLVER="$("${TOOLCHAIN_PREFIX}/bin/aarch64-conda-linux-gnu-g++" -dumpfullversion 2>/dev/null || true)"; \
+    CPP_DIR="$(ls -d "${TOOLCHAIN_PREFIX}/lib/gcc/aarch64-conda-linux-gnu/${GCC_FULLVER}/include/c++" 2>/dev/null | head -1)"; \
+    if [ -z "${CPP_DIR}" ]; then CPP_DIR="$(ls -d "${TOOLCHAIN_PREFIX}"/lib/gcc/*-conda-linux-gnu/*/include/c++ 2>/dev/null | head -1)"; fi; \
+    if [ -n "${CPP_DIR}" ]; then \
+        CPP_VER="$(basename "$(dirname "$(dirname "${CPP_DIR}")")")"; \
+        mkdir -p /usr/include/c++; \
+        ln -sfn "${CPP_DIR}" "/usr/include/c++/${CPP_VER}"; \
+        ln -sfn "${CPP_DIR}" "${TOOLCHAIN_PREFIX}/cxx-include"; \
+    fi; \
+    ls -l /usr/include/stdio.h /usr/lib64/libc.so; \
+    echo "INFO: cxx-include 使用 ${CPP_DIR:-未找到} (版本 ${CPP_VER:-?})"; \
+    echo "INFO: conda g++ -dumpfullversion=$("${TOOLCHAIN_PREFIX}/bin/aarch64-conda-linux-gnu-g++" -dumpfullversion 2>/dev/null || echo unknown)"
+
+# 1a-2) CANN 的 AscendC 编译链是 clang 系，它探测不到 GCC 安装（系统里没有
+#     /usr/lib/gcc/*），因此完全没有 C++ 标准库搜索路径，会报
+#     "sys_macros.h:18:10: fatal error: 'cstdint' file not found"。
+#     clang/gcc 都支持 CPLUS_INCLUDE_PATH，这里显式指向 conda 的 libstdc++ 头。
+ENV CPLUS_INCLUDE_PATH=${TOOLCHAIN_PREFIX}/cxx-include:${TOOLCHAIN_PREFIX}/cxx-include/aarch64-conda-linux-gnu
+
+# 1b) C++20 工具链：直接用 conda-forge 的 GCC 12（装在 ${TOOLCHAIN_PREFIX}），
+#     不再源码编译——源码编译在共享 runner 上多次卡死（ipa-/ira- 等大文件内存峰值极高）。
+#     这里把 conda 的编译器软链到 /usr/bin/{gcc,g++,cc,c++}，后续 probe 分支即可直接命中。
 ARG GCC_VERSION=12.3.0
 ARG GCC_TARBALL_URL=""
 RUN set -e; \
-    PM="$(command -v dnf || command -v yum)"; \
+    PM="$(command -v dnf || command -v yum || true)"; \
+    ln -sf "${TOOLCHAIN_PREFIX}/bin/aarch64-conda-linux-gnu-gcc" /usr/bin/gcc; \
+    ln -sf "${TOOLCHAIN_PREFIX}/bin/aarch64-conda-linux-gnu-g++" /usr/bin/g++; \
+    ln -sf "${TOOLCHAIN_PREFIX}/bin/aarch64-conda-linux-gnu-gcc" /usr/bin/cc; \
+    ln -sf "${TOOLCHAIN_PREFIX}/bin/aarch64-conda-linux-gnu-g++" /usr/bin/c++; \
     probe() { \
         printf 'int main(){return 0;}\n' > /tmp/probe.cpp; \
         "$1" -std=c++20 /tmp/probe.cpp -o /tmp/probe.out >/dev/null 2>&1; \
@@ -207,9 +249,16 @@ https://ftp.gnu.org/gnu/gcc/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.xz"; \
             echo "WARN: ISL 下载失败，构建时自动跳过 graphite（不影响 C/C++ 编译）"; \
         fi; \
         mkdir -p /tmp/gccbuild && cd /tmp/gccbuild && \
-        /tmp/gccsrc/configure --prefix=/usr/local --enable-languages=c,c++ \
-            --disable-bootstrap --disable-multilib --with-system-zlib && \
-        make -j"${MAX_JOBS:-$(nproc)}" && make install-strip; \
+        echo "INFO: GCC 编译输出写入 /tmp/gcc.log，不再逐行打到构建日志（输出量过大会把 BuildKit 管道堵死）"; \
+        df -h / /tmp || true; free -m || true; \
+        { /tmp/gccsrc/configure --prefix=/usr/local --enable-languages=c,c++ \
+            --disable-bootstrap --disable-multilib --with-system-zlib \
+            CFLAGS="-O2" CXXFLAGS="-O2" && \
+        make -j"${MAX_JOBS:-2}" && make install-strip; } > /tmp/gcc.log 2>&1 || { \
+            echo "ERROR: GCC 配置/编译/安装失败，日志尾部与资源状态如下"; \
+            df -h / /tmp || true; free -m || true; \
+            tail -n 60 /tmp/gcc.log | cut -c1-400; exit 1; }; \
+        echo "INFO: GCC 编译完成"; \
         cd / && rm -rf /tmp/gccsrc /tmp/gccbuild "$GCC_TAR"; \
         CXX_BIN=/usr/local/bin/g++; \
     fi; \
@@ -262,15 +311,18 @@ RUN PYTHON_OK=0; \
     [ "${PYTHON_OK}" = "1" ] || { echo "ERROR: Python 源码包下载失败或压缩包不完整"; exit 1; } && \
     mkdir -p /tmp/pybuild && tar -xzf /tmp/Python.tgz -C /tmp/pybuild --strip-components=1 && \
     cd /tmp/pybuild && \
-    ./configure --prefix=/usr/local --enable-shared --with-ensurepip=install && \
+    CPPFLAGS="-I${TOOLCHAIN_PREFIX}/include" \
+    LDFLAGS="-L${TOOLCHAIN_PREFIX}/lib -Wl,-rpath,${TOOLCHAIN_PREFIX}/lib" \
+    ./configure --prefix=/usr/local --enable-shared --with-ensurepip=install \
+        --with-openssl="${TOOLCHAIN_PREFIX}" && \
     make -j"${MAX_JOBS:-$(nproc)}" && make install && \
     mkdir -p /etc/ld.so.conf.d && printf '/usr/local/lib\n/usr/local/lib64\n' > /etc/ld.so.conf.d/usr-local.conf && ldconfig && \
     cd /tmp && rm -rf /tmp/pybuild /tmp/Python.tgz && \
     LD_LIBRARY_PATH=/usr/local/lib python3 -V && \
     LD_LIBRARY_PATH=/usr/local/lib python3 -m pip install -U pip setuptools wheel
 
-ENV PATH=/usr/local/bin:$PATH \
-    LD_LIBRARY_PATH=/usr/local/lib64:/usr/local/lib
+ENV PATH=/usr/local/bin:${TOOLCHAIN_PREFIX}/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/lib64:/usr/local/lib:${TOOLCHAIN_PREFIX}/lib
 
 # 2b) Rust 工具链：vLLM 的 rust 前端（vllm-rs）需要 cargo，麒麟源内没有 rust。
 #     优先国内镜像，失败再回退官方源；是否真的构建由下面 vLLM 步骤按版本判断。
@@ -306,10 +358,21 @@ RUN set -e; cd /tmp; \
     OPS_PKG="Ascend-cann-A3-ops_${CANN_VERSION}_linux-${CANN_PKG_ARCH}.run"; \
     echo "INFO: CANN 包架构 ${CANN_PKG_ARCH}"; \
     fetch() { \
-        echo "INFO: downloading $1"; \
-        curl -fL --retry 3 --retry-delay 5 --connect-timeout 30 \
-            -H "Referer: https://www.hiascend.com/" \
-            -o "$(basename "$1")" "$1"; \
+        url="$1"; f="$(basename "$url")"; \
+        for i in 1 2 3 4 5 6 7 8; do \
+            echo "INFO: downloading ${url}（第 ${i} 次尝试）"; \
+            if curl -fL -C - --retry 3 --retry-delay 5 --retry-all-errors \
+                    --connect-timeout 30 --speed-limit 102400 --speed-time 60 \
+                    --max-time 3600 \
+                    -H "Referer: https://www.hiascend.com/" \
+                    -o "$f" "$url"; then \
+                return 0; \
+            fi; \
+            echo "WARN: ${f} 下载中断，改用断点续传重试"; \
+            sleep 5; \
+        done; \
+        echo "ERROR: ${url} 下载失败"; \
+        return 1; \
     }; \
     fetch "${CANN_BASE_URL}/${TOOLKIT_PKG}"; \
     fetch "${CANN_BASE_URL}/${NNAL_PKG}"; \
@@ -359,6 +422,7 @@ RUN git clone --depth 1 -b ${GLOG_TAG} https://github.com/google/glog.git /tmp/g
         -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DCMAKE_PREFIX_PATH="/usr/local;${TOOLCHAIN_PREFIX}" \
         -DCMAKE_INSTALL_PREFIX=/usr/local && \
     cmake --build /tmp/glog/build -j"${MAX_JOBS:-$(nproc)}" && \
     cmake --install /tmp/glog/build && ldconfig && \
@@ -397,12 +461,206 @@ ENV SOC_VERSION=$SOC_VERSION \
     TASK_QUEUE_ENABLE=1 \
     OMP_NUM_THREADS=1
 COPY . /vllm-workspace/vllm-ascend/
+# 6a0) aicpu 编译失败根因（logs_137854674324 轮 probe 容器内实测坐实）+ 纯 Dockerfile 修复：
+#      根因：csrc 将 CANN hcc wrapper（toolkit/toolchain/hcc/bin/aarch64-target-linux-gnu-g++，
+#      二进制）用作 CXX_COMPILER_LAUNCHER / CMAKE_CXX_COMPILER / aicpu 链接器
+#      （csrc/cmake/func.cmake:819、csrc/*/op_kernel_aicpu/CMakeLists.txt:14、
+#       csrc/cmake/symbol.cmake:229、csrc/common/CMakeLists.txt:114-115）。该 wrapper 忽略调用方
+#      传入的 /usr/local/bin/g++ 参数，实际 exec 华为 Do-Compiler GCC 7.3.0：
+#        - 不认识 __has_builtin          => bits/c++config.h:528/808 missing binary operator
+#        - 不认识 __is_constructible 等  => type_traits:971 无声明 [-fpermissive]
+#      与 /opt/toolchain/cxx-include 的 GCC 12.4 头不匹配（-dM：__GNUC__=7 但 _GLIBCXX_RELEASE=12），
+#      => 3 个 aicpu host 目标编译失败。probe 6 组差分中唯一 PASS 的是 d3_direct_gxx（直用 /usr/local/bin/g++）。
+#      修复：用脚本替换 wrapper，把 launcher 形式 "wrapper /usr/local/bin/g++ <flags>" 归一为
+#      "/usr/local/bin/g++ <flags>"（等价 d3 通过的场景）；直接编译/链接形式（首参为 flag）原样透传。
+#      不碰 csrc（CSRC_HASH 不变）；原二进制备份为 .orig；幂等（wrapper 不存在则跳过）。
+RUN W=/usr/local/Ascend/cann-9.1.0/toolkit/toolchain/hcc/bin/aarch64-target-linux-gnu-g++; \
+    if [ -f "$W" ]; then \
+        mv "$W" "$W.orig" && \
+        printf "%s\n" "#!/bin/bash" 'case "$1" in' '  /*g++|/*gcc|/*c++|/*cc) shift ;;' 'esac' 'exec /usr/local/bin/g++ "$@"' > "$W" && \
+        chmod +x "$W" && \
+        echo "PROBE APPLIED: hcc wrapper replaced by script -> /usr/local/bin/g++ (GCC 12.4), orig -> .orig"; \
+    else \
+        echo "PROBE INFO: hcc wrapper not found at $W -- fix not applied"; \
+    fi
+# 6a) aicpu 编译上下文复现 probe（fail-fast，省掉必然失败的 ~50 分钟 pip install）
+#     本轮 probe 实测已坐实根因（见 6a0 注释）：wrapper 是二进制、真实编译器为 Do-Compiler
+#     GCC 7.3.0（-v）；-dM 显示 __GNUC__=7 / _GLIBCXX_RELEASE=12（编译器 7.3 vs 头 12.4 不匹配）；
+#     6 组差分中仅 d3_direct_gxx（直用 /usr/local/bin/g++）PASS => 修复方向即"绕过 wrapper 直用真 g++"。
+#     6a0 已把 wrapper 替换为脚本。本 probe 用与 CI 日志完全一致的 wrapper+flags 编译真实 aicpu 源：
+#       [1] 通过 => 6a0 修复命中（等价 d3 场景），继续 pip install（构建成功）；
+#       [1] 失败 => 6a0 未命中，采集 diag（wrapper 身份 / pkg_inc/base / -H / -v / -dM）+ 6 组差分 => exit 1，
+#       差分 PASS/FAIL 直接指出下一轮修复方向。
+RUN printf '%s\n' \
+    '#!/bin/bash' \
+    'set -u' \
+    'CN=/usr/local/Ascend/cann-9.1.0' \
+    'W=${CN}/toolkit/toolchain/hcc/bin/aarch64-target-linux-gnu-g++' \
+    'R=/vllm-workspace/vllm-ascend' \
+    'SRC=${R}/csrc/attention/store_kv_block_metadata/op_kernel_aicpu/store_kv_block_metadata_aicpu.cpp' \
+    'echo "===== [probe-6a] 复刻 CI 日志 aicpu 编译命令（CANN hcc wrapper + flags）====="' \
+    '[ -x "$W" ] || { echo "PROBE FATAL: wrapper 不存在/不可执行: $W"; exit 2; }' \
+    '[ -f "$SRC" ] || { echo "PROBE FATAL: 真实 aicpu 源不存在: $SRC"; exit 2; }' \
+    'INCS=""' \
+    'for d in \' \
+    '  ${R}/csrc/utils/inc \' \
+    '  ${CN}/aarch64-linux/include \' \
+    '  ${CN}/aarch64-linux/include/op_common \' \
+    '  ${CN}/aarch64-linux/include/op_common/op_host \' \
+    '  ${CN}/aarch64-linux/include/op_common/atvoss \' \
+    '  ${CN}/aarch64-linux/include/aicpu \' \
+    '  ${CN}/aarch64-linux/include/experiment \' \
+    '  ${CN}/aarch64-linux/include/experiment/cce \' \
+    '  ${CN}/aarch64-linux/include/experiment/msprof \' \
+    '  ${CN}/aarch64-linux/pkg_inc \' \
+    '  ${CN}/aarch64-linux/pkg_inc/aicpu \' \
+    '  ${CN}/aarch64-linux/pkg_inc/aicpu_common/context \' \
+    '  ${CN}/aarch64-linux/pkg_inc/aicpu_common/context/common \' \
+    '  ${CN}/aarch64-linux/pkg_inc/aicpu_common/context/cpu_proto \' \
+    '  ${CN}/aarch64-linux/pkg_inc/aicpu_common/context/utils \' \
+    '  ${CN}/aarch64-linux/include/aicpu_common/context \' \
+    '  ${CN}/aarch64-linux/include/aicpu_common/context/common \' \
+    '  ${CN}/aarch64-linux/include/aicpu_common/context/cpu_proto \' \
+    '  ${CN}/aarch64-linux/include/experiment/datagw/aicpu/common \' \
+    '  ${CN}/aarch64-linux/include/aicpu_common/context/utils \' \
+    '  ${CN}/include \' \
+    '  ${CN}/aarch64-linux/include/aclnn \' \
+    '  ${R}/csrc/common/inc/common \' \
+    '  ${CN}/aarch64-linux/include/exe_graph' \
+    'do' \
+    '  [ -d "$d" ] && INCS="${INCS} -I${d}"' \
+    'done' \
+    'FLAGS_CORE="-DBUILD_OPEN_PROJECT -DCFG_BUILD_NDEBUG -D_FORTIFY_SOURCE=2 -D_GLIBCXX_USE_CXX11_ABI=0 -D_GLIBCXX_USE_CXX11_ABI=1 -Dgoogle=ascend_private ${INCS} -Wall -Wextra -Wshadow -Wformat=2 -fno-common -fPIC -Wformat-signedness -Wno-missing-include-dirs -Wno-write-strings -O3 -DNDEBUG -std=gnu++17 -DDISABLE_COMPILE_V1 -Dgoogle=ascend_private -fvisibility=hidden -O2 -fstack-protector-all -fvisibility-inlines-hidden -frename-registers -fpeel-loops -DEIGEN_NO_DEBUG -DEIGEN_MPL2_ONLY -DNDEBUG -DEIGEN_HAS_CXX11_MATH -DEIGEN_OS_GNULINUX -DEigen=ascend_Eigen -fno-common -fPIC -Wall -fstack-protector-strong"' \
+    'V_ISYS="-isystem ${CN}/pkg_inc/base"' \
+    'V_WIN="-DLINUX=0 -DWIN64=1"' \
+    'V_CANN="-include${R}/csrc/common/include/cann_compat.h"' \
+    'V_STD="-std=c++17"' \
+    'FLAGS_ALL="${FLAGS_CORE} ${V_ISYS} ${V_WIN} ${V_CANN} ${V_STD}"' \
+    'cat > /tmp/trait_probe.cc <<EOF' \
+    '#include <type_traits>' \
+    '#include <utility>' \
+    '#include <vector>' \
+    '#include <functional>' \
+    '#include <memory>' \
+    'static_assert(std::is_constructible<long int, long int&>::value, "x1");' \
+    'static_assert(std::is_nothrow_constructible<long int, long int&>::value, "x2");' \
+    'static_assert(std::is_nothrow_default_constructible<long int>::value, "x3");' \
+    'static_assert(std::is_copy_constructible<long int>::value, "x4");' \
+    'static_assert(std::is_move_constructible<long int>::value, "x5");' \
+    'static_assert(std::is_copy_assignable<unsigned int>::value, "x6");' \
+    'int main() {' \
+    '  std::pair<long int, long int> p(1L, 2L);' \
+    '  std::vector<unsigned int> v(8);' \
+    '  std::function<void()> f;' \
+    '  std::shared_ptr<int> sp;' \
+    '  (void)p; (void)v; (void)f; (void)sp;' \
+    '  return 0;' \
+    '}' \
+    'EOF' \
+    'try() {' \
+    '  local tag="$1"; shift' \
+    '  if "$@" > /tmp/probe_${tag}.log 2>&1; then' \
+    '    echo "PROBE PASS: ${tag}"' \
+    '    return 0' \
+    '  else' \
+    '    echo "PROBE FAIL: ${tag}"' \
+    '    grep -m 2 -E "error:" /tmp/probe_${tag}.log || true' \
+    '    return 1' \
+    '  fi' \
+    '}' \
+    'echo "===== [1] 复现（真实 aicpu 源 + 全量 flags）====="' \
+    'try baseline_real "$W" /usr/local/bin/g++ ${FLAGS_ALL} -fsyntax-only "${SRC}"' \
+    'rc_real=$?' \
+    'echo "===== [2] 复现（最小 trait TU + 全量 flags）====="' \
+    'try baseline_trait "$W" /usr/local/bin/g++ ${FLAGS_ALL} -fsyntax-only /tmp/trait_probe.cc' \
+    'echo "===== [3] 差分试验（trait TU，定位根因/修复方向）====="' \
+    'try d1_drop_isystem "$W" /usr/local/bin/g++ ${FLAGS_CORE} ${V_WIN} ${V_CANN} ${V_STD} -fsyntax-only /tmp/trait_probe.cc' \
+    'try d2_prepend_cxxinc "$W" /usr/local/bin/g++ -I/opt/toolchain/cxx-include ${FLAGS_ALL} -fsyntax-only /tmp/trait_probe.cc' \
+    'try d3_direct_gxx /usr/local/bin/g++ ${FLAGS_ALL} -fsyntax-only /tmp/trait_probe.cc' \
+    'try d4_drop_win "$W" /usr/local/bin/g++ ${FLAGS_CORE} ${V_ISYS} ${V_CANN} ${V_STD} -fsyntax-only /tmp/trait_probe.cc' \
+    'try d5_drop_canninc "$W" /usr/local/bin/g++ ${FLAGS_CORE} ${V_ISYS} ${V_WIN} ${V_STD} -fsyntax-only /tmp/trait_probe.cc' \
+    'try d6_no_std17 "$W" /usr/local/bin/g++ ${FLAGS_CORE} ${V_ISYS} ${V_WIN} ${V_CANN} -fsyntax-only /tmp/trait_probe.cc' \
+    'echo "===== [diag] wrapper 身份 ====="' \
+    'if head -n 1 "$W" 2>/dev/null | grep -aq "^#!"; then' \
+    '  echo "wrapper 是脚本，shebang: $(head -n 1 "$W")"' \
+    '  head -n 60 "$W"' \
+    'else' \
+    '  echo "wrapper 是二进制（非脚本）"' \
+    '  file "$W" 2>/dev/null || true' \
+    'fi' \
+    'echo "===== [diag] pkg_inc/base 内容（检查是否藏有 bits/ 遮蔽目录）====="' \
+    'ls -la "${CN}/pkg_inc/base" 2>/dev/null | head -n 40 || true' \
+    'ls "${CN}/pkg_inc/base/bits" 2>/dev/null | head -n 20 || true' \
+    'echo "===== [diag] -H：bits/c++config.h 与各 std 头实际解析路径 ====="' \
+    '"$W" /usr/local/bin/g++ ${FLAGS_ALL} -H -fsyntax-only "${SRC}" > /tmp/probe_H.log 2>&1 || true' \
+    'grep -E "c\+\+config\.h|type_traits|stl_pair\.h|stl_vector\.h|std_function\.h|stl_uninitialized\.h" /tmp/probe_H.log | head -n 40 || true' \
+    'echo "===== [diag] -v：真实编译器版本与头文件搜索路径 ====="' \
+    '"$W" /usr/local/bin/g++ ${FLAGS_ALL} -v -fsyntax-only /tmp/trait_probe.cc > /tmp/probe_V.log 2>&1 || true' \
+    'grep -E "COLLECT_GCC=|gcc version|c\+\+ version" /tmp/probe_V.log | head -n 10 || true' \
+    'grep -A 25 "search starts here" /tmp/probe_V.log | head -n 30 || true' \
+    'echo "===== [diag] 关键宏（-dM）====="' \
+    'printf "#include <type_traits>\n" > /tmp/macro_probe.cc' \
+    '"$W" /usr/local/bin/g++ ${FLAGS_ALL} -dM -E /tmp/macro_probe.cc 2>/dev/null | grep -E "define (__GNUC|__cplusplus|_GLIBCXX_USE_CXX11_ABI|__GLIBCXX|_GLIBCXX_RELEASE)" | sort || true' \
+    'echo "CPLUS_INCLUDE_PATH=${CPLUS_INCLUDE_PATH:-}"' \
+    'echo "===== probe 汇总 ====="' \
+    'if [ $rc_real -ne 0 ]; then' \
+    '  echo "PROBE 结论: 真实 aicpu 源在 CANN 编译上下文下复现失败 => fail-fast 终止（省 ~50 分钟 pip install）；依据 [3] 差分结果确定根因与修复"' \
+    '  exit 1' \
+    'fi' \
+    'echo "PROBE 结论: 真实 aicpu 源通过 => 继续 pip install"' \
+    > /tmp/aicpu_probe.sh && \
+    bash /tmp/aicpu_probe.sh
+# 预置 protobuf/abseil 源码包，绕开 gitcode.com 的 Connection reset（CI 日志报
+# "Each download failed! error: downloading 'https://gitcode.com/cann-src-third-party/protobuf/...' failed"）。
+# csrc/cmake/third_party/ascend_protobuf.cmake 与 abseil-cpp.cmake 会先检查
+# ${CANN_3RD_LIB_PATH} 下的本地包（/vllm-workspace/vllm-ascend/csrc/third_party/...），命中即走 file:// 不再访问网络。
+# 注意：protobuf 目标文件名必须是 protobuf-all-25.1.tar.gz（cmake 检查的是该名字），源是 GitHub 的 protobuf-25.1.tar.gz，属有意重命名。
 RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
     export VLLM_BATCH_INVARIANT=1 && \
+    mkdir -p /vllm-workspace/vllm-ascend/csrc/third_party/protobuf \
+             /vllm-workspace/vllm-ascend/csrc/third_party/abseil-cpp && \
+    echo "INFO: 预下载 protobuf/abseil 源码包（替代 gitcode.com）" && \
+    curl -fL -C - --retry 5 --retry-all-errors --connect-timeout 30 \
+        -o /vllm-workspace/vllm-ascend/csrc/third_party/protobuf/protobuf-all-25.1.tar.gz \
+        https://github.com/protocolbuffers/protobuf/releases/download/v25.1/protobuf-25.1.tar.gz && \
+    curl -fL -C - --retry 5 --retry-all-errors --connect-timeout 30 \
+        -o /vllm-workspace/vllm-ascend/csrc/third_party/abseil-cpp/abseil-cpp-20230802.1.tar.gz \
+        https://github.com/abseil/abseil-cpp/archive/refs/tags/20230802.1.tar.gz && \
     for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done && \
     source /usr/local/Ascend/nnal/atb/set_env.sh && \
+    echo "===== 编译前工具链自检（沿用当前 CPLUS_INCLUDE_PATH）=====" && \
+    printf '#include <vector>\n#include <unordered_map>\n#include <string>\n#include <utility>\nint main(){std::vector<unsigned int> a(8);std::vector<long int> b(8);std::unordered_map<unsigned int,std::string> m;unsigned int x=0;std::swap(x,x);(void)a;(void)b;(void)m;(void)x;return 0;}\n' > /tmp/cc_probe.cc && \
+    for ccp in /usr/bin/g++ /usr/bin/c++ /usr/bin/cc; do \
+        if "$ccp" -std=c++17 -fsyntax-only /tmp/cc_probe.cc > /tmp/cc_probe.log 2>&1; then \
+            echo "PROBE OK  : $ccp"; \
+        else \
+            echo "PROBE FAIL: $ccp"; grep -n -B 5 -A 15 "error:" /tmp/cc_probe.log | head -n 60 || true; \
+            if [ "$ccp" = "/usr/bin/g++" ]; then echo "ERROR: conda g++ 编译基础 std 程序失败，工具链自检不通过"; exit 1; fi; \
+        fi; \
+    done && \
+    echo "===== 自检结束，开始 pip install =====" && \
+    set -o pipefail && \
     python3 -m pip install -e /vllm-workspace/vllm-ascend/ \
-        --extra-index-url ${PYTORCH_INDEX_URL} && \
+        --extra-index-url ${PYTORCH_INDEX_URL} \
+        2>&1 | tee /tmp/vllm_ascend_install.log; \
+    rc=${PIPESTATUS[0]}; \
+    echo "INFO: vllm-ascend pip install rc=${rc}"; \
+    if [ $rc -ne 0 ]; then \
+        echo "===== [diag0] 日志末尾 800 行（每行截断 800 字符）====="; \
+        tail -n 800 /tmp/vllm_ascend_install.log | cut -c1-800; \
+        echo "===== [diag1] error/FAILED 上下文（B45/A10，含 In file included from 链）====="; \
+        grep -n -B 45 -A 10 -E "error:|FAILED:|ninja: build stopped" /tmp/vllm_ascend_install.log | tail -n 600 || true; \
+        echo "===== [diag2] csrc 下残留构建日志 ====="; \
+        find /vllm-workspace/vllm-ascend/csrc -maxdepth 4 -type f -name '*.log' 2>/dev/null | head -n 20 || true; \
+        echo "===== [diag3] 编译器清单 ====="; \
+        for c in g++ gcc c++ cc clang clang++; do printf '%s -> %s\n' "$c" "$(command -v "$c" 2>/dev/null || echo NOT_FOUND)"; done; \
+        ls -l /usr/bin/cc /usr/bin/c++ /usr/bin/gcc /usr/bin/g++ /usr/local/bin/c++ 2>&1 || true; \
+        echo "CC=${CC:-} CXX=${CXX:-} CPLUS_INCLUDE_PATH=${CPLUS_INCLUDE_PATH:-}"; \
+        /usr/bin/g++ -dumpfullversion 2>&1 || true; \
+        echo "===== [diag4] 日志末尾 200 行（截断 500 字符）====="; \
+        tail -n 200 /tmp/vllm_ascend_install.log | cut -c1-500; \
+        exit $rc; \
+    fi; \
     python3 -m pip cache purge
 
 # 7) 从源码编译 mooncake 0.3.11.post1（与客户环境一致，不走 pip 二进制）
@@ -411,13 +669,20 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
 #    否则 configure 直接报 "Could not find a package configuration file provided by yalantinglibs"。
 RUN printf '%s\n' \
     '#!/bin/bash' \
-    'set -u' \
+    'set +u' \
     'for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done' \
+    'set -u' \
+    '# 构建期编译器是 conda 交叉 g++（/usr/local/bin/g++ -> aarch64-conda-linux-gnu-g++），' \
+    '# 它只搜自己的 sysroot（.../aarch64-conda-linux-gnu/sysroot/usr/include），不搜宿主' \
+    '# /usr/include 与 /usr/local/include，故 moonlight 依赖的 jsoncpp 等头文件会找不到。' \
+    '# 这里显式补齐 conda prefix 与 /usr/local 的头/库搜索路径。' \
+    'export CPLUS_INCLUDE_PATH="${TOOLCHAIN_PREFIX}/include:/usr/local/include:${CPLUS_INCLUDE_PATH:-}"' \
+    'export LIBRARY_PATH="/usr/local/lib64:/usr/local/lib:${TOOLCHAIN_PREFIX}/lib:${LIBRARY_PATH:-}"' \
     'LOG=/tmp/mooncake_build.log' \
     ': > "$LOG"' \
     'if {' \
     '  git clone -b ${MOONCAKE_TAG} --recurse-submodules ${MOONCAKE_REPO} /tmp/Mooncake &&' \
-    '  cmake -S /tmp/Mooncake/extern/yalantinglibs -B /tmp/ylt-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARK=OFF -DBUILD_UNIT_TESTS=OFF &&' \
+    '  cmake -S /tmp/Mooncake/extern/yalantinglibs -B /tmp/ylt-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_PREFIX_PATH="/usr/local;${TOOLCHAIN_PREFIX}" -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARK=OFF -DBUILD_UNIT_TESTS=OFF &&' \
     '  cmake --build /tmp/ylt-build -j"${MAX_JOBS:-$(nproc)}" &&' \
     '  cmake --install /tmp/ylt-build &&' \
     '  rm -rf /tmp/ylt-build && ldconfig &&' \
@@ -444,16 +709,26 @@ RUN printf '%s\n' \
     '  rm -f /usr/lib64/libyaml-cpp.a /usr/lib/libyaml-cpp.a &&' \
     '  rm -rf /usr/lib64/cmake/yaml-cpp /usr/lib64/yaml-cpp /usr/lib/cmake/yaml-cpp /usr/lib/yaml-cpp &&' \
     '  rm -rf /tmp/yaml-cpp && ldconfig &&' \
+    '  if [ ! -e /usr/include/json/json.h ] && [ ! -e /usr/local/include/json/json.h ]; then' \
+    '    echo "INFO: 系统无 jsoncpp 头。构建期编译器是 conda 交叉 g++，只搜自身 sysroot，"' \
+    '    echo "      故头文件靠 CPLUS_INCLUDE_PATH 指向 ${TOOLCHAIN_PREFIX}/include 生效；"' \
+    '    echo "      同时把头真正复制到 /usr/include/json 与 /usr/local/include/json（软链对交叉 g++ 无效），"' \
+    '    echo "      库软链到 /usr/lib64（链接器默认搜索路径）。"' \
+    '    mkdir -p /usr/include/json /usr/local/include/json /usr/lib64 &&' \
+    '    cp -a ${TOOLCHAIN_PREFIX}/include/json/. /usr/include/json/ &&' \
+    '    cp -a ${TOOLCHAIN_PREFIX}/include/json/. /usr/local/include/json/ &&' \
+    '    for f in ${TOOLCHAIN_PREFIX}/lib/libjsoncpp.so*; do ln -sfn "$f" /usr/lib64/; done && ldconfig' \
+    '  fi &&' \
     '  cd /tmp/Mooncake && mkdir -p build && cd build &&' \
     '  MPI_ARGS="" &&' \
-    '  for d in /usr/lib64/mpich /usr/lib64/openmpi /usr/lib/x86_64-linux-gnu/openmpi /usr/lib/aarch64-linux-gnu/openmpi; do' \
-    '    if [ -x "$d/bin/mpicc" ]; then' \
-    '      MPI_ARGS="-DMPI_C_COMPILER=$d/bin/mpicc -DMPI_CXX_COMPILER=$d/bin/mpicxx"' \
-    '      export LD_LIBRARY_PATH="$d/lib:$d/lib64:$LD_LIBRARY_PATH"' \
+    '  for d in "${TOOLCHAIN_PREFIX}/bin" /usr/lib64/mpich /usr/lib64/openmpi /usr/lib/x86_64-linux-gnu/openmpi /usr/lib/aarch64-linux-gnu/openmpi; do' \
+    '    if [ -x "$d/mpicc" ]; then' \
+    '      MPI_ARGS="-DMPI_C_COMPILER=$d/mpicc -DMPI_CXX_COMPILER=$d/mpicxx"' \
+    '      export LD_LIBRARY_PATH="${TOOLCHAIN_PREFIX}/lib:$d/lib:$d/lib64:$LD_LIBRARY_PATH"' \
     '      break' \
     '    fi' \
     '  done &&' \
-    '  cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/local -DCMAKE_CXX_FLAGS="-Wno-maybe-uninitialized -Wno-stringop-overflow" -DWITH_TE=ON -DUSE_CUDA=OFF -DUSE_ASCEND_DIRECT=ON ${MPI_ARGS} &&' \
+    '  cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="/usr/local;${TOOLCHAIN_PREFIX}" -DCMAKE_CXX_FLAGS="-Wno-maybe-uninitialized -Wno-stringop-overflow" -DWITH_TE=ON -DUSE_CUDA=OFF -DUSE_ASCEND_DIRECT=ON -DBUILD_UNIT_TESTS=OFF ${MPI_ARGS} &&' \
     '  make -j"${MAX_JOBS:-$(nproc)}" && make install && ldconfig' \
     '} > "$LOG" 2>&1; then' \
     '  echo MOONCAKE_BUILD_OK' \
@@ -472,40 +747,62 @@ RUN printf '%s\n' \
     > /opt/build_mooncake.sh && chmod +x /opt/build_mooncake.sh && \
     printf '%s\n' \
     '#!/bin/bash' \
-    'set -u' \
+    'set +u' \
     'for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do if [ -f "$f" ]; then . "$f"; fi; done' \
+    'set -u' \
     'LOG=/tmp/mooncake_py.log' \
     ': > "$LOG"' \
     'if {' \
     '  cd /tmp/Mooncake/mooncake-wheel &&' \
     '  cp -f ../README.md README.md &&' \
-    '  cnt=0;' \
-    '  for so in $(find /tmp/Mooncake/build -name "*.so*" -type f); do cp -f "$so" mooncake/ && cnt=$((cnt+1)); done;' \
-    '  echo "INFO: 已复制 $cnt 个编译产物到 mooncake-wheel/mooncake/";' \
+    '  rm -f mooncake/*.so &&' \
+    '  cp -f ../mooncake-integration/fabric_allocator_utils.py mooncake/ &&' \
+    '  cp -f ../build/mooncake-integration/engine.*.so mooncake/engine.so &&' \
+    '  cp -f ../build/mooncake-common/libasio.so mooncake/libasio.so &&' \
+    '  cp -f ../build/mooncake-integration/store.*.so mooncake/store.so &&' \
+    '  cp -f ../build/mooncake-store/src/mooncake_master ../build/mooncake-store/src/mooncake_client mooncake/ &&' \
+    '  cp -f ../mooncake-integration/store/async_store.py mooncake/ &&' \
+    '  cp -f ../build/mooncake-transfer-engine/example/transfer_engine_bench mooncake/ &&' \
+    '  if [ -f ../build/mooncake-store/src/libmooncake_store.so ]; then cp -f ../build/mooncake-store/src/libmooncake_store.so mooncake/; fi &&' \
+    '  if [ -f ../build/mooncake-transfer-engine/src/libtransfer_engine.so ]; then cp -f ../build/mooncake-transfer-engine/src/libtransfer_engine.so mooncake/; fi &&' \
+    '  if [ -f ../build/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.so ]; then cp -f ../build/mooncake-transfer-engine/src/transport/ascend_transport/ascend_transport.so mooncake/; fi &&' \
+    '  if [ -f ../build/mooncake-transfer-engine/src/transport/ascend_transport/hccl_transport/ascend_transport_c/libascend_transport_mem.so ]; then cp -f ../build/mooncake-transfer-engine/src/transport/ascend_transport/hccl_transport/ascend_transport_c/libascend_transport_mem.so mooncake/; fi &&' \
+    '  if [ -f ../build/mooncake-transfer-engine/ubshmem-allocator/ubshmem_fabric_allocator.so ]; then cp -f ../build/mooncake-transfer-engine/ubshmem-allocator/ubshmem_fabric_allocator.so mooncake/ && cp -f ../mooncake-integration/allocator.py ../mooncake-integration/allocator_ascend_npu.py mooncake/; fi &&' \
+    '  echo "INFO: 按上游 build_wheel.sh 的清单复制编译产物到 mooncake-wheel/mooncake/" &&' \
     '  ls -l mooncake/ &&' \
-    '  python3 -m pip install . &&' \
-    '  python3 -c "import mooncake.engine, mooncake.store" && echo MOONCAKE_PY_IMPORT_OK &&' \
+    '  python3 -m pip install -q "setuptools==75.8.0" "wheel==0.45.1" packaging &&' \
+    '  python3 -m pip install --no-build-isolation . &&' \
+    '  echo "----- engine.so 依赖诊断 -----" &&' \
+    '  ldd mooncake/engine.so 2>&1 | grep -Ei "stdc|gcc_s|libc\.so|asio|transfer|ascend|not found" || true;' \
+    '  ls -l /usr/local/lib/libstdc++.so.6* /usr/local/lib64/libstdc++.so.6* /usr/lib64/libstdc++.so.6* 2>&1 || true;' \
+    '  echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" &&' \
+    '  export LD_LIBRARY_PATH="/usr/local/lib64:/usr/local/lib:${TOOLCHAIN_PREFIX}/lib:${LD_LIBRARY_PATH:-}" &&' \
+    '  if ldd mooncake/engine.so 2>&1 | grep -q "not found"; then echo "ERROR: engine.so 存在未解析依赖"; ldd mooncake/engine.so | grep "not found"; exit 1; fi &&' \
+    '  python3 -m pip show mooncake-transfer-engine && echo MOONCAKE_WHEEL_INSTALLED &&' \
     '  cd / && rm -rf /tmp/Mooncake && python3 -m pip cache purge' \
     '} > "$LOG" 2>&1; then' \
     '  echo MOONCAKE_PY_OK' \
     'else' \
     '  echo MOONCAKE_PY_FAILED' \
-    '  grep -m3 -nE "error|ERROR|Error|No such file|No module named|not found" "$LOG" | cut -c1-400 || tail -n 6 "$LOG" | cut -c1-400' \
+    '  tail -n 25 "$LOG" | cut -c1-400' \
     '  exit 1' \
     'fi' \
     > /opt/install_mooncake_py.sh && chmod +x /opt/install_mooncake_py.sh
 
-#    失败时只打印 2 行，且本步骤命令串很短，GitHub 的错误注解能完整显示这两行
+#    失败时只打印日志尾部若干行，且本步骤命令串很短，GitHub 的错误注解能完整显示
 RUN bash /opt/build_mooncake.sh
 
 # 8) mooncake python 绑定
 #    仓库根目录没有 setup.py/pyproject.toml，Python 包在 mooncake-wheel/ 子目录；
 #    其 pyproject 的 package-data 只收 mooncake/*.so 与 mooncake_master 等可执行文件，
 #    且 readme = "README.md" 要求先把根 README 复制进该目录（上游 scripts/build_wheel.sh 的做法）。
+#    构建期不做 import 冒烟：engine.so 直接链接 CANN 的 libhccl/libplatform/libra 等运行时库，
+#    import 即触发硬件初始化，无 NPU 的构建容器里会 abort（corrupted size vs. prev_size）。
+#    这里只校验 wheel 安装成功 + engine.so 无 not found 依赖，功能验证放到有 NPU 的运行环境。
 RUN bash /opt/install_mooncake_py.sh
 
-RUN echo 'export LD_PRELOAD=/usr/lib64/libjemalloc.so.2:$LD_PRELOAD' >> ~/.bashrc && \
-    echo 'export LD_LIBRARY_PATH=/usr/local/lib64:/usr/local/lib:$LD_LIBRARY_PATH' >> ~/.bashrc
+RUN echo 'export LD_PRELOAD=/opt/toolchain/lib/libjemalloc.so.2:$LD_PRELOAD' >> ~/.bashrc && \
+    echo 'export LD_LIBRARY_PATH=/usr/local/lib64:/usr/local/lib:/opt/toolchain/lib:$LD_LIBRARY_PATH' >> ~/.bashrc
 
 # 9) 内置 etcd（MindIE-Motor 服务发现；离线运行不再依赖外部 etcd）
 ARG ETCD_VERSION=v3.5.21
