@@ -17,6 +17,7 @@ from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExp
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
 from vllm_ascend.ops.fused_moe.router import fused_topk_router as router_module
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("enabled", [False, "false", "true"])
@@ -344,6 +345,7 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
         {
             "expert_offload": expert_offload,
             "has_kv_transfer_group": lambda: False,
+            "vllm_version_is": vllm_version_is,
             "requires_collective_draft_step": lambda _: False,
             "_should_skip_dp_metadata_sync": lambda *_: False,
             "nullcontext": nullcontext,
