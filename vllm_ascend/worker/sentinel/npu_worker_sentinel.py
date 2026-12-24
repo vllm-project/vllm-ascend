@@ -95,7 +95,7 @@ def _agree_recovery_ready(store, rank_key, members, timeout) -> bytes:
     store.set(rank_key, "ready")
     if store.check(members):
         return store.compare_set("decision", "", "ready")
-    return _wait_recovery_decision(store, timeout, "Timed out waiting for KV transfer teardown")
+    return _wait_recovery_decision(store, timeout, "Timed out waiting for KV transfers to drain")
 
 
 def _wait_recovery_decision(store, timeout, timeout_message) -> bytes:
@@ -214,11 +214,11 @@ class WorkerSentinel(GPUWorkerSentinel):
         if is_retry:
             return WorkerRecoveryResult(
                 reset_prefix_cache=local_kv_uce,
-                kv_transfer_recovered=bool(transfer_state[0]),
+                kv_transfer_recovered=bool(transfer_state),
             )
 
     def _agree_retry_and_release_transfers(self, ft_request: FaultToleranceRequest):
-        """Validate and classify, agree on recovery, then release transfers and agree on readiness.
+        """Validate and classify, agree on recovery, then drain transfers and agree on readiness.
 
         EngineCore separately votes on recovery completion and prefix reset.
         """
@@ -289,33 +289,30 @@ class WorkerSentinel(GPUWorkerSentinel):
             error="Peer DP has non-KV UCE; this worker remains quarantined",
         )
 
-    def _prepare_retry_transfers(self, store, rank_key, members, timeout, is_kv_uce=True):
+    def _prepare_retry_transfers(self, store, rank_key, members, timeout, require_supported=True):
         """Drain transfers on every retry participant before any rank restarts."""
         ready_store = torch.distributed.PrefixStore("transfers/", store)
         try:
-            transfer_state = self._release_kv_transfer_resources(timeout.total_seconds(), is_kv_uce=is_kv_uce)
+            transfer_state = self._release_kv_transfer_resources(
+                timeout.total_seconds(), require_supported=require_supported
+            )
         except Exception as exc:
             ready_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
             raise
         decision = _agree_recovery_ready(ready_store, rank_key, members, timeout)
         if decision != b"ready":
-            raise RuntimeError(f"KV transfer teardown failed: {decision.decode()}")
+            raise RuntimeError(f"KV transfer drain failed: {decision.decode()}")
         return transfer_state
 
-    def _release_kv_transfer_resources(self, timeout: float, is_kv_uce: bool = True):
-        connectors = mooncake_recovery.get_connector_workers(self.worker.model_runner, require_supported=is_kv_uce)
+    def _release_kv_transfer_resources(self, timeout: float, require_supported: bool = True):
+        connectors = mooncake_recovery.get_connector_workers(self.worker.model_runner, require_supported)
         self._requires_restart = True
-        config = self.worker.vllm_config.kv_transfer_config
-        if connectors and is_kv_uce and config.get_from_extra_config("reuse_kv_transport_on_uce", False) is True:
-            mooncake_recovery.drain_for_reuse(connectors, timeout)
-            # No clients or registrations to restore. Still re-enable the runner connector.
-            return [], []
-        regions = mooncake_recovery.release_kv_transfer_resources(connectors, timeout)
-        return connectors, regions
+        mooncake_recovery.drain_kv_transfer_resources(connectors, timeout)
+        return connectors
 
     def _restore_after_retry(self, request_id: str, transfer_state, recover_graphs: bool) -> None:
         """Restore transfers before MC2/ACL graph recovery can issue dummy forwards."""
-        mooncake_recovery.restore_kv_transfer_resources(self.worker.model_runner, *transfer_state)
+        mooncake_recovery.restore_kv_transfer_resources(self.worker.model_runner, transfer_state)
         if recover_graphs:
             recover_acl_graphs(self.worker, request_id)
 

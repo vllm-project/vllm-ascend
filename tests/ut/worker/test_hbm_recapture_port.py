@@ -153,7 +153,7 @@ def retry_worker():
 
     def prepare(_):
         events.append("prepare")
-        return True, ([object()], []), True
+        return True, [object()], True
 
     sentinel._agree_retry_and_release_transfers = Mock(side_effect=prepare)
     sentinel._release_kv_transfer_resources = Mock()
@@ -168,7 +168,7 @@ def test_recovery_stage_order(retry_worker, mode, device):
 
     def prepare(_):
         events.append("prepare")
-        return mode == "hbm", ([object()], []), device != "A3" or mode != "normal"
+        return mode == "hbm", [object()], device != "A3" or mode != "normal"
 
     sentinel._agree_retry_and_release_transfers.side_effect = prepare
     result = sentinel.retry(NS(instruction="scale_down" if mode == "scale_down" else "retry", request_id="round"))

@@ -97,6 +97,7 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.invalid_block_ids = set()
     thread.invalid_block_ids_lock = threading.Lock()
     thread.finished_requests = queue.SimpleQueue()
+    thread.pending_callbacks = 0
     thread.request_queue = queue.Queue()
     for name, value in overrides.items():
         setattr(thread, name, value)
@@ -3181,10 +3182,12 @@ def test_callback_registration_failure_drains_and_finishes_once(registration, mo
             assert not thread.invalid_block_ids
             if not futures[1].done():
                 futures[1].set_result(None)
+            assert thread.pending_callbacks == 1
             assert thread.finished_requests.empty()  # The third READ still owns blocks.
             futures[2].set_result(None)
             tracking.result(timeout=5)
             assert thread.finished_requests.get_nowait() == ("a", True)
+            assert thread.pending_callbacks == 0
             callbacks[0](futures[1])  # A late/repeated callback must not publish twice.
             assert thread.finished_requests.empty()
             assert thread.invalid_block_ids == {10}

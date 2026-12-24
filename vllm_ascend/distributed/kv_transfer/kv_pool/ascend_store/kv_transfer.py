@@ -309,6 +309,8 @@ class KVTransferThread(threading.Thread):
         with self.done_task_lock:
             self.finished_requests.clear()
             self.failed_requests.clear()
+            if hasattr(self, "stored_requests"):
+                self.stored_requests.clear()
         with self.kv_event_lock:
             self.kv_events.clear()
 
@@ -770,7 +772,6 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
     def reset_after_drain(self) -> None:
         super().reset_after_drain()
         with self.done_task_lock:
-            self.stored_requests.clear()
             self._saved_offsets.clear()
             self._retry_token_ids.clear()
         with self.completed_events_lock:

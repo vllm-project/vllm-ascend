@@ -83,7 +83,7 @@ def test_late_report_cannot_reverse_a_timeout(agree, kind):
             assert decision == b"HBM retry classification timed out"
         else:
             decision = ready(store, rank, ["0", "1"], timeout)
-            assert decision == b"Timed out waiting for KV transfer teardown"
+            assert decision == b"Timed out waiting for KV transfers to drain"
 
 
 @pytest.mark.parametrize("kind", ["no_uce", "kv", "gap", "mixed", "malformed", "non_pta", "empty"])
@@ -121,7 +121,7 @@ def test_classify_live_kv_storage(kind, monkeypatch):
 
 @pytest.mark.parametrize("release_fails", [False, True])
 @pytest.mark.parametrize("has_uce", [False, True])
-def test_retry_rebuilds_all_transports_but_only_resets_affected_dp(agree, release_fails, has_uce):
+def test_retry_drains_all_transports_but_only_resets_affected_dp(agree, release_fails, has_uce):
     prepare = load_method(
         "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_prepare_retry_transfers"
     )
@@ -130,7 +130,7 @@ def test_retry_rebuilds_all_transports_but_only_resets_affected_dp(agree, releas
     prepare.__globals__.update(torch=torch, _agree_recovery_ready=ready)
     store = torch.distributed.HashStore()
     members = ["0/0", "0/1", "1/0", "1/1"]
-    # Every participant rebuilds transfers; prefix reset remains DP-local.
+    # Every participant drains transfers; prefix reset remains DP-local.
     for key in members:
         store.set(key, json.dumps((has_uce and key == "0/0", True)))
     workers = [NS(_release_kv_transfer_resources=Mock()) for _ in members]

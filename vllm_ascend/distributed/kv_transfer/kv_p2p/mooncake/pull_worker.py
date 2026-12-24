@@ -174,6 +174,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.remote_layer_index_pairs: LRUCache[str, dict[int, list[tuple[int, int]]]] = LRUCache(
             maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
         )
+        self.pending_callbacks = 0
         self.request_queue: queue.Queue[tuple[str, dict[str, ReqMeta]]] = queue.Queue()
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
@@ -350,6 +351,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         if not pending:
             self._finish_request(request_id, request, failed)
             return
+        # Queue completion only fences submission in request mode. Recovery
+        # also waits for the last READ callback to publish its result.
+        with self.request_queue.all_tasks_done:
+            self.pending_callbacks += 1
         completion_lock = threading.Lock()
         registering = True
         finished = False
@@ -360,6 +365,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             if not registering and not pending and not finished:
                 self._finish_request(request_id, request, failed)
                 finished = True
+                with self.request_queue.all_tasks_done:
+                    self.pending_callbacks -= 1
+                    if not self.pending_callbacks:
+                        self.request_queue.all_tasks_done.notify_all()
 
         def on_done(future: Future[None]) -> None:
             nonlocal failed
