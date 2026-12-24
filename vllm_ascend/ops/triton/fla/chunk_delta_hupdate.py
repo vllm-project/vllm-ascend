@@ -170,7 +170,7 @@ def chunk_gated_delta_rule_fwd_hupdate(
     chunk_offsets: torch.Tensor | None = None,
     update_chunk_offsets: torch.Tensor | None = None,
     num_decodes: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> torch.Tensor:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
     B, T, Hg, K, _ = *k.shape, u.shape[-1]
@@ -220,5 +220,9 @@ def chunk_gated_delta_rule_fwd_hupdate(
         num_warps=4,
         num_stages=2,
     )
-    h_update[:, : num_decodes * 2, :, :, :] = torch.zeros((K, K), dtype=h_update.dtype, device=h_update.device)
+    if num_decodes > 0:
+        if cu_seqlens is None:
+            h_update[:num_decodes] = 0
+        else:
+            h_update[:, : num_decodes * 2, :, :, :] = 0
     return h_update

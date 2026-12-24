@@ -1,10 +1,8 @@
 pr: 28215
 entries:
   - category: bugfix
-    hardware: [A2, A3]
+    hardware: [A2, A3, A5]
     text: >-
-      Fixed batched `[B, H, T]` decay/beta pointer indexing (`(batch + head) * T`
-      instead of `(batch * H + head) * T`) and optional/non-varlen guards across
-      the Ascend Triton FLA chunk kernels (`chunk_delta_h.py`,
-      `chunk_delta_hupdate.py`, `chunk_o.py`, and `wy_fast.py`), addressing RFC
-      #27461 §3 with bit-exact (`0.00e+00`) on-device Ascend 910B4 verification.
+      Fixed incorrect decay outputs, missing-argument errors, and compilation
+      failures in Gated DeltaNet (GDN) chunked linear attention when invoked
+      with batched non-varlen (`B > 1`) or optional-decay (`g=None`) inputs.
