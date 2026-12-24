@@ -212,13 +212,14 @@ def _model_for(vllm_config, block_size=None, token_axis=None):
 def _runner(vllm_config, model):
     """The runner state the gate and the binding read at the end of
     initialize_kv_cache; the methods under test are the real ones. The
-    KV cache configuration is a real one: a KVCacheGroupSpec of the
-    pinned vLLM carries no block_size of its own, only its KV spec does."""
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    KV cache configuration is a real one: a KVCacheGroup of the
+    pinned vLLM carries its own block_size and manager config."""
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.vllm_config = vllm_config
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=vllm_config.cache_config.block_size,
         num_kv_heads=vllm_config.model_config.get_num_kv_heads(vllm_config.parallel_config),
         head_size=vllm_config.model_config.get_head_size(),
@@ -228,9 +229,10 @@ def _runner(vllm_config, model):
         num_blocks=_NUM_BLOCKS,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=[layer.self_attn.attn.layer_name for layer in model.model.layers],
-                kv_cache_spec=spec,
+            KVCacheGroup(
+                kv_cache_specs={layer.self_attn.attn.layer_name: spec for layer in model.model.layers},
+                manager_config=FullAttentionManager.config(),
+                block_size=vllm_config.cache_config.block_size,
             )
         ],
     )
@@ -466,34 +468,29 @@ def test_init_gate_refuses_contradicting_layer_geometry_with_real_stack(monkeypa
 
 
 def test_init_gate_refuses_layout_without_per_kv_convention_with_real_stack(monkeypatch, pin_kv_layout):
-    """BLHNC resolves like any other layout, but this runner has no per-K/V
-    view convention for it: the binding itself refuses before a view is
-    consulted, whichever views the layers bound."""
-    vllm_config = _parse_repair_config(pin_kv_layout, "BLHNC")
-    assert vllm_config.cache_config.kv_cache_layout == "BLHNC"
-    for token_axis in (1, 2):
-        runner = _runner(vllm_config, _model_for(vllm_config, token_axis=token_axis))
-
-        with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
-            NPUModelRunner._check_repair_kv_layout_capability(runner)
-
-        assert "the KV cache layout 'BLHNC' has no per-K/V view convention" in str(excinfo.value)
+    """BLHNC has no per-K/V view convention; the base release refuses it at
+    engine init before a worker or a bound view can be consulted."""
+    with pytest.raises(ValueError, match="requested layout 'BLHNC' has no qualified repair view convention"):
+        _parse_repair_config(pin_kv_layout, "BLHNC")
 
 
 def test_init_gate_names_the_blhnc_refusal_as_a_validation_restriction_with_real_stack(monkeypatch, pin_kv_layout):
-    """With the real contract the BLHNC refusal is worded as what it is: a
-    validation restriction (a storage family that depends on the attention
-    backend), not a demonstrated repair failure."""
-    vllm_config = _parse_repair_config(pin_kv_layout, "BLHNC")
-    runner = _runner(vllm_config, _model_for(vllm_config, token_axis=1))
+    """If a worker is reached with an unresolved BLHNC layout, its binding
+    refuses fail-closed and names the refusal as a validation restriction,
+    not a demonstrated repair failure."""
+    vllm_config = _parse_repair_config(pin_kv_layout, "LBNHC")
+    object.__setattr__(vllm_config.cache_config, "kv_cache_layout", "BLHNC")
+    for token_axis in (1, 2):
+        runner = _runner(vllm_config, _model_for(vllm_config, token_axis=token_axis))
 
-    with pytest.raises(RuntimeError, match="repair-fence compatible") as excinfo:
-        NPUModelRunner._check_repair_kv_layout_capability(runner)
+        with pytest.raises(RuntimeError, match="has no per-K/V view convention") as excinfo:
+            NPUModelRunner._check_repair_kv_layout_capability(runner)
 
-    message = str(excinfo.value)
-    assert "This is a validation restriction, not a demonstrated repair failure" in message
-    assert "507011" not in message
-    assert "561002" not in message
+        message = str(excinfo.value)
+        assert "the KV cache layout 'BLHNC' has no per-K/V view convention" in message
+        assert "This is a validation restriction, not a demonstrated repair failure" in message
+        assert "507011" not in message
+        assert "561002" not in message
 
 
 # The connector-requested spellings and the layout each one resolves to: the
@@ -502,9 +499,7 @@ _CONNECTOR_SELECTED = [("NHD", "LBNHC", 1)]
 
 
 @pytest.mark.parametrize("views", ["matching", "contradicting"])
-@pytest.mark.parametrize(
-    "connector_layout,canonical,token_axis", _CONNECTOR_SELECTED, ids=["head-major", "token-major"]
-)
+@pytest.mark.parametrize("connector_layout,canonical,token_axis", _CONNECTOR_SELECTED, ids=["token-major"])
 def test_init_gate_judges_a_connector_selected_layout_like_an_explicit_one(
     monkeypatch, pin_kv_layout, connector_layout, canonical, token_axis, views
 ):
