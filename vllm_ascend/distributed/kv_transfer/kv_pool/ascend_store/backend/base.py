@@ -115,7 +115,7 @@ class Backend(ABC):
     strict_get_results: bool = False
 
     @classmethod
-    def validate_hisparse_colocated_config(cls) -> None:
+    def validate_hisparse_colocated_config(cls, *, worker: bool) -> None:
         """Opt in to whole-block transfer of both DDR and device buffers."""
         raise ValueError(f"{cls.__name__} does not support mixed Host/Device bulk transfers")
 

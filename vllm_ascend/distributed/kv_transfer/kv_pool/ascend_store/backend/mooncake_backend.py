@@ -633,7 +633,7 @@ class MooncakeBackend(Backend):
         torch.npu.set_device(self.device_id)
 
     @classmethod
-    def validate_hisparse_colocated_config(cls) -> None:
+    def validate_hisparse_colocated_config(cls, *, worker: bool) -> None:
         """Warn if the HIXL configuration lacks Host or Device endpoints."""
         config = json.loads(os.getenv("ASCEND_GLOBAL_RESOURCE_CONFIG") or "{}")
         # A Store-specific section replaces the shared configuration.

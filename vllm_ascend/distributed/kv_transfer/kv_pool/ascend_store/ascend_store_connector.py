@@ -229,9 +229,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 pool_backend_class = get_backend_class(self.backend_name)
                 if pool_backend_class is None:
                     raise ValueError(f"unknown pool backend {self.backend_name!r}")
-                # Only MemCache needs the worker's runtime topology and local protocol.
-                if self.backend_name != "memcache" or role == KVConnectorRole.WORKER:
-                    pool_backend_class.validate_hisparse_colocated_config()
+                pool_backend_class.validate_hisparse_colocated_config(worker=role == KVConnectorRole.WORKER)
             except (ValueError, OSError, NotImplementedError) as error:
                 incompatibilities.append(str(error))
             if incompatibilities:

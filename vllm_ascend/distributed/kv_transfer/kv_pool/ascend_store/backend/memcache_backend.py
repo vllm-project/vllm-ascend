@@ -469,7 +469,11 @@ class MemcacheBackend(Backend):
     strict_get_results = True
 
     @classmethod
-    def validate_hisparse_colocated_config(cls) -> None:
+    def validate_hisparse_colocated_config(cls, *, worker: bool) -> None:
+        # Only workers have the runtime topology and local MemCache protocol.
+        if not worker:
+            return
+
         from vllm.distributed.parallel_state import get_node_count
 
         protocol = _get_memcache_protocol(reject_duplicates=True)

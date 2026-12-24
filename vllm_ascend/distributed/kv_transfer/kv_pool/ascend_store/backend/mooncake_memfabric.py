@@ -21,7 +21,7 @@ class MooncakeMemFabricBackend(MooncakeBackend):
     layerwise_data_plane = None
 
     @classmethod
-    def validate_hisparse_colocated_config(cls) -> None:
+    def validate_hisparse_colocated_config(cls, *, worker: bool) -> None:
         # MemFabric does not use the HIXL configuration validated by MooncakeBackend.
         raise ValueError(
             "HiSparse with mooncake_memfabric is disabled because a timed-out PUT can overwrite "
