@@ -534,12 +534,26 @@ def create_cache_component_views(
     cache_shapes: Sequence[tuple[int, ...]],
     cache_dtypes: Sequence[torch.dtype],
     block_stride: int,
+    *,
+    dense_kv_blocks_per_page: int | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Create dense page-internal components with a fixed physical page stride.
 
     Components can have different ranks and dtypes. Keep the layer slice's
     storage offset and the physical byte pitch, including any padding.
     """
+    if dense_kv_blocks_per_page is not None:
+        # Dense K/V stores a complete pair in each kernel slot, including padding.
+        key, value = cache_shapes
+        if len(key) != 4 or len(value) != 4 or key[:3] != value[:3]:
+            raise ValueError("Combined cache components must have matching block/token/head dimensions.")
+        if dense_kv_blocks_per_page < 1:
+            raise ValueError("Combined cache requires a positive kernel-block ratio.")
+        block_stride, remainder = divmod(block_stride, dense_kv_blocks_per_page)
+        if remainder or block_stride <= 0 or any(block_stride % get_dtype_size(dt) for dt in cache_dtypes):
+            raise ValueError("Combined pages must split into dtype-aligned kernel slots.")
+        if key[0] * block_stride > raw_tensor.nbytes:
+            raise ValueError("Kernel slots exceed the layer's raw cache slice.")
     blocks = cache_shapes[0][0]
     widths = []
     offset = raw_tensor.storage_offset() * raw_tensor.element_size()

@@ -995,7 +995,7 @@ def test_partition_batch_preserves_fia_dummy_layout() -> None:
 class TestReplicatedSpeculativeDecode(TestCase):
     def test_replicated_verification_preserves_inputs_and_draft_counts(self):
         from vllm_ascend.attention.attention_v1 import AscendAttentionState
-        from vllm_ascend.worker.v2.attn_utils import build_attn_state
+        from vllm_ascend.worker.v2.attn_metadata import build_attn_state
 
         for size, mode, counts, starts, ids in (
             (2, CUDAGraphMode.NONE, [2, 3], [10, 20], [101, 102, 201, 202, 203]),

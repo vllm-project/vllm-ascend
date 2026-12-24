@@ -23,9 +23,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
-from vllm_ascend.worker.v2 import attn_utils
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -376,9 +375,9 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
         additional_config={},
         kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(
-        attn_utils,
+        cache_storage,
         "get_layers_from_vllm_config",
         lambda *_: {
             "layer.0": SimpleNamespace(get_attn_backend=lambda: backend),

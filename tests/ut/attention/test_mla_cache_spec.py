@@ -21,7 +21,7 @@ from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 def _mock_parent_cache_spec(monkeypatch, source):
@@ -272,9 +272,9 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
         additional_config={},
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_linear")),
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {name: layer})
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: raw)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {name: layer})
+    monkeypatch.setattr("vllm.v1.worker.utils._allocate_kv_cache_buffer", lambda *_: raw)
     caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     views = caches[name]
     assert isinstance(views, tuple)
@@ -367,7 +367,7 @@ def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):
 )
 @pytest.mark.parametrize("alignment", [None, 256])
 def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, alignment):
-    from vllm_ascend.worker.v2 import attn_utils
+    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     source = AscendMLAAttentionSpec(
         block_size=128,
@@ -399,7 +399,7 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
         return replace(spec, head_size=spec.head_size + 1)
 
     monkeypatch.setattr(backend, "customize_spec", customize)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"main": layer})
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {"main": layer})
     config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="auto"),
         attention_config=SimpleNamespace(indexer_kv_dtype="auto", hisparse_config=None),

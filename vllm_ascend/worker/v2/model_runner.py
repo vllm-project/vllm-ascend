@@ -137,14 +137,10 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
-from vllm_ascend.worker.v2.attn_utils import (
-    _get_layer_kv_cache_specs,
-    adapt_kv_cache_layer_configs,
-    build_attn_state,
-    initialize_kernel_block_table_buffers,
-)
+from vllm_ascend.worker.v2.attn_metadata import build_attn_state, initialize_kernel_block_table_buffers
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
+from vllm_ascend.worker.v2.kv_cache import _get_layer_kv_cache_specs, adapt_kv_cache_layer_configs, kv_cache_runner
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
@@ -511,7 +507,9 @@ class NPUModelRunner(GPUModelRunner):
         # window is optional for them.
         registry = getattr(self, "jit_warmup_registry", None)
         window = registry.activate() if registry is not None else nullcontext()
-        with window:
+        if getattr(self, "speculator", None) is not None:
+            self.speculator.pcp_manager = self.pcp_manager
+        with window, kv_cache_runner(self):
             super().initialize_kv_cache(
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,

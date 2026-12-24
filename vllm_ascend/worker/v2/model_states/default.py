@@ -53,7 +53,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     update_sparse_kv_offload_metadata,
 )
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 _SLOT_MAPPING_ROW_CACHE_SIZE = 32

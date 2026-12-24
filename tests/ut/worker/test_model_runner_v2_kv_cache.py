@@ -14,6 +14,7 @@ from vllm.v1.worker.gpu import model_runner as upstream
 
 from vllm_ascend.patch.worker import patch_model_runner
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.kv_cache import INITIALIZING_RUNNER, kv_cache_runner
 
 
 @pytest.mark.parametrize("mode", ["no-draft", "decode", "context-only", "skip-verify"])
@@ -24,7 +25,7 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
-    from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+    from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
 
     if mode == "skip-verify" and vllm_version_is("0.35.0"):
         pytest.skip("prefill_skip_draft_verification requires vLLM main")
@@ -76,7 +77,7 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
         patch.object(upstream, "init_attn_backend", wraps=upstream.init_attn_backend) as init,
         pytest.raises(StopIteration, match="built attention groups"),
     ):
-        patch_model_runner.initialize_kv_cache(runner, cache)
+        upstream.GPUModelRunner.initialize_kv_cache(runner, cache)
     assert init.call_args.kwargs["draft_layer_names"] == ({"draft"} if speculator else None)
     assert init.call_args.kwargs["no_attn_metadata_layer_names"] == ({"draft"} if context_only else set())
     expected_counts = [int(not context_only), 1] if speculator else [1]
@@ -133,6 +134,19 @@ def test_hisparse_maps_target_and_draft_once_and_preserves_indexer_tuple():
     indexer.map_kv_cache_to_kernel_blocks.assert_not_called()
     assert layers["indexer"].kv_cache is pages["indexer"]
     assert caches is pages
+
+
+def test_nested_cache_initialization_restores_runner_after_failure():
+    outer, inner = MagicMock(), MagicMock()
+    with kv_cache_runner(outer):
+        with pytest.raises(RuntimeError, match="allocation failed"), kv_cache_runner(inner):
+            assert INITIALIZING_RUNNER.get() is inner
+            raise RuntimeError("allocation failed")
+        assert INITIALIZING_RUNNER.get() is outer
+        with patch.object(patch_model_runner.core_attn, "init_kv_cache") as allocate:
+            upstream.init_kv_cache({}, inner.kv_cache_config, inner.device, [], inner.vllm_config)
+            allocate.assert_called_once_with({}, inner.kv_cache_config, inner.device, [], inner.vllm_config)
+    assert INITIALIZING_RUNNER.get() is None
 
 
 def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
@@ -205,7 +219,10 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
 
     def initialize_upstream(runner_config, allocation_context):
         assert runner_config is not config
-        patch_model_runner.initialize_kv_cache(runner, runner_config, kv_cache_allocation_context=allocation_context)
+        with kv_cache_runner(runner):
+            upstream.GPUModelRunner.initialize_kv_cache(
+                runner, runner_config, kv_cache_allocation_context=allocation_context
+            )
         assert runner.kv_cache_config is not runner_config
 
     runner._initialize_kv_cache_upstream.side_effect = initialize_upstream
@@ -222,9 +239,9 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
         patch.object(upstream, "initialize_mamba_ssu_backend"),
         patch.object(upstream, "has_compiled_submodule", return_value=False),
         patch.object(upstream, "check_attention_cp_compatibility"),
-        patch.object(upstream, "init_kv_cache", side_effect=init_cache),
+        patch.object(patch_model_runner.core_attn, "init_kv_cache", side_effect=init_cache),
         patch.object(upstream, "get_replayssm_block_copy_tensors", create=True),
-        patch.object(upstream, "get_kv_connector") as register,
+        patch.object(patch_model_runner.kv_connector, "get_kv_connector") as register,
         patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager"),
         patch("vllm_ascend.worker.v2.model_runner.prepare_v41_source_rope"),
         patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache"),
@@ -374,9 +391,10 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         patch.object(upstream, "has_compiled_submodule", return_value=False),
         patch.object(upstream, "ModelCudaGraphManager"),
         patch.object(upstream, "check_attention_cp_compatibility"),
-        patch.object(upstream, "init_kv_cache", side_effect=allocate_caches),
+        patch.object(patch_model_runner.core_attn, "init_kv_cache", side_effect=allocate_caches),
         tracker_context as collect_trackers,
-        patch.object(upstream, "get_kv_connector", side_effect=register_connector) as connector,
+        patch.object(patch_model_runner.kv_connector, "get_kv_connector", side_effect=register_connector) as connector,
+        kv_cache_runner(runner),
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
 
@@ -403,6 +421,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
                 runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
             )
         assert connector.call_args.args[1 if vllm_version_is("0.35.0") else 2] is caches
+        assert runner.kv_caches_by_layer is caches
         assert type(caches["attention"]) is tuple
         assert type(caches["mamba"]) is list
         assert caches["attention"][2] is v
@@ -411,7 +430,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
 
 
 def test_initialize_builds_aux_output_connector_when_enabled():
-    """The vendored initializer keeps upstream's AuxOutput connector wiring."""
+    """The Ascend adapter preserves upstream's AuxOutput connector wiring."""
     caches = {"attention": torch.empty(3, 4)}
     runner = MagicMock()
     runner.device = torch.device("cpu")
@@ -437,9 +456,10 @@ def test_initialize_builds_aux_output_connector_when_enabled():
         patch.object(upstream, "has_compiled_submodule", return_value=False),
         patch.object(upstream, "ModelCudaGraphManager"),
         patch.object(upstream, "check_attention_cp_compatibility"),
-        patch.object(upstream, "init_kv_cache", return_value=caches),
-        patch.object(upstream, "get_kv_connector"),
+        patch.object(patch_model_runner.core_attn, "init_kv_cache", return_value=caches),
+        patch.object(patch_model_runner.kv_connector, "get_kv_connector"),
         patch.object(upstream, "get_aux_output_connector", return_value=connector) as get_aux,
+        kv_cache_runner(runner),
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=False)
 

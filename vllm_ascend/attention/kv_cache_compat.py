@@ -7,7 +7,7 @@ Remove this bridge after Ascend's native manager-config migration lands.
 
 from collections import Counter
 from collections.abc import Collection
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 
 from vllm.v1 import kv_cache_interface as kvi
 
@@ -293,7 +293,12 @@ def bridge_attention_layout(
     )
 
     spec = config.spec
-    if type(spec) not in (kvi.AttentionSpec, SlidingWindowSpec):
+    if type(spec) is full_spec_cls and full_spec_cls is not FullAttentionSpec:
+        # Core resolves draft ownership after backend customization. Keep the
+        # backend's physical spec unless the manager needs a window layout.
+        if config.manager_cls is FullAttentionManager:
+            return replace(spec, is_draft=True) if config.is_draft and not spec.is_draft else spec
+    elif type(spec) not in (kvi.AttentionSpec, SlidingWindowSpec):
         return spec
     params = config.manager_config.params
     layout = {field.name: getattr(spec, field.name) for field in fields(kvi.AttentionSpec) if field.init}

@@ -16,7 +16,11 @@ from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSF
 from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
-from vllm_ascend.worker.v2.attn_utils import _ascend_cache_view, _runtime_cache_groups
+from vllm_ascend.worker.v2.kv_cache import (
+    _ascend_cache_view,
+    _runtime_cache_groups,
+    can_share_full_and_sliding_kv_cache,
+)
 
 
 def _get_ascend_sfa_indexer_backend(self):
@@ -106,8 +110,11 @@ def bind_kv_caches(
 ) -> dict[str, Any]:
     """Expose the same component views to Ascend layers and KV connectors."""
     hisparse = vllm_config.attention_config.hisparse_config is not None
-    if not hisparse:
+    if not hisparse and attn_groups:
         layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        shared_planes = can_share_full_and_sliding_kv_cache(
+            vllm_config, (spec for group in kv_cache_config.kv_cache_groups for spec in group.kv_cache_specs.values())
+        )
         sizes = getattr(kv_caches, "kernel_block_sizes", None)
         if sizes is None:  # v0.35 returns a plain dictionary.
             sizes = [group.block_size for group in kv_cache_config.kv_cache_groups]
@@ -124,6 +131,7 @@ def bind_kv_caches(
                     kv_cache_config.num_blocks,
                     kernel_size,
                     single_group=len(kv_cache_config.kv_cache_groups) == 1,
+                    shared_planes=shared_planes,
                 )
         # The component views already use kernel blocks. HiSparse still
         # supplies manager views and needs Core's normal group mapping.

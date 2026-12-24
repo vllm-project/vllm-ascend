@@ -16,8 +16,8 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_paged_cache_views,
 )
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 def _spec(ratio=1, heads=1, v_dim=256, padding=0):

@@ -52,6 +52,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
     GBSAPrefillMetadata,
@@ -136,6 +137,8 @@ class AscendStep5SparseSummaryMetadataBuilder(Step5SparseSummaryMetadataBuilder)
 
 
 class AscendStep5SparseSummaryBackend(Step5SparseSummaryBackend):
+    uses_upstream_cache_view = True
+
     @staticmethod
     def get_builder_cls() -> type[AscendStep5SparseSummaryMetadataBuilder]:
         return AscendStep5SparseSummaryMetadataBuilder
@@ -170,6 +173,9 @@ class AscendStep5DSABackend(AttentionBackend):
     @classmethod
     def is_sparse(cls) -> bool:
         return True
+
+    # DSA uses the same page-local K and V planes as dense attention.
+    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
 
     @staticmethod
     def get_kv_cache_shape(

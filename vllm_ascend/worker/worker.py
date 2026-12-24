@@ -895,6 +895,76 @@ class NPUWorker(GPUWorker):
             transfer = self.vllm_config.kv_transfer_config
             if transfer is not None and transfer.has_connector("AscendStoreConnector"):
                 return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
+            return available_memory
+        configs = self.get_kv_cache_layer_configs()
+        if not configs:
+            return available_memory
+        kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
+        if not kv_cache_groups or get_shared_backing_layers(kv_cache_groups):
+            return available_memory
+        # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
+        # physical storage across all groups. Their budgets must not take the
+        # generic per-layer scale, including when the runner uses sparse SFA.
+        for group in kv_cache_groups:
+            specs = get_group_layer_layouts(group).values()
+            if any(
+                getattr(spec, "model_version", None) in {"deepseek_v4", "deepseek_v41", "glm5_next"} for spec in specs
+            ):
+                return available_memory
+
+        # vLLM #51718 overlays KV cache groups in one standardized backing
+        # allocation. For block-compact layouts, Ascend can
+        # preserve that contract for attention/Mamba and eligible full/sliding
+        # attention models through supported cache views. Do not
+        # shrink the planner budget when the runner can consume that layout.
+        per_layer_specs = [spec for group in kv_cache_groups for spec in get_group_layer_layouts(group).values()]
+        has_attention = any(isinstance(spec, AttentionSpec) for spec in per_layer_specs)
+        has_mamba = any(isinstance(spec, MambaSpec) for spec in per_layer_specs)
+        model_runner = getattr(self, "model_runner", None)
+        layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
+        from vllm_ascend.worker.v2.kv_cache import (
+            STEP_SHARED_CACHE_MODELS,
+            can_share_full_and_sliding_kv_cache,
+            can_use_unified_kv_cache,
+        )
+
+        shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
+        # Use the allocator's backend declaration for overlaid group storage;
+        # model names alone do not establish that a shared pool is supported.
+        declared_shared_pool = can_use_unified_kv_cache(self.vllm_config, kv_cache_groups)
+        # TODO: The Step-3.5/3.7 models will be sunset in the future. Once they
+        # are, remove this is_step_model exemption: this line and the
+        # `or is_step_model` budget gate below.
+        is_step_model = self.model_config.hf_text_config.model_type in STEP_SHARED_CACHE_MODELS
+        # A backend declaration does not bypass the common runner guards;
+        # sparse or compressed runners keep the existing per-layer budget calculation.
+        if (
+            has_attention
+            and (has_mamba or is_step_model or shares_attention_pool or declared_shared_pool)
+            and layout.is_block_compact
+            and getattr(model_runner, "supports_standardized_shared_kv_backing", False)
+            and not getattr(model_runner, "use_sparse", False)
+            and not getattr(model_runner, "use_compress", False)
+        ):
+            return available_memory
+
+        bytes_per_block = 0
+        sum_pages = 0
+        for group in kv_cache_groups:
+            group_pages = sum(spec.page_size_bytes for spec in get_group_layer_layouts(group).values())
+            sum_pages += group_pages
+            bytes_per_block = max(bytes_per_block, group_pages)
+        if bytes_per_block > 0 and sum_pages > bytes_per_block:
+            scale = bytes_per_block / sum_pages
+            logger.info(
+                "Ascend per-layer KV layout scales the multi-group budget by %.4f "
+                "(%d bytes/block over %d total page bytes) so per-layer "
+                "buffers fit within device memory.",
+                scale,
+                bytes_per_block,
+                sum_pages,
+            )
+            return int(available_memory * scale)
         return available_memory
 
     def log_memory_stats(self) -> None:

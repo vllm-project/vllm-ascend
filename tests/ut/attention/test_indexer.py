@@ -968,7 +968,7 @@ def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, r
 @pytest.mark.parametrize("mtp", [False, True])
 def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
-    from vllm_ascend.worker.v2 import attn_utils
+    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -986,7 +986,7 @@ def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
     impl.indexer = SimpleNamespace(k_cache=owner)
     impl.has_indexer = True
     impl._is_mtp_layer = mtp
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"cache_owner": owner})
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {"cache_owner": owner})
     for skip_topk in (False, True, False):
         impl.skip_topk = skip_topk
         enabled = not skip_topk or mtp

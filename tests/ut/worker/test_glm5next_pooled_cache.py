@@ -28,7 +28,7 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_groups,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 MAIN = "model.layers.1.attn"
 INDEXER = "model.layers.1.indexer.k_cache"
@@ -130,19 +130,19 @@ def test_v2_glm_unified_shared_slots_share_one_aligned_backing(monkeypatch):
     )
     layers = _make_layers()
     config.compilation_config.static_forward_context = layers
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
     allocated_sizes = []
-    allocate = attn_utils._allocate_int8_cache_tensor
+    allocate = cache_storage._allocate_int8_cache_tensor
 
     def record_allocate(size, alignment, device):
         allocated_sizes.append((size, alignment))
         return allocate(size, alignment, device)
 
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", record_allocate)
+    monkeypatch.setattr(cache_storage, "_allocate_int8_cache_tensor", record_allocate)
     monkeypatch.setattr(
-        attn_utils,
+        cache_storage,
         "_allocate_kv_cache",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GLM-Next must use Core allocation")),
     )
@@ -200,8 +200,8 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=3)
     layers = _make_layers()
     config.compilation_config.static_forward_context = layers
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
     caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [kernel_size, 2, 8])
     key, scale = caches[INDEXER]

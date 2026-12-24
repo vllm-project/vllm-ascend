@@ -593,11 +593,14 @@ def test_current_and_persistent_caches_preserve_packed_components():
         "get_dtype_size": lambda dtype: torch.empty(0, dtype=dtype).element_size(),
     }
     ast_symbols("vllm_ascend/attention/kv_cache_interface.py", ["create_cache_component_views"], scope)
-    ast_symbols("vllm_ascend/worker/v2/attn_utils.py", ["_reshape_combined_kv_cache"], scope)
     page_bytes = 128 * 576 * 2 + 64
     raw = torch.full((12 * page_bytes,), 91, dtype=torch.uint8)
-    content, rope = scope["_reshape_combined_kv_cache"](
-        raw, (12, 128, 1, 512), (12, 128, 1, 64), torch.bfloat16, 12 * page_bytes, 12
+    content, rope = scope["create_cache_component_views"](
+        raw,
+        ((12, 128, 1, 512), (12, 128, 1, 64)),
+        (torch.bfloat16, torch.bfloat16),
+        12 * page_bytes,
+        dense_kv_blocks_per_page=12,
     )
     assert content.stride()[1:] == (512, 512, 1)
     assert rope.stride()[1:] == (64, 64, 1)
