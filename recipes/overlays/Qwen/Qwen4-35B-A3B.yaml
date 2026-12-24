@@ -14,6 +14,7 @@ strategy_hardware:
   pd_cluster:
     ascend_910c: supported
     ascend_950dt: supported
+    ascend_910b: supported
   single_node_dep:
     ascend_910c: supported
 hardware_notes:
@@ -563,6 +564,189 @@ presets:
            -H 'Content-Type: application/json' \
            -d '{"model":"Qwen4-35B-A3B-W4A8C8-PLE-MXFP8","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
          ```
+  pd_measured:
+    label: 'PD disaggregation (measured): prefill DP1 + TP1 + PP2, decode DP2 + TP1'
+    hardware: ascend_910b
+    strategy: pd_cluster
+    image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc
+    default: true
+    variants:
+    - ascend_w4a8
+    shared_node: false
+    router_port: 18510
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      features:
+        tool_calling: true
+        reasoning: true
+        spec_decoding: true
+    roles:
+      prefill:
+        nodes: 1
+        parallelism: tp
+        dp: 1
+        tp: 1
+        pp: 2
+        instances:
+        - engine_id: p0
+        remove_args:
+        - --async-scheduling
+        - --compilation-config
+        remove_env: [HCCL_OP_EXPANSION_MODE, OMP_PROC_BIND, OPENBLAS_NUM_THREADS]
+        args:
+        - --host
+        - $PREFILL_NODE_1
+        - --port
+        - '18611'
+        - --data-parallel-rpc-port
+        - '19611'
+        - --served-model-name
+        - Qwen4-35B-A3B
+        - --trust-remote-code
+        - --quantization
+        - ascend
+        - --dtype
+        - bfloat16
+        - --enable-expert-parallel
+        - --mamba-ssm-cache-dtype
+        - bfloat16
+        - --prefix-match-unit
+        - '128'
+        - --max-model-len
+        - '1048576'
+        - --max-num-seqs
+        - '64'
+        - --max-num-batched-tokens
+        - '8192'
+        - --gpu-memory-utilization
+        - '0.9'
+        - --enforce-eager
+        - --engram-config
+        - '{"cpu_offload":true,"dp_shared_memory":false}'
+        - --additional-config
+        - '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}'
+        json_args:
+          --speculative-config:
+            method: mtp
+            num_speculative_tokens: 3
+            enforce_eager: true
+          --kv-transfer-config:
+            MooncakeConnectorV2:
+              kv_port: '31610'
+        env:
+          VLLM_USE_FASTOKENS: '1'
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+          PYTORCH_NPU_ALLOC_CONF: pinned_mem_register:True
+          HCCL_BUFFSIZE: '1024'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+          VLLM_ENGINE_READY_TIMEOUT_S: '2400'
+          TASK_QUEUE_ENABLE: '1'
+          OMP_NUM_THREADS: '1'
+          VLLM_HOST_IP: $PREFILL_NODE_1
+          VLLM_KV_CACHE_LAYOUT: BLHNC
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          HCCL_IF_IP: $PREFILL_NODE_1
+      decode:
+        nodes: 1
+        parallelism: dep
+        dp: 2
+        tp: 1
+        pp: 1
+        data_parallel_lb: internal
+        instances:
+        - engine_id: d0
+        remove_env: [HCCL_OP_EXPANSION_MODE, OMP_PROC_BIND, OPENBLAS_NUM_THREADS]
+        args:
+        - --host
+        - $DECODE_NODE_1
+        - --port
+        - '18613'
+        - --data-parallel-address
+        - $DECODE_NODE_1
+        - --data-parallel-rpc-port
+        - '19613'
+        - --master-addr
+        - $DECODE_NODE_1
+        - --master-port
+        - '29730'
+        - --served-model-name
+        - Qwen4-35B-A3B
+        - --trust-remote-code
+        - --quantization
+        - ascend
+        - --dtype
+        - bfloat16
+        - --enable-expert-parallel
+        - --mamba-ssm-cache-dtype
+        - bfloat16
+        - --prefix-match-unit
+        - '128'
+        - --max-model-len
+        - '1048576'
+        - --max-num-seqs
+        - '32'
+        - --max-num-batched-tokens
+        - '8192'
+        - --gpu-memory-utilization
+        - '0.9'
+        - --compilation-config
+        - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+        - --engram-config
+        - '{"cpu_offload":true,"dp_shared_memory":true}'
+        - --additional-config
+        - '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
+        json_args:
+          --speculative-config:
+            method: mtp
+            num_speculative_tokens: 3
+            enforce_eager: false
+          --kv-transfer-config:
+            MooncakeConnectorV2:
+              kv_port: '31630'
+        env:
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+          PYTORCH_NPU_ALLOC_CONF: pinned_mem_register:True
+          HCCL_BUFFSIZE: '768'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+          VLLM_ENGINE_READY_TIMEOUT_S: '4800'
+          TASK_QUEUE_ENABLE: '1'
+          OMP_NUM_THREADS: '1'
+          VLLM_HOST_IP: $DECODE_NODE_1
+          VLLM_KV_CACHE_LAYOUT: BLHNC
+          HCCL_BUFFSIZE_EP: '1536'
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          HCCL_IF_IP: $DECODE_NODE_1
+    runbook: |-
+      Run both workers on the measured PD deployment on Ascend 910B.
+      In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the pool node IPs
+      (same service IP for colocated 1P1D) and `IFACE_NAME` to its data network interface.
+
+      1. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend) for the
+         KV transfer (MooncakeConnectorV2), then in each serving shell prepend its
+         library path and unset proxy variables:
+
+         ```bash
+         export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+         ```
+
+      2. Start Prefill (port `18611`) and Decode (port `18613`), then verify both backends:
+
+         ```bash
+         curl --fail "http://${PREFILL_NODE_1}:18611/v1/models"
+         curl --fail "http://${DECODE_NODE_1}:18613/v1/models"
+         ```
+
+      3. Start the Ascend Router on port `18510` and send a test request against it.
+
+
 variants:
   ascend_w4a8:
     model_id: Eco-Tech/Qwen4-35B-A3B-w4a8
@@ -606,7 +790,7 @@ variants:
           OPENBLAS_NUM_THREADS: '1'
         docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b
         docker_serve_command: vllm serve
-        docker_shm_size: "128g"
+        docker_shm_size: "512g"
         install:
           pip: false
   ascend_w4a8c8:
@@ -712,6 +896,8 @@ variants:
         docker_shm_size: "500g"
         install:
           pip: false
+
+
 guide_sections:
   ascend: |-
     ### Huawei Atlas 800I A2 (Ascend 910B) W4A8 (vLLM Ascend)
@@ -749,3 +935,145 @@ guide_sections:
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --additional-config '{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, "enable_shared_expert_dp": true}'
     ```
+
+    ### Huawei Atlas 800I A2 (Ascend 910B) W4A8 PD disaggregation (measured) (vLLM Ascend)
+
+    Verified with `quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc` on Atlas 800I A2 (Ascend 910B), as a prefill/decode PD cluster (measured pools: 1 prefill + 1 decode nodes); full per-role runbook below.
+
+    Served W4A8 checkpoint: [Eco-Tech/Qwen4-35B-A3B-w4a8](https://modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8).
+
+    Weights are published on ModelScope (not Hugging Face): either set `VLLM_USE_MODELSCOPE=true`
+    (as exported in the runbook below), or pre-download the checkpoint and pass a local
+    model path to `vllm serve`.
+
+    #### Prefill role — run on every prefill node
+
+    The prefill pool runs 1 engine(s) in total; every engine needs a distinct
+    `--data-parallel-rank` (the measured script below carries rank <n>), plus the pool's
+    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
+    site-specific values are stripped from the published command.
+
+    ```bash
+    export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
+    export VLLM_USE_FASTOKENS=1
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    export HCCL_BUFFSIZE=1024
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export TASK_QUEUE_ENABLE=1
+    export OMP_NUM_THREADS=1
+    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export HCCL_SOCKET_IFNAME="$IFACE_NAME"
+    export GLOO_SOCKET_IFNAME="$IFACE_NAME"
+    export TP_SOCKET_IFNAME="$IFACE_NAME"
+    export VLLM_USE_MODELSCOPE=true
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+      --served-model-name Qwen4-35B-A3B \
+      --trust-remote-code \
+      --quantization ascend \
+      --dtype bfloat16 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen4 \
+      --reasoning-parser qwen4 \
+      --data-parallel-size 1 \
+      --tensor-parallel-size 1 \
+      --pipeline-parallel-size 2 \
+      --host "$PREFILL_NODE_1" \
+      --port 18611 \
+      --data-parallel-rpc-port 19611 \
+      --enable-expert-parallel \
+      --mamba-ssm-cache-dtype bfloat16 \
+      --prefix-match-unit 128 \
+      --master-port 29710 \
+      --max-model-len 1048576 \
+      --max-num-seqs 64 \
+      --max-num-batched-tokens 8192 \
+      --gpu-memory-utilization 0.9 \
+      --enforce-eager \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+      --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
+      --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
+      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer", "kv_port": 31610, "kv_connector_extra_config": { "prefill": {"dp_size": 1, "tp_size": 1, "pp_size": 2}, "decode": {"dp_size": 2, "tp_size": 1, "pp_size": 1} } }'
+    ```
+
+    #### Decode role — run on every decode node
+
+    The decode pool runs 2 engine(s) in total; every engine needs a distinct
+    `--data-parallel-rank` (the measured script below carries rank <n>), plus the pool's
+    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
+    site-specific values are stripped from the published command.
+
+    ```bash
+    export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export ASCEND_ENABLE_USE_FABRIC_MEM=1
+    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    export HCCL_BUFFSIZE=768
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export VLLM_ENGINE_READY_TIMEOUT_S=4800
+    export TASK_QUEUE_ENABLE=1
+    export OMP_NUM_THREADS=1
+    export VLLM_KV_CACHE_LAYOUT=BLHNC
+    export HCCL_BUFFSIZE_EP=1536
+    export HCCL_SOCKET_IFNAME="$IFACE_NAME"
+    export GLOO_SOCKET_IFNAME="$IFACE_NAME"
+    export TP_SOCKET_IFNAME="$IFACE_NAME"
+    export VLLM_USE_MODELSCOPE=true
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+      --served-model-name Qwen4-35B-A3B \
+      --trust-remote-code \
+      --quantization ascend \
+      --dtype bfloat16 \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen4 \
+      --reasoning-parser qwen4 \
+      --data-parallel-size 2 \
+      --tensor-parallel-size 1 \
+      --pipeline-parallel-size 1 \
+      --host "$DECODE_NODE_1" \
+      --port 18613 \
+      --data-parallel-size-local 2 \
+      --data-parallel-address "$DECODE_NODE_1" \
+      --data-parallel-rpc-port 19613 \
+      --master-addr "$DECODE_NODE_1" \
+      --enable-expert-parallel \
+      --mamba-ssm-cache-dtype bfloat16 \
+      --prefix-match-unit 128 \
+      --master-port 29730 \
+      --max-model-len 1048576 \
+      --max-num-seqs 32 \
+      --max-num-batched-tokens 8192 \
+      --gpu-memory-utilization 0.9 \
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
+      --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+      --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}' \
+      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer", "kv_port": 31630, "kv_connector_extra_config": { "prefill": {"dp_size": 1, "tp_size": 1, "pp_size": 2}, "decode": {"dp_size": 2, "tp_size": 1, "pp_size": 1} } }'
+    ```
+
+    #### Router — single client entry in front of the pools
+
+    Recommended defaults below (`round_robin`, per the vLLM PD guide). The measured topology implies 1 prefill endpoint(s) and 1 decode endpoint(s) (decode `data_parallel_lb: internal` aggregates its engines behind one endpoint);
+    replace `$PREFILL_NODE_1` / `$DECODE_NODE_1` with the real host IPs.
+
+    ```bash
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+      --host 0.0.0.0 --port 18510 \
+      --prefiller-hosts "$PREFILL_NODE_1" --prefiller-ports 18611 \
+      --decoder-hosts "$DECODE_NODE_1" --decoder-ports 18613
+    ```
+
+strategy_min_gpus:
+  ascend_910b:
+    pd_cluster: 4
+
+strategy_overrides:
+  pd_cluster:
+    prefill:
+      tp:
+        ascend_910b: 1
+    decode:
+      tp:
+        ascend_910b: 1
