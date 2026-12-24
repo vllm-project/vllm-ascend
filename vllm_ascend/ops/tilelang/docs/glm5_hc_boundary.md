@@ -76,7 +76,7 @@ The two TileLang kernels implement the GLM-5.3-Flash equations used by `npu_hc_p
 
 ## Test Cases
 
-The CPU tests cover dispatch, explicit norm-quant handoff and JIT registry behavior. The pipeline test checks the order of fused and standalone calls and the final output with one stage, two stages and empty stages. The single-card test compares eager execution and ACL Graph replay after changing the input against the three native operators. It checks the residual bitwise and applies the [operator accuracy thresholds](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md) to all four outputs.
+The CPU tests cover dispatch, explicit norm-quant handoff and JIT registry behavior. The pipeline test checks the order of fused and standalone calls and the final output with one or two stages. The single-card test compares eager execution and ACL Graph replay after changing the input against the three native operators. It checks the residual bitwise and applies the [operator accuracy thresholds](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md) to all four outputs.
 
 ```bash
 pytest -q tests/ut/ops/tilelang/test_glm5_hc_boundary.py tests/ut/models/test_glm5next_mhc.py tests/ut/model_executor/warmup/test_glm5_hc_warmup.py

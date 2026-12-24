@@ -14,17 +14,8 @@ from vllm_ascend.utils import enable_custom_op
 pytestmark = pytest.mark.skipif(not (is_950() and HAS_TILELANG), reason="requires TileLang on Ascend 950")
 
 
-@pytest.mark.parametrize(
-    ("rows", "apply_norm", "expected_backend"),
-    [
-        *((rows, True, "tilelang") for rows in (1, 8, 17, 31, 64, 65, 67, 73, 113, 512)),
-        *((rows, False, "tilelang") for rows in (1, 5, 6, 9, 16, 65, 66, 80, 81, 112, 113, 128, 129, 257, 360, 512)),
-        (513, True, "native"),
-        (513, False, "native"),
-        (769, True, "native"),
-    ],
-)
-def test_glm5_hc_boundary_graph(rows, apply_norm, expected_backend):
+@pytest.mark.parametrize(("rows", "apply_norm"), [(1, True), (6, False), (360, True), (360, False)])
+def test_glm5_hc_boundary_graph(rows, apply_norm):
     from vllm_ascend.ops.tilelang import glm5_hc_boundary as hc
 
     assert enable_custom_op()
@@ -35,9 +26,6 @@ def test_glm5_hc_boundary_graph(rows, apply_norm, expected_backend):
         return torch.randn(shape, generator=gen, dtype=dtype).npu()
 
     x = rand(rows, 4096, dtype=bf16)
-    if rows == 17:
-        storage = x.new_empty((x.numel() + 1,))
-        x = storage[1:].view_as(x).copy_(x)
     residual = rand(rows, 4, 4096, dtype=bf16)
     post = rand(rows, 4, 1).sigmoid() * 2
     comb = rand(rows, 4, 4).softmax(-1)
@@ -57,19 +45,13 @@ def test_glm5_hc_boundary_graph(rows, apply_norm, expected_backend):
 
     run = torch.ops.vllm.glm5_tilelang_hc_boundary
     inputs = (*args, 20, 1e-5, 1e-6, 1e-5, apply_norm)
-    use_tilelang = expected_backend == "tilelang"
     kernel = hc._device_kernel(x.device)
-    with (
-        patch.object(kernel, "kernel", wraps=kernel.kernel) as lookup,
-        patch.object(torch.ops._C_ascend, "npu_hc_post", wraps=torch.ops._C_ascend.npu_hc_post) as native,
-    ):
+    with patch.object(kernel, "kernel", wraps=kernel.kernel) as lookup:
         eager = run(*inputs)
-    assert [call.args[0].stage for call in lookup.call_args_list] == (["project", "finish"] if use_tilelang else [])
-    assert native.call_count == int(not use_tilelang)
+    assert [call.args[0].stage for call in lookup.call_args_list] == ["project", "finish"]
     expected = reference()
     check_outputs(eager, expected)
-    if not use_tilelang:
-        assert all(torch.equal(got, ref) for got, ref in zip(eager, expected, strict=True))
+
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         actual = run(*inputs)

@@ -74,7 +74,7 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
     torch.testing.assert_close(residual, original)
 
 
-def _mhc_layers(monkeypatch, *, count=1, hidden_size=4096, quantized=False, lora=False):
+def _mhc_layers(monkeypatch, *, count=1, hidden_size=4096, quantized=False):
     config = model.Glm5NextTextConfig(mhc=True, hc_mult=4, hc_sinkhorn_iters=20)
     config.num_hidden_layers = count
     config.hidden_size = hidden_size
@@ -84,7 +84,7 @@ def _mhc_layers(monkeypatch, *, count=1, hidden_size=4096, quantized=False, lora
         parallel_config=SimpleNamespace(use_sequence_parallel_moe=False),
         cache_config=None,
         quant_config=object() if quantized else None,
-        lora_config=object() if lora else None,
+        lora_config=None,
     )
     monkeypatch.setattr(model, "can_use_tilelang_hc", lambda *args: True)
     monkeypatch.setattr(model, "register_boundary_warmup", Mock())

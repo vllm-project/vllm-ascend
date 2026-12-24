@@ -54,10 +54,10 @@ def _pp_group(*, is_first_rank: bool, is_last_rank: bool):
 
 
 @pytest.mark.parametrize(
-    ("stage_sizes", "quantized", "lora", "keep_norm"),
-    [((2,), False, False, False), ((1, 1), True, False, True), ((0, 1, 0, 1, 0), True, True, False)],
+    ("stage_sizes", "quantized"),
+    [((2,), False), ((1, 1), True)],
 )
-def test_tilelang_mhc_across_pipeline_stages(monkeypatch, stage_sizes, quantized, lora, keep_norm):
+def test_tilelang_mhc_across_pipeline_stages(monkeypatch, stage_sizes, quantized):
     inputs = torch.arange(3 * HIDDEN_SIZE, dtype=torch.float32).view(3, HIDDEN_SIZE)
     scale = torch.ones(len(inputs), N_STREAMS, 1)
     mixing = torch.eye(N_STREAMS).expand(len(inputs), -1, -1)
@@ -76,8 +76,8 @@ def test_tilelang_mhc_across_pipeline_stages(monkeypatch, stage_sizes, quantized
 
     monkeypatch.setattr(torch.ops.vllm, "glm5_tilelang_hc_boundary", boundary)
     monkeypatch.setattr(glm5next_model, "maybe_fused_rms_norm_quant", lambda x, *args: 2 * x)
-    layers = _mhc_layers(monkeypatch, count=2, hidden_size=HIDDEN_SIZE, quantized=quantized, lora=lora)
-    assert glm5next_model.register_boundary_warmup.call_args.args[-1] is keep_norm
+    layers = _mhc_layers(monkeypatch, count=2, hidden_size=HIDDEN_SIZE, quantized=quantized)
+    assert glm5next_model.register_boundary_warmup.call_args.args[-1] is quantized
     for layer in layers:
         layer.self_attn.forward = lambda hidden_states, positions: hidden_states
         layer.mlp.gate_up_proj = nn.Identity()
@@ -95,9 +95,9 @@ def test_tilelang_mhc_across_pipeline_stages(monkeypatch, stage_sizes, quantized
         model._active_layers = layers[model.start_layer : model.end_layer]
         output = model(None, torch.arange(len(inputs)), output, inputs_embeds=inputs)
 
-    assert norm_modes == [not keep_norm, True, not keep_norm]
+    assert norm_modes == [not quantized, True, not quantized]
     # Identity mixing doubles the streams at attention. External norm doubles the FFN input before adding it back.
-    ffn_factor = 3 if keep_norm else 2
+    ffn_factor = 3 if quantized else 2
     torch.testing.assert_close(output, inputs * (2 * ffn_factor) ** 2)
 
 

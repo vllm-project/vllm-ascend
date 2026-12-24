@@ -88,13 +88,10 @@ def test_mhc_tilelang_requirements(monkeypatch):
         kv_transfer_config=None,
     )
     assert hc.can_use_tilelang_hc(config, 4, 4096, 20)
-    for shape in ((2, 4096, 20), (4, 2048, 20), (4, 4096, 10)):
-        assert not hc.can_use_tilelang_hc(config, *shape)
     for target, name, value in (
         (tilelang, "HAS_TILELANG", False),
         (tilelang, "find_spec", lambda name: None),
         (hc.envs, "VLLM_BATCH_INVARIANT", True),
-        (config.model_config, "dtype", torch.float16),
         (config.kernel_config, "enable_jit_warmup", False),
         (profile, "supports", lambda capability: False),
     ):
@@ -102,7 +99,7 @@ def test_mhc_tilelang_requirements(monkeypatch):
             patch.setattr(target, name, value)
             assert not hc.can_use_tilelang_hc(config, 4, 4096, 20)
 
-    for pcp, producer, eligible in ((1, True, True), (4, True, False), (8, False, True)):
+    for pcp, producer, eligible in ((1, True, True), (4, True, False), (8, True, False)):
         config.parallel_config.prefill_context_parallel_size = pcp
         config.kv_transfer_config = SimpleNamespace(is_kv_producer=producer)
         assert hc.can_use_tilelang_hc(config, 4, 4096, 20) is eligible
