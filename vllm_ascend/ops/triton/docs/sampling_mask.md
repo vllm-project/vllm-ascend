@@ -38,13 +38,18 @@ The kernel processes one reserved output row per Triton program and scans its vo
 ```text
 logits tile [4096]
     -> finite and active mask [4096]
-    -> int32 sum -> row count
+    -> int32 accumulation -> row count
     -> reshape [512, 8]
     -> transpose [8, 512]
     -> multiply by bit weights [8, 1]
     -> reduce axis 0
     -> packed bytes [512]
 ```
+
+On Atlas A2 each lane accumulates the number of finite logits at its position
+across all tiles. One final int32 reduction produces the row count. Atlas A3
+and A5 sum each tile separately. The hardware profile selects the compile-time
+branch, so changing sampled counts on replay reuses the same kernel.
 
 The transpose makes the eight bits for 512 output bytes the reduction axis.
 The bit weights are compile-time constants, so the packing lowers to vector

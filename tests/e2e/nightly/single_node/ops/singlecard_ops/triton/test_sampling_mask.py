@@ -124,6 +124,8 @@ def _assert_request_major(tensors, cpu_logits, cu, sampled):
     assert cpu.counts.tolist() == [len(row) for row in expected_rows]
     bits = np.unpackbits(cpu.packed_mask.numpy(), axis=1, count=cpu.vocab_size, bitorder="little")
     assert [np.flatnonzero(row).tolist() for row in bits] == expected_rows
+    if cpu.vocab_size % 8:
+        assert not np.any(cpu.packed_mask.numpy()[:, -1] >> (cpu.vocab_size % 8))
     csr = cpu.tolists(sampled)
     if rows_per_request == 1:
         expected = expected_rows
@@ -147,16 +149,25 @@ def _assert_request_major(tensors, cpu_logits, cu, sampled):
     reason="Requires Ascend A2/A3/A5",
 )
 @pytest.mark.parametrize(
-    "rows_per_request,vocab_size",
-    [(1, 9), (2, 4097), (4, 4097), (1, 248320), (2, 248320), (4, 248320)],
+    "rows_per_request,vocab_size,dtype",
+    [
+        (1, 9, torch.float32),
+        (2, 4097, torch.float32),
+        (4, 4097, torch.float32),
+        (4, 151937, torch.float16),
+        (4, 151937, torch.bfloat16),
+        (1, 248320, torch.float32),
+        (2, 248320, torch.float32),
+        (4, 248320, torch.float32),
+    ],
 )
 @pytest.mark.parametrize("strided", [False, True])
-def test_sampling_mask_request_major_ragged_rows(rows_per_request, vocab_size, strided):
+def test_sampling_mask_request_major_ragged_rows(rows_per_request, vocab_size, dtype, strided):
     """Counts select committed slots; row offsets may contain gaps and empty spans."""
     init_device_properties_triton()
     logits, cpu, cu, sampled = _ragged_logits(vocab_size, rows_per_request, strided)
     tensors = _from_logits(
-        logits,
+        logits.to(dtype),
         torch.from_numpy(sampled).to("npu"),
         max_num_kept=8,
         cu_num_logits=torch.from_numpy(cu).to("npu"),
@@ -211,7 +222,7 @@ def test_sampling_mask_empty_request_batch():
 def test_sampling_mask_graph_replay_updates_row_metadata():
     """A captured layout must read new device offsets/counts on replay."""
     init_device_properties_triton()
-    logits, cpu, cu, sampled = _ragged_logits(4097, 3)
+    logits, cpu, cu, sampled = _ragged_logits(102401, 3)
     cu_device = torch.from_numpy(cu).to("npu")
     sampled_device = torch.from_numpy(sampled).to("npu")
     for _ in range(3):
