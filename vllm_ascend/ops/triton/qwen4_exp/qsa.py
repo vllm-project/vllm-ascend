@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
@@ -30,23 +32,18 @@ _FUSED_COMPRESS_RATIO = 4
 _COMPRESS_BLOCK_M = 16
 _FUSED_MROPE_SECTIONS = (11, 11, 10)
 
-_CACHED_VEC_CORES: int = 0
-
-
+@lru_cache(maxsize=1)
 def _get_num_vector_cores() -> int:
-    global _CACHED_VEC_CORES
-    if _CACHED_VEC_CORES <= 0:
-        try:
-            from vllm_ascend.ops.triton.triton_utils import (
-                get_vectorcore_num,
-                init_device_properties_triton,
-            )
+    try:
+        from vllm_ascend.ops.triton.triton_utils import (
+            get_vectorcore_num,
+            init_device_properties_triton,
+        )
 
-            init_device_properties_triton()
-            _CACHED_VEC_CORES = int(get_vectorcore_num())
-        except Exception:
-            _CACHED_VEC_CORES = 40
-    return _CACHED_VEC_CORES
+        init_device_properties_triton()
+        return int(get_vectorcore_num())
+    except Exception:
+        return 40
 
 
 @triton.jit(do_not_specialize=["rows", "num_requests", "NUM_PROGS"])
@@ -164,10 +161,11 @@ def _compress_qsa_groups_persistent_fused_kernel(
     row = pid * per
     row_end = tl.minimum(row + per, num_rows)
     while row < row_end:
-        compressed_slot = tl.load(compressed_slots_ptr + row)
+        row64 = row.to(tl.int64)
+        compressed_slot = tl.load(compressed_slots_ptr + row64)
         if (compressed_slot >= 0) & (compressed_slot < COMPRESSED_NUM_SLOTS):
-            request = tl.load(token_to_req_ptr + row)
-            end_position = tl.load(logical_positions_ptr + row)
+            request = tl.load(token_to_req_ptr + row64)
+            end_position = tl.load(logical_positions_ptr + row64)
             valid_request = (request >= 0) & (request < num_requests)
             safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
             query_row_start = tl.load(query_start_loc_ptr + safe_request, mask=valid_request, other=0)
@@ -235,7 +233,7 @@ def _compress_qsa_groups_persistent_fused_kernel(
                         mask=valid_row & valid_csb & (position_dims < 3),
                         other=0,
                     )
-                pos_vals = tl.where(valid_row, pos_vals, 0)
+                pos_vals = tl.where(valid_row, pos_vals, 0).to(tl.int32)
                 rotary_position = tl.gather(pos_vals, axis, axis=0)
             else:
                 rotary_position = tl.where(valid_row, first_position, 0)
