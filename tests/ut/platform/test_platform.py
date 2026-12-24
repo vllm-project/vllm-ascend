@@ -1759,247 +1759,79 @@ class TestNPUPlatform(TestBase):
         ascend_config.sparse_kv_offload_config.enabled = True
         _validate_sparse_kv_offload_config(vllm_config, ascend_config)
 
-    def test_validate_hisparse_auto_host_mem_rejects_incompatible_connectors(self):
-        from vllm_ascend.hisparse.config import validate_hisparse_auto_host_mem_config
-
-        for connector_name, pcp_size, extra_children, expected_msg in (
-            (
-                "AscendStoreConnector",
-                1,
-                [],
-                "configure HiSparseConnector and AscendStoreConnector explicitly in MultiConnector",
-            ),
-            ("MooncakeConnectorStoreV1", 1, [], "HiSparseConnector is not supported with MooncakeConnectorStoreV1"),
-            ("UCMConnector", 1, [], "HiSparseConnector is not supported with UCMConnector"),
-            (
-                "MultiConnector",
-                1,
-                [
-                    {"kv_connector": "UCMConnectorV1", "kv_role": "kv_both"},
-                    {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
-                ],
-                "HiSparseConnector is not supported with UCMConnectorV1",
-            ),
-            (
-                "MultiConnector",
-                1,
-                [
-                    {"kv_connector": "AscendOffloadingConnector", "kv_role": "kv_both"},
-                    {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
-                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
-                ],
-                "cannot be combined with AscendOffloadingConnector",
-            ),
-            (
-                "MultiConnector",
-                2,
-                [
-                    {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
-                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
-                ],
-                "prefill_context_parallel_size > 1",
-            ),
-        ):
-            with self.subTest(connector_name=connector_name, pcp_size=pcp_size, extra_children=extra_children):
-                vllm_config = self.mock_vllm_config()
-                vllm_config.attention_config = SimpleNamespace(
-                    hisparse_config=SimpleNamespace(auto_total_host_mem_gib=64.0)
-                )
-                vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
-                extra_config = {"connectors": extra_children} if connector_name == "MultiConnector" else {}
-                vllm_config.kv_transfer_config = KVTransferConfig(
-                    kv_connector=connector_name,
-                    kv_role="kv_both",
-                    kv_connector_extra_config=extra_config,
-                )
-                with pytest.raises(ValueError, match=expected_msg) as exc_info:
-                    validate_hisparse_auto_host_mem_config(vllm_config)
-                if "is not supported with" in expected_msg:
-                    self.assertNotIn("explicitly in MultiConnector", str(exc_info.value))
-
-        # PCP = 1 with OffloadingConnector and PCP > 1 without OffloadingConnector (--no-enable-prefix-caching) pass in
-        # auto mode, and explicit HiSparseConnector + AscendStoreConnector passes when auto_total_host_mem_gib is unset.
-        for hisparse_cfg, pcp_size, children in (
-            (
-                SimpleNamespace(auto_total_host_mem_gib=64.0),
-                1,
-                [
-                    {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
-                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
-                ],
-            ),
-            (
-                SimpleNamespace(auto_total_host_mem_gib=64.0),
-                2,
-                [{"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}],
-            ),
-            (
-                SimpleNamespace(),
-                2,
-                [
-                    {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
-                    {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"},
-                ],
-            ),
-        ):
-            with self.subTest(hisparse_cfg=hisparse_cfg, pcp_size=pcp_size, children=children):
-                vllm_config = self.mock_vllm_config()
-                vllm_config.attention_config = SimpleNamespace(hisparse_config=hisparse_cfg)
-                vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
-                vllm_config.kv_transfer_config = KVTransferConfig(
-                    kv_connector="MultiConnector",
-                    kv_role="kv_both",
-                    kv_connector_extra_config={"connectors": children},
-                )
-                validate_hisparse_auto_host_mem_config(vllm_config)
-
-    def test_validate_features_delegates_hisparse_auto_host_mem_validation(self):
-        from vllm_ascend.feature_validation import validate_features
-
-        vllm_config = self.mock_vllm_config()
-        ascend_config = self.mock_vllm_ascend_config()
-        ascend_config.sparse_kv_offload_config.enabled = False
-        vllm_config.model_config.is_moe = False
-        vllm_config.attention_config = SimpleNamespace(
-            hisparse_config=SimpleNamespace(auto_total_host_mem_gib=64.0),
-            indexer_kv_dtype=None,
-        )
-        vllm_config.kv_transfer_config = KVTransferConfig(kv_connector="AscendStoreConnector", kv_role="kv_both")
-        with pytest.raises(ValueError, match="cannot be combined with AscendStoreConnector"):
-            validate_features(vllm_config, ascend_config)
-
-    def test_reconcile_hisparse_auto_host_mem_reorders_memfabric_pd(self):
-        from vllm_ascend.hisparse.config import reconcile_hisparse_auto_host_mem_config
-        from vllm_ascend.hisparse.host_pool import validate_hisparse_pd_order
-
-        def make_config(hisparse_cfg, transfer_backend="memfabric"):
-            cfg = self.mock_vllm_config()
-            cfg.attention_config = SimpleNamespace(hisparse_config=hisparse_cfg)
-            cfg.kv_transfer_config = KVTransferConfig(
-                kv_connector="MultiConnector",
-                kv_role="kv_consumer",
-                kv_connector_extra_config={
-                    "connectors": [
-                        {
-                            "kv_connector": "MooncakeConnectorV2",
-                            "kv_role": "kv_consumer",
-                            "kv_connector_extra_config": {"transfer_backend": transfer_backend},
-                        },
-                        {
-                            "kv_connector": "HiSparseConnector",
-                            "kv_role": "kv_both",
-                            "kv_connector_extra_config": {"host_pool_gib": 64.0},
-                        },
-                        {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
-                    ]
-                },
-            )
-            return cfg
-
-        legacy_config = make_config(SimpleNamespace())
-        reconcile_hisparse_auto_host_mem_config(legacy_config)
-        legacy_extra = legacy_config.kv_transfer_config.kv_connector_extra_config
-        legacy_names = [c["kv_connector"] for c in legacy_extra["connectors"]]
-        self.assertEqual(legacy_names, ["MooncakeConnectorV2", "HiSparseConnector", "OffloadingConnector"])
-
-        non_memfabric_config = make_config(SimpleNamespace(auto_total_host_mem_gib=64.0), transfer_backend="ascend")
-        reconcile_hisparse_auto_host_mem_config(non_memfabric_config)
-        non_memfabric_extra = non_memfabric_config.kv_transfer_config.kv_connector_extra_config
-        non_memfabric_names = [c["kv_connector"] for c in non_memfabric_extra["connectors"]]
-        self.assertEqual(non_memfabric_names, ["MooncakeConnectorV2", "HiSparseConnector", "OffloadingConnector"])
-
-        vllm_config = make_config(SimpleNamespace(auto_total_host_mem_gib=64.0))
-        reconcile_hisparse_auto_host_mem_config(vllm_config)
-        reconcile_hisparse_auto_host_mem_config(vllm_config)
-
-        names = [c["kv_connector"] for c in vllm_config.kv_transfer_config.kv_connector_extra_config["connectors"]]
-        self.assertEqual(names, ["HiSparseConnector", "MooncakeConnectorV2", "OffloadingConnector"])
-        validate_hisparse_pd_order(vllm_config)
-
-    def test_hisparse_auto_host_mem_after_upstream_connector_assembly(self):
+    def _build_hisparse_auto_config(self, kv_transfer_config, *, pcp_size=1, enable_prefix_caching=True):
         build_hisparse = getattr(VllmConfig, "_build_hisparse_kv_transfer_config", None)
         if build_hisparse is None:
             self.skipTest("vLLM build does not provide VllmConfig._build_hisparse_kv_transfer_config")
 
+        cfg = self.mock_vllm_config()
+        cfg.model_config.is_moe = False
+        cfg.attention_config = SimpleNamespace(
+            hisparse_config=SimpleNamespace(auto_total_host_mem_gib=64.0),
+            indexer_kv_dtype=None,
+        )
+        cfg.cache_config.kv_offloading_size = None
+        cfg.cache_config.enable_prefix_caching = enable_prefix_caching
+        cfg.parallel_config.prefill_context_parallel_size = pcp_size
+        cfg.kv_transfer_config = kv_transfer_config
+        build_hisparse(cfg)
+        return cfg
+
+    def test_hisparse_legacy_configs_bypass_auto_host_mem_guards(self):
         from vllm_ascend.hisparse.config import (
             reconcile_hisparse_auto_host_mem_config,
             validate_hisparse_auto_host_mem_config,
         )
-        from vllm_ascend.hisparse.host_pool import validate_hisparse_pd_order
 
-        def build_config(kv_transfer_config, pcp_size=1, enable_prefix_caching=True):
-            cfg = self.mock_vllm_config()
-            cfg.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace(auto_total_host_mem_gib=64.0))
-            cfg.cache_config = SimpleNamespace(
-                kv_offloading_size=None,
-                enable_prefix_caching=enable_prefix_caching,
-            )
-            cfg.parallel_config.prefill_context_parallel_size = pcp_size
-            cfg.kv_transfer_config = kv_transfer_config
-            build_hisparse(cfg)
-            return cfg
-
-        def child_names(cfg):
-            return [c["kv_connector"] for c in cfg.kv_transfer_config.kv_connector_extra_config["connectors"]]
-
-        for kv_transfer_config, pcp_size, expected_children, expected_msg in (
-            (
-                KVTransferConfig(kv_connector="UCMConnectorV1", kv_role="kv_both"),
-                1,
-                ["UCMConnectorV1", "HiSparseConnector", "OffloadingConnector"],
-                "HiSparseConnector is not supported with UCMConnectorV1",
-            ),
-            (
-                KVTransferConfig(kv_connector="AscendOffloadingConnector", kv_role="kv_both"),
-                1,
-                ["AscendOffloadingConnector", "HiSparseConnector", "OffloadingConnector"],
-                "cannot be combined with AscendOffloadingConnector",
-            ),
-            (
-                KVTransferConfig(kv_connector="AscendStoreConnector", kv_role="kv_both"),
-                1,
-                ["AscendStoreConnector", "HiSparseConnector", "OffloadingConnector"],
-                "configure HiSparseConnector and AscendStoreConnector explicitly in MultiConnector",
-            ),
-            (
-                None,
-                2,
-                ["HiSparseConnector", "OffloadingConnector"],
-                "prefill_context_parallel_size > 1",
-            ),
-        ):
-            with self.subTest(expected_children=expected_children, pcp_size=pcp_size):
-                cfg = build_config(kv_transfer_config, pcp_size=pcp_size)
-                self.assertEqual(child_names(cfg), expected_children)
-                with pytest.raises(ValueError, match=expected_msg) as exc_info:
-                    validate_hisparse_auto_host_mem_config(cfg)
-                if "is not supported with" in expected_msg:
-                    self.assertNotIn("explicitly in MultiConnector", str(exc_info.value))
-
-        happy_cfg = build_config(None, pcp_size=1)
-        self.assertEqual(child_names(happy_cfg), ["HiSparseConnector", "OffloadingConnector"])
-        validate_hisparse_auto_host_mem_config(happy_cfg)
-
-        pd_cfg = build_config(
-            KVTransferConfig(
-                kv_connector="MooncakeConnectorV2",
-                kv_role="kv_consumer",
-                kv_connector_extra_config={"transfer_backend": "memfabric"},
-            ),
-            pcp_size=1,
+        # Explicit HiSparseConnector + AscendStoreConnector passes when auto_total_host_mem_gib is unset.
+        legacy_validate_cfg = self.mock_vllm_config()
+        legacy_validate_cfg.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
+        legacy_validate_cfg.parallel_config.prefill_context_parallel_size = 2
+        legacy_validate_cfg.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
+                    {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"},
+                ]
+            },
         )
-        self.assertEqual(child_names(pd_cfg), ["MooncakeConnectorV2", "HiSparseConnector", "OffloadingConnector"])
-        validate_hisparse_auto_host_mem_config(pd_cfg)
-        reconcile_hisparse_auto_host_mem_config(pd_cfg)
-        self.assertEqual(child_names(pd_cfg), ["HiSparseConnector", "MooncakeConnectorV2", "OffloadingConnector"])
-        validate_hisparse_pd_order(pd_cfg)
+        validate_hisparse_auto_host_mem_config(legacy_validate_cfg)
 
-    def test_hisparse_auto_host_mem_covers_registered_connector_aliases(self):
+        # Manual MemFabric order is left untouched when auto_total_host_mem_gib is unset.
+        legacy_order_cfg = self.mock_vllm_config()
+        legacy_order_cfg.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
+        legacy_order_cfg.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "MooncakeConnectorV2",
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                    },
+                    {
+                        "kv_connector": "HiSparseConnector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {"host_pool_gib": 64.0},
+                    },
+                    {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+                ]
+            },
+        )
+        reconcile_hisparse_auto_host_mem_config(legacy_order_cfg)
+        extra = legacy_order_cfg.kv_transfer_config.kv_connector_extra_config
+        names = [c["kv_connector"] for c in extra["connectors"]]
+        self.assertEqual(names, ["MooncakeConnectorV2", "HiSparseConnector", "OffloadingConnector"])
+
+    def test_hisparse_auto_host_mem_rejects_registered_store_and_offload_aliases(self):
         from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
         from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
         from vllm_ascend.distributed.kv_transfer import register_connector
-        from vllm_ascend.hisparse.config import validate_hisparse_auto_host_mem_config
+        from vllm_ascend.feature_validation import validate_features
 
         target_classes = {"AscendStoreConnector", "UCMConnectorV1", "AscendOffloadingConnector"}
         recorded: list[tuple[str, str]] = []
@@ -2016,34 +1848,85 @@ class TestNPUPlatform(TestBase):
         ):
             register_connector()
 
-        aliased_names = sorted({name for name, class_name in recorded if class_name in target_classes})
+        aliased_names = sorted(
+            {
+                name
+                for name, class_name in recorded
+                if class_name in target_classes and name != "OffloadingConnector"
+            }
+        )
         self.assertIn("UCMConnectorV1", aliased_names)
         self.assertIn("AscendOffloadingConnector", aliased_names)
 
+        ascend_config = self.mock_vllm_ascend_config()
+        ascend_config.sparse_kv_offload_config.enabled = False
         for name in aliased_names:
             with self.subTest(connector_name=name):
-                cfg = self.mock_vllm_config()
-                cfg.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace(auto_total_host_mem_gib=64.0))
-                cfg.kv_transfer_config = KVTransferConfig(
-                    kv_connector="MultiConnector",
-                    kv_role="kv_both",
-                    kv_connector_extra_config={
-                        "connectors": [
-                            {"kv_connector": name, "kv_role": "kv_both"},
-                            {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
-                        ]
-                    },
+                cfg = self._build_hisparse_auto_config(KVTransferConfig(kv_connector=name, kv_role="kv_both"))
+                with pytest.raises(ValueError) as exc_info:
+                    validate_features(cfg, ascend_config)
+                msg = str(exc_info.value)
+                if name == "AscendStoreConnector":
+                    self.assertIn(
+                        "configure HiSparseConnector and AscendStoreConnector explicitly in MultiConnector",
+                        msg,
+                    )
+                elif name in ("MooncakeConnectorStoreV1", "UCMConnector", "UCMConnectorV1"):
+                    self.assertIn(f"HiSparseConnector is not supported with {name}", msg)
+                    self.assertNotIn("explicitly in MultiConnector", msg)
+                elif name == "AscendOffloadingConnector":
+                    self.assertIn("cannot be combined with AscendOffloadingConnector", msg)
+
+    def test_hisparse_auto_host_mem_pcp_prefix_caching_validation(self):
+        from vllm_ascend.hisparse.config import validate_hisparse_auto_host_mem_config
+
+        for pcp_size, enable_prefix_caching, should_fail in (
+            (1, True, False),
+            (2, False, False),
+            (2, True, True),
+        ):
+            with self.subTest(pcp_size=pcp_size, enable_prefix_caching=enable_prefix_caching):
+                cfg = self._build_hisparse_auto_config(
+                    None,
+                    pcp_size=pcp_size,
+                    enable_prefix_caching=enable_prefix_caching,
                 )
-                if name == "OffloadingConnector":
-                    cfg.parallel_config.prefill_context_parallel_size = 1
-                    validate_hisparse_auto_host_mem_config(cfg)
-                    cfg.parallel_config.prefill_context_parallel_size = 2
-                    with pytest.raises(ValueError):
+                if should_fail:
+                    with pytest.raises(ValueError, match="prefill_context_parallel_size > 1"):
                         validate_hisparse_auto_host_mem_config(cfg)
                 else:
-                    cfg.parallel_config.prefill_context_parallel_size = 1
-                    with pytest.raises(ValueError):
-                        validate_hisparse_auto_host_mem_config(cfg)
+                    validate_hisparse_auto_host_mem_config(cfg)
+
+    def test_hisparse_auto_host_mem_reorders_memfabric_pd_in_check_and_update_config(self):
+        from vllm_ascend.hisparse.host_pool import validate_hisparse_pd_order
+
+        ascend_config = self.mock_vllm_ascend_config()
+        ascend_config.sparse_kv_offload_config.enabled = False
+        for transfer_backend, expected_names in (
+            ("memfabric", ["HiSparseConnector", "MooncakeConnectorV2", "OffloadingConnector"]),
+            ("ascend", ["MooncakeConnectorV2", "HiSparseConnector", "OffloadingConnector"]),
+        ):
+            with self.subTest(transfer_backend=transfer_backend):
+                pd_cfg = self._build_hisparse_auto_config(
+                    KVTransferConfig(
+                        kv_connector="MooncakeConnectorV2",
+                        kv_role="kv_consumer",
+                        kv_connector_extra_config={"transfer_backend": transfer_backend},
+                    )
+                )
+                with (
+                    patch.object(platform, "init_ascend_config", return_value=ascend_config),
+                    patch.object(platform, "_fix_incompatible_config"),
+                    patch("vllm_ascend.feature_validation.enable_sp", return_value=False),
+                ):
+                    self.platform.check_and_update_config(pd_cfg)
+                    self.platform.check_and_update_config(pd_cfg)
+
+                extra = pd_cfg.kv_transfer_config.kv_connector_extra_config
+                names = [c["kv_connector"] for c in extra["connectors"]]
+                self.assertEqual(names, expected_names)
+                if transfer_backend == "memfabric":
+                    validate_hisparse_pd_order(pd_cfg)
 
     def test_check_ascend_config_finegrained_tp_requires_offload_connector(self):
         from vllm_ascend.feature_validation import _validate_finegrained_tp_config
