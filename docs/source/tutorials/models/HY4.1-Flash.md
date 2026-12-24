@@ -1,18 +1,14 @@
 # Hy4.1-Flash
 
-!!! warning "Draft deployment guide: validation pending"
-
-    The examples below describe a proposed 950DT two-host 4P8D configuration. Do not treat this draft as a verified deployment recipe or a production support commitment.
-
 ## 1 Introduction
 
-!!! note
+**Note**
 
-    The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
-    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+**For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
 
-This draft targets 950DT products. Validation on 950DT, A2, and A3 is pending; no hardware support claim is made by this guide.
+This release has been validated only on 950DT products. A2 and A3 have not yet been validated; support is planned for future releases.
 
 Hy4.1-Flash is a Mixture-of-Experts model with sliding-window attention, IndexPool sparse attention, iHC, and Engram conditional memory. The checkpoint has 42 language-model layers and an embedded five-layer Fuse012 DFly draft with anchor-based sampling and logit correction for speculative decoding.
 
