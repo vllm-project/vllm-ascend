@@ -215,6 +215,45 @@ class TestHYV4Flash(unittest.TestCase):
                 actual = sparse_candidates(torch.ones(1, 1, 1), torch.ones(1, 1), logits.T, pos, 4, 1)[0]
                 self.assertEqual(actual[actual >= 0].tolist(), reference[reference >= 0].tolist())
 
+    def test_target_skips_only_declared_dfly_auxiliary_weights(self):
+        model = AscendHYV4FlashForCausalLM.__new__(AscendHYV4FlashForCausalLM)
+        nn.Module.__init__(model)
+        model.config = SimpleNamespace(
+            num_nextn_predict_layers=0,
+            dfly_num_hidden_layers=1,
+            dfly_enable_logit_correction=True,
+            dfly_enable_confidence_head=True,
+        )
+        model._seen_weights = set()
+        correction = ("model.dfly_layers.logit_correction.down_proj.weight", torch.ones(1))
+        confidence = ("model.dfly_layers.confidence_head.proj.weight", torch.ones(1))
+        target = ("lm_head.weight", torch.ones(1))
+        draft = ("model.dfly_layers.0.mlp.down_proj.weight", torch.ones(1))
+        self.assertEqual(list(model._target_weights(iter([draft, target, correction, confidence]))), [target])
+        with self.assertRaisesRegex(ValueError, "Undeclared auxiliary Flash weight"):
+            list(model._target_weights([("model.dfly_layers.unknown.weight", torch.ones(1))]))
+        for weight in (target, correction, confidence):
+            with (
+                self.subTest(duplicate=weight[0]),
+                self.assertRaisesRegex(ValueError, "Duplicate Flash checkpoint weight"),
+            ):
+                list(model._target_weights([weight]))
+
+        for layers, enabled in ((1, False), (0, True)):
+            with self.subTest(layers=layers, enabled=enabled):
+                model._seen_weights.clear()
+                model.config.dfly_num_hidden_layers = layers
+                model.config.dfly_enable_logit_correction = enabled
+                model.config.dfly_enable_confidence_head = enabled
+                with self.assertRaisesRegex(ValueError, "Undeclared auxiliary Flash weight"):
+                    list(model._target_weights([correction]))
+                if layers:
+                    # The paired upstream loader accepts legacy confidence heads.
+                    self.assertEqual(list(model._target_weights([confidence])), [])
+                else:
+                    with self.assertRaisesRegex(ValueError, "Undeclared auxiliary Flash weight"):
+                        list(model._target_weights([confidence]))
+
     def test_fp8_scale_alias_keeps_exponent_storage_and_fp8_weights(self):
         model = AscendHYV4FlashForCausalLM.__new__(AscendHYV4FlashForCausalLM)
         nn.Module.__init__(model)
@@ -1294,15 +1333,7 @@ def test_packed_swa_uses_public_pd_tail_and_mapping(prompt_tokens):
         (False, False),
         (False, True),
         (True, False),
-        pytest.param(
-            True,
-            True,
-            marks=pytest.mark.xfail(
-                raises=AssertionError,
-                strict=True,
-                reason="DFly CPU length sync is disabled; eager verification can retain optimistic causal lengths",
-            ),
-        ),
+        (True, True),
     ],
 )
 def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optimizations, uses_dfly):
@@ -1313,6 +1344,7 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     state = FlashModelState.__new__(FlashModelState)
     state._decode_optimizations = decode_optimizations
     state._flash_model = SimpleNamespace(uses_dfly=uses_dfly)
+    state._flashmla_request_slots = None
     lengths = torch.zeros(1, dtype=torch.int32)
     runner = SimpleNamespace(
         speculator=object(),
