@@ -47,14 +47,14 @@ def _fwd_diag_kernel(
     # This kernel computes the diagonal blocks of the attention matrix
     # Each diagonal block represents attention
     # where queries attend to keys in the same block
-    off = tl.program_id(0)
+    off = tl.program_id(0).to(tl.int64)
     off_bh = off // NUM_BLOCK  # batch-head index
     off_block = off % NUM_BLOCK  # block index within the sequence
     off_cblock = tl.program_id(1)  # sub-block index within a block
 
     off_h = off_bh % h  # head index
 
-    # Calculate base offsets for the current batch and head
+    # Calculate base offsets for the current batch and head (int64 to avoid overflow)
     qk_offset = off_bh * n * d
     v_offset = off_bh * n * e
     o_offset = off_bh * n * e
@@ -66,7 +66,7 @@ def _fwd_diag_kernel(
     o_block_offset = block_offset * e
 
     # Calculate offsets for the current sub-block
-    cblock_offset = off_cblock * CBLOCK
+    cblock_offset = off_cblock.to(tl.int64) * CBLOCK
     q_cblock_offset = cblock_offset * d
     o_cblock_offset = cblock_offset * e
 
@@ -82,13 +82,14 @@ def _fwd_diag_kernel(
 
     # Load the decay rate for the current head
     S_block_ptr = S + off_h
-    s = tl.load(S_block_ptr)
+    s = tl.load(S_block_ptr).to(tl.float32)
 
     i = off_cblock
     q_index = tl.arange(0, CBLOCK) + i * CBLOCK
+    q_mask = block_offset + q_index[:, None] < n
 
     # Load query values
-    q = tl.load(Q_block_ptr, mask=block_offset + q_index[:, None] < n, other=0.0).to(tl.float32)
+    q = tl.load(Q_block_ptr, mask=q_mask, other=0.0).to(tl.float32)
 
     # Re-apply mask to zero out padding elements in the last block.
     # On Ascend, tl.load(..., other=0.0) may not reliably clear out-of-bound data
@@ -97,49 +98,70 @@ def _fwd_diag_kernel(
     # These "dirty" elements can cause NaNs during dot-product computation, leading
     # to corrupted attention outputs and model instability. Explicitly masking here
     # ensures numerical safety.
-    q = tl.where(block_offset + q_index[:, None] < n, q, 0.0)
+    q = tl.where(q_mask, q, 0.0)
     # Initialize output accumulator
     qkv = tl.zeros([CBLOCK, e], dtype=tl.float32)
 
-    # Process all sub-blocks up to and
-    # including the current one (causal attention)
-    for j in range(i + 1):
+    # Process strictly-past sub-blocks (j < i): every pair has diff >= 1 > 0,
+    # so causal masking and future-NaN isolation are not needed here.
+    for j in range(i):
         kv_index = tl.arange(0, CBLOCK) + j * CBLOCK
         diff = q_index[:, None] - kv_index[None, :]
-        s_index = s * diff
-        # Apply causal mask: only attend to positions before the current one
-        s_index = tl.where(diff >= 0, -s_index, float("-inf"))
-        decay = tl.exp(s_index)
+        decay = tl.exp(-s * diff)
 
-        # Load key and value
-        k = tl.load(
-            K_block_ptr,
-            mask=block_offset + kv_index[:, None] < n,
-            other=0.0,
-        ).to(tl.float32)
+        kv_mask = block_offset + kv_index[:, None] < n
+        k = tl.load(K_block_ptr, mask=kv_mask, other=0.0).to(tl.float32)
+        k = tl.where(kv_mask, k, 0.0)
 
-        # Same masking required for k to prevent garbage values in dot product (see above).
-        k = tl.where(block_offset + kv_index[:, None] < n, k, 0.0)
+        v = tl.load(V_block_ptr, mask=kv_mask, other=0.0).to(tl.float32)
+        v = tl.where(kv_mask, v, 0.0)
 
-        v = tl.load(
-            V_block_ptr,
-            mask=block_offset + kv_index[:, None] < n,
-            other=0.0,
-        ).to(tl.float32)
-
-        # Compute attention scores and apply decay
         qk = tl.dot(q, k.trans()) * decay
-        # Compute weighted values and accumulate
         qkv += tl.dot(qk, v)
 
         # Move to the next sub-block
         K_block_ptr += CBLOCK * d
         V_block_ptr += CBLOCK * e
 
+    # Process the diagonal sub-block (j == i) with causal masking.
+    # Mask strictly-future scores with tl.where so future NaN/Inf in K
+    # (NaN/Inf * 0.0 = NaN) cannot poison earlier tokens, and sanitize
+    # non-finite V rows before tl.dot so 0.0 * NaN/Inf inside the matmul
+    # cannot poison earlier tokens.
+    kv_index = q_index
+    diff = q_index[:, None] - kv_index[None, :]
+    s_index = tl.where(diff >= 0, -s * diff, float("-inf"))
+    decay = tl.exp(s_index)
+
+    kv_mask = block_offset + kv_index[:, None] < n
+    k = tl.load(K_block_ptr, mask=kv_mask, other=0.0).to(tl.float32)
+    k = tl.where(kv_mask, k, 0.0)
+
+    v = tl.load(V_block_ptr, mask=kv_mask, other=0.0).to(tl.float32)
+    v = tl.where(kv_mask, v, 0.0)
+
+    qk = tl.where(diff >= 0, tl.dot(q, k.trans()) * decay, 0.0)
+    v_nonfinite = (v - v) != 0.0
+    v_safe = tl.where(v_nonfinite, 0.0, v)
+    qkv_diag = tl.dot(qk, v_safe)
+    has_nonfinite_v = tl.sum(tl.sum(v_nonfinite.to(tl.int32), axis=1), axis=0) > 0
+    if has_nonfinite_v:
+        # Pure-vector exact causal fallback: only runs when V actually contains
+        # NaN/Inf, avoiding any tl.dot inside control flow while preserving
+        # exact IEEE-754 semantics for NaN, +/-inf, 0*inf, and (+inf)+(-inf).
+        qkv_diag = tl.zeros([CBLOCK, e], dtype=tl.float32)
+        row_idx = tl.arange(0, CBLOCK)
+        for m in range(CBLOCK):
+            is_m = row_idx == m
+            qk_m = tl.sum(tl.where(is_m[None, :], qk, 0.0), axis=1)[:, None]
+            v_m = tl.sum(tl.where(is_m[:, None], v, 0.0), axis=0)[None, :]
+            qkv_diag += tl.where(row_idx[:, None] >= m, qk_m * v_m, 0.0)
+    qkv += qkv_diag
+
     tl.store(
         O_block_ptr,
         qkv.to(O_block_ptr.dtype.element_ty),
-        mask=block_offset + q_index[:, None] < n,
+        mask=q_mask,
     )
 
 
@@ -164,9 +186,10 @@ def _fwd_kv_parallel(
 ):
     # This kernel computes the key-value outer
     # products for each block in parallel
-    off_bh = tl.program_id(0)  # batch-head index
-    off_block = tl.program_id(1)  # block index within the sequence
-    off_e = tl.program_id(2)  # e-dimension tile index for UB overflow prevention
+    off_bh = tl.program_id(0).to(tl.int64)  # batch-head index
+    off_block_i32 = tl.program_id(1)  # block index within the sequence
+    off_block = off_block_i32.to(tl.int64)
+    off_e = tl.program_id(2).to(tl.int64)  # e-dimension tile index for UB overflow prevention
 
     off_h = off_bh % h  # head index
 
@@ -211,7 +234,7 @@ def _fwd_kv_parallel(
     kv = tl.zeros([D_FBLOCK, E_FBLOCK], dtype=tl.float32)
 
     # Handle the last block which might be smaller than BLOCK
-    split_n = n - (NUM_BLOCK - 1) * BLOCK if off_block == NUM_BLOCK - 1 else BLOCK
+    split_n = n - (NUM_BLOCK - 1) * BLOCK if off_block_i32 == NUM_BLOCK - 1 else BLOCK
     left_shift = tl.cdiv(split_n, CBLOCK) * CBLOCK - split_n
     num_blocks = min(tl.cdiv(split_n, CBLOCK), NUM_CBLOCK)
     k_decay_ptr += (NUM_CBLOCK - num_blocks) * CBLOCK
@@ -219,17 +242,21 @@ def _fwd_kv_parallel(
     # Process all sub-blocks in the current block
     for j in range(num_blocks):
         left_bound = (1 - j) * left_shift
-        # Load key and value, handling boundary conditions
+        valid_mask = kv_index[:, None] >= left_bound
+        # Load key and value, handling boundary conditions and explicitly
+        # re-masking to clear any Ascend vector-to-cube padding residue.
         k_block = tl.load(
             K_block_ptr - left_shift * d,
-            mask=(kv_index[:, None] >= left_bound),
+            mask=valid_mask,
             other=0.0,
         ).to(tl.float32)
+        k_block = tl.where(valid_mask, k_block, 0.0)
         v = tl.load(
             V_block_ptr - left_shift * e,
-            mask=(kv_index[:, None] >= left_bound),
+            mask=valid_mask,
             other=0.0,
         ).to(tl.float32)
+        v = tl.where(valid_mask, v, 0.0)
 
         # Load decay factor and compute weighted key-value outer product
         k_decay = tl.load(k_decay_ptr)
@@ -266,8 +293,8 @@ def _fwd_kv_reduce(
 ):
     # This kernel reduces the key-value outer products
     # across blocks and updates the KV history
-    off_bh = tl.program_id(0)  # batch-head index
-    off_e = tl.program_id(1)  # e-dimension tile index for UB overflow prevention
+    off_bh = tl.program_id(0).to(tl.int64)  # batch-head index
+    off_e = tl.program_id(1).to(tl.int64)  # e-dimension tile index for UB overflow prevention
     off_h = off_bh % h  # head index
 
     # e-dimension tile offset: each program handles E_FBLOCK columns of e
@@ -295,7 +322,7 @@ def _fwd_kv_reduce(
     # Load the previous key-value history
     kv_pre = tl.load(KV_HISTORY_block_ptr).to(tl.float32)
 
-    # Process all blocks in reverse order to compute the prefix sum
+    # Process all blocks in forward order to compute the exclusive prefix sum
     for i in range(NUM_BLOCK):
         block_size = min(n - i * BLOCK, BLOCK)
         # Compute decay factor for the current block
@@ -310,7 +337,7 @@ def _fwd_kv_reduce(
         kv_pre = block_decay * kv_pre + kv_cur
         KV_block_ptr += d * e
     # Store the updated key-value history
-    tl.store(KV_HISTORY_block_ptr, kv_pre)
+    tl.store(KV_HISTORY_block_ptr, kv_pre.to(KV_HISTORY_block_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -333,16 +360,16 @@ def _fwd_none_diag_kernel(
     # This kernel computes the non-diagonal blocks of the attention matrix
     # Each non-diagonal block represents attention
     # where queries attend to keys in different blocks
-    off_bh = tl.program_id(0)  # batch-head index
+    off_bh = tl.program_id(0).to(tl.int64)  # batch-head index
     off_h = off_bh % h  # head index
 
-    off_nc = tl.program_id(1)
-    off_n = off_nc // NUM_CBLOCK  # block index
-    off_c = off_nc % NUM_CBLOCK  # sub-block index
-    off_e = tl.program_id(2)  # output feature block index
+    off_nc_i32 = tl.program_id(1)
+    off_n = (off_nc_i32 // NUM_CBLOCK).to(tl.int64)  # block index
+    off_c_i32 = off_nc_i32 % NUM_CBLOCK  # sub-block index (int32 for native float cast)
+    off_e = tl.program_id(2).to(tl.int64)  # output feature block index
 
     n_offset = off_n * BLOCK
-    c_offset = off_c * CBLOCK
+    c_offset = off_c_i32.to(tl.int64) * CBLOCK
     e_offset = off_e * E_FBLOCK
     block_offset = n_offset + c_offset
 
@@ -365,23 +392,28 @@ def _fwd_none_diag_kernel(
     # Load the key-value outer product for the current block
     kv = tl.load(KV_block_ptr).to(tl.float32)
     q_index = block_offset + tl.arange(0, CBLOCK)
+    q_mask = q_index[:, None] < n
 
-    # Load query values
-    q = tl.load(Q_block_ptr, mask=q_index[:, None] < n, other=0.0).to(tl.float32)
+    # Load query values and explicitly re-mask tail padding rows
+    q = tl.load(Q_block_ptr, mask=q_mask, other=0.0).to(tl.float32)
+    q = tl.where(q_mask, q, 0.0)
 
-    # Compute decay factors for the current sub-block
-    q_decay = tl.exp(-s.to(tl.float32) * (off_c * CBLOCK + c_array[:, None]))
+    # Compute decay factors for the current sub-block: advance one step across
+    # the block boundary so prior KV state (decayed to the previous block's last
+    # token) matches the exact token-by-token recurrence exp(-s * (t - j)).
+    q_decay = tl.exp(-s.to(tl.float32) * (off_c_i32 * CBLOCK + c_array[:, None] + 1).to(tl.float32))
 
     # Compute non-diagonal attention output
     qkv_none_diag = tl.dot(q, kv) * q_decay
 
     # Load diagonal attention output (computed by _fwd_diag_kernel)
-    qkv_diag = tl.load(O_block_ptr, mask=q_index[:, None] < n, other=0.0).to(tl.float32)
+    qkv_diag = tl.load(O_block_ptr, mask=q_mask, other=0.0).to(tl.float32)
+    qkv_diag = tl.where(q_mask, qkv_diag, 0.0)
 
     # Combine diagonal and non-diagonal attention outputs
     qkv = qkv_diag + qkv_none_diag
     # Store the result
-    tl.store(O_block_ptr, qkv.to(O_block_ptr.dtype.element_ty), mask=q_index[:, None] < n)
+    tl.store(O_block_ptr, qkv.to(O_block_ptr.dtype.element_ty), mask=q_mask)
 
 
 class _attention(torch.autograd.Function):
@@ -392,6 +424,7 @@ class _attention(torch.autograd.Function):
         k = k.contiguous()
         v = v.contiguous()
         s = s.contiguous()
+        assert kv_history.is_contiguous(), "kv_history must be contiguous for in-place reduction"
 
         # Get input dimensions
         b, h, n, d = q.shape
@@ -399,6 +432,8 @@ class _attention(torch.autograd.Function):
 
         # Initialize output tensor
         o = torch.empty((b, h, n, e), dtype=q.dtype, device=q.device)
+        if n == 0:
+            return o, kv_history.unsqueeze(2).clone()
 
         # ------------------------------------------------------------------ #
         # Tiling parameters (NPU UB-safe, all kernels share the same BLOCK)  #
@@ -458,8 +493,8 @@ class _attention(torch.autograd.Function):
         # E_FBLOCK splits e into NUM_EFBLOCK tiles; each tile is processed
         # by a separate program (grid dim-2) so the full e is always covered.
         D_FBLOCK = d  # process all d columns in one shot
-        E_FBLOCK = e // 2  # half of e per program instance
-        NUM_EFBLOCK = e // E_FBLOCK  # = 2 tiles to cover full e
+        E_FBLOCK = e // 2 if e >= 32 else e  # half of e per program instance
+        NUM_EFBLOCK = e // E_FBLOCK  # tiles to cover full e
         assert e % E_FBLOCK == 0, "e must be divisible by E_FBLOCK"
 
         CBLOCK_KV = 64
@@ -553,7 +588,7 @@ def lightning_attention_npu(
     v: torch.Tensor,
     ed: torch.Tensor,
     block_size: int,
-    kv_history: torch.Tensor,
+    kv_history: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """lightning attention forward pass (NPU-friendly)."""
     d = q.shape[-1]
@@ -568,7 +603,7 @@ def lightning_attention_npu(
     if arr[-1] != d:
         arr.append(d)
     n = len(arr)
-    output = 0
+    output: torch.Tensor | None = None
 
     # Initialize or clone key-value history
     if kv_history is None:
@@ -576,14 +611,19 @@ def lightning_attention_npu(
     else:
         kv_history = kv_history.clone().contiguous()
 
-    # Process each chunk and accumulate results
+    # Process each chunk with its corresponding kv_history slice and concatenate states
+    kv_chunks: list[torch.Tensor] = []
     for i in range(n - 1):
-        s = arr[i]
-        e = arr[i + 1]
-        q1 = q[..., s:e]
-        k1 = k[..., s:e]
-        o, kv = lightning_attention_npu_(q1, k1, v, ed, kv_history)
-        output = output + o
+        start = arr[i]
+        end = arr[i + 1]
+        q1 = q[..., start:end]
+        k1 = k[..., start:end]
+        kv_history1 = kv_history[:, :, start:end, :].contiguous()
+        o, kv_chunk = lightning_attention_npu_(q1, k1, v, ed, kv_history1)
+        output = o if output is None else output + o
+        kv_chunks.append(kv_chunk)
+    assert output is not None
+    kv = kv_chunks[0] if len(kv_chunks) == 1 else torch.cat(kv_chunks, dim=3)
     return output, kv
 
 
@@ -622,6 +662,6 @@ class AscendLightningAttentionKernel:
             block_size=block_size,
             kv_history=kv_history,
         )
-        kv_caches.copy_(kv_history[:, :, -1, :, :].reshape(h, d, e))
+        kv_caches.copy_(kv_history[:, :, -1, :, :].reshape_as(kv_caches))
         assert output.shape[0] == 1, "batch size must be 1"
         return rearrange(output.squeeze(0), "h n d -> n (h d)")
