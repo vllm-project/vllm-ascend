@@ -102,7 +102,10 @@ def main():
     if opts.limit <= 0 or opts.eps <= 0 or opts.iters <= 0 or opts.replays <= 0:
         parser.error("limit, eps, iters and replays must be positive")
     torch.npu.set_device(0)
-    print(f"Strict byte parity, device={torch.npu.get_device_name(0)} limit={opts.limit} eps={opts.eps}")
+    print(
+        "Exact MXFP8 and SwiGLU, RMSNorm BF16 <=1 ULP at <=1e-4, "
+        f"device={torch.npu.get_device_name(0)} limit={opts.limit} eps={opts.eps}"
+    )
     failures = []
     for op, widths in OPS.items():
         for width in widths:

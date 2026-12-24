@@ -45,7 +45,7 @@ def rmsnorm_mxquant(x: Tensor, weight: Tensor, eps: dtypes.float32, y: Tensor, q
 
 @host
 def _run(x: Tensor, weight: Tensor, eps: dtypes.float32, y: Tensor, q: Tensor, scales: Tensor):
-    rmsnorm_mxquant[64](x, weight, eps, y, q, scales)
+    rmsnorm_mxquant[min(x.shape[0], 16)](x, weight, eps, y, q, scales)
 
 
 def compile_op(op, width):

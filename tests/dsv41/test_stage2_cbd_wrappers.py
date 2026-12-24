@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2] / "vllm_ascend"
@@ -155,6 +156,79 @@ def test_capture_dispatch(cbd, monkeypatch, probe, context, eager, enabled):
     )
     assert all((out is not None) == enabled for out in results)
     assert cbd.lookup.call_count == fn.call_count == (3 if enabled else 0)
+
+
+def test_scheme_reload_preserves_live_class(monkeypatch):
+    registry = module(monkeypatch, "_test_registry", ROOT / "quantization/methods/registry.py")
+    register = registry.register_scheme("W8A8_MXFP8", "linear")
+    original = type("Scheme", (), {"__module__": "original"})
+    reload_cls = type("Scheme", (), {"__module__": "original"})
+    assert register(original) is original
+    assert register(original) is original
+    assert register(reload_cls) is reload_cls
+    for name, source in (("Other", "original"), ("Scheme", "other")):
+        with pytest.raises(ValueError, match="Scheme already registered"):
+            register(type(name, (), {"__module__": source}))
+    assert registry.get_scheme_class("W8A8_MXFP8", "linear") is original
+
+
+class GateArray(np.ndarray):
+    """Exercise the real accuracy gate using raw BF16, E4M3 and E8M0 encodings."""
+
+    def numel(self):
+        return self.size
+
+    def int(self):
+        return self.astype(np.int32)
+
+    def float(self):
+        return (self.astype(np.uint32) << 16).view(np.float32)
+
+    def abs(self):
+        return np.abs(self)
+
+
+@pytest.mark.parametrize(
+    "size,flips,step,accepted",
+    [
+        (10000, 1, 1, True),
+        (9999, 1, 1, False),
+        (20000, 2, 1, True),
+        (20000, 3, 1, False),
+        (100000, 1, 2, False),
+        (512, 0, 0, True),
+    ],
+)
+def test_rmsnorm_accuracy_gate(cbd, monkeypatch, size, flips, step, accepted):
+    monkeypatch.setitem(sys.modules, "torch_npu", NS())
+    cbd.torch.bfloat16 = np.uint16
+    cbd.torch.int16 = np.int16
+    cbd.torch.uint8 = np.uint8
+    cbd.torch.isfinite = np.isfinite
+    cbd.torch.where = lambda *args: np.where(*args).view(GateArray)
+    accuracy = module(monkeypatch, "_test_cbd.accuracy", CBD / "accuracy.py")
+    y = np.full(size, 0x3F80, dtype=np.uint16).view(GateArray)
+    q = np.zeros(size, dtype=np.int8).view(GateArray)
+    scale = np.zeros(size // 32, dtype=np.uint8).view(GateArray)
+    ref = (y, q, scale)
+    got = y.copy()
+    got[:flips] += step
+    with nullcontext() if accepted else pytest.raises(AssertionError):
+        accuracy.check("rmsnorm_mxquant", (got, q, scale), ref, "boundary")
+    if not accepted or not flips:
+        return
+    with pytest.raises(AssertionError):
+        accuracy.check("clipped_swiglu_bf16", (got,), (y,), "strict")
+    for i in (1, 2):
+        actual = [got, q.copy(), scale.copy()]
+        actual[i][0] = 1
+        with pytest.raises(AssertionError):
+            accuracy.check("rmsnorm_mxquant", actual, ref, "packed mismatch")
+    for i, code in ((0, 0x7F80), (0, 0x7FC0), (1, 0x7F), (1, -1), (2, 0xFF)):
+        invalid = [t.copy() for t in ref]
+        invalid[i][0] = code
+        with np.errstate(invalid="ignore"), pytest.raises(AssertionError):
+            accuracy.check("rmsnorm_mxquant", invalid, invalid, "matching nonfinite")
 
 
 def test_bf16_ulp_order(cbd, monkeypatch):

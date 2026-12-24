@@ -39,10 +39,12 @@ def register_scheme(quant_type: str, layer_type: str):
 
     def decorator(cls: type[Any]) -> type[Any]:
         key = (quant_type, layer_type)
-        if key in _SCHEME_REGISTRY:
-            raise ValueError(
-                f"Scheme already registered for {quant_type}/{layer_type}: {_SCHEME_REGISTRY[key].__name__}"
-            )
+        existing = _SCHEME_REGISTRY.get(key)
+        if existing is not None:
+            # Hot reload updates the original class in place. Keep its registry identity.
+            if existing.__name__ == cls.__name__ and existing.__module__ == cls.__module__:
+                return cls
+            raise ValueError(f"Scheme already registered for {quant_type}/{layer_type}: {existing.__name__}")
         _SCHEME_REGISTRY[key] = cls
         return cls
 

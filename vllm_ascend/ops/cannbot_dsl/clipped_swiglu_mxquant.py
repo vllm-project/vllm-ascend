@@ -59,12 +59,12 @@ def clipped_swiglu_mxquant(
 
 @host
 def _bf16(x: Tensor, limit: dtypes.float32, alpha: dtypes.float32, beta: dtypes.float32, y: Tensor):
-    clipped_swiglu_bf16[64](x, limit, alpha, beta, y)
+    clipped_swiglu_bf16[min(x.shape[0], 8)](x, limit, alpha, beta, y)
 
 
 @host
 def _mx(x: Tensor, limit: dtypes.float32, alpha: dtypes.float32, beta: dtypes.float32, q: Tensor, scales: Tensor):
-    clipped_swiglu_mxquant[64](x, limit, alpha, beta, q, scales)
+    clipped_swiglu_mxquant[min(x.shape[0], 8)](x, limit, alpha, beta, q, scales)
 
 
 def compile_op(op, width):

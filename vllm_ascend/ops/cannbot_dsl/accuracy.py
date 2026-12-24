@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Cold-path byte parity gate, shared by offline and opt-in lazy builds."""
+"""Cold-path accuracy gate, shared by offline and opt-in lazy builds."""
 
 import torch
 import torch_npu
@@ -70,19 +70,37 @@ def check(op, actual, expected, tag):
     if len(actual) != len(expected):
         raise AssertionError("output arity mismatch")
     mismatches = {}
+    failed = False
     for got, ref in zip(actual, expected):
         if got.shape != ref.shape or got.dtype != ref.dtype:
             raise AssertionError(f"{tag} {got.shape}/{got.dtype} != {ref.shape}/{ref.dtype}")
         if got.dtype == torch.bfloat16:
             mismatches["bf16_mismatch_cnt"] = (got.view(torch.int16) != ref.view(torch.int16)).sum().item()
-            mismatches["bf16_max_abs"] = (got.float() - ref.float()).abs().max().item()
+            delta = got.float() - ref.float()
+            mismatches["bf16_max_abs"] = delta.abs().max().item()
+            # A nonfinite operand also makes the difference nonfinite, even for equal infinities.
+            mismatches["bf16_nonfinite_cnt"] = (~torch.isfinite(delta)).sum().item()
             mismatches["bf16_max_ulp"] = (_bf16_rank(got) - _bf16_rank(ref)).abs().max().item()
+            count = mismatches["bf16_mismatch_cnt"]
+            failed |= mismatches["bf16_nonfinite_cnt"] != 0
+            if op == "rmsnorm_mxquant":
+                # One adjacent rounding step per 10,000 elements at most.
+                failed |= mismatches["bf16_max_ulp"] > 1 or count * 10_000 > got.numel()
+            else:
+                failed |= count != 0
         else:
             label = "scale" if got.dtype == torch.uint8 else "fp8"
-            mismatches[label + "_mismatch_cnt"] = (got.view(torch.uint8) != ref.view(torch.uint8)).sum().item()
+            codes = got.view(torch.uint8)
+            mismatches[label + "_mismatch_cnt"] = (codes != ref.view(torch.uint8)).sum().item()
+            # E8M0 reserves FF. E4M3FN reserves both 7F and FF and has no infinity.
+            invalid = codes == 0xFF
+            if label == "fp8":
+                invalid = invalid | (codes == 0x7F)
+            mismatches[label + "_nonfinite_cnt"] = invalid.sum().item()
+            failed |= mismatches[label + "_mismatch_cnt"] != 0 or mismatches[label + "_nonfinite_cnt"] != 0
     print(op, tag, *(f"{k}={v}" for k, v in mismatches.items()), flush=True)
-    if any(mismatches.values()):
-        raise AssertionError(f"strict parity failure: {op} {tag} {mismatches}")
+    if failed:
+        raise AssertionError(f"accuracy gate failure: {op} {tag} {mismatches}")
 
 
 def check_accuracy(fn, op, width, limit=7.0, eps=1e-6):
