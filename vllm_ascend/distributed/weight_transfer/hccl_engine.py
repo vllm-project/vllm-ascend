@@ -28,7 +28,7 @@ from vllm.distributed.weight_transfer.nccl_engine import (
     NCCLWeightTransferUpdateInfo,
 )
 
-from vllm_ascend.distributed.weight_transfer import hccl_common
+from vllm_ascend.distributed.weight_transfer import hccl_common, use_layerwise_reload_view
 from vllm_ascend.distributed.weight_transfer.hccl_common import (
     HCCLWeightTransferInitInfo,
     _validate_packed_params,
@@ -39,7 +39,6 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_broadcast_consumer,
     packed_broadcast_producer,
 )
-from vllm_ascend.distributed.weight_transfer.reload import use_layerwise_reload_view
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator

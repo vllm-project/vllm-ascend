@@ -792,7 +792,7 @@ def _update_active(monkeypatch) -> None:
 def test_host_offloaded_engram_skips_layerwise_reload(monkeypatch):
     from vllm.model_executor.model_loader.reload import layerwise
 
-    from vllm_ascend.distributed.weight_transfer import reload
+    import vllm_ascend.distributed.weight_transfer as weight_transfer
 
     table = _loader_embedding()
     table._skip_layerwise_reload = True
@@ -803,8 +803,8 @@ def test_host_offloaded_engram_skips_layerwise_reload(monkeypatch):
     model.linear = torch.nn.Linear(2, 2, bias=False)
     linear_weight = model.linear.weight
     layerwise.record_metadata_for_reloading(model)
-    monkeypatch.setattr(reload, "direct_reload_enabled", lambda: False)
-    view = reload.layerwise_reload_model(model)
+    monkeypatch.setattr(weight_transfer, "direct_reload_enabled", lambda: False)
+    view = weight_transfer.layerwise_reload_model(model)
     layerwise.initialize_layerwise_reload(view)
 
     assert model.linear.weight.device.type == "meta"
@@ -818,8 +818,8 @@ def test_host_offloaded_engram_skips_layerwise_reload(monkeypatch):
     assert model.linear.weight is linear_weight
     assert table.weight is weight
     torch.testing.assert_close(table.weight, _loader_slice(payload))
-    monkeypatch.setattr(reload, "direct_reload_enabled", lambda: True)
-    assert reload.layerwise_reload_model(model) is model
+    monkeypatch.setattr(weight_transfer, "direct_reload_enabled", lambda: True)
+    assert weight_transfer.layerwise_reload_model(model) is model
 
 
 def test_weight_loader_installs_the_transferred_rows(monkeypatch):

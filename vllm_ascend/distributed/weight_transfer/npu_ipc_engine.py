@@ -20,13 +20,13 @@ from vllm.distributed.weight_transfer.ipc_engine import (
     IPCWeightTransferUpdateInfo,
 )
 
+from vllm_ascend.distributed.weight_transfer import use_layerwise_reload_view
 from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     NPUPackedBufferImporter,
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
-from vllm_ascend.distributed.weight_transfer.reload import use_layerwise_reload_view
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
