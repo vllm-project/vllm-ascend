@@ -155,6 +155,7 @@ from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
     communicator_switch,
+    logical_kv_cache,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -494,6 +495,22 @@ class NPUModelRunner(GPUModelRunner):
         if self.kv_block_zeroer is not None:
             self.kv_block_zeroer.zero_block_ids([0])
 
+    def _init_tree_copy_views(self, shared_layers: dict[str, str]) -> None:
+        # Grouped CoW and its flat fallback both address logical blocks.
+        # Keep the connector's allocation and the layer bindings intact.
+        num_blocks = self.kv_cache_config.num_blocks
+        layers = self.compilation_config.static_forward_context
+        self.kv_caches_by_layer = {
+            name: logical_kv_cache(layers[shared_layers.get(name, name)], name, cache, num_blocks)
+            for name, cache in self.kv_caches_by_layer.items()
+        }
+        self.kv_caches = [
+            tensor
+            for cache in self.kv_caches_by_layer.values()
+            for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
+            if tensor is not None and tensor.device == self.device
+        ]
+
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
         offload_manager = getattr(self, "sparse_kv_offload_manager", None)
@@ -619,6 +636,8 @@ class NPUModelRunner(GPUModelRunner):
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
+        if getattr(self, "kv_caches_by_layer", None) and self.ascend_config.tree_spec_decode.enabled:
+            self._init_tree_copy_views(shared_layers)
         layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
         if any(is_circular_kv_cache_spec(spec) for spec in layer_specs.values()):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor

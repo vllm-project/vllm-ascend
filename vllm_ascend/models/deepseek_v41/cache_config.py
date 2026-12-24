@@ -452,6 +452,11 @@ def tree_worker_allocation(config, logical, tree):
     extra, _, offsets = tree_tail_layout(config, groups, tree)
     physical = place_deepseek_v41_cache(config, groups, logical.num_blocks + extra)
     layers = config.compilation_config.static_forward_context
+    # Every view spans the whole pool, including state and draft aliases
+    # without their own scratch range. SWA's start is not the pool boundary.
+    for descriptor in physical.kv_cache_tensors:
+        for name in descriptor.layers:
+            layers[name].tree_cache_blocks = (logical.num_blocks, physical.num_blocks)
     for name, offset in offsets.items():
         layers[name].tree_scratch_base = logical.num_blocks + offset
     return physical
