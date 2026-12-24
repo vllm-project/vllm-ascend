@@ -603,11 +603,10 @@ class FusedMC2CommImpl(MC2CommImpl):
             self.mega_moe_symm_buffer.dispatch_quant_out_dtype = dispatch_quant_out_dtype
 
         x_active_mask = None
+        supports_mxfp_megamoe = get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
         # Ascend 950 (A5) MegaMoe only support a null x_active_mask, and it
         # must be passed as None. But on A2/A3 it must be valid.
-        if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-            x_active_mask = None
-        else:
+        if not supports_mxfp_megamoe:
             if self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_mask is not None:
                 # mc2_mask comes from the reserved bool buffer in
                 # ascend_forward_context.set_mc2_mask. MegaMoe wants int8 as
@@ -674,6 +673,7 @@ class FusedMC2CommImpl(MC2CommImpl):
             )
             shared_kwargs = {k: v for k, v in shared_kwargs.items() if k in self._mega_moe_supported_kwargs}
 
+        topk_ids = fused_experts_input.topk_ids.to(torch.int32)
         topk_weights = fused_experts_input.topk_weights.to(torch.float32)
         if weights.shared_w1 is not None:
             # When the shared expert runs inside MegaMoe, the operator output
@@ -693,9 +693,26 @@ class FusedMC2CommImpl(MC2CommImpl):
                 routed_scaling_factor = getattr(layer, "routed_scaling_factor", None)
             if routed_scaling_factor is not None and routed_scaling_factor != 1.0:
                 topk_weights = topk_weights * routed_scaling_factor
+
+        valid_mask = fused_experts_input.routing.mc2_mask
+        topo_type = getattr(self.mega_moe_symm_buffer, "topo_type", None)
+        if (
+            supports_mxfp_megamoe
+            and topo_type == 0
+            and valid_mask is not None
+            and valid_mask.ndim == 1
+            and valid_mask.shape[0] == num_tokens
+        ):
+            # A5 MegaMoe only accepts topk_ids=-1 rows (skip dispatch, GMM,
+            # combine and expert_tokens) on the MTE topology (topo_type=0).
+            # Mark graph-bucket and DP/SP-alignment padding rows unrouted.
+            # Scalar where keeps this to two elementwise ops per MoE layer.
+            valid_col = valid_mask.bool().unsqueeze(1)
+            topk_ids = torch.where(valid_col, topk_ids, -1)
+            topk_weights = torch.where(valid_col, topk_weights, 0.0)
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
-            fused_experts_input.topk_ids.to(torch.int32),
+            topk_ids,
             topk_weights,
             weight1,
             weight2,
