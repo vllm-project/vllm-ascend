@@ -53,7 +53,7 @@ permissions:
 
 jobs:
     resolve-tag:
-        runs-on: linux-amd64-cpu-1-hk
+        runs-on: linux-cpu-1
         outputs:
             release_tag: ${{ steps.vllm.outputs.release_tag }}
         steps:

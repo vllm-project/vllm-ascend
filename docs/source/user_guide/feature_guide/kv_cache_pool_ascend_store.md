@@ -49,7 +49,7 @@ KV Cache supports the following three external storage backends, choose the stor
 
     | Category | Constraints |
     | :--- | :--- |
-    | Software Dependencies | Requires `openyuanrong-datasystem` |
+    | Software Dependencies | Requires `openyuanrong-datasystem`. |
     | Transport | Configure Ascend transfers on the Datasystem Worker. Use a matching SDK that receives the settings at registration. |
 
 ### Upgrading Pools with Strided MLA Caches
@@ -354,7 +354,7 @@ mooncake_client --host=192.0.2.11 --port=50052 \
             export ACL_OP_INIT_MODE=1
             export ASCEND_ENABLE_USE_FABRIC_MEM=1
         elif [ "$HARDWARE_SERIES" == "A5" ]; then
-            # 950PR&950DT Products UBOE
+            # 950PR&950DT Products UBoE
             export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
             # 950PR&950DT Products UB
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -541,7 +541,7 @@ mooncake_client --host=192.0.2.11 --port=50052 \
     
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
-#### Step 5: Mooncake Store SSD Offload (Embedded Real Client Mode)
+#### Step 5: Mooncake Store SSD Offload (Embedded Real Client Mode) {: #step-5-mooncakestore-ssd-offload-embedded-real-client-mode}
 
 In Embedded Real Client mode, Mooncake is embedded in vLLM. When vLLM starts, `AscendStoreConnector`/`MooncakeBackend` automatically calls `MooncakeDistributedStore.setup()` using the settings in `mooncake.json`, with no standalone `mooncake_client` process required.
 
@@ -586,7 +586,7 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | int (bytes) | 1342177280 (1.25GB) | No | Must align to 1GB when A3 + `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Per-rank SSD read/write buffer size (bytes). Not configurable in mooncake.json. Increase when `BUFFER_OVERFLOW` occurs. |
+| `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | int (Byte) | 1342177280 (1.25GB) | No | Must align to 1GB when A3 + `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Per-rank SSD read/write buffer size (bytes). Not configurable in mooncake.json. Increase when `BUFFER_OVERFLOW` occurs. |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | int (bytes) | 0 | No | Byte; 0 means 90% of physical disk capacity | Eviction threshold (bytes). Set an explicit value to control disk usage precisely. |
 | `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY` | str | none | No | none / fifo / lru | SSD eviction policy: `none` (writes fail when full), `fifo`, or `lru`. |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | int (bytes) | 2199023255552 (2TB) | Strongly recommended to set explicitly | Must match actual disk capacity | Per-rank maximum disk usage reported to Mooncake master, aggregated by master across clients (roughly 2TB x rank count). Default far exceeds real disk capacity; must be overridden. |
@@ -629,41 +629,9 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 ### Tuning
 
-#### Huge Page Cleanup and Setup
-
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
 #### Mooncake Host Segment Registration with Huge Pages (MC_STORE_USE_HUGEPAGE)
 
-> The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the FabricMem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. 950PR&950DT does not need it — its host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on these products.
+> On A2 (910B) and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — **reserve** 2MB huge pages and set `MC_STORE_USE_HUGEPAGE=1` so Mooncake can use them. Otherwise, RDMA registration of large host segments may fail intermittently. A3 over HCCS takes the FabricMem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. 950PR&950DT does not need it — its host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance — so it is not recommended on these products.
 
 **Q: What does `MC_STORE_USE_HUGEPAGE` do?**
 
@@ -705,7 +673,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    - This whole mechanism requires a Mooncake build with hugepage store support (upstream `v0.3.14` or later; `2MB` / `512MB` / `1GB` page sizes are all available there). Earlier upstream releases do not recognize `MC_STORE_USE_HUGEPAGE` at all: the variable is silently ignored, segments stay on 4KB pages, and the reserved pages go unused — the #21406-style registration instability returns.
    - The SSD offload staging buffer does **not** consume reserved huge pages under the `ascend` protocol this guide requires: `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is ignored for protocol-allocated buffers (the store logs a warning in `CreateStagingBufferAllocator`) and the staging buffer is allocated via `aclrtMallocHost`. Do not size the reservation for the staging buffer; that variable only matters for non-Ascend protocols (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
    - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
-   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
+   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes).
    - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
 
 3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
@@ -1355,38 +1323,6 @@ For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM
 
 ### Tuning
 
-#### Huge Page Cleanup and Setup
-
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
 #### Memcache UBS IO Memory Pool Tuning
 
 - `ubsio.mem.size_in_gb` upper limit formula:
@@ -1430,7 +1366,7 @@ dscli --version
 
 Expected output:
 
-- `Yuanrong Datasystem is ready`
+- `Yuanrong Datasystem is ready`.
 - Version number displayed by `dscli`.
 
 Use a matching SDK and Worker build that supports Worker-provided Ascend transfer settings, Coordinator, `DataPlacementPolicy` and multi-buffer transfers. If a compatible wheel is unavailable, build [Yuanrong Datasystem](https://atomgit.com/openeuler/yuanrong-datasystem) from source. The import check alone does not verify Worker compatibility.
@@ -1449,7 +1385,7 @@ dscli start -c \
 
 Expected output (the process ID varies):
 
-```text
+```output
 [  OK  ] Start coordinator service @ 192.168.1.10:31511 success, PID: <pid>
 ```
 
@@ -1468,7 +1404,7 @@ dscli start -a \
 
 Expected output:
 
-```text
+```output
 [  OK  ] Start coordinator service @ 127.0.0.1:31511 success, PID: <coordinator_pid>
 [  OK  ] Start worker service @ 127.0.0.1:31501 success, PID: <worker_pid>
 ```
@@ -1532,7 +1468,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 | `ascend_device_ids` | str | empty | For KV Pool | Comma-separated NPU IDs | Specify the logical NPU IDs used for KV cache transfers. |
 | `ascend_transfer_type` | str | ROCE | For KV Pool | ROCE / HccsBufferPool / HccsFabricMem | Set the transfer type on the Worker. Values are case-sensitive. |
 | `ascend_hccs_buffer_pool` | str | `0:0` | For HccsBufferPool | Empty, `0:0` or `<count>:<size>` | Empty and `0:0` mean no pool. `HccsBufferPool` requires two positive integers, e.g. `4:8`. Other modes ignore this option. |
-| `hixl_fabric_mem_enable_aicpu_unfold` | bool | true | No | true / false | Worker-provided AICPU setting for FabricMem. |
+| `hixl_fabric_mem_enable_aicpu_unfold` | bool | true | No | true / false | Worker-provided AI CPU setting for FabricMem. |
 
 </details>
 
@@ -1551,7 +1487,7 @@ Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM to keep client SDK logs (no
 
 Point `YR_CONFIG_PATH` to a trusted `yuanrong.json` file. Set `worker_addr` to the local Datasystem Worker address. For HCCS, we recommend setting `data_placement_policy` to `PREFERRED_META_OWNER` so reads and writes are routed by metadata owner.
 
-On **A3**, we recommend setting `enable_local_cache` to `false`, as shown below. If you use `ROCE` with DataSystem v0.10.1, omit this field instead: that SDK requires local caching for remote H2D reads. When the field is omitted, the backend uses the SDK default (`true` in v0.10.1).
+On **A3**, we recommend setting `enable_local_cache` to `false`, as shown below. If you use `ROCE` with Datasystem v0.10.1, omit this field instead: that SDK requires local caching for remote H2D reads. When the field is omitted, the backend uses the SDK default (`true` in v0.10.1).
 
 ```json
 {
@@ -1598,7 +1534,7 @@ dscli start -w \
   --ascend_hccs_buffer_pool "4:8"
 ```
 
-The SDK receives the transfer type, buffer pool specification and FabricMem AICPU setting from the Worker at registration. Do not duplicate them in the client environment. For `ROCE` or `HccsFabricMem`, set `--ascend_transfer_type` on the Worker and omit `--ascend_hccs_buffer_pool`. FabricMem requires `shared_memory_size_mb` to be a positive multiple of the Worker device count times 1024 MiB.
+The SDK receives the transfer type, buffer pool specification and FabricMem AI CPU setting from the Worker at registration. Do not duplicate them in the client environment. For `ROCE` or `HccsFabricMem`, set `--ascend_transfer_type` on the Worker and omit `--ascend_hccs_buffer_pool`. FabricMem requires `shared_memory_size_mb` to be a positive multiple of the Worker device count times 1024 MiB.
 
 - Make sure the NPU driver, firmware, and CANN toolkit required by Yuanrong Remote H2D are installed and visible to the worker process. In containers, mount the Ascend driver path, `npu-smi`, `hccn_tool`, `/etc/hccn.conf`, `/etc/ascend_install.info`, and the required `/dev/davinci*` devices.
 - Verify the NPU environment and, for RoCE, the network links:

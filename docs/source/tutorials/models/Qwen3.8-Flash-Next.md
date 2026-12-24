@@ -60,7 +60,7 @@ Select the image for your target hardware.
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a2
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -199,7 +199,7 @@ Verify that all host device and file paths exist before running Docker.
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a2
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export NAME=vllm-ascend-qwen38-pool
 
     docker run --rm \
@@ -691,7 +691,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     **Prefill:**
 
-    Intentional PD role asymmetry (`MooncakeConnectorV2` supports Prefill-only prefix caching): Prefill sets `--enable-prefix-caching` to cache shared prefixes locally, while Decode deliberately sets `--no-enable-prefix-caching` because it receives KV blocks directly from Prefill over Mooncake without maintaining a local prefix-cache hash table. For a 16k run without a shared prefix, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` and remove `--prefix-match-unit 128` on Prefill.
+    Keep `--enable-prefix-caching` on both Prefill and Decode. For a 16K benchmark without a shared prefix, use `--no-enable-prefix-caching` on both roles and remove `--prefix-match-unit 128` from Prefill.
 
     ```bash
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
@@ -769,7 +769,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
-        --no-enable-prefix-caching \
+        --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
@@ -829,7 +829,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
 
     Set `--block-size 1792` on both sides to use 1792 tokens per KV cache block. Both roles use `--kv-cache-dtype mxfp8` and exclude layer 48 from KV quantization with `--kv-cache-dtype-skip-layers 48`. To test Decode without NPUGraph EX, set `enable_npugraph_ex` to `false` on both Decode ranks and keep static kernels enabled.
 
-    Intentional PD role asymmetry (`MooncakeConnectorV2` supports Prefill-only prefix caching): Prefill sets `--enable-prefix-caching` to cache shared prefixes locally, while Decode deliberately sets `--no-enable-prefix-caching` because it receives KV blocks directly from Prefill over Mooncake without maintaining a local prefix-cache hash table. For uncached requests, replace `--enable-prefix-caching` with `--no-enable-prefix-caching` on both Prefill ranks.
+    Keep `--enable-prefix-caching` on all Prefill and Decode ranks. For a 16K benchmark without a shared prefix, use `--no-enable-prefix-caching` on all four ranks.
 
     First-time Decode startup with `enable_static_kernel=true` compiles static kernels and can take over two hours; keep `VLLM_ENGINE_READY_TIMEOUT_S=10800` and preserve `VLLM_CACHE_ROOT` to reuse cached kernels across restarts.
 
@@ -974,7 +974,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --max-num-seqs 128 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.90 \
-        --no-enable-prefix-caching \
+        --enable-prefix-caching \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --async-scheduling \
         --enable-expert-parallel \

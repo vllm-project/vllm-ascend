@@ -58,6 +58,19 @@ Select an image based on your machine type and start the Docker image on your no
 
 It is **recommended to use the latest release candidate (rc) version or the latest official version** of the `vllm-ascend` image to ensure the best compatibility and access to the latest features. As a minimum-version requirement, use `vllm-ascend:v0.17.0rc1` (or a later version) for `Qwen3.5-27B`, and `vllm-ascend:v0.18.0rc1` (or a later version) for `Qwen3.6-27B`. For `Qwen3.6-27B` on Atlas 800I A3, please use the matching `v0.18.0rc1-a3` (or a later `-a3`) image. For Atlas 300I Duo, use `vllm-ascend:v0.23.0rc1-310p` (or a later `-310p`) image.
 
+Before starting the container, inspect the NPU devices available on the host:
+
+```bash
+ls -l /dev/davinci*
+npu-smi info
+```
+
+The `ASCEND_VISIBLE_DEVICES` value selects the devices passed into the container and depends on the hardware type: `0-15` for an Atlas 800I A3 node (16 devices) and `0-7` for an Atlas 800I A2, Atlas 300I Duo, or 950DT Products node (8 devices). Adjust the range if your host exposes a different number of devices, and make sure the tensor-parallel size used later does not exceed the number of visible devices.
+
+The `-v /root/.cache:/root/.cache` mount maps the host model cache into the container, so weights downloaded or cached inside the container remain on the host after the container is removed. If the model weights are stored elsewhere, mount that directory instead.
+
+`--rm` removes the container when its main process exits, so container-local files and logs are lost. Omit `--rm` if you want to keep the container and resume it later with `docker start -ai vllm-ascend`. To leave an attached session without stopping the container, press Ctrl-P followed by Ctrl-Q, and re-enter a running container with `docker exec -it vllm-ascend bash`.
+
 === "Atlas 800I A3"
 
     Start the Docker image on each node.
@@ -171,7 +184,81 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
 
 === "Atlas 800I A3 / Atlas 800I A2"
 
-    The following examples are for Atlas 800I A3 / Atlas 800I A2. Quantized versions need `--quantization ascend`.
+    The following examples are for Atlas 800I A3 / Atlas 800I A2. Quantized versions need `--quantization ascend`; the BF16 versions omit it.
+
+    === "Qwen3.5-27B (BF16)"
+
+        Startup Command:
+
+        ```bash
+        #!/bin/sh
+        # MODEL_PATH can be a ModelScope model id (e.g., Qwen/Qwen3.5-27B) or a local directory path
+        export MODEL_PATH=Qwen/Qwen3.5-27B
+        export VLLM_USE_MODELSCOPE=True
+        export HCCL_BUFFSIZE=512
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        sysctl -w vm.swappiness=0
+        sysctl -w kernel.numa_balancing=0
+        sysctl kernel.sched_migration_cost_ns=50000
+
+        vllm serve $MODEL_PATH \
+            --host 0.0.0.0 \
+            --port 8000 \
+            --data-parallel-size 1 \
+            --tensor-parallel-size 2 \
+            --served-model-name qwen3.5 \
+            --max-num-seqs 32 \
+            --max-model-len 133120 \
+            --max-num-batched-tokens 16384 \
+            --trust-remote-code \
+            --allowed-local-media-path / \
+            --dtype bfloat16 \
+            --reasoning-parser qwen3 \
+            --mm-processor-cache-gb 0 \
+            --mm-encoder-tp-mode data \
+            --mm-processor-cache-type shm \
+            --gpu-memory-utilization 0.85 \
+            --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+            --compilation-config '{"cudagraph_capture_sizes": [1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+            --additional-config '{"enable_cpu_binding":true}'
+        ```
+
+    === "Qwen3.6-27B (BF16)"
+
+        Startup Command:
+
+        ```bash
+        #!/bin/sh
+        # MODEL_PATH can be a ModelScope model id (e.g., Qwen/Qwen3.6-27B) or a local directory path
+        export MODEL_PATH=Qwen/Qwen3.6-27B
+        export VLLM_USE_MODELSCOPE=True
+        export HCCL_BUFFSIZE=512
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        sysctl -w vm.swappiness=0
+        sysctl -w kernel.numa_balancing=0
+        sysctl kernel.sched_migration_cost_ns=50000
+
+        vllm serve $MODEL_PATH \
+            --host 0.0.0.0 \
+            --port 8000 \
+            --data-parallel-size 1 \
+            --tensor-parallel-size 2 \
+            --served-model-name qwen3.6 \
+            --max-num-seqs 32 \
+            --max-model-len 133120 \
+            --max-num-batched-tokens 16384 \
+            --trust-remote-code \
+            --allowed-local-media-path / \
+            --dtype bfloat16 \
+            --reasoning-parser qwen3 \
+            --mm-processor-cache-gb 0 \
+            --mm-encoder-tp-mode data \
+            --mm-processor-cache-type shm \
+            --gpu-memory-utilization 0.85 \
+            --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
+            --compilation-config '{"cudagraph_capture_sizes": [1,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,96,100,104,108,112,116,120,124,128],"cudagraph_mode": "FULL_DECODE_ONLY"}' \
+            --additional-config '{"enable_cpu_binding":true}'
+        ```
 
     === "Qwen3.5-27B-w8a8"
 
@@ -264,7 +351,7 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
         - Generally, if `--max-num-batched-tokens` is set to a larger value, the overall latency will be lower, but the pressure on HBM memory (activation value usage) will be greater.
     - `--gpu-memory-utilization` represents the proportion of HBM that vLLM will use for actual inference. Its essential function is to calculate the available kv_cache size. During the warm-up phase (referred to as profile run in vLLM), vLLM records the peak HBM memory usage during an inference process with an input size of `--max-num-batched-tokens`. The available kv_cache size is then calculated as: `--gpu-memory-utilization` * HBM size - peak HBM memory usage. Therefore, the larger the value of `--gpu-memory-utilization`, the more kv_cache can be used. However, since the HBM memory usage during the warm-up phase may differ from that during actual inference (e.g., due to uneven EP load), setting `--gpu-memory-utilization` too high may lead to OOM (Out of Memory) issues during actual inference. The default value is `0.9`.
     - Prefix caching is enabled by default, and the example above uses the default. Add `--no-enable-prefix-caching` to disable it if needed. For workloads with long shared prefixes, finer-grained hybrid prefix matching can be enabled with `--enable-prefix-caching --prefix-match-unit 16`. The match unit must divide every KV cache group's block size. A smaller unit can reuse more of a partial physical page, at the cost of additional hash metadata, copy-on-write operations, and an extra prefill split at the final matching boundary.
-    - `--quantization ascend` indicates that quantization is used. To disable quantization, remove this option.
+    - `--quantization ascend` indicates that quantization is used. To serve a non-quantized BF16 weight, remove this option, as in the BF16 examples above.
     - `--speculative-config` uses `qwen3_5_mtp` for both `Qwen3.5-27B` and `Qwen3.6-27B` because they share the same MTP head design.
     - `--compilation-config` contains configurations related to the aclgraph graph mode. The most significant configurations are `"cudagraph_mode"` and `"cudagraph_capture_sizes"`, which have the following meanings:
         - `"cudagraph_mode"`: represents the specific graph mode. Currently, `"PIECEWISE"` and `"FULL_DECODE_ONLY"` are supported. The graph mode is mainly used to reduce the cost of operator dispatch. Currently, `"FULL_DECODE_ONLY"` is recommended.
