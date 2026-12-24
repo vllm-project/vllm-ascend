@@ -796,6 +796,7 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(
         ),
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", False)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: is_moe)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: is_moe)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
@@ -820,6 +821,7 @@ def test_moe_draft_keeps_dp_sync_for_non_mc2_route(monkeypatch, layer_routes):
         finegrained_tp_config=FinegrainedTPConfig(),
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", False)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 128)
     monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
@@ -842,9 +844,54 @@ def recompute_dp_config(monkeypatch):
         finegrained_tp_config=FinegrainedTPConfig(),
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", False)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "get_potential_max_tokens", lambda: 8)
     return config, ascend.scheduler_config
+
+
+@pytest.mark.parametrize(
+    "device, requires_sync",
+    [
+        (AscendDeviceType.A2, True),
+        (AscendDeviceType.A3, True),
+        (AscendDeviceType.A5, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "megamoe, shared_fusion, producer",
+    [
+        (True, True, False),
+        (True, False, False),
+        (True, False, True),
+        (False, False, False),
+    ],
+)
+def test_megamoe_dp_sync(monkeypatch, recompute_dp_config, device, requires_sync, megamoe, shared_fusion, producer):
+    config, _ = recompute_dp_config
+    config.kv_transfer_config.is_kv_producer = producer
+    config.parallel_config = SimpleNamespace(
+        data_parallel_size=16, enable_expert_parallel=True, decode_context_parallel_size=1
+    )
+    config.speculative_config = SimpleNamespace(method="dspark", draft_model_config=SimpleNamespace())
+    utils.get_ascend_config().megamoe_shared_expert_fusion = shared_fusion
+    monkeypatch.setattr("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", megamoe)
+    monkeypatch.setattr(utils, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(utils, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
+    monkeypatch.setattr(ascend_forward_context, "select_draft_moe_comm_routes", lambda *_: (MoECommType.FUSED_MC2, {}))
+
+    # MC2 capacity selection and MRV2 draft voting must agree on DP synchronization.
+    expected_skip = not (requires_sync and megamoe)
+    assert utils.should_skip_allreduce_across_dp_group(config) is expected_skip
+    assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=True) is expected_skip
+    assert utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True) is expected_skip
+    assert utils.can_force_lockstep_draft_without_dp_sync(config) is expected_skip
+
+    # A dense drafter also observes the worker-wide MegaMoE guard.
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
+    assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=True) is expected_skip
 
 
 @pytest.mark.parametrize(
@@ -932,6 +979,7 @@ def test_projection_dp_sync_does_not_change_dense_drafter(monkeypatch, knob, dra
     config = SimpleNamespace(finegrained_tp_config=FinegrainedTPConfig(**{f"{knob}_tensor_parallel_size": 8}))
     config.get_mc2_comm_alg = lambda: "fullmesh"
     monkeypatch.setattr(utils, "get_ascend_config", lambda: config)
+    monkeypatch.setattr("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", False)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
     assert utils.should_skip_allreduce_across_dp_group(SimpleNamespace(), is_draft_model=draft) is draft
@@ -978,6 +1026,7 @@ def test_moe_draft_vote_skips_dp_sync_for_lockstep_consumer_mc2(
         finegrained_tp_config=FinegrainedTPConfig(),
     )
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", False)
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "embedding_tp_enable", lambda: False)
