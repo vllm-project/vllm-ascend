@@ -387,8 +387,9 @@ class HardwareProfile:
     # Measured decode token caps where small-M UB-resident Triton MoE kernels
     # beat native CANN ops on this hardware family (0 disables the fast path).
     # A5 beats aclnn init_routing (BF16/INT8/MXFP8) up to M=32 and unpermute up to
-    # M=16 (kept at 16/16 for decode & MTP batches); A2 beats aclnn init_routing
-    # up to M=8, while aclnn unpermute stays faster on A2.
+    # M=16 (kept at 16/16 for decode & MTP batches); other families (including A2,
+    # A3, A6, and compatibility devices) default to 0 until validated without
+    # regression.
     small_m_moe_init_routing_max_tokens: int = 0
     small_m_moe_unpermute_max_tokens: int = 0
 
@@ -477,7 +478,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
-            small_m_moe_init_routing_max_tokens=8,
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
             default_worker_cls=_DEFAULT_WORKER_CLS,

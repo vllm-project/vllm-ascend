@@ -2,10 +2,10 @@
 
 ## Overview
 
-`vllm_ascend/ops/triton/moe_small_m_routing.py` provides two zero-atomic, UB-resident Triton kernels for `EP == 1` (`TokenDispatcherWithAllGather`) small-batch MoE decode across Atlas A2 and Atlas A5:
+`vllm_ascend/ops/triton/moe_small_m_routing.py` provides two zero-atomic, UB-resident Triton kernels for `EP == 1` (`TokenDispatcherWithAllGather`) small-batch MoE decode, enabled by default on Atlas A5 (with direct-call kernel APIs also supported and tested on Atlas A2):
 
 - `small_m_moe_init_routing`: replaces `torch_npu.npu_moe_init_routing_v2` using a token-vectorized rank-and-scatter kernel that loads and quantizes each token once before scattering across its `top_k` expert destinations (excluding out-of-range/invalid expert IDs such as `-1` from rank counting and scattering while emitting `-1` in `expanded_row_idx`). Supports unquantized BF16/FP16 (`quant_mode == -1`), fused per-token symmetric dynamic INT8 quantization (`quant_mode == 1`, `hidden_size <= 2048`) matching chip-specific CANN rounding (`CAST_RINT` ties-to-even on Atlas A2; `scale = amax * (1.0f / 127.0f)`, FP32-to-FP16 `CAST_TRUNC`, and `CAST_ROUND` ties-away-from-zero on Atlas A5), and bit-exact fused OCP MXFP8 (`float8_e4m3fn` + `float8_e8m0fnu`, `quant_mode == 3`, `hidden_size % 64 == 0` on MXFP8-capable devices; shared E8M0 exponent derived from BF16-truncated group amax with carry threshold `0x3FE10000`).
-- `small_m_moe_token_unpermute`: replaces `torch_npu.npu_moe_token_unpermute` on Atlas A5 (`M <= 16`) with contiguous 2048-element hidden-row DMA, 64-bit index bounds checking, and FP32 accumulation. On Atlas A2 (`small_m_moe_unpermute_max_tokens = 0`, `BaseDeviceAdaptor`), `small_m_moe_init_routing` is further gated to provably in-range `EP == 1` routing (`expert_map is None`, `global_redundant_expert_num == 0`, `num_local_experts == num_experts`, excluding `mix_placement`, zero-expert model configs, and mismatched `topk_ids` width), so `TokenDispatcherWithAllGather.token_combine` calls `DeviceOperator.npu_moe_token_unpermute` directly with zero extra guard ops.
+- `small_m_moe_token_unpermute`: replaces `torch_npu.npu_moe_token_unpermute` on Atlas A5 (`M <= 16`) with contiguous 2048-element hidden-row DMA, 64-bit index bounds checking, and FP32 accumulation. On non-`FP8_OPTIMIZED` profiles (`BaseDeviceAdaptor`, e.g., Atlas A2 where both default caps are `0`), `can_use_small_m_moe_init_routing` additionally gates any enabled profile to provably in-range `EP == 1` routing (`expert_map is None`, `global_redundant_expert_num == 0`, `num_local_experts == num_experts`, excluding `mix_placement`, zero-expert model configs, and mismatched `topk_ids` width), so `TokenDispatcherWithAllGather.token_combine` calls `DeviceOperator.npu_moe_token_unpermute` directly with zero extra guard ops.
 
 ## Motivation
 
@@ -13,10 +13,10 @@ During small-batch MoE decode (e.g., Qwen4-35B-A3B `E=256, top_k=8, H=2048`), `a
 
 ## Hardware-Profile-Driven Asymmetric Caps & Guards
 
-Each kernel is gated independently by hardware-profile caps (`0` disables the fast path on unvalidated chips such as Atlas A3 / Atlas 300I DUO):
+Each kernel is gated independently by hardware-profile caps (`0` disables the fast path on Atlas A2, Atlas A3, Atlas A6, and Atlas 300I DUO):
 
 - **Atlas A5**: `small_m_moe_init_routing_max_tokens = 16`, `small_m_moe_unpermute_max_tokens = 16`.
-- **Atlas A2**: `small_m_moe_init_routing_max_tokens = 8`, `small_m_moe_unpermute_max_tokens = 0` (`aclnnMoeTokenUnpermute` is faster at `M >= 2` on A2).
+- **Atlas A2**: `small_m_moe_init_routing_max_tokens = 0`, `small_m_moe_unpermute_max_tokens = 0` (disabled by default to avoid `M=2` dispatch+combine regressions relative to native CANN ops; direct-call kernel APIs remain available and tested).
 
 ### `can_use_small_m_moe_init_routing` (dispatch)
 

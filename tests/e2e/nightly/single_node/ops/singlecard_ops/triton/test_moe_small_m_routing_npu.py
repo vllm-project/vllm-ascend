@@ -44,9 +44,10 @@ def _aclnn(x: torch.Tensor, ids: torch.Tensor, e: int, qm: int):
     return torch_npu.npu_moe_init_routing_v2(x, ids, active_expert_range=[0, e], quant_mode=qm, **kw)
 
 
-_NORMAL_VLLM_CONFIG = SimpleNamespace(
-    model_config=SimpleNamespace(hf_config=SimpleNamespace(zero_expert_num=0, zero_expert_type=None))
-)
+def _normal_vllm_config() -> SimpleNamespace:
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(zero_expert_num=0, zero_expert_type=None))
+    )
 
 
 def _dispatcher(e: int = 256, k: int = 8) -> TokenDispatcherWithAllGather:
@@ -82,6 +83,10 @@ def _g(seed: int) -> torch.Generator:
 
 def _forbid_native_dispatch(*_args: object, **_kwargs: object) -> None:
     raise AssertionError("Unexpected fallback to native npu_moe_init_routing")
+
+
+def _forbid_triton_dispatch(*_args: object, **_kwargs: object) -> None:
+    raise AssertionError("Unexpected small-M Triton dispatch on disabled profile")
 
 
 @_REQ_A2_A5
@@ -268,14 +273,17 @@ def test_small_m_moe_init_routing_quant_mode3_mxfp8_bit_exact(case: tuple[int, i
 @_REQ_A2_A5
 def test_small_m_moe_routing_npugraph_and_zero_serving_recompiles(monkeypatch: pytest.MonkeyPatch) -> None:
     dev, is_a5 = torch.device("npu:0"), get_ascend_device_type() == A5
-    monkeypatch.setattr(td_mod.DeviceOperator, "npu_moe_init_routing", _forbid_native_dispatch)
+    if is_a5:
+        monkeypatch.setattr(td_mod.DeviceOperator, "npu_moe_init_routing", _forbid_native_dispatch)
+    else:
+        monkeypatch.setattr(td_mod, "small_m_moe_init_routing", _forbid_triton_dispatch)
     e, k, h, max_m = 256, 8, 2048, (16 if is_a5 else 8)
     k0, k1 = routing_mod._small_m_moe_init_routing_kernel, routing_mod._small_m_moe_token_unpermute_kernel
     _clear_cache(k0)
     _clear_cache(k1)
     assert _kernel_cache_count(k0) == 0 and _kernel_cache_count(k1) == 0
     with monkeypatch.context() as mp:
-        mp.setattr(routing_mod, "get_current_vllm_config_or_none", lambda: _NORMAL_VLLM_CONFIG)
+        mp.setattr(routing_mod, "get_current_vllm_config_or_none", _normal_vllm_config)
         d = TokenDispatcherWithAllGather(num_experts=e, num_local_experts=e, top_k=k)
     ba = torch.randn((max_m + 2, h + 64), dtype=BF16, device=dev)
     bm = torch.randn((max_m + 2, h + 3), dtype=BF16, device=dev)
@@ -286,6 +294,8 @@ def test_small_m_moe_routing_npugraph_and_zero_serving_recompiles(monkeypatch: p
     def _step(x: torch.Tensor, ids: torch.Tensor, p: torch.Tensor) -> None:
         dispatch_out = _dispatch(d, x, ids, p)
         d.token_combine(dispatch_out.hidden_states, dispatch_out.combine_metadata)
+        if not is_a5:
+            small_m_moe_init_routing(x, ids, num_experts=e, quant_mode=-1)
         small_m_moe_init_routing(x, ids, num_experts=e, quant_mode=1)
         if is_a5:
             small_m_moe_init_routing(x, ids, num_experts=e, quant_mode=3)
@@ -312,6 +322,8 @@ def test_small_m_moe_routing_npugraph_and_zero_serving_recompiles(monkeypatch: p
     with torch.npu.graph(g):
         gd = _dispatch(d, xg, idsg, pg)
         go = d.token_combine(gd.hidden_states, gd.combine_metadata)
+        if not is_a5:
+            gr, gri, grc, _ = small_m_moe_init_routing(xg, idsg, num_experts=e, quant_mode=-1)
         gq, gqi, gqc, gqs = small_m_moe_init_routing(xg, idsg, num_experts=e, quant_mode=1)
         if is_a5:
             gmx, gmxi, gmxc, gmxs = small_m_moe_init_routing(xg, idsg, num_experts=e, quant_mode=3)
@@ -328,6 +340,8 @@ def test_small_m_moe_routing_npugraph_and_zero_serving_recompiles(monkeypatch: p
             rmx, rmxi, rmc, rms = _aclnn(xg, idsg, e, 3)
         torch.npu.synchronize()
         _eq((gd.group_list, rc.to(I64)), (gd.combine_metadata.expanded_row_idx, ri), (gd.hidden_states, rp), (go, ro))
+        if not is_a5:
+            _eq((grc, rc.to(I64)), (gri, ri), (gr, rp))
         _eq((gq, rq), (gqi, rqi), (gqc, rqc.to(I64)))
         assert gqs is not None and rqs is not None
         torch.testing.assert_close(gqs, rqs, atol=1e-7, rtol=1e-6)

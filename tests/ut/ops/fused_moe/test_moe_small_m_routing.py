@@ -9,7 +9,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -27,18 +27,21 @@ from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithAllGat
 from vllm_ascend.ops.triton import moe_small_m_routing as mod
 from vllm_ascend.quantization.quant_type import QuantType
 
-A2, A3, A5, D310P = AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5, AscendDeviceType._310P
+A2, A3, A5, A6 = AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5, AscendDeviceType.A6
+COMPAT_DEV = AscendDeviceType._310P
 BF16, FP16, FP32, FP64, I32, I64 = torch.bfloat16, torch.float16, torch.float32, torch.float64, torch.int32, torch.int64
 _MX = mod._FP8_E4M3FN_DTYPE is not None and mod._E8M0_DTYPE is not None
 _UNPERMUTE_OP = "vllm_ascend.device.device_op.torch_npu.npu_moe_token_unpermute"
-_RKW: dict[str, Any] = dict(
-    expert_map=None,
-    global_redundant_expert_num=0,
-    num_experts=256,
-    num_local_experts=256,
-    quant_mode=-1,
-    dynamic_scale=None,
-    has_lora_active=False,
+_RKW: MappingProxyType[str, Any] = MappingProxyType(
+    {
+        "expert_map": None,
+        "global_redundant_expert_num": 0,
+        "num_experts": 256,
+        "num_local_experts": 256,
+        "quant_mode": -1,
+        "dynamic_scale": None,
+        "has_lora_active": False,
+    }
 )
 
 
@@ -50,9 +53,10 @@ def _fake(shape: tuple[int, ...], dtype: torch.dtype = BF16, dev: int = 0) -> Ma
     return t
 
 
-_NORMAL_VLLM_CONFIG = SimpleNamespace(
-    model_config=SimpleNamespace(hf_config=SimpleNamespace(zero_expert_num=0, zero_expert_type=None))
-)
+def _normal_vllm_config() -> SimpleNamespace:
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(zero_expert_num=0, zero_expert_type=None))
+    )
 
 
 def _set_profile(mp: pytest.MonkeyPatch, chip: AscendDeviceType, inv: bool = False) -> None:
@@ -62,7 +66,7 @@ def _set_profile(mp: pytest.MonkeyPatch, chip: AscendDeviceType, inv: bool = Fal
     mp.setattr(mod.envs, "VLLM_BATCH_INVARIANT", inv)
     mp.setattr(mod, "get_current_hardware_profile", getter)
     mp.setattr(td_mod, "get_current_hardware_profile", getter)
-    mp.setattr(mod, "get_current_vllm_config_or_none", lambda: _NORMAL_VLLM_CONFIG)
+    mp.setattr(mod, "get_current_vllm_config_or_none", _normal_vllm_config)
 
 
 def _dispatcher(num_local_experts: int = 256, lora_context: Any = None) -> TokenDispatcherWithAllGather:
@@ -101,13 +105,15 @@ def _ref_unpermute(permuted_tokens: torch.Tensor, sorted_indices: torch.Tensor, 
         (A5, 16, 2048, {"num_local_experts": 128}, False, 0, False),
         (A5, 17, 2048, {}, False, 0, False),
         (A5, 4, 2048, {}, False, 1, False),
-        (A2, 16, 2048, {}, False, 0, False),
-        (A2, 8, 2048, {}, False, 0, True),
-        (A2, 8, 2048, {"quant_mode": 1}, False, 0, True),
+        (A5, 8, 2048, {}, True, 0, False),
+        (A2, 1, 2048, {}, False, 0, False),
+        (A2, 2, 2048, {}, False, 0, False),
+        (A2, 8, 2048, {}, False, 0, False),
+        (A2, 8, 2048, {"quant_mode": 1}, False, 0, False),
         (A2, 8, 2048, {"quant_mode": 3}, False, 0, False),
-        (A2, 8, 2048, {}, True, 0, False),
         (A3, 8, 2048, {}, False, 0, False),
-        (D310P, 8, 2048, {}, False, 0, False),
+        (A6, 8, 2048, {}, False, 0, False),
+        (COMPAT_DEV, 8, 2048, {}, False, 0, False),
     ],
 )
 def test_init_routing_guards(monkeypatch: pytest.MonkeyPatch, case: tuple[Any, ...]) -> None:
@@ -123,7 +129,8 @@ def test_init_routing_guards(monkeypatch: pytest.MonkeyPatch, case: tuple[Any, .
         (A5, 16, 0, BF16, True),
         (A2, 16, 0, BF16, False),
         (A3, 16, 0, BF16, False),
-        (D310P, 16, 0, BF16, False),
+        (A6, 16, 0, BF16, False),
+        (COMPAT_DEV, 16, 0, BF16, False),
         (A5, 17, 0, BF16, False),
         (A5, 4, 1, BF16, False),
         (A5, 4, 0, FP64, False),
@@ -208,13 +215,16 @@ def test_unpermute_validation_and_empty_inputs() -> None:
         (A5, 17, False, False, False, False, False),
         (A5, 8, True, False, False, False, False),
         (A5, 8, True, True, False, False, False),
-        (A2, 8, False, False, False, True, False),
-        (A2, 8, False, False, True, True, False),
+        (A2, 1, False, False, False, False, False),
+        (A2, 2, False, False, False, False, False),
+        (A2, 8, False, False, False, False, False),
+        (A2, 8, False, False, True, False, False),
         (A2, 9, False, False, False, False, False),
         (A2, 8, True, False, False, False, False),
         (A2, 8, True, True, False, False, False),
         (A2, 8, True, False, True, False, False),
         (A3, 1, False, False, False, False, False),
+        (A6, 1, False, False, False, False, False),
     ],
 )
 def test_allgather_dispatch_and_combine_guards(monkeypatch: pytest.MonkeyPatch, case: tuple[Any, ...]) -> None:
@@ -389,6 +399,10 @@ def test_cache_count_and_npu_device_context(monkeypatch: pytest.MonkeyPatch) -> 
 def test_a2_excludes_out_of_range_expert_id_producers(monkeypatch: pytest.MonkeyPatch, case: tuple[Any, ...]) -> None:
     chip, mix_placement, hf_cfg, topk_cols, exp_d = case
     _set_profile(monkeypatch, chip)
+    if chip == A2:
+        enabled_a2 = replace(get_hardware_profile(A2), small_m_moe_init_routing_max_tokens=8)
+        monkeypatch.setattr(mod, "get_current_hardware_profile", lambda: enabled_a2)
+        monkeypatch.setattr(td_mod, "get_current_hardware_profile", lambda: enabled_a2)
     monkeypatch.setattr(
         mod,
         "get_ascend_config",
@@ -437,6 +451,9 @@ def test_a2_zero_expert_flag_survives_eager_none_vllm_config(
     exp_triton_dispatch: bool,
 ) -> None:
     _set_profile(monkeypatch, A2)
+    enabled_a2 = replace(get_hardware_profile(A2), small_m_moe_init_routing_max_tokens=8)
+    monkeypatch.setattr(mod, "get_current_hardware_profile", lambda: enabled_a2)
+    monkeypatch.setattr(td_mod, "get_current_hardware_profile", lambda: enabled_a2)
     monkeypatch.setattr(
         mod,
         "get_ascend_config",
