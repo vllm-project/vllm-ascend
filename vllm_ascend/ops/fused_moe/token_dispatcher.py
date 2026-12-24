@@ -486,6 +486,26 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         # these values are no longer used, so they need to be set to None for memory release.
         return final_hidden_states
 
+    def pipelined_combine(
+        self,
+        hidden_states: torch.Tensor,
+        combine_metadata: MoEAllGatherCombineMetadata,
+        reduce_group: object,
+        splits: int,
+    ) -> torch.Tensor:
+        """Overlap chunked token unpermute with asynchronous reduce-scatter stripes."""
+        from vllm_ascend.ops.fused_moe.domain_exchange import pipelined_unpermute_reduce_scatter
+
+        group = getattr(reduce_group, "device_group", reduce_group)
+        return pipelined_unpermute_reduce_scatter(
+            hidden_states=hidden_states,
+            expanded_row_idx=combine_metadata.expanded_row_idx,
+            topk_weights=combine_metadata.topk_weights,
+            reduce_group=group,
+            splits=splits,
+            unpermute_fn=DeviceOperator.npu_moe_token_unpermute,
+        )
+
 
 class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]):
     """

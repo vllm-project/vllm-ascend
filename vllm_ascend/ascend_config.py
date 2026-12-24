@@ -734,6 +734,7 @@ class AscendConfig:
             "weight_nz_mode": 1,
             "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
+            "enable_ub_domain_moe": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
@@ -934,6 +935,8 @@ class AscendConfig:
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
     enable_shared_expert_dp: bool = False
+    # Opt-in 4-rank UB domain and cross-domain lane process groups for two-level EP MoE exchange.
+    enable_ub_domain_moe: bool = False
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
