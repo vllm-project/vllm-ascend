@@ -1248,11 +1248,16 @@ presets:
         name: glm53-flash-950dt
         shm_size: 1g
         volumes:
+          - /etc/hccn.conf:/etc/hccn.conf:ro
           - ${MODEL_PATH}:${MODEL_PATH}:ro
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
         passthrough_env: [MODEL_PATH, MEMCACHE_CONFIG_DIR]
-        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
-        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: |
+          test -f /etc/hccn.conf || { echo "Missing /etc/hccn.conf" >&2; exit 1; }
+          test -d "${MEMCACHE_CONFIG_DIR}"
         note: >-
           Run the worker containers on the two NPU hosts. Skip this container on the
           proxy-only host and run the proxy in a prepared Python environment.
@@ -1388,6 +1393,7 @@ guide_sections:
 
     The generated A2 and A3 Docker commands mount `/etc/hccn.conf` read-only.
     On A2 they also mount `/usr/local/Ascend/firmware` and `/usr/local/sbin` read-only.
+    On 950DT only the Memcache preset checks and mounts `/etc/hccn.conf` on both worker hosts.
     Check that these paths exist on each host before launch.
 
     For multi-host deployments, run `route -n` and `ifconfig -a` from `net-tools`

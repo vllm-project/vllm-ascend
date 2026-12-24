@@ -266,6 +266,7 @@ variants:
         docker_serve_command: vllm serve
         docker_shm_size: 500g
         docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
+        docker_pd_volumes: [/etc/hccl_rootinfo.json]
         install:
           pip: false
   fp8:
@@ -287,6 +288,7 @@ variants:
         docker_serve_command: vllm serve
         docker_shm_size: 500g
         docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
+        docker_pd_volumes: [/etc/hccl_rootinfo.json]
         install:
           pip: false
   bf16:
@@ -308,6 +310,7 @@ variants:
         docker_serve_command: vllm serve
         docker_shm_size: 500g
         docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
+        docker_pd_volumes: [/etc/hccl_rootinfo.json]
         install:
           pip: false
 
@@ -822,14 +825,14 @@ presets:
       Use NPUs 0-3 for Prefill (`TP2 x DP2`, HTTP ports `28088, 28089`) and
       NPUs 4-7 for Decode (`TP2 x DP2`, HTTP ports `28092, 28093`).
 
-      1. Start the 950DT container (`--shm-size=500g`, `/dev/ummu` and `/dev/uburma` mapped) and prepare Mooncake.
+      1. Check that `/etc/hccl_rootinfo.json`, `/etc/hixlep` and `/lib/route.conf` exist on the host. The generated 950DT W4A8C8-MXFP command mounts them, maps `/dev/ummu` and `/dev/uburma`, and sets `--shm-size=500g`. Start the container and prepare Mooncake.
       2. Initialize CANN, AscendNPU IR, and ATB in each serving shell, unset proxy variables, and prepend the Mooncake library path:
 
          ```bash
          export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
          ```
 
-         Both roles set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`. If per-rank device isolation causes HIXL automatic discovery to fail with `No endpoint edges generated`, prepare the host HIXL endpoint files, mount `/etc/hixlep`, and add `"ascend_local_comm_res_path":"/etc/hixlep"` to `kv_connector_extra_config` (or launch each DP rank separately with `/etc/hccl/prefill.json` and `/etc/hccl/decode.json` as shown in Section 5.2 of the tutorial).
+         Both roles set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`. If per-rank device isolation causes HIXL automatic discovery to fail with `No endpoint edges generated`, check the host endpoint files in `/etc/hixlep` and add `"ascend_local_comm_res_path":"/etc/hixlep"` to `kv_connector_extra_config` (or launch each DP rank separately with `/etc/hccl/prefill.json` and `/etc/hccl/decode.json` as shown in Section 5.2 of the tutorial).
 
       3. Start Prefill (ports `28088, 28089`) and Decode (ports `28092, 28093`) in separate shells, then verify all four endpoints list `qwen38-flash-next-a5`:
 
