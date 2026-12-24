@@ -121,7 +121,7 @@ presets:
       sequences with a 1048576-token context limit and a 4 GiB CPU offload budget.
     source:
       label: 950DT high-throughput PD deployment (four Prefill and eight Decode hosts)
-      href: https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2412-L3147
+      href: https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L2412-L3147
       key: kimi-k31-pro-a5-pp4-pcp8-dp64-ep64-local-tp8
     select:
       frontend: python
@@ -337,7 +337,7 @@ presets:
       attention and indexer caches with a 1048576-token context limit.
     source:
       label: Kimi K3.1 Pro A3 high-throughput PD (§5.4)
-      href: https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2412-L3147
+      href: https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L2412-L3147
       key: kimi-k31-pro-a3-8p8d-dp128
     select:
       frontend: python
@@ -539,7 +539,7 @@ presets:
     description: One PP4/PCP16 Prefill instance feeds one DP4/TP16/DCP16 Decode instance.
     source:
       label: Kimi K3.1 Pro A3 basic PD (§5.1)
-      href: https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L165-L960
+      href: https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L165-L960
       key: kimi-k31-pro-a3-4p4d-basic
     points:
       basic:
@@ -597,7 +597,7 @@ presets:
     label: W4A8 4P+4D · 1M long-context PD
     source:
       label: Kimi K3.1 Pro A3 1M long-context PD (§5.2)
-      href: https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L962-L1501
+      href: https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L962-L1501
       key: kimi-k31-pro-a3-4p4d-1m
     points:
       long_context:
@@ -616,7 +616,7 @@ presets:
       DCP8 / PP1. Both roles enable ReplaySSM.
     source:
       label: Kimi K3.1 Pro 950DT 1M long-context PD (§5.2)
-      href: https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L962-L1501
+      href: https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L962-L1501
       key: kimi-k31-pro-950dt-pp4-pcp8-1m
     select:
       frontend: python
@@ -797,7 +797,7 @@ presets:
     label: MXFP 4P+4D · Basic PD (140000 tokens)
     source:
       label: Kimi K3.1 Pro 950DT basic PD (§5.1)
-      href: https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L165-L960
+      href: https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L165-L960
       key: kimi-k31-pro-950dt-4p4d-basic
     points:
       basic:
@@ -830,8 +830,8 @@ presets:
     image: quay.io/ascend/vllm-ascend:v0.34.0-a3
     source: &kimi_pool_source
       label: Kimi K3.1 Pro §5.3 pooled PD
-      href: &kimi_pool_url https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L1503-L2410
-      revision: a5fb6d05775c0caa69c269f045cf6c809be612a1
+      href: &kimi_pool_url https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L1503-L2410
+      revision: f20ce55f0c17f54287ceec85bbf32a5bf4410a9a
     select: &kimi_pool_selection
       frontend: python
       pd_router: ascend
@@ -1158,8 +1158,8 @@ guide_sections:
   ascend: |
     ### Kimi K3.1 Pro on Ascend
 
-    Use the [platform-specific v0.34.0 image](https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L71-L155)
-    on every host. The [Ascend tutorial](https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L29-L61)
+    Use the [platform-specific v0.34.0 image](https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L71-L149)
+    on every host. The [Ascend tutorial](https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L29-L63)
     covers [A3 W4A8](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
     and [950DT W4A8 MXFP](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp).
     Use the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on both platforms.
@@ -1175,7 +1175,7 @@ guide_sections:
     use two Prefill instances (four hosts each) and one Decode instance
     (eight hosts, DP128). Reserve
     64 GiB per Decode host for CPU KV offload. The separate
-    [high-throughput 950DT preset](https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2412-L3147)
+    [high-throughput 950DT preset](https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L2412-L3147)
     uses one four-host Prefill instance and one eight-host Decode instance. Budget 32 GiB of CPU offload memory per Decode
     host in addition to process and OS memory. Both platforms use
     the tutorial's `--shm-size=1g`. Before starting Decode with CPU offload, check the
@@ -1185,7 +1185,7 @@ guide_sections:
 
     The high-throughput presets launch all local Decode ranks in one command
     per host. For the tutorial's separate process and engine ID per rank,
-    use the [Section 5.4 launcher](https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2969-L3147).
+    use the [Section 5.4 launcher](https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L2969-L3147).
     The generated commands use automatic engine IDs unless the preset
     assigns an ID to each Prefill instance.
 
@@ -1267,7 +1267,7 @@ guide_sections:
 
     Choose the dedicated 1M MemCache preset on A3 or 950DT. Prepare
     the MF libraries and source `runtime_env.sh` in each pool client shell
-    following [section 5.3](https://github.com/CuiZ2007/vllm-ascend/blob/a5fb6d05775c0caa69c269f045cf6c809be612a1/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L1503-L2410).
+    following [section 5.3](https://github.com/vllm-project/vllm-ascend/blob/f20ce55f0c17f54287ceec85bbf32a5bf4410a9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md?plain=1#L1503-L2410).
     Check [KV pool prerequisites](https://github.com/vllm-project/vllm-ascend/blob/releases/v0.34.0/docs/source/user_guide/feature_guide/kv_cache_pool_ascend_store.md)
     and either reuse a healthy pool or prepare fresh files.
 
