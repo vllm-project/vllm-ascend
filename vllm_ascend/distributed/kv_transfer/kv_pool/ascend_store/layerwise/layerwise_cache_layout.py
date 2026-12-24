@@ -197,12 +197,10 @@ class LayerwiseCacheConfig:
                 raise ValueError(f"{_NUM_SHARED_BUFFERS} must be at least 1")
 
         prefetch_value = extra_config.get(_PREFETCH_LAYERS) if extra_config else None
-        if prefetch_value is None:
-            num_prefetch_layers = min(num_shared_buffers or max(1, stage_num_layers), _DEFAULT_MAX_PREFETCH_LAYERS)
-        else:
-            num_prefetch_layers = _parse_int_config(prefetch_value, _PREFETCH_LAYERS)
-            if num_prefetch_layers < 1:
-                raise ValueError(f"{_PREFETCH_LAYERS} must be at least 1")
+        num_prefetch_layers = parse_layerwise_prefetch_layers(
+            prefetch_value,
+            default=min(num_shared_buffers or max(1, stage_num_layers), _DEFAULT_MAX_PREFETCH_LAYERS),
+        )
 
         independent_value = extra_config.get(_INDEPENDENT_LAYERS) if extra_config else None
         if independent_value is None:
@@ -252,6 +250,27 @@ def _parse_int_config(value: Any, name: str) -> int:
         return int(value)
     except (TypeError, ValueError) as err:
         raise TypeError(f"{name} must be an integer, got {value!r}") from err
+
+
+def parse_layerwise_prefetch_layers(value: Any, *, default: int) -> int:
+    """Resolve ``layerwise_prefetch_layers`` for both planes, stricter than ``int()``.
+
+    Strings must be ASCII digits, so a sign, underscores and non-ASCII digits
+    are refused. The resolved default is validated the same way.
+    """
+    if value is None:
+        value = default
+    if isinstance(value, bool):
+        raise TypeError(f"{_PREFETCH_LAYERS} must be a positive integer, got bool")
+    if isinstance(value, str):
+        if not re.fullmatch(r"[0-9]+", value.strip()):
+            raise ValueError(f"{_PREFETCH_LAYERS} must be a positive integer, got {value!r}")
+        value = int(value)
+    elif not isinstance(value, int):
+        raise TypeError(f"{_PREFETCH_LAYERS} must be a positive integer, got {value!r}")
+    if value < 1:
+        raise ValueError(f"{_PREFETCH_LAYERS} must be at least 1")
+    return value
 
 
 def get_layerwise_kv_cache_specs(

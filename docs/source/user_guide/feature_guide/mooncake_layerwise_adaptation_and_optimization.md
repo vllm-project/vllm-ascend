@@ -29,10 +29,10 @@ multiple cache groups, see [Mooncake Layerwise Hybrid Attention](mooncake_hybrid
 | --- | --- |
 | Software | Requires a Mooncake NPU client with session and range transfer APIs; use Mooncake 0.3.14 or later. Required interfaces are checked at startup. |
 | Deployment | Use the corresponding producer/consumer role on each P/D node. Decode pool reads and writes are controlled separately by `enable_lookup` and `save_decode_cache`. Lookup defaults to enabled on Prefill and disabled on Decode. |
-| Parallelism | Instances sharing layerwise objects must use matching TP, PP, PCP, and DCP sizes and the same PP layer partition. Models with `use_mla=True` support stacked PCP and DCP with matching KV interleave sizes. |
+| Parallelism | Instances sharing layerwise objects must use matching TP, PP, PCP, and DCP sizes and the same PP layer partition. PCP and DCP each work on their own. Stacking both needs `use_mla=true` and DCP spanning PCP or PCP x TP, and is rejected otherwise. A geometry that passes those checks still credits no external prefix cache hits on any model but DeepSeek V4.1, with nothing raised or logged, because the stacked key namespace is derived per process. Use `use_layerwise=false` if you need both. |
 | PP | Uneven layer partitions are supported, but each stage must own layers in every cache group. Empty stage-local cache groups are not supported. |
 | Cache layout | Readers and writers must agree on model weights, cache format, block sizes, and transfer mode. Use separate pool namespaces for incompatible configurations. |
-| Buffer reuse | Mooncake layerwise transfer does not enable cross-layer reuse of NPU cache buffers. |
+| Buffer reuse | Disabled unless `layerwise_num_shared_buffers` is set. Shared-buffer Prefill offload requires a model with a registered reuse policy; see the supported models in [Layerwise and Sparse KV Cache Offloading](layerwise_and_sparse_kv_cache_offloading.md). |
 | KVPP | Experimental for non-hybrid MLA/SFA models with `load_async=false`. See [KVPP](kvpp.md) for its support scope. |
 
 Hybrid models have additional cache-state and execution-mode requirements in the
@@ -124,8 +124,7 @@ for node startup, P/D transfer, and proxy configuration. Configure the
     "kv_connector_extra_config": {
         "lookup_rpc_port": "0",
         "backend": "mooncake",
-        "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "use_layerwise": true
     }
 }
 ```
@@ -140,8 +139,7 @@ for node startup, P/D transfer, and proxy configuration. Configure the
     "kv_connector_extra_config": {
         "lookup_rpc_port": "0",
         "backend": "mooncake",
-        "use_layerwise": true,
-        "layerwise_prefetch_layers": 2
+        "use_layerwise": true
     }
 }
 ```
@@ -222,7 +220,7 @@ When using `MultiConnector`, place them under the Store connector entry.
 | `backend` | string | `"mooncake"` | Selects the Mooncake Store backend. |
 | `use_layerwise` | bool | `false` | Set to `true` to enable layerwise save and load. |
 | `load_async` | bool | `false` | Keep `false` for layerwise loading. Future-layer prefetch is managed by the layerwise transfer pipeline. |
-| `layerwise_prefetch_layers` | int | `2` | Positive prefetch distance in layers. Larger values submit loads earlier. |
+| `layerwise_prefetch_layers` | int | `1`, or `min(layerwise_num_shared_buffers, 8)` with a reuse layout | Prefetch distance in layers; larger values submit loads earlier. A positive integer or a string of ASCII digits. See the [layerwise support matrix](kv_cache_pool_ascend_store.md#layerwise-support-matrix). |
 
 Mooncake layerwise range transfers submit all active keys and their complete
 segments in one call per cache group. Remove `layerwise_max_transfer_blocks`
@@ -234,7 +232,7 @@ For roles, placement, tenancy, and other pool options, see
 
 ## Tuning Suggestions
 
-- Start with the default prefetch distance of `2`. Increase it if layers wait
+- Start with the default prefetch distance of `1`. Increase it if layers wait
   for remote loads; reduce it if early transfers contend with other communication.
 - For large prefill batches, see the
   [Mooncake Store deployment guide](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
