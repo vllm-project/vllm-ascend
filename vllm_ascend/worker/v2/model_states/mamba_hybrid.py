@@ -440,7 +440,6 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         def build_metadata(**kwargs):
             if pcp_context is not None and (
                 not getattr(input_batch, "is_dummy", False)
-                or getattr(input_batch, "is_cpp_profile", False)
                 or pcp_context.global_batch is not input_batch
                 or (
                     pcp_manager is not None
