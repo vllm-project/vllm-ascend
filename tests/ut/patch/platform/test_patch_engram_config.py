@@ -65,7 +65,7 @@ def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
     from vllm.config import EngramConfig, VllmConfig
     from vllm.platforms import current_platform
 
-    from vllm_ascend.platform import _validate_engram_config
+    from vllm_ascend.models.config import _validate_engram_config
 
     config = engram_config
     config.parallel_config.data_parallel_size = dp
@@ -102,7 +102,7 @@ def test_native_engram_resolution_on_npu(engram_config, draft, shared, dp, pcp):
 def test_ascend_engram_limits(engram_config, section, field, value, error):
     from vllm.config import VllmConfig
 
-    from vllm_ascend.platform import _validate_engram_config
+    from vllm_ascend.models.config import _validate_engram_config
 
     setattr(getattr(engram_config, section), field, value)
     with pytest.raises(ValueError, match=error):
@@ -114,8 +114,9 @@ def test_ascend_engram_limits(engram_config, section, field, value, error):
 def test_engram_dcp_exception_is_producer_only(engram_config, role, monkeypatch):
     from vllm.config import KVTransferConfig
 
+    from vllm_ascend.feature_validation import _validate_target_dcp_config
+    from vllm_ascend.models.config import _validate_engram_config
     from vllm_ascend.models.deepseek_v41 import cache_config
-    from vllm_ascend.platform import _validate_engram_config, _validate_target_dcp_config
 
     validate_layout = Mock()
     monkeypatch.setattr(cache_config, "validate_producer_dcp_cache_layout", validate_layout)
@@ -168,7 +169,7 @@ def test_hy4_engram_resolution_preserves_requested_storage(engram_config, archit
     )
     from vllm.config import EngramConfig, VllmConfig
 
-    from vllm_ascend.platform import _validate_engram_config
+    from vllm_ascend.models.config import _validate_engram_config
 
     config = engram_config
     config.model_config.architecture = architecture
@@ -184,23 +185,23 @@ def test_hy4_engram_resolution_preserves_requested_storage(engram_config, archit
 def test_cross_node_hbm_engram_config(engram_config, monkeypatch):
     from vllm.config import EngramConfig, VllmConfig
 
-    from vllm_ascend import platform
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models import config as model_config
 
-    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(model_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
 
     engram_config.parallel_config.tensor_parallel_size = 1
     engram_config.parallel_config.data_parallel_size = 16
     engram_config.parallel_config.data_parallel_size_local = 8
     engram_config.engram_config = EngramConfig(cpu_offload=False, dp_shared_memory=False, embedding_across_dp=True)
     VllmConfig._resolve_and_verify_engram_config(engram_config)
-    platform._validate_engram_config(engram_config)
+    model_config._validate_engram_config(engram_config)
     assert engram_config.engram_config.embedding_across_dp
 
 
 def test_platform_leaves_non_engram_models_alone(engram_config):
-    from vllm_ascend.platform import _validate_engram_config
+    from vllm_ascend.models.config import _validate_engram_config
 
     engram_config.engram_config = None
     engram_config.model_config.architecture = "OtherModel"
@@ -212,7 +213,7 @@ def test_platform_leaves_non_engram_models_alone(engram_config):
 def test_qwen4_ple_resolution_and_validation_on_npu(engram_config, architecture):
     from vllm.config import EngramConfig, VllmConfig
 
-    from vllm_ascend.platform import _validate_engram_config
+    from vllm_ascend.models.config import _validate_engram_config
 
     config = engram_config
     config.model_config = SimpleNamespace(
@@ -231,7 +232,7 @@ def test_qwen4_ple_resolution_and_validation_on_npu(engram_config, architecture)
 def test_qwen4_moe_ple_limits(engram_config):
     from vllm.config import EngramConfig
 
-    from vllm_ascend.platform import _validate_engram_config
+    from vllm_ascend.models.config import _validate_engram_config
 
     config = engram_config
     config.model_config = SimpleNamespace(

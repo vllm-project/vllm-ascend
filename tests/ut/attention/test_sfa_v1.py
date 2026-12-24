@@ -693,8 +693,7 @@ class TestAscendSFAKPathFusion(TestBase):
         self.assertIs(first_slots, second_slots)
 
     @patch("vllm_ascend.attention.indexer.DeviceOperator.indexer_select_post_process")
-    @patch("vllm_ascend.attention.indexer.HAS_TRITON", True)
-    @patch("vllm_ascend.attention.indexer.rope_forward_triton_siso", side_effect=lambda x, *a, **k: x)
+    @patch("vllm_ascend.attention.indexer.apply_indexer_rope", side_effect=lambda x, *a, **k: x)
     def test_indexer_forward_reuses_wk_weights_proj(self, mock_rope, mock_devop):
         """forward_k + forward must run wk_weights_proj only once."""
         num_tokens, head_dim, weights_dim = 4, 128, 32
@@ -989,7 +988,10 @@ class TestAscendSFAMetadataBuilder(TestBase):
 
 @pytest.mark.parametrize("batch_invariant, expected_fused_tokens", [(False, [2]), (True, [2, 65536])])
 def test_sfa_q_projection_across_packed_token_limit(batch_invariant, expected_fused_tokens):
-    impl = SimpleNamespace(
+    class Projection(SimpleNamespace):
+        _absorb_query = AscendSFAImpl._absorb_query
+
+    impl = Projection(
         q_proj=lambda x: (x,),
         local_num_heads=2,
         qk_head_dim=4,

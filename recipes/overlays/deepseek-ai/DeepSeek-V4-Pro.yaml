@@ -49,7 +49,7 @@ hardware_notes:
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Pro.html
 
   ascend_910c:
-    title: "Verified topology is 2-node DP2×TP16"
+    title: "Verified co-located topology is 2-node DP2×TP16"
     body: |
       First-party verified 2026-10-28 on 2x Atlas 800 A3 with the v0.23.0rc1
       pre-release image: DP2xTP16 + MTP with a FULL_DECODE_ONLY compilation
@@ -84,20 +84,10 @@ strategy_hardware:
   multi_node_tep:
     npu: unsupported
   pd_cluster:
-    # npu: unsupported keeps the brand-level default off (the base lists
-    # pd_cluster, so absence would fail open); the specific ascend_910b key
-    # overrides it for the A2 preset lane.
+    # Select a preset for the hardware-specific router and transfer settings.
     npu: unsupported
-    # The A2 4P+4D lane is offered through the `ascend_pd_a2` preset below
-    # (tutorial §5.2 "A2 series" tab); the plain pools stay selectable on
-    # ascend_910b without a preset (schema caveat: the floor does not gate
-    # connector choice and `unsupported` would disable the preset too), so
-    # the notes direct users to the preset.
-    # ascend_910c PD stays with the tutorial for now: the external-DP PCP
-    # preset shape renders, but the vLLM v0.32.0 supervisor in the pinned
-    # image splits devices by TP x PP only, so a multi-port PCP pool cannot
-    # actually start (fixed upstream in 0.34.0) — see the PD note.
     ascend_910b: supported
+    ascend_910c: supported
   # Validated topology is a co-located multi-node pool, not prefill/decode
   # disaggregation: all four nodes form one DP group with one local DP rank
   # each, so this declares the cross-node DEP combination.
@@ -106,11 +96,11 @@ strategy_hardware:
     ascend_910b: supported
 
 strategy_min_gpus:
-  # On ascend_910c the verified deployment needs two 16-NPU nodes; single-node
-  # strategies cannot clear this floor and drop out on that hardware. The
-  # A2 PD lane (ascend_910b) needs four nodes per pool.
+  # A3 uses two 16-device hosts for co-located serving or two per PD pool.
+  # A2 PD needs four hosts per pool.
   ascend_910c:
     multi_node_tp_dp: 32
+    pd_cluster: 64
   ascend_910b:
     pd_cluster: 64
 
@@ -325,6 +315,46 @@ variants:
         install:
           pip: false
     description: "ModelSlim W4A8+MTP (weights on ModelScope: Eco-Tech/DeepSeek-V4-Pro-w4a8-mtp) — 2x Atlas 800 A3 multi-node DP2xTP16 + MTP (first-party verified 2026-10-28 on the v0.23.0rc1 pre-release from this line, 390 tok/s; pinned to the v0.23.0.post1 stable tag; also fits 2x A3 128G / 4x A2 per the upstream tutorial). Node orchestration args (--data-parallel-address / --data-parallel-rpc-port / --data-parallel-start-rank) are per-node; see the companion Ascend recipe."
+
+  ascend_w4a8_0813_a3:
+    hub: modelscope
+    model_id: Eco-Tech/DeepSeek-V4-Pro-0813-w4a8
+    label: W4A8 0813 (Ascend A3 PD)
+    precision: int4
+    vram_minimum_gb: 1045
+    supported_hardware:
+      - ascend_910c
+    supported_frontends:
+      - python
+    supported_features:
+      - tool_calling
+      - reasoning
+    min_vllm_version: 0.34.0
+    hardware_overrides:
+      ascend_910c:
+        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_serve_command: vllm serve
+        docker_shm_size: 512g
+        install:
+          pip: false
+    extra_args:
+      - --quantization
+      - ascend
+      - --max-model-len
+      - '150000'
+      - --block-size
+      - '32'
+      - --no-disable-hybrid-kv-cache-manager
+      - --attention_config.indexer_kv_dtype
+      - int8
+      - --trust-remote-code
+      - --seed
+      - '1024'
+      - --model-loader-extra-config
+      - '{"enable_multithread_load":true,"num_threads":128}'
+      - --speculative-config
+      - '{"method":"dspark","num_speculative_tokens":5}'
+      - --enable-chunked-prefill
 
 presets:
   ascend_a2_w4a8_multinode_dep:
@@ -628,8 +658,119 @@ presets:
                 dp_size: '{decode_dp_size}'
                 tp_size: 8
 
+  ascend_a3_pd:
+    label: A3 W4A8 0813 PD
+    hardware: ascend_910c
+    strategy: pd_cluster
+    variants:
+      - ascend_w4a8_0813_a3
+    default: false
+    description: Two A3 Prefill nodes (DP1/TP2/PCP8/PP2) and two A3 Decode nodes (DP16/TP2).
+    source:
+      label: DeepSeek-V4-Pro §5.2 (A3 series)
+      href: https://github.com/vllm-project/vllm-ascend/blob/045f9af07bb078760506cf026f9f49286df5cbea/docs/source/tutorials/models/DeepSeek-V4-Pro.md#L884-L1079
+    image:
+      vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      kv_offload: 'off'
+    runbook: |
+      Stage Eco-Tech/DeepSeek-V4-Pro-0813-w4a8 from ModelScope on all four
+      hosts. Use the same checkpoint path in each container and set NODE_IP
+      and IFACE_NAME to the local service IP and interface on each host.
+
+      Start both pools in parallel. Prefill rank 0 serves HTTP and rank 1
+      joins it as a headless worker. Both use KV port 30000 on their own
+      hosts. Decode uses 30100. The builder launches eight Decode ranks per
+      host with external load balancing in place of the tutorial launcher.
+
+      Use the generated model ID in requests. This preset has been checked
+      for command generation only. Four-node inference is unverified.
+    env:
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      HCCL_OP_EXPANSION_MODE: AIV
+      HCCL_CONNECT_TIMEOUT: '1200'
+      HCCL_EXEC_TIMEOUT: '3600'
+      VLLM_RPC_TIMEOUT: '3600000'
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      HCCL_IF_IP: $NODE_IP
+      VLLM_HOST_IP: $NODE_IP
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+    roles:
+      prefill:
+        nodes: 2
+        parallelism: tep
+        tp: 2
+        pp: 2
+        pcp: 8
+        env:
+          HCCL_BUFFSIZE: '1024'
+          VLLM_PP_LAYER_PARTITION: 32,29
+        args:
+          - --max-num-batched-tokens
+          - '4096'
+          - --max-num-seqs
+          - '16'
+          - --gpu-memory-utilization
+          - '0.92'
+          - --enable-prefix-caching
+          - --enforce-eager
+          - --master-port
+          - '12321'
+        json_args:
+          --speculative-config:
+            enforce_eager: true
+          --additional-config:
+            enable_cpu_binding: true
+            enable_flashcomm1: true
+            enable_fused_mc2: 1
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV2
+            kv_port: 30000
+      decode:
+        nodes: 2
+        parallelism: dep
+        tp: 2
+        pp: 1
+        data_parallel_lb: external
+        env:
+          HCCL_BUFFSIZE: '1800'
+        args:
+          - --max-num-batched-tokens
+          - '180'
+          - --max-num-seqs
+          - '30'
+          - --gpu-memory-utilization
+          - '0.95'
+          - --async-scheduling
+          - --no-enable-prefix-caching
+        json_args:
+          --compilation-config:
+            cudagraph_mode: FULL_DECODE_ONLY
+          --additional-config:
+            ascend_compilation_config:
+              enable_npugraph_ex: true
+              enable_static_kernel: false
+            enable_cpu_binding: true
+            multistream_overlap_shared_expert: true
+            scheduler_config:
+              recompute_scheduler_enable: true
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV2
+            kv_port: 30100
+    remove_args:
+      - --kv-cache-dtype
+      - --enable-sleep-mode
+      - --max-cudagraph-capture-size
+      - --data-parallel-hybrid-lb
+
 notes:
-  - title: "Ascend 910C: use the W4A8-MTP (ASCEND) variant"
+  - title: "Ascend 910C: use W4A8-MTP for co-located serving"
     when: { hardware: [ascend_910c] }
     body: |
       The `default` / `fp8` / `dspark` checkpoints are NVIDIA FP8/FP4 builds
@@ -658,15 +799,10 @@ notes:
       `pd_cluster` pool renders the base recipe's generic topology, which
       is not the validated Ascend route.
 
-      On Atlas 800 A3 (`ascend_910c`), follow the tutorial's §5.2
-      "A3 series" commands for now (2P+2D, one PP2 engine with PCP8 over
-      two nodes, Mooncake). A preset for this lane was prepared and
-      renders through the official builder (external-DP Prefill ranks
-      with `--prefill-context-parallel-size 8`, recipes PR #1276), but it
-      is **held back**: the vLLM v0.32.0 supervisor in the pinned image
-      splits devices by TP x PP only and cannot start a multi-port PCP
-      pool (fixed upstream in vLLM 0.34.0). The preset will be restored
-      once a 0.34.0-based image is available.
+      On Atlas 800I A3, select **A3 W4A8 0813 PD** for the two-node
+      Prefill engine and two Decode nodes in §5.2. Only the Prefill
+      master serves HTTP. The worker joins the same engine with
+      `--headless` and uses the same Mooncake port on its own host.
 
       The tutorial also documents a 950DT PD lane (outside this overlay's
       hardware scope) and §5.3 KV-cache-pool variants.

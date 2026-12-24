@@ -322,7 +322,7 @@ def test_mla_nz_management_respects_hardware_profile(device_type, enable_mlapo, 
     impl.q_proj = SimpleNamespace()
     mark_fused_preprocess_weights(impl)
     expected_managed = (
-        device_type == AscendDeviceType.A5
+        device_type in (AscendDeviceType.A5, AscendDeviceType.A6)
         and scheme_type is AscendW8A8MXFP8DynamicLinearMethod
         and (enable_mlapo or fa_quant_layer)
     )
@@ -1012,6 +1012,8 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
         self.mock_vllm_config.parallel_config.decode_context_parallel_size = 1
         self.mock_vllm_config.speculative_config = None
+        static_forward_context = self.mock_vllm_config.compilation_config.static_forward_context
+        static_forward_context.__getitem__.return_value.impl.rope_metadata_source = None
         self.mock_device = torch.device("cpu")
         # Avoid real ModelConfig: it inspects architectures via a subprocess
         # that requires NPU tooling on CPU CI.
@@ -1647,7 +1649,7 @@ class TestAscendMLAImpl(TestBase):
             fa_quant.return_value = False
             self.assertFalse(self._rebuild_impl().use_quant_flashmla)
 
-    def _rebuild_impl(self):
+    def _rebuild_impl(self, *, use_mla_rope=True):
         """Rebuild the impl from ``setUp`` so tests can tweak projection kwargs."""
         return AscendMLAImpl(
             num_heads=self.impl.num_heads,
@@ -1676,7 +1678,7 @@ class TestAscendMLAImpl(TestBase):
             kv_a_layernorm=self.impl.kv_a_layernorm,
             rotary_emb=self.impl.rotary_emb,
             g_proj=None,
-            use_mla_rope=True,
+            use_mla_rope=use_mla_rope,
         )
 
     @patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=True)

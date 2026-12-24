@@ -86,7 +86,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "tools/**",
         "!tools/tests/**",
         "CMakeLists.txt",
-        ".github/workflows/scripts/test_selector.py",
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
@@ -110,7 +109,6 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         "!**/*.md",
         "!vllm_ascend/patch/__init__.py",
         "!tools/collect_contributors.py",
-        ".github/workflows/scripts/test_selector.py",
     ),
     "ci_pipeline_logic": (
         ".github/workflows/pr_test.yaml",
@@ -276,8 +274,26 @@ def evaluate_path_filters(changed_files: list[str]) -> dict[str, bool]:
     return results
 
 
+def _is_ascii_digits(part: str) -> bool:
+    """Match [0-9]+ with ASCII digits only (str.isdigit accepts Unicode digits)."""
+    return bool(part) and all(c in "0123456789" for c in part)
+
+
+def _is_patch_with_optional_rc(part: str) -> bool:
+    """Match [0-9]+ optionally followed by a PEP 440 rcN pre-release (0, 0rc0)."""
+    if _is_ascii_digits(part):
+        return True
+    base, sep, rc = part.partition("rc")
+    return bool(sep) and _is_ascii_digits(base) and _is_ascii_digits(rc)
+
+
 def is_valid_release_tag(value: str) -> bool:
-    """Match ^v[0-9]+\\.[0-9]+\\.[0-9]+([.-].*)?$ without third-party regex."""
+    r"""Accept the same grammar as ``resolve_vllm_refs.TAG_PATTERN``, stdlib only.
+
+    Matches ^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$ without importing the
+    third-party ``regex`` module: prepare and the ci-gate evaluator run on a
+    bare runner that only guarantees the standard library.
+    """
     if not value.startswith("v"):
         return False
     rest = value[1:]
@@ -289,7 +305,7 @@ def is_valid_release_tag(value: str) -> bool:
     parts = rest[:sep_idx].split(".")
     if len(parts) < 3:
         return False
-    return all(part.isdigit() for part in parts[:3])
+    return _is_ascii_digits(parts[0]) and _is_ascii_digits(parts[1]) and _is_patch_with_optional_rc(parts[2])
 
 
 def is_valid_commit_sha(value: str) -> bool:
@@ -297,7 +313,8 @@ def is_valid_commit_sha(value: str) -> bool:
     return 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value)
 
 
-LINT_IMAGE_REPO = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
+LINT_IMAGE_REGISTRY = os.environ.get("CI_IMAGE_REGISTRY", "swr.ap-southeast-1.myhuaweicloud.com")
+LINT_IMAGE_REPO = f"{LINT_IMAGE_REGISTRY}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
 
 
 def resolve_lint_image(base_ref: str) -> str:

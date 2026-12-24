@@ -44,11 +44,7 @@ from vllm_ascend.core.kv_cache_compat import (
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import (
-    AscendSFAIndexerCacheSpec,
-    AscendSlidingWindowMLASpec,
-    register_ascend_kv_cache_specs,
-)
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
@@ -65,7 +61,6 @@ from vllm_ascend.utils import vllm_version_is
 @pytest.fixture(autouse=True)
 def registered_specs():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
 
 
 def make_runtime():

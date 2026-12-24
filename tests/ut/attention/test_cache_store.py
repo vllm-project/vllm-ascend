@@ -62,7 +62,11 @@ def test_platform_dispatch_keeps_destination_storage(monkeypatch, family, dtype,
         and dtype != torch.float64
         and layout not in ("column_gap", "block_gap")
     )
-    expected_pa = family == AscendDeviceType.A5 and dtype != torch.float64 and layout in ("contiguous", "offset")
+    expected_pa = (
+        family in (AscendDeviceType.A5, AscendDeviceType.A6)
+        and dtype != torch.float64
+        and layout in ("contiguous", "offset")
+    )
     if layout == "block_gap":
         with pytest.raises(RuntimeError, match="view size is not compatible"):
             device_op.get_device_adaptor().scatter_cache(cache.view(-1, key.shape[-1]), slots.view(-1, 1), key)
@@ -198,7 +202,7 @@ def test_fp8_cache_dispatch_preserves_bytes(monkeypatch, family, dtype, layout):
 
     assert device_op.get_device_adaptor().scatter_cache(cache.view(-1, key.shape[-1]), slots.view(-1, 1), key) is None
 
-    expected_pa = family == AscendDeviceType.A5 and layout != "row_gap"
+    expected_pa = family in (AscendDeviceType.A5, AscendDeviceType.A6) and layout != "row_gap"
     sk.assert_not_called()
     assert scatter.call_count == int(not expected_pa)
     assert pa.call_count == int(expected_pa)

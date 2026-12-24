@@ -39,6 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     validate_standalone_memcache_worker_config,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import is_capacity_only
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -228,7 +229,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 pool_backend_class = get_backend_class(self.backend_name)
                 if pool_backend_class is None:
                     raise ValueError(f"unknown pool backend {self.backend_name!r}")
-                if role == KVConnectorRole.WORKER:
+                # Only MemCache needs the worker's runtime topology and local protocol.
+                if self.backend_name != "memcache" or role == KVConnectorRole.WORKER:
                     pool_backend_class.validate_hisparse_colocated_config()
             except (ValueError, OSError, NotImplementedError) as error:
                 incompatibilities.append(str(error))
@@ -258,9 +260,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # align pre-copy is deferred behind this connector's layerwise loads.
         self._mamba_state: Any = None
         self._loaded_layer: int | None = None
-        self.requires_mamba_state_copy_after_layer_load = self.use_layerwise
+        capacity_only = is_capacity_only(vllm_config)
+        self.requires_mamba_state_copy_after_layer_load = not capacity_only and self.use_layerwise
         # Opt in only for synchronous bulk loads, not background retrieval.
-        self.requires_mamba_state_copy_after_load = not self.use_layerwise and not extra_config.get("load_async", False)
+        self.requires_mamba_state_copy_after_load = (
+            not capacity_only and not self.use_layerwise and not extra_config.get("load_async", False)
+        )
 
         self.connector_scheduler: BaseKVPoolScheduler | None = None
         self.connector_worker: BaseKVPoolWorker | None = None

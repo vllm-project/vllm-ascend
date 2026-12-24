@@ -294,12 +294,31 @@ def test_hisparse_store_rejects_extra_connectors_even_with_both_role(name):
     initialize_children.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("role", "configured_nodes", "actual_nodes"),
+    [(KVConnectorRole.SCHEDULER, 2, 1), (KVConnectorRole.WORKER, 1, 2)],
+    ids=["configured-multi-node", "runtime-multi-node"],
+)
+def test_hisparse_mooncake_store_requires_single_node(role, configured_nodes, actual_nodes):
+    config = _hisparse_store_multi_config(nnodes=configured_nodes)
+    with (
+        patch.object(MultiConnector, "__init__") as initialize_children,
+        patch("vllm.distributed.parallel_state.get_node_count", return_value=actual_nodes) as count_nodes,
+        pytest.raises(ValueError, match="requires single-node colocated Prefill and Decode, got 2 nodes"),
+    ):
+        AscendMultiConnector(config, role, None)
+    initialize_children.assert_not_called()
+    assert count_nodes.call_count == int(role == KVConnectorRole.WORKER)
+
+
 @pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
 @pytest.mark.parametrize(("with_hisparse", "nnodes"), [(True, 1), (True, 2), (False, 2)])
 def test_hisparse_store_validation_preserves_supported_topologies(role, with_hisparse, nnodes):
     config = _hisparse_store_multi_config(with_hisparse=with_hisparse, nnodes=nnodes)
-    if not with_hisparse:
-        transfer = config.kv_transfer_config
+    transfer = config.kv_transfer_config
+    if with_hisparse:
+        transfer.kv_connector_extra_config["connectors"][1]["kv_connector_extra_config"] = {"backend": "memcache"}
+    else:
         transfer.kv_role = "kv_producer"
         transfer.kv_connector_extra_config["connectors"][0]["kv_role"] = "kv_producer"
     children = [object(), object()] if with_hisparse else []
