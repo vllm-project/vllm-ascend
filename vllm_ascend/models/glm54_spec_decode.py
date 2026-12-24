@@ -175,10 +175,6 @@ def validate_ascend_draft(vllm_config, layout):
     spec = vllm_config.speculative_config
     if spec is None or getattr(spec, "method", None) == "mtp":
         return
-    from vllm_ascend.models.glm54_quarot import is_glm54_quarot, rotation_path
-
-    if is_glm54_quarot(vllm_config):
-        rotation_path(vllm_config)
     if getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "int8":
         if getattr(spec, "kv_cache_dtype", None) not in ("auto", "bfloat16"):
             raise ValueError("GLM-5.4 C8 requires independent draft kv_cache_dtype=auto or bfloat16")

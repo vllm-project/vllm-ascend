@@ -21,8 +21,6 @@ speculator=vllm_ascend/worker/v2/spec_decode/dflash2/speculator.py
 echo "ddd0f4e189d85e80c3b8131c7fdc9213c5922ccbf93c5343b6a8e0bdbf9fa852  $speculator" | sha256sum -c -
 test ! -e vllm_ascend/models/glm54_spec_decode.py
 cp "/pr/$speculator" "$speculator"
-test ! -e vllm_ascend/models/glm54_quarot.py
-cp /pr/vllm_ascend/models/glm54_quarot.py vllm_ascend/models/
 cp /pr/vllm_ascend/models/glm54_spec_decode.py vllm_ascend/models/
 git apply /pr/examples/glm54_spec_decode/target.patch
 ```
@@ -103,18 +101,13 @@ format and workload. Compare results only under matched conditions.
 ## Eco-Tech GLM-5.4 W8A8C8
 
 Use a complete [ModelSlim export](https://modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8c8)
-with both `optional/quarot.safetensors` (global_rotation) and `rot.safetensors`
-(rot.weight). These files are not interchangeable. The [GLM-5.4 exporter](https://gitcode.com/kexin_zheng/MindStudio-ModelSlim_zkxdev/blob/5c9cfb035ce49d63436c664765cdee79507aeff4/msmodelslim/model/glm_5_4/model_adapter.py#L598)
-saves `M = R.T @ diag(gamma) @ R` using the original final RMSNorm scales.
-The [fusion and rotation map](https://gitcode.com/kexin_zheng/MindStudio-ModelSlim_zkxdev/blob/5c9cfb035ce49d63436c664765cdee79507aeff4/msmodelslim/model/glm_5_4/quarot.py)
-folds these scales into the target output head.
-
-For the exported scaled Hadamard matrix, `R @ R.T = s² I`. Apply the inverse
-transpose `R / s²` to each context projection block on the right. A borrowed
-embedding uses its transpose. A borrowed LM head additionally needs the inverse
-RMSNorm scale. Estimate `s² gamma` from the row factors of `R @ M` against
-`R`. BF16 rounding limits recovery accuracy. A draft with its own head keeps it.
-This applies to DFlash2, dense Qwen3 DSpark and GLM MLA DSpark context projections.
+with the global rotation declared in `quant_model_description.json`.
+DFlash2 and Qwen3 DSpark pass `fc` to the shared `align_draft_weights` hook.
+GLM MLA DSpark passes `context_proj`. As for GLM-5.3, the hook rotates the
+projection blocks and applies the transpose of the same global rotation to
+borrowed embedding and LM head shards. Draft-owned layers stay unchanged.
+This leaves the exported RMSNorm scale in the borrowed head. Validate acceptance
+with the intended draft before deployment.
 
 On an NPU configuration supporting INT8 MLA and indexer caches, add
 `--w8a8c8` to either offline comparison. This selects Ascend quantization,
@@ -131,7 +124,7 @@ python /pr/examples/offline_glm54_spec_decode.py --w8a8c8 --tp 16 \
 For the optional CPU weight check, set `GLM54_QUAROT_TARGET` and
 `GLM54_DFLASH2_DRAFT` to the two model directories and run
 `python -m pytest -q --noconftest tests/ut/models/test_glm54_quarot.py -s`.
-This tests the two matrices and all five Inferact FC blocks with synthetic
+This tests the shared rotation on all five Inferact FC blocks with synthetic
 feature rows. It does not load the full target or measure token acceptance.
 
 ## Core compatibility
