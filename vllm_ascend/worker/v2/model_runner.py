@@ -868,16 +868,20 @@ class NPUModelRunner(GPUModelRunner):
                         )
                     else:
                         dummy_buffers.dummy_batch_shape = None
-                output = super().execute_model(
-                    scheduler_output,
-                    intermediate_tensors=intermediate_tensors,
-                    dummy_run=dummy_run,
-                    skip_attn_for_dummy_run=skip_attn_for_dummy_run,
-                    is_profile=is_profile,
-                    context_len=context_len,
-                    valid_dummy_state_slots=valid_dummy_state_slots,
-                    **profile_kwargs,
-                )
+                # vLLM bench forward captures its graph inside execute_model and
+                # calls graph_capture(), whose communicator check expects the
+                # CUDA class symbol.
+                with communicator_switch():
+                    output = super().execute_model(
+                        scheduler_output,
+                        intermediate_tensors=intermediate_tensors,
+                        dummy_run=dummy_run,
+                        skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                        is_profile=is_profile,
+                        context_len=context_len,
+                        valid_dummy_state_slots=valid_dummy_state_slots,
+                        **profile_kwargs,
+                    )
                 forward_failed = False
             finally:
                 if dummy_buffers is not None:

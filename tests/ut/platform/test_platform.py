@@ -1270,6 +1270,9 @@ class TestNPUPlatform(TestBase):
         self.platform = NPUPlatform()
         self.platform.supported_quantization[:] = ["ascend", "compressed-tensors"]
 
+    def test_graph_capture_event_timing_disabled(self):
+        assert NPUPlatform.supports_graph_capture_events() is False
+
     def test_v41_producer_dcp_snapshots_after_quantization_detection(self):
         from vllm_ascend.models.deepseek_v41 import cache_config
 

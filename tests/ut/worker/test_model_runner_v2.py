@@ -640,6 +640,35 @@ def test_execute_model_skips_dp_coordination_when_safe():
     mock_execute_model.assert_called_once()
 
 
+def test_execute_model_switches_communicator_around_parent(stub_dp_skip_gate):
+    runner = _make_runner(need_timing=False)
+    scheduler_output = SimpleNamespace(
+        disable_profiling_timing=True, total_num_scheduled_tokens=0, num_scheduled_tokens={}
+    )
+    events = []
+
+    @contextmanager
+    def switch():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def execute(self, *args, **kwargs):
+        events.append("execute")
+        return None
+
+    with (
+        patch.object(GPUModelRunner, "execute_model", Mock(side_effect=execute)) as mock_execute_model,
+        patch("vllm_ascend.worker.v2.model_runner.communicator_switch", switch),
+    ):
+        runner.execute_model(scheduler_output)
+
+    assert events == ["enter", "execute", "exit"]
+    mock_execute_model.assert_called_once()
+
+
 def test_full_decode_only_keeps_graph_descriptor_request_count():
     runner = _make_runner()
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)

@@ -851,7 +851,15 @@ def _select_seq_lens(
         # PARD / DFlash (and DSpark on other models) keep the NPU seq_lens;
         # only DSpark on the GLM5.2 family keeps the CPU mirror above.
         if parallel_drafting and not (speculative_config.use_dspark() and _is_glm_model(model_config)):
-            seq_lens = common_attn_metadata.seq_lens
+            if torch.npu.is_current_stream_capturing() and common_attn_metadata.seq_lens_cpu_upper_bound is not None:
+                # Normal serving builds draft metadata before capture; the
+                # forward benchmark builds it inside the captured graph. The
+                # benchmark fixes the batch and assumes fully accepted drafts,
+                # so its CPU bound is the exact attention length and avoids the
+                # illegal device-to-host copy.
+                seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound[:num_reqs]
+            else:
+                seq_lens = common_attn_metadata.seq_lens
     return seq_lens
 
 

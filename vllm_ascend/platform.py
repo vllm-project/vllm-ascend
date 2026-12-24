@@ -256,6 +256,11 @@ class NPUPlatform(Platform):
         return True
 
     @classmethod
+    def supports_graph_capture_events(cls) -> bool:
+        """ACL graphs cannot record timing events queried outside the graph."""
+        return False
+
+    @classmethod
     def use_custom_op_collectives(cls) -> bool:
         return True
 
