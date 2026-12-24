@@ -1903,9 +1903,12 @@ def _warn_if_mtp_draft_layers_unused(vllm_config: VllmConfig) -> None:
     if draft_layers.count <= 0:
         return
 
+    # The text config names the model that declares the draft layers; a multimodal
+    # outer model_type only names the wrapper around it. The outer config is the
+    # fallback for a text config that declares no model_type.
     hf_config = getattr(model_config, "hf_config", None)
     hf_text_config = getattr(model_config, "hf_text_config", None)
-    model_type = getattr(hf_config, "model_type", None) or getattr(hf_text_config, "model_type", None)
+    model_type = getattr(hf_text_config, "model_type", None) or getattr(hf_config, "model_type", None)
     model_type = model_type or "unknown"
     logger.warning_once(
         "Speculative decoding is not enabled, but model %s declares %d MTP draft layer(s) "

@@ -53,13 +53,15 @@ _CASES = (
         (),
         id="model-without-mtp-draft-layers-is-not-reported",
     ),
+    # The text config declares the draft layers and names the model; the outer
+    # model_type only names the multimodal wrapper.
     pytest.param(
         _vllm_config(
             SimpleNamespace(model_type="deepseek_v4_vision"),
             hf_text_config=SimpleNamespace(model_type="deepseek_v4", num_nextn_predict_layers=1),
         ),
+        ("deepseek_v4",),
         ("deepseek_v4_vision",),
-        (),
         id="multimodal-text-config-draft-layers-are-reported",
     ),
     # Qwen4Exp declares its draft layers in mtp_num_hidden_layers only.
@@ -68,7 +70,7 @@ _CASES = (
             SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type="qwen4_exp_text", mtp_num_hidden_layers=1),
         ),
-        ("1 MTP draft layer(s)", "mtp_num_hidden_layers", "qwen4_exp"),
+        ("1 MTP draft layer(s)", "mtp_num_hidden_layers", "qwen4_exp_text"),
         ("num_nextn_predict_layers",),
         id="qwen4-exp-mtp-num-hidden-layers-are-reported",
     ),
@@ -78,7 +80,7 @@ _CASES = (
             SimpleNamespace(model_type="qwen3_5_moe", mtp_num_hidden_layers=1),
             hf_text_config=SimpleNamespace(model_type="qwen3_5_moe_text", mtp_num_hidden_layers=2),
         ),
-        ("1 MTP draft layer(s)", "mtp_num_hidden_layers", "qwen3_5_moe"),
+        ("1 MTP draft layer(s)", "mtp_num_hidden_layers", "qwen3_5_moe_text"),
         (),
         id="qwen3-5-top-level-count-is-reported",
     ),
@@ -91,6 +93,22 @@ _CASES = (
         ("glm5_next_text",),
         ("unknown",),
         id="text-config-only-model-type-is-reported",
+    ),
+    # The outer config names the model when the text config declares no model_type.
+    pytest.param(
+        _vllm_config(
+            SimpleNamespace(model_type="deepseek_v4_vision"),
+            hf_text_config=SimpleNamespace(num_nextn_predict_layers=1),
+        ),
+        ("deepseek_v4_vision",),
+        (),
+        id="text-config-without-model-type-falls-back-to-the-outer-config",
+    ),
+    pytest.param(
+        _vllm_config(SimpleNamespace(num_nextn_predict_layers=1)),
+        ("unknown",),
+        (),
+        id="model-type-declared-by-no-config-is-reported-as-unknown",
     ),
     pytest.param(
         _vllm_config(None, model_config=False),
