@@ -14,6 +14,7 @@ import vllm.envs as envs_vllm
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
@@ -29,6 +30,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     adjust_dcp_kv_cache_interleave_size,
     validate_dcp_kv_interleave,
 )
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import (
@@ -49,11 +51,13 @@ from vllm_ascend.models.config import (
     _validate_model_config,
     validate_model_config,
 )
+from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiK3ForConditionalGeneration
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,
     _fix_upstream_eplb_config,
     _force_fx_aot_cache,
+    _get_sparse_index_kpool,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
@@ -3534,3 +3538,314 @@ def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
     _force_fx_aot_cache()
 
     assert warned and MEGA_AOT_ENV in warned[0]
+
+
+def _mamba_config(
+    *,
+    block_size=128,
+    cache_dtype="auto",
+    prefix_caching=False,
+    use_mla=False,
+    user_specified_block_size=False,
+    model_type="test",
+    hf_text_config=None,
+):
+    model_config = SimpleNamespace(
+        architecture="DummyHybridModel",
+        is_hybrid=True,
+        use_mla=use_mla,
+        dtype=torch.float16,
+        max_model_len=4096,
+        hf_config=SimpleNamespace(model_type=model_type),
+        hf_text_config=hf_text_config or SimpleNamespace(),
+        get_num_kv_heads=lambda _parallel_config: 1,
+        get_head_size=lambda: 64,
+    )
+    cache_config = SimpleNamespace(
+        block_size=block_size,
+        cache_dtype=cache_dtype,
+        user_specified_block_size=user_specified_block_size,
+        enable_prefix_caching=prefix_caching,
+        prefix_cache_retention_interval=0,
+        mamba_block_size=None,
+        mamba_page_size_padded=None,
+        kv_cache_dtype_skip_layers=[],
+        skip_page_size_padded=None,
+        calculate_kv_scales=False,
+    )
+    return SimpleNamespace(
+        model_config=model_config,
+        cache_config=cache_config,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=None,
+        kv_transfer_config=None,
+        use_flashinfer_replayssm=False,
+    )
+
+
+class _MambaModelStub:
+    shapes = ((8192,), (128,))
+    dtypes = (torch.float16, torch.float16)
+
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, _vllm_config):
+        return cls.shapes
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(cls, _vllm_config):
+        return cls.dtypes
+
+
+class _310PMambaModelStub(_MambaModelStub):
+    shapes = ((8192,),)
+    dtypes = (torch.float16,)
+
+
+class _MambaBackendStub:
+    preferred = 128
+    supported = [128]
+
+    @classmethod
+    def get_preferred_block_size(cls, _default_block_size):
+        return cls.preferred
+
+    @classmethod
+    def get_supported_kernel_block_sizes(cls):
+        return cls.supported
+
+    @staticmethod
+    def get_name():
+        return "ASCEND_MAMBA_STUB"
+
+    @staticmethod
+    def supports_block_size(block_size):
+        return block_size in (64, 128)
+
+    @staticmethod
+    def customize_spec(spec):
+        return spec
+
+
+class _310PBackendStub(_MambaBackendStub):
+    preferred = 64
+    supported = [128, 64]
+
+
+def test_sparse_index_kpool_detection_is_model_agnostic():
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="another_hybrid_model", index_topk=2048, index_kpool=4),
+        hf_config=SimpleNamespace(),
+    )
+
+    assert _get_sparse_index_kpool(model_config) == 4
+
+
+def test_dense_model_with_index_kpool_field_uses_generic_layout():
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="glm5_next", index_topk=None, index_kpool=4),
+        hf_config=SimpleNamespace(),
+    )
+
+    assert _get_sparse_index_kpool(model_config) is None
+
+
+def test_sparse_indexer_without_kpool_uses_generic_layout():
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(index_topk=2048),
+        hf_config=SimpleNamespace(),
+    )
+
+    assert _get_sparse_index_kpool(model_config) is None
+
+
+@pytest.mark.parametrize("index_kpool", [None, 0, 1, "4"])
+def test_active_sparse_index_kpool_requires_valid_ratio(index_kpool):
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(index_topk=2048, index_kpool=index_kpool),
+        hf_config=SimpleNamespace(),
+    )
+
+    with pytest.raises(ValueError, match="integer greater than 1"):
+        _get_sparse_index_kpool(model_config)
+
+
+@pytest.mark.parametrize("cache_dtype", ["int8", "fp8"])
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_kpool_backend_alignment_preserves_c8_page_geometry(cache_dtype, prefix_caching):
+    config = _mamba_config(prefix_caching=prefix_caching, use_mla=True)
+    config.cache_config.cache_dtype = cache_dtype
+    config.cache_config.block_size = 128
+    config.model_config.max_model_len = 133120
+    config.model_config.dtype = torch.bfloat16
+    config.model_config.get_head_size = lambda: 512
+    config.model_config.hf_text_config = SimpleNamespace(
+        index_topk=2048, index_kpool=4, kv_lora_rank=512, qk_rope_head_dim=0
+    )
+    model_cls = SimpleNamespace(
+        get_mamba_state_shape_from_config=lambda _config: ((8, 24576), (64, 128, 128)),
+        get_mamba_state_dtype_from_config=lambda _config: (torch.bfloat16, torch.float32),
+    )
+    backend = SimpleNamespace(
+        get_preferred_block_size=lambda _default: 128,
+        get_supported_kernel_block_sizes=lambda: [128],
+    )
+
+    with (
+        patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(model_cls, None)),
+        patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
+    ):
+        HybridAttentionMambaModelConfig.verify_and_update_config(config)
+        for _ in range(2):
+            config.cache_config.block_size = 128
+            NPUPlatform._align_hybrid_block_size(config, backend)
+            assert config.cache_config.block_size == 8704
+            assert config.cache_config.mamba_page_size_padded == 8704 * 528
+            assert config.cache_config.block_size // 4 % 16 == 0
+            expected_mamba_block_size = 8704 if prefix_caching else config.model_config.max_model_len
+            assert config.cache_config.mamba_block_size == expected_mamba_block_size
+
+
+@pytest.mark.parametrize(
+    "use_mla,cache_dtype,kpool",
+    [(True, "auto", True), (True, "int8", False), (False, "int8", True)],
+)
+def test_regular_kpool_cache_geometry_delegates_to_upstream(use_mla, cache_dtype, kpool):
+    config = _mamba_config(cache_dtype=cache_dtype, use_mla=use_mla)
+    config.model_config.hf_text_config = SimpleNamespace(**({"index_kpool": 4} if kpool else {}))
+    backend = SimpleNamespace()
+
+    with patch.object(Platform, "_align_hybrid_block_size") as upstream:
+        NPUPlatform._align_hybrid_block_size(config, backend)
+
+    upstream.assert_called_once_with(config, backend)
+
+
+@pytest.mark.parametrize("tp_size", [8, 16])
+@pytest.mark.parametrize("prefix_caching", [False, True])
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "int8", "fp8", "turboquant_4bit_nc"])
+def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, prefix_caching, cache_dtype):
+    config = _mamba_config(prefix_caching=prefix_caching)
+    config.parallel_config = SimpleNamespace(tensor_parallel_size=tp_size)
+    config.cache_config.cache_dtype = cache_dtype
+    config.cache_config.mamba_block_size = 131072
+    config.cache_config.mamba_page_size_padded = 66502656
+    config.attention_config = SimpleNamespace(resolve_indexer_kv_dtype=lambda _default: "fp8")
+    config.model_config = SimpleNamespace(
+        architecture="KimiK3ForConditionalGeneration",
+        use_mla=True,
+        dtype=torch.bfloat16,
+        hf_config=SimpleNamespace(model_type="kimi_k31"),
+        hf_text_config=SimpleNamespace(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            dsa_config=SimpleNamespace(index_head_dim=128),
+            linear_attn_config={"full_attn_layers": [4, 5], "kda_layers": [1, 2, 3]},
+        ),
+        get_num_kv_heads=lambda _parallel: 1,
+        get_head_size=lambda: 576,
+    )
+    local_heads = 96 // tp_size
+
+    class KimiGeometry(AscendKimiK3ForConditionalGeneration):
+        @classmethod
+        def get_mamba_state_shape_from_config(cls, _config):
+            return ((3, local_heads * 384), (local_heads, 128, 128))
+
+        @classmethod
+        def get_mamba_state_dtype_from_config(cls, _config):
+            return (torch.bfloat16, torch.float32)
+
+    model_cls = KimiGeometry
+    if cache_dtype in ("int8", "fp8"):
+        expected_block_size, token_bytes = 12288 // tp_size, 656
+    elif cache_dtype == "turboquant_4bit_nc":
+        expected_block_size, token_bytes = 4096, 386
+    else:
+        expected_block_size, token_bytes = 6144 // tp_size, 1152
+
+    with (
+        patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(model_cls, None)),
+        patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
+        patch("vllm.model_executor.layers.mamba.abstract.get_mamba_prefill_checkpoint_alignment", return_value=128),
+        patch.object(NPUPlatform, "_find_non_ssm_backends", return_value=[AscendSFABackend]),
+    ):
+        for _ in range(2):
+            config.cache_config.block_size = 4096 if cache_dtype == "turboquant_4bit_nc" else 128
+            NPUPlatform._align_hybrid_block_size(config, AscendSFABackend)
+            assert config.cache_config.block_size == expected_block_size
+            assert config.cache_config.mamba_page_size_padded == expected_block_size * token_bytes
+            assert config.cache_config.mamba_block_size == (expected_block_size if prefix_caching else 131072)
+
+
+def test_mamba_config_attention_page_covers_raw_mamba_page():
+    config = _mamba_config()
+
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(AscendDeviceType.A3)
+        ),
+        patch.object(NPUPlatform, "_find_non_ssm_backends", return_value=[_MambaBackendStub]),
+        patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(_MambaModelStub, None)),
+        patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
+    ):
+        NPUPlatform.update_block_size_for_backend(config)
+
+    attention_page_size = config.cache_config.block_size * 2 * 64 * 2
+    raw_mamba_page_size = (8192 + 128) * 2
+    assert attention_page_size >= raw_mamba_page_size
+    assert config.cache_config.mamba_page_size_padded == attention_page_size
+
+
+def test_mamba_config_310p_uses_128_token_auto_block_size():
+    config = _mamba_config(block_size=None, prefix_caching=True)
+
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType._310P),
+        ),
+        patch.object(NPUPlatform, "_find_non_ssm_backends", return_value=[_310PBackendStub]),
+        patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(_310PMambaModelStub, None)),
+        patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
+        patch("vllm.model_executor.layers.mamba.abstract.get_mamba_prefill_checkpoint_alignment", return_value=1),
+    ):
+        NPUPlatform.update_block_size_for_backend(config)
+
+    assert config.cache_config.block_size == 128
+    assert config.cache_config.mamba_block_size == config.cache_config.block_size
+    assert config.cache_config.mamba_page_size_padded == 128 * 2 * 64 * 2
+    assert config.cache_config.user_specified_block_size is False
+
+
+def test_mamba_config_310p_rejects_mla():
+    config = _mamba_config(block_size=None, prefix_caching=True, use_mla=True)
+
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType._310P),
+        ),
+        pytest.raises(RuntimeError, match="MLA is not supported on 310P"),
+    ):
+        NPUPlatform.update_block_size_for_backend(config)
+
+
+def test_mamba_config_310p_preserves_explicit_large_block_size():
+    config = _mamba_config(block_size=256, prefix_caching=True, user_specified_block_size=True)
+
+    with (
+        patch(
+            "vllm_ascend.platform.get_current_hardware_profile",
+            return_value=get_hardware_profile(AscendDeviceType._310P),
+        ),
+        patch.object(NPUPlatform, "_find_non_ssm_backends", return_value=[_310PBackendStub]),
+        patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(_310PMambaModelStub, None)),
+        patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
+        patch("vllm.model_executor.layers.mamba.abstract.get_mamba_prefill_checkpoint_alignment", return_value=1),
+    ):
+        NPUPlatform.update_block_size_for_backend(config)
+
+    assert config.cache_config.block_size == 256
+    assert config.cache_config.mamba_block_size == 256
+    assert config.cache_config.user_specified_block_size is True

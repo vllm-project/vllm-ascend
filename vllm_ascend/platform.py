@@ -68,6 +68,7 @@ from vllm_ascend.utils import (
     is_decoder_append_prefill_scheduler,
     is_moe_model,
     model_uses_kpool_indexer,
+    model_uses_sfa_sparse,
     pad_num_tokens,
     refresh_block_size,
     update_cudagraph_capture_sizes,
@@ -531,11 +532,7 @@ class NPUPlatform(Platform):
             and vllm_config.cache_config.cache_dtype in ("int8", "fp8")
             and model_uses_kpool_indexer(vllm_config.model_config)
         ):
-            from vllm.model_executor.models.config import HybridAttentionMambaModelConfig
-
-            # Reuse Ascend's packed C8 geometry, including scale bytes and
-            # compressed indexer alignment, after the backend selects its block size.
-            HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
+            _align_kpool_hybrid_block_size(vllm_config)
             return
 
         super()._align_hybrid_block_size(vllm_config, backend_cls)
@@ -603,7 +600,30 @@ class NPUPlatform(Platform):
         if getattr(cache_config, "user_specified_block_size", False) and is_c8_mxfp_kv_quant(vllm_config):
             _validate_explicit_mxfp_block_size(vllm_config)
 
-        super().update_block_size_for_backend(vllm_config)
+        # Hybrid Mamba models may require a hardware-specific attention block
+        # size floor. Mark the block size as user-specified so the upstream
+        # phase-1 backend preference cannot lower it below that floor.
+        min_hybrid_block_size = get_current_hardware_profile().hybrid_mamba_min_block_size
+        restore_user_specified_block_size = None
+        if min_hybrid_block_size is not None and model_config.is_hybrid:
+            if model_config.use_mla:
+                raise RuntimeError("MLA is not supported on 310P currently.")
+
+            if cls._find_non_ssm_backends(vllm_config):
+                restore_user_specified_block_size = cache_config.user_specified_block_size
+                if cache_config.block_size is None or cache_config.block_size < min_hybrid_block_size:
+                    cache_config.block_size = min_hybrid_block_size
+                    logger.info(
+                        "Setting attention block size to %d tokens for hybrid Mamba models.",
+                        min_hybrid_block_size,
+                    )
+                cache_config.user_specified_block_size = True
+
+        try:
+            super().update_block_size_for_backend(vllm_config)
+        finally:
+            if restore_user_specified_block_size is not None:
+                cache_config.user_specified_block_size = restore_user_specified_block_size
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
@@ -913,6 +933,116 @@ def _install_device_id_narrowing(parser) -> None:
             return result
 
         setattr(parser, name, wrapper)
+
+
+def _get_sparse_index_kpool(model_config) -> int | None:
+    """Return the active sparse index-kpool ratio, if configured."""
+    for config_name in ("hf_text_config", "hf_config"):
+        config = getattr(model_config, config_name, None)
+        if config is None or getattr(config, "index_topk", None) is None:
+            continue
+        if not hasattr(config, "index_kpool"):
+            continue
+        index_kpool = config.index_kpool
+        if not isinstance(index_kpool, int) or index_kpool <= 1:
+            raise ValueError("Sparse index-kpool models require index_kpool to be an integer greater than 1.")
+        return index_kpool
+    return None
+
+
+def _using_sparse_sfa_c8(vllm_config: VllmConfig, model_config) -> bool:
+    if vllm_config.cache_config.cache_dtype not in ("fp8", "int8"):
+        return False
+    return model_uses_sfa_sparse(model_config) or model_uses_kpool_indexer(model_config)
+
+
+def _align_kpool_hybrid_block_size(vllm_config: VllmConfig) -> None:
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.utils.math_utils import cdiv
+    from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
+
+    cache_config = vllm_config.cache_config
+    model_config = vllm_config.model_config
+    index_kpool = _get_sparse_index_kpool(model_config)
+    if index_kpool is None:
+        return
+
+    parallel_config = vllm_config.parallel_config
+    if cache_config.cache_dtype == "auto":
+        kv_cache_dtype = model_config.dtype
+    else:
+        kv_cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
+
+    kernel_block_size = 128
+    model_cls, _ = ModelRegistry.resolve_model_cls(
+        model_config.architecture,
+        model_config=model_config,
+    )
+    mamba_shapes = model_cls.get_mamba_state_shape_from_config(vllm_config)
+    mamba_dtypes = model_cls.get_mamba_state_dtype_from_config(vllm_config)
+    mamba_raw_page_size = sum(
+        math.prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(mamba_shapes, mamba_dtypes)
+    )
+
+    attn_num_kv_heads = model_config.get_num_kv_heads(parallel_config)
+    if model_config.use_mla:
+        kv_lora_rank = model_config.hf_text_config.kv_lora_rank
+        qk_rope_head_dim = model_config.hf_text_config.qk_rope_head_dim
+        attn_token_page_size = (kv_lora_rank + qk_rope_head_dim) * attn_num_kv_heads * get_dtype_size(kv_cache_dtype)
+    else:
+        attn_head_size = model_config.get_head_size()
+        attn_token_page_size = 2 * attn_head_size * attn_num_kv_heads * get_dtype_size(kv_cache_dtype)
+
+    sfa_c8_packed = model_config.use_mla and _using_sparse_sfa_c8(vllm_config, model_config)
+    if sfa_c8_packed:
+        # A C8-packed SFA page holds one token in kv_lora_rank int8 bytes
+        # plus fp32 scale metadata, roughly half the bf16 page. Size the
+        # shared mamba page from the packed page, otherwise it stays at
+        # bf16 geometry and the C8 capacity gain is lost to padding.
+        from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
+
+        attn_token_page_size = get_sfa_qsfa_packed_head_dim(
+            model_config.hf_text_config.kv_lora_rank,
+            model_config.hf_text_config.qk_rope_head_dim,
+        )
+
+    # The compressed indexer storage block is consumed by a CANN kernel
+    # whose block size must be a multiple of 16. Keep the scheduler block
+    # C128-aligned while making block_size / index_kpool C16-aligned too.
+    alignment_tokens = math.lcm(kernel_block_size, index_kpool * 16)
+    min_block_size = cdiv(mamba_raw_page_size, attn_token_page_size)
+    requested_block_size = cache_config.block_size or kernel_block_size
+    attn_block_size = alignment_tokens * cdiv(max(requested_block_size, min_block_size), alignment_tokens)
+    if sfa_c8_packed:
+        # The packed C8 page must cover the mamba state page, otherwise
+        # the page-strided KV view gains a per-block hole and the CANN
+        # operator's AutoContiguous copies the whole KV pool once per
+        # layer per decode step. The covering size is what the alignment
+        # formula derives from min_block_size alone (544 -> 640 for
+        # GLM-5.3-Flash); cap larger requests at it, since they only
+        # coarsen scheduling granularity without adding coverage.
+        c8_block_size = alignment_tokens * cdiv(min_block_size, alignment_tokens)
+        attn_block_size = min(attn_block_size, c8_block_size)
+    if cache_config.block_size != attn_block_size:
+        cache_config.block_size = attn_block_size
+        logger.info(
+            "Setting attention block size to %d tokens to align MLA, "
+            "recurrent-state, and compressed indexer cache pages.",
+            attn_block_size,
+        )
+
+    attn_page_size = cache_config.block_size * attn_token_page_size
+    target_mamba_page_size = max(attn_page_size, mamba_raw_page_size)
+    if cache_config.mamba_page_size_padded != target_mamba_page_size:
+        cache_config.mamba_page_size_padded = target_mamba_page_size
+        padding_bytes = target_mamba_page_size - mamba_raw_page_size
+        mamba_padding_pct = 100 * padding_bytes / target_mamba_page_size
+        logger.info(
+            "Padding mamba page size by %.2f%% to align the sparse indexer and recurrent-state cache pages.",
+            mamba_padding_pct,
+        )
+    if cache_config.enable_prefix_caching:
+        cache_config.mamba_block_size = cache_config.block_size
 
 
 def _normalize_sleep_backend(model_config) -> None:

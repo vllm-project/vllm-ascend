@@ -20,12 +20,6 @@ import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
 import vllm_ascend.patch.platform.patch_qwen4_config  # noqa
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-
-if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
-    import vllm_ascend.patch.platform.patch_mamba_config  # noqa
-else:
-    import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
 import vllm_ascend.patch.platform.patch_torch_utils  # noqa
 
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
@@ -82,23 +76,6 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #    Future Plan:
 #       Remove this patch when upstream's `is_cuda_alike()` covers Ascend NPU
 #       or when the device-index qualification is applied unconditionally.
-#
-# ** File: platform/patch_mamba_config.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config`
-#    Why:
-#       GLM-Next's compressed indexer requires both Ascend C128 block alignment
-#       and C16 alignment after applying `index_kpool`. The generic Mamba
-#       configuration does not satisfy these requirements.
-#    How:
-#       Detect sparse index-kpool models, align the attention block size, and
-#       pad the Mamba page using the complete recurrent-state size.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/53906
-#       https://github.com/vllm-project/vllm/pull/55449
-#    Future Plan:
-#       Remove this patch when vLLM supports backend-specific block and page
-#       alignment constraints.
 #
 # ** File: platform/patch_kv_cache_admission.py **
 # Targets SWA and chunked-local admission in SingleTypeKVCacheManager on

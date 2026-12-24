@@ -50,7 +50,6 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.SFA_NOPE_PROLOG_V3,
         HardwareCapability.SCATTER_ND_CACHE_STORE,
         HardwareCapability.SCATTER_ND_STRIDED_CACHE_STORE,
-        HardwareCapability.STANDARD_MAMBA_PATCH,
         HardwareCapability.STANDARD_WORKER_PATCHES,
         HardwareCapability.TRITON_BATCH_MEMCPY,
         HardwareCapability.TURBOQUANT_4BIT_NC_CACHE,
@@ -162,7 +161,6 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.NPU_TOP_K_TOP_P,
             HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
-            HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,
             HardwareCapability.SWIGLU_OAI_MX_QUANT,
             HardwareCapability.SUPPORT_TILELANG,
@@ -182,7 +180,6 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
-            HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,
         }
     ),
