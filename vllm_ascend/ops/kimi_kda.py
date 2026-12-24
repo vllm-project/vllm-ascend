@@ -438,6 +438,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self.ascend_conv1d_weight: torch.Tensor | None = None
         self._mega_kda_requested = get_ascend_config().kimi_kda_decode_backend == "mega"
         self._mega_kda_ready = False
+        self._mega_kda_op = None
         self._mega_qkv_weight: torch.Tensor | None = None
         self._mega_qkv_scale: torch.Tensor | None = None
         self._mega_qkv_scale_alg: int = 0
@@ -539,6 +540,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
     def _prepare_mega_kda_weights(self, act_dtype: torch.dtype) -> None:
         """Prepare contiguous/NZ weight views once at load time so decode emits 0 glue ops."""
         self._mega_kda_ready = False
+        self._mega_kda_op = None
         if (
             not self._mega_kda_requested
             or not self.uses_mixed_projection
@@ -550,7 +552,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             or act_dtype != torch.bfloat16
         ):
             return
-        if self._resolve_mega_kda_op() is None:
+        mega_op = self._resolve_mega_kda_op()
+        if mega_op is None:
             return
         if not hasattr(self, "fused_bfg_proj") or not hasattr(self.in_proj_qkvgfab, "weight"):
             return
@@ -560,7 +563,15 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if qkv_w.dtype == torch.float8_e4m3fn:
             if qkv_scale is None:
                 return
+            # MXFP8 QKV kernel requires FRACTAL_NZ storage (format 29) and E8M0 scales.
+            if qkv_w.device.type == "npu" and torch_npu.get_npu_format(qkv_w) != 29:
+                return
             qkv_scale = qkv_scale.contiguous()
+            if qkv_scale.dtype == torch.uint8:
+                e8m0_dtype = getattr(torch, "float8_e8m0fnu", getattr(torch_npu, "float8_e8m0fnu", None))
+                if e8m0_dtype is None:
+                    return
+                qkv_scale = qkv_scale.view(e8m0_dtype)
             inner_qm = getattr(self.in_proj_qkvgfab.quant_method, "quant_method", self.in_proj_qkvgfab.quant_method)
             scale_alg = int(getattr(inner_qm, "dynamic_mx_quant_scale_alg", 0))
         elif qkv_w.dtype == torch.bfloat16:
@@ -569,47 +580,82 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         else:
             return
 
-        bfg = self.fused_bfg_proj
+        # MegaRecurrentKda requires BF16 [hidden_size, local_projection_size] output projection.
         n_heads = self.local_num_heads
         proj_dim = self.local_projection_size
+        out_raw = getattr(self.o_proj, "weight", None)
+        if out_raw is None or out_raw.dtype != torch.bfloat16 or out_raw.ndim != 2:
+            return
+        if out_raw.shape == (self.hidden_size, proj_dim):
+            out_w = out_raw if out_raw.is_contiguous() else out_raw.contiguous()
+        elif out_raw.shape == (proj_dim, self.hidden_size):
+            out_w = out_raw.transpose(0, 1).contiguous()
+        else:
+            return
+
+        bfg = self.fused_bfg_proj
+        if bfg.weight.dtype != torch.bfloat16 or bfg.f_a_weight.dtype != torch.bfloat16 or bfg.f_b_weight.dtype != torch.bfloat16:
+            return
         # _KDAFusedBFGLinear packs [beta (N), f_composed (N*D), gate (N*D)] along dim 0.
+        # narrow() on dim 0 of a contiguous 2D tensor is zero-copy and remains contiguous.
+        beta_view = bfg.weight.narrow(0, 0, n_heads)
+        gate_view = bfg.weight.narrow(0, n_heads + proj_dim, proj_dim)
+
+        self._mega_kda_op = mega_op
         self._mega_qkv_weight = qkv_w
         self._mega_qkv_scale = qkv_scale
         self._mega_qkv_scale_alg = scale_alg
-        self._mega_decay_a_weight = bfg.f_a_weight.to(dtype=torch.bfloat16).contiguous()
-        self._mega_decay_b_weight = bfg.f_b_weight.to(dtype=torch.bfloat16).contiguous()
-        self._mega_beta_weight = bfg.weight.narrow(0, 0, n_heads).to(dtype=torch.bfloat16).contiguous()
-        self._mega_gate_weight = bfg.weight.narrow(0, n_heads + proj_dim, proj_dim).to(dtype=torch.bfloat16).contiguous()
-        self._mega_norm_weight = self.o_norm.weight.to(dtype=torch.float32).contiguous()
-        self._mega_out_weight = self.o_proj.weight.to(dtype=torch.bfloat16).contiguous()
-        self._mega_a_log = self.A_log.reshape(n_heads).to(dtype=torch.float32).contiguous()
-        self._mega_dt_bias = self.dt_bias.reshape(n_heads, self.head_dim).to(dtype=torch.float32).contiguous()
+        self._mega_decay_a_weight = bfg.f_a_weight if bfg.f_a_weight.is_contiguous() else bfg.f_a_weight.contiguous()
+        self._mega_decay_b_weight = bfg.f_b_weight if bfg.f_b_weight.is_contiguous() else bfg.f_b_weight.contiguous()
+        self._mega_beta_weight = beta_view if beta_view.is_contiguous() else beta_view.contiguous()
+        self._mega_gate_weight = gate_view if gate_view.is_contiguous() else gate_view.contiguous()
+        self._mega_out_weight = out_w
+        refill_derived(self, "_mega_norm_weight", self.o_norm.weight.to(dtype=torch.float32).contiguous())
+        refill_derived(self, "_mega_a_log", self.A_log.reshape(n_heads).to(dtype=torch.float32).contiguous())
+        refill_derived(
+            self,
+            "_mega_dt_bias",
+            self.dt_bias.reshape(n_heads, self.head_dim).to(dtype=torch.float32).contiguous(),
+        )
+        # Pre-allocate accepted-ones at max supported batch (1.5 KiB) so graph capture never emits torch.ones.
+        refill_derived(
+            self,
+            "_mega_accepted_ones",
+            torch.ones((_MEGA_KDA_MAX_TOKENS,), dtype=torch.int32, device=qkv_w.device),
+        )
         self._mega_kda_ready = True
 
     def _get_mega_replay_scratch(
-        self, pool_slots: int, device: torch.device
+        self, pool_slots: int, replay_cap: int, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Lazily allocate static empty replay buffers once per layer (0 ZerosLike ops/step)."""
         cached = self._mega_replay_scratch
-        if cached is not None and cached[0] == pool_slots and cached[1].device == device:
-            return cached[1], cached[2], cached[3]
+        if (
+            cached is not None
+            and cached[0] == pool_slots
+            and cached[1].shape[2] >= replay_cap
+            and cached[1].device == device
+        ):
+            if cached[1].shape[2] == replay_cap:
+                return cached[1], cached[2], cached[3]
+            return (
+                cached[1][:, :, :replay_cap, :],
+                cached[2][:, :, :replay_cap, :],
+                cached[3][:, :, :replay_cap, :],
+            )
         n_heads = self.local_num_heads
         head_dim = self.head_dim
-        replay_u = torch.empty((pool_slots, n_heads, 1, head_dim), dtype=torch.float32, device=device)
-        replay_k = torch.empty((pool_slots, n_heads, 1, head_dim), dtype=torch.float16, device=device)
-        replay_decay = torch.empty((pool_slots, n_heads, 1, head_dim), dtype=torch.float32, device=device)
+        replay_u = torch.empty((pool_slots, n_heads, replay_cap, head_dim), dtype=torch.float32, device=device)
+        replay_k = torch.empty((pool_slots, n_heads, replay_cap, head_dim), dtype=torch.float16, device=device)
+        replay_decay = torch.empty((pool_slots, n_heads, replay_cap, head_dim), dtype=torch.float32, device=device)
         self._mega_replay_scratch = (pool_slots, replay_u, replay_k, replay_decay)
         return replay_u, replay_k, replay_decay
 
     def _try_forward_mega_kda(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """Zero-glue fused MegaRecurrentKda fast path for decode/DCP on Ascend 950 (A5)."""
-        if not self._mega_kda_ready or self.use_recoverssm:
+        if not self._mega_kda_ready or self._mega_kda_op is None or self.use_recoverssm:
             return None
         if hidden_states.ndim != 2 or hidden_states.dtype != torch.bfloat16:
-            return None
-
-        mega_op = self._resolve_mega_kda_op()
-        if mega_op is None:
             return None
 
         forward_context = get_forward_context()
@@ -628,7 +674,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return None
         num_actual_tokens = attn_metadata.num_actual_tokens
         num_decodes = attn_metadata.num_decodes
-        if num_actual_tokens < 1 or num_actual_tokens > _MEGA_KDA_MAX_TOKENS:
+        if num_actual_tokens < 1 or num_actual_tokens > _MEGA_KDA_MAX_TOKENS or num_decodes > _MEGA_KDA_MAX_TOKENS:
             return None
 
         if self.kv_cache is None:
@@ -644,18 +690,20 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         state_indices = state_indices_raw[:num_decodes]
         if state_indices.ndim == 2:
-            state_indices = state_indices[:, 0]
+            # Fast zero-copy path when inner dim == 1 (avoids 69 Contiguous kernels/step).
+            state_indices = state_indices.reshape(-1) if state_indices.shape[1] == 1 else state_indices[:, 0]
         if state_indices.dtype != torch.int32 or not state_indices.is_contiguous():
             state_indices = state_indices.to(dtype=torch.int32).contiguous()
 
         pool_slots = conv_state.shape[0]
-        replay_u, replay_k, replay_decay = self._get_mega_replay_scratch(pool_slots, hidden_states.device)
+        replay_cap = max(1, conv_state.shape[1] - 2)
+        replay_u, replay_k, replay_decay = self._get_mega_replay_scratch(pool_slots, replay_cap, hidden_states.device)
         if (
             self._mega_accepted_ones is None
             or self._mega_accepted_ones.shape[0] < num_decodes
             or self._mega_accepted_ones.device != hidden_states.device
         ):
-            self._mega_accepted_ones = torch.ones((num_decodes,), dtype=torch.int32, device=hidden_states.device)
+            self._mega_accepted_ones = torch.ones((max(num_decodes, _MEGA_KDA_MAX_TOKENS),), dtype=torch.int32, device=hidden_states.device)
         accepted = self._mega_accepted_ones[:num_decodes]
 
         x_active = hidden_states[:num_actual_tokens]
@@ -671,7 +719,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             mega_in = x_active
             cu_seqlens = qsl[: num_decodes + 1]
 
-        out_active, _, _, _, _ = mega_op(
+        out_active, _, _, _, _ = self._mega_kda_op(
             hidden_states=mega_in,
             qkv_projection_weight=self._mega_qkv_weight,
             decay_projection_a_weight=self._mega_decay_a_weight,

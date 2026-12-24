@@ -56,8 +56,12 @@ def _make_layer(*, local_num_heads: int = 12, tp_size: int = 8, mega_requested: 
 
     layer._mega_kda_requested = mega_requested
     layer._mega_kda_ready = False
+    layer._mega_kda_op = None
     layer._mega_replay_scratch = None
     layer._mega_accepted_ones = None
+    layer._mega_norm_weight = None
+    layer._mega_a_log = None
+    layer._mega_dt_bias = None
     return layer
 
 
@@ -103,6 +107,11 @@ def test_mega_kda_bsh_decode_routes_and_reuses_buffers(monkeypatch):
     layer = _make_layer(local_num_heads=12, tp_size=8, mega_requested=True)
     layer._prepare_mega_kda_weights(torch.bfloat16)
     assert layer._mega_kda_ready is True
+    # Accepted-ones is pre-allocated at load time (never allocated inside forward / graph capture).
+    assert layer._mega_accepted_ones is not None
+    assert layer._mega_accepted_ones.shape == (kimi_kda._MEGA_KDA_MAX_TOKENS,)
+    # Zero-copy views of contiguous BFG weight rows.
+    assert layer._mega_beta_weight.data_ptr() == layer.fused_bfg_proj.weight.data_ptr()
 
     meta = _make_decode_meta(num_decodes=4, num_actual_tokens=4)
     monkeypatch.setattr(
@@ -199,3 +208,41 @@ def test_mega_kda_falls_back_cleanly(monkeypatch, local_heads, num_prefills, num
     hidden = torch.zeros((num_tokens, 7168), dtype=torch.bfloat16)
     assert layer._try_forward_mega_kda(hidden) is None
     mega_mock.assert_not_called()
+
+
+def test_mega_kda_rejects_non_bf16_o_proj_and_handles_2d_single_col_indices(monkeypatch):
+    profile = SimpleNamespace(supports=lambda cap: cap == HardwareCapability.FLA_MEGA_RECURRENT_KDA)
+    mega_mock = Mock(
+        side_effect=lambda **kw: (
+            torch.ones_like(kw["hidden_states"]),
+            kw["conv_state"],
+            kw["replay_u"],
+            kw["replay_k"],
+            kw["replay_decay"],
+        )
+    )
+    monkeypatch.setattr(kimi_kda, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(kimi_kda, "npu_mega_recurrent_kda", mega_mock)
+    monkeypatch.setattr(kimi_kda, "wait_for_kv_layer_from_connector", lambda _p: None)
+    monkeypatch.setattr(kimi_kda, "maybe_save_kv_layer_to_connector", lambda _p, _t: None)
+
+    # Quantized / non-BF16 o_proj must cleanly disable Mega path instead of silently casting.
+    bad_layer = _make_layer(local_num_heads=12, tp_size=1, mega_requested=True)
+    bad_layer.o_proj.weight = torch.zeros((7168, 12 * 128), dtype=torch.int8)
+    bad_layer._prepare_mega_kda_weights(torch.bfloat16)
+    assert bad_layer._mega_kda_ready is False
+
+    # 2D (B, 1) state_indices must reshape zero-copy without launching a Contiguous copy.
+    good_layer = _make_layer(local_num_heads=12, tp_size=1, mega_requested=True)
+    good_layer._prepare_mega_kda_weights(torch.bfloat16)
+    idx_2d = torch.arange(4, dtype=torch.int32).unsqueeze(1)
+    meta = _make_decode_meta(num_decodes=4, num_actual_tokens=4)
+    meta.non_spec_state_indices_tensor = idx_2d
+    monkeypatch.setattr(
+        kimi_kda,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={good_layer.prefix: meta}),
+    )
+    out = good_layer._try_forward_mega_kda(torch.zeros((4, 7168), dtype=torch.bfloat16))
+    assert out is not None
+    assert mega_mock.call_args.kwargs["state_indices"].data_ptr() == idx_2d.data_ptr()
