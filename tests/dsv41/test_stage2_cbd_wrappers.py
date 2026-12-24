@@ -32,7 +32,16 @@ class Tensor:
         return self.contiguous
 
     def __getitem__(self, rows):
+        if isinstance(rows, tuple):
+            assert rows == (slice(None), None)
+            return Tensor((self.shape[0], 1), self.dtype)
         return Tensor((rows.stop, *self.shape[1:]), self.dtype)
+
+    def view(self, dtype):
+        return Tensor((*self.shape[:-1], self.shape[-1] * 4), dtype)
+
+    def expand(self, rows, cols):
+        return Tensor((self.shape[0], cols), self.dtype)
 
     def new_ones(self, shape):
         return Tensor(shape)
@@ -58,6 +67,7 @@ def cbd(monkeypatch, tmp_path):
     torch = NS(
         Tensor=Tensor,
         zeros=Tensor,
+        cat=lambda xs, dim: Tensor((xs[0].shape[0], sum(x.shape[dim] for x in xs)), xs[0].dtype),
         ones=lambda size, dtype, device: Tensor((size,), dtype),
         float32="fp32",
         bool="bool",
@@ -195,6 +205,7 @@ class GateArray(np.ndarray):
     "size,flips,step,accepted",
     [
         (10000, 1, 1, True),
+        (220160, 1, 1, True),
         (9999, 1, 1, False),
         (20000, 2, 1, True),
         (20000, 3, 1, False),
@@ -222,11 +233,21 @@ def test_rmsnorm_accuracy_gate(cbd, monkeypatch, size, flips, step, accepted):
         return
     with pytest.raises(AssertionError):
         accuracy.check("clipped_swiglu_bf16", (got,), (y,), "strict")
-    for i in (1, 2):
+    cascade = q.copy()
+    cascade[:flips] = 1
+    accuracy.check("rmsnorm_mxquant", (got, cascade, scale), ref, "same-lane cascade")
+    with pytest.raises(AssertionError):
+        accuracy.check("clipped_swiglu_mxquant", (cascade, scale), (q, scale), "strict MX")
+    with pytest.raises(AssertionError):
+        accuracy.check("hc_post", (got,), (y,), "strict residual")
+    for i, lane in ((1, -1), (2, 0)):
         actual = [got, q.copy(), scale.copy()]
-        actual[i][0] = 1
+        actual[i][lane] = 1
         with pytest.raises(AssertionError):
-            accuracy.check("rmsnorm_mxquant", actual, ref, "packed mismatch")
+            accuracy.check("rmsnorm_mxquant", actual, ref, "unrelated mismatch")
+    cascade[-1] = 1
+    with pytest.raises(AssertionError):
+        accuracy.check("rmsnorm_mxquant", (got, cascade, scale), ref, "excess FP8 flips")
     for i, code in ((0, 0x7F80), (0, 0x7FC0), (1, 0x7F), (1, -1), (2, 0xFF)):
         invalid = [t.copy() for t in ref]
         invalid[i][0] = code
@@ -266,8 +287,8 @@ def test_preload_before_capture(cbd, monkeypatch):
             args = fn.call_args.args
             if op == cbd.loader.HC_OP:
                 assert args[0].shape == (1, width)
-                assert args[1].shape == args[8].shape == (1, 4, width)
-                assert args[5].shape == (1,)
+                assert args[1].shape == args[6].shape == (1, 4, width)
+                assert args[2].shape == (1, 64)
                 continue
             assert args[0].shape == (1, width if op == "rmsnorm_mxquant" else 2 * width)
             if op == "rmsnorm_mxquant":
@@ -568,7 +589,8 @@ def test_hc_mask_fallback_and_mx_outputs(cbd, monkeypatch):
     mask.view = Mock(return_value=Tensor((16,), "byte"))
     out = cbd.hc_post_norm(x, r, mixes, norm, mask)
     assert [v.shape for v in out] == [(16, 4, 5120), (16, 5120), (16, 5120), (16, 80, 2)]
-    assert fn.call_args.args[5] is mask.view.return_value
+    mask.view.assert_called_once_with("byte")
+    assert fn.call_args.args[2].shape == (16, 64)
     assert cbd.hc_post_norm(x, r, mixes, norm, Tensor((15,), "bool")) is None
     cbd.torch.npu.is_current_stream_capturing = lambda: False
     assert cbd.hc_post_norm(x, r, mixes, norm) is None

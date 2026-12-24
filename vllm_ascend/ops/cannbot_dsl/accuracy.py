@@ -71,11 +71,14 @@ def check(op, actual, expected, tag):
         raise AssertionError("output arity mismatch")
     mismatches = {}
     failed = False
+    norm = op == "rmsnorm_mxquant"
+    bf16_diff = None
     for got, ref in zip(actual, expected):
         if got.shape != ref.shape or got.dtype != ref.dtype:
             raise AssertionError(f"{tag} {got.shape}/{got.dtype} != {ref.shape}/{ref.dtype}")
         if got.dtype == torch.bfloat16:
-            mismatches["bf16_mismatch_cnt"] = (got.view(torch.int16) != ref.view(torch.int16)).sum().item()
+            bf16_diff = got.view(torch.int16) != ref.view(torch.int16)
+            mismatches["bf16_mismatch_cnt"] = bf16_diff.sum().item()
             delta = got.float() - ref.float()
             mismatches["bf16_max_abs"] = delta.abs().max().item()
             # A nonfinite operand also makes the difference nonfinite, even for equal infinities.
@@ -83,7 +86,7 @@ def check(op, actual, expected, tag):
             mismatches["bf16_max_ulp"] = (_bf16_rank(got) - _bf16_rank(ref)).abs().max().item()
             count = mismatches["bf16_mismatch_cnt"]
             failed |= mismatches["bf16_nonfinite_cnt"] != 0
-            if op == "rmsnorm_mxquant":
+            if norm:
                 # One adjacent rounding step per 10,000 elements at most.
                 failed |= mismatches["bf16_max_ulp"] > 1 or count * 10_000 > got.numel()
             else:
@@ -91,13 +94,23 @@ def check(op, actual, expected, tag):
         else:
             label = "scale" if got.dtype == torch.uint8 else "fp8"
             codes = got.view(torch.uint8)
-            mismatches[label + "_mismatch_cnt"] = (codes != ref.view(torch.uint8)).sum().item()
+            diff = codes != ref.view(torch.uint8)
+            mismatches[label + "_mismatch_cnt"] = diff.sum().item()
             # E8M0 reserves FF. E4M3FN reserves both 7F and FF and has no infinity.
             invalid = codes == 0xFF
             if label == "fp8":
                 invalid = invalid | (codes == 0x7F)
             mismatches[label + "_nonfinite_cnt"] = invalid.sum().item()
-            failed |= mismatches[label + "_mismatch_cnt"] != 0 or mismatches[label + "_nonfinite_cnt"] != 0
+            failed |= mismatches[label + "_nonfinite_cnt"] != 0
+            if norm and label == "fp8" and bf16_diff is not None:
+                # HC validates its residual separately and calls this same norm gate.
+                # A count alone would accept a quantization error at an unrelated lane.
+                if diff.shape != bf16_diff.shape:
+                    raise AssertionError(f"{tag} BF16/FP8 shape mismatch")
+                mismatches["fp8_without_bf16_tie_cnt"] = (diff & ~bf16_diff).sum().item()
+                failed |= mismatches["fp8_without_bf16_tie_cnt"] != 0
+            else:
+                failed |= mismatches[label + "_mismatch_cnt"] != 0
     print(op, tag, *(f"{k}={v}" for k, v in mismatches.items()), flush=True)
     if failed:
         raise AssertionError(f"accuracy gate failure: {op} {tag} {mismatches}")

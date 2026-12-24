@@ -70,6 +70,11 @@ def _active_rows(x):
     return _ACTIVE_ROWS[key][: x.shape[0]]
 
 
+def pack_hc_controls(pre, post, active):
+    """One aligned 64-byte row. Preserve the mix bits and broadcast the live byte."""
+    return torch.cat((pre.view(torch.uint8), post.view(torch.uint8), active[:, None].expand(-1, 32)), dim=1)
+
+
 def _warmup(op, width, fn):
     # Use the active device and stream, bypassing the capture-only runtime gate.
     if op == HC_OP:
@@ -77,7 +82,15 @@ def _warmup(op, width, fn):
         residual = torch.zeros((1, 4, width), device="npu", dtype=x.dtype)
         mix = torch.zeros((1, 4), device="npu", dtype=torch.float32)
         comb = torch.zeros((1, 4, 4), device="npu", dtype=torch.float32)
-        fn(x, residual, mix, mix, comb, _active_rows(x), x.new_ones((width,)), 1e-6, *outputs(op, x, width))
+        fn(
+            x,
+            residual,
+            pack_hc_controls(mix, mix, _active_rows(x)),
+            comb,
+            x.new_ones((width,)),
+            1e-6,
+            *outputs(op, x, width),
+        )
         return
     norm = op == "rmsnorm_mxquant"
     x = torch.zeros((1, width if norm else 2 * width), device="npu", dtype=torch.bfloat16)
@@ -183,5 +196,5 @@ def hc_post_norm(x, residual, mixes, norm, mc2_mask=None):
         return None
     active = _active_rows(x) if mc2_mask is None else mc2_mask.view(torch.uint8)
     out = outputs(HC_OP, x, width)
-    fn(x, residual, mixes.pre, mixes.post, mixes.comb, active, norm.weight, float(eps), *out)
+    fn(x, residual, pack_hc_controls(mixes.pre, mixes.post, active), mixes.comb, norm.weight, float(eps), *out)
     return out

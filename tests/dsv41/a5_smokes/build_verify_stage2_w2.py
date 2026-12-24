@@ -16,7 +16,7 @@ import torch_npu
 import vllm_ascend.vllm_ascend_C  # noqa: F401
 from build_verify_stage2_cbd import time_us
 
-from vllm_ascend.ops.cannbot_dsl import outputs
+from vllm_ascend.ops.cannbot_dsl import outputs, pack_hc_controls
 from vllm_ascend.ops.cannbot_dsl.accuracy import check, poison
 from vllm_ascend.ops.cannbot_dsl.loader import HC_OP, artifact_path, build
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
@@ -120,17 +120,40 @@ def verify_hc(opts, fn):
         q, scale = torch_npu.npu_dynamic_mx_quant(y, dst_type=torch.float8_e4m3fn, scale_alg=0)
         return updated, y, q, scale
 
+    def launch(args, out):
+        x, r, pre, post, comb, mask, weight, eps = args
+        fn(x, r, pack_hc_controls(pre, post, mask), comb, weight, eps, *out)
+
     def validate(args, out, masked, tag):
         ref = stock(args, masked)
         check("hc_post", out[:1], ref[:1], tag)
         check("rmsnorm_mxquant", out[1:], ref[1:], tag)
+
+    # arch35 accumulates 0,3,1,2,x. In FP32, 1.5 * f32(2/3) - 1
+    # gives 2**-25 with FMA and zero with separately rounded Mul and Add.
+    # Both survive BF16 conversion. Require the device's exact HC behavior.
+    probe = hc_inputs(1, 13, False, opts.eps)
+    x, residual, _, post, comb, _, _, _ = probe
+    x.zero_()
+    post.zero_()
+    residual.zero_()
+    residual[:, 0].fill_(1.0)
+    residual[:, 3].fill_(1.5)
+    comb.zero_()
+    comb[:, 0].fill_(-1.0)
+    comb[:, 3].fill_(2.0 / 3.0)
+    out = outputs(HC_OP, x, H)
+    poison(out)
+    launch(probe, out)
+    ref = torch.ops._C_ascend.npu_hc_post(x[None], residual[None], post[None], comb[None])[0]
+    check("hc_post", out[:1], (ref,), "MulAddDst cancellation")
 
     for n in (16, 7, 43, 1, 32, 64):
         for masked in (False, True):
             args = hc_inputs(n, 200 + n, masked, opts.eps)
             out = outputs(HC_OP, args[0], H)
             poison(out)
-            fn(*args, *out)
+            launch(args, out)
             validate(args, out, masked, f"T={n} masked={masked}")
 
     args = hc_inputs(16, 0, False, opts.eps)
@@ -138,11 +161,11 @@ def verify_hc(opts, fn):
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
-        fn(*args, *out)
+        launch(args, out)
     stream.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=stream):
-        fn(*args, *out)
+        launch(args, out)
     for seed, masked in ((37, False), (83, True)):
         for dst, src in zip(args[:-1], hc_inputs(16, seed, masked, opts.eps)[:-1]):
             dst.copy_(src)
@@ -161,7 +184,7 @@ def verify_hc(opts, fn):
 
     def fused(data):
         result = outputs(HC_OP, data[0], H)
-        fn(*data, *result)
+        launch(data, result)
         # Include the mandatory Cube + Sinkhorn launch on both sides.
         mixes(result[0], data[2])
 
@@ -171,7 +194,7 @@ def verify_hc(opts, fn):
 
 
 def verify_topk(opts):
-    for m in (8, 1):
+    for m in (1, 8, 32, 64):
         x = torch.randn((1, m, 129280), generator=torch.Generator().manual_seed(m)).bfloat16().npu()
         call = partial(split.select_candidates_topk_lse_v2, x, 8, keep_origin_chain=True)
         for tied in (None, False, True):

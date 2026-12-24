@@ -188,7 +188,9 @@ def _choose_splits_block(m: int, v: int) -> tuple[int, int]:
     else:
         splits = 1
         block = 2048
-    return splits, block
+    # The fused key has 16 offset bits. Use the same split boundaries
+    # for the standalone LSE so A/B runs keep the FP32 reduction order.
+    return max(splits, (v + 65535) // 65536), block
 
 
 def _get_lse_workspace(device: torch.device, m: int, splits: int) -> tuple[torch.Tensor, torch.Tensor]:

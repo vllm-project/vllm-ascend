@@ -54,7 +54,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
 
             # The upstream manager can skip eager warmup for some descriptors.
             if envs.VLLM_ASCEND_TREE_FUSED_TOPK_LSE:
-                rows = desc.dummy_num_reqs(self.max_num_reqs)
+                rows = desc.num_reqs or min(desc.num_tokens, self.max_num_reqs)
                 k = min(shape.topk, shape.budget)
                 v = self.vllm_config.model_config.get_vocab_size()
                 with torch.npu.stream(stream):

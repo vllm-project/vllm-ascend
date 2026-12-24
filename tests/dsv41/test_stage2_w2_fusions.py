@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -91,7 +92,9 @@ def methods(path, names, **ns):
     return NS(**{k: ns[k] for k in names})
 
 
-@pytest.mark.parametrize("rows,k,v", [(1, 8, 129280), (8, 8, 129280), (1, 1, 4097), (2, 5, 8193)])
+@pytest.mark.parametrize(
+    "rows,k,v", [(1, 8, 129280), (8, 8, 129280), (32, 8, 129280), (64, 8, 129280), (1, 1, 4097), (2, 5, 8193)]
+)
 def test_split_topk_lse(rows, k, v):
     tl = Language()
     ops = methods(
@@ -100,7 +103,9 @@ def test_split_topk_lse(rows, k, v):
         tl=tl,
     )
     assert ops._split_geometry(1, v, 9) is None
-    assert ops._split_geometry(32, 129280, 8) is None
+    assert ops._split_geometry(32, 129280, 8) == (2, 2048)
+    assert ops._split_geometry(64, 131072, 8) == (2, 2048)
+    assert ops._split_geometry(64, 131073, 8) == (3, 2048)
     splits, block = ops._split_geometry(rows, v, k)
     x = np.random.default_rng(12).integers(-100, -2, size=(rows, v)).astype(np.float32)
     x[:, :128] = -np.inf
@@ -321,13 +326,13 @@ def test_hc_tile_delayed_collapse_with_masked_nan(live):
     reg = NS(
         create_mask=lambda *args, **kwargs: True,
         vreinterpret=lambda a, t: a.view(t),
-        vload=lambda a, off: a[off : off + 64],
+        vload=lambda a, off: a[off : off + 256 // a.itemsize],
         vbitwise_and=lambda a, b, mask: a & b,
         vdup=lambda a, mask: np.ravel(a)[0],
         vdups=lambda a, t, mask: t(a),
         veqs=lambda a, b, mask: a == b,
         varange=lambda start, t: np.arange(64, dtype=t),
-        vreduce_sum=lambda x, mask: x[mask].sum(),
+        vreduce_sum=lambda x, mask: x.sum(),
         vselect=lambda a, b, cond_mask: np.where(cond_mask, a, b),
         vmul=lambda a, b, mask: a * b,
         vadd=lambda a, b, mask: a + b,
@@ -355,9 +360,21 @@ def test_hc_tile_delayed_collapse_with_masked_nan(live):
     out = np.full_like(old, np.nan)
     collapsed = np.full(5120, np.nan, dtype=np.float32)
     pre, post, comb = rng.random((3, 64), dtype=np.float32)
-    mask = np.full(256, 255, dtype=np.uint8)
-    mask[0] = int(live)
-    ops._post_tile(x, old.ravel(), out.ravel(), pre, post, comb, mask, collapsed, 9)
+    packed = np.full(288, 255, dtype=np.uint8)
+
+    class Mask(np.ndarray):
+        def expand(self, rows, cols):
+            return np.broadcast_to(self, (len(self), cols))
+
+    torch = NS(uint8=np.uint8, cat=lambda tensors, dim: np.concatenate(tensors, axis=dim))
+    host = methods(ROOT / "ops/cannbot_dsl/__init__.py", ["pack_hc_controls"], torch=torch)
+    active = np.array([live], dtype=np.uint8).view(Mask)
+    controls = host.pack_hc_controls(pre[None, :4], post[None, :4], active)
+    assert controls.shape == (1, 64)
+    np.testing.assert_array_equal(controls[:, 32:], int(live))
+    packed[:64] = controls[0]
+    comb[16:] = np.nan
+    ops._post_tile(x, old.ravel(), out.ravel(), packed, comb, collapsed, 9)
     expected = np.zeros_like(out)
     for i in (0, 3, 1, 2):
         expected += comb[4 * i : 4 * i + 4, None] * old[i]
@@ -370,3 +387,28 @@ def test_hc_tile_delayed_collapse_with_masked_nan(live):
         y += expected[j] * pre[j]
     np.testing.assert_array_equal(collapsed[-512:], narrow(y))
     assert np.isnan(collapsed[:-512]).all()
+
+
+@pytest.mark.parametrize("requests,tokens,rows", [(4, 32, 4), (None, 6, 6), (None, 32, 8)])
+def test_dflash_capture_descriptor(monkeypatch, requests, tokens, rows):
+    reserve = Mock()
+    geometry = methods(TREE / "topk_lse_v2.py", ["_split_geometry", "_choose_splits_block"])
+    geometry.reserve_candidates = reserve
+    monkeypatch.setitem(sys.modules, "vllm_ascend", NS(envs=NS(VLLM_ASCEND_TREE_FUSED_TOPK_LSE=True)))
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.triton.spec_decode.tree.topk_lse_v2", geometry)
+    desc = NS(num_reqs=requests, num_tokens=tokens, cg_mode="FULL")
+    manager = NS(
+        speculator=NS(tree_shape=NS(topk=8, budget=15, depth=7)),
+        device="npu",
+        vllm_config=NS(model_config=NS(get_vocab_size=lambda: 129280)),
+        max_num_reqs=8,
+    )
+    ops = methods(
+        ROOT / "worker/v2/spec_decode/dflash/aclgraph.py",
+        ["_capture_stream"],
+        super=lambda: NS(_capture_stream=lambda d: "draft"),
+        torch=NS(npu=NS(stream=nullcontext)),
+    )
+    assert ops._capture_stream(manager, desc) == "draft"
+    assert {call.args[1] for call in reserve.call_args_list} == {rows, rows * 7, rows * 8}
+    reserve.assert_any_call("npu", rows * 8, 8, 2)

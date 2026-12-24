@@ -103,7 +103,7 @@ def main():
         parser.error("limit, eps, iters and replays must be positive")
     torch.npu.set_device(0)
     print(
-        "Exact MXFP8 and SwiGLU, RMSNorm BF16 <=1 ULP at <=1e-4, "
+        "Exact SwiGLU and scales, RMSNorm BF16 <=1 ULP at <=1e-4 with co-located FP8 ties, "
         f"device={torch.npu.get_device_name(0)} limit={opts.limit} eps={opts.eps}"
     )
     failures = []
