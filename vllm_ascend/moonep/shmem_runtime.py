@@ -11,7 +11,7 @@ import os
 import torch
 import torch.distributed as dist
 
-from ._C import acl_shmem_barrier_all, acl_shmem_get_unique_id
+from ._C import acl_shmem_barrier_all, acl_shmem_get_unique_id  # type: ignore[import-untyped]
 from ._common import ACLSHMEM_DATA_OP_MTE, ACLSHMEM_DATA_OP_UDMA
 from .buffer_c import (
     shmem_finalize,
@@ -193,6 +193,7 @@ class ShmemRuntime:
                 raise TypeError("rank and world_size must be integers")
             if world_size <= 0 or rank < 0 or rank >= world_size:
                 raise ValueError(f"invalid rank/world_size: rank={rank}, world_size={world_size}")
+        assert rank is not None and world_size is not None
         if descriptors is None:
             descriptors = symmetric_descriptors()
         if enable_udma and not qp_count:

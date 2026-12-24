@@ -6,6 +6,7 @@ import hashlib
 import os
 import sys
 from pathlib import Path
+from typing import cast
 
 import regex as re
 
@@ -116,7 +117,7 @@ def audit_loaded_shmem_library(
         raise RuntimeError(f"expected exactly one loaded libshmem.so runtime image, found {len(identities)}: {paths}")
 
     info = next(iter(identities.values()))
-    identity = (int(info["device"]), int(info["inode"]))
+    identity = (cast(int, info["device"]), cast(int, info["inode"]))
     try:
         info["sha256"] = _sha256_file(Path(str(info["realpath"])), identity)
     except OSError as exc:

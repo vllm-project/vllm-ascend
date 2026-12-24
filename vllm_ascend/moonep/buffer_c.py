@@ -7,7 +7,7 @@ from contextlib import suppress
 
 import torch
 
-from ._C import (
+from ._C import (  # type: ignore[import-untyped]
     acl_shmem_finalize,
     acl_shmem_get_buffer_ptr,
     acl_shmem_init_with_buffers,
@@ -210,6 +210,8 @@ class VmmProjection:
         self.base = int(base)
         self._segments = list(segments)  # (va, size, handle)
         self._destroyed = False
+        self.home_start: int = 0
+        self.slot_start: int = 0
 
     def destroy(self) -> None:
         if self._destroyed:
