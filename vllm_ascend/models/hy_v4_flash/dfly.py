@@ -115,9 +115,15 @@ class DFlyLayer(nn.Module):
 
 
 class DFlyFusion(HYV4DFlyFusion):
-    def forward(self, anchor: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+    def forward(self, blocks: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
+        # Slot-zero fusion accepts either the anchor rows or a full query block.
+        anchor = blocks[:, 0] if blocks.ndim == 3 else blocks
         fused, _ = self.eh_proj(dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
-        return gated_residual(anchor, fused, self.gate)
+        updated = gated_residual(anchor, fused, self.gate)
+        if blocks.ndim == 3:
+            blocks[:, 0] = updated
+            return blocks
+        return updated
 
 
 class DFlyHiddenCorrection(HYV4DFlyHiddenCorrection):
@@ -157,6 +163,7 @@ class FlashDFlyDraft(nn.Module):
 
     def _init_prediction(self, config: HYV4Config) -> None:
         self.mtp_fusion = DFlyFusion(config, prefix=f"{MODEL_PREFIX}.mtp_fusion", quant_config=self.quant_config)
+        self.logit_correction = None
         self.hidden_correction = DFlyHiddenCorrection(
             config, prefix=f"{MODEL_PREFIX}.hidden_correction", quant_config=self.quant_config
         )
@@ -168,7 +175,10 @@ class FlashDFlyDraft(nn.Module):
         self._lm_head = ref(head)
 
     def create_query_model(self, target, draft_tokens, sample_fn, confidence=None):
-        return HYV4DFlyQueryModel(FlashDFlyQueryAdapter(self, target), draft_tokens, sample_fn)
+        adapter = FlashDFlyQueryAdapter(self, target)
+        if vllm_version_is("0.35.0"):
+            return HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn)
+        return HYV4DFlyQueryModel(adapter, draft_tokens, sample_fn, num_speculative_steps=self.query_width - 1)
 
     @contextmanager
     def use_attention_metadata(self, metadata: dict) -> Iterator[None]:

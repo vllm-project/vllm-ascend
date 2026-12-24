@@ -21,7 +21,7 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     gather_lm_head_hidden_states,
     gather_lm_head_outputs,
 )
-from vllm_ascend.utils import lmhead_tp_enable
+from vllm_ascend.utils import lmhead_tp_enable, vllm_version_is
 
 from .dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft, FlashDFlyQueryAdapter, dual_rms_concat
 
@@ -29,8 +29,9 @@ from .dfly import CHECKPOINT_PREFIX, MODEL_PREFIX, FlashDFlyDraft, FlashDFlyQuer
 class DFlyFusion012(HYV4DFlyFusion):
     def __init__(self, config: HYV4Config) -> None:
         super().__init__(config, prefix=f"{MODEL_PREFIX}.mtp_fusion")
-        self.gate1 = nn.Parameter(torch.empty_like(self.gate), requires_grad=False)
-        self.gate2 = nn.Parameter(torch.empty_like(self.gate), requires_grad=False)
+        if vllm_version_is("0.35.0"):
+            self.gate1 = nn.Parameter(torch.empty_like(self.gate), requires_grad=False)
+            self.gate2 = nn.Parameter(torch.empty_like(self.gate), requires_grad=False)
         self.register_buffer("gates", self.gate.new_empty((3, config.hidden_size)), persistent=False)
 
     def pack_gates(self) -> None:
@@ -160,7 +161,10 @@ class Fuse012DFlyQueryModel(HYV4DFlyQueryModel):
         sample_fn: Callable[[int, torch.Tensor | LocalHeadInputs], torch.Tensor],
         confidence: torch.Tensor | None,
     ) -> None:
-        super().__init__(model, draft_tokens, sample_fn)
+        if vllm_version_is("0.35.0"):
+            super().__init__(model, draft_tokens, sample_fn)
+        else:
+            super().__init__(model, draft_tokens, sample_fn, num_speculative_steps=model.model.query_width)
         self.register_buffer("confidence", confidence, persistent=False)
 
     def forward(
