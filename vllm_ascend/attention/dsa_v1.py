@@ -1613,6 +1613,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         ori_win_right = 0
         if not common_attn_metadata.causal:
             assert self.speculative_config is not None
+            assert self.num_actual_tokens is not None
             num_query_per_req = self.dspark_num_query_per_req()
             if self._device_metadata_enabled and not has_prefill:
                 dspark_swa_args = (
@@ -1669,7 +1670,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                     self.block_table[:num_reqs],
                     query_start_loc,
                     seq_lens,
-                    common_attn_metadata.num_actual_tokens,
+                    self.num_actual_tokens,
                     self.dspark_swa_indices_buffer,
                 )
             ori_win_left += num_query_per_req
