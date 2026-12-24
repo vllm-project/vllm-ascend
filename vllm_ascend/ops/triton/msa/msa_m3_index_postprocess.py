@@ -271,3 +271,27 @@ def index_decode_topk_fused(
         SENTINEL=float(FP32_INDEX_SENTINEL),
     )
     return indices, counts
+
+
+@triton.jit(do_not_specialize=["tokens", "query_len", "limit"])
+def _decode_block_counts_kernel(seq_ptr, counts_ptr, tokens, query_len, limit, PAGE: tl.constexpr, TILE: tl.constexpr):
+    head = tl.program_id(1)
+    offset = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    length = tl.load(seq_ptr + offset // query_len, offset < tokens, other=0)
+    # Clamp before division so negative padded positions map to zero on every backend.
+    visible = tl.maximum(length - query_len + offset % query_len + PAGE, 0)
+    tl.store(counts_ptr + head * tokens + offset, tl.minimum(visible // PAGE, limit), offset < tokens)
+
+
+def decode_block_counts(
+    seq_lens: torch.Tensor, query_len: int, num_kv_heads: int, limit: int, page_size: int
+) -> torch.Tensor:
+    """Build the causal count matrix for a uniform decode batch without intermediate tensors."""
+    tokens = seq_lens.numel() * query_len
+    counts = seq_lens.new_empty((num_kv_heads, tokens))
+    if not tokens:
+        return counts
+    _decode_block_counts_kernel[(triton.cdiv(tokens, _PREPARE_TILE), num_kv_heads)](
+        seq_lens, counts, tokens, query_len, limit, page_size, _PREPARE_TILE
+    )
+    return counts
