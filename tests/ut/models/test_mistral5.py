@@ -38,6 +38,30 @@ class TestMistral5Nano(unittest.TestCase):
         _, _, kv, index = page_maps(torch.tensor([[3, 1]]), torch.tensor([511, 135, -1]), 128)
         torch.testing.assert_close((kv, index), (torch.tensor([607, 167, -1]), torch.tensor([2559, 1159, -1])))
 
+    def test_lightning_indexer_head_padding(self):
+        sparse = self._import_nano("sparse")
+        q = torch.zeros(1, 1, 256, dtype=torch.bfloat16)
+        args = (None, None, None, None, None, None, 2048)
+        with (
+            patch.object(sparse.torch_npu, "npu_lightning_indexer", return_value=(None, None), create=True) as indexer,
+            patch.object(
+                sparse.torch_npu,
+                "npu_sparse_flash_attention",
+                return_value=(torch.cat((q, q), -1), None, None),
+                create=True,
+            ),
+        ):
+            for heads in (4, 8):
+                with self.subTest(heads=heads):
+                    iq = torch.ones(1, heads, 128, dtype=q.dtype)
+                    weights = torch.arange(1, heads + 1, dtype=torch.float32).reshape(1, heads)
+                    sparse.native_attention(q, iq, weights, *args)
+                    actual = indexer.call_args.kwargs
+                    torch.testing.assert_close(actual["query"], F.pad(iq, (0, 0, 0, 8 - heads)))
+                    torch.testing.assert_close(actual["weights"], F.pad(weights.to(q.dtype), (0, 8 - heads)))
+                    if heads == 8:
+                        self.assertIs(actual["query"], iq)
+
     def test_flash_sparse_indexer_geometry(self):
         text = SimpleNamespace(
             hidden_size=5632,
