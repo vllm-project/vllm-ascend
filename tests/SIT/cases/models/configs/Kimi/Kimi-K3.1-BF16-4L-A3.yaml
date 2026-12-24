@@ -1,9 +1,9 @@
-# A3-560T single-node performance coverage for the four-layer Kimi-K3 BF16
-# checkpoint. This reduced-layer checkpoint is intended for performance and
-# CI regression; its accuracy is not representative of the full model.
+# A3-560T single-node performance coverage for the four-layer Kimi-K3.1 BF16
+# checkpoint. This reduced-layer checkpoint is intended for CI load/execution
+# coverage; its outputs are not representative of the full model.
 test_cases:
-  - name: Kimi-K3-BF16-4L-A3
-    model: vllm-ascend/Kimi-K3-BF16-4L
+  - name: Kimi-K3.1-BF16-4L-A3
+    model: vllm-ascend/Kimi-K3.1-BF16-4L
     envs:
       ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
       SERVER_PORT: DEFAULT_PORT
