@@ -844,10 +844,7 @@ change throughput, TTFT, and TPOT; remeasure them for your workload. See
 - `--kv-cache-dtype turboquant_4bit_nc`: Enables 4-bit TurboQuant quantization for the SFA packed main KV cache, as an alternative to `--kv-cache-dtype int8`. It requires an A2/A3 device, does not support context parallelism (DCP/PCP), and cannot be combined with the C8 cache.
 
 **A3-specific fused MC2 notice:**
-The two-node A3 colocated scripts use `HCCL_BUFFSIZE=400` on both nodes and
-`additional_config.enable_fused_mc2=1` for `dispatch_ffn_combine`.
-The [ordinary PD](#glm52-53-5-1-3-a3) and [MemCache](#glm52-53-5-1-4-a3)
-examples use role-specific buffers and different fused MC2 modes. Fused MC2 conflicts with `multistream_overlap_shared_expert` — the two optimizations must not be enabled at the same time (the runtime forcibly disables `multistream_overlap_shared_expert` when fused MC2 is on).
+This scenario enables `additional_config.enable_fused_mc2=1` (fused `dispatch_ffn_combine`/`mega_moe` operators). Fused MC2 conflicts with `multistream_overlap_shared_expert` — the two optimizations must not be enabled at the same time (the runtime forcibly disables `multistream_overlap_shared_expert` when fused MC2 is on).
 The A2 four-node commands in this section do not enable fused MC2.
 
 #### 5.1.3 Prefill-Decode Disaggregation {: #513-prefill-decode-disaggregation }
@@ -1824,7 +1821,7 @@ layerwise setting and topology.
             # Set the current node IP and shared P0 master IP before starting.
 
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_ENGINE_READY_TIMEOUT_S=1800
+            export VLLM_ENGINE_READY_TIMEOUT_S=3600
             export PATH="$PYTHON_HOME/bin:$PATH"
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
@@ -1879,7 +1876,7 @@ layerwise setting and topology.
                 --max-num-batched-tokens 16384 \
                 --trust-remote-code \
                 --max-num-seqs 64 \
-                --gpu-memory-utilization 0.92 \
+                --gpu-memory-utilization 0.88 \
                 --async-scheduling \
                 --quantization ascend \
                 --safetensors-load-strategy 'prefetch' \
@@ -1887,11 +1884,20 @@ layerwise setting and topology.
                 --tool-call-parser glm47 \
                 --reasoning-parser glm47 \
                 --api-server-count 1 \
-                --enforce-eager \
+                --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
+                --enable-eplb \
+                --eplb-config '{
+                    "num_redundant_experts": 32,
+                    "window_size": 200,
+                    "step_interval": 200,
+                    "use_async": true,
+                    "policy": "stair"
+                }' \
                 --kv-cache-dtype int8 \
                 --attention_config.indexer_kv_dtype int8 \
                 --additional-config '{
-                    "enable_fused_mc2": 2
+                    "enable_fused_mc2": 3,
+                    "eplb_config": {"load_collection_phase": "prefill"}
                 }' \
                 --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
                 --kv-transfer-config '{
@@ -1918,7 +1924,7 @@ layerwise setting and topology.
             # Set the current node IP and shared P0 master IP before starting.
 
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_ENGINE_READY_TIMEOUT_S=1800
+            export VLLM_ENGINE_READY_TIMEOUT_S=3600
             export PATH="$PYTHON_HOME/bin:$PATH"
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
@@ -1973,18 +1979,27 @@ layerwise setting and topology.
                 --max-num-batched-tokens 16384 \
                 --trust-remote-code \
                 --max-num-seqs 64 \
-                --gpu-memory-utilization 0.92 \
+                --gpu-memory-utilization 0.88 \
                 --async-scheduling \
                 --quantization ascend \
                 --safetensors-load-strategy 'prefetch' \
                 --enable-auto-tool-choice \
                 --tool-call-parser glm47 \
                 --reasoning-parser glm47 \
-                --enforce-eager \
+                --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
+                --enable-eplb \
+                --eplb-config '{
+                    "num_redundant_experts": 32,
+                    "window_size": 200,
+                    "step_interval": 200,
+                    "use_async": true,
+                    "policy": "stair"
+                }' \
                 --kv-cache-dtype int8 \
                 --attention_config.indexer_kv_dtype int8 \
                 --additional-config '{
-                    "enable_fused_mc2": 2
+                    "enable_fused_mc2": 3,
+                    "eplb_config": {"load_collection_phase": "prefill"}
                 }' \
                 --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
                 --kv-transfer-config '{
@@ -2048,7 +2063,7 @@ layerwise setting and topology.
                 --tensor-parallel-size $7 \
                 --enable-expert-parallel \
                 --enable-chunked-prefill \
-                --no-enable-prefix-caching \
+                --enable-prefix-caching \
                 --seed 1024 \
                 --served-model-name glm5 \
                 --max-model-len 135000 \
@@ -2066,10 +2081,10 @@ layerwise setting and topology.
                 --attention_config.indexer_kv_dtype int8 \
                 --additional-config '{
                     "scheduler_config": {"recompute_scheduler_enable": true},
-                    "enable_fused_mc2": 2,
+                    "enable_fused_mc2": 3,
                     "enable_shared_expert_dp": true
                 }' \
-                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":false}' \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
@@ -2131,7 +2146,7 @@ layerwise setting and topology.
                 --tensor-parallel-size $7 \
                 --enable-expert-parallel \
                 --enable-chunked-prefill \
-                --no-enable-prefix-caching \
+                --enable-prefix-caching \
                 --seed 1024 \
                 --served-model-name glm5 \
                 --max-model-len 135000 \
@@ -2149,10 +2164,10 @@ layerwise setting and topology.
                 --attention_config.indexer_kv_dtype int8 \
                 --additional-config '{
                     "scheduler_config": {"recompute_scheduler_enable": true},
-                    "enable_fused_mc2": 2,
+                    "enable_fused_mc2": 3,
                     "enable_shared_expert_dp": true
                 }' \
-                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":false}' \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
@@ -2249,14 +2264,17 @@ layerwise setting and topology.
 
     - Prefill uses DP1/TP1/PCP16/PP2 over two nodes with the `mp` executor and
       `VLLM_PP_LAYER_PARTITION="41,37"`. Its batch budget is 16,384 tokens,
-      maximum sequence count is 64, and memory utilization is `0.92`.
-      Prefill uses eager execution, one MTP token and prefix caching without EPLB.
+      maximum sequence count is 64, and memory utilization is `0.88`.
+      It uses `FULL_AND_PIECEWISE` with one eager MTP token. Asynchronous
+      EPLB uses the `stair` policy with 32 redundant experts and collects
+      Prefill loads over a 200-step window every 200 steps.
     - Decode uses DP16/TP2, a 288-token batch budget, 48 sequences and
-      memory utilization `0.92`. It disables local prefix caching and uses
-      `FULL_DECODE_ONLY` for the target model with five eager MTP tokens.
+      memory utilization `0.92`. It uses `FULL_DECODE_ONLY` with five MTP
+      tokens and `enforce_eager: false` in `--speculative-config`.
       `scheduler_config.recompute_scheduler_enable=true` enables recomputation scheduling.
-    - Both roles use `enable_fused_mc2: 2`, async scheduling, `glm47` parsers
-      and the served model name `glm5`. Decode uses shared-expert DP with TP2.
+    - Both roles use `enable_fused_mc2: 3`, prefix caching, async scheduling,
+      `glm47` parsers and the served model name `glm5`.
+      Decode uses shared-expert DP with TP2.
     - Both roles set `VLLM_KV_CACHE_LAYOUT=HND`. `HCCL_BUFFSIZE` is 512 on
       Prefill and 1024 on Decode. The non-pooled MooncakeConnectorV2 base KV
       ports are 30000 on Prefill and 30200 on Decode; reserve derived worker ports.
@@ -3483,10 +3501,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     TP1/PCP16/PP2 across P0/P1. Decode uses DP16/TP2 across D0/D1,
     with eight ranks per node. Retain the launcher,
     PP placement and API endpoints from [ordinary PD](#glm52-53-5-1-3-a3).
-    Both roles use fused MC2 mode 3 and a memory fraction of 0.92.
-    P0 runs eight API servers. Both Prefill stages use eager execution
-    and asynchronous EPLB with 16 redundant experts. Decode uses shared-expert
-    DP with TP2 and five MTP tokens with `enforce_eager: false`.
+    Both roles use the same serving limits and MTP settings as ordinary PD.
+    Decode uses shared-expert DP with TP2.
     `MultiConnector` combines layerwise `MooncakeConnectorV2` with
     `AscendStoreConnector`: Prefill uses layerwise pooling with four-layer
     prefetch and scheduler-side lookup. Decode uses non-layerwise pooling.
@@ -3541,40 +3557,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     ock.mmc.log_level = info
     ```
 
-    **Optional third tier (SSD)**
-
-    The configuration above uses a 30 GB standalone DRAM pool. For three-tier
-    pooling, keep `storage.enabled = false` and `dram.size = 0GB` on the vLLM
-    clients. Only the standalone provider accesses the disk.
-
-    Follow the [SSD preparation steps](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
-    Pass `--device=<DEDICATED_SSD_DEVICE>` to the provider container, using
-    the absolute path of a dedicated block device with no mount points or
-    filesystem signatures. **`force_new_disk = true` reinitializes the cache
-    on each startup and can erase data.**
-
-    In `mmc-standalone.conf`, replace the existing `dram.size`, `storage.enabled`
-    and `ubsio.standalone.device_count` entries with the block below.
-    Allow 200 GB of host DRAM for the pool and another 80 GB for UBS I/O.
-    One provider shares the device across all four client nodes.
-
-    ```ini
-    ock.mmc.local_service.dram.size = 200GB
-    ock.mmc.local_service.storage.enabled = true
-    ubsio.standalone.device_count = 1
-    ubsio.mem.size_in_gb = 80
-    ubsio.disk.path = <DEDICATED_SSD_DEVICE>
-    ubsio.standalone.force_new_disk = true
-    ```
-
-    Set the high and low DRAM eviction thresholds in `mmc-meta.conf` for
-    this three-tier example.
-
-    ```ini
-    ock.mmc.evict_threshold_high = 45
-    ock.mmc.evict_threshold_low = 35
-    ```
-
     ###### Prepare the Scripts
 
     Before you start, please do the following:
@@ -3600,7 +3582,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             # Set the current node IP and shared P0 master IP before starting.
 
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_ENGINE_READY_TIMEOUT_S=1800
+            export VLLM_ENGINE_READY_TIMEOUT_S=3600
             export PATH="$PYTHON_HOME/bin:$PATH"
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
@@ -3657,16 +3639,16 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                 --max-num-batched-tokens 16384 \
                 --trust-remote-code \
                 --max-num-seqs 64 \
-                --gpu-memory-utilization 0.92 \
+                --gpu-memory-utilization 0.88 \
                 --quantization ascend \
                 --safetensors-load-strategy 'prefetch' \
                 --enable-auto-tool-choice \
                 --tool-call-parser glm47 \
                 --reasoning-parser glm47 \
-                --enforce-eager \
+                --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
                 --enable-eplb \
                 --eplb-config '{
-                    "num_redundant_experts": 16,
+                    "num_redundant_experts": 32,
                     "window_size": 200,
                     "step_interval": 200,
                     "use_async": true,
@@ -3675,12 +3657,13 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                 --kv-cache-dtype int8 \
                 --attention_config.indexer_kv_dtype int8 \
                 --additional-config '{
-                    "enable_fused_mc2": 3
+                    "enable_fused_mc2": 3,
+                    "eplb_config": {"load_collection_phase": "prefill"}
                 }' \
                 --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
                 --data-parallel-size 1 \
                 --prefill-context-parallel-size 16 \
-                --api-server-count 8 \
+                --api-server-count 1 \
                 --kv-transfer-config '{
                     "kv_connector": "MultiConnector",
                     "kv_role": "kv_producer",
@@ -3727,7 +3710,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             # Set the current node IP and shared P0 master IP before starting.
 
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_ENGINE_READY_TIMEOUT_S=1800
+            export VLLM_ENGINE_READY_TIMEOUT_S=3600
             export PATH="$PYTHON_HOME/bin:$PATH"
             export PYTHONPATH="/vllm-workspace/vllm:/vllm-workspace/vllm-ascend:${PYTHONPATH:-}"
 
@@ -3784,16 +3767,16 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                 --max-num-batched-tokens 16384 \
                 --trust-remote-code \
                 --max-num-seqs 64 \
-                --gpu-memory-utilization 0.92 \
+                --gpu-memory-utilization 0.88 \
                 --quantization ascend \
                 --safetensors-load-strategy 'prefetch' \
                 --enable-auto-tool-choice \
                 --tool-call-parser glm47 \
                 --reasoning-parser glm47 \
-                --enforce-eager \
+                --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
                 --enable-eplb \
                 --eplb-config '{
-                    "num_redundant_experts": 16,
+                    "num_redundant_experts": 32,
                     "window_size": 200,
                     "step_interval": 200,
                     "use_async": true,
@@ -3802,7 +3785,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                 --kv-cache-dtype int8 \
                 --attention_config.indexer_kv_dtype int8 \
                 --additional-config '{
-                    "enable_fused_mc2": 3
+                    "enable_fused_mc2": 3,
+                    "eplb_config": {"load_collection_phase": "prefill"}
                 }' \
                 --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
                 --data-parallel-size 1 \
@@ -3896,7 +3880,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                 --tensor-parallel-size $7 \
                 --enable-expert-parallel \
                 --enable-chunked-prefill \
-                --no-enable-prefix-caching \
+                --enable-prefix-caching \
                 --seed 1024 \
                 --served-model-name glm5 \
                 --max-model-len 135000 \
@@ -4005,7 +3989,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                 --tensor-parallel-size $7 \
                 --enable-expert-parallel \
                 --enable-chunked-prefill \
-                --no-enable-prefix-caching \
+                --enable-prefix-caching \
                 --seed 1024 \
                 --served-model-name glm5 \
                 --max-model-len 135000 \
@@ -4056,10 +4040,10 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                 }'
             ```
 
-    Prefill enables prefix caching and Decode disables it. Both serve `glm5`.
+    Both roles enable prefix caching and use the served model name `glm5`.
     Mooncake base KV ports are 30000 on Prefill and 30200 on Decode.
     The vLLM LocalServices contribute no DRAM; the standalone pool process
-    supplies the DRAM capacity. `use_layerwise` is enabled on both Mooncake
+    supplies the configured 30 GB. `use_layerwise` is enabled on both Mooncake
     children and only the Prefill AscendStore child.
 
     <a id="glm53-pool-a3-start"></a>
@@ -4144,9 +4128,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     AscendStore/MemCache saves, lookups, loads, and hit metrics. A successful
     response or a local prefix-cache hit alone does not demonstrate shared pool
     reuse; verify a pool load when the prefix is absent from the engine's local
-    cache. For the SSD tier, evict a prefix from DRAM and request it again
-    after it leaves local HBM. Verify a disk read and a successful pool load.
-    These A3 references do not
+    cache. These A3 references do not
     establish A2, 1M-context, or other parallel-layout support, and do not add
     new accuracy or performance claims.
 
@@ -6776,18 +6758,14 @@ request; reserve output tokens within the 1,048,576-token context limit.
 
 **GLM-5.3 A3 with 4K inputs**
 
-For 4K inputs, start with the [A3 ordinary PD scripts](#glm52-53-5-1-3-a3).
-Keep eager execution and fused MC2 mode 2 on both Prefill nodes.
+For 4K inputs, start with the [A3 ordinary PD scripts](#glm52-53-5-1-3-a3)
+and apply these changes to **both Prefill nodes**. Keep the Decode scripts unchanged.
 
-| Setting | Ordinary PD | 4K inputs |
+| Prefill setting | Ordinary PD | 4K inputs |
 | --- | --- | --- |
-| Prefill `--max-num-batched-tokens` | `16384` | `8224` |
-| Prefill `--gpu-memory-utilization` | `0.92` | `0.88` |
-| Prefill `VLLM_ENGINE_READY_TIMEOUT_S` | `1800` | `3600` |
-| Prefill EPLB | Disabled | Add `--enable-eplb` and `--eplb-config '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true,"policy":"stair"}'`. Add `"eplb_config":{"load_collection_phase":"prefill"}` to `--additional-config`. |
-| Decode prefix caching | `--no-enable-prefix-caching` | `--enable-prefix-caching` |
-| Decode `enable_fused_mc2` | `2` | `3` |
-| Decode `enforce_eager` in `--speculative-config` | `true` | `false` |
+| Execution mode | `--compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'` | Replace the graph configuration with `--enforce-eager` |
+| `--max-num-batched-tokens` | `16384` | `8224` |
+| `enable_fused_mc2` in `--additional-config` | `3` | `2` |
 
 ### 9.3 TurboQuant KV Cache for GLM-5.2 and GLM-5.3
 
