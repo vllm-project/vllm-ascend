@@ -35,7 +35,10 @@ The coordinator accepts the following arguments. `R` counts requests, `D` is the
 
 ## Test Cases
 
-Compare the entire key, value, hidden-state and position buffers to copies from immutable CPU snapshots for budgets 3, 16, 32 and 128. Check cursor and history with equal and subdivided KV block sizes.
+Compare KV, main and auxiliary hidden states, and positions against immutable
+CPU snapshots. FULL replay uses budgets 3, 16, 32 and 128. Eager and PIECEWISE
+cases use budgets 7 and 16 and check that rejected rows and persistent graph
+outputs stay unchanged. All cases check the accepted cursor and path history.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_tree_commit.py
