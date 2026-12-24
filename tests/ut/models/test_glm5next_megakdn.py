@@ -1021,3 +1021,66 @@ def test_triton_recoverssm_accepts_expanded_record_window_and_record_rows(monkey
     )
     with pytest.raises(ValueError, match="record window"):
         triton_rec.KDARecoverSSMCommitContext.create([bad_layer], spec_query_len=6, max_num_reqs=4)
+
+
+def test_megakdn_bf16_checkpoint_warmup_and_can_run(monkeypatch):
+    """Verify BF16 checkpoint support in initialize_prepared/can_run and legacy op fallback."""
+    warmups = []
+
+    class FakeCommCtx:
+        def __init__(self, rank, world_size, device_id):
+            self.rank, self.world_size, self.device_id = rank, world_size, device_id
+
+        def free(self):
+            pass
+
+    class FakeRunner:
+        def warmup(self, comm_ctx, *, channel_first=False, checkpoint_dtype=torch.float32):
+            warmups.append((bool(channel_first), checkpoint_dtype))
+
+    def fake_op(*args, comm_ctx, lower_bound, norm_eps, out=None, commit_watermark=None):
+        res = torch.zeros_like(args[0])
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    fake_op.supports_commit_watermark = True
+    fake_op.supported_checkpoint_dtypes = (torch.float32, torch.bfloat16)
+    fake_op.comm_context_cls = FakeCommCtx
+    fake_op.pack_mxfp8_weight_nz = lambda w, s: (w, s.reshape(w.shape[0], -1, 2).permute(1, 0, 2).contiguous())
+    fake_op.prepare_in_proj_weights = lambda w, s: (w, torch.zeros((112, 4880, 2), dtype=s.dtype))
+    fake_op.prepare_o_proj_weights = lambda w, s: (w, s.reshape(7168, 192, 2).permute(1, 0, 2).contiguous())
+    fake_op.get_runner = lambda: FakeRunner()
+
+    fake_flashinfer = types.ModuleType("flashinfer")
+    fake_glm = types.ModuleType("flashinfer.glm")
+    fake_glm.megakdn = fake_op
+    fake_flashinfer.glm = fake_glm
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
+    monkeypatch.setitem(sys.modules, "flashinfer.glm", fake_glm)
+    monkeypatch.setattr(mega_mod, "_SHARED_COMM_CTX", {})
+
+    shared_group = SimpleNamespace(rank_in_group=0, barrier=lambda: None, broadcast_object=lambda obj, src=0: obj)
+    layer_bf16 = _make_fake_layer(dim_first=False, record_window=20, group=shared_group)
+    conv_s, rec_s = layer_bf16.kv_cache
+    layer_bf16.kv_cache = (conv_s, rec_s.to(torch.bfloat16))
+    layer_bf16.get_state_dtype = lambda: (torch.bfloat16, torch.bfloat16)
+    fake_model = SimpleNamespace(modules=lambda: [layer_bf16])
+
+    ctx = initialize_prepared(fake_model)
+    assert ctx is not None
+    assert warmups == [(False, torch.bfloat16)]
+    binding = layer_bf16._megakdn
+    assert binding is not None
+
+    hidden = torch.randn((12, 7168), dtype=torch.bfloat16)
+    meta_deferred = _make_metadata(deferred=True)
+    monkeypatch.setattr(mega_mod._EXTRA_CTX, "capturing", True)
+    assert binding.can_run(layer_bf16, hidden, meta_deferred) is True
+
+    # Legacy op without supported_checkpoint_dtypes must safely reject BF16 checkpoint.
+    delattr(fake_op, "supported_checkpoint_dtypes")
+    legacy_binding = MegaKdnBinding.prepare(layer_bf16, comm_ctx=ctx, warmup=False)
+    assert legacy_binding is not None
+    assert legacy_binding.can_run(layer_bf16, hidden, meta_deferred) is False

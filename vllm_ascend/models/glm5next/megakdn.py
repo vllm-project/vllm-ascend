@@ -665,6 +665,58 @@ def _op_accepts_commit_watermark(op: Any) -> bool:
     )
 
 
+def _op_supported_checkpoint_dtypes(op: Any) -> tuple[torch.dtype, ...]:
+    dtypes = getattr(op, "supported_checkpoint_dtypes", None)
+    if dtypes:
+        return tuple(dtypes)
+    return (torch.float32,)
+
+
+def _resolve_layer_checkpoint_dtype(layer: Any) -> torch.dtype:
+    kv_cache = getattr(layer, "kv_cache", None)
+    if isinstance(kv_cache, (tuple, list)) and len(kv_cache) >= 2 and isinstance(kv_cache[1], torch.Tensor):
+        return kv_cache[1].dtype
+    get_state_dtype = getattr(layer, "get_state_dtype", None)
+    if callable(get_state_dtype):
+        try:
+            dtypes = get_state_dtype()
+            if isinstance(dtypes, (tuple, list)) and len(dtypes) >= 2 and isinstance(dtypes[1], torch.dtype):
+                return dtypes[1]
+        except Exception:
+            pass
+    return torch.float32
+
+
+def _warmup_runner(
+    runner: Any,
+    comm_ctx: Any,
+    *,
+    channel_first: bool,
+    checkpoint_dtype: torch.dtype = torch.float32,
+) -> None:
+    warmup_fn = getattr(runner, "warmup", None)
+    if not callable(warmup_fn):
+        return
+    accepts_ckpt_dtype = False
+    try:
+        sig = inspect.signature(warmup_fn)
+        accepts_ckpt_dtype = "checkpoint_dtype" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_ckpt_dtype = False
+    if accepts_ckpt_dtype:
+        warmup_fn(comm_ctx, channel_first=channel_first, checkpoint_dtype=checkpoint_dtype)
+    elif checkpoint_dtype == torch.float32:
+        warmup_fn(comm_ctx, channel_first=channel_first)
+    else:
+        logger.warning_once(
+            "flashinfer.glm.megakdn runner.warmup does not accept checkpoint_dtype=%s; "
+            "skipping BF16 warmup and falling back if unsupported.",
+            checkpoint_dtype,
+        )
+
+
 def _resolve_verify_metadata(attn_metadata: Any) -> tuple[Any, bool]:
     """Return (verify_meta, is_kda_verify_obj) supporting both GLM-CSA kda_verify and GDNAttentionMetadata."""
     kda_verify = getattr(attn_metadata, "kda_verify", None)
@@ -731,8 +783,14 @@ def initialize_prepared(model: torch.nn.Module) -> Any | None:
     runner_fn = getattr(mega_op, "get_runner", None)
     if callable(runner_fn):
         runner = runner_fn()
-        for layout in {bool(getattr(m, "_conv_state_dim_first", False)) for m in layers}:
-            runner.warmup(ctx, channel_first=layout)
+        supported_ckpt = _op_supported_checkpoint_dtypes(mega_op)
+        warmup_specs = {
+            (bool(getattr(m, "_conv_state_dim_first", False)), _resolve_layer_checkpoint_dtype(m))
+            for m in layers
+        }
+        for layout, ckpt_dtype in warmup_specs:
+            if ckpt_dtype in supported_ckpt:
+                _warmup_runner(runner, ctx, channel_first=layout, checkpoint_dtype=ckpt_dtype)
 
     bound = 0
     eff_wm = 1
@@ -816,6 +874,7 @@ class MegaKdnBinding:
         self.channel_first = channel_first
         self.effective_commit_watermark = int(effective_commit_watermark)
         self._pass_commit_watermark = _op_accepts_commit_watermark(op)
+        self._supported_checkpoint_dtypes = _op_supported_checkpoint_dtypes(op)
         device = w_fb.device
         self.commit_watermark = torch.tensor(
             [self.effective_commit_watermark], dtype=torch.int32, device=device
@@ -935,7 +994,14 @@ class MegaKdnBinding:
             if warmup:
                 runner_fn = getattr(mega_op, "get_runner", None)
                 if callable(runner_fn):
-                    runner_fn().warmup(comm_ctx, channel_first=bool(getattr(layer, "_conv_state_dim_first", False)))
+                    ckpt_dtype = _resolve_layer_checkpoint_dtype(layer)
+                    if ckpt_dtype in _op_supported_checkpoint_dtypes(mega_op):
+                        _warmup_runner(
+                            runner_fn(),
+                            comm_ctx,
+                            channel_first=bool(getattr(layer, "_conv_state_dim_first", False)),
+                            checkpoint_dtype=ckpt_dtype,
+                        )
         except Exception as exc:
             logger.warning_once(
                 "Failed to initialize SHMEM MegaKdnCommContext for megakdn (%s); "
@@ -1123,7 +1189,7 @@ class MegaKdnBinding:
             return False
 
         conv_state, recurrent_state = layer.kv_cache
-        if conv_state.dtype != torch.bfloat16 or recurrent_state.dtype != torch.float32:
+        if conv_state.dtype != torch.bfloat16 or recurrent_state.dtype not in self._supported_checkpoint_dtypes:
             return False
         if recurrent_state.ndim != 4 or tuple(recurrent_state.shape[1:]) != (
             _EXPECTED_HEADS,
