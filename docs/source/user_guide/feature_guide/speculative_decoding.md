@@ -24,6 +24,7 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
 | [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), [DSpine](#dspine), or [XPress](#xpress) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
+| [`loopmax`](#loopmax) | The Huginn-0125 LoopMax drafter checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
 | [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
 
@@ -329,6 +330,25 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 
     DeepSeek checkpoints with one MTP prediction layer reuse it for longer
     drafts. Start with `K=1` and check accuracy and throughput before increasing it.
+
+#### LoopMax
+
+LoopMax supports BF16 Huginn-0125 at recurrence depth 32 with synchronous scheduling and local KV cache.
+It defaults to two draft blocks and up to 31 proposed tokens per verification round.
+Set `num_speculative_tokens` to `16 × blocks − 1` for 2–10 blocks. This configuration allows three blocks.
+
+```json
+{
+  "method": "loopmax",
+  "model": "haiquanlu/Huginn-0125-LoopMax",
+  "num_speculative_tokens": 47
+}
+```
+
+The shallow target check decides whether to refill after each block. The configured number is an upper bound for
+each round. Wider windows can replay the drafter and shallow target one block at a time in greedy and sampling modes.
+The full-depth target can replay ACLGraphs for compatible shapes, including single-request windows padded to the
+configured width. The same window settings also run in eager mode.
 
 #### DFlash
 

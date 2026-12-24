@@ -1,0 +1,11 @@
+pr: 25629
+entries:
+  - category: feature
+    text: >-
+      Serve BF16 Huginn-0125 on one Ascend 910B3 with per-request recurrence depth
+      and optional continuous compute. To enable greedy or sampled LoopMax decoding,
+      set the speculative method to loopmax and provide the matching drafter checkpoint.
+      AscendC batch-invariant kernels enable multi-request verification, and compatible
+      proposal and target shapes use ACLGraph replay.
+      LoopMax defaults to a 31-token draft cap and accepts wider windows through
+      num_speculative_tokens.

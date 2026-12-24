@@ -74,6 +74,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models import huginn_attention
 from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
@@ -309,6 +310,45 @@ def test_main_allocator_attention_layout(
             kv_caches.clear()
             assert not kv_caches
             kv_caches.clear()
+
+
+@pytest.mark.parametrize(("batch_invariant", "padded"), [(False, False), (True, False), (True, True)])
+def test_huginn_loopmax_kv_cache_layout(monkeypatch, batch_invariant, padded):
+    name = "cache_layers.0.attn"
+    spec = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=4,
+        dtype=torch.bfloat16,
+        page_size_padded=4096 if padded else None,
+    )
+    config = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[_make_kv_cache_tensor(3 * spec.page_size_bytes, [name], spec.page_size_bytes)],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+    )
+    layer = SimpleNamespace(get_attn_backend=lambda: huginn_attention.HuginnLoopMaxAttentionBackend)
+    vllm_config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        quant_config=None,
+    )
+    monkeypatch.setattr(huginn_attention, "use_batch_invariant_verification", lambda: batch_invariant)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: {name: layer})
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args: False)
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args: False)
+
+    key, value = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])[name]
+
+    assert key.shape == value.shape == (3, 128, 1, 4)
+    assert key.is_contiguous() == value.is_contiguous() == (batch_invariant and not padded)
+    key[1].fill_(3)
+    value[2].fill_(5)
+    assert torch.all(key[1] == 3) and not key[2].any()
+    assert torch.all(value[2] == 5) and not value[1].any()
 
 
 def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffer(monkeypatch):

@@ -13,9 +13,12 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import vllm
 from vllm.config import get_current_vllm_config, set_current_vllm_config
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
+
+from vllm_ascend.models import register_model
 
 
 def _load_model_module(monkeypatch, *, draft_loader=None):
@@ -436,17 +439,10 @@ def test_bf16_schema_still_rejects_invalid_checkpoints(adapter_modules, checkpoi
         list(adapter_modules.weights.iter_draft_weights(iter(entries), config))
 
 
-def test_native_architecture_is_registered_by_the_standard_plugin(adapter_modules, monkeypatch):
+def test_native_architecture_is_registered_by_the_standard_plugin(monkeypatch):
     registry = SimpleNamespace(register_model=Mock(), get_supported_archs=Mock(return_value=set()))
-    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(ModelRegistry=registry))
-    path = Path(__file__).resolve().parents[4] / "vllm_ascend/models/__init__.py"
-    spec = importlib.util.spec_from_file_location("ascend_model_registration", path)
-    assert spec is not None
-    loader = spec.loader
-    assert loader is not None
-    registration = importlib.util.module_from_spec(spec)
-    loader.exec_module(registration)
-    registration.register_model()
+    monkeypatch.setattr(vllm, "ModelRegistry", registry)
+    register_model()
     registry.register_model.assert_any_call(
         "DSparkMiniMaxDraftModel", "vllm_ascend.models.minimax_m3.minimax_m3_dspark:MiniMaxFlashDSparkForCausalLM"
     )

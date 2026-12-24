@@ -150,6 +150,17 @@ def test_load_preserves_parent_contract_and_accounts_pool_memory(load_hook_class
     assert not hasattr(runner, "expert_offload_manager")
 
 
+def test_load_binds_loopmax_drafter_and_accounts_memory(load_hook_class):
+    runner, _ = make_runner(load_hook_class)
+    runner.vllm_config.speculative_config = SimpleNamespace(custom_method="loopmax")
+    runner.speculator = Mock()
+
+    runner.load_model()
+
+    runner.speculator.bind_model.assert_called_once_with(runner.model)
+    assert runner.model_memory_usage == 1064
+
+
 @pytest.mark.parametrize("load_dummy_weights", [False, True])
 def test_disabled_load_does_not_initialize_offload(load_hook_class, loading_memory, load_dummy_weights):
     runner, events = make_runner(load_hook_class)
