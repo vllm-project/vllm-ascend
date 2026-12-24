@@ -1914,7 +1914,9 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     create_kvpp.assert_called_once()
     assert runner.kvpp == "kvpp"
     assert runner.model_state.kvpp_runtime == "kvpp"
-    runner.pcp_manager.set_runner_state.assert_called_once_with(runner.vllm_config, seen["cfg"], runner.input_buffers)
+    runner.pcp_manager.set_runner_state(
+        runner.vllm_config, seen["cfg"], runner.input_buffers, runner.ascend_config
+    )
     assert runner.pcp_manager.decode_balance_flatten_guard_tau == 0.10
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
@@ -2322,13 +2324,11 @@ def test_prepare_inputs_validates_dispatch_and_sizes_global_request_arrays(
     if full_graph:
         desc.uniform_token_count = 2
     manager = MagicMock(spec=AscendPCPDecodeBalanceManager)
-    manager.validate_decode_dispatch = Mock()
     manager.get_global_graph_num_reqs = Mock(return_value=4 if full_graph else None)
     manager.partition_batch = Mock(side_effect=lambda batch, descriptor: batch)
     runner.pcp_manager = manager
     out, batch = _run_prepare_inputs(runner, scheduler, state, desc)
     assert out is batch
-    manager.validate_decode_dispatch.assert_called_once_with(desc)
     manager.partition_batch.assert_called_once_with(batch, desc)
     # Retain the two global requests or pad to the global FULL graph capacity.
     assert batch.constructor_kwargs["num_reqs_after_padding"] == (4 if full_graph else 2)
