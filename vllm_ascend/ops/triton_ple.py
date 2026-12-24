@@ -391,11 +391,10 @@ def _ple_conv_shift_k4_d1_kernel(
             )
 
         out_ok = (t < total_real) & state_ok
-        p3 = tl.load(x_ptr + t.to(tl.int64) * C + c_offs, mask=c_mask & out_ok, other=0.0).to(tl.float32)
+        t_i64 = tl.cast(t, tl.int64)
+        p3 = tl.load(x_ptr + t_i64 * C + c_offs, mask=c_mask & out_ok, other=0.0).to(tl.float32)
         acc = w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3
-        _store_ple_conv_output(
-            acc, residual_ptr, outer_residual_ptr, t.to(tl.int64), c_offs, c_mask, out_ok, C, FUSE_RESIDUAL
-        )
+        _store_ple_conv_output(acc, residual_ptr, outer_residual_ptr, t_i64, c_offs, c_mask, out_ok, C, FUSE_RESIDUAL)
         p0 = p1
         p1 = p2
         p2 = p3
