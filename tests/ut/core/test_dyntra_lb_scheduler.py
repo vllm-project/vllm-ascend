@@ -1,7 +1,7 @@
 import time
 from types import SimpleNamespace
 from typing import Any, TypeVar
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -345,7 +345,8 @@ def test_dyntra_lb_priority_drains_kv_holders_before_waiting():
     assert ordered == [middle_priority, highest_priority, lowest_priority]
 
 
-def test_dyntra_lb_priority_preempts_lowest_priority_request():
+@pytest.mark.parametrize("pending_block_frees", [False, True])
+def test_dyntra_lb_priority_preempts_unless_connector_can_free_blocks(pending_block_frees):
     block_size = 16
     vllm_config = make_dyntra_test_config(
         max_num_seqs=3,
@@ -388,11 +389,21 @@ def test_dyntra_lb_priority_preempts_lowest_priority_request():
         create_model_runner_output([low_priority, high_priority]),
     )
 
-    scheduler.schedule()
+    connector = MagicMock()
+    connector.has_pending_block_frees.return_value = pending_block_frees
+    connector.get_num_new_matched_tokens.return_value = (0, False)
+    scheduler.connector = connector
+    output = scheduler.schedule()
 
-    assert low_priority.status == RequestStatus.PREEMPTED
-    assert low_priority in scheduler.waiting
     assert high_priority in scheduler.running
+    if pending_block_frees:
+        assert not output.preempted_req_ids
+        assert high_priority.request_id not in output.num_scheduled_tokens
+        assert low_priority.status == RequestStatus.RUNNING
+        assert low_priority in scheduler.running
+    else:
+        assert low_priority.status == RequestStatus.PREEMPTED
+        assert low_priority in scheduler.waiting
 
 
 def test_dyntra_lb_preemption_drops_stale_output_when_kv_delivery_requires_it(
