@@ -83,6 +83,19 @@ def make_config(specs):
     )
 
 
+def test_pp_stage_without_loop_keeps_per_owner_cache_sizes():
+    specs = make_specs(loop_layers=())
+    config = make_config(specs)
+    config.parallel_config.pipeline_parallel_size = 4
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, builder_inputs(specs))
+    plan = builder.get_kv_cache_config_from_groups(config, groups, 8)
+    expected = sum(spec.page_size_bytes for spec in specs.values())
+    assert len(plan.kv_cache_tensors) == len(specs)
+    assert sum(tensor.block_stride for tensor in plan.kv_cache_tensors) == expected
+    assert sum(tensor.size for tensor in plan.kv_cache_tensors) == 8 * expected
+
+
 def test_native_pages_and_indexer_ownership_survive_grouping():
     specs = make_specs()
     config = make_config(specs)

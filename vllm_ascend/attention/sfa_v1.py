@@ -627,6 +627,7 @@ class AscendSFAMetadata:
     token_to_req: torch.Tensor | None = None
     positions: torch.Tensor | None = None
     query_start_loc: torch.Tensor | None = None
+    query_start_loc_cpu: torch.Tensor | None = None
     max_query_len: int = 0
     max_seq_len: int = 0
     smla_metadata: torch.Tensor | None = None
@@ -854,6 +855,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             cos=None if cos is None else cos[:num_input_tokens],
             positions=input_positions,
             query_start_loc=common_attn_metadata.query_start_loc[: num_reqs + 1],
+            query_start_loc_cpu=common_attn_metadata.query_start_loc_cpu[: num_reqs + 1],
             max_query_len=common_attn_metadata.max_query_len,
             max_seq_len=common_attn_metadata.max_seq_len,
             block_size=block_size,

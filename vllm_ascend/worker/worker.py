@@ -121,7 +121,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
-from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups
+from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups, is_glm54_model
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -961,7 +961,7 @@ class NPUWorker(GPUWorker):
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
         if not kv_cache_groups or get_shared_backing_layers(kv_cache_groups):
             return available_memory
-        if is_glm54_cache_groups(kv_cache_groups):
+        if is_glm54_cache_groups(kv_cache_groups, self.vllm_config):
             return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the
@@ -1061,7 +1061,16 @@ class NPUWorker(GPUWorker):
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
-        if forward_pass and not get_pp_group().is_first_rank:
+        # The two GLM loop owners exchange both passes inside forward. The
+        # ordinary PP transport still carries the prelude and coda boundaries.
+        loop_stage = (
+            get_pp_group().rank_in_group
+            if self.parallel_config.pipeline_parallel_size == 4 and is_glm54_model(self.vllm_config)
+            else None
+        )
+        if forward_pass and loop_stage == 2:
+            intermediate_tensors = self.model_runner.intermediate_tensors
+        elif forward_pass and not get_pp_group().is_first_rank:
             if enable_sp(self.vllm_config):
                 all_gather_group = None
             else:
@@ -1086,6 +1095,8 @@ class NPUWorker(GPUWorker):
             return output
 
         assert isinstance(output, IntermediateTensors)
+        if loop_stage == 1:
+            return None
         parallel_config = self.vllm_config.parallel_config
         assert parallel_config.distributed_executor_backend != ("external_launcher") and not get_pp_group().is_last_rank
         if enable_sp(self.vllm_config):

@@ -242,7 +242,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     value.compilation_config.static_all_moe_layers = []
 
     class PhysicalLayer(nn.Module):
-        def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder):
+        def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder, config=None):
             super().__init__()
             self.hidden_size, self.use_mha, self.use_sequence_parallel_moe = 4, False, False
             self.routed_scaling_factor = 1.0
