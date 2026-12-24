@@ -356,7 +356,7 @@ def _bind_dspark_views(
     """Expose separate BF16 K/V planes for device-resident DSpark caches."""
     # TODO: Adapt view binding here if future models use non-BF16/non-SWA draft
     # specs (e.g. MLA/C8) or non-BLHNC block-outermost layouts.
-    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+    from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 
     for group in kv_cache_config.kv_cache_groups:
         if (

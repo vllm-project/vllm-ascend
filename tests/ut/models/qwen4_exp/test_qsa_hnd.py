@@ -203,9 +203,8 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
-    from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
-    from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
-    from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+    from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout, get_qwen4_exp_kv_cache_config
+    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     # Ensure no environment override requests HND.
     monkeypatch.setattr("vllm.envs.VLLM_KV_CACHE_LAYOUT", "NHD")
@@ -260,26 +259,30 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     # Simulate connector-selected HND resolved onto KVCacheConfig without env override.
     kv_cache_config.kv_cache_layout = KVCacheLayout.LBHNC
 
-    block_sizes = [128, raw_spec.block_size, 128, gdn_spec.block_size]
-    layers = {
-        qsa_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSABackend),
-        raw_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSAIndexerBackend),
-        compressed_layer: SimpleNamespace(get_attn_backend=lambda: AscendQSAIndexerBackend),
-        gdn_layer: SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend),
-    }
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: None)
-
-    _, shared_layers, attn_groups = attn_utils_v2._resolve_cache_attention_groups(
-        vllm_config, kv_cache_config, block_sizes
+    block_sizes = [
+        128 if any(name.endswith(".self_attn.attn") for name in group.layer_names) else group.kv_cache_spec.block_size
+        for group in kv_cache_config.kv_cache_groups
+    ]
+    backend = SimpleNamespace(
+        get_kv_cache_shape=lambda blocks, block, heads, size: (2, blocks, block, heads, size),
     )
-    caches = attn_utils_v2.unified_allocate_kv_cache(
-        kv_cache_config,
-        torch.device("cpu"),
-        kv_cache_config.kv_cache_layout,
-        block_sizes,
-        attn_groups=attn_groups,
-        shared_layers=shared_layers,
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(cache_storage, "get_layerwise_reuse_layout", lambda *_: None)
+
+    layout = build_qwen4_kv_cache_layout(kv_cache_config.kv_cache_groups, kv_cache_config.num_blocks)
+    raw = cache_storage._allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"), qwen4_cache_layout=layout)
+    groups = [
+        SimpleNamespace(
+            kernel_block_size=None,
+            kv_cache_group_id=i,
+            kv_cache_spec=group.kv_cache_spec,
+            layer_names=group.layer_names,
+            backend=backend,
+        )
+        for i, group in enumerate(kv_cache_config.kv_cache_groups)
+    ]
+    caches = cache_storage._reshape_kv_cache_v2(
+        groups, raw, "auto", block_sizes, {}, kv_cache_config, qwen4_cache_layout=layout
     )
 
     key_cache, value_cache = caches[qsa_layer]

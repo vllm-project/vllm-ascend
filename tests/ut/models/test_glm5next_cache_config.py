@@ -391,7 +391,7 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
 )
 def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method, num_speculative_tokens):
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker.v2 import attn_utils
+    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     config = make_config()
     config.speculative_config = (
@@ -430,7 +430,7 @@ def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method,
         )
         for name, spec in (specs | draft_specs).items()
     }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
     monkeypatch.setattr("vllm.v1.worker.gpu.attn_utils.customize_layer_config", lambda _backend, config, _name: config)
     get_layer_caches = get_kv_cache_layer_configs
 
@@ -440,7 +440,7 @@ def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method,
     if method == "dflash":
         # A pipeline stage can own recurrent layers and draft KV without target MLA.
         local_layers = {name: layers[name] for name in (kda_name, *draft_specs)}
-        monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: local_layers)
+        monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: local_layers)
         local_kda_cache = get_layer_caches(config)[kda_name]
         assert getattr(local_kda_cache, "spec", local_kda_cache).page_size_bytes == native_kda_page_size
 

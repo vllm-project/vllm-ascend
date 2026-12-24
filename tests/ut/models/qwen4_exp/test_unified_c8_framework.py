@@ -16,6 +16,7 @@ from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBack
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.kv_cache_utils import get_kv_cache_spec
 from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
 from vllm_ascend.attention.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
@@ -34,7 +35,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
 )
-from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 def test_int8_recipe_is_recognized():
@@ -155,7 +156,7 @@ def test_dcp_rejects_mismatched_compression_ratio(monkeypatch):
 def test_bf16_qsa_cache_planning(monkeypatch):
     layer, config = _make_qsa(monkeypatch, cache_dtype="auto")
     config.compilation_config = SimpleNamespace(static_forward_context={"target": layer})
-    spec = attn_utils_v2.get_kv_cache_spec(config)["target"]
+    spec = get_kv_cache_spec(config)["target"]
     assert spec.dtype == torch.bfloat16 and not spec.is_draft
     assert spec.num_head_slots == 2 and spec.state_content_bytes == 256 * 2
     assert layer.get_kv_cache_spec(config).dtype == torch.bfloat16
@@ -173,7 +174,7 @@ def test_qsa_cache_planning_with_bf16_draft(monkeypatch, cache_dtype, kv_format,
     draft, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype, draft=True)
     draft.is_draft_layer = True
     config.compilation_config = SimpleNamespace(static_forward_context={"target": target, "draft": draft})
-    specs = attn_utils_v2.get_kv_cache_spec(config)
+    specs = get_kv_cache_spec(config)
 
     assert config.cache_config.cache_dtype == cache_dtype
     assert target.qsa_kv_format is kv_format
@@ -330,7 +331,7 @@ def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, c
         assert key.dtype == value.dtype == torch.bfloat16
         assert tensors[name].block_stride == bf16.page_size_bytes
 
-    monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: object())
+    monkeypatch.setattr(cache_storage, "get_layerwise_reuse_layout", lambda *_: object())
     with pytest.raises(ValueError, match="layerwise cache reuse"):
         _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
 

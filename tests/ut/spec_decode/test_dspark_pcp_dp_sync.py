@@ -18,7 +18,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as module
 from vllm_ascend.attention import dsa_v41, dsa_v41_flashmla
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
@@ -213,11 +213,11 @@ def test_dspark_draft_metadata_preserves_base_and_marks_idle_dp(monkeypatch, has
         metadata = builder.build(0, common, common_v41_batch_metadata={"batch": None, "request_counts": {}}, **extra)
         return {"draft": metadata}
 
-    monkeypatch.setattr(attn_utils, "build_attn_metadata", build_draft_metadata)
+    monkeypatch.setattr(metadata_ops, "build_attn_metadata", build_draft_metadata)
     monkeypatch.setattr(
         DSparkSpeculator,
         "_build_attn_metadata",
-        lambda self, **kwargs: attn_utils._BUILD_ATTN_METADATA_MODULE.build_attn_metadata(
+        lambda self, **kwargs: metadata_ops._BUILD_ATTN_METADATA_MODULE.build_attn_metadata(
             model_specific_attn_metadata=base_metadata
         ),
     )

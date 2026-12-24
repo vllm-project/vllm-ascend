@@ -5,8 +5,8 @@ import pytest
 import torch
 from vllm.utils.torch_utils import get_dtype_size
 
+from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 from vllm_ascend.attention.utils import combine_cache_components
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 @pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])

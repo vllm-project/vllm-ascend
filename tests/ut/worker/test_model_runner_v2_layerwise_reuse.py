@@ -7,7 +7,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 @pytest.mark.parametrize("reuse_enabled", [False, True])
@@ -72,23 +72,23 @@ def test_real_allocator_aliases_only_planned_slots(monkeypatch, reuse_enabled, z
         ],
     )
     vllm_config = SimpleNamespace(kv_transfer_config=None)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: cache_kind == "sfa_c8")
-    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _: False)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(cache_storage, "enable_sfa", lambda _: cache_kind == "sfa_c8")
+    monkeypatch.setattr(cache_storage, "enable_fa_quant", lambda _: False)
     shares = reuse_enabled and zero_stride
     view_sizes = {name: (config.num_blocks - 1) * max_page_size + spec.page_size_bytes for name, spec in specs.items()}
     reuse_layout = SimpleNamespace(cache_view_sizes=view_sizes) if shares else None
-    monkeypatch.setattr(attn_utils, "get_layerwise_reuse_layout", lambda _: reuse_layout)
+    monkeypatch.setattr(cache_storage, "get_layerwise_reuse_layout", lambda _: reuse_layout)
     layer = SimpleNamespace(get_attn_backend=lambda: SimpleNamespace(is_sparse=lambda: False))
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(names, layer))
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(names, layer))
     allocations = []
 
     def allocate(size, alignment, device):
         allocations.append(size)
         return torch.zeros(size, dtype=torch.int8, device=device)
 
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    raw = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+    monkeypatch.setattr(cache_storage, "_allocate_int8_cache_tensor", allocate)
+    raw = cache_storage._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
     assert len(allocations) == (1 if shares else 2)
     if shares:
         assert allocations == [size]

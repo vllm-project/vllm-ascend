@@ -854,7 +854,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.worker.v2 import attn_utils
+    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=dtype, cache_dtype_str=PACKED_CACHE_FORMAT)
     full = MLAAttentionSpec(**geometry)
@@ -881,12 +881,10 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC),
         additional_config={},
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     # Retain the Ascend allocator's nonzero aligned slice offset.
     storage = torch.zeros(4 * region + 16, dtype=torch.int8)
-    monkeypatch.setattr(
-        attn_utils, "_allocate_int8_cache_tensor", lambda size, alignment, device: storage[16 : 16 + size]
-    )
+    monkeypatch.setattr("vllm.v1.worker.utils._allocate_kv_cache_buffer", lambda size, device: storage[16 : 16 + size])
     runtime_groups = [
         SimpleNamespace(
             kv_cache_spec=spec,
@@ -901,7 +899,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     def reject_legacy_reshape(*args, **kwargs):
         raise AssertionError("Packed cache allocation must produce final shared runtime views")
 
-    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", reject_legacy_reshape)
+    monkeypatch.setattr(cache_storage, "_reshape_kv_cache_v2", reject_legacy_reshape)
     views = allocate_cache(
         config,
         torch.device("cpu"),
@@ -1009,10 +1007,10 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         assert descriptor.block_stride == full.page_size_bytes
         assert descriptor.layer_stride == 2 * full.page_size_bytes
 
-    from vllm_ascend.worker.v2 import attn_utils
+    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBHNC, [64] * 7)
     for name, cache in caches.items():
         layers[name].bind_kv_cache(cache)

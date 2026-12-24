@@ -26,8 +26,7 @@ shared by the backend and the model runner.
 """
 
 import math
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, fields, replace
 
 import torch
 import torch_npu
@@ -36,7 +35,7 @@ from vllm.v1.attention.backend import (  # type: ignore
     AttentionCGSupport,
     AttentionLayer,
 )
-from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
@@ -53,10 +52,6 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
-
-if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import AttentionSpec
-
 
 # KV cache MXFP8 scale layouts, PA_NZ flavor (QFA layout_kv="PA_NZ"; golden
 # reference: quant_flash_attn_golden.py "PA_NZ: fp8=[Bn,N,D//32,Bs,32],
@@ -403,7 +398,10 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
-        return mxfp_cache_spec(spec)
+        packed = mxfp_cache_spec(spec)
+        if type(packed) is not AttentionSpec:
+            return packed
+        return AscendMXFP8CacheSpec(**{f.name: getattr(packed, f.name) for f in fields(packed) if f.init})
 
     @classmethod
     def get_runtime_shapes_and_dtypes(

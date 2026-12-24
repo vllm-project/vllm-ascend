@@ -18,7 +18,7 @@ from vllm_ascend.worker.kv_cache_placement import (
     apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
 )
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 class TestKVPPAllocation(TestCase):
@@ -38,8 +38,8 @@ class TestKVPPAllocation(TestCase):
         plan = create_kvpp_cache_allocation_plan(config, specs, 1)
         worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs, num_blocks), plan)
         with (
-            patch.object(attn_utils, "get_current_vllm_config", return_value=config),
-            patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
+            patch.object(cache_storage, "get_current_vllm_config", return_value=config),
+            patch.object(cache_storage, "get_layers_from_vllm_config", return_value=layers),
         ):
             caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
         assert set(caches) == set(specs)
@@ -87,8 +87,8 @@ class TestKVPPAllocation(TestCase):
         plan = create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=rank)
         worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
         with (
-            patch.object(attn_utils, "get_current_vllm_config", return_value=config),
-            patch.object(attn_utils, "get_layers_from_vllm_config", return_value=context),
+            patch.object(cache_storage, "get_current_vllm_config", return_value=config),
+            patch.object(cache_storage, "get_layers_from_vllm_config", return_value=context),
         ):
             caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
         draft_ranges = []

@@ -31,8 +31,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 def _groups() -> list[KVCacheGroupSpec]:
@@ -246,8 +245,8 @@ def _allocate_mrv2_kv_cache(
             hf_text_config=SimpleNamespace(),
         ),
     )
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(cache_storage, "enable_sfa", lambda _: False)
     block_sizes = kernel_block_sizes or [128] * len(config.kv_cache_groups)
     backend = SimpleNamespace(
         full_cls_name=lambda: "qwen-cache-test",
@@ -260,13 +259,14 @@ def _allocate_mrv2_kv_cache(
         for name in group.layer_names
     }
     monkeypatch.setattr(
-        attn_utils_v2,
+        cache_storage,
         "get_layers_from_vllm_config",
         lambda *_: layers,
     )
-    raw = attn_utils_v2._allocate_kv_cache(config, {}, torch.device("cpu"))
+    layout = build_qwen4_kv_cache_layout(config.kv_cache_groups, config.num_blocks)
+    raw = cache_storage._allocate_kv_cache(config, {}, torch.device("cpu"), qwen4_cache_layout=layout)
     if use_main:
-        monkeypatch.setattr(attn_utils_v2, "_allocate_kv_cache", lambda *_, **__: raw)
+        monkeypatch.setattr(cache_storage, "_allocate_kv_cache", lambda *_, **__: raw)
         caches = allocate_cache(
             config,
             torch.device("cpu"),
@@ -284,18 +284,15 @@ def _allocate_mrv2_kv_cache(
             )
             for i, group in enumerate(config.kv_cache_groups)
         ]
-        caches = attn_utils_v2._reshape_kv_cache_v2(
+        caches = cache_storage._reshape_kv_cache_v2(
             groups,
             raw,
             "auto",
             block_sizes,
             {},
             config,
+            qwen4_cache_layout=layout,
         )
-    layout = build_qwen4_kv_cache_layout(
-        config.kv_cache_groups,
-        config.num_blocks,
-    )
     return raw, caches, layout
 
 
@@ -1382,10 +1379,13 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     layers = _qsa_page_test_layers(specs, runtime_config)
     compressed_group = groups[2]
     spec = compressed_group.kv_cache_spec
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime_config)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime_config)
+    monkeypatch.setattr(cache_storage, "enable_sfa", lambda _: False)
+    layout = build_qwen4_kv_cache_layout(config.kv_cache_groups, config.num_blocks)
+    raw = cache_storage._allocate_kv_cache(config, {}, torch.device("cpu"), qwen4_cache_layout=layout)
+    attn_groups = [
+        AttentionGroup(qsa.QSAIndexerBackend, g.layer_names, g.kv_cache_spec, i) for i, g in enumerate(groups)
+    ]
     name = compressed_group.layer_names[0]
     layer = layers[name]
     pcp_layer = qsa.AscendPCPQSACompressedKeyCache(
@@ -1412,7 +1412,9 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     # The MRV2 metadata factory refines the manager size using this backend.
     _create_qsa_metadata_builders(group, config.kv_cache_groups[2], runtime_config, torch.device("cpu"), block_sizes[2])
     builder = group.get_metadata_builder(0)
-    caches = attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, block_sizes)
+    caches = cache_storage._reshape_kv_cache_v2(
+        attn_groups, raw, "auto", block_sizes, {}, config, qwen4_cache_layout=layout
+    )
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
     (compressed_tensor,) = caches[name]
@@ -1559,11 +1561,23 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
     assert config is not None
     assert set(config.kv_cache_groups[0].layer_names) == main_names | compressed_names
 
-    layers = _qsa_page_test_layers(specs, runtime_config, compressed_cache_cls=compressed_cache_cls)
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime_config)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
+    layers = {}
+    for name, spec in specs.items():
+        if name in compressed_names:
+            layers[name] = compressed_cache_cls(
+                head_size=spec.head_size,
+                dtype=spec.dtype,
+                prefix=name,
+                cache_config=runtime_config.cache_config,
+                compress_ratio=4,
+                vllm_config=runtime_config,
+            )
+        else:
+            backend = qsa.AscendQSABackend if name in main_names else qsa.QSAIndexerBackend
+            layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime_config)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(cache_storage, "enable_sfa", lambda _: False)
     monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata", qsa.qsa_indexer._build_qsa_metadata_torch)
     device = torch.device("cpu")
 

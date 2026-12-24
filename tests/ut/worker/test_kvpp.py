@@ -28,7 +28,8 @@ from vllm_ascend.worker.kv_cache_placement import (
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
-from vllm_ascend.worker.v2 import attn_utils, kvpp
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
+from vllm_ascend.worker.v2 import kvpp
 
 
 class TestKVPPRuntime(TestCase):
@@ -276,8 +277,8 @@ class TestKVPPRuntime(TestCase):
                 plan = create_kvpp_cache_allocation_plan(config, specs, self.group.rank_in_group)
                 cache = apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
                 with (
-                    patch.object(attn_utils, "get_current_vllm_config", return_value=config),
-                    patch.object(attn_utils, "get_layers_from_vllm_config", return_value=context),
+                    patch.object(cache_storage, "get_current_vllm_config", return_value=config),
+                    patch.object(cache_storage, "get_layers_from_vllm_config", return_value=context),
                 ):
                     caches = allocate_cache(cache, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(

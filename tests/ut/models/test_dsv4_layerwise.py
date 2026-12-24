@@ -11,7 +11,7 @@ import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.kv_cache_utils import allocate_cache
+from tests.kv_cache_utils import allocate_cache, patch_cache_allocator
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_compat import get_group_layout
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
@@ -140,7 +140,7 @@ def make_worker_config(runtime, groups, num_blocks):
 
 def allocate_test_views(monkeypatch, runtime, config, specs):
     from vllm_ascend.attention.dsa_v1 import AscendDSABackend
-    from vllm_ascend.worker.v2 import attn_utils
+    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     allocations = []
 
@@ -148,12 +148,12 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
         allocations.append(size)
         return torch.zeros(size, dtype=torch.int8, device=device)
 
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    patch_cache_allocator(monkeypatch, allocate)
     # DSV4 attention, SWA, state and indexer backends inherit the same runtime
     # view method. Supply the layer registry and use the normal MRv2 entry.
     layer = SimpleNamespace(get_attn_backend=lambda: AscendDSABackend)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(specs, layer))
     kernel_block_sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
     caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
     return caches, allocations

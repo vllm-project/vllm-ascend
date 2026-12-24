@@ -24,7 +24,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     get_sparse_kv_offload_cpu_pool_size_bytes,
     plan_sparse_kv_offload_memory,
 )
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 
@@ -514,13 +514,13 @@ def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypat
         for name, spec in specs.items()
     ]
     runtime = SimpleNamespace(kv_transfer_config=None, compilation_config=SimpleNamespace(static_forward_context={}))
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: True)
-    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _: False)
-    monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_: (512, 64))
-    monkeypatch.setattr(attn_utils, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "enable_sfa", lambda _: True)
+    monkeypatch.setattr(cache_storage, "enable_fa_quant", lambda _: False)
+    monkeypatch.setattr(cache_storage, "_get_attention_kv_cache_dims", lambda *_: (512, 64))
+    monkeypatch.setattr(cache_storage, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(
-        attn_utils,
+        cache_storage,
         "get_ascend_config",
         lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(keep_device_kv_cache=False)),
     )
@@ -531,8 +531,8 @@ def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypat
         host_calls.append((k_bytes, v_bytes, rank, keep_device))
         return host_marker
 
-    monkeypatch.setattr(attn_utils, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate_host)
-    raw = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+    monkeypatch.setattr(cache_storage, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate_host)
+    raw = cache_storage._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
     assert raw["target.attn"] is host_marker
     draft_k, draft_v = raw["draft.layers.0.attn"]
     assert host_calls == [(3 * 128 * 512 * 2, 3 * 128 * 64 * 2, 0, False)]

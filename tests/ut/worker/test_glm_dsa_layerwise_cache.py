@@ -29,7 +29,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8_c8", "bf16"])
@@ -112,7 +112,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     assert get_layerwise_reuse_backing_bytes(config) == expected_bytes
     worker_config = apply_layerwise_kv_cache_plan(config, transfer_config, layout)
 
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     attn_layers = {
         name: SimpleNamespace(
             prefix=name,
@@ -124,9 +124,9 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         )
         for name, spec in specs.items()
     }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: attn_layers)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: attn_layers)
     monkeypatch.setattr(
-        attn_utils,
+        cache_storage,
         "_get_attention_kv_cache_dims",
         lambda name, _: (attn_layers[name].kv_lora_rank, attn_layers[name].qk_rope_head_dim),
     )
@@ -137,14 +137,14 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         allocations.append(backing)
         return backing
 
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
+    monkeypatch.setattr(cache_storage, "_allocate_int8_cache_tensor", allocate)
     monkeypatch.setattr(
-        attn_utils,
+        cache_storage,
         "_allocate_kv_cache",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must use unified allocator")),
     )
     monkeypatch.setattr(
-        attn_utils,
+        cache_storage,
         "_reshape_kv_cache_v2",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must not use legacy reshape")),
     )
@@ -182,7 +182,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     decode_runtime = SimpleNamespace(**(vars(runtime) | {"kv_transfer_config": decode_transfer}))
     decode_config = builder.get_kv_cache_config_from_groups(decode_runtime, groups, num_blocks=5)
     with monkeypatch.context() as decode_patch:
-        decode_patch.setattr(attn_utils, "get_current_vllm_config", lambda: decode_runtime)
+        decode_patch.setattr(cache_storage, "get_current_vllm_config", lambda: decode_runtime)
         decode_caches = allocate_cache(decode_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
 
     monkeypatch.setattr(base_worker.global_te, "register_buffer", lambda *_: None)

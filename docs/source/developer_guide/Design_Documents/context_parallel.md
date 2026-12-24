@@ -195,7 +195,7 @@ Extensions need consistent topology checks, query/cache mappings, and output lay
 - SFA DCP backend: `vllm_ascend/attention/context_parallel/sfa_cp.py`
 - DSA PCP backend: `vllm_ascend/attention/context_parallel/dsa_cp.py`
 - Upstream PCP groups and virtual batches: `vllm/distributed/parallel_state.py`, `vllm/v1/worker/gpu/pcp_manager.py`
-- PCP batch and metadata: `vllm_ascend/worker/v2/pcp_manager.py`, `vllm_ascend/worker/v2/attn_utils.py`
+- PCP batch and metadata: `vllm_ascend/worker/v2/pcp_manager.py`, `vllm_ascend/worker/v2/attn_metadata.py`
 - PCP/DCP slot mapping: `vllm_ascend/worker/v2/block_table.py`
 - Backend selection and configuration: `vllm_ascend/platform.py`
 - DSA V4.1 PCP backend: `vllm_ascend/attention/context_parallel/dsa_v41_cp.py`

@@ -40,10 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
 )
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
-from vllm_ascend.worker.v2.attn_utils import (
-    build_attn_metadata_factory,
-    build_attn_metadata_wrapper,
-)
+from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata_factory, build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     detect_draft_attn_architecture,
     install_ascend_dflash_input_preparation,

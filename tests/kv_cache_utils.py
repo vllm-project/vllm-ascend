@@ -12,12 +12,12 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.patch.worker.patch_model_runner import _init_kv_cache
 from vllm_ascend.worker.kv_cache_placement import prepare_kv_cache_placement
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 def get_kv_cache_layer_configs(config):
     """Run Core collection against the lightweight layer doubles used by CPU fixtures."""
-    layers = attn_utils.get_layers_from_vllm_config(config, attn_utils.AttentionLayerBase)
+    layers = cache_storage.get_layers_from_vllm_config(config, cache_storage.AttentionLayerBase)
     for layer in layers.values():
         if not hasattr(layer, "kv_sharing_target_layer_name"):
             layer.kv_sharing_target_layer_name = None
@@ -31,7 +31,7 @@ def get_kv_cache_layer_configs(config):
         patch.object(config, "compilation_config", compilation, create=True),
         patch.object(core_attn, "get_layers_from_vllm_config", return_value=layers),
     ):
-        return attn_utils.adapt_kv_cache_layer_configs(config, core_attn.get_kv_cache_layer_configs(config))
+        return cache_storage.adapt_kv_cache_layer_configs(config, core_attn.get_kv_cache_layer_configs(config))
 
 
 def get_kv_cache_spec(config):
@@ -58,8 +58,16 @@ def _selected_groups(groups, sizes):
         yield group
 
 
+def patch_cache_allocator(monkeypatch, allocate):
+    """Observe either Core's ordinary buffer or Ascend's transfer-aligned allocation."""
+    monkeypatch.setattr(cache_storage, "_allocate_int8_cache_tensor", allocate)
+    monkeypatch.setattr(
+        "vllm.v1.worker.utils._allocate_kv_cache_buffer", lambda size, device: allocate(size, 1, device)
+    )
+
+
 def allocate_cache(config, device, layout, kernel_block_sizes, *, attn_groups=None, shared_layers=None, context=None):
-    runtime = copy(attn_utils.get_current_vllm_config())
+    runtime = copy(cache_storage.get_current_vllm_config())
     if shared_layers is None:
         shared_layers = (
             core_attn.get_shared_kv_cache_layers(runtime)
@@ -67,7 +75,7 @@ def allocate_cache(config, device, layout, kernel_block_sizes, *, attn_groups=No
             else {}
         )
     if attn_groups is None:
-        layers = attn_utils.get_layers_from_vllm_config(runtime, attn_utils.AttentionLayerBase)
+        layers = cache_storage.get_layers_from_vllm_config(runtime, cache_storage.AttentionLayerBase)
         attn_groups = cache_groups(config, layers, shared_layers)
     runtime.cache_config = copy(getattr(runtime, "cache_config", None)) or SimpleNamespace()
     runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
