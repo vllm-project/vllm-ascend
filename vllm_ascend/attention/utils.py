@@ -6,7 +6,7 @@ from importlib import import_module
 from importlib.util import find_spec
 from inspect import Parameter, signature
 from math import prod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 import numpy as np
 import torch
@@ -424,6 +424,34 @@ def is_pcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
     return vllm_config.parallel_config.prefill_context_parallel_size > 1 and not is_replicated_draft_model_tag()
 
 
+class MetadataFinalizer(Protocol):
+    def finalize(self) -> None: ...
+
+
+_FinalizerT = TypeVar("_FinalizerT", bound=MetadataFinalizer)
+
+
+class StepMetadataFinalizers:
+    """Share deferred work across groups for one build_attn_metadata call."""
+
+    def __init__(self) -> None:
+        self._pending: dict[type[MetadataFinalizer], MetadataFinalizer] | None = {}
+
+    def get_or_create(self, cls: type[_FinalizerT]) -> _FinalizerT | None:
+        # A caller may reuse common metadata after its runner step has ended.
+        if self._pending is None:
+            return None
+        if cls not in self._pending:
+            self._pending[cls] = cls()
+        return cast(_FinalizerT, self._pending[cls])
+
+    def finalize(self) -> None:
+        pending, self._pending = self._pending, None
+        if pending:
+            for task in pending.values():
+                task.finalize()
+
+
 @dataclass
 class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     """
@@ -498,6 +526,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
+    step_finalizers: StepMetadataFinalizers | None = None
+    # Live token count for this query layout when the caller provides it.
+    num_mapped_tokens: int | None = None
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
@@ -528,7 +559,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         def _slice_reqs(x):
             return x[:num_actual_reqs] if x is not None else None
 
-        return AscendCommonAttentionMetadata(
+        metadata = AscendCommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
             seq_lens=self.seq_lens[:num_actual_reqs],
@@ -538,7 +569,6 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
-            **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
@@ -584,6 +614,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
         )
+        if not vllm_version_is("0.35.0"):
+            metadata.pcp_partitioned = self._pcp_partitioned
+        return metadata
 
 
 def filter_chunked_req_indices(
