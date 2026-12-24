@@ -19,6 +19,7 @@ from vllm.model_executor.models.utils import PPMissingLayer
 
 from tests.deepseek_v41_utils import hc_mixes_reference, hc_post_reference
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.models.deepseek_v41 import mega_mhc as mhc_ops
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer, DeepseekV41MoE, MHCMixes
 
@@ -26,7 +27,7 @@ from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer, Deeps
 @pytest.fixture(autouse=True)
 def base_device(monkeypatch):
     monkeypatch.setattr(deepseek_v41_module, "DeviceOperator", BaseDeviceAdaptor)
-    monkeypatch.setattr(deepseek_v41_module, "enable_custom_op", lambda: True)
+    monkeypatch.setattr("vllm_ascend.utils.enable_custom_op", lambda: True)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None, raising=False)
 
 
@@ -107,6 +108,7 @@ def _cross_layer_fixture(layer_type, idx):
     layer = layer_type.__new__(layer_type)
     torch.nn.Module.__init__(layer)
     layer.layer_idx = idx
+    layer.kv_transfer_config = None
     layer.use_deepgemm_mega_mhc = True
     layer.engram = None
     layer.hc_mult = 4
@@ -167,7 +169,7 @@ def test_cross_layer_mega_mhc_preserves_residual_and_delayed_mix(monkeypatch, dr
         first.mlp.tp_size = second.mlp.tp_size = 2
 
     native = MagicMock(side_effect=_mega_mhc_reference)
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", native)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", native)
     first.use_deepgemm_mega_mhc = second.use_deepgemm_mega_mhc = False
     residual_ref, pre_ref = first(positions, states, pre)
     output_ref, final_pre_ref = second(positions, residual_ref, pre_ref)
@@ -233,7 +235,7 @@ def test_cross_layer_mega_mhc_carry_is_local_to_compiled_forward(monkeypatch):
         layer.mlp = MLP()
         layer.hc_pre = layer.hc_pre.side_effect
         layer.hc_post = hc_post_reference
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", _mega_mhc_reference)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", _mega_mhc_reference)
 
     def stack(positions, hidden, pre):
         state = deepseek_v41_module.DecoderMHCState()
@@ -264,12 +266,31 @@ def test_cross_layer_mega_mhc_falls_back_at_unsupported_boundary(monkeypatch, bo
     pre = torch.rand(2, 4)
     collapsed = states[:, 0, :]
     native = MagicMock(return_value=(states, collapsed, pre, torch.eye(4).repeat(2, 1, 1), pre))
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", native)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", native)
     state = deepseek_v41_module.DecoderMHCState()
     first(torch.arange(2), states, pre, next_layer=second, mhc_state=state)
     assert state.attention_inputs is None
     native.assert_called_once()
     first.hc_post.assert_called_once()
+
+
+@pytest.mark.usefixtures("a5_device")
+def test_cross_layer_a5_packed_qkv_preserves_activation_and_scale(monkeypatch):
+    layer = _cross_layer_fixture(DeepseekV41DecoderLayer, 1)
+    residual = torch.randn(2, 4, 1024, dtype=torch.bfloat16)
+    x = residual[:, 0]
+    mixes = MHCMixes(torch.rand(2, 4), torch.rand(2, 4), torch.rand(2, 4, 4))
+    activation, scale = torch.empty_like(x), torch.rand(2)
+    packed = MagicMock(return_value=(residual, x, mixes.post, mixes.comb, mixes.pre, activation, scale))
+    monkeypatch.setattr(mhc_ops, "mega_mhc_qkv", packed)
+    monkeypatch.setattr(layer, "_can_emit_packed_attention_input", lambda _: True)
+    state = deepseek_v41_module.DecoderMHCState()
+    assert layer._prepare_cross_layer_input(x, residual, mixes, state, layer.hc_post) is residual
+    packed.assert_called_once()
+    assert packed.call_args.args[5] is layer.hc_attn_fn
+    assert state.attention_inputs == (x, mixes)
+    assert state.attention_qkv == (activation, scale)
+    layer.hc_post.assert_not_called()
 
 
 @pytest.mark.parametrize("layout", ["local", "tp", "sp", "pcp", "empty"])
@@ -284,7 +305,7 @@ def test_cross_layer_mega_mhc_accepts_optional_fused_ffn_without_repeating_mlp(m
     moe_output = states[:, 1, :]
     comb = torch.eye(4).repeat(rows, 1, 1)
     native = MagicMock(return_value=(states, bf16_input, pre, comb, pre))
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", native)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", native)
 
     class FusedMLP(torch.nn.Module):
         tp_size = 1
@@ -361,7 +382,7 @@ def test_mega_mhc_ffn_uses_layer_layout_after_model_tag_exits(monkeypatch, draft
     outputs = (residual, x, mixes.post, mixes.comb, mixes.pre)
     mlp.forward_after_mega_mhc.return_value = outputs
     fallback = MagicMock(return_value=outputs)
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", fallback)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", fallback)
     layer._forward_ffn(x, residual, mixes, input_ids=None)
     assert layer.prefill_context_parallel_size == 8
     assert mlp.forward_after_mega_mhc.call_count == (1 if draft else 0)
@@ -442,6 +463,7 @@ def test_v41_forward_threads_pre_mix_through_fused_hc_pre():
     layer.post_attention_layernorm.assert_called_once_with(collapsed)
     layer.mlp.assert_called_once_with(
         normalized,
+        hidden_states_fp32=None,
         input_ids=input_ids,
         already_sequence_parallel=False,
     )
@@ -530,10 +552,13 @@ def test_v41_mhc_deployment(monkeypatch, connector, role, child_role, enabled, d
     op = MagicMock(return_value=(x, None, residual, mixes.post, mixes.comb, mixes.pre))
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", op)
     layer._forward_ffn(x, residual, mixes, None)
-    prepared = layer._try_fuse_attention_input(x, residual, mixes, deepseek_v41_module.DecoderMHCState())
-    assert (prepared is not None) == enabled
+    state = deepseek_v41_module.DecoderMHCState()
+    updated = layer._prepare_cross_layer_input(x, residual, mixes, state, layer.hc_post)
+    assert updated is residual
+    assert (state.attention_inputs is not None) == enabled
     assert op.call_count == (2 if enabled else 0)
-    assert layer.hc_post.call_count == layer.hc_pre.call_count == norm.call_count == int(not enabled)
+    assert layer.hc_post.call_count == 2 * int(not enabled)
+    assert layer.hc_pre.call_count == norm.call_count == int(not enabled)
     layer.mlp.assert_called_once()
 
 
@@ -557,8 +582,10 @@ def test_v41_hc_post_pre_norm_requires_supported_checkpoint(monkeypatch, hc_mult
         1e-6,
         1e-6,
         sinkhorn_iters,
+        hc_post=MagicMock(return_value=residual),
     )
-    assert (result is not None) == enabled
+    assert result.residual is residual
+    assert (result.hidden is x) == enabled
     assert fused.call_count == int(enabled)
 
 
@@ -728,17 +755,21 @@ def test_v41_cross_layer_fusion_independent_of_token_count(monkeypatch, num_toke
     fused = MagicMock(return_value=(x, None, residual, post, comb, pre_mix))
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", fused)
     state = deepseek_v41_module.DecoderMHCState()
-    prepared = layer._try_fuse_attention_input(x, residual, MHCMixes(pre=pre_mix, post=post, comb=comb), state)
+    updated = layer._prepare_cross_layer_input(
+        x, residual, MHCMixes(pre=pre_mix, post=post, comb=comb), state, layer.hc_post
+    )
+    assert updated is residual
 
     assert state.attention_qkv is None
     if num_tokens == 0:
-        assert prepared is None
+        assert state.attention_inputs is None
+        layer.hc_post.assert_called_once_with(x, residual, post, comb)
         fused.assert_not_called()
     else:
-        assert prepared == (residual, (x, MHCMixes(pre=pre_mix, post=post, comb=comb)))
+        layer.hc_post.assert_not_called()
+        assert state.attention_inputs == (x, MHCMixes(pre=pre_mix, post=post, comb=comb))
         fused.assert_called_once()
         assert fused.call_args.kwargs["return_fp32"] is False
-    layer.hc_post.assert_not_called()
     layer.hc_pre.assert_not_called()
     layer.input_layernorm.assert_not_called()
 
@@ -853,10 +884,10 @@ def test_v41_dspark_propagates_delayed_mix_and_collapses_final_stream(cross_laye
 )
 def test_v41_mhc_fallback_stays_on_selected_device(monkeypatch, adapter, custom_ops):
     enabled = MagicMock(return_value=custom_ops)
-    monkeypatch.setattr(deepseek_v41_module, "enable_custom_op", enabled)
+    monkeypatch.setattr("vllm_ascend.utils.enable_custom_op", enabled)
     monkeypatch.setattr(deepseek_v41_module, "DeviceOperator", adapter)
     native = MagicMock()
-    monkeypatch.setattr(deepseek_v41_module, "mega_mhc", native)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", native)
     layer = _layer()
     custom = MagicMock()
     monkeypatch.setattr(
@@ -877,13 +908,15 @@ def test_v41_mhc_fallback_stays_on_selected_device(monkeypatch, adapter, custom_
         result = layer._forward_ffn(x, residual, mixes, input_ids=None)
         layer.hc_post.assert_called_once()
         assert result[0] is residual and result[1] is x and result[2] == mixes
-        assert layer._try_fuse_attention_input(x, residual, mixes, deepseek_v41_module.DecoderMHCState()) is None
+        state = deepseek_v41_module.DecoderMHCState()
+        previous_post = MagicMock(return_value=residual)
+        assert layer._prepare_cross_layer_input(x, residual, mixes, state, previous_post) is residual
+        previous_post.assert_called_once_with(x, residual, mixes.post, mixes.comb)
+        assert state.attention_inputs is None
+        layer.hc_pre.assert_called_once()
         if adapter is A5DeviceAdaptor:
             enabled.assert_not_called()
-        if adapter is BaseDeviceAdaptor and custom_ops:
-            assert dispatch.call_count == 2
-        else:
-            dispatch.assert_not_called()
+        assert dispatch.call_count == 2
     native.assert_not_called()
     custom.assert_not_called()
 
