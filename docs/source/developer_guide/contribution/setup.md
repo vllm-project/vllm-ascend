@@ -146,11 +146,25 @@ The fastest way to get a test environment is a container image. The container ne
         -it $IMAGE bash
     ```
 
-After an NPU container starts, install the development packages for your checkout. The nightly image already contains vLLM and vLLM Ascend:
+### Check a nightly image before running unit tests
+
+The `nightly-main` tag moves independently of your local checkout. A version mismatch can cause an import error before pytest collects any tests. Inside the container, compare the **vLLM** commit in the [image build information](./nightly_ci_test.md#inspecting-image-build-versions) with the commit verified for your vLLM Ascend `main` checkout.
 
 ```bash
+# Use your mounted checkout instead if you are testing local changes.
 cd /vllm-workspace/vllm-ascend/
+cat .github/vllm-main-verified.commit
+python3 -c 'import json, sys; print(json.load(sys.stdin)["components"]["vllm"]["commit_sha"])' \
+    < /usr/share/vllm-ascend/build-info.json
+```
+
+If the commits differ or the image does not record a commit, use a matching image or follow [Run CI locally](#run-ci-locally) to install the verified vLLM revision. The build information describes the original image and does not change when you reinstall packages.
+
+The image includes the runtime packages. Install the test dependencies from the same checkout before running pytest, especially if pytest reports a missing plugin such as `pytest-mock`:
+
+```bash
 python3 -m pip install -r requirements-dev.txt
+python3 -m pip check
 ```
 
 ??? note "Mirrors that speed up downloads in mainland China"
