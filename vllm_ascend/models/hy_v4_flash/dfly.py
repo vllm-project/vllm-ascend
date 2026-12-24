@@ -15,7 +15,6 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.hy_v4.common.dfly_speculator import HYV4DFlyQueryModel
 from vllm.models.hy_v4.nvidia.dfly import (
     HYV4DFlyFeedForward,
-    HYV4DFlyForCausalLM,
     HYV4DFlyFusion,
     HYV4DFlyHiddenCorrection,
 )
@@ -30,6 +29,7 @@ from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
 from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, project_fp32_lm_head
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
+from vllm_ascend.utils import vllm_version_is
 
 CHECKPOINT_PREFIX = DFLY_CHECKPOINT_PREFIX
 MODEL_PREFIX = "dfly"
@@ -198,7 +198,9 @@ class FlashDFlyDraft(nn.Module):
 
     @staticmethod
     def is_unused_checkpoint_weight(name: str) -> bool:
-        return HYV4DFlyForCausalLM.is_unused_checkpoint_weight(name)
+        # The slot-zero draft shares the target head and has no confidence head.
+        ignored = ("confidence_head.",) if vllm_version_is("0.35.0") else ("confidence_head.", "lm_head.")
+        return not name.startswith(CHECKPOINT_PREFIX) or name.removeprefix(CHECKPOINT_PREFIX).startswith(ignored)
 
     @staticmethod
     def _normalize_weight_name(name: str) -> str:

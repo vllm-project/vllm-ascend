@@ -100,6 +100,8 @@ def test_checkpoint_filter_keeps_confidence_head_for_fuse012(uses_logit_correcti
     draft_cls = Fuse012DFlyDraft if uses_logit_correction else FlashDFlyDraft
     skip = draft_cls.is_unused_checkpoint_weight
     assert skip("model.dfly_layers.confidence_head.proj.weight") is not uses_logit_correction
+    if not vllm_version_is("0.35.0") and not uses_logit_correction:
+        assert skip("model.dfly_layers.lm_head.weight")
     assert skip("model.layers.0.mlp.up_proj.weight")
     assert not skip("model.dfly_layers.0.mlp.up_proj.weight")
 
