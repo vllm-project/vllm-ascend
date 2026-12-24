@@ -273,11 +273,15 @@ class AscendModelState(DefaultModelState):
         compilation = self.vllm_config.compilation_config
         parallel = self.vllm_config.parallel_config
         model = getattr(self, "model", None)
-        # The state holds the outer CausalLM wrapper; `has_engram` and
-        # `can_capture_engram_producer` live on its inner model. The wrapper only
-        # exposes `supports_engram_graph_producer`, which is also False when
-        # Engram is absent, so read the inner model's attributes.
-        inner_model = getattr(model, "model", model)
+        # The state holds the outer CausalLM wrapper, whose nesting differs:
+        #   plain wrapper:           model.model -> inner model
+        #   vision-language wrapper: model.language_model.model -> inner model
+        # `has_engram` and `can_capture_engram_producer` live on the inner
+        # model; the outer wrapper only exposes `supports_engram_graph_producer`,
+        # which is also False when Engram is absent. Resolve both wrapper shapes
+        # before reading those attributes.
+        language_model = getattr(model, "language_model", model)
+        inner_model = getattr(language_model, "model", language_model)
         has_engram = bool(getattr(inner_model, "has_engram", False))
         can_capture_engram = getattr(inner_model, "can_capture_engram_producer", None)
         if can_capture_engram is not None:

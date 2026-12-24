@@ -637,6 +637,25 @@ def test_trim_threshold_gate_requires_capturable_engram_lookups(capturable, expe
     assert layers.trim_threshold == expected
 
 
+@pytest.mark.parametrize(("capturable", "expected"), [(True, 768), (False, None)])
+def test_trim_threshold_gate_reads_engram_attributes_through_vl_wrapper(capturable, expected):
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: capturable)
+    # The vision-language wrapper nests the language-model wrapper under
+    # `language_model`; it has no `.model` attribute of its own.
+    vl_wrapper = SimpleNamespace(
+        language_model=SimpleNamespace(model=inner),
+        requires_raw_input_tokens=True,
+    )
+    state = _gate_state(model=vl_wrapper)
+    layers = SimpleNamespace(window=128, trim_threshold=None)
+
+    AscendModelState._initialize_replay_trim_threshold(state, layers)
+
+    assert layers.trim_threshold == expected
+
+
 @pytest.mark.parametrize("num_late_aux", [0, 3])
 def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux):
     selected = tuple(range(num_late_aux))
