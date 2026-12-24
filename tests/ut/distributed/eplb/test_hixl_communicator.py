@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import gc
+import json
 import sys
 import weakref
 from types import SimpleNamespace
@@ -149,6 +150,7 @@ def test_hixl_reads_registered_remote_expert(monkeypatch):
     )
     monkeypatch.setattr(eplb_communicator, "get_ip", lambda: "192.0.2.1")
     monkeypatch.setattr(eplb_communicator, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(eplb_communicator, "is_950", lambda: False)
 
     group = MagicMock()
     group.rank.return_value = 0
@@ -209,7 +211,7 @@ def test_hixl_reads_registered_remote_expert(monkeypatch):
     communicator.execute()
 
     assert engine.local_engine == "192.0.2.1:12345"
-    assert engine.options == {}
+    assert engine.options == {"BufferPool": "0:0"}
     assert engine.connected == [("192.0.2.2:12346", 300_000)]
     assert len(engine.registered) == 1
     assert (engine.registered[0].addr, engine.registered[0].len) == (0, 2_097_152)
@@ -551,6 +553,7 @@ def test_initialization_rollback_failure_bypasses_rpc_and_retains_storage(monkey
     )
     monkeypatch.setattr(eplb_communicator, "get_ip", lambda: "192.0.2.1")
     monkeypatch.setattr(eplb_communicator, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(eplb_communicator, "is_950", lambda: False)
     device = communicator._device
     model_communicator = eplb_communicator.AscendHixlEplbCommunicator(
         communicator._cpu_group, [[_Tensor(1000, device)]], [_Tensor(2000, device)]
@@ -614,6 +617,7 @@ def _shared_models(monkeypatch, *, peer_metadata=None):
     monkeypatch.setattr(eplb_communicator, "is_weak_contiguous", lambda _tensor: True)
     monkeypatch.setattr(eplb_communicator, "get_ip", lambda: "192.0.2.1")
     monkeypatch.setattr(eplb_communicator, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(eplb_communicator, "is_950", lambda: False)
 
     def gather(gathered, state, **_kwargs):
         gathered[0] = state
@@ -855,3 +859,39 @@ def test_hixl_session_registers_and_reads_into_every_layout_buffer(monkeypatch):
     assert [(descriptor.local_addr, descriptor.remote_addr, descriptor.len) for descriptor in descriptors] == [
         (6000, 12000, 4)
     ]
+
+
+@pytest.mark.parametrize(
+    ("probe", "expected"),
+    [
+        (
+            lambda: True,
+            {
+                "BufferPool": "0:0",
+                "GlobalResourceConfig": json.dumps({"comm_resource_config.link_priority": "PEER2PEER"}),
+            },
+        ),
+        (lambda: False, {"BufferPool": "0:0"}),
+        (MagicMock(side_effect=RuntimeError("device probe failed")), {"BufferPool": "0:0"}),
+    ],
+    ids=["ascend_950", "non_950", "probe_failure"],
+)
+def test_derive_hixl_init_options(monkeypatch, probe, expected):
+    monkeypatch.setattr(eplb_communicator, "is_950", probe)
+
+    options = eplb_communicator._derive_hixl_init_options(torch.device("cpu"))
+
+    assert options == expected
+    assert eplb_communicator._HIXL_INIT_OPTIONS == {"BufferPool": "0:0"}
+
+
+def test_hixl_session_initialize_passes_derived_950_options(monkeypatch):
+    session, models, engine = _shared_models(monkeypatch)
+    monkeypatch.setattr(eplb_communicator, "is_950", lambda: True)
+
+    session.initialize(models)
+
+    assert engine.options == {
+        "BufferPool": "0:0",
+        "GlobalResourceConfig": json.dumps({"comm_resource_config.link_priority": "PEER2PEER"}),
+    }

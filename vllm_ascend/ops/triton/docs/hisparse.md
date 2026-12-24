@@ -199,12 +199,13 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   page size. A 128-row page uses one flag and a 1792-row page uses seven.
   Each such scan uploads 4 KiB from fresh pinned memory and reuses the device
   buffer on the bound stream. Tags outside the window stay intact.
-  Smaller batches pass 32 scalar IDs directly, repeating the last ID to fill
-  unused entries. Power-of-two pages use a bit mask and other page sizes
+  Smaller batches pass 32 IDs, repeating the last ID to fill unused entries.
+  Warmup checks whether the compiled launcher takes a tuple or requires
+  separate scalar arguments. Runtime calls reuse that choice.
+  Power-of-two pages use a bit mask and other page sizes
   use inclusive integer slot bounds. Both stay exact at the largest supported slot.
   All three kernels are prewarmed with a negative state sentinel. The worker
-  compiles the tuple signature once and passes its elements individually to
-  the compiled Ascend launcher. Changing IDs or the number of active states
+  compiles the tuple signature once. Changing IDs or the number of active states
   changes runtime arguments or the launch grid.
   Each program covers up to 2048 tags for one group and active state.
 - These operations do not change quantization or Attention arithmetic. Pure

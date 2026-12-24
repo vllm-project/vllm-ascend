@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config, resolve_kv_cache_block_sizes
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -26,6 +26,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, get_indexer_cp_size
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -196,8 +197,14 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert all(raw[name] is raw[owner] for name, owner in pairs.items())
     assert len({id(t) for t in raw.values()}) == len(specs) - len(pairs)
 
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_cache = generate_scheduler_kv_cache_config([config])
+    else:
+        scheduler_cache = replace(config, kv_cache_tensors=[])
     coordinator = get_kv_cache_coordinator(
-        generate_scheduler_kv_cache_config([config]),
+        scheduler_cache,
         max_model_len=8192,
         max_in_flight_tokens=512,
         enable_caching=True,
@@ -255,7 +262,12 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
             assert layouts["main.index_cache"].block_size == 256 * shards
             assert layouts["main"].page_size_bytes == layouts["main.index_cache"].page_size_bytes == 2 * page_bytes
     built = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, groups, 5)
-    scheduler_cache = generate_scheduler_kv_cache_config([built])
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_cache = generate_scheduler_kv_cache_config([built])
+    else:
+        scheduler_cache = replace(built, kv_cache_tensors=[])
     assert scheduler_cache.num_blocks == built.num_blocks == 5
     config.cache_config.block_size = min(spec.block_size for spec in layouts.values())
     assert get_indexer_cp_size(config) == shards  # Final scheduling spans may exceed the initial 128-token page.
@@ -273,7 +285,12 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
 def test_minimax_group_admission_prefix_reuse_and_recycling(tp):
     config = _config(tp, 512)
     plan = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, _minimax_groups(config, tp), 8)
-    plan = generate_scheduler_kv_cache_config([plan])
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        plan = generate_scheduler_kv_cache_config([plan])
+    else:
+        plan = replace(plan, kv_cache_tensors=[])
     block_size = 128 * tp
     coordinator = get_kv_cache_coordinator(
         kv_cache_config=plan,

@@ -4,7 +4,7 @@
 
 Registers ``qwen4_moe`` config loading, ``Qwen4MoeForConditionalGeneration``
 config verification (including defaulting ``tokenizer_mode="auto"`` to
-``"qwen4"``), breakable CUDA graph membership, and PLE Engram layer-field
+``"qwen4"``), and PLE Engram layer-field
 mapping until all supported vLLM versions include upstream PR #71659.
 """
 
@@ -12,7 +12,6 @@ import importlib.util
 from typing import Any
 
 from vllm.config import ModelConfig
-from vllm.config import vllm as vllm_config
 from vllm.logger import logger
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
@@ -109,10 +108,6 @@ def apply_qwen4_config_patch() -> None:
     if _QWEN4_MOE_ARCHITECTURE not in MODELS_CONFIG_MAP:
         base_verifier = MODELS_CONFIG_MAP.get(_QWEN4_EXP_ARCHITECTURE, VerifyAndUpdateConfig)
         MODELS_CONFIG_MAP[_QWEN4_MOE_ARCHITECTURE] = _build_qwen4_moe_verifier(base_verifier)
-
-    breakable_archs = getattr(vllm_config, "DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES", None)
-    if isinstance(breakable_archs, (set, frozenset)) and _QWEN4_EXP_ARCHITECTURE in breakable_archs:
-        vllm_config.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = breakable_archs | {_QWEN4_MOE_ARCHITECTURE}
 
     if importlib.util.find_spec("vllm.config.engram") is not None:
         from vllm.config import engram as vllm_engram

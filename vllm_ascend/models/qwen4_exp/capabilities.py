@@ -21,7 +21,7 @@ def use_qwen4_compatibility_backend() -> bool:
 
 @lru_cache(maxsize=1)
 def use_qsa_hotpath() -> bool:
-    """Return whether the A3/A5 QSA optimization bundle is available."""
-    if get_ascend_device_type() not in {AscendDeviceType.A3, AscendDeviceType.A5}:
+    """Return whether the A2/A3/A5 QSA optimization bundle is available."""
+    if get_ascend_device_type() not in {AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5}:
         return False
     return _QSA_KERNEL_BUNDLE_AVAILABLE

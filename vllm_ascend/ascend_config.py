@@ -452,14 +452,29 @@ class RlConfig:
             )
         ascend_config.weight_nz_mode = 0
 
-        from vllm_ascend.platform import _disable_expandable_segments
-
-        _disable_expandable_segments()
+        RlConfig._disable_expandable_segments()
 
         if self.enable_batch_invariant:
             os.environ["VLLM_BATCH_INVARIANT"] = "1"
 
         os.environ["VLLM_SERVER_DEV_MODE"] = "1"
+
+    @staticmethod
+    def _disable_expandable_segments() -> None:
+        """Remove the allocator option that conflicts with sleep mode."""
+        npu_alloc_configs = os.getenv("PYTORCH_NPU_ALLOC_CONF", "")
+        if not npu_alloc_configs:
+            return
+
+        filtered_configs = [
+            config.strip()
+            for config in npu_alloc_configs.split(",")
+            if config.strip() and not config.strip().startswith("expandable_segments:")
+        ]
+        updated_configs = ",".join(filtered_configs)
+        if updated_configs != npu_alloc_configs:
+            os.environ["PYTORCH_NPU_ALLOC_CONF"] = updated_configs
+            logger.info("Removed expandable_segments from PYTORCH_NPU_ALLOC_CONF: %s", updated_configs)
 
 
 @config(config=ConfigDict(frozen=True))
@@ -700,6 +715,7 @@ class AscendConfig:
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
             "kv_pool_range_debug": false,
+            "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
             "force_eplb_peak_to_mean": 1.0,
@@ -770,6 +786,7 @@ class AscendConfig:
                 "short_request_first_config": {
                     "enabled": false,
                     "threshold": 256,
+                    "short_queue_policy": "fcfs",
                     "long_max_wait_ms": 0.0
                 },
                 "batch_job_sched_config": {
@@ -789,7 +806,8 @@ class AscendConfig:
                     "bubble_threshold": 5.0,
                     "long_req_block_threshold": 700,
                     "dynamic_max_step": 256
-                }
+                },
+                "decoder_append_prefill_enable": false
             },
             "sparse_kv_offload_config": {
                 "enabled": false,
@@ -839,6 +857,7 @@ class AscendConfig:
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
+    kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     force_eplb_peak_to_mean: float = Field(default=1.0, strict=True, ge=1.0, allow_inf_nan=False)
@@ -892,10 +911,8 @@ class AscendConfig:
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
-    # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
-    operator_timeout_ms: int = 0
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
-    npu_op_timeout_seconds: int = 60
+    npu_op_timeout_seconds: int = Field(default=60, ge=1)
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -1167,7 +1184,10 @@ class AscendConfig:
         if vc.kv_transfer_config is not None and vc.model_config is not None and not vc.model_config.is_deepseek_mla:
             prefill_tp_size = vc.kv_transfer_config.get_from_extra_config("prefill", {"tp_size": 1})["tp_size"]
             decode_tp_size = vc.kv_transfer_config.get_from_extra_config("decode", {"tp_size": 1})["tp_size"]
-            assert prefill_tp_size % decode_tp_size == 0, "Prefill TP size must be divisible by Decode TP size."
+            if prefill_tp_size <= 0 or decode_tp_size <= 0:
+                raise ValueError("KV transfer prefill and decode TP sizes must be positive.")
+            if prefill_tp_size % decode_tp_size:
+                raise AssertionError("Prefill TP size must be divisible by Decode TP size.")
             self.pd_tp_ratio = prefill_tp_size // decode_tp_size
             if self.pd_tp_ratio > 1:
                 num_kv_head = vc.model_config.get_total_num_kv_heads()
@@ -1181,8 +1201,6 @@ class AscendConfig:
                 prefill_tp_size = min(prefill_tp_size, num_kv_head)
                 decode_tp_size = min(decode_tp_size, num_kv_head)
                 self.pd_head_ratio = prefill_tp_size // decode_tp_size
-            if self.pd_tp_ratio == 0:
-                raise AssertionError("Only support P node tp size lagger then D node tp size")
 
         # enable_kv_nz preconditions
         if self.enable_kv_nz:
@@ -1287,11 +1305,6 @@ class AscendConfig:
             # during graph warmup when enable_npugraph_ex is False.
             self.ascend_compilation_config.enable_npugraph_ex = False
 
-        # Reject 0 because HCCL treats it as no timeout.
-        if vc.parallel_config.enable_fault_tolerance and self.npu_op_timeout_seconds < 1:
-            raise ValueError(
-                f"npu_op_timeout_seconds must be an integer of at least 1 second, got {self.npu_op_timeout_seconds}"
-            )
         if vc.parallel_config.enable_fault_tolerance and is_950():
             logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
         return self
@@ -1997,6 +2010,7 @@ class ShortRequestFirstConfig:
     enabled: bool = False
     threshold: int = 256
     long_max_wait_ms: float = 0.0
+    short_queue_policy: Literal["fcfs", "sjf"] = "fcfs"
 
     @model_validator(mode="after")
     def _validate_config(self):
@@ -2060,6 +2074,7 @@ class SchedulerConfig:
 
     enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
+    decoder_append_prefill_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)
@@ -2252,6 +2267,17 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
 
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
+    from vllm_ascend.platform import apply_ascend_breakable_cudagraph_allowlist
+
+    apply_ascend_breakable_cudagraph_allowlist()
+
+    # The P/D ratio calculation needs valid transfer sizes. Check the local
+    # TP and DP settings even when this VllmConfig has a cached AscendConfig.
+    if getattr(vllm_config, "kv_transfer_config", None) is not None:
+        from vllm_ascend.utils import check_kv_extra_config
+
+        check_kv_extra_config(vllm_config)
+
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
     offload_options = additional_config.get("expert_offload_config")
     if "dspark_expert_pool" in additional_config or (

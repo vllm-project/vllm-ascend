@@ -174,6 +174,12 @@ class PyHcclCommunicator:
         )
         if stream is None:
             stream = current_stream()
+        elif type(stream) is torch.Stream:
+            # torch.accelerator returns a generic stream. Unpack the same
+            # stream on its original device to obtain the ACL handle.
+            stream = torch.npu.Stream(
+                stream_id=stream.stream_id, device_index=stream.device_index, device_type=stream.device_type
+            )
         buffer = buffer_type(tensor.data_ptr())
         self.hccl.hcclBroadcast(
             buffer,

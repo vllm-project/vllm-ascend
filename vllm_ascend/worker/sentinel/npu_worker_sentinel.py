@@ -3,6 +3,7 @@
 import json
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -40,6 +41,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.distributed.eplb.eplb_state import refresh_model_routing_tables
 from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel import WorkerRecoveryResult, mooncake_recovery
 from vllm_ascend.worker.sentinel.eplb_redistribute import (
     densify_routing_tables,
@@ -161,6 +163,9 @@ class WorkerSentinel(GPUWorkerSentinel):
         self._fault_lock = threading.Lock()
         # Set before mutating recovery state; only a fully successful recovery clears it.
         self._requires_restart = False
+        if not vllm_version_is("0.35.0"):
+            # NPU uses its own backend validation but inherits Core's scale-down cleanup.
+            self._device_cleanup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FTDeviceCleanup")
         _sentinel = self
 
     def query_mask(self, ft_request: FaultToleranceRequest) -> dict:

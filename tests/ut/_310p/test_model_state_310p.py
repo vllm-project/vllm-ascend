@@ -304,7 +304,9 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
         seq_lens=torch.tensor([9]),
     )
     main = SimpleNamespace(block_table=torch.tensor([[4, 2, 6]]), slot_mapping=torch.tensor([24]))
-    with patch.object(Ascend310PMambaHybridModelState, "prepare_attn", return_value={"main": main}) as prepare:
+    with patch.object(
+        Ascend310PMambaHybridModelState, "prepare_attn", autospec=True, return_value={"main": main}
+    ) as prepare:
         for page in [5, 3]:
             tables = (
                 torch.tensor([[page, 7, 2]]),
@@ -315,7 +317,7 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
             batch.seq_lens_np = np.array([9])
             batch.block_tables_np = tuple(t.numpy() if t is not None else None for t in tables)
             state.prepare_attn(batch, CUDAGraphMode.FULL, tables, None, groups, None)
-            assert prepare.call_args.args[4] == [[], groups[1], [], groups[3]]
+            assert prepare.call_args.args[5] == [[], groups[1], [], groups[3]]
             pos, raw, slot, kv, compressed = state._qsa_rows[0]
             assert (pos.item(), raw.item(), slot.item()) == (8, page, 24)
             assert kv.tolist() == [16, 17, 18, 19, 8, 9, 10, 11, 24, 24, 24, 24]
@@ -373,7 +375,7 @@ def test_native_replay_refreshes_qsa_tables(monkeypatch):
         batch.block_table_generation = object()
         batch.seq_lens_np[0] = 7
         state.prepare_attn(batch, CUDAGraphMode.NONE, tables, None, groups, None)
-        assert prepare.call_args.args[4] is groups
+        assert prepare.call_args.args[5] is groups
         assert state._native_decode_cache is None
         assert main.qsa_310_decode_inputs.rows[0].positions.item() == 6
         assert main.qsa_310_decode_inputs.use_native

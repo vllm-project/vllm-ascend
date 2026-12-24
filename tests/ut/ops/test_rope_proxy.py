@@ -65,29 +65,45 @@ def test_rope_runtime_views_reuse_alternating_row_counts(monkeypatch):
 def test_rope_runtime_views_reuse_draft_list_buffers(monkeypatch):
     state = rope_dsv4.RopeGlobalState()
     monkeypatch.setattr(rope_dsv4, "_ROPE_STATE", state)
-    table = torch.arange(32, dtype=torch.float32).view(8, 1, 1, 4)
-    state.full_rope_cache["base"] = (table, -table)
-    state.registry_summary["base"] = {"default"}
-    state.layer_info["layer"] = ("base", ["default"])
-    state.runtime_buffer["base"] = {"default": (torch.empty_like(table), torch.empty_like(table))}
-    state.spec_runtime_buffer["base"] = {
-        "default": (
-            [torch.empty_like(table), torch.empty_like(table)],
-            [torch.empty_like(table), torch.empty_like(table)],
-        )
-    }
+    monkeypatch.setattr(rope_dsv4, "current_platform", SimpleNamespace(device_type="cpu"))
+    draft = SimpleNamespace(num_scheduled_spec_tokens=0)
+    cfg = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            uses_target_hidden_states=True, num_speculative_tokens=3, speculator_config=draft
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        num_scheduled_spec_tokens=0,
+    )
 
-    target_cos, _ = get_cos_and_sin_dsa(torch.tensor([1, 2]), use_cache=True)
-    draft1_cos, draft1_sin = get_cos_and_sin_dsa(torch.tensor([1, 2]), use_cache=True, draft_index=1)
-    draft2_cos, _ = get_cos_and_sin_dsa(torch.tensor([2, 3]), use_cache=True, draft_index=2)
-    draft1_repeat_cos, draft1_repeat_sin = get_cos_and_sin_dsa(torch.tensor([4, 5]), use_cache=True, draft_index=1)
+    def register(name):
+        ComplexExpRotaryEmbedding(cfg, name, 8, 8, 16, 10000, 1, apply_yarn_scaling=False)
 
-    assert draft1_cos["layer"] is draft1_repeat_cos["layer"]
-    assert draft1_sin["layer"] is draft1_repeat_sin["layer"]
-    assert draft1_cos["layer"] is not target_cos["layer"]
-    assert draft1_cos["layer"] is not draft2_cos["layer"]
-    torch.testing.assert_close(draft1_repeat_cos["layer"], table[4:6])
-    torch.testing.assert_close(draft1_repeat_sin["layer"], -table[4:6])
+    register("prefill")
+    key, _ = state.layer_info["prefill"]
+    target = state.runtime_buffer[key]["default"]
+    assert not state.spec_runtime_buffer.get(key)
+    positions = torch.tensor([1, 2])
+    target_views = get_cos_and_sin_dsa(positions, use_cache=True)
+    for view, table in zip(target_views, state.full_rope_cache[key], strict=True):
+        torch.testing.assert_close(view["prefill"], table[positions])
+
+    # A drafter can register the same RoPE config after a context-only worker.
+    draft.num_scheduled_spec_tokens = 3
+    register("decode")
+    buffers = state.spec_runtime_buffer[key]["default"]
+    register("decode.1")
+    assert state.runtime_buffer[key]["default"] is target
+    assert state.spec_runtime_buffer[key]["default"] is buffers
+    first = get_cos_and_sin_dsa(positions, use_cache=True, draft_index=1)
+    last = get_cos_and_sin_dsa(positions, use_cache=True, draft_index=3)
+    repeat = get_cos_and_sin_dsa(torch.tensor([4, 5]), use_cache=True, draft_index=1)
+    for i, table in enumerate(state.full_rope_cache[key]):
+        assert len(buffers[i]) == 3
+        assert first[i]["decode"] is repeat[i]["decode"]
+        assert first[i]["decode"] is not target_views[i]["prefill"]
+        assert last[i]["decode"].data_ptr() == buffers[i][2].data_ptr()
+        torch.testing.assert_close(last[i]["decode"], table[positions])
+        torch.testing.assert_close(repeat[i]["decode"], table[4:6])
 
 
 def test_plain_rope_disables_yarn_explicitly():

@@ -9,6 +9,9 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_ascend._310p.worker.v2.model_runner as model_runner_module
 from vllm_ascend._310p.worker.v2.model_runner import NPUModelRunner310V2
@@ -71,7 +74,13 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
     runner.compilation_config.static_forward_context = layers
     runner._allocate_kv_cache_tensors.return_value = caches
     kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=256), uses_slot_mapping=True)],
+        kv_cache_groups=[
+            SimpleNamespace(
+                block_size=256,
+                uses_slot_mapping=True,
+                block_table_width=lambda _cfg, _max_len: 2,
+            )
+        ],
         needs_kv_cache_zeroing=False,
     )
 
@@ -245,33 +254,6 @@ def test_init_model_state_routes_qwen35_hybrid_to_310p() -> None:
     hybrid_cls.assert_called_once_with(vllm_config, model, encoder_cache, device)
 
 
-def test_get_kv_cache_spec_restores_qwen35_linear_attn() -> None:
-    """Qwen3.5 GDN layers may be omitted by upstream V2; 310P restores them."""
-    runner = object.__new__(NPUModelRunner310V2)
-    runner.device = torch.device("cpu")
-    runner.vllm_config = object()
-    restored = object()
-    linear_layer = SimpleNamespace(get_kv_cache_spec=lambda _cfg: restored)
-    runner.compilation_config = SimpleNamespace(
-        static_forward_context={
-            "model.layers.0.self_attn": object(),
-            "model.layers.1.linear_attn": linear_layer,
-            "model.layers.2.linear_attn": SimpleNamespace(get_kv_cache_spec=lambda _cfg: None),
-        }
-    )
-
-    with patch.object(
-        NPUModelRunner,
-        "get_kv_cache_spec",
-        return_value={"model.layers.0.self_attn": object()},
-    ):
-        specs = runner.get_kv_cache_spec()
-
-    assert "model.layers.1.linear_attn" in specs
-    assert specs["model.layers.1.linear_attn"] is restored
-    assert "model.layers.2.linear_attn" not in specs
-
-
 def test_kv_cache_allocation_qwen35_mamba_stays_nd() -> None:
     """Qwen3.5 hybrid Mamba/GDN state must stay ND (not FRACTAL_NZ)."""
 
@@ -285,7 +267,7 @@ def test_kv_cache_allocation_qwen35_mamba_stays_nd() -> None:
     layer_name = "model.layers.1.linear_attn"
     kv_cache_config = SimpleNamespace(
         num_blocks=2,
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=[layer_name])],
+        kv_cache_groups=[SimpleNamespace(kv_cache_specs={layer_name: spec})],
         kv_cache_tensors=[
             SimpleNamespace(
                 size=160,
@@ -296,7 +278,7 @@ def test_kv_cache_allocation_qwen35_mamba_stays_nd() -> None:
     )
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
-    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.cache_config = SimpleNamespace(cache_dtype="auto", get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC)
     runner.kernel_block_sizes = [1]
     runner.attn_groups = [[SimpleNamespace(backend=object, layer_names=[layer_name])]]
 
@@ -328,8 +310,7 @@ def test_main_mamba_descriptor_allocates_private_per_layer_pages() -> None:
         num_blocks=2,
         kv_cache_groups=[
             SimpleNamespace(
-                kv_cache_spec=spec,
-                layer_names=layer_names,
+                kv_cache_specs={name: spec for name in layer_names},
             )
         ],
         kv_cache_tensors=[
@@ -341,7 +322,7 @@ def test_main_mamba_descriptor_allocates_private_per_layer_pages() -> None:
     )
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
-    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.cache_config = SimpleNamespace(cache_dtype="auto", get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC)
     runner.kernel_block_sizes = [1]
     runner.attn_groups = [[SimpleNamespace(backend=object, layer_names=layer_names)]]
 
@@ -774,7 +755,13 @@ def test_initialize_kv_cache_marks_310p_target_and_draft_groups(monkeypatch) -> 
     runner.max_model_len = 512
     runner.speculator = MagicMock(spec=model_runner_module.DraftModelSpeculator)
     kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=256), uses_slot_mapping=True)],
+        kv_cache_groups=[
+            SimpleNamespace(
+                block_size=256,
+                uses_slot_mapping=True,
+                block_table_width=lambda _cfg, _max_len: 2,
+            )
+        ],
         needs_kv_cache_zeroing=False,
     )
 
@@ -828,7 +815,7 @@ def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
     spec = FakeAttentionSpec()
     kv_cache_config = SimpleNamespace(
         num_blocks=2,
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=["model.layers.0.self_attn"])],
+        kv_cache_groups=[SimpleNamespace(kv_cache_specs={"model.layers.0.self_attn": spec})],
         kv_cache_tensors=[
             SimpleNamespace(
                 size=8192,
@@ -839,7 +826,7 @@ def test_kv_cache_allocation_uses_separate_nz_k_and_v() -> None:
     )
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
-    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.cache_config = SimpleNamespace(cache_dtype="auto", get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC)
     runner.kernel_block_sizes = [64]
     runner.attn_groups = [[SimpleNamespace(backend=FakeBackend, layer_names=["model.layers.0.self_attn"])]]
 
@@ -903,8 +890,7 @@ def test_main_attention_descriptor_allocates_private_kv_per_layer() -> None:
         num_blocks=2,
         kv_cache_groups=[
             SimpleNamespace(
-                kv_cache_spec=spec,
-                layer_names=layer_names,
+                kv_cache_specs={name: spec for name in layer_names},
             )
         ],
         kv_cache_tensors=[
@@ -916,7 +902,7 @@ def test_main_attention_descriptor_allocates_private_kv_per_layer() -> None:
     )
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
-    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.cache_config = SimpleNamespace(cache_dtype="auto", get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC)
     runner.kernel_block_sizes = [64]
     runner.attn_groups = [[SimpleNamespace(backend=FakeBackend, layer_names=layer_names)]]
     allocations = []
@@ -973,71 +959,39 @@ def test_worker_selects_v2_runner_on_310p() -> None:
     runner_cls.assert_called_once_with(worker.vllm_config, worker.device)
 
 
+def _adjust_kernel_block_sizes(block_sizes, head_sizes):
+    specs = {
+        f"layer_{i}": AttentionSpec(block_size=b, num_kv_heads=1, head_size=h, dtype=torch.float16)
+        for i, (b, h) in enumerate(zip(block_sizes, head_sizes))
+    }
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.kernel_block_sizes = [128]
+    runner.attn_groups = [
+        [
+            SimpleNamespace(
+                backend=SimpleNamespace(
+                    get_name=lambda: "FAKE_ATTENTION", get_supported_kernel_block_sizes=lambda: [128, 64]
+                )
+            )
+        ]
+    ]
+    group = KVCacheGroup(specs, FullAttentionManager.config(), block_sizes[0])
+    runner._adjust_kernel_block_sizes(SimpleNamespace(kv_cache_groups=[group]))
+    return runner.kernel_block_sizes
+
+
 @pytest.mark.parametrize(
     ("block_sizes", "head_sizes", "expected_kernel_size"),
     [([64], [128], 64), ([128], [128], 128), ([128], [256], 64), ([256], [128], 128), ([128, 64], [128, 128], 64)],
 )
 def test_adjust_kernel_block_sizes_respects_physical_blocks(block_sizes, head_sizes, expected_kernel_size):
-    class FakeAttentionSpec:
-        def __init__(self, block_size, head_size):
-            self.block_size = block_size
-            self.head_size = head_size
-
-    from vllm_ascend.core import kv_cache_compat
-
-    class FakeUniformTypeKVCacheSpecs:
-        def __init__(self, specs):
-            self.kv_cache_specs = dict(enumerate(specs))
-
-    specs = [FakeAttentionSpec(b, h) for b, h in zip(block_sizes, head_sizes)]
-    group_spec = specs[0] if len(specs) == 1 else FakeUniformTypeKVCacheSpecs(specs)
-    runner = object.__new__(NPUModelRunner310V2)
-    runner.kernel_block_sizes = [128]
-    runner.attn_groups = [
-        [
-            SimpleNamespace(
-                backend=SimpleNamespace(
-                    get_name=lambda: "FAKE_ATTENTION", get_supported_kernel_block_sizes=lambda: [128, 64]
-                )
-            )
-        ]
-    ]
-    config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=group_spec, layer_names=list(range(len(specs))))]
-    )
-    with (
-        patch.object(model_runner_module, "AttentionSpec", FakeAttentionSpec),
-        patch.object(kv_cache_compat, "UniformTypeKVCacheSpecs", FakeUniformTypeKVCacheSpecs),
-    ):
-        runner._adjust_kernel_block_sizes(config)
-    assert runner.kernel_block_sizes == [expected_kernel_size]
+    assert _adjust_kernel_block_sizes(block_sizes, head_sizes) == [expected_kernel_size]
     assert all(b % expected_kernel_size == 0 for b in block_sizes)
 
 
 def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
-    class FakeAttentionSpec:
-        block_size = 96
-        head_size = 128
-
-    runner = object.__new__(NPUModelRunner310V2)
-    runner.kernel_block_sizes = [128]
-    runner.attn_groups = [
-        [
-            SimpleNamespace(
-                backend=SimpleNamespace(
-                    get_name=lambda: "FAKE_ATTENTION", get_supported_kernel_block_sizes=lambda: [128, 64]
-                )
-            )
-        ]
-    ]
-    config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=FakeAttentionSpec(), layer_names=["layer"])]
-    )
-    with (
-        patch.object(model_runner_module, "AttentionSpec", FakeAttentionSpec),
-        pytest.raises(NotImplementedError, match="divides every attention cache block size"),
-    ):
-        runner._adjust_kernel_block_sizes(config)
+    with pytest.raises(NotImplementedError, match="divides every attention cache block size"):
+        _adjust_kernel_block_sizes([96], [128])
 
 
 @pytest.mark.parametrize(("n", "capacity"), [(1, 1), (3, 4), (4, 4), (32, 32), (33, 64), (64, 64)])
@@ -1090,6 +1044,7 @@ def test_sparse_qsa_dispatch_checks_padding_capacity(live, width, bucket, capaci
 def test_qsa_padding_allocates_private_pages_for_all_writers():
     class Attention:
         block_size = num_states = 4
+        page_size_bytes = 128
         dtype = torch.float16
         head_size = 8
         num_kv_heads = 1
@@ -1101,7 +1056,7 @@ def test_qsa_padding_allocates_private_pages_for_all_writers():
 
     runner = object.__new__(NPUModelRunner310V2)
     runner.device = torch.device("cpu")
-    runner.cache_config = SimpleNamespace(cache_dtype="auto")
+    runner.cache_config = SimpleNamespace(cache_dtype="auto", get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC)
     runner.model_state = SimpleNamespace(graph_padding_capacity=3)
     runner.kernel_block_sizes = [4] * 5
     runner.attn_groups = []
@@ -1116,7 +1071,7 @@ def test_qsa_padding_allocates_private_pages_for_all_writers():
     for i, name in enumerate(names):
         backend = type("Backend", (), {"get_name": Mock(return_value=name), "uses_qsa_page_major_kv_view": i == 0})
         runner.attn_groups.append([SimpleNamespace(layer_names=[name], backend=backend)])
-        cfg.kv_cache_groups.append(SimpleNamespace(kv_cache_spec=Attention() if i < 3 else Mamba(), layer_names=[name]))
+        cfg.kv_cache_groups.append(SimpleNamespace(kv_cache_specs={name: Attention() if i < 3 else Mamba()}))
         cfg.kv_cache_tensors.append(SimpleNamespace(layers=[name], size=160))
     with (
         patch.object(model_runner_module, "AttentionSpec", Attention),

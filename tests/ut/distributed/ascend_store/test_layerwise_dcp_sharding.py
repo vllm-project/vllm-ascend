@@ -7,12 +7,13 @@ Covers the three adaptations introduced for decode-context parallel:
 - ``LayerwiseKVPoolWorker._is_layerwise_save_leader``: exactly one rank per
   (pcp, dcp, head_or_tp) group must save/allocate; the plain
   ``tp_rank % put_step`` dedup drops every non-zero DCP shard.
-- ``LayerwiseKVPoolWorker._global_group_alloc_size``: with DCP>1 and put_step>1
+- ``GvaDataPlane.group_object_layout``: with DCP>1 and put_step>1
   the shared region must cover all shards, using a per-shard stride
   aligned up to the GVA hugepage size (hybrid DSA groups have
   non-uniform per-layer bytes).
 """
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 
 GVA_ALIGN = 2 * 1024 * 1024
@@ -73,9 +74,9 @@ class TestSaveLeader:
         assert worker._is_layerwise_save_leader() is False
 
 
-class TestGlobalGroupAllocSize:
-    def _sized_worker(self, block_len: list[int], put_step: int, dcp_size: int) -> LayerwiseKVPoolWorker:
-        return _bare_worker(
+class TestGvaGroupObjectLayout:
+    def _gva_plane(self, block_len: list[int], put_step: int, dcp_size: int, dcp_rank: int = 0) -> GvaDataPlane:
+        worker = _bare_worker(
             group_block_len={0: block_len},
             group_num_layers={0: len(block_len)},
             num_layers=len(block_len),
@@ -84,23 +85,25 @@ class TestGlobalGroupAllocSize:
             put_step=put_step,
             pcp_size=1,
             dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
         )
+        return GvaDataPlane(worker)
 
     def test_dcp1_unchanged(self):
         # Uniform 4 layers x 32KB -> plain per_layer * n_global.
-        worker = self._sized_worker([32768] * 4, put_step=4, dcp_size=1)
-        assert worker._global_group_alloc_size(0) == 32768 * 4
+        plane = self._gva_plane([32768] * 4, put_step=4, dcp_size=1)
+        assert plane.group_object_layout(0) == (32768 * 4, 0)
 
     def test_put_step1_no_shard_inflation(self):
         # GQA/MHA: every rank owns a distinct region key -> no x cp_scale.
-        worker = self._sized_worker([32768] * 4, put_step=1, dcp_size=8)
-        assert worker._global_group_alloc_size(0) == 32768 * 4
+        plane = self._gva_plane([32768] * 4, put_step=1, dcp_size=8)
+        assert plane.group_object_layout(0) == (32768 * 4, 0)
 
     def test_dcp2_shard_major_region(self):
-        worker = self._sized_worker([32768] * 4, put_step=4, dcp_size=2)
+        plane = self._gva_plane([32768] * 4, put_step=4, dcp_size=2, dcp_rank=1)
         # sum=128KB -> stride aligned to 2MB; region = stride * cp_scale.
         expected = GVA_ALIGN * 2
-        assert worker._global_group_alloc_size(0) == expected
+        assert plane.group_object_layout(0) == (expected, GVA_ALIGN)
 
     def test_nonuniform_layers_align_stride(self):
         # Hybrid DSA layout with an odd-sized trailing entry: the group byte
@@ -109,11 +112,12 @@ class TestGlobalGroupAllocSize:
         block_len = [131072, 16384, 262144, 131072, 16384, 131072, 65534]
         total = sum(block_len)
         assert total % 16 != 0, "test premise: unaligned group total"
-        worker = self._sized_worker(block_len, put_step=8, dcp_size=8)
-        region = worker._global_group_alloc_size(0)
+        plane = self._gva_plane(block_len, put_step=8, dcp_size=8, dcp_rank=3)
+        region, offset = plane.group_object_layout(0)
         stride = region // 8
         assert stride % GVA_ALIGN == 0, "shard stride must be GVA-aligned"
         assert stride >= total, "aligned stride must still cover the shard"
+        assert offset == 3 * stride
 
 
 if __name__ == "__main__":

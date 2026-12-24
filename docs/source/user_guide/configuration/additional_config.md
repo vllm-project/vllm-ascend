@@ -41,7 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
-| `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
+| `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, Decoder Append-Prefill, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
 | `runtime_config_path`               | str  | `None`  | Path to Runtime Guard JSON config. Default: `<cwd>/runtime/config/runtime_config.json`. See [Runtime Guard](../feature_guide/runtime_guard.md). |
 | `runtime_config_hot_reload`         | bool | `False` | Enable hot-reload of `runtime_config.json` (startup-only; not a JSON field). |
@@ -70,7 +70,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `mlapo_keep_prefill_weights`        | bool | `False` | When True, keep MLAPO prefill weights on NPU instead of freeing them on kv_consumer (decode-only D) nodes. D nodes have normal local-prefill paths (recompute / fallback / preempt) that crash when the weights are freed (issue #11882). Enable this to trade NPU memory for stability. |
 | `weight_nz_mode`                    | int  | `1`     | Weight NZ mode. `0` disables NZ, `1` enables NZ only for quantized weights, and `2` also enables NZ for BF16/FP16 weights when supported. The legacy `VLLM_ASCEND_ENABLE_NZ` environment variable is no longer supported. |
 | `fp8_mode`                          | str  | `"mxfp8"` | How a block-wise FP8 checkpoint (`quant_method: "fp8"`) is executed. `"mxfp8"` re-quantizes the weights to MXFP8, one E8M0 scale per 32 elements. `"native"` keeps the checkpoint's float8 weights and their 128x128 block scales for the block-wise FP8 matmul. `"mxfp8"` remains the default because it is currently the faster of the two; both this option and the MXFP8 implementation will be deprecated and removed once the native path is optimized. See [Native FP8 checkpoints](../feature_guide/quantization.md#3-native-fp8-checkpoints-no-quantization-step-needed). |
-| `enable_fused_mc2`                  | int  | `0`     | Fused MC2 configuration. `0` disables the fused path, `1` selects dispatch-FFN-combine, and `2` selects CANN MegaMoe when the model and parallel configuration support it. Supported fused modes (`1`, `2`, and `3`) fall back to `0` when the target model or MTP draft uses per-layer SwiGLU limits. On 950 DT&950PR products, SiTU models require a CANN MegaMoe wrapper exposing `activation` and `activation_params`; both SiTU parameters are bound from the MoE configuration during initialization. The legacy `VLLM_ASCEND_ENABLE_FUSED_MC2` environment variable is no longer supported. |
+| `enable_fused_mc2`                  | int  | `0`     | Fused MC2 configuration. `0` disables the fused path, `1` selects dispatch-FFN-combine, and `2` selects CANN MegaMoe when the model and parallel configuration support it. On A2 (INT quant paths) in PD-mixed serving (no KV connector configured) MegaMoe is gated by the token count rather than the batch kind: a batch with at most `max_num_seqs * (1 + num_speculative_tokens)` tokens takes the fused operator (decode steps, mixed batches and short prefills alike), and larger batches run the plain dispatch-FFN-combine operator when the EP size is at most 32 or the non-fused MC2/ALLGATHER path otherwise, with both weight layouts retained at load time. Captured ACL graphs apply the same bound at their captured size. Deployments with a KV connector (PD disaggregation or transfer features) and A3/A5 keep the fused operator for every batch. Supported fused modes (`1`, `2`, and `3`) fall back to `0` when the target model or MTP draft uses per-layer SwiGLU limits. On 950 DT&950PR products, SiTU models require a CANN MegaMoe wrapper exposing `activation` and `activation_params`; both SiTU parameters are bound from the MoE configuration during initialization. While CANN MegaMoe is active (`2` or `3` with the operator available and selected by the runtime routing, which requires expert parallelism within 2 to 64 ranks), it keeps the device AI CPU (KFC) communication resources for its own reduce-scatter, so the sequence-parallel GEMM+ReduceScatter fused kernel (both the layer operator and the graph fusion pass) is disabled wherever MegaMoe runs on A2, A3 and A5, and those projections use plain matrix multiplication plus ReduceScatter (aligned decode batches keep the sharded direct write). Model-specific fused MM+ReduceScatter paths that bypass the generic implementation (for example the Kimi K3 O-projection path) are not covered by this guard. Plain dispatch-FFN-combine (`1`) does not hold those resources and keeps the fusion. The legacy `VLLM_ASCEND_ENABLE_FUSED_MC2` environment variable is no longer supported. |
 | `enable_transpose_kv_cache_by_block`| bool | `True`  | Whether to enable transpose KV cache by block. The legacy `VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK` environment variable is no longer supported. |
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
@@ -87,10 +87,13 @@ The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-Single-device expert offload keeps part of the MoE expert weights in CPU memory
-and loads selected experts onto the device. It requires ModelRunner V2, compatible
-quantized expert layers, and Ascend 950 hardware. Tensor, data, pipeline, expert,
+Single-device expert offload stores routed expert weights in CPU memory
+and caches selected experts on the NPU. It requires compatible quantized
+expert layers and Ascend 950 hardware. Tensor, data, pipeline, expert,
 and context parallelism are not supported by this offload path.
+
+See the [MoE Expert Offload Guide](../feature_guide/moe_expert_offload.md)
+for a complete launch command, verification steps, and memory tuning.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
@@ -98,6 +101,13 @@ and context parallelism are not supported by this offload path.
 | `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+
+To keep native routing, set only `enabled` and `num_device_experts`.
+The following example reserves 84 slots per layer.
+
+```bash
+--additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84}}'
+```
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
 choices can change generated text and model accuracy. Both routing fields must be
@@ -336,6 +346,7 @@ also remove both forms of the option, since the default is `false`.
 | ---- | ---- | ------- | ----------- |
 | `enable_balance_scheduling` | bool | `False` | **Deprecated as of v0.33.0**; planned for removal in a future release. Enabling balance scheduling emits a startup warning; keep `false` to use the normal scheduler path. See [RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229). The legacy `VLLM_ASCEND_BALANCE_SCHEDULING` environment variable is no longer supported. |
 | `recompute_scheduler_enable` | bool | `False` | Whether to enable the recompute scheduler. **Only valid on PD-disaggregated D nodes** (`kv_role` is `kv_consumer`). **Do not enable on P nodes or in PD-mixed mode** (no `kv_transfer_config`, `kv_role` is `kv_producer`, or `kv_role` is `kv_both`); startup will fail with a clear error. |
+| `decoder_append_prefill_enable` | bool | `False` | Whether to enable local prefix-cache admission for Decoder Append-Prefill on PD-disaggregated D nodes (`kv_role` is `kv_consumer`). Requires `--enable-prefix-caching` on the Decoder and `--enable-decoder-append-prefill` on the proxy. See [Decoder Append-Prefill](../feature_guide/decoder_append_prefill.md) for details. |
 | `short_request_first_config` | dict | `{}` | Configuration options for ShortRequestFirst prefill scheduling on FCFS synchronous or asynchronous, PD-prefill (P), or PD-mixed nodes. |
 | `batch_job_sched_config` | dict | `{}` | Configuration options for the batch-job-aware scheduler. See [Batch-Job-Aware Scheduler](../feature_guide/batch_job_aware_scheduler.md) for details. |
 | `dyntra_lb_config` | dict | `{}` | Configuration options for DyntraLB load balancing on PD-disaggregated decode nodes. |
@@ -382,7 +393,10 @@ ShortRequestFirst is a waiting-queue policy for FCFS synchronous or asynchronous
 | ---- | ---- | ------- | ----------- |
 | `enabled`                | bool  | `False` | Whether to enable ShortRequestFirst scheduling. |
 | `threshold`              | int   | `256`   | Prompt-length threshold (tokens). Requests with `num_prompt_tokens <= threshold` are treated as short prefills and prioritized over long prefills. |
+| `short_queue_policy`     | str   | `"fcfs"` | Set `enabled` to `true` and this field to `"sjf"` to admit short prefills by increasing token count at enqueue time. Keep `--scheduling-policy fcfs`. The default `"fcfs"` uses arrival order. Recovery and long requests keep their existing order. |
 | `long_max_wait_ms`       | float | `0.0`   | Maximum time a long prefill may wait behind short prefills before it can be promoted ahead of them. `0` disables long-request promotion and keeps strict short-request priority. |
+
+With `short_queue_policy="sjf"`, ShortRequestFirst disables an active `cache_aware_admission_window` and logs a warning. This prevents cache-aware reordering from resetting the `long_max_wait_ms` timer. The default `"fcfs"` leaves the window unchanged. Both policies preserve the prefix caching setting.
 
 **scheduler_config.batch_job_sched_config**
 

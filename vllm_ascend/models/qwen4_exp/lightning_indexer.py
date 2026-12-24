@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any, Protocol, TypeAlias, cast
 
@@ -16,6 +17,8 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
 
@@ -32,6 +35,7 @@ from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
 from .qsa_quantization import INDEXER_HEAD_DIM as _HEAD_DIM
 from .qsa_quantization import INDEXER_METADATA_FIELDS, INDEXER_MXFP4_PACKET_BYTES, indexer_quant_mode
 
+_MAX_INDEXER_PAGE_ROWS = 1024
 _QLI_SMALL_PAGE_STATES = 32
 QSAIndexerCache: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 _QLI_METADATA_CACHE_KEY = "_qsa_int8_qli_v2_metadata_cache"
@@ -131,6 +135,52 @@ class QSAIndexerMetadataProtocol(Protocol):
     logical_positions: torch.Tensor
     query_start_loc: torch.Tensor
     seq_lens: torch.Tensor
+
+
+def _remap_bf16_indexer_pages(
+    cache: torch.Tensor,
+    block_table: torch.Tensor,
+    remapped_tables: dict[tuple[object, ...], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose dense kernel pages in the BF16 slab without moving cache data."""
+    num_pages, page_rows = cache.shape[:2]
+    width = _HEAD_DIM
+    row_stride, misalignment = divmod(cache.stride(0), width)
+    kernel_rows = math.gcd(page_rows, row_stride)
+    if kernel_rows > _MAX_INDEXER_PAGE_ROWS:
+        # HiSparse can pack 1,088 rows at TP1. Split only the operator view.
+        kernel_rows = math.gcd(kernel_rows, _MAX_INDEXER_PAGE_ROWS)
+    if (
+        cache.shape[2:] != (1, width)
+        or cache.stride(1) != width
+        or cache.stride(3) != 1
+        or misalignment
+        or row_stride < page_rows
+        or kernel_rows < 16
+        or kernel_rows % 16
+        or (num_pages - 1) * row_stride + page_rows >= (2**31) * kernel_rows
+    ):
+        if page_rows > _MAX_INDEXER_PAGE_ROWS:
+            raise ValueError(
+                f"Cannot split oversized BF16 LightningIndexerV2 pages (limit {_MAX_INDEXER_PAGE_ROWS} rows): "
+                f"shape={tuple(cache.shape)}, stride={cache.stride()}"
+            )
+        return cache, block_table
+    subpages_per_page = page_rows // kernel_rows
+    kernel_page_stride = row_stride // kernel_rows
+    dense_pages = (num_pages - 1) * kernel_page_stride + subpages_per_page
+    dense = cache.as_strided((dense_pages, kernel_rows, 1, width), (kernel_rows * width, width, width, 1))
+    # Each layer has its own K storage. Only the remapped table is shared.
+    table_view = (block_table.data_ptr(), block_table.shape, block_table.stride())
+    layout = (num_pages, subpages_per_page, kernel_page_stride, table_view)
+    if layout in remapped_tables:
+        return dense, remapped_tables[layout]
+    offsets = torch.arange(subpages_per_page, dtype=block_table.dtype, device=cache.device)
+    local_pages = block_table[..., None] * kernel_page_stride + offsets
+    valid = (block_table >= 0) & (block_table < num_pages)
+    remapped = local_pages.masked_fill_(~valid[..., None], -1).flatten(1)
+    remapped_tables[layout] = remapped
+    return dense, remapped
 
 
 def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
@@ -354,6 +404,7 @@ def qsa_select_paged_tokens_lightning_v2(
     out: torch.Tensor | None = None,
     *,
     indexer_format: QSAIndexerFormat | None = None,
+    hisparse_page_tables: dict[tuple[object, ...], torch.Tensor] | None = None,
     read_block_table: torch.Tensor | None = None,
     out_prefilled: bool = False,
     main_key: torch.Tensor | None = None,
@@ -451,6 +502,19 @@ def qsa_select_paged_tokens_lightning_v2(
     )
     if metadata is None or rows != prepared_rows:
         metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
+    if (
+        not quant_mode
+        and hisparse_page_tables is not None
+        and k_in.dtype == torch.bfloat16
+        and k_in.device.type == "npu"
+        and block_table.dtype == torch.int32
+        and block_table.numel() > 0
+        and (
+            k_in.shape[1] > _MAX_INDEXER_PAGE_ROWS
+            or (get_ascend_device_type() == AscendDeviceType.A3 and not k_in.is_contiguous())
+        )
+    ):
+        k_in, block_table = _remap_bf16_indexer_pages(k_in, block_table[:requests], hisparse_page_tables)
     groups, _ = indexer_op(
         q_in,
         k_in,

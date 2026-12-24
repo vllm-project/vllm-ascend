@@ -23,6 +23,9 @@ from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.ascend_config import FinegrainedTPConfig
@@ -62,6 +65,7 @@ def _make_runner(*args, **kwargs):
         kvpp_config=SimpleNamespace(size=1),
     )
     runner.vllm_config = SimpleNamespace(
+        speculative_config=None,
         kv_transfer_config=None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
     )
@@ -123,7 +127,10 @@ _SKIP_SCOPES_FULL_TUPLES = [
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
     runner = _make_runner(need_timing=False)
     runner.dcp_size = dcp_size
-    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+    runner.vllm_config.speculative_config = SimpleNamespace(
+        method="dspark", uses_dynamic_speculative_decoding=lambda: False
+    )
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={}, skip_drafts=True)
     active = set()
     events: list[str | tuple[str, bool]] = []
 
@@ -137,8 +144,10 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(module + "requires_collective_draft_step", lambda _: True)
     monkeypatch.setattr(
-        module + "should_skip_allreduce_across_dp_group", lambda _config, *, includes_draft_vote: base_can_skip
+        module + "should_skip_allreduce_across_dp_group",
+        lambda _config, *, require_fused_mc2_for_decode, **kwargs: require_fused_mc2_for_decode and base_can_skip,
     )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
@@ -155,6 +164,8 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     def forward(_self, _output, **kwargs):
         expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
         assert active == ({"dp_skip"} if expected_skip else set())
+        assert runner.model_state.force_draft is (expected_skip and not profile)
+        assert scheduler_output.skip_drafts is (not (dummy and expected_skip and not profile))
         assert kwargs["dummy_run"] is dummy
         assert kwargs["is_profile"] is profile
         events.append("forward")
@@ -622,7 +633,7 @@ def test_execute_model_skips_dp_coordination_when_safe():
     ):
         runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True)
+    mock_should_skip.assert_called_once_with(runner.vllm_config, require_fused_mc2_for_decode=False)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
@@ -807,7 +818,7 @@ def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote: False,
+        lambda _config, *, require_fused_mc2_for_decode: False,
     )
 
 
@@ -1234,7 +1245,9 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner._draft_workspace_lane = int(speculator_cls is ascend_dspark.AscendDSparkSpeculator)
     speculator = object.__new__(speculator_cls)
     speculator.num_query_per_req, speculator.supports_mm_inputs = 3, False
-    speculator.pcp_manager = None  # KV cache initialization has not run.
+    speculator.pcp_manager = None
+    if not is_profile:
+        speculator.model_state = SimpleNamespace(force_draft=False)
     speculator.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
     speculator.use_dcp, speculator.max_num_tokens = False, 32
     speculator.input_buffers = InputBuffers(2, 32, runner.device)
@@ -1306,13 +1319,16 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
     }
     for name, value in captured.items():
         value.fill_(False if name == "is_padding" else 99)
-    input_buffers.seq_lens_np.fill(99)
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         dummy = AscendInputBatch.make_dummy(num_reqs, num_tokens, runner.input_buffers)
 
     # execute_model stages dummy inputs before preparing attention metadata.
-    stage_name = "prepare_inputs_for_capture_or_profile"
-    staged = getattr(manager, stage_name)(dummy)
+    if vllm_version_is("0.35.0"):
+        staged = manager.prepare_inputs_for_capture_or_profile(dummy)
+    else:
+        assert not manager.should_partition_profile(is_profile=True)
+        staged, sync_state = manager.prepare_inputs_for_capture_or_profile(dummy)
+        assert sync_state is None
     block_tables, slots = runner.prepare_dummy_attn(staged)
 
     for name, value in captured.items():
@@ -1444,7 +1460,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote: False,
+        lambda _config, *, require_fused_mc2_for_decode: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata
@@ -1465,16 +1481,10 @@ def _pp_handler_with_group(group):
     device = torch.device("cpu")
     return SimpleNamespace(
         broadcasts={
-            "sampled": NcclBroadcast(group, 0, {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
-            "drafts": NcclBroadcast(group, 0, {"drafts": (torch.int64, 4)}, device),
+            "sampled": NcclBroadcast({"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
+            "drafts": NcclBroadcast({"drafts": (torch.int64, 4)}, device),
         },
     )
-
-
-def _pp_handler_groups(handler):
-    if vllm_version_is("0.35.0"):
-        return (handler.broadcast_group,)
-    return tuple(channel.group for channel in handler.broadcasts.values())
 
 
 def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=False, use_pp=False):
@@ -1498,9 +1508,9 @@ def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=Fal
     vllm_config.num_spec_tokens_for_verification = self.num_speculative_steps
     self.vocab_size = 16
     self.dtype = torch.float16
-    self.req_states = object()
+    self.req_states = SimpleNamespace(num_computed_tokens_np=np.zeros(self.max_num_reqs, dtype=np.int32))
     self.input_buffers = object()
-    self.speculator = object()
+    self.speculator = object() if speculative else None
 
 
 @pytest.mark.parametrize(
@@ -1547,7 +1557,6 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
             patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", side_effect=cuda_wrapper),
             patch.object(GPUModelRunner, "__init__", parent_init),
             patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController"),
-            patch("vllm_ascend.worker.v2.model_runner.AscendRequestState"),
             patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
             patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
             patch("vllm_ascend.worker.v2.model_runner.set_mc2_mask"),
@@ -1588,6 +1597,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         monkeypatch.setenv("HCCL_BUFFSIZE", env_buffer_size)
 
     vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=0,
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=2 if use_pp else 1),
         offload_config=OffloadConfig(),
     )
@@ -1614,7 +1624,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
     def destroy_old_group(group):
         assert group is old_group
-        assert all(channel_group is new_group for channel_group in _pp_handler_groups(pp_handler))
+        assert pp_handler.broadcast_group is new_group
 
     get_backend = Mock(return_value=backend_name)
     new_subgroups = Mock(return_value=(new_group, [new_group, torch.distributed.GroupMember.NON_GROUP_MEMBER]))
@@ -1636,7 +1646,6 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
         patch.object(GPUModelRunner, "__init__", parent_init),
         patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb"),
-        patch("vllm_ascend.worker.v2.model_runner.AscendRequestState", return_value="req"),
         patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
         patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
@@ -1655,7 +1664,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     ):
         runner = NPUModelRunner(vllm_config, torch.device("cpu"))
     assert runner.eplb == "eplb"
-    assert runner.req_states == "req"
+    assert not hasattr(runner.req_states, "num_computed_tokens_cpu")
     assert runner.input_buffers == "buf"
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
@@ -1663,29 +1672,39 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.sync_spec_pp_cpu_counts is False
     assert runner.decode_query_len == 1
     broadcast.assert_not_called()
-    if backend_name == "hccl":
+    if vllm_version_is("0.35.0") and backend_name == "hccl":
         options = new_subgroups.call_args.kwargs["pg_options"]
         new_subgroups.assert_called_once_with(
             group_ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
         )
         assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
         destroy_group.assert_called_once_with(old_group)
-        assert all(channel_group is new_group for channel_group in _pp_handler_groups(runner.pp_handler))
+        assert runner.pp_handler.broadcast_group is new_group
     else:
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        assert all(channel_group is old_group for channel_group in _pp_handler_groups(pp_handler))
-    if use_pp:
+        if vllm_version_is("0.35.0"):
+            assert pp_handler.broadcast_group is old_group
+    if use_pp and vllm_version_is("0.35.0"):
         get_backend.assert_called_once_with(old_group)
-        assert runner.pp_handler is pp_handler
     else:
         get_backend.assert_not_called()
-        assert runner.pp_handler is None
+    assert runner.pp_handler is (pp_handler if use_pp else None)
+    if use_pp and not vllm_version_is("0.35.0"):
+        coordinator = Mock(world_size=2)
+        tokens = torch.tensor([1])
+        with patch("vllm.distributed.parallel_state.get_pp_broadcast_group", return_value=coordinator):
+            runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
+        coordinator.broadcast.assert_called_once_with(tokens, src=1)
 
 
-@pytest.mark.parametrize("method", ["mtp", "ngram", "ngram_gpu"])
-def test_init_spec_pp_full_graph_and_speculator(method):
+@pytest.mark.parametrize(
+    ("method", "scheduled_tokens"),
+    [("mtp", 1), ("ngram", 1), ("ngram_gpu", 1), ("dspark", 1), ("dspark", 0), ("custom", 1)],
+)
+def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=scheduled_tokens,
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
         offload_config=OffloadConfig(),
     )
@@ -1701,11 +1720,38 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     spec_pp = SimpleNamespace(needs_aux_hidden_states=True)
     speculator = SimpleNamespace()
     broadcast_group = object()
+    pp_handler = _pp_handler_with_group(broadcast_group)
+
+    # vLLM selects both buffers before Ascend initializes its speculator.
+    history = torch.zeros((2, 32), dtype=torch.int32)
+    lookahead = torch.zeros((2 if method == "mtp" else 1, 2), dtype=torch.int32)
+
+    registrations = []
+
+    def custom_constructor(config, device, req_states):
+        registrations.append(req_states)
+        return speculator
 
     def parent_init(self, cfg, dev):
         _parent_init(self, cfg, dev, full_graph=True, speculative=True, use_pp=True)
+        self.req_states.all_token_ids = history
+        self.req_states.next_prefill_tokens = lookahead
         self.speculative_config.method = method
-        self.pp_handler = _pp_handler_with_group(broadcast_group)
+        cfg.speculative_config = self.speculative_config
+        self.speculative_config.custom_method = "custom" if method == "custom" else None
+        self.speculative_config.enforce_eager = False
+        if method == "custom":
+            self.speculative_config.speculator_config = SimpleNamespace(speculator_class="custom.Speculator")
+            self.speculator = custom_constructor(cfg, dev, self.req_states)
+        elif method in ("ngram", "ngram_gpu"):
+            self.speculative_config.speculator_config = NgramSpeculatorConfig
+            self.speculator = speculator
+        elif method == "dspark":
+            self.speculative_config.speculator_config = DSparkSpeculatorConfig
+            self.model_config.architecture = "KimiK3ForCausalLM"
+        else:
+            self.speculative_config.speculator_config = MTPSpeculatorConfig
+        self.pp_handler = pp_handler
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
@@ -1718,8 +1764,11 @@ def test_init_spec_pp_full_graph_and_speculator(method):
         ),
         patch("torch.distributed.get_backend", return_value="gloo"),
         patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb") as eplb_cls,
-        patch("vllm_ascend.worker.v2.model_runner.init_speculator", return_value=speculator) as speculator_factory,
-        patch("vllm_ascend.worker.v2.model_runner.AscendRequestState", return_value="req") as request_state_cls,
+        patch(
+            "vllm_ascend.worker.v2.model_runner.init_speculator",
+            side_effect=custom_constructor if method == "custom" else None,
+            return_value=speculator,
+        ) as speculator_factory,
         patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
         patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
@@ -1743,11 +1792,27 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     assert runner.speculator is speculator
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}
-    speculator_factory.assert_called_once_with(vllm_config, runner.device, runner.req_states)
-    assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
+    if method == "custom":
+        assert len(registrations) == 1 and registrations[0] is runner.req_states
+    elif method in ("ngram", "ngram_gpu"):
+        speculator_factory.assert_not_called()
+    else:
+        speculator_factory.assert_called_once_with(vllm_config, runner.device, runner.req_states)
+    assert runner.req_states.all_token_ids is history
+    assert runner.req_states.next_prefill_tokens is lookahead
     assert speculator.update_stream is runner.update_stream
-    assert runner.sync_spec_pp_cpu_counts is True
-    assert all(channel_group is broadcast_group for channel_group in _pp_handler_groups(runner.pp_handler))
+    assert runner.sync_spec_pp_cpu_counts is (scheduled_tokens > 0)
+    with (
+        patch.object(GPUModelRunner, "postprocess_num_computed_tokens"),
+        patch.object(runner, "_copy_num_computed_tokens_to_cpu") as copy_counts,
+    ):
+        runner.postprocess_num_computed_tokens(SimpleNamespace())
+    assert copy_counts.call_count == int(scheduled_tokens > 0)
+    assert runner.pp_handler is pp_handler
+    if vllm_version_is("0.35.0"):
+        assert runner.pp_handler.broadcast_group is broadcast_group
+    else:
+        assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
 
@@ -2102,7 +2167,6 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
     runner.input_buffers.dcp_local_seq_lens = torch.zeros(4, dtype=torch.int32)
     runner.req_states = SimpleNamespace(
         req_id_to_index={"r0": 0, "r1": 1},
-        num_computed_tokens_cpu=torch.tensor([1, 2, 0, 0], dtype=torch.int32),
         num_computed_tokens_np=np.array([1, 2, 0, 0], dtype=np.int32),
         num_computed_tokens=SimpleNamespace(gpu=torch.zeros(4, dtype=torch.int32)),
         next_prefill_tokens=MagicMock(),
@@ -2322,7 +2386,7 @@ def test_prepare_inputs_covers_draft_full_dcp_pp_and_rswa():
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
     runner.num_computed_tokens_event.synchronize.assert_called_once_with()
-    assert runner.req_states.num_computed_tokens_cpu[0] == 3
+    assert runner.req_states.num_computed_tokens_np[0] == 3
 
 
 def test_postprocess_sampled_copies_only_with_speculator():
@@ -2835,7 +2899,9 @@ def test_cpu_length_sync_preserves_original_condition_except_v41(model_type, spe
     runner._update_seq_lens_cpu(output, batch)
     assert runner.num_computed_tokens_event.synchronize.call_count == int(expected)
     if expected:
-        torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu[:2], runner.num_computed_tokens_cpu[:2])
+        np.testing.assert_array_equal(
+            runner.req_states.num_computed_tokens_np[:2], runner.num_computed_tokens_cpu[:2].numpy()
+        )
 
 
 def test_device_only_postprocess_keeps_device_update_without_d2h():
@@ -2852,10 +2918,10 @@ def test_device_only_postprocess_keeps_device_update_without_d2h():
 def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_config.model_type = "deepseek_v41"
-    before = runner.req_states.num_computed_tokens_cpu.clone()
+    before = runner.req_states.num_computed_tokens_np.copy()
     runner._update_seq_lens_cpu(output, batch)
     runner.num_computed_tokens_event.synchronize.assert_not_called()
-    torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu, before)
+    np.testing.assert_array_equal(runner.req_states.num_computed_tokens_np, before)
     for i, req_id in enumerate(batch.req_ids):
         index = runner.req_states.req_id_to_index[req_id]
         assert runner.input_buffers.seq_lens_cpu[i] == before[index] + output.num_scheduled_tokens[req_id]
@@ -2874,7 +2940,7 @@ def test_flashmla_async_dspark_syncs_rejected_lengths_for_colocated_batches(conn
     runner.vllm_config.kv_transfer_config = (
         None if connector is None else SimpleNamespace(kv_connector=connector, kv_role=role)
     )
-    before = runner.req_states.num_computed_tokens_cpu.clone()
+    before = runner.req_states.num_computed_tokens_np.copy()
 
     runner._update_seq_lens_cpu(output, batch)
 
@@ -3224,6 +3290,7 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
 @pytest.mark.parametrize(
     "unsupported",
     [
+        "no_spec_config",
         "no_speculator",
         "method",
         "target_arch",
@@ -3242,7 +3309,9 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
 def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
     runner, _, _ = _glm_mla_device_length_runner()
     runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
-    if unsupported == "no_speculator":
+    if unsupported == "no_spec_config":
+        runner.speculative_config = None
+    elif unsupported == "no_speculator":
         runner.speculator = None
     elif unsupported == "method":
         runner.speculative_config.method = "eagle3"
@@ -3360,7 +3429,7 @@ def test_mla_dspark_fallback_copies_and_waits(target):
     runner._update_seq_lens_cpu(output, batch)
     runner.num_computed_tokens_event.record.assert_called_once_with()
     runner.num_computed_tokens_event.synchronize.assert_called_once_with()
-    assert runner.req_states.num_computed_tokens_cpu[0] == 98
+    assert runner.req_states.num_computed_tokens_np[0] == 98
     assert runner.input_buffers.seq_lens_cpu[0] == 100
 
 
@@ -3380,7 +3449,7 @@ def _run_rejection_reorder_and_padding(rejected, draft, kv_role):
     runner.vllm_config.kv_transfer_config = None if kv_role is None else SimpleNamespace(kv_role=kv_role)
     runner.num_computed_tokens_cpu.fill_(-99)  # An old staging snapshot must never be read.
     runner.input_buffers.seq_lens_cpu.fill_(777)
-    runner.req_states.num_computed_tokens_cpu[:] = torch.tensor([100, 200, 0, 0])
+    runner.req_states.num_computed_tokens_np[:] = [100, 200, 0, 0]
     runner.req_states.num_computed_tokens.gpu[:] = torch.tensor([98, 195, 0, 0])
     expected_device = runner.req_states.num_computed_tokens.gpu.clone()
 
@@ -3389,7 +3458,7 @@ def _run_rejection_reorder_and_padding(rejected, draft, kv_role):
 
     for req_ids in (["r1", "r0"], ["r0", "r1"]):
         expected_device[:2] -= rejected
-        before = runner.req_states.num_computed_tokens_cpu.clone()
+        before = runner.req_states.num_computed_tokens_np.copy()
         with patch.object(GPUModelRunner, "postprocess_sampled", reject):
             runner.postprocess_sampled(torch.tensor([1, 0]), None, 1, rejected)
         batch_req_state = SimpleNamespace(
@@ -3399,14 +3468,14 @@ def _run_rejection_reorder_and_padding(rejected, draft, kv_role):
         )
         runner._update_seq_lens_cpu(output, batch_req_state)
         torch.testing.assert_close(runner.req_states.num_computed_tokens.gpu, expected_device)
-        torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu, before)
+        np.testing.assert_array_equal(runner.req_states.num_computed_tokens_np, before)
         assert runner.input_buffers.seq_lens_cpu[:2].tolist() == [
             int(before[runner.req_states.req_id_to_index[req_id]]) + output.num_scheduled_tokens[req_id]
             for req_id in req_ids
         ]
         assert runner.input_buffers.seq_lens_cpu[2:].tolist() == [777, 777]
         # Simulate the upstream optimistic host count advancing to the next step.
-        runner.req_states.num_computed_tokens_cpu[:2] += 6
+        runner.req_states.num_computed_tokens_np[:2] += 6
         runner.req_states.num_computed_tokens.gpu[:2] += 6
         expected_device[:2] += 6
     runner.num_computed_tokens_event.record.assert_not_called()

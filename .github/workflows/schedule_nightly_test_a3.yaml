@@ -41,6 +41,10 @@ on:
         required: false
         default: 'all'
         type: string
+      run_on_recipe:
+        description: 'Run the published Recipe for the A3 dual-node PD pilot'
+        type: boolean
+        default: false
       request_id:
         description: 'Unique request ID from the triggering workflow for run identification'
         required: false
@@ -154,12 +158,18 @@ jobs:
   setup-vars:
     name: Export global env vars as job outputs
     needs: parse-trigger
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       ascend_log_prefix: ${{ steps.export.outputs.ascend_log_prefix }}
       vllm_ascend_branches: ${{ steps.export.outputs.vllm_ascend_branches }}
+      # Named PR Nightly runs use the case's Recipe setting. Keep the existing
+      # scheduled SIT baselines and retain the explicit workflow-dispatch switch.
+      run_on_recipe: >-
+        ${{ inputs.run_on_recipe ||
+            (inputs.request_id != '' && inputs.request_id != 'daily' &&
+             !startsWith(inputs.request_id, 'daily-') && needs.parse-trigger.outputs.filter != 'all') }}
       profile_options: ${{ steps.profile-options.outputs.value }}
       profile_parse: ${{ steps.profile-options.outputs.parse }}
       multi_node: ${{ steps.set-matrix.outputs.multi_node }}
@@ -362,11 +372,12 @@ jobs:
       size: ${{ matrix.test_config.size }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
+      run_on_recipe: ${{ needs.setup-vars.outputs.run_on_recipe == 'true' && matrix.test_config['run-on-recipe'] == true }}
       tests: ${{ matrix.test_config.tests }}
-      name: ${{ matrix.test_config.name }}
+      name: ${{ format('{0}{1}', matrix.test_config.name, needs.setup-vars.outputs.run_on_recipe == 'true' && matrix.test_config['run-on-recipe'] == true && '-Recipe' || '') }}
       vllm_ascend_ref: ${{ inputs.vllm_ascend_ref || needs.parse-trigger.outputs.ref }}
       vllm_ref: ${{ inputs.vllm_ref || '' }}
-      aop_multi_enabled: ${{ inputs.aop_enabled }}
+      aop_multi_enabled: ${{ inputs.aop_enabled && !(needs.setup-vars.outputs.run_on_recipe == 'true' && matrix.test_config['run-on-recipe'] == true) }}
       testcase_timeout: 120
       job_timeout: 360
       profile_options_json: ${{ needs.setup-vars.outputs.profile_options }}
@@ -631,7 +642,7 @@ jobs:
       always() &&
       github.event_name == 'workflow_dispatch' &&
       needs.parse-trigger.result == 'success'
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     steps:
       - name: Merge all benchmark result artifacts
         continue-on-error: true

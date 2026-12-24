@@ -183,8 +183,10 @@ class TestNPUWorkerV2(TestBase):
                     )
                 ),
             ),
-            patch("vllm_ascend.worker.worker.init_workspace_manager"),
-            patch("vllm_ascend.worker.worker.report_usage_stats") as report_usage_stats,
+            patch(
+                "vllm.v1.worker.gpu_worker.Worker._init_workspace_and_model_runner",
+                new=lambda self: setattr(self, "model_runner", self._make_model_runner()),
+            ),
             patch(
                 "vllm_ascend.worker.v2.utils.torch_cuda_wrapper",
                 side_effect=wrapper,
@@ -204,7 +206,6 @@ class TestNPUWorkerV2(TestBase):
         torch_cuda_wrapper.assert_called_once_with()
         mm_encoder_runner.assert_called_once_with(worker.vllm_config, device)
         self.assertIs(worker.model_runner, runner)
-        report_usage_stats.assert_not_called()
 
     @patch("vllm_ascend.worker.worker.get_ec_transfer")
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=True)
@@ -620,6 +621,7 @@ class TestNPUWorkerV2(TestBase):
 
             mock_warmup_kernels.assert_called_once()
             assert worker.model_runner.max_num_tokens == 8192
+            worker.model_runner.kv_connector.set_disabled.assert_called_once_with(False)
             assert mock_empty_cache.called
             assert seen_suppressed == [True]
             assert manager.observation_suppressed is False
@@ -707,6 +709,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         target = torch.nn.Linear(2, 2)
         draft = torch.nn.Linear(2, 2)
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
+        worker._staging_future = None
         worker._weight_update_active = False
         worker._weight_update_is_draft = False
         worker._incomplete_weight_updates = set()

@@ -54,21 +54,25 @@ class AscendInputBuffers(InputBuffers):
         max_num_reqs: int,
         max_num_tokens: int,
         device: torch.device,
+        use_upstream_inputs: bool = False,
     ):
         super().__init__(
             max_num_reqs,
             max_num_tokens,
             device,
         )
-        del self.query_start_loc
+        # Input preparation must use the layout selected at allocation time.
+        self.use_upstream_inputs = use_upstream_inputs
+        if not use_upstream_inputs:
+            del self.query_start_loc
 
-        # NOTE: For FULL mode we change +1 to +2 to reserve extra space for padding.
-        # See _pad_query_start_loc_for_fia.
-        self.query_start_loc: torch.Tensor = torch.zeros(
-            max_num_reqs + 2,
-            dtype=torch.int32,
-            device=device,
-        )
+            # NOTE: For FULL mode we change +1 to +2 to reserve extra space for padding.
+            # See _pad_query_start_loc_for_fia.
+            self.query_start_loc: torch.Tensor = torch.zeros(
+                max_num_reqs + 2,
+                dtype=torch.int32,
+                device=device,
+            )
 
         # Create seq_lens_cpu and seq_lens_np.
         # npu's attention backend still needs seq_lens on CPU side.
@@ -104,10 +108,11 @@ class AscendInputBatch(InputBatch):
         cls,
         num_reqs: int,
         num_tokens: int,
-        input_buffers: AscendInputBuffers,
+        input_buffers: InputBuffers,
         max_query_len: int | None = None,
         is_padding: bool = True,
         uniform_token_count: int | None = None,
+        is_prefill: bool = False,
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
         # The incoming count includes graph padding. Save it for the model input
@@ -116,7 +121,7 @@ class AscendInputBatch(InputBatch):
         # TODO: Remove this workaround once upstream dummy-batch preparation
         # preserves logical query lengths separately from graph padding.
         num_tokens_after_padding = num_tokens
-        if input_buffers.dummy_batch_shape is not None:
+        if isinstance(input_buffers, AscendInputBuffers) and input_buffers.dummy_batch_shape is not None:
             # PIECEWISE pads model inputs without adding scheduled queries.
             num_reqs, num_tokens = input_buffers.dummy_batch_shape
             assert num_tokens <= num_tokens_after_padding
@@ -126,7 +131,11 @@ class AscendInputBatch(InputBatch):
             input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
-            **({} if vllm_version_is("0.35.0") else {"uniform_token_count": uniform_token_count}),
+            **(
+                {}
+                if vllm_version_is("0.35.0")
+                else {"uniform_token_count": uniform_token_count, "is_prefill": is_prefill}
+            ),
         )
         if num_tokens_after_padding != num_tokens:
             input_batch.num_tokens_after_padding = num_tokens_after_padding
@@ -136,16 +145,17 @@ class AscendInputBatch(InputBatch):
             input_batch.input_ids = input_buffers.input_ids[:num_tokens_after_padding]
             input_batch.positions = input_buffers.positions[:num_tokens_after_padding]
             input_batch.is_padding = input_buffers.is_padding[:num_tokens_after_padding]
-        # Main can reduce the number of active rows to preserve the uniform
-        # query length. Use the upstream schedule and zero the padded rows.
-        input_buffers.seq_lens_np[: input_batch.num_reqs] = input_batch.num_scheduled_tokens
-        input_buffers.seq_lens_np[input_batch.num_reqs :] = 0
-        seq_lens_np = input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding]
+        # Keep a view of Core's CPU lengths so set_dummy_context() updates
+        # the batch in place. Ascend buffers retain the scheduled lengths.
+        seq_lens_np = input_batch.seq_lens_cpu_upper_bound.numpy()
+        if isinstance(input_buffers, AscendInputBuffers):
+            input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding] = seq_lens_np
+            input_buffers.seq_lens_np[input_batch.num_reqs_after_padding :] = 0
         update_cos_sin(input_batch.positions)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(
             **base_fields,
             seq_lens_np=seq_lens_np,
-            attn_state=AscendAttentionState.DecodeOnly,
+            attn_state=AscendAttentionState.PrefillNoCache if is_prefill else AscendAttentionState.DecodeOnly,
             is_dummy=True,
         )

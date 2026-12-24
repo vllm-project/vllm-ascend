@@ -15,7 +15,6 @@ import torch_npu
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import initialize_mamba_ssu_backend
-from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -27,7 +26,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.utils import CpuGpuBuffer
-from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu.attn_utils import (
     get_shared_kv_cache_layers,
     init_attn_backend,
@@ -55,10 +53,6 @@ from vllm_ascend._310p.worker.v2.spec_utils import (
 )
 from vllm_ascend._310p.worker.v2.states import Ascend310PRequestState
 from vllm_ascend._310p.worker.v2.structured_outputs import apply_grammar_bitmask
-from vllm_ascend.core.kv_cache_compat import (
-    get_group_layer_layouts,
-    get_group_layout,
-)
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import (
@@ -70,6 +64,11 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+else:
+    from vllm.v1.worker.gpu.cp_utils import check_attention_cp_compatibility
 
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
 
@@ -831,20 +830,6 @@ class NPUModelRunner310V2(NPUModelRunner):
         if pending_copies:
             self._copy_kv_cache_blocks_310p(pending_copies)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        """Restore linear-attention specs omitted by some upstream V2 versions."""
-        kv_cache_spec = super().get_kv_cache_spec()
-        static_forward_context = self.compilation_config.static_forward_context
-        for layer_name, layer in static_forward_context.items():
-            if "linear_attn" not in layer_name or layer_name in kv_cache_spec:
-                continue
-            get_spec = getattr(layer, "get_kv_cache_spec", None)
-            if get_spec is None:
-                continue
-            if spec := get_spec(self.vllm_config):
-                kv_cache_spec[layer_name] = spec
-        return kv_cache_spec
-
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
@@ -854,24 +839,10 @@ class NPUModelRunner310V2(NPUModelRunner):
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
 
-        block_sizes = []
-        max_num_blocks_per_group = []
-        slot_mapping_enabled = []
-        for kv_cache_group in kv_cache_config.kv_cache_groups:
-            spec = get_group_layout(kv_cache_group)
-            block_sizes.append(spec.block_size)
-            slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
-            max_num_blocks = cdiv(self.max_model_len, spec.block_size)
-            if spec.block_size <= 128:
-                alignment = 128 // spec.block_size
-                max_num_blocks = cdiv(max_num_blocks, alignment) * alignment
-            if isinstance(spec, MambaSpec):
-                # Without prefix caching, hybrid recurrent state uses one page
-                # per request plus speculative slots (same as 820_new).
-                max_num_blocks = (
-                    max_num_blocks if self.cache_config.enable_prefix_caching else 1
-                ) + kv_cache_group.manager_config.params.num_speculative_blocks
-            max_num_blocks_per_group.append(max_num_blocks)
+        kv_cache_groups = kv_cache_config.kv_cache_groups
+        block_sizes = [g.block_size for g in kv_cache_groups]
+        max_num_blocks_per_group = [g.block_table_width(self.vllm_config, self.max_model_len) for g in kv_cache_groups]
+        slot_mapping_enabled = [g.uses_slot_mapping for g in kv_cache_groups]
 
         self.attn_groups, attn_cg_support, self.kernel_block_sizes = init_attn_backend(
             kv_cache_config, self.vllm_config, self.device
@@ -966,7 +937,7 @@ class NPUModelRunner310V2(NPUModelRunner):
 
     def _adjust_kernel_block_sizes(self, kv_cache_config: KVCacheConfig) -> None:
         for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
-            specs = get_group_layer_layouts(kv_cache_group).values()
+            specs = kv_cache_group.kv_cache_specs.values()
             attention_specs = [spec for spec in specs if isinstance(spec, AttentionSpec)]
             # Hybrid groups may be pure MambaSpec; skip kernel-block sizing.
             if not attention_specs:
@@ -1021,7 +992,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         layer_specs: dict[str, KVCacheSpec] = {}
         layer_group_ids: dict[str, int] = {}
         for group_id, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups):
-            for layer_name, spec in get_group_layer_layouts(kv_cache_group).items():
+            for layer_name, spec in kv_cache_group.kv_cache_specs.items():
                 layer_specs[layer_name] = spec
                 layer_group_ids[layer_name] = group_id
 
@@ -1032,11 +1003,8 @@ class NPUModelRunner310V2(NPUModelRunner):
             for layer_name in group.layer_names
         }
         kv_caches: dict[str, Any] = {}
-        layout_resolver = getattr(self.cache_config, "get_resolved_kv_cache_layout", None)
-        share_slots = (
-            get_310p_shared_cache_slots(kv_cache_config.kv_cache_groups, layout_resolver())
-            if callable(layout_resolver)
-            else {}
+        share_slots = get_310p_shared_cache_slots(
+            kv_cache_config.kv_cache_groups, self.cache_config.get_resolved_kv_cache_layout()
         )
         padding = getattr(getattr(self, "model_state", None), "graph_padding_capacity", 0)
         slot_caches: dict[tuple[Any, ...], Any] = {}
@@ -1105,7 +1073,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                         kv_cache_spec.head_size,
                         self.cache_config.cache_dtype,
                     )
-                    if getattr(kv_cache_spec, "head_size_v", kv_cache_spec.head_size) != kv_cache_spec.head_size:
+                    if kv_cache_spec.head_size_v != kv_cache_spec.head_size:
                         raise NotImplementedError("310P MRV2 does not support asymmetric K/V head sizes.")
                     # Symmetric NZ only: K/V share the 4D view ``kv_cache_shape[1:]``.
                     kv_view_shape = kv_cache_shape[1:]
@@ -1181,7 +1149,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         expected_layers = {
             layer_name
             for kv_cache_group in kv_cache_config.kv_cache_groups
-            for layer_name in kv_cache_group.layer_names
+            for layer_name in kv_cache_group.kv_cache_specs
         }
         if expected_layers != set(kv_caches):
             raise RuntimeError("Some 310P KV cache layers were not initialized.")

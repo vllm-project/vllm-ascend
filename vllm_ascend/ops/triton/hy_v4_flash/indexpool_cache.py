@@ -7,6 +7,7 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM, RATIO
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import cache_slots
 from vllm_ascend.ops.triton.hy_v4_flash.encode_indexpool_fp8 import _store_c8_rows
@@ -37,6 +38,8 @@ def pool_key_addresses(
 
 
 _GROUPS_PER_PROGRAM = 16
+_READ_GROUPS_PER_PROGRAM = 64
+_MIN_TILED_READ_GROUPS = 1024
 
 
 @triton.jit(do_not_specialize=["first_group", "num_groups"])
@@ -87,7 +90,12 @@ def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, 
     # The rounded E4M3 values have power-of-two row scales and fit exactly in BF16.
     cache = cache.view(torch.bfloat16)
     pages, scales = c8_pages if c8_pages is not None else (None, None)
-    _copy_pool_keys[(triton.cdiv(keys.shape[0], _GROUPS_PER_PROGRAM),)](
+    groups_per_program = _GROUPS_PER_PROGRAM
+    # Larger read tiles reduce long-pool scheduling overhead without changing
+    # values or page-write ordering. Keep small reads and other devices unchanged.
+    if not write and keys.shape[0] >= _MIN_TILED_READ_GROUPS and is_950():
+        groups_per_program = _READ_GROUPS_PER_PROGRAM
+    _copy_pool_keys[(triton.cdiv(keys.shape[0], groups_per_program),)](
         cache,
         block_table,
         keys,
@@ -101,7 +109,7 @@ def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, 
         ratio,
         INDEX_DIM // ratio,
         INDEX_DIM,
-        _GROUPS_PER_PROGRAM,
+        groups_per_program,
         write,
         isinstance(first_group, torch.Tensor),
         end_group is not None,
@@ -161,12 +169,13 @@ def copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ra
         and (first_group + keys.shape[0]) * ratio <= block_table.numel() * block_size
         and keys.ndim == 2
         and keys.shape[1] == INDEX_DIM
-        and keys.is_contiguous()
         and keys.dtype in (torch.bfloat16, torch.float32)
         and keys.device == cache.device
-        and supports_paged_cache_copy(cache, block_table, block_size)
+        and supports_paged_cache_copy(cache, block_table, block_size, supported_block_sizes=(64, 128))
     ):
-        copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, write=True)
+        # The writer uses the actual page size, unlike the fixed-page gather.
+        # Avoid PTA IndexCopy on overlaid storage with a nonzero byte offset.
+        copy_pool_keys(cache, block_table, keys.contiguous(), first_group, block_size, ratio, write=True)
         return
     groups = torch.arange(keys.shape[0], device=cache.device) + first_group
     live = groups >= 0 if end_group is None else (groups >= 0) & (groups < end_group)
@@ -414,3 +423,117 @@ def assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys,
         destination += rows
         history_index += past > 0
     return raw, group_map, history[:, 0] if axes == 1 else history.T
+
+
+@triton.jit
+def _seed_history(
+    cache,
+    pages,
+    tables,
+    lengths,
+    flags,
+    STRIDE: tl.constexpr,
+    ROW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    Q: tl.constexpr,
+    R: tl.constexpr,
+):
+    req = tl.program_id(0)
+    length = tl.load(lengths + req)
+    end = tl.where(tl.load(flags + req) != 0, tl.maximum(length - Q, 0) // R, 0)
+    table = tables + req * STRIDE
+    lane = tl.arange(0, 128)
+    for i in range(0, tl.cdiv(end, 16)):
+        group = i * 16 + tl.arange(0, 16)
+        live = group < end
+        addr = pool_key_addresses(table, group, lane, live, ROW, BLOCK, R, 128 // R)
+        block = tl.load(table + group // (BLOCK // R), live, 0).to(tl.int64)
+        row = block * (BLOCK // R) + group % (BLOCK // R)
+        values = tl.load(cache + addr, live[:, None], 0)
+        tl.store(pages + row[:, None] * 128 + lane[None, :], values, live[:, None])
+
+
+def seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio):
+    """Seed only completed history. The regular decode update owns the tail."""
+    cache = cache.view(torch.bfloat16)
+    _seed_history[(lengths.shape[0],)](
+        cache,
+        pages,
+        tables,
+        lengths,
+        flags,
+        tables.stride(0),
+        cache.shape[-1],
+        block_size,
+        num_queries,
+        ratio,
+        num_warps=1,
+    )
+
+
+@triton.jit
+def _copy_pool_keys_batched(
+    cache,
+    tables,
+    keys,
+    pages,
+    scales,
+    first,
+    end,
+    BATCH: tl.constexpr,
+    GROUPS: tl.constexpr,
+    TILE: tl.constexpr,
+    TABLE_STRIDE: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    RATIO: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    writer = tl.program_id(0)
+    rows = tl.arange(0, TILE)
+    requests = rows // GROUPS
+    valid = requests < BATCH
+    first_group = tl.load(first + requests, valid, 0)
+    end_group = tl.load(end + requests, valid, 0)
+    group = first_group + rows % GROUPS
+    live = valid & (group < end_group)
+    groups_per_page = BLOCK_SIZE // RATIO
+    page = tl.load(tables + requests * TABLE_STRIDE + group // groups_per_page, live, 0)
+    destinations = tl.where(live, page.to(tl.int64) * groups_per_page + group % groups_per_page, -1)
+
+    # Different requests may reference the same physical group. The serial loop leaves
+    # the last live writer there, even if a later request in the tile is inactive.
+    target = tl.max(tl.where(rows == writer, destinations, -1), 0)
+    winner = tl.max(tl.where(destinations == target, rows, -1), 0)
+    write = (target >= 0) & (writer == winner)
+    lanes = tl.arange(0, WIDTH)
+    row = tl.arange(0, 1)
+    values = tl.load(keys + (writer + row[:, None]) * WIDTH + lanes[None, :])
+    lanes_per_slot = WIDTH // RATIO
+    slots = target * RATIO + lanes // lanes_per_slot
+    addresses = slots * ROW_WIDTH + ROW_WIDTH - lanes_per_slot + lanes % lanes_per_slot
+    tl.store(cache + row[:, None] + addresses[None, :], values, mask=write)
+    _store_c8_rows(values, pages, scales, target + row, lanes, (row == 0) & write, WIDTH)
+
+
+def copy_pool_keys_batched(cache, tables, keys, first, end, block_size, ratio, pages, scales):
+    cache = cache.view(torch.bfloat16)
+    batch, groups, width = keys.shape
+    _copy_pool_keys_batched[(batch * groups,)](
+        cache,
+        tables,
+        keys,
+        pages,
+        scales,
+        first,
+        end,
+        batch,
+        groups,
+        triton.next_power_of_2(batch * groups),
+        tables.stride(0),
+        cache.shape[-1],
+        block_size,
+        ratio,
+        width,
+        num_warps=1,
+    )

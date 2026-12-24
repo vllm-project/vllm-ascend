@@ -45,6 +45,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendVLPreprocessMixin,
 )
 from vllm_ascend.models.qwen4_exp.capabilities import use_qwen4_compatibility_backend
+from vllm_ascend.utils import vllm_version_is
 
 from . import (
     ple_embedding,  # noqa: F401 - register the OOT host embedding before model construction
@@ -87,10 +88,15 @@ from .qsa import AscendQwen4ExpQSAAttention  # noqa: E402
 upstream_model.sp_all_gather = sp_all_gather
 
 
+_GDN_COMBINED_SCATTER_DEVICES = (AscendDeviceType.A2, AscendDeviceType.A3)
+
+
 def _qwen4_exp_sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
-    """On A3, skip the decoder TP scatter when GDN already reduced TP x PCP."""
-    if get_ascend_device_type() == AscendDeviceType.A3 and get_pcp_group().world_size > 1:
-        metadata = get_forward_context().attn_metadata or {}
+    """Skip the decoder TP scatter when GDN already reduced TP x PCP."""
+    if get_ascend_device_type() in _GDN_COMBINED_SCATTER_DEVICES and get_pcp_group().world_size > 1:
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            return sp_reduce_scatter(x)
         local_rows = next(
             (
                 value.pcp_local_idx.shape[0]
@@ -166,7 +172,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             # Every PP stage uses the full layer list and creates groups before
             # constructing its own layers, including stages with no GDN.
             if (
-                get_ascend_device_type() == AscendDeviceType.A3
+                get_ascend_device_type() in _GDN_COMBINED_SCATTER_DEVICES
                 and upstream_model.is_hc_sequence_parallel_enabled(vllm_config)
                 and "linear_attention" in text_config.layer_types
             ):
@@ -243,7 +249,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Reuse the upstream forward except for DFlash2 auxiliary capture."""
+        """Use the local DFlash2 capture loop only on vLLM 0.35.0."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -252,9 +258,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers:
-            # Upstream does not expose completed decoder-layer HC states. Only
-            # DFlash2 uses the local loop that captures and returns them.
+        if self.aux_hidden_state_layers and vllm_version_is("0.35.0"):
+            # Main selects hc_mean or hc_mix and handles DeepStack in its own loop.
             output = self._forward_with_dflash2_aux(
                 input_ids,
                 positions,

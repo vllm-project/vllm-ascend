@@ -1,6 +1,6 @@
-# Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md
+# Source: https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Kimi-K3.1-Pro.md
 meta:
-  date_updated: 2026-12-14
+  date_updated: 2026-12-21
   hardware:
     ascend_910c: supported
     ascend_950dt: supported
@@ -30,6 +30,9 @@ variants:
         install:
           docker:
             vllm_version: "0.34.0"
+            note: >-
+              Before starting each A3 Decode container, check the shared memory required
+              by PreemptOffloadConnector. Increase --shm-size if 1g is insufficient.
         docker_serve_command: vllm serve
 
   ascend_mxfp:
@@ -83,12 +86,12 @@ features:
         args:
           - '--use-replayssm'
           - '--speculative-config'
-          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
+          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":3,"draft_sample_method":"greedy","kv_cache_dtype":"bfloat16"}'
       ascend_950dt:
         args:
           - '--use-replayssm'
           - '--speculative-config'
-          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark-preview","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
+          - '{"method":"dspark","model":"Inferact/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":3,"draft_sample_method":"greedy","enforce_eager":false,"kv_cache_dtype":"auto"}'
 
 hardware_notes:
   ascend_950dt:
@@ -111,11 +114,11 @@ presets:
       - ascend_mxfp
     description: >-
       Twelve hosts with eight NPUs per host: four PP4/PCP8 Prefill hosts and eight DP64/TP1/EP64
-      Decode hosts. Decode uses seven local TP8 groups, 33 GiB KV per rank, and a 1048576-token context
-      limit. Each Decode rank allows eight sequences.
+      Decode hosts. Seven Decode components use local TP8. Each Decode rank supports up to nine
+      sequences with a 1048576-token context limit and a 4 GiB CPU offload budget.
     source:
       label: 950DT high-throughput PD deployment (four Prefill and eight Decode hosts)
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2179-L2520
+      href: https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2299-L2649
       key: kimi-k31-pro-a5-pp4-pcp8-dp64-ep64-local-tp8
     select:
       frontend: python
@@ -167,6 +170,7 @@ presets:
       ASCEND_LOCAL_COMM_RES: $ASCEND_LOCAL_COMM_RES
       VLLM_RPC_TIMEOUT: '3600000'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
+      VLLM_ENGINE_READY_TIMEOUT_S: '7200'
       HCCL_EXEC_TIMEOUT: '2040'
       HCCL_CONNECT_TIMEOUT: '1200'
       OMP_PROC_BIND: 'false'
@@ -192,11 +196,9 @@ presets:
           - '--decode-context-parallel-size'
           - '8'
           - '--max-num-batched-tokens'
-          - '24576'
+          - '12288'
           - '--gpu-memory-utilization'
           - '0.90'
-          - '--num-gpu-blocks-override'
-          - '246'
           - '--enforce-eager'
           - '--additional-config'
           - >-
@@ -205,6 +207,7 @@ presets:
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
           HCCL_BUFFSIZE: '2000'
+          VLLM_KV_CACHE_LAYOUT: BLHNC
           VLLM_PP_LAYER_PARTITION: 24,24,24,21
         json_args:
           '--kv-transfer-config':
@@ -234,26 +237,21 @@ presets:
           - '18572'
           - '--decode-context-parallel-size'
           - '1'
-          - '--enable-ep-weight-filter'
           - '--safetensors-load-strategy'
           - lazy
           - '--max-num-seqs'
-          - '8'
+          - '9'
           - '--max-model-len'
           - '1048576'
           - '--max-num-batched-tokens'
           - '128'
-          - '--kv-cache-memory-bytes'
-          - '35433480192'
           - '--gpu-memory-utilization'
           - '0.93'
-          - '--skip-mm-profiling'
-          - '--no-mm-device-do-normalize'
           - '--compilation-config'
-          - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":32}'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_num_of_warmups":1,"max_cudagraph_capture_size":40}'
           - '--kv-transfer-config'
           - >-
-            {"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30300},{"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer"}]}}
+            {"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":30300},{"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":4294967296}}]}}
           - '--additional-config'
           - >-
             {"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":8,"gproj_tensor_parallel_size":8,"oproj_tensor_parallel_size":8,"mlp_tensor_parallel_size":8,"embedding_tensor_parallel_size":8,"lmhead_tensor_parallel_size":8,"shared_expert_tensor_parallel_size":8},"enable_mlapo":true,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true}}
@@ -263,8 +261,8 @@ presets:
         env:
           HCCL_IF_IP: $DECODE_NODE_1
           VLLM_HOST_IP: $DECODE_NODE_1
-          HCCL_BUFFSIZE: '800'
-          VLLM_ENGINE_READY_TIMEOUT_S: '7200'
+          HCCL_BUFFSIZE: '512'
+          VLLM_KV_CACHE_LAYOUT: HND
         json_args:
           '--kv-transfer-config':
             MooncakeConnectorV2:
@@ -273,14 +271,14 @@ presets:
             draft_tensor_parallel_size: 1
     runbook: |
       Use four Prefill hosts and eight Decode hosts, each with eight NPUs
-      (12 hosts and 96 NPUs total). Prefill reuses the PP4/PCP8 preset's
-      TP1 / DP1 / PP4 / PCP8 / DCP8 configuration and layer partition 24,24,24,21.
+      (12 hosts and 96 NPUs total). Prefill uses TP1 / DP1 / PP4 / PCP8 / DCP8,
+      layer partition 24,24,24,21, BLHNC layout and up to 12288 batched tokens.
 
       Set PREFILL_NODE_1 through PREFILL_NODE_4 and DECODE_NODE_1 through
       DECODE_NODE_8 to the data-network IPs, and IFACE_NAME to the network
       interface. Start P0 first; P1-P3 are headless and share P0:29501.
       P0 serves port 8000. Use the ModelScope target and
-      Inferact/Kimi-K3.1-Pro-DSpark-preview draft on every host.
+      the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on every host.
 
       Decode uses DP64 / TP1 / EP64 / DCP1 / PCP1 / PP1. Each host runs eight
       local DP ranks with external multi-port load balancing. Start D0 first,
@@ -296,41 +294,39 @@ presets:
       The seven fine-grained TP sizes (qkv_iproj, gproj, oproj, mlp,
       embedding, lmhead, shared_expert) are all 8. These split work over
       the local DP group; the global tensor-parallel size remains 1.
-      Each rank uses 33 GiB of HBM KV, FULL_DECODE_ONLY with one warmup,
-      MLAPO, shared-expert overlap, and the recompute scheduler.
+      Decode uses the HND layout, `--gpu-memory-utilization 0.93`,
+      FULL_DECODE_ONLY with one warmup, MLAPO, shared-expert overlap,
+      and the recompute scheduler.
       The DSpark draft uses TP1 and three speculative tokens.
 
       MooncakeConnectorV2 transfers the actual Prefill KV. Decode composes
       it with PreemptOffloadConnector so fine-grained TP requests can retain
-      KV on preemption. By default, it allocates one CPU KV block per device
-      KV block. At 33 GiB per rank and eight ranks per Decode host, budget
-      about 264 GiB of pinned host RAM per host, plus memory for the processes.
-      Check the actual offload allocation in the Decode startup logs.
-      The tutorial's `--shm-size=1g` limits container shared memory.
-      Budget CPU KV memory separately.
-      The runtime must include fine-grained TP, EP weight filtering, and
-      multi-port external-DP support.
+      KV on preemption. The CPU offload budget is 4 GiB per rank or 32 GiB
+      per eight-rank Decode host. Allow additional RAM for the processes.
+      Check the offload allocation in the Decode startup logs. The container's
+      `--shm-size=1g` limit applies separately to shared memory.
+      The runtime must support fine-grained TP and multi-port external DP.
 
       Set `ASCEND_LOCAL_COMM_RES` to `{"version":"1.3"}` before launching
       each worker. Decode uses a 1536-token interleave, a maximum graph
-      capture size of 32, eight sequences and 128 batched tokens per rank.
+      capture size of 40, nine sequences and 128 batched tokens per rank.
       The 1M limit counts both input and output tokens.
 
-  ascend_a3_w4a8_4p4d:
-    label: W4A8 PP4/PCP16 + DP4
+  ascend_a3_w4a8_8p8d:
+    label: W4A8 8P+8D · 2 × PP4/PCP16 + DP128
     hardware: ascend_910c
     strategy: pd_cluster
     router_port: 30000
     variants: [ascend_w4a8]
     default: true
     description: >-
-      Eight hosts, each with 16 logical Ascend devices (eight dual-die cards).
-      One Prefill instance uses DP1 / PP4 / PCP16 / DCP16 / TP1 with layer partition 24,24,24,21. One
-      Decode instance uses DP4 / TP16 / DCP16 / PP1. Both roles use INT8
+      Sixteen hosts, each with 16 logical Ascend devices (eight dual-die cards).
+      Each of the two Prefill instances uses DP1 / PP4 / PCP16 / DCP16 / TP1 with layer partition 24,24,24,21. One
+      Decode instance uses DP128 / TP1 / DCP1 / PP1. Both roles use INT8
       attention and indexer caches. Choose 204800 tokens or 1M.
     source:
       label: Kimi K3.1 Pro A3 basic and 1M PD
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L164-L2177
+      href: https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Kimi-K3.1-Pro.md#51-pd-deployment
       key: kimi-k31-pro-a3-pp4-pcp16-1m
     select:
       frontend: python
@@ -344,7 +340,7 @@ presets:
     remove_args: ['--override-generation-config']
     args: &kimi_a3_args
       - '--host'
-      - $LOCAL_IP
+      - 0.0.0.0
       - '--distributed-executor-backend'
       - mp
       - '--served-model-name'
@@ -357,7 +353,6 @@ presets:
       - '1048576'
       - '--max-num-batched-tokens'
       - '8192'
-      - '--enable-prefix-caching'
       - '--kv-cache-dtype'
       - int8
       - '--attention_config.indexer_kv_dtype'
@@ -373,11 +368,15 @@ presets:
       - '{"vision_chunk":2}'
       - '--block-size'
       - '768'
-      - '--cp-kv-cache-interleave-size'
-      - '768'
+      - '--allowed-local-media-path'
+      - '/'
+      - '--model-loader-extra-config'
+      - '{"enable_multithread_load":true,"num_threads":128}'
     env: &kimi_a3_env
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
       VLLM_SSM_CONV_STATE_LAYOUT: SD
+      VLLM_KV_CACHE_LAYOUT: BLHNC
+      LD_LIBRARY_PATH: '/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
       HCCL_CONNECT_TIMEOUT: '1200'
@@ -392,13 +391,16 @@ presets:
           kv_connector_extra_config:
             prefill: { pp_layer_partition: '24,24,24,21' }
     roles:
-      prefill: &kimi_a3_p
+      prefill:
+        instances:
+          - {engine_id: kimi-p0}
+          - {engine_id: kimi-p4}
         nodes: 4
         parallelism: tp
         tp: 1
         pp: 4
         pcp: 16
-        args:
+        args: &kimi_a3_p_args
           - '--kv-transfer-config'
           - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33100}]}}'
           - '--decode-context-parallel-size'
@@ -419,12 +421,13 @@ presets:
           - '32'
           - '--gpu-memory-utilization'
           - '0.90'
-          - '--num-gpu-blocks-override'
-          - '246'
+          - '--port'
+          - '29088'
+          - '--enable-prefix-caching'
           - '--enforce-eager'
           - '--additional-config'
-          - '{"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":false}'
-        env:
+          - '{"enable_flashcomm1":true,"multistream_overlap_shared_expert":false,"enable_fused_mc2":2,"enable_shared_expert_dp":true}'
+        env: &kimi_a3_p_env
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
           HCCL_BUFFSIZE: '2048'
@@ -433,40 +436,58 @@ presets:
           HCCL_NPU_SOCKET_PORT_RANGE: auto
           VLLM_PP_LAYER_PARTITION: '24,24,24,21'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-        json_args:
+        json_args: &kimi_a3_p_json
           '--speculative-config':
             draft_tensor_parallel_size: 1
             enforce_eager: true
       decode: &kimi_a3_d
-        nodes: 4
+        nodes: 8
         parallelism: dep
-        tp: 16
+        data_parallel_lb: external
+        tp: 1
         pp: 1
         pcp: 1
         args:
           - '--kv-transfer-config'
-          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33500}]}}'
+          - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33500,"kv_connector_extra_config":{"transfer_max_workers":4}},{"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":4294967296}}]}}'
+          - '--port'
+          - '29000'
+          - '--api-server-count'
+          - '1'
+          - '--data-parallel-supervisor-port'
+          - '29016'
           - '--data-parallel-rpc-port'
           - '16331'
           - '--decode-context-parallel-size'
-          - '16'
+          - '1'
+          - '--max-num-batched-tokens'
+          - '128'
           - '--max-num-seqs'
-          - '32'
+          - '8'
           - '--gpu-memory-utilization'
-          - '0.80'
+          - '0.92'
+          - '--no-enable-prefix-caching'
+          - '--enable-eplb'
+          - '--eplb-config.window_size'
+          - '512'
+          - '--eplb-config.step_interval'
+          - '1024'
+          - '--eplb-config.num_redundant_experts'
+          - '128'
           - '--compilation-config'
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - '--additional-config'
-          - '{"multistream_overlap_shared_expert":true,"enable_mlapo":true,"scheduler_config":{"recompute_scheduler_enable":true}}'
+          - >-
+            {"finegrained_tp_config":{"qkv_iproj_tensor_parallel_size":16,"gproj_tensor_parallel_size":16,"oproj_tensor_parallel_size":16,"mlp_tensor_parallel_size":16,"shared_expert_tensor_parallel_size":16,"embedding_tensor_parallel_size":16,"lmhead_tensor_parallel_size":16},"enable_shared_expert_dp":false,"enable_mlapo":true,"multistream_overlap_shared_expert":true,"enable_force_eplb":false,"scheduler_config":{"recompute_scheduler_enable":true},"eplb_config":{"mode":"dynamic"}}
         env:
           HCCL_IF_IP: $DECODE_NODE_1
           VLLM_HOST_IP: $DECODE_NODE_1
-          HCCL_BUFFSIZE: '1024'
+          HCCL_BUFFSIZE: '500'
           HCCL_OP_EXPANSION_MODE: AIV
-          PYTORCH_NPU_ALLOC_CONF: expandable_segments:False
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
         json_args:
           '--speculative-config':
-            draft_tensor_parallel_size: 16
+            draft_tensor_parallel_size: 1
             enforce_eager: false
     points:
       long_context:
@@ -476,31 +497,33 @@ presets:
         label: Basic (204800 tokens)
         args: ['--max-model-len', '204800']
     runbook: |
-      Use four Atlas 800I A3 Prefill hosts and four Decode hosts.
+      Use eight Atlas 800I A3 Prefill hosts and eight Decode hosts.
       Each host has eight dual-die cards exposing 16 logical Ascend devices.
 
-      Set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1`
-      through `DECODE_NODE_4` to the data-network IP addresses. Set
-      `LOCAL_IP` to this host's address and `IFACE_NAME` to its data-network
+      Set `PREFILL_NODE_1` through `PREFILL_NODE_8` and `DECODE_NODE_1`
+      through `DECODE_NODE_8` to the data-network IP addresses. Set
+      `IFACE_NAME` to the current host's data-network
       interface. For openEuler, use `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3-openeuler`.
 
       Use the [A3 target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
-      and [DSpark preview checkpoint](https://modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark-preview)
+      and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark)
       on every worker. The variant uses ModelScope for both checkpoints.
       Mount any local checkpoint directories at the same container path on
       every host.
 
-      Start P0 before the other Prefill ranks. The four hosts form one PP4
-      instance and share P0's master address and port 29501. P0 serves the
-      Prefill API. P1-P3 are headless. Start D0 before the other Decode ranks.
-      Each Decode host serves its own API endpoint and all four share D0's
-      address and DP RPC port 16331.
+      Both points disable Decode prefix caching. Unset `HCCL_OP_EXPANSION_MODE` on Prefill and `VLLM_PP_LAYER_PARTITION` on Decode.
+
+      Start P0 and P4 before their headless peers. P0–P3 and P4–P7 each
+      form a PP4 group with master port 29501 and API port 29088.
+      Start D0 before the other Decode ranks. Each Decode host serves
+      16 ranks on ports 29000–29015. All eight hosts share D0's
+      address and DP RPC port 16331. Reserve 29016 for the supervisor.
 
       Set `ROUTER_HOST` to the router host's IP reachable by clients and
-      `ROUTER_PORT` to `30000`. Start Ascend Router after P0 and all four
+      `ROUTER_PORT` to `30000`. Start Ascend Router after P0, P4 and all 128
       Decode endpoints are ready.
-      Send requests with model `kimi-k3.1-pro`. The router registers P0 and
-      D0-D3. The context limit counts input and output tokens together.
+      Send requests with model `kimi-k3.1-pro`. The router registers P0, P4 and
+      D0–D7. The context limit counts input and output tokens together.
 
   ascend_a5_mxfp_4p4d:
     label: MXFP PP4/PCP8 + DP4
@@ -514,7 +537,7 @@ presets:
       DCP8 / PP1. Both roles enable ReplaySSM. Choose 140000 tokens or 1M.
     source:
       label: Kimi K3.1 Pro 950DT basic and 1M PD
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L164-L2177
+      href: https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L163-L1439
       key: kimi-k31-pro-950dt-pp4-pcp8-1m
     select:
       frontend: python
@@ -557,10 +580,10 @@ presets:
       - '1536'
       - '--profiler-config'
       - '{"profiler":"torch","torch_profiler_dir":"./vllm_profile","torch_profiler_with_stack":false}'
+    # Drop the base PD layout. Only Prefill sets SD in the direct 4P4D templates.
+    remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
     env: &kimi_a5_env
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
-      # Use the runtime default instead of the base PD recipe's NIXL layout.
-      VLLM_SSM_CONV_STATE_LAYOUT: SD
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME
       HCCL_SOCKET_IFNAME: $IFACE_NAME
@@ -603,6 +626,7 @@ presets:
         env: &kimi_a5_p_env
           HCCL_IF_IP: $PREFILL_NODE_1
           VLLM_HOST_IP: $PREFILL_NODE_1
+          VLLM_SSM_CONV_STATE_LAYOUT: SD
           HCCL_BUFFSIZE: '2000'
           VLLM_PP_LAYER_PARTITION: '24,24,24,21'
         json_args:
@@ -657,7 +681,7 @@ presets:
       Set `IFACE_NAME` to the host's data interface.
 
       Use the [950DT target checkpoint](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp)
-      and the [DSpark preview draft](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview) on all hosts.
+      and the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on all hosts.
       For a local target directory,
       mount it at the same container path on every host and use that path in each
       worker command.
@@ -665,7 +689,7 @@ presets:
       The selected variant uses ModelScope for the target checkpoint and
       mounts the ModelScope cache on every worker. Hub selection applies
       to the whole vLLM process, including external drafts and tokenizers.
-      The speculative configuration resolves `Inferact/Kimi-K3.1-Pro-DSpark-preview`
+      The speculative configuration resolves `Inferact/Kimi-K3.1-Pro-DSpark`
       through ModelScope as well.
 
       The four Prefill hosts form one PP4 instance with PCP8, TP1, DCP8,
@@ -689,20 +713,36 @@ presets:
 
 
   ascend_a3_w4a8_memcache:
-    label: A3 W4A8 4P4D · 1M with MemCache
+    label: A3 W4A8 8P+8D · 1M with MemCache (start Prefill group 2 manually)
     description: >-
-      Eight A3 engine hosts each run one 1 GiB provider and a zero-capacity
-      engine client. A ninth host runs the proxy and, for a new pool, MetaService.
+      The generated Prefill commands cover only P0–P3. Repeat them on P4–P7 with P4
+      as master. Before starting the proxy, register both P0 and P4 on port 29088.
+      Sixteen A3 engine hosts each run one 1 GiB provider and a zero-capacity
+      engine client. A separate host runs the proxy and, for a new pool, MetaService.
     runbook: |
       Set `HOST_META` to the proxy host's address. For a new pool, start
-      MetaService there first. All eight P/D hosts need access to ports
-      5000 and 6000. Check port 8099 for eight 1 GiB segments before
+      MetaService there first. All 16 P/D hosts need access to ports
+      5000 and 6000. Check port 8099 for sixteen 1 GiB segments before
       starting the engines. Each engine must use `mmc-local.conf`, separate
       from the provider's `mmc-local-standalone.conf`.
+      Check `world_size` for the installed runtime. Allow at least 272
+      participants if all 256 workers and 16 providers register separately.
       For an existing pool, keep both approved configuration files readable
       on each engine host for the preflight checks. Reuse the running
       providers and MetaService. On the proxy host, point the proxy command
       at the matching Ascend checkout if the image path is unavailable.
+
+      On P4–P7 only, set `HOST_P0` through `HOST_P3` to the P4–P7 IPs in order.
+      Repeat the P0–P3 container and configuration steps there. For a new pool,
+      start one provider per host, including P4–P7. Once all 16 providers are
+      ready, start both Prefill groups with P0 and P4 as their respective
+      masters. Start D0–D7 only once.
+
+      Before starting the proxy, set `HOST_P0` and `HOST_P4` on the proxy host
+      to the actual master IPs. Replace the generated Prefill arguments with
+      `--prefiller-hosts "$HOST_P0" "$HOST_P4" --prefiller-ports 29088 29088`.
+      Keep all 128 Decode endpoints. Start the proxy once both Prefill APIs
+      and all Decode APIs are ready.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w4a8]
@@ -711,7 +751,7 @@ presets:
     source: &kimi_pool_source
       label: Kimi K3.1 Pro §5.3 pooled PD
       href: &kimi_pool_url https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#53-pooled-pd
-      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
+      revision: bc2b242f9b2630e3cee7ff5ccf20185de5148785
     select: &kimi_pool_selection
       frontend: python
       pd_router: ascend
@@ -728,29 +768,37 @@ presets:
         MooncakeConnectorV2:
           kv_connector_extra_config:
             prefill: { pp_size: 4, pcp_size: 16, dcp_size: 16, dp_size: 1, tp_size: 1, pp_layer_partition: '24,24,24,21' }
-            decode: { pp_size: 1, pcp_size: 1, dcp_size: 16, dp_size: 4, tp_size: 16 }
+            decode: { pp_size: 1, pcp_size: 1, dcp_size: 1, dp_size: 128, tp_size: 1 }
     pd_launch:
       setup_url: *kimi_pool_url
       memcache_storage: dram
       memcache_client_only: true
-      hosts: [p0, p1, p2, p3, d0, d1, d2, d3, meta]
+      hosts: [p0, p1, p2, p3, d0, d1, d2, d3, d4, d5, d6, d7, meta]
       proxy: &kimi_proxy {host: meta, args: [--workers, '1']}
       model_path: &kimi_model_path ${MODEL_PATH}
-      stages: &kimi_stages
+      stages:
         - start: [p0]
         - start: [p1, p2, p3]
           wait: {http_ready: [p0]}
         - start: [d0]
-        - start: [d1, d2, d3]
-          wait: {http_ready: [d0, d1, d2, d3]}
+        - start: [d1, d2, d3, d4, d5, d6, d7]
+          wait: {http_ready: [d0, d1, d2, d3, d4, d5, d6, d7]}
         - start: [proxy]
       container: &kimi_container
         shm_size: 1g
-        note: >-
-          Use this NPU container on P0–P3 and D0–D3. Prepare the DSpark draft in the ModelScope cache.
+        note: |-
+          Use this NPU container on P0–P7 and D0–D7. Prepare the DSpark draft in the ModelScope cache.
+          Before starting each Decode container, check whether 1g of shared memory is sufficient
+          for PreemptOffloadConnector. Increase --shm-size if needed.
+          Follow §5.3.1 to install the MF packages and source runtime_env.sh in each pool client shell.
+          Repeat the P0–P3 container steps on P4–P7. For a new pool, create mmc-local.conf and
+          mmc-local-standalone.conf on each of these hosts and start one provider per host.
+          For an existing pool, verify both files and reuse the running providers.
           On meta, skip the worker container. Use a prepared proxy and MetaService environment
           with MEMCACHE_CONFIG_DIR and runtime_env.sh. No checkpoint is needed there.
-          Follow §5.3.1 to install the MF packages and source runtime_env.sh in each pool client shell.
+          Before starting the proxy on meta, set HOST_P0 and HOST_P4 to the two master IPs.
+          Replace only the Prefill arguments in the proxy command with the following flags.
+          --prefiller-hosts "$HOST_P0" "$HOST_P4" --prefiller-ports 29088 29088
         host_prep: |
           test -d "${MODEL_PATH}" || { echo "Missing checkpoint directory" >&2; exit 1; }
           mkdir -p "${MEMCACHE_CONFIG_DIR}"
@@ -818,7 +866,10 @@ presets:
           label: Standalone capacity provider
           memcache_config: provider
           memcache_storage: dram
-          ready_when: Wait for all eight providers to report "Successfully initialized memcache." before launching P0.
+          ready_when: >-
+            For a new pool, also start one provider on each of P4–P7. Reuse running providers
+            for an existing pool. Wait for all 16 providers to report "Successfully initialized memcache."
+            before starting either Prefill group.
           command: |-
             source "${MEMCACHE_CONFIG_DIR}/runtime_env.sh"
             "$MEMC_PYTHON" -u - <<'PY'
@@ -840,9 +891,20 @@ presets:
         - {<<: *kimi_provider, id: provider-d1, host: d1}
         - {<<: *kimi_provider, id: provider-d2, host: d2}
         - {<<: *kimi_provider, id: provider-d3, host: d3}
+        - {<<: *kimi_provider, id: provider-d4, host: d4}
+        - {<<: *kimi_provider, id: provider-d5, host: d5}
+        - {<<: *kimi_provider, id: provider-d6, host: d6}
+        - {<<: *kimi_provider, id: provider-d7, host: d7}
     roles:
       prefill:
-        <<: *kimi_a3_p
+        nodes: 4
+        parallelism: tp
+        tp: 1
+        pp: 4
+        pcp: 16
+        args: *kimi_a3_p_args
+        env: *kimi_a3_p_env
+        json_args: *kimi_a3_p_json
         dcp: 16
         processes:
           - &kimi_a3_p_process
@@ -851,43 +913,40 @@ presets:
             devices:  &kimi_a3_devices [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
             dp_start: 0
             local_dp: 1
-            http_port: 8001
+            http_port: 29088
             group: pp
             node_rank: 0
             args:
-              - --host
-              - $HOST_IP
               - '--kv-transfer-config'
               - >-
-                {"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33100},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":true}}]}}
-              - '--profiler-config'
-              - '{"profiler":"torch","torch_profiler_dir":"./vllm_profile","torch_profiler_with_stack":true}'
+                {"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33100},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"lookup_rpc_port":"0","backend":"memcache","use_layerwise":false}}]}}
           - {<<: *kimi_a3_p_process, id: p1, host: p1, node_rank: 1, headless: true}
           - {<<: *kimi_a3_p_process, id: p2, host: p2, node_rank: 2, headless: true}
           - {<<: *kimi_a3_p_process, id: p3, host: p3, node_rank: 3, headless: true}
       decode:
         <<: *kimi_a3_d
-        dcp: 16
-        rank_arg: rank
+        dcp: 1
+        rank_arg: start_rank
         processes:
           - &kimi_a3_d_process
             id: d0
             host: d0
             devices: *kimi_a3_devices
             dp_start: 0
-            local_dp: 1
-            http_port: 8002
+            local_dp: 16
+            http_port: 29000
+            http_ports: [29000, 29001, 29002, 29003, 29004, 29005, 29006, 29007, 29008, 29009, 29010, 29011, 29012, 29013, 29014, 29015]
             args:
-              - --host
-              - $HOST_IP
               - '--kv-transfer-config'
               - >-
-                {"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33500},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}
-              - '--profiler-config'
-              - '{"profiler":"torch","torch_profiler_dir":"./vllm_profile","torch_profiler_with_stack":false}'
-          - {<<: *kimi_a3_d_process, id: d1, host: d1, dp_start: 1}
-          - {<<: *kimi_a3_d_process, id: d2, host: d2, dp_start: 2}
-          - {<<: *kimi_a3_d_process, id: d3, host: d3, dp_start: 3}
+                {"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33500,"kv_connector_extra_config":{"transfer_max_workers":4}},{"kv_connector":"PreemptOffloadConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":4294967296}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"lookup_rpc_port":"0","backend":"memcache","use_layerwise":false}}]}}
+          - {<<: *kimi_a3_d_process, id: d1, host: d1, dp_start: 16}
+          - {<<: *kimi_a3_d_process, id: d2, host: d2, dp_start: 32}
+          - {<<: *kimi_a3_d_process, id: d3, host: d3, dp_start: 48}
+          - {<<: *kimi_a3_d_process, id: d4, host: d4, dp_start: 64}
+          - {<<: *kimi_a3_d_process, id: d5, host: d5, dp_start: 80}
+          - {<<: *kimi_a3_d_process, id: d6, host: d6, dp_start: 96}
+          - {<<: *kimi_a3_d_process, id: d7, host: d7, dp_start: 112}
 
   ascend_a5_mxfp_memcache:
     label: 950DT MXFP 4P4D · 1M with MemCache
@@ -917,16 +976,23 @@ presets:
             decode: { pp_size: 1, pcp_size: 1, dcp_size: 8, dp_size: 4, tp_size: 8 }
     env:
       <<: *kimi_a5_env
+      VLLM_SSM_CONV_STATE_LAYOUT: SD
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
       LD_LIBRARY_PATH: '/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:${LD_LIBRARY_PATH:-}'
-      PYTHONHASHSEED: '0'
     pd_launch:
       setup_url: *kimi_pool_url
       memcache_storage: dram
       hosts: [p0, p1, p2, p3, d0, d1, d2, d3]
       proxy: {<<: *kimi_proxy, host: p0}
       model_path: *kimi_model_path
-      stages: *kimi_stages
+      stages:
+        - start: [p0]
+        - start: [p1, p2, p3]
+          wait: {http_ready: [p0]}
+        - start: [d0]
+        - start: [d1, d2, d3]
+          wait: {http_ready: [d0, d1, d2, d3]}
+        - start: [proxy]
       container:
         <<: *kimi_container
         note: >-
@@ -966,6 +1032,7 @@ presets:
         env:
           <<: *kimi_a5_p_env
           HCCL_BUFFSIZE: '800'
+          PYTHONHASHSEED: '0'
           MMC_LOCAL_CONFIG_PATH: *kimi_client_path
         processes:
           - &kimi_a5_p_process
@@ -1009,28 +1076,35 @@ guide_sections:
     ### Kimi K3.1 Pro on Ascend
 
     Use the [platform-specific RC1 image](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Kimi-K3.1-Pro.html#41-docker-image-installation)
-    on every host. The [Ascend tutorial](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L33-L54)
-    pairs [A3 W4A8](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
-    or [950DT W4A8 MXFP](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp)
-    with the same [DSpark draft](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark-preview).
+    on every host. The [Ascend tutorial](https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L29-L62)
+    covers [A3 W4A8](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8)
+    and [950DT W4A8 MXFP](https://www.modelscope.cn/models/Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp).
+    Use the [DSpark sliding-window draft](https://www.modelscope.cn/models/Inferact/Kimi-K3.1-Pro-DSpark) on both platforms.
     The direct commands resolve both checkpoints through ModelScope. To use
     local copies, mount them at identical paths on every node and update both
     the serve path and the draft `model` in `--speculative-config`.
     On 950DT, run `export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in the
     shell launching each worker, including before `docker run`.
-    The 950DT examples allow local media under `/`. Before exposing the API,
+    The A3 and 950DT examples allow local media under `/`. Before exposing the API,
     remove `--allowed-local-media-path /` or restrict it to a trusted directory.
 
-    The four-host Prefill and four-host Decode presets default to 1M tokens.
+    The direct presets default to 1M tokens. A3 uses 8P+8D and 950DT uses 4P+4D.
     The Basic point uses 204800 tokens on A3 and 140000 on 950DT. On A3,
-    set `LOCAL_IP` to the current host's data-network address. The separate
-    [high-throughput 950DT preset](https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2179-L2520)
-    uses eight Decode hosts. Its CPU offload can require about 264 GiB per
-    Decode host, in addition to model and OS memory. Both platforms use
-    the tutorial's `--shm-size=1g`. The direct proxy uses the RC1 default
-    of one worker. The pooled proxy sets `--workers 1` explicitly.
+    reserve 64 GiB per Decode host for CPU KV offload. The separate
+    [high-throughput 950DT preset](https://github.com/vllm-project/vllm-ascend/blob/bc2b242f9b2630e3cee7ff5ccf20185de5148785/docs/source/tutorials/models/Kimi-K3.1-Pro.md#L2299-L2649)
+    uses eight Decode hosts. Budget 32 GiB of CPU offload memory per Decode
+    host in addition to process and OS memory. Both platforms use
+    the tutorial's `--shm-size=1g`. Before starting A3 Decode containers, check the
+    [Docker shared memory requirements](https://github.com/vllm-project/vllm-ascend/blob/58b2f721ab94220f3fd800d4720cf1ca0994113a/docs/source/user_guide/feature_guide/preempt_offload_connector.md#docker-shared-memory)
+    for `PreemptOffloadConnector`. Increase `--shm-size` if 1g is insufficient.
+    Too little shared memory can prevent the service from starting.
 
-    #### 4P4D MemCache presets
+    The direct proxy relies on the RC1 default
+    of one worker. When running the proxy from a source checkout, append
+    `--workers 1` to the direct proxy command to match the tutorial.
+    The pooled proxy sets `--workers 1` explicitly.
+
+    #### MemCache presets
 
     Choose the dedicated 1M MemCache preset on A3 or 950DT. Prepare
     the MF libraries and source `runtime_env.sh` in each pool client shell
@@ -1038,13 +1112,13 @@ guide_sections:
     Check [KV pool prerequisites](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html)
     and either reuse a healthy pool or prepare fresh files.
 
-    - On A3, reserve a ninth host for the proxy and new MetaService.
+    - On A3, reserve a separate host for the proxy and new MetaService.
       Each engine host runs one 1 GiB provider over `device_sdma`, giving
-      8 GiB total. Use the zero-capacity client file on both P and D.
+      16 GiB total. Use the zero-capacity client file on both P and D.
     - On 950DT, a new MetaService runs on P0. Only Prefill uses
       `device_urma`. The `1GB` DRAM setting applies per LocalService instance.
       Check actual registrations before estimating total capacity.
       Decode uses only MooncakeConnectorV2 for live KV transfer.
-    - Start P0, its three headless peers, D0, the other Decode ranks and
+    - Start each Prefill master, its three headless peers, D0, the other Decode ranks and
       the proxy in order. Repeat a long prefix and verify the lookup, load
       and save logs as well as the model response.

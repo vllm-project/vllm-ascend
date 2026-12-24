@@ -28,7 +28,7 @@ from __future__ import annotations
 import sys
 import types
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -43,6 +43,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
+from vllm_ascend.utils import vllm_version_is
 
 _MODULE = "vllm_ascend.distributed.weight_transfer.packed_tensor"
 _ALIGNED_CAPACITY = 16
@@ -135,6 +136,7 @@ def _stub_torch_npu():
             patch.object(torch, "npu", fake_npu, create=True),
             patch.object(torch, "empty", _fake_empty),
             patch.object(torch.accelerator, "current_device_index", return_value=0),
+            patch.object(torch.accelerator, "device_index", side_effect=lambda index: nullcontext()),
             patch.object(torch.accelerator, "current_stream", side_effect=lambda *args, **kwargs: active),
             patch.object(torch, "Event", MagicMock()),
             patch.object(torch.Tensor, "record_stream", return_value=None),
@@ -1294,6 +1296,7 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     with (
         patch.object(torch.npu, "Stream", side_effect=streams),
         patch.object(torch.npu, "stream", side_effect=StreamContext) as context,
+        patch.object(torch.accelerator, "current_stream") as caller,
         patch.object(torch.npu, "current_stream", side_effect=lambda device=None: active[-1] if active else streams[0]),
     ):
         width = 4
@@ -1303,7 +1306,13 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     expected = [streams[i % num_buffers] for i in range(7)]
     assert [call.kwargs["stream"] for call in group.broadcast.call_args_list] == expected
     contexts = [call.args[0] for call in context.call_args_list]
-    assert contexts[1::2] == expected
+    if vllm_version_is("0.35.0"):
+        assert contexts[1::2] == expected
+    else:
+        # The producer now enters the caller stream directly for packing.
+        assert caller.return_value.__enter__.call_count == len(expected)
+        assert caller.return_value.__exit__.call_count == len(expected)
+        assert contexts == expected
     assert active == []
     assert pending == []
     assert packed_items == 7

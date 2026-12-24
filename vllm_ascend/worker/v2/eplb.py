@@ -34,6 +34,7 @@ from vllm_ascend.distributed.eplb.placement import (
 )
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
 from vllm_ascend.patch.platform.patch_eplb import _clear_auto_selected, resolve_ascend_eplb_communicator
+from vllm_ascend.utils import vllm_version_is
 
 
 def is_eplb_load_collection_phase_matched(
@@ -241,10 +242,13 @@ class AscendEPLBController(EPLBController):
         model_config: Any,
         num_unpadded_tokens: int,
         ubatch_slices: list | None = None,
+        has_prefill: bool = False,
     ) -> None:
         state = self.state
         if state is None or not self.parallel_config.enable_eplb:
             return
+        if not vllm_version_is("0.35.0"):
+            state.set_step_kind(has_prefill)
         supports_allgather = get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
         if not state.uses_custom_load_stats or supports_allgather:
             state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)

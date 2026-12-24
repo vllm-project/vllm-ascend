@@ -166,7 +166,7 @@ def test_metadata_builder_keeps_decode_capture_on_gbsa(builder, monkeypatch):
 
     monkeypatch.setattr(qsa, "build_qsa_request_plan", unexpected_plan)
     assert builder.get_cudagraph_support(builder.vllm_config, None) == AttentionCGSupport.UNIFORM_BATCH
-    assert builder.supports_draft_decode_metadata_update
+    assert not builder.supports_draft_decode_metadata_update
     common = _common([4], pad_size=4)
     assert builder.build(0, common).qsa_request_plan is None
     # Capture dummy inputs can look like prefills; the decode capture contract

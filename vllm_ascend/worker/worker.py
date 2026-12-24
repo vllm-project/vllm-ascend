@@ -70,7 +70,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
-from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
@@ -79,7 +78,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_save_startup_plan,
 )
 from vllm.v1.worker.worker_base import CompilationTimes
-from vllm.v1.worker.workspace import init_workspace_manager
+from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
 
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
@@ -95,6 +94,7 @@ from vllm_ascend.core.kv_cache_compat import (
 from vllm_ascend.core.kv_cache_interface import get_shared_backing_layers
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
+    apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
@@ -105,6 +105,7 @@ from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -265,10 +266,6 @@ class NPUWorker(GPUWorker):
 
         adapt_patch()
 
-        from vllm_ascend.patch.worker.patch_kda_recoverssm import patch_kda_recoverssm
-
-        patch_kda_recoverssm(vllm_config)
-
         # Register ops when worker init.
         from vllm_ascend import ops
 
@@ -421,46 +418,14 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
-        # Resolve the backend before cleanup or KV unregistration so a bad
-        # backend configuration leaves the worker state intact.
-        backend = self.sleep_mode_backend
-        self.synchronize_device()
-        free_bytes_before_sleep = torch.npu.mem_get_info()[0]
-        # Level 2 keeps everything the weight update does not rewrite; the
-        # allocator backs up mixed/non-parameter weights-pool allocations.
-        discardable = self._discardable_parameters(self.model_runner.model) if level == 2 else set()
-
         rl_config = get_ascend_config().rl_config
-        cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
-        if cleanup_enabled:
-            # Set first so the worker-side pending state survives a partial
-            # teardown failure and is ready for wake_up() recovery once the
-            # caller invokes it.
+        if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
+            self.synchronize_device()
             self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
-        self.synchronize_device()
 
-        # Unregister Mooncake before the KV connector hook, matching discard()
-        # (which unregisters Mooncake before delegating to super().discard()).
-        # sleep() and wake_up() do not call super() yet, so they repeat the KV
-        # connector hooks of upstream's GPUWorker by hand; RFC #22572 P6
-        # converges both to super(), which drops these copies.
-        global_te.unregister_buffer()
-        if has_kv_transfer_group():
-            get_kv_transfer_group().unregister_kv_caches()
-        backend.suspend(discardable)
+        super().sleep(level)
         self._kv_cache_suspended = True
-        free_bytes_after_sleep, total = torch.npu.mem_get_info()
-        freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
-        used_bytes = total - free_bytes_after_sleep
-        assert freed_bytes >= 0, "Memory usage increased after sleeping."
-
-        logger.info(
-            "Sleep mode (level=%s) freed %.2f GiB memory, %.2f GiB memory is still in use.",
-            level,
-            freed_bytes / GiB_bytes,
-            used_bytes / GiB_bytes,
-        )
 
     def disconnect_kv_transfer_peers(self) -> None:
         self._drain_store_send_queues()
@@ -491,7 +456,7 @@ class NPUWorker(GPUWorker):
         wake_weights = tags is None or "weights" in tags
         if wake_weights:
             self._check_nz_disabled()
-        self.sleep_mode_backend.resume(tags)
+        super().wake_up(tags)
         wake_kv = tags is None or "kv_cache" in tags
         clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
         if clear_null_block and not wake_weights:
@@ -504,12 +469,6 @@ class NPUWorker(GPUWorker):
         restore_mxfp_v_scales(self._forward_context_layers(), tags)
         if wake_kv:
             self._kv_cache_suspended = False
-            # Reverse the sleep/discard unregister order (and match future
-            # super().wake_up() in RFC #22572 P6): restore KV connector caches
-            # before re-registering Mooncake buffers.
-            if has_kv_transfer_group():
-                get_kv_transfer_group().restore_kv_caches()
-            global_te.reregister_buffer()
             if clear_null_block:
                 self.model_runner._zero_null_block()
 
@@ -529,11 +488,7 @@ class NPUWorker(GPUWorker):
             # matching weights wake would reject FRACTAL_NZ.
             self._check_nz_disabled()
         if "kv_cache" in tags:
-            # Mooncake hands KV-cache device addresses to the NIC for one-sided
-            # reads. Unregister them before the memory is released, as sleep
-            # does; wake_up(["kv_cache"]) registers them again.
             self.synchronize_device()
-            global_te.unregister_buffer()
         super().discard(tags)
         if "kv_cache" in tags:
             self._kv_cache_suspended = True
@@ -549,6 +504,18 @@ class NPUWorker(GPUWorker):
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
+        # TODO: remove this local preflight when the pinned vLLM includes
+        # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
+        # lifecycle). This vLLM does not call validate_weight_reload() from
+        # start_reload()/_start_weight_update(), so the worker runs it here before
+        # the engine starts the update.
+        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+
+        model = self.get_draft_model() if is_draft else self.get_model()
+        if model is not None:
+            for module in model.modules():
+                if isinstance(module, WeightReloadValidator):
+                    module.validate_weight_reload()
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
@@ -582,6 +549,10 @@ class NPUWorker(GPUWorker):
             shutdown_fn = getattr(model_runner, "shutdown", None)
             if callable(shutdown_fn):
                 shutdown_fn()
+        if not vllm_version_is("0.35.0"):
+            # Release graphs before draining communicator cleanup, as in GPUWorker.
+            if (sentinel := getattr(self, "worker_sentinel", None)) is not None:
+                sentinel.shutdown()
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
         if engram_error is not None:
@@ -766,16 +737,6 @@ class NPUWorker(GPUWorker):
 
         self._init_workspace_and_model_runner()
 
-    def _init_workspace_and_model_runner(self) -> None:
-        # Initialize workspace manager
-        num_ubatches = 1
-        init_workspace_manager(self.device, num_ubatches)
-        self.model_runner = self._make_model_runner()
-
-        if self.rank == 0:
-            # If usage stat is enabled, collect relevant info.
-            report_usage_stats(self.vllm_config)
-
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:
             from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
@@ -834,7 +795,10 @@ class NPUWorker(GPUWorker):
         plan = self._kvpp_cache_allocation_plan
         if plan is None:
             return available_bytes
-        num_blocks = plan.get_num_blocks(available_bytes)
+        physical_budget = available_bytes
+        if self.vllm_config.kv_transfer_config is not None:
+            physical_budget = max(0, physical_budget - KV_CACHE_BUFFER_ALIGNMENT)
+        num_blocks = plan.get_num_blocks(physical_budget)
         return num_blocks * sum(spec.page_size_bytes for spec in plan.logical_cache_spec.values())
 
     @torch.inference_mode()
@@ -884,7 +848,7 @@ class NPUWorker(GPUWorker):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
-        release_peak_increase = None
+        release_peak = None
         with (
             memory_profiling(
                 self.init_snapshot,
@@ -895,21 +859,20 @@ class NPUWorker(GPUWorker):
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
 
             if vllm_version_is("0.35.0"):
-                peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
-                release_peak_increase = peak - profile_result.before_profile.torch_peak
+                release_peak = torch.npu.memory_stats(self.device).get("allocated_bytes.all.peak", 0)
 
-        # On main, memory_profiling has already included any pre-compile peak.
-        # Graph capture runs later in compile_or_warm_up_model().
-        if release_peak_increase is not None:
-            profile_result.torch_peak_increase = release_peak_increase
-        if self.vllm_config.attention_config.hisparse_config is None:
-            profile_result.non_kv_cache_memory = (
-                profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
-            )
-        else:
-            # Reuse Core's measured total, including owners retained from an
-            # earlier profile. Preserve this authority for startup suggestions.
-            self._hisparse_profiled_non_kv_memory = profile_result.non_kv_cache_memory
+        # Core tracks peaks across compilation on main. On 0.35.0 keep the
+        # in-profile sample, but retain Core's measured total for HiSparse.
+        if release_peak is not None:
+            profile_result.torch_peak_increase = release_peak - profile_result.before_profile.torch_peak
+            if self.vllm_config.attention_config.hisparse_config is None:
+                # The physical delta already includes persistent runner buffers.
+                profile_result.transient_peak_headroom = max(
+                    0, release_peak - profile_result.after_profile.torch_allocated
+                )
+                profile_result.non_kv_cache_memory = (
+                    profile_result.total_consumed + profile_result.transient_peak_headroom
+                )
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
         self.peak_activation_memory = profile_result.torch_peak_increase
@@ -925,7 +888,8 @@ class NPUWorker(GPUWorker):
             "To fix this, ensure consistent GPU memory allocation or "
             "isolate vLLM in its own container."
         )
-        self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
+        self._profiled_non_kv_memory = profile_result.non_kv_cache_memory
+        self.available_kv_cache_memory_bytes = self.requested_memory - self._profiled_non_kv_memory
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
         )
@@ -1115,7 +1079,6 @@ class NPUWorker(GPUWorker):
     def load_model(self) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
-            assert allocator.get_current_usage() == 0, "Sleep mode can only be used for one instance per process."
             context = allocator.use_memory_pool(tag="weights")
         else:
             context = nullcontext()  # type: ignore
@@ -1290,6 +1253,14 @@ class NPUWorker(GPUWorker):
                     )
                 finally:
                     self.model_runner.max_num_tokens = original_max_num_tokens
+                    # Upstream warmup_kernels disables the KV connector before the
+                    # dummy forwards and only re-enables it on the normal path.
+                    # If the warmup is skipped after an OOM, workers would return
+                    # no handshake metadata and the first request would fail in
+                    # the scheduler; restore the connector here as well.
+                    kv_connector = getattr(self.model_runner, "kv_connector", None)
+                    if kv_connector is not None and hasattr(kv_connector, "set_disabled"):
+                        kv_connector.set_disabled(False)
                     # A device fault inside the warmup leaves the ACL context
                     # unusable, and the release below then raises and hides the
                     # traceback that aborted startup. Cleanup must never mask the
@@ -1338,22 +1309,18 @@ class NPUWorker(GPUWorker):
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
         # pre-specified) so that peak_activation_memory etc. are available.
-        # non_kv_memory already includes NPU graph memory, so the suggestion
-        # accounts for all measured memory categories. A 150 MiB buffer is kept
+        # Add graph memory once to the pre-capture total. Keep a 150 MiB buffer
         # because memory_profiling may slightly underestimate non-torch
         # allocations (ACL context, HCCL buffers, driver layer, etc.).
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
-            non_kv_memory = (
-                self.model_runner.model_memory_usage
-                + self.peak_activation_memory
-                + self.non_torch_memory
-                + npugraph_memory_bytes
-            )
-            if self.vllm_config.attention_config.hisparse_config is not None:
-                profiled_non_kv = getattr(self, "_hisparse_profiled_non_kv_memory", None)
-                if profiled_non_kv is not None:
-                    non_kv_memory = profiled_non_kv + npugraph_memory_bytes
+            non_kv_before_capture = getattr(self, "_profiled_non_kv_memory", None)
+            if non_kv_before_capture is None:
+                # Workers that override profiling may only expose the category totals.
+                non_kv_before_capture = (
+                    self.model_runner.model_memory_usage + self.peak_activation_memory + self.non_torch_memory
+                )
+            non_kv_memory = non_kv_before_capture + npugraph_memory_bytes
             self.npugraph_memory_bytes = npugraph_memory_bytes
             suggested_to_requested = int(self.requested_memory) - non_kv_memory - redundancy_buffer
             suggested_to_gpu_limit = int(self.init_snapshot.free_memory) - non_kv_memory - redundancy_buffer
@@ -1368,6 +1335,8 @@ class NPUWorker(GPUWorker):
                 f"for weights, {format_gib(self.peak_activation_memory)} GiB for peak "
                 f"activation, {format_gib(self.non_torch_memory)} GiB for non-torch "
                 f"memory, {format_gib(npugraph_memory_bytes)} GiB for NPU graph memory. "
+                f"Non-KV memory used for sizing: {format_gib(non_kv_before_capture)} GiB before graph capture, "
+                f"{format_gib(non_kv_memory)} GiB including NPU graph memory. "
                 f"Replace gpu_memory_utilization with "
                 f"`--kv-cache-memory={suggested_to_requested}` "
                 f"({format_gib(suggested_to_requested)} GiB) to fit into requested "
@@ -1562,6 +1531,17 @@ class NPUWorker(GPUWorker):
                 reuse_layout.kv_cache_tensors[0].size,
                 reuse_layout.independent_layers,
             )
+        kvpp_plan = self._kvpp_cache_allocation_plan
+        if kvpp_plan is not None:
+            if reuse_layout is not None:
+                raise ValueError("KVPP cannot be combined with layerwise shared-buffer KV reuse.")
+            kv_cache_config = apply_kvpp_kv_cache_plan(kv_cache_config, kvpp_plan)
+            if kv_cache_config.kv_cache_tensors:
+                logger.info(
+                    "KVPP uses one %d-byte device backing on kvpp_rank=%d.",
+                    kv_cache_config.kv_cache_tensors[0].size,
+                    kvpp_plan.kvpp_rank,
+                )
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         allocation_context = self._maybe_get_memory_pool_context(tag="kv_cache")
         with self._maybe_get_memory_pool_context(tag="runtime"):
