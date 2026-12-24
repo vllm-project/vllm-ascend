@@ -34,7 +34,7 @@ permissions:
 jobs:
   cancel:
     name: Force-cancel CI runs
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     steps:
       - name: Check user authorization
         id: auth

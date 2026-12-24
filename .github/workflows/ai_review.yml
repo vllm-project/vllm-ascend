@@ -12,7 +12,7 @@ jobs:
     if: >-
       github.event_name == 'repository_dispatch' ||
       contains(github.event.pull_request.labels.*.name, 'ai-review-passed')
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     permissions:
       contents: read
       issues: write # Update command receipts, summaries and labels.
@@ -41,7 +41,7 @@ jobs:
   review:
     needs: authorize
     if: needs.authorize.outputs.request != ''
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     permissions:
       contents: read
       issues: write # Update command receipts, summaries and labels.
@@ -115,7 +115,7 @@ jobs:
       !cancelled() &&
       (needs.authorize.outputs.thread_ids != '' || needs.review.outputs.thread_ids != '')
     continue-on-error: true # Thread cleanup must not fail a published review.
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 5
     permissions:
       contents: write # Resolve threads outside the agent job.

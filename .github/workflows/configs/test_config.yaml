@@ -214,7 +214,7 @@ runner_mapping:
 # how many load-balanced groups are created for each bucket.
 partition:
   a5-4:
-    runner_label: linux-a5-4
+    runner_label: linux-aarch64-a5-fed-4
     count: 1
   310p-1:
     runner_label: linux-aarch64-310p-1
@@ -226,7 +226,7 @@ partition:
     runner_label: linux-aarch64-310p-4
     count: 1
   a2-1:
-    runner_label: linux-aarch64-a2-1
+    runner_label: linux-aarch64-a2b1b3-1-hk-001
     count: 7
   a3-2:
     runner_label: linux-aarch64-a3-800i-2
@@ -239,5 +239,5 @@ partition:
     runner_label: linux-aarch64-a3-800i-4
     count: 5
   cpu-0:
-    runner_label: linux-cpu-8
+    runner_label: linux-amd64-cpu-8-hk
     count: 1

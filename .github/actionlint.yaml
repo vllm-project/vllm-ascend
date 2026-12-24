@@ -65,3 +65,17 @@ self-hosted-runner:
     # csrc cache build runners (arch-specific)
     - linux-amd64-cpu-16
     - linux-arm64-cpu-16
+    # Benchmark runner pools. Keep upstream labels valid for PR matrices.
+    - linux-aarch64-a2b1b3-1-hk-001
+    - linux-aarch64-a5-0
+    - linux-aarch64-a5-8
+    - linux-aarch64-a5-fed-2
+    - linux-aarch64-a5-fed-4
+    - linux-aarch64-a5-fed-8
+    - linux-aarch64-cpu-2
+    - linux-aarch64-cpu-4
+    - linux-amd64-cpu-1-hk
+    - linux-amd64-cpu-16-hk
+    - linux-amd64-cpu-2-hk
+    - linux-amd64-cpu-4-hk
+    - linux-amd64-cpu-8-hk

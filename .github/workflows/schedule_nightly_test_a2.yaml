@@ -300,7 +300,7 @@ jobs:
     with:
       soc_version: a2
       # The a2b3 controller submits the two 8-NPU pods to LWS.
-      runner: ${{ matrix.test_config['run-on-recipe'] == true && 'linux-aarch64-a2b3-0' || 'linux-cpu-8' }}
+      runner: ${{ matrix.test_config['run-on-recipe'] == true && 'linux-aarch64-a2b3-0' || 'linux-amd64-cpu-8-hk' }}
       run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a2${{ inputs.image_tag_suffix }}"
       ascend_log_prefix: ${{ needs.setup-vars.outputs.ascend_log_prefix }}/${{ matrix.vllm_ascend_branch }}

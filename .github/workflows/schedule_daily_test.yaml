@@ -67,7 +67,7 @@ concurrency:
 
 jobs:
   select-all-tests:
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
@@ -160,7 +160,7 @@ jobs:
       upload_timing: ${{ inputs.update_est_times }}
 
   daily-select-tests:
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
@@ -217,7 +217,7 @@ jobs:
     name: Dispatch Nightly-A2 daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a2 == 'true'
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
@@ -238,7 +238,7 @@ jobs:
     name: Dispatch Nightly-A3 daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a3 == 'true'
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
@@ -259,7 +259,7 @@ jobs:
     name: Dispatch Nightly-A3-560T daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a3_560t == 'true'
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
@@ -280,7 +280,7 @@ jobs:
     name: Dispatch Nightly-A5 daily subset
     needs: daily-select-tests
     if: needs.daily-select-tests.outputs.has_daily_a5 == 'true'
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
@@ -300,7 +300,7 @@ jobs:
   update-estimated-times:
     needs: [run-all-tests]
     if: ${{ !cancelled() && inputs.update_est_times }}
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:

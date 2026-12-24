@@ -28,7 +28,7 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       startsWith(github.event.workflow_run.display_title, 'Check skip_ci for PR ')
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 5
     permissions:
       contents: read
@@ -55,7 +55,7 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       startsWith(github.event.workflow_run.display_title, 'Revoke skip_ci for PR ')
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     timeout-minutes: 10
     permissions:
       actions: write

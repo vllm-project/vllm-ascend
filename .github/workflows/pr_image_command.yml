@@ -34,7 +34,7 @@ concurrency:
 jobs:
   prepare:
     name: Validate /image request
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 10
     outputs:
       should_run: ${{ steps.plan.outputs.should_run }}
@@ -273,7 +273,7 @@ jobs:
     name: Report /image status
     needs: [prepare, build-release, build-nightly]
     if: always() && needs.prepare.outputs.should_run == 'true'
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 5
     steps:
       - name: Update commit status on PR head SHA

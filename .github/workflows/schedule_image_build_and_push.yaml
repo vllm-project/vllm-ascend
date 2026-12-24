@@ -50,7 +50,7 @@ permissions:
 
 jobs:
   setup-matrix:
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     outputs:
       build_meta: ${{ steps.matrix.outputs.build_meta }}
     steps:

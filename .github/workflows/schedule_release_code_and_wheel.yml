@@ -54,7 +54,7 @@ jobs:
     # either success or skip. Keep the allowlist below in sync with the
     # workflow_dispatch options above.
     if: ${{ github.event_name == 'workflow_dispatch' }}
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     permissions:
       contents: read
     steps:
@@ -75,7 +75,7 @@ jobs:
     needs: [validate-tag]
     if: ${{ !cancelled() && (needs.validate-tag.result == 'success' || needs.validate-tag.result == 'skipped') }}
     name: release code
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     strategy:
       matrix:
         python-version: ["3.12"]

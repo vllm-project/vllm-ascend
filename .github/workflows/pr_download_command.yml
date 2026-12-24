@@ -62,7 +62,7 @@ permissions:
 jobs:
   download:
     name: Download models and datasets
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     container:
       image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     # The wait below is capped at 3h; this only protects against a stuck step.
@@ -99,7 +99,7 @@ jobs:
           CLUSTERS='a2|linux-aarch64-a2b3-0|a2
           a3|linux-aarch64-a3-800t-0|a3,310p
           a3-560t|linux-aarch64-a3-800i-2|a3,310p
-          a5|linux-a5-0|a5'
+          a5|linux-aarch64-a5-0|a5'
 
           split_ids() {
             tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \

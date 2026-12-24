@@ -54,7 +54,7 @@ jobs:
           (needs.lint-image.result == 'success' && needs.lint-image.outputs.image != '')
         )
       }}
-    runs-on: linux-cpu-8
+    runs-on: linux-amd64-cpu-8-hk
     container:
       image: ${{ needs.lint-image.outputs.image || format('{0}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lint-main', vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com') }}
     env:

@@ -225,5 +225,22 @@
         "chip": "cpu",
         "npu_num": 0,
         "image_tag": "9.3.0_20261217171500-910b-ubuntu22.04-py3.12"
+    },
+    "linux-aarch64-a5-fed-4": {
+        "chip": "a5",
+        "npu_num": 4,
+        "image_tag": "9.3.0_20261217171500-950-ubuntu22.04-py3.12",
+        "csrc_cache_target": "a5-arm64-ubuntu"
+    },
+    "linux-aarch64-a2b1b3-1-hk-001": {
+        "chip": "a2",
+        "npu_num": 1,
+        "image_tag": "9.3.0_20261217171500-910b-ubuntu22.04-py3.12",
+        "csrc_cache_target": "a2-arm64-ubuntu"
+    },
+    "linux-amd64-cpu-8-hk": {
+        "chip": "cpu",
+        "npu_num": 0,
+        "image_tag": "9.3.0_20261217171500-910b-ubuntu22.04-py3.12"
     }
 }

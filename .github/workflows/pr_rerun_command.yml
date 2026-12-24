@@ -34,7 +34,7 @@ permissions:
 jobs:
   rerun:
     name: Re-run failed CI jobs
-    runs-on: linux-cpu-2
+    runs-on: linux-amd64-cpu-2-hk
     outputs:
       rerun_count: ${{ steps.rerun.outputs.rerun_count }}
     steps:

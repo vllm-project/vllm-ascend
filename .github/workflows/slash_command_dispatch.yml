@@ -33,7 +33,7 @@ jobs:
       actions: write
       contents: read
       issues: write
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 5
     steps:
       - name: Checkout command router

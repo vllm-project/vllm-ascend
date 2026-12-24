@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   triage:
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     if: |
       startsWith(github.event.issue.title, '[Bug]:') ||
       startsWith(github.event.issue.title, '[Installation]:') ||
@@ -26,7 +26,7 @@ jobs:
         include-body: 0
 
   rfc:
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     if: startsWith(github.event.issue.title, '[RFC]')
     steps:
     - uses: actions/github-script@v9

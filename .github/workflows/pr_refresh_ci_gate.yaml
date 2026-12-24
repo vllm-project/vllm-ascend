@@ -64,7 +64,7 @@ jobs:
     # Bot reviews cannot change the gate verdict (the CODEOWNERS gate
     # ignores them), so they do not start an evaluation.
     if: ${{ github.event.review.user.type != 'Bot' }}
-    runs-on: linux-cpu-1
+    runs-on: linux-amd64-cpu-1-hk
     timeout-minutes: 5
     steps:
       - name: Signal the CI Gate Status bot
