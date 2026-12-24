@@ -47,8 +47,6 @@ else()
     message(FATAL_ERROR "ascendc_kernel_cmake does not exist, please check whether the cann package is installed.")
 endif()
 
-include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
-
 file(GLOB KERNEL_FILES
 ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/*.cpp)
 
@@ -59,6 +57,7 @@ set(VLLM_ASCEND_CUSTOM_OP
 if(SOC_VERSION MATCHES "ascend950|ascend960")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
+    include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
@@ -294,4 +293,8 @@ if(SOC_VERSION MATCHES "ascend950|ascend960")
   install(TARGETS vllm_ascend_C DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
 else()
   install(TARGETS vllm_ascend_C vllm_ascend_kernels DESTINATION ${VLLM_ASCEND_INSTALL_PATH})
+endif()
+
+if(SOC_VERSION MATCHES "^ascend950")
+  include(csrc/moonep/cmake/vllm_moonep.cmake)
 endif()

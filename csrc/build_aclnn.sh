@@ -17,8 +17,8 @@ setup_catlass_dependency() {
     catlass_commit=$(git config -f "${ROOT_DIR}/.gitmodules" --get submodule.csrc/third_party/catlass.commit)
     if [[ ! -d "${catlass_path}" ]]; then
         echo "dependency catlass is missing, try to fetch it..."
-        git submodule sync
-        if ! git submodule update --init --recursive; then
+        git -C "${ROOT_DIR}" submodule sync -- csrc/third_party/catlass
+        if ! git -C "${ROOT_DIR}" submodule update --init -- csrc/third_party/catlass; then
             log "fetch failed"
             exit 1
         fi
@@ -267,6 +267,10 @@ log_selected_ops
   set -euo pipefail
 
   : "${ROOT_DIR:?ROOT_DIR is not set}"
+
+  if [[ "$SOC_ARG" == ascend950 ]]; then
+    bash "${ROOT_DIR}/csrc/moonep/build_shmem.sh" "$SOC_ARG"
+  fi
 
   log "subshell cwd before cd=$(pwd)"
   cd "${ROOT_DIR}/csrc"

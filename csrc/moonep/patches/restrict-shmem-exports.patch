@@ -1,0 +1,35 @@
+Subject: [PATCH] shmem: restrict the MoonEP runtime to the public C API
+
+MemFabric also exports C++ helpers and template instantiations for
+incompatible types named hybm_exchange_info. Resolve these symbols inside
+libshmem even when MemFabric was loaded first, and keep them out of the
+global namespace when SHMEM was loaded first.
+
+Applies to official SHMEM v1.8.0 (ed07fa687d1ca30e636b5a86e1e6ceba82d88535).
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -130,3 +130,6 @@
+ add_library(shmem SHARED $<TARGET_OBJECTS:aclshmem_device> $<TARGET_OBJECTS:aclshmem_host>)
+ target_link_options(shmem PRIVATE --cce-fatobj-link ${SANITIZER_FLAGS})
++set(shmem_exports "${CMAKE_CURRENT_SOURCE_DIR}/shmem.map")
++target_link_options(shmem PRIVATE "LINKER:--version-script=${shmem_exports}")
++set_property(TARGET shmem APPEND PROPERTY LINK_DEPENDS "${shmem_exports}")
+ if(SOC_TYPE STREQUAL "Ascend950")
+diff --git a/src/shmem.map b/src/shmem.map
+new file mode 100644
+--- /dev/null
++++ b/src/shmem.map
+@@ -0,0 +1,11 @@
++{
++    global:
++        aclshmem_*;
++        aclshmemx_*;
++        # Required by SHMEM's root_info_generate tool.
++        topo_addr_info_get;
++        topo_addr_info_get_size;
++        topo_addr_info_get_topo_file_path;
++    local:
++        *;
++};
