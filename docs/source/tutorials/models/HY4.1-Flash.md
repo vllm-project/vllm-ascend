@@ -113,7 +113,7 @@ The following container configuration applies to 950DT products.
         bash
     ```
 
-    Run the serving commands in Section 5 inside the container. For the remaining environment requirements, refer to [Installation](../../getting_started/installation.md).
+Run the serving commands in Section 5 inside the container. For the remaining environment requirements, refer to [Installation](../../getting_started/installation.md).
 
 ## 5 Online Service Deployment
 
