@@ -29,6 +29,13 @@ GLM53_LCM_BLOCK_SIZE = 1152
 # Accuracy/hit input: ~130K tokens aligned to the prefill chunk.
 GLM53_PROMPT_TOKENS = 130180
 GLM53_CONTROL_PORT = 19558
+# The secret number both cases plant in the shared prefix. The PD harness
+# default that the DRAM-only case used before was 7391. Both cases now plant
+# the single digit that the other KV pool watches in the repository use, so
+# that the continuation the model has to produce is one token, and so that
+# the two cases differ in the storage tier alone. The answer check is the
+# shared one and is unchanged.
+GLM53_POOL_SECRET = "8"
 
 # Perf input: 128K per request with a 90% prefix hit. 102 whole blocks
 # (117,504 = 89.6%) are shared; the seed ends one block past the prefix.
@@ -526,6 +533,7 @@ def test_glm53_flash_pd_mooncake_128k() -> None:
         prompt_tokens=GLM53_PROMPT_TOKENS,
         lcm_block_size=GLM53_LCM_BLOCK_SIZE,
         control_port=GLM53_CONTROL_PORT,
+        secret=GLM53_POOL_SECRET,
         # Hybrid checkpoints exist only at block boundaries, so gate the floor.
         hit_lower_bound=True,
         reset_pool_leg_local_cache=True,
@@ -579,11 +587,7 @@ def test_glm53_flash_pd_mooncake_128k_ssd() -> None:
         prompt_tokens=GLM53_PROMPT_TOKENS,
         lcm_block_size=GLM53_LCM_BLOCK_SIZE,
         control_port=GLM53_PD_SSD_CONTROL_PORT,
-        # The secret number the shared prefix plants. The PD harness default
-        # is "7391"; this case takes the single digit that the other KV pool
-        # watches in the repository plant, so that the continuation the model
-        # has to produce is one token. The answer check itself is unchanged.
-        secret="8",
+        secret=GLM53_POOL_SECRET,
         # Hybrid checkpoints exist only at block boundaries, so gate the floor.
         hit_lower_bound=True,
         # The pool leg keeps the local prefix cache enabled and resets it per
