@@ -207,6 +207,44 @@ class TestNPUWorker(TestBase):
         self.assertEqual(scale(256), 0)
         transfer.has_connector.assert_called_with("AscendStoreConnector")
 
+    @patch.object(worker_module, "_pool_bytes_per_block", return_value=419840)
+    @patch.object(worker_module, "get_kv_cache_groups")
+    def test_hisparse_memfabric_budget_before_core_planning(self, _get_groups, get_block_bytes):
+        from vllm.config import KVTransferConfig
+
+        worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+        transfer = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
+                    {
+                        "kv_connector": "AscendStoreConnector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {"backend": "mooncake_memfabric"},
+                    },
+                ],
+            },
+        )
+        worker.vllm_config = SimpleNamespace(
+            attention_config=SimpleNamespace(hisparse_config=object()),
+            kv_transfer_config=transfer,
+            cache_config=SimpleNamespace(num_gpu_blocks_override=None),
+        )
+        block_bytes = get_block_bytes.return_value
+        gap = worker_module.DEVICE_BUFFER_ALIGNMENT - 1
+        scale = worker._scale_kv_cache_memory_for_multi_group
+        with patch.object(worker, "get_kv_cache_layer_configs", return_value={}):
+            for count, expected in [(124819, 123904), (63725, 63488), (122880, 122880), (61440, 61440), (1, 0)]:
+                with self.subTest(count=count):
+                    self.assertEqual(scale(count * block_bytes + gap), expected * block_bytes)
+            worker.vllm_config.cache_config.num_gpu_blocks_override = 122880
+            self.assertEqual(scale(122880 * block_bytes + gap), 122880 * block_bytes)
+            worker.vllm_config.cache_config.num_gpu_blocks_override = 124819
+            with self.assertRaisesRegex(ValueError, "positive multiple"):
+                scale(124819 * block_bytes + gap)
+
     def test_deepseek_v4_shared_tuple_layout_does_not_scale_budget(self):
         from vllm_ascend.worker.worker import NPUWorker
 

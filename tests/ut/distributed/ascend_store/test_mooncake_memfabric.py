@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call
 
 import pytest
@@ -116,3 +117,16 @@ def test_unconfirmed_transfer_stops_without_releasing_buffers(sdk, monkeypatch, 
     with pytest.raises(SystemExit):
         getattr(backend, operation)(["a"], [[PAGE + 8]], [[32]], memory_location=MemoryLocation.HOST)
     sdk.unregister_buffer.assert_not_called()
+
+
+def test_memfabric_alignment_only_for_hisparse_store():
+    from vllm_ascend.hisparse.host_pool import uses_hisparse_memfabric_store
+
+    extra = {"backend": "mooncake_memfabric"}
+    children = [{"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": extra}]
+    transfer = SimpleNamespace(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": children})
+    assert not uses_hisparse_memfabric_store(transfer)
+    children.insert(0, {"kv_connector": "HiSparseConnector"})
+    assert uses_hisparse_memfabric_store(transfer)
+    extra["backend"] = "memcache"
+    assert not uses_hisparse_memfabric_store(transfer)
