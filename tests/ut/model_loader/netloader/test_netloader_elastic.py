@@ -654,6 +654,7 @@ def test_client_handler_rejects_int8_cache_mismatch(server_config, mock_model):
     with (
         patch("vllm_ascend.model_loader.netloader.interaction.elastic.socket.socket"),
         patch("vllm_ascend.model_loader.netloader.interaction.elastic.P2PSend") as mock_p2p_send,
+        capture_elastic_logs() as log_capture_string,
     ):
         mock_conn = MagicMock()
         mock_addr = ("192.168.1.1", 12345)
@@ -674,16 +675,23 @@ def test_client_handler_rejects_int8_cache_mismatch(server_config, mock_model):
 
         expected_ack = {
             "label": "JOIN_NACK",
-            "content": "Received int8_cache no does not consist with this server dram",
+            "content": "int8_cache configuration mismatch with server",
         }
+        mock_conn.settimeout.assert_called_once_with(elastic.DEFAULT_SERVER_SOCKET_TIMEOUT)
         mock_conn.sendall.assert_called_once_with(json.dumps(expected_ack).encode("utf-8"))
+        sent_payload = mock_conn.sendall.call_args.args[0].decode("utf-8")
+        assert "dram" not in sent_payload
+        assert "Received int8_cache no does not consist with this server dram" in log_capture_string.getvalue()
         mock_p2p_send.assert_not_called()
         mock_conn.close.assert_called_once()
 
 
 # Test mismatched JOIN requests
 def test_client_handler_mismatch(server_config):
-    with patch("vllm_ascend.model_loader.netloader.interaction.elastic.socket.socket"):
+    with (
+        patch("vllm_ascend.model_loader.netloader.interaction.elastic.socket.socket"),
+        capture_elastic_logs() as log_capture_string,
+    ):
         server = ElasticServer(**server_config)
         mock_conn = MagicMock()
         mock_addr = ("192.168.1.1", 12345)
@@ -701,25 +709,13 @@ def test_client_handler_mismatch(server_config):
 
         server.register_handler(mock_conn, mock_addr)
 
-        # Verify response
-        mismatch_tuple = (
-            mismatch_content["device_id"],
-            mismatch_content["model_path"],
-            mismatch_content["tp"],
-            mismatch_content["pp"],
-        )
-
-        server_tuple = (
-            server_config["device_id"],
-            server_config["model_path"],
-            server_config["tp"],
-            server_config["pp"],
-        )
-
         expected_ack = {
             "label": "JOIN_NACK",
-            "content": (f"Received data {mismatch_tuple} does not consist with this server {server_tuple}"),
+            "content": "Client configuration does not match server configuration",
         }
+        sent_payload = mock_conn.sendall.call_args.args[0].decode("utf-8")
+        assert server_config["model_path"] not in sent_payload
+        assert "does not consist with this server" in log_capture_string.getvalue()
         mock_conn.sendall.assert_called_once_with(json.dumps(expected_ack).encode("utf-8"))
         mock_conn.close.assert_called_once()
 
@@ -756,7 +752,7 @@ def test_client_handler_invalid_requests(server_config, invalid_data, should_sen
         if should_send:
             expected_ack = {
                 "label": "JOIN_NACK",
-                "content": f"Received data does not contain required fields: {invalid_data}",
+                "content": "Invalid JOIN request: missing or invalid required fields",
             }
             mock_conn.sendall.assert_called_once_with(json.dumps(expected_ack).encode("utf-8"))
         else:
@@ -766,6 +762,38 @@ def test_client_handler_invalid_requests(server_config, invalid_data, should_sen
 
         # Any warning in the log is acceptable
         assert "Failed to load" in log_output or "does not contain" in log_output
+        mock_conn.close.assert_called_once()
+
+
+def test_client_handler_sets_timeout_and_handles_socket_timeout(server_config):
+    with (
+        patch("vllm_ascend.model_loader.netloader.interaction.elastic.socket.socket"),
+        capture_elastic_logs() as log_capture_string,
+    ):
+        server = ElasticServer(**server_config)
+        mock_conn = MagicMock()
+        mock_conn.recv.side_effect = TimeoutError("timed out")
+        mock_addr = ("192.168.1.1", 12345)
+
+        server.register_handler(mock_conn, mock_addr, timeout=1.5)
+
+        mock_conn.settimeout.assert_called_once_with(1.5)
+        mock_conn.sendall.assert_not_called()
+        mock_conn.close.assert_called_once()
+        assert "Failed to receive registration data" in log_capture_string.getvalue()
+
+
+def test_client_handler_closes_conn_on_empty_recv(server_config):
+    with patch("vllm_ascend.model_loader.netloader.interaction.elastic.socket.socket"):
+        server = ElasticServer(**server_config)
+        mock_conn = MagicMock()
+        mock_conn.recv.return_value = b""
+        mock_addr = ("192.168.1.1", 12345)
+
+        server.register_handler(mock_conn, mock_addr)
+
+        mock_conn.settimeout.assert_called_once_with(elastic.DEFAULT_SERVER_SOCKET_TIMEOUT)
+        mock_conn.sendall.assert_not_called()
         mock_conn.close.assert_called_once()
 
 
