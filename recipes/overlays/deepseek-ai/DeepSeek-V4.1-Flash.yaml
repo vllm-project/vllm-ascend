@@ -710,34 +710,6 @@ presets:
             json_args:
               '--compilation-config':
                 max_decode_cudagraph_capture_requests: 86
-      pcp8: &dsv41_950dt_pcp8
-        label: DP1/PCP8 Prefill (experimental)
-        description: One Prefill endpoint on port 7100 and eight Decode endpoints.
-        roles:
-          prefill:
-            pcp: 8
-            args: ['--max-num-batched-tokens', '16384']
-            json_args:
-              '--additional-config':
-                enable_pcp_o_proj_weight_sharding: true
-              # Retain the connector's generated DP/TP/PP layout on both roles.
-              '--kv-transfer-config': &pcp_transfer
-                kv_connector_extra_config: {}
-          decode:
-            env: *dsv41_950dt_rc_buffer
-            json_args:
-              '--kv-transfer-config': *pcp_transfer
-      wide_ep: &dsv41_950dt_wide_ep
-        label: DP16 Decode on two nodes
-        description: Start both Decode nodes before checking the sixteen endpoints.
-        roles:
-          decode:
-            nodes: 2
-            args: ['--host', '$LOCAL_IP']
-            env:
-              <<: *dsv41_950dt_rc_buffer
-              HCCL_IF_IP: $NODE_IP
-              VLLM_HOST_IP: $LOCAL_IP
     roles:
       prefill:
         instances: [{ engine_id: prefill-0 }]
@@ -979,25 +951,6 @@ presets:
       Prefill and Decode start KV transfer at ports 26010 and 27010,
       respectively. Check every worker's /health endpoint before starting the
       Ascend proxy. Add `--workers 4` to the generated proxy command.
-  # Keep the v0.34 launcher for the two non-DP8 layouts on the 1214 checkpoint.
-  ascend_a5_pd_extensions_1214:
-    <<: *dsv41_950dt_pd_1017
-    label: PCP8 Prefill or two-host DP16 Decode
-    variants: [fp8_1214]
-    default: false
-    description: Choose one PCP8 Prefill rank or split Decode across two hosts.
-    points:
-      pcp8: *dsv41_950dt_pcp8
-      wide_ep: *dsv41_950dt_wide_ep
-    source:
-      label: 950DT PCP8 Prefill and wide EP Decode
-      href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L853-L941
-      revision: a201a3291b3fb925d58f099c480f2f969a763f9a
-    runbook: >-
-      For PCP8, check Prefill on port 7100 and Decode on ports 7100–7107.
-      For wide EP, check all eight Prefill endpoints and both groups of eight
-      Decode endpoints. Verify each worker's /health endpoint before starting
-      the Ascend proxy. Add `--workers 4` to the generated proxy command.
   ascend_950dt_memcache_pool:
     label: Memcache 1P1D(DP8/TP1 + DP8/TP1)
     hardware: ascend_950dt
@@ -1936,9 +1889,6 @@ guide_sections:
       port 8900 on A3 and 8000 on A2 or 950DT.
     - **Direct PD** uses separate Prefill and Decode servers. Set the node addresses,
       interface and router host in Cluster env.
-      For wide EP, set `LOCAL_IP` and `NODE_IP` on each Decode host to its
-      own service and communication IPs. The two Decode hosts share the
-      first host's DP address and use start ranks 0 and 8.
     - Check `/health` on each endpoint before starting the proxy. Append
       `--workers 4` to the A3 and 950DT proxy command and use port 1999.
       A2 uses port 2999.
