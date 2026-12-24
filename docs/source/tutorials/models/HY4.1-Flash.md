@@ -52,8 +52,6 @@ Prepare the role-specific Ascend-quantized Hy4.1-Flash checkpoints, including th
 
 Both checkpoints use the same 42-layer language-model architecture. Use `--quantization ascend`, BF16 computation, FP8 KV cache and FP8 indexer cache on both roles. The Decode checkpoint supplies the DFly draft weights.
 
-Prepare each complete checkpoint on the respective host. Mount the Prefill checkpoint at `/mnt/share/weight/Hy4.1-flash-bf16-w4a4-prefill-ceilx-engram-bf16` and the Decode checkpoint at `/mnt/share/weight/Hy4.1-flash-bf16-w4a8-decode-ceilx-engram-int8g16` as shown in Section 4.1. Verify that the model configuration, tokenizer and all referenced checkpoint shards are present.
-
 ### 3.2 Verify Multi-node Communication
 
 Prepare the NPU interconnect by following [Verify inter-node connectivity](../features/pd_disaggregation_mooncake_multi_node.md#2-network-preparation-and-verification).
