@@ -1630,6 +1630,8 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "kimi_linear",
     "qwen3_5_text",
     "qwen3_5_moe_text",
+    "step3p5",
+    "step3p7",
     "step5",
     "step5_mtp",
     "step5_vl",
