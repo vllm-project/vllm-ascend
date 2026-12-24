@@ -35,7 +35,7 @@ env_common: &env_common
   FLASHINFER_NPU_JIT_DISABLE: "1"
   # --- process / runtime ---
   VLLM_WORKER_MULTIPROC_METHOD: "spawn"
-  VLLM_USE_MODELSCOPE: "false"
+  VLLM_USE_MODELSCOPE: "true"
   R223_R6_SPLIT_W4A8: "1"
   R223_D_PROFILE_DIE: "0"
   # --- HCCL / communication ---
