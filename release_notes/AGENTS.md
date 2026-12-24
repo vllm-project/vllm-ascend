@@ -23,9 +23,13 @@ fragment.
 
 - Say what the user gets, not what the code does. Name user-facing switches exactly (env
   vars, config keys, CLI flags); skip file, class, and kernel-level narration.
-- Performance entries: state the scenario (model, workload, hardware) and the effect
-  (measured metric and magnitude, or the concrete user-visible mechanism). Never invent
-  numbers; an effect within the benchmark's run-to-run variance gets no entry.
+- Name model components the way the model's user docs do (tutorial, support matrix); a
+  name that exists only in the source tree is narration — say what the deployment gets
+  instead.
+- Performance entries: state what was done — components named as the model's docs name
+  them — then what it achieved (measured metric and magnitude with its conditions, or the
+  concrete user-visible mechanism when there is no benchmark). Never invent numbers; an
+  effect within the benchmark's run-to-run variance gets no entry.
 - Length is a hard ceiling: one to three short sentences per entry; longer means split the
   entry or cut the scope. A default change (a port, a pool size, numeric outputs) gets its
   own `config` or `breaking` entry, never a clause inside a performance or feature entry.
