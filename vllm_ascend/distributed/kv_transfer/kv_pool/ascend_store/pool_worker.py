@@ -1287,9 +1287,15 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             # recoverable boundary. IO later restores the containing pages.
             keys, candidates, variant_counts = [], [], []
             hashes = block_hashes[: token_len // self.hash_block_size]
+            if not hashes:
+                return StoreLookupResult(0)
+            # Keep absolute hash positions for Core and tail keys. Core marks
+            # the local prefix as present even when no external keys remain.
+            num_hbm_hashes = hbm_hit_tokens // self.hash_block_size
             for group in coordinator.cacheable_group_ids:
                 prefix = self.token_database._get_key_prefix(group)
-                for value in hashes:
+                for index in range(num_hbm_hashes, len(hashes)):
+                    value = hashes[index]
                     variants = self._expand_lookup_key_variants(
                         prefix + block_hash_to_str(value),
                         group,
@@ -1298,8 +1304,6 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     keys.extend(variants)
                     candidates.append((group, block_hash_to_bytes(value)))
                     variant_counts.append(len(variants))
-            if not keys:
-                return StoreLookupResult(0)
             present = {candidates[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)}
             pool = ExternalCachedBlockPool(
                 self.hash_block_size, present, num_hash_lookahead_tokens=coordinator.num_hash_lookahead_tokens

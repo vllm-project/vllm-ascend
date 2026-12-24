@@ -73,12 +73,33 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
 
 
 def _validate_model_config(model_config: ModelConfig) -> None:
+    # TODO(#20851): Replace model-specific hardware checks once each attention backend
+    # can validate its own hardware requirements.
     is_mistral_large4 = model_config.architecture == "MistralLarge4ForCausalLM" or (
         model_config.architecture == "PixtralForConditionalGeneration"
         and getattr(model_config.hf_text_config, "model_type", None) == "mistral_large_4"
     )
     if is_mistral_large4 and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
         raise ValueError("Mistral Large 4 is currently supported only on Ascend 950 (A5).")
+
+    config = model_config.hf_text_config
+    if getattr(config, "model_type", None) != "mistral5":
+        return
+
+    from vllm_ascend.models.mistral5.config import NANO_ARCHITECTURES
+
+    if model_config.architecture not in NANO_ARCHITECTURES:
+        return
+    # The Nano ModelConfig hook normalizes index_topk before platform validation.
+    nano_topk = getattr(config, "nano_topk", None)
+    if nano_topk is None:
+        raise ValueError("Mistral 5 Nano requires nano_topk from its model config hook.")
+
+    # Dense MQA covers all causal keys within Nano's top-k budget.
+    # TODO(#26873): Remove the A5 gate once backend selection validates Nano's
+    # packed BF16 KV layout and required CANN operators before worker startup.
+    if model_config.max_model_len > nano_topk and not is_950():
+        raise ValueError("Sparse Mistral 5 Nano is currently supported only on Ascend 950 (A5).")
 
 
 def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:
@@ -98,28 +119,8 @@ def _normalize_mistral_large4_kv_cache_dtype(vllm_config: VllmConfig) -> None:
         cache_config.cache_dtype = "fp8"
 
 
-def _init_deepseek_v41_engram_config(vllm_config: VllmConfig) -> None:
-    if getattr(vllm_config, "engram_config", None) is not None:
-        return
-    model_config = vllm_config.model_config
-    spec = vllm_config.speculative_config
-    if spec is not None and model_config is spec.draft_model_config:
-        model_config = spec.target_model_config
-    if (
-        model_config is None
-        or model_config.architecture != "DeepseekV41ForCausalLM"
-        or not getattr(model_config.hf_text_config, "engram_layer_ids", None)
-    ):
-        return
-    # Upstream skips automatic Engram defaults on non-CUDA platforms.
-    # Supply its native config here and reuse its resolver and validation.
-    from vllm.config import EngramConfig, VllmConfig
-
-    vllm_config.engram_config = EngramConfig()
-    VllmConfig._resolve_and_verify_engram_config(vllm_config)
-
-
 def _validate_engram_config(vllm_config: VllmConfig) -> None:
+    """Check Ascend storage and topology constraints after vLLM resolves Engram."""
     engram_config = getattr(vllm_config, "engram_config", None)
     if engram_config is None:
         return
@@ -140,15 +141,8 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
         "Qwen4ExpForConditionalGeneration",
         "Qwen4MoeForConditionalGeneration",
     ):
-        if getattr(engram_config, "disk_offload", False):
-            raise ValueError("Qwen PLE disk offload is not supported on Ascend")
-        if engram_config.cpu_offload:
-            if engram_config.embedding_across_dp or engram_config.use_thp:
-                raise ValueError("Qwen PLE UVA offload requires ETP=TP without THP")
-        # Qwen4Exp PLE is managed by its model-specific implementation and the
-        # upstream ngram_embedding, which reads engram_config directly. Keep the
-        # config flowing to upstream instead of clearing it; model/layer/device
-        # validation is already patched in patch_engram_config.py.
+        if engram_config.cpu_offload and (engram_config.embedding_across_dp or engram_config.use_thp):
+            raise ValueError("Qwen PLE UVA offload requires ETP=TP without THP")
         return
 
     if model_config is None or model_config.architecture != "DeepseekV41ForCausalLM":
@@ -303,7 +297,6 @@ def prepare_model_prerequisites(vllm_config: VllmConfig) -> None:
     """Pre-init hook: prepare model-specific config prerequisites before ``init_ascend_config``."""
     _validate_model_config(vllm_config.model_config)
     _restore_deepseek_v4_compress_ratios(vllm_config)
-    _init_deepseek_v41_engram_config(vllm_config)
     _normalize_mistral_large4_kv_cache_dtype(vllm_config)
 
 

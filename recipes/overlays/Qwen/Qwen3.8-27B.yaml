@@ -8,7 +8,7 @@ meta:
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  date_updated: 2026-12-22
+  date_updated: 2026-12-24
   hardware:
     ascend_910b: verified
     ascend_910c: supported
@@ -460,8 +460,8 @@ presets:
     shared_node: false
     router_port: 8199
     source:
-      label: Qwen3.8-27B, section 5.2
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation-atlas-800i-a3
+      label: Qwen3.8-27B, section 5.2 Atlas 800I A3 tab
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation
     select:
       frontend: python
       pd_router: ascend
@@ -470,6 +470,7 @@ presets:
       features:
         reasoning: false
         encoder_parallel: false
+        tool_calling: true
     remove_args:
     - --enable-prefix-caching
     - --mm-processor-cache-gb
@@ -571,7 +572,7 @@ presets:
       Run all workers and the Pull proxy on one A3 host. In Endpoints, set
       `PREFILL_NODE_1` through `PREFILL_NODE_3` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
-      Follow section 5.2 for host tuning. In each worker shell, run
+      Follow the Atlas 800I A3 tab of section 5.2 for host tuning. In each worker shell, run
       `unset ftp_proxy http_proxy https_proxy` and load Mooncake.
 
       ```bash
@@ -602,8 +603,8 @@ presets:
     shared_node: false
     router_port: 8090
     source: &id016
-      label: Qwen3.8-27B, section 5.3
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#53-prefill-decode-disaggregation-950pr950dt-products
+      label: Qwen3.8-27B, section 5.2 950PR&950DT tab
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation
     select: &id017
       frontend: python
       pd_router: ascend
@@ -611,6 +612,7 @@ presets:
       kv_offload: 'off'
       features:
         encoder_parallel: true
+        tool_calling: true
     remove_args: &id018
     - --enable-prefix-caching
     args: &id019
@@ -706,7 +708,7 @@ presets:
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Run `unset ftp_proxy http_proxy https_proxy` in each shell and load
-      Mooncake. Follow section 5.3 for host tuning. Add
+      Mooncake. Follow the 950PR&950DT tab of section 5.2 for host tuning. Add
       `-v /usr/lib64:/usr/lib64` before the image in every worker's Docker
       command as in section 4.1.
 
@@ -757,7 +759,7 @@ presets:
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Run `unset ftp_proxy http_proxy https_proxy` in each shell and load
-      Mooncake. Follow section 5.3 for host tuning. Add
+      Mooncake. Follow the 950PR&950DT tab of section 5.2 for host tuning. Add
       `-v /usr/lib64:/usr/lib64` before the image in every worker's Docker
       command as in section 4.1.
 
@@ -799,6 +801,8 @@ presets:
     select:
       pd_connector: mooncake_ascend
       pd_router: ascend
+      features:
+        tool_calling: true
     router_port: 8080
     description: >-
       Measured 1P1D on one A2 host (2026-12-19): Prefill TP2 on NPU 0-1 (port 18081),
@@ -1068,11 +1072,11 @@ guide_sections:
     export a different `ASCEND_RT_VISIBLE_DEVICES` for each Prefill.
     Each instance has its own HTTP port, KV port and engine ID.
 
-    - [A3 3P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation-atlas-800i-a3)
+    - [A3 3P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation)
       uses `ascend_a3_3p1d` with TP2 per instance. Assign devices 8–9,
       10–11 and 12–13 to Prefill and 14–15 to Decode. Send requests to
       the proxy on port 8199.
-    - [950DT and 950PR 8x 4P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#53-prefill-decode-disaggregation-950pr950dt-products)
+    - [950DT and 950PR 8x 4P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation)
       use `ascend_950dt_4p1d` or `ascend_950pr_4p1d` with TP1 per instance.
       Select the eight-NPU profile for 950PR (128 GB per NPU). Assign devices
       0 through 3 to four Prefill instances and device 4 to Decode. Use proxy
