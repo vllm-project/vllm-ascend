@@ -26,7 +26,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
-from vllm_ascend.distributed.weight_transfer.reload import layerwise_reload_model
+from vllm_ascend.distributed.weight_transfer.reload import use_layerwise_reload_view
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -131,24 +131,14 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
         super().__init__(config, vllm_config, device, model)
         self._packed_importer = NPUPackedBufferImporter()
 
+    # vLLM v0.34.0 lacks vllm-project/vllm#68048. Keep transport cleanup upstream.
     def start_weight_update(self) -> None:
-        from vllm.model_executor.model_loader.reload import start_reload
-
-        model = layerwise_reload_model(self.model)
-        if model is self.model:
+        with use_layerwise_reload_view(self):
             super().start_weight_update()
-        else:
-            start_reload(model)
 
     def finish_weight_update(self) -> None:
-        from vllm.model_executor.model_loader.reload import finish_reload
-
-        model = layerwise_reload_model(self.model)
-        if model is self.model:
+        with use_layerwise_reload_view(self):
             super().finish_weight_update()
-            return
-        finish_reload(model, self.model_config, self.device)
-        self._packed_importer.close()
 
     @staticmethod
     def trainer_send_weights(*args: Any, **kwargs: Any) -> None:

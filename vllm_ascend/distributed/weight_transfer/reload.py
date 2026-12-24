@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Scope the v0.34 layerwise reload traversal to device-resident layers."""
+"""Compatibility for vLLM v0.34.0, which lacks vllm-project/vllm#68048.
+
+Remove this adapter and both engine overrides once layerwise reload honors
+_skip_layerwise_reload upstream. Host tables must retain their original loaders
+and storage while device layers go through the normal reload lifecycle.
+"""
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import cast
 
 import torch
@@ -40,3 +46,18 @@ def layerwise_reload_model(model: torch.nn.Module) -> torch.nn.Module:
         return model
     # The upstream lifecycle consumes the Module interface delegated above.
     return cast(torch.nn.Module, _LayerwiseReloadView(model))
+
+
+@contextmanager
+def use_layerwise_reload_view(engine) -> Iterator[None]:
+    """Limit the filtered traversal to upstream start/finish calls."""
+    model = engine.model
+    view = layerwise_reload_model(model)
+    if view is model:
+        yield
+        return
+    engine.model = view
+    try:
+        yield
+    finally:
+        engine.model = model

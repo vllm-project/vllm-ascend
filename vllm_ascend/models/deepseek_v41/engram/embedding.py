@@ -78,9 +78,9 @@ def register_host_offload_storage(module: nn.Module) -> None:
     ``cpu_offload`` aliases ``weight``/``weight_scale_inv`` onto registered host
     memory.  A layerwise reload moves the parameters to the meta device and would
     materialize them again on the device - a full per-rank allocation for a table
-    this large (see the Ascend weight-transfer reload adapter).  Attaching the host range here gives the
-    reload the tensor to rebuild the parameter on, so an update lands in the
-    storage the lookup kernel already reads.
+    this large. On vLLM v0.34.0 the weight-transfer adapter honors
+    _skip_layerwise_reload until vllm-project/vllm#68048 is available.
+    The original loader writes to the host storage used by the lookup kernel.
     """
     for param_name, holder_attr in _HOST_OFFLOAD_PARAMS:
         param = getattr(module, param_name, None)

@@ -1420,7 +1420,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if self.has_engram:
             for layer_id in self.local_engram_layer_ids:
                 table = self.layers[layer_id].engram.embed_tokens
-                table._validate_weight_update_storage()
+                validate = getattr(table, "_validate_weight_update_storage", None)
+                if validate is not None:
+                    validate()
 
     @property
     def local_engram_layer_ids(self) -> tuple[int, ...]:
