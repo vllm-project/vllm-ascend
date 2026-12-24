@@ -171,7 +171,7 @@ def copy_prefill_pool_keys(cache, block_table, keys, first_group, block_size, ra
         and keys.shape[1] == INDEX_DIM
         and keys.dtype in (torch.bfloat16, torch.float32)
         and keys.device == cache.device
-        and supports_paged_cache_copy(cache, block_table, block_size, supported_block_sizes=(64, 128))
+        and supports_paged_cache_copy(cache, block_table, block_size, supported_block_sizes=(64, 128, 512))
     ):
         # The writer uses the actual page size, unlike the fixed-page gather.
         # Avoid PTA IndexCopy on overlaid storage with a nonzero byte offset.
@@ -429,6 +429,7 @@ def assemble_index_pool_groups(cache, block_table, block_size, key_offset, keys,
 def _seed_history(
     cache,
     pages,
+    scales,
     tables,
     lengths,
     flags,
@@ -437,28 +438,47 @@ def _seed_history(
     BLOCK: tl.constexpr,
     Q: tl.constexpr,
     R: tl.constexpr,
+    SPLITS: tl.constexpr,
+    QUANTIZED: tl.constexpr,
 ):
-    req = tl.program_id(0)
+    req = tl.program_id(0) // SPLITS
+    split = tl.program_id(0) % SPLITS
     length = tl.load(lengths + req)
     end = tl.where(tl.load(flags + req) != 0, tl.maximum(length - Q, 0) // R, 0)
     table = tables + req * STRIDE
     lane = tl.arange(0, 128)
-    for i in range(0, tl.cdiv(end, 16)):
+    for i in range(split, tl.cdiv(end, 16), SPLITS):
         group = i * 16 + tl.arange(0, 16)
         live = group < end
-        addr = pool_key_addresses(table, group, lane, live, ROW, BLOCK, R, 128 // R)
-        block = tl.load(table + group // (BLOCK // R), live, 0).to(tl.int64)
-        row = block * (BLOCK // R) + group % (BLOCK // R)
-        values = tl.load(cache + addr, live[:, None], 0)
-        tl.store(pages + row[:, None] * 128 + lane[None, :], values, live[:, None])
+        if R == 4 and BLOCK % 64 == 0:
+            # A tile lies within one physical page. Fetch its id once and
+            # load 64 consecutive token rows as a strided 2D copy.
+            page = tl.load(table + i // (BLOCK // 64)).to(tl.int64)
+            first = page * BLOCK + (i % (BLOCK // 64)) * 64
+            row = first // 4 + tl.arange(0, 16)
+            offsets = tl.arange(0, 64)[:, None] * ROW + tl.arange(0, 32)[None, :]
+            values = tl.reshape(tl.load(cache + first * ROW + (ROW - 32) + offsets), (16, 128))
+        else:
+            addr = pool_key_addresses(table, group, lane, live, ROW, BLOCK, R, 128 // R)
+            block = tl.load(table + group // (BLOCK // R), live, 0).to(tl.int64)
+            row = block * (BLOCK // R) + group % (BLOCK // R)
+            values = tl.load(cache + addr, live[:, None], 0)
+        if QUANTIZED:
+            _store_c8_rows(values, pages, scales, row, lane, live, 128)
+        else:
+            tl.store(pages + row[:, None] * 128 + lane[None, :], values, live[:, None])
 
 
-def seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio):
+def seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, ratio, *, scales=None):
     """Seed only completed history. The regular decode update owns the tail."""
     cache = cache.view(torch.bfloat16)
-    _seed_history[(lengths.shape[0],)](
+    # Stripe disjoint 16-group tiles across cores even when only one request is new.
+    # Keep the launch shape independent of device-side lengths and refresh flags.
+    splits = min(64, max(1, triton.cdiv(tables.shape[1] * block_size, ratio * 16)))
+    _seed_history[(lengths.shape[0] * splits,)](
         cache,
         pages,
+        scales,
         tables,
         lengths,
         flags,
@@ -467,6 +487,8 @@ def seed_history(cache, pages, tables, lengths, flags, block_size, num_queries, 
         block_size,
         num_queries,
         ratio,
+        splits,
+        scales is not None,
         num_warps=1,
     )
 
