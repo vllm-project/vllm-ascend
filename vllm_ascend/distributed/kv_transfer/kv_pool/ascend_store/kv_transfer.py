@@ -304,6 +304,14 @@ class KVTransferThread(threading.Thread):
         if self._fatal_error is not None:
             raise RuntimeError(f"{self.name} failed during asynchronous transfer") from self._fatal_error
 
+    def reset_after_drain(self) -> None:
+        """Discard pre-retry results while the worker is quiescent."""
+        with self.done_task_lock:
+            self.finished_requests.clear()
+            self.failed_requests.clear()
+        with self.kv_event_lock:
+            self.kv_events.clear()
+
     def drain(self) -> None:
         """Wait for copies before callers publish or release source buffers.
 
@@ -758,6 +766,15 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
     def delete_finished_stored_request(self, req_id: str):
         with self.done_task_lock:
             self.stored_requests.pop(req_id, None)
+
+    def reset_after_drain(self) -> None:
+        super().reset_after_drain()
+        with self.done_task_lock:
+            self.stored_requests.clear()
+            self._saved_offsets.clear()
+            self._retry_token_ids.clear()
+        with self.completed_events_lock:
+            self.completed_events.clear()
 
     def get_saved_offset(self, req_id: str) -> int:
         with self.done_task_lock:

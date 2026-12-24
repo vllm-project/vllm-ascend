@@ -289,13 +289,11 @@ class WorkerSentinel(GPUWorkerSentinel):
             error="Peer DP has non-KV UCE; this worker remains quarantined",
         )
 
-    def _prepare_retry_transfers(self, store, rank_key, members, timeout, require_supported=True):
-        """Release transfers on every retry participant before any rank restarts."""
+    def _prepare_retry_transfers(self, store, rank_key, members, timeout, is_kv_uce=True):
+        """Drain transfers on every retry participant before any rank restarts."""
         ready_store = torch.distributed.PrefixStore("transfers/", store)
         try:
-            transfer_state = self._release_kv_transfer_resources(
-                timeout.total_seconds(), require_supported=require_supported
-            )
+            transfer_state = self._release_kv_transfer_resources(timeout.total_seconds(), is_kv_uce=is_kv_uce)
         except Exception as exc:
             ready_store.compare_set("decision", "", f"Worker {rank_key}: {exc}")
             raise
@@ -304,9 +302,14 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise RuntimeError(f"KV transfer teardown failed: {decision.decode()}")
         return transfer_state
 
-    def _release_kv_transfer_resources(self, timeout: float, require_supported: bool = True):
-        connectors = mooncake_recovery.get_connector_workers(self.worker.model_runner, require_supported)
+    def _release_kv_transfer_resources(self, timeout: float, is_kv_uce: bool = True):
+        connectors = mooncake_recovery.get_connector_workers(self.worker.model_runner, require_supported=is_kv_uce)
         self._requires_restart = True
+        config = self.worker.vllm_config.kv_transfer_config
+        if connectors and is_kv_uce and config.get_from_extra_config("reuse_kv_transport_on_uce", False) is True:
+            mooncake_recovery.drain_for_reuse(connectors, timeout)
+            # No clients or registrations to restore. Still re-enable the runner connector.
+            return [], []
         regions = mooncake_recovery.release_kv_transfer_resources(connectors, timeout)
         return connectors, regions
 

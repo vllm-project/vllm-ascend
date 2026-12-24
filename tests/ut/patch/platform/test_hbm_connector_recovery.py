@@ -144,6 +144,7 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
             "release_mooncake_transfer_resources",
             "restore_mooncake_transfer_resources",
             "_restore_receiver_transfers",
+            "_reset_receiver_state",
         )
     }
     for helper in helpers.values():
@@ -355,3 +356,90 @@ def test_sfa_override_accepts_pull_metadata_snapshot():
     requests: dict[str, object] = {}
     execute(receiver, 0, 0, 0, 1, 1, 1, NS(), {}, metadata_snapshot=NS(), requests=requests)
     assert receiver._append_additional_reads.call_args.args[4] is requests
+
+
+@pytest.mark.parametrize("enabled,kv_uce", [(False, True), (True, False), (True, True)])
+def test_transport_reuse_requires_opt_in_and_kv_uce(enabled, kv_uce):
+    release = load_method(
+        "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_release_kv_transfer_resources"
+    )
+    recovery = Mock()
+    connectors = [object()]
+    recovery.get_connector_workers.return_value = connectors
+    release.__globals__["mooncake_recovery"] = recovery
+    config = NS(get_from_extra_config=lambda key, default: {"reuse_kv_transport_on_uce": enabled}.get(key, default))
+    worker = NS(model_runner=Mock(), vllm_config=NS(kv_transfer_config=config))
+    result = release(NS(worker=worker), 5, is_kv_uce=kv_uce)
+    if enabled and kv_uce:
+        recovery.drain_for_reuse.assert_called_once_with(connectors, 5)
+        recovery.release_kv_transfer_resources.assert_not_called()
+        assert result == ([], [])
+        restore = load_method(SENTINEL, None, "restore_kv_transfer_resources")
+        restore(worker.model_runner, *result)
+        worker.model_runner.kv_connector.set_disabled.assert_called_once_with(False)
+    else:
+        recovery.drain_for_reuse.assert_not_called()
+        recovery.release_kv_transfer_resources.assert_called_once_with(connectors, 5)
+
+
+@pytest.mark.parametrize("blocked", [None, "queue", "handler", "store", "unsupported"])
+def test_drain_for_reuse_preserves_transport_and_fences_callbacks(blocked):
+    drain = load_method(SENTINEL, None, "drain_for_reuse")
+    wait = load_method(SENTINEL, None, "_wait_for_idle")
+    wait.__globals__["time"] = time
+    engine, executor, tracker = object(), object(), NS()
+    recv = NS(
+        request_queue=queue.Queue(),
+        is_alive=lambda: True,
+        engine=engine,
+        executor=executor,
+        active_peer_request_handlers={"peer"} if blocked == "handler" else set(),
+        peer_request_queues_lock=threading.Lock(),
+        task_tracker=tracker,
+        request_task_counts={"old": 1},
+        finished_request_markers={"old"},
+        proc_not_transfer_request={"old": True},
+        proc_not_transfer_request_lock=threading.Lock(),
+    )
+    if blocked == "queue":
+        recv.request_queue.put("pending")
+    pd = NS(kv_send_thread=None, kv_recv_thread=recv, engine=engine, te_rpc_port=123)
+    sender = Mock(request_queue=queue.Queue())
+    del sender.task_tracker
+    sender.is_alive.return_value = blocked != "store"
+    pool = NS(
+        kv_send_thread=sender,
+        kv_recv_thread=None,
+        m_store=Mock(),
+        backend_name="mooncake",
+        shared_pool=None,
+        use_layerwise=blocked == "unsupported",
+        _previous_save_batch=object(),
+        _invalid_block_ids_lock=threading.Lock(),
+        _failed_requests={"old"},
+        _invalid_block_ids={1},
+    )
+    hybrid_restore, pool_restore = object(), object()
+    drain.__globals__.update(
+        time=time,
+        global_te=NS(transfer_engine=engine),
+        _wait_for_idle=wait,
+        _reset_receiver_state=load_method(SENTINEL, None, "_reset_receiver_state"),
+        _restore_hybrid_transfers=hybrid_restore,
+        _restore_pool_transfers=pool_restore,
+        _transfer_recovery_handlers=lambda w: (None, pool_restore if w is pool else hybrid_restore),
+        clear_cancelled_transfer_requests=load_method(SENTINEL, None, "clear_cancelled_transfer_requests"),
+    )
+    if blocked:
+        with pytest.raises(RuntimeError, match="Timed out|stopped|non-layerwise"):
+            drain([pool, pd], 0)
+        assert recv.task_tracker is tracker
+    else:
+        drain([pool, pd], 0)
+        assert recv.task_tracker is not tracker
+        assert not recv.request_task_counts and not recv.finished_request_markers and not recv.proc_not_transfer_request
+        assert pool._previous_save_batch is None and not pool._failed_requests and not pool._invalid_block_ids
+        sender.reset_after_drain.assert_called_once_with()
+    assert pd.engine is recv.engine is engine and pd.te_rpc_port == 123 and recv.executor is executor
+    pool.m_store.release_for_recovery.assert_not_called()
+    sender.stop.assert_not_called()

@@ -1,0 +1,9 @@
+pr: 27949
+entries:
+  - category: feature
+    text: >-
+      You can now retain MooncakeHybridConnector transfer endpoints and optional
+      Mooncake Store resources across KV-cache HBM UCE recovery. Set
+      `reuse_kv_transport_on_uce` to `true` in the top-level
+      `kv_connector_extra_config` on both prefill and decode only after validating
+      device recovery on your transport stack. The default remains `false`.

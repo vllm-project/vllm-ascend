@@ -772,6 +772,23 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         )
         return t, store
 
+    def test_reuse_drops_previous_save_progress_and_events(self):
+        sender, store = self._make_thread()
+        sender.stored_requests["old"] = {1}
+        sender._saved_offsets["old"] = 16
+        sender._retry_token_ids["old"] = (0, [1])
+        sender.finished_requests.add("old")
+        sender.failed_requests.add("failed")
+        sender.completed_events[1] = 16
+        sender.reset_after_drain()
+        self.assertIs(sender.m_store, store)
+        self.assertFalse(sender.stored_requests)
+        self.assertEqual(sender.get_saved_offset("old"), 0)
+        self.assertFalse(sender._retry_token_ids)
+        self.assertFalse(sender.get_and_clear_finished_requests())
+        self.assertFalse(sender.get_and_clear_failed_requests())
+        self.assertIsNone(sender.get_completed_events())
+
     def test_c8_indexer_put_waits_for_a_complete_prefill_block(self):
         sender, store = self._make_thread(block_size=128, kv_role="kv_both")
         sender.token_database.set_group_buffers({0: [4096, 32768]}, {0: [16384, 512]})
