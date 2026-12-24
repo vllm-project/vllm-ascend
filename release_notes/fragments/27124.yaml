@@ -1,0 +1,8 @@
+pr: 27124
+entries:
+  - category: feature
+    text: >-
+      For greedy GLM-5.3 MTP drafting on Model Runner V2, set
+      `use_local_argmax_reduction` to `true` in the speculative configuration
+      to exchange local top-1 candidates instead of gathering full draft logits.
+      The default is unchanged. Fine-grained LM head tensor parallelism remains unsupported with this option.
