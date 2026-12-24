@@ -178,6 +178,7 @@ class LayerNormFn(torch.autograd.Function):
             bias = bias.contiguous()
         # A view guarantees that the kernel writes into the caller's buffer.
         out_2d = out.view_as(x) if out is not None else None
+        need_stats = out is None and torch.is_grad_enabled()
         y, mean, rstd = layer_norm_fwd_npu(
             x,
             weight,
@@ -189,6 +190,7 @@ class LayerNormFn(torch.autograd.Function):
             is_rms_norm=is_rms_norm,
             activation=activation,
             out=out_2d,
+            return_stats=need_stats,
         )
         if out is not None:
             ctx.mark_dirty(out)
