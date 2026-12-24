@@ -258,7 +258,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """
         Check for external KV cache hit.
 
