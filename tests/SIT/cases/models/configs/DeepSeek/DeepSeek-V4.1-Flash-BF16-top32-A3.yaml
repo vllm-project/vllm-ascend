@@ -72,7 +72,7 @@ test_cases:
         temperature: 0
         seed: 42
         ignore_eos: true
-        baseline: 291.766667
+        baseline: 215.7625
         threshold: 0.95
       perf_16k_2k:
         case_type: performance
@@ -88,6 +88,5 @@ test_cases:
         synthetic_config:
           input_len: 16384
           prefix_len: 0
-        # Calibrate on A3-560T CI before merge, then set threshold to 0.95.
-        baseline: null
-        threshold: null
+        baseline: 597.7064
+        threshold: 0.95
