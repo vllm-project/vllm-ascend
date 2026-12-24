@@ -196,8 +196,8 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
             if inputs_embeds is None:
                 assert input_ids is not None
                 inputs_embeds = self.embed_input_ids(input_ids)
-            # Both pre-FC Gemma RMSNorms in one launch; the hidden norm is
-            # independent of fc_embedding, so it can be hoisted above it.
+            # The hidden norm spans all HC streams. Split them only for the
+            # projection, after both independent norms have run in one launch.
             num_tokens = hidden_states.shape[0]
             inputs_embeds, hidden_states = fused_pre_fc_norms_split(
                 inputs_embeds,
@@ -207,11 +207,6 @@ class AscendQwen4ExpMultiTokenPredictor(upstream_mtp.Qwen4ExpMultiTokenPredictor
                 self.pre_fc_norm_embedding.variance_epsilon,
             )
             inputs_embeds = self.fc_embedding(inputs_embeds)
-
-            # Backbone hidden is multi-stream [T, hc_count*H] (scheme A:
-            # the main model truly emits the pre-final-mixer multi stream
-            # on the first step; subsequent steps reuse the prior draft
-            # step's multi stream).
             hidden_states = self.fc_hidden(hidden_states.view(-1, hidden_size)).view(num_tokens, hc_count, hidden_size)
             hidden_states = inputs_embeds.unsqueeze(-2) + hidden_states
             hidden_states = hidden_states.flatten(-2)
