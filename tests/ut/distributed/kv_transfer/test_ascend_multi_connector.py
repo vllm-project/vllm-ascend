@@ -365,23 +365,22 @@ def test_load_ready_observer_does_not_advance_child_attention_hooks():
 
 
 @pytest.mark.parametrize(
-    "producer,consumer,method,full_prompt",
+    "kv_role,method,full_prompt",
     [
-        (True, False, "dspark", True),
-        (True, False, "mtp", False),
-        (True, False, None, False),
-        (False, True, "dspark", False),
-        (True, True, "dspark", False),
+        ("kv_producer", "dspark", True),
+        ("kv_producer", "mtp", False),
+        ("kv_producer", None, False),
+        ("kv_consumer", "dspark", False),
+        ("kv_both", "dspark", False),
     ],
 )
 @pytest.mark.parametrize("pd_connector", ["SfaRemoteD2HConnector", "MooncakeConnector"])
-def test_dspark_full_prompt_policy_is_sfa_producer_only(producer, consumer, method, full_prompt, pd_connector):
+def test_dspark_full_prompt_policy_is_sfa_producer_only(kv_role, method, full_prompt, pd_connector):
     config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
-            is_kv_producer=producer,
-            is_kv_consumer=consumer,
-            kv_connector_extra_config={"connectors": [{"kv_connector": pd_connector}]},
+            kv_role=kv_role,
+            kv_connector_extra_config={"connectors": [{"kv_connector": pd_connector, "kv_role": kv_role}]},
         ),
         speculative_config=SimpleNamespace(method=method) if method is not None else None,
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
@@ -410,11 +409,12 @@ def test_dspark_producer_does_not_skip_aux_states_on_repeated_prefix(cached_pref
 
 def _dspark_producer_config():
     return SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
-            is_kv_producer=True,
-            is_kv_consumer=False,
-            kv_connector_extra_config={"connectors": [{"kv_connector": "SfaRemoteD2HConnector"}]},
+            kv_role="kv_producer",
+            kv_connector_extra_config={
+                "connectors": [{"kv_connector": "SfaRemoteD2HConnector", "kv_role": "kv_producer"}]
+            },
         ),
         speculative_config=SimpleNamespace(method="dspark"),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
@@ -803,12 +803,17 @@ def test_multi_connector_disables_push_delay_free(role):
 @pytest.mark.parametrize(("has_layout", "has_fence"), [(True, False), (True, True), (False, False)])
 def test_mooncake_shared_buffers_require_a_push_fence(has_layout, has_fence):
     config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
+            kv_role="kv_producer",
             kv_connector_extra_config={
                 "connectors": [
-                    {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"use_layerwise": True}},
-                    {"kv_connector": "MooncakePushConnector"},
+                    {
+                        "kv_connector": "AscendStoreConnector",
+                        "kv_role": "kv_producer",
+                        "kv_connector_extra_config": {"use_layerwise": True},
+                    },
+                    {"kv_connector": "MooncakePushConnector", "kv_role": "kv_producer"},
                 ]
             },
         ),

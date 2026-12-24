@@ -147,7 +147,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
         self._hisparse_store_shutdown_order: tuple[int, int] | None = None
-        self._decode_capacity = colocated_pair <= names and is_hisparse_decode_store(transfer)
+        self._decode_capacity = is_hisparse_decode_store(transfer)
         if self._decode_capacity:
             validate_hisparse_decode_topology(vllm_config)
         elif colocated_pair <= names:
