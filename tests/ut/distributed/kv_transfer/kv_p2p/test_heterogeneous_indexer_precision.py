@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 
 ROOT = Path(__file__).resolve().parents[5]
-CONVERTER = ROOT / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_pd_heterogeneous/mooncake_heterogeneous.py"
+CONVERTER = ROOT / "vllm_ascend/distributed/kv_transfer/pd_heterogeneous/strategies/deepseek_v4_executor.py"
 
 
 def dequantize(quant, scale):

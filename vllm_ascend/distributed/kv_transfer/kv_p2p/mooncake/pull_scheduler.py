@@ -94,7 +94,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         layouts = [worker.transfer_layout for worker in metadata.values()]
         offer = None
         if any(layout is not None for layout in layouts):
-            from ..mooncake_pd_heterogeneous.transfer_layout import LayoutOffer, WorkerLayout
+            from ...pd_heterogeneous.transfer_contract import LayoutOffer, WorkerLayout
 
             if not all(layouts):
                 raise ValueError("Inconsistent heterogeneous KV opt-in across producer workers")

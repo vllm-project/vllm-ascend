@@ -6,16 +6,16 @@ import msgspec
 import pytest
 import torch
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous.model_layouts.deepseek_v4 import (
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heterogeneous_adapter import (
+    STAGING_ALIGNMENT_BYTES,
+    MooncakeHeterogeneousAdapter,
+)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schemas.deepseek_v4 import (
     DEEPSEEK_V4_FLASH_FP8_PACKED,
     DEEPSEEK_V4_FLASH_INT8_BF16,
     DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous.mooncake_heterogeneous_adapter import (
-    STAGING_ALIGNMENT_BYTES,
-    HeterogeneousTransferPolicy,
-)
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_pd_heterogeneous.transfer_layout import (
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import (
     LAYOUT_METADATA_VERSION,
     KVCacheTensorLayout,
     LayoutOffer,
@@ -75,7 +75,7 @@ def test_worker_layout_msgpack_round_trip_keeps_per_component_geometry():
 
 
 def test_v2_policy_uses_registered_model_strategy_without_connector_branches():
-    policy = HeterogeneousTransferPolicy()
+    policy = MooncakeHeterogeneousAdapter()
 
     assert len(policy.strategies) == 1
     assert policy.strategies[0].target_kind == DEEPSEEK_V4_FLASH_FP8_PACKED
@@ -86,7 +86,7 @@ def test_v2_policy_uses_registered_model_strategy_without_connector_branches():
 def test_staging_allocation_is_aligned_and_partitions_registered_storage():
     staging_size = 4096
     buffer_count = 3
-    allocation = HeterogeneousTransferPolicy.allocate_staging(
+    allocation = MooncakeHeterogeneousAdapter.allocate_staging(
         torch.device("cpu"), staging_size, buffer_count
     )
     assert allocation.registered_base_addr % STAGING_ALIGNMENT_BYTES == 0
@@ -145,7 +145,7 @@ def test_v2_policy_rejects_peer_without_versioned_worker_layout():
             })
         })
     })
-    policy = HeterogeneousTransferPolicy(strategies=())
+    policy = MooncakeHeterogeneousAdapter(strategies=())
     policy.target = layout
     policy.offer = LayoutOffer(LAYOUT_METADATA_VERSION, layout.kind)
     with pytest.raises(ValueError, match="requires a versioned layout"):

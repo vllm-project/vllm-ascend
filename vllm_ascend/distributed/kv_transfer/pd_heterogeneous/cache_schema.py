@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .mooncake_layout import LAYOUT_VERSION
+from .layout_compatibility import LAYOUT_VERSION
 
 
 @dataclass(frozen=True)

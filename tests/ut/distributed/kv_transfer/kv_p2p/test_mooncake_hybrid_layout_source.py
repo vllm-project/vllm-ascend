@@ -4,9 +4,10 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[5]
-KV_P2P = ROOT / "vllm_ascend" / "distributed" / "kv_transfer" / "kv_p2p"
-PD_HETEROGENEOUS = KV_P2P / "mooncake_pd_heterogeneous"
-CONVERTER = PD_HETEROGENEOUS / "mooncake_heterogeneous.py"
+KV_TRANSFER = ROOT / "vllm_ascend" / "distributed" / "kv_transfer"
+KV_P2P = KV_TRANSFER / "kv_p2p"
+PD_HETEROGENEOUS = KV_TRANSFER / "pd_heterogeneous"
+CONVERTER = PD_HETEROGENEOUS / "strategies" / "deepseek_v4_executor.py"
 V2_CONNECTOR = KV_P2P / "mooncake" / "connector.py"
 PULL_WORKER = KV_P2P / "mooncake" / "pull_worker.py"
 BASE_WORKER = KV_P2P / "mooncake" / "base_worker.py"
@@ -15,7 +16,7 @@ HYBRID_CONNECTOR = KV_P2P / "mooncake_hybrid_connector.py"
 
 def test_heterogeneous_conversion_waits_before_acknowledging_receive() -> None:
     source = CONVERTER.read_text(encoding="utf-8")
-    function = source[source.index("def _transfer_heterogeneous_groups_locked") :]
+    function = source[source.index("def _transfer_deepseek_v4_groups_locked") :]
 
     # Both fused conversion paths must finish before their shared staging
     # buffers can be overwritten by the next Mooncake DMA.
@@ -31,7 +32,7 @@ def test_heterogeneous_conversion_waits_before_acknowledging_receive() -> None:
 
 def test_heterogeneous_conversion_preserves_remote_physical_page_ids() -> None:
     source = CONVERTER.read_text(encoding="utf-8")
-    function = source[source.index("def _transfer_heterogeneous_groups_locked") :]
+    function = source[source.index("def _transfer_deepseek_v4_groups_locked") :]
     mapper = source[source.index("def iter_block_token_spans") : source.index("@dataclass")]
 
     # Group sizes align token spans; block IDs are already physical pages.
@@ -62,7 +63,7 @@ def test_heterogeneous_diagnostics_and_file_gated_clamp_are_removed() -> None:
     assert "/tmp/kv_clamp_en" not in source
     assert "canonical.clamp_" not in source
 
-    policy = (PD_HETEROGENEOUS / "mooncake_heterogeneous_adapter.py").read_text(encoding="utf-8")
+    policy = (KV_P2P / "mooncake" / "heterogeneous_adapter.py").read_text(encoding="utf-8")
     assert "Registered heterogeneous KV staging buffer" not in policy
 
 
@@ -72,12 +73,12 @@ def test_v2_owns_worker_registration_and_pull_execution() -> None:
     pull = PULL_WORKER.read_text(encoding="utf-8")
     assert "class MooncakeConnectorV2" in connector
     assert "self.transfer_policy.register(" in worker
-    assert "transfer_plan.execute(" in pull
+    assert "TransferPlanExecutor.execute(" in pull
     assert not (KV_P2P / "mooncake_pd_heterogeneous_connector.py").exists()
 
 
 def test_shared_layout_contract_has_no_model_specific_inference() -> None:
-    layout = (PD_HETEROGENEOUS / "mooncake_layout.py").read_text(encoding="utf-8")
+    layout = (PD_HETEROGENEOUS / "layout_compatibility.py").read_text(encoding="utf-8")
     for marker in ("deepseek", "glm5_next", "n_routed_experts", "compress_ratios"):
         assert marker not in layout, marker
     assert "class CacheLayoutRegistry" in layout

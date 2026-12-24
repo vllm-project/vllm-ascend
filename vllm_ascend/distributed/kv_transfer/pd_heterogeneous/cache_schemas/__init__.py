@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Built-in cache-layout plugins and immutable conversion registry."""
 
-from ..cache_layout_adapter import (
+from ..cache_schema import (
     CacheGroupLayout,
     CacheLayoutDescriptor,
     CacheLayoutPlugin,
     CacheLayoutProviderConflictError,
     resolve_cache_layout,
 )
-from ..mooncake_layout import CacheLayoutRegistry
+from ..layout_compatibility import CacheLayoutRegistry
 from .deepseek_v4 import DeepSeekV4LayoutPlugin, register_deepseek_layout_routes
 from .generic import GenericCacheLayoutPlugin
 from .glm_next import GLMNextLayoutPlugin

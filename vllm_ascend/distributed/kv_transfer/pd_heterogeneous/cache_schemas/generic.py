@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..cache_layout_adapter import CacheLayoutPlugin
+from ..cache_schema import CacheLayoutPlugin
 from .common import normalize_model_family, primary_model_type
 
 

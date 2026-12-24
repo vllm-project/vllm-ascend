@@ -75,7 +75,7 @@ class CacheLayoutRegistry:
             alias: _LegacyLayoutAlias(target_prefix, physical_encoding, layout_version),
         }
 
-    def freeze(self) -> "CacheLayoutRegistry":
+    def freeze(self) -> CacheLayoutRegistry:
         self._converter_routes = MappingProxyType(dict(self._converter_routes))
         self._legacy_aliases = MappingProxyType(dict(self._legacy_aliases))
         self._frozen = True

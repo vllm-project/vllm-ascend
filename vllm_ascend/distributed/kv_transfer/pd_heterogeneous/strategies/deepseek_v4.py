@@ -8,15 +8,15 @@ from dataclasses import dataclass
 import msgspec
 import torch
 
-from ..mooncake_heterogeneous import (
+from ..cache_schemas.deepseek_v4 import DEEPSEEK_V4_FLASH_FP8_PACKED, DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8
+from ..transfer_contract import Bucket, KVCacheTensorLayout, LayerPair, PeerLayout, Rank, WorkerLayout
+from .deepseek_v4_executor import (
     DSA_CANONICAL_KV_DIM,
     HETEROGENEOUS_STAGING_BATCH_BLOCKS,
     HETEROGENEOUS_STAGING_BUFFER_COUNT,
-    HeterogeneousKVCacheTransfer,
-    HeterogeneousPeerMetadata,
+    DeepSeekV4CacheMaterializer,
+    DeepSeekV4PeerPayload,
 )
-from ..transfer_layout import Bucket, KVCacheTensorLayout, LayerPair, PeerLayout, Rank, WorkerLayout
-from .deepseek_v4 import DEEPSEEK_V4_FLASH_FP8_PACKED, DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8
 
 INDEXER_KEY_DIM = 128
 PACKED_KV_BYTES = 608
@@ -79,8 +79,8 @@ def _select_payload(source, target, source_rows, target_rows, target_bases):
 @dataclass(frozen=True)
 class DeepSeekV4TransferPlan:
     peer: PeerLayout
-    converter: HeterogeneousKVCacheTransfer
-    payloads: dict[Rank, dict[LayerPair, HeterogeneousPeerMetadata]]
+    converter: DeepSeekV4CacheMaterializer
+    payloads: dict[Rank, dict[LayerPair, DeepSeekV4PeerPayload]]
 
     def map_blocks(self, stage, pair, request):
         local_index, remote_index = pair
@@ -142,6 +142,8 @@ class DeepSeekV4TransferPlan:
 
 @dataclass(frozen=True)
 class DeepSeekV4TransferStrategy:
+    """Describe DeepSeek V4-Flash cache conversion and plan construction."""
+
     target_kind: str = DEEPSEEK_V4_FLASH_FP8_PACKED
     converter_key: str = DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8
 
@@ -154,9 +156,9 @@ class DeepSeekV4TransferStrategy:
     def create_converter(self, engine, caches, target, buffers):
         if not callable(getattr(engine, "batch_transfer_sync_read", None)):
             raise RuntimeError("DSA conversion requires synchronous Mooncake READ")
-        return HeterogeneousKVCacheTransfer(engine, caches, target.group_sizes, buffers)
+        return DeepSeekV4CacheMaterializer(engine, caches, target.group_sizes, buffers)
 
-    def build_plan(self, peer: PeerLayout, converter: HeterogeneousKVCacheTransfer) -> DeepSeekV4TransferPlan:
+    def build_plan(self, peer: PeerLayout, converter: DeepSeekV4CacheMaterializer) -> DeepSeekV4TransferPlan:
         payloads = {}
         for rank, source in peer.sources.items():
             pp_rank, pcp_rank, tp_rank = rank
@@ -196,7 +198,7 @@ class DeepSeekV4TransferStrategy:
                     msgspec.structs.replace(component, group_ids=[local_group], region_index=component.tensor_index)
                     for component in components
                 ]
-                payloads[rank][pair] = HeterogeneousPeerMetadata(
+                payloads[rank][pair] = DeepSeekV4PeerPayload(
                     bases, strides, views, source.group_sizes, worker.te_rpc_port
                 )
         return DeepSeekV4TransferPlan(peer, converter, payloads)

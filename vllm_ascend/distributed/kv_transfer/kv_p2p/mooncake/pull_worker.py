@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
+
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     SlidingWindowMLASpec,
@@ -36,15 +37,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
-    batch_transfer_sync_read,
-    invalidate_cached_metadata,
-)
-from vllm_ascend.distributed.kv_transfer.utils.utils import (
-    as_uint64_transfer_array,
-    concat_uint64_chunks,
-)
-
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
     MooncakeTransferAddressMixin,
@@ -67,10 +59,19 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.execution import TransferPlanExecutor
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    batch_transfer_sync_read,
+    invalidate_cached_metadata,
+)
+from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    as_uint64_transfer_array,
+    concat_uint64_chunks,
+)
 
 if TYPE_CHECKING:
-    from ..mooncake_pd_heterogeneous.mooncake_heterogeneous_adapter import HeterogeneousTransferPolicy
-    from ..mooncake_pd_heterogeneous.transfer_layout import TransferPlan
+    from ...pd_heterogeneous.transfer_contract import TransferPlan
+    from .heterogeneous_adapter import MooncakeHeterogeneousAdapter
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
@@ -81,7 +82,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     submission belong in the selected queue-processing strategy.
     """
 
-    transfer_policy: "HeterogeneousTransferPolicy | None" = None
+    transfer_policy: "MooncakeHeterogeneousAdapter | None" = None
 
     def __init__(
         self,
@@ -1428,7 +1429,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         """
         if transfer_plan is not None:
             try:
-                transfer_plan.execute(remote_pp_rank, remote_pcp_rank, remote_tp_rank, transfer_entries_by_spec)
+                TransferPlanExecutor.execute(
+                    transfer_plan,
+                    remote_pp_rank,
+                    remote_pcp_rank,
+                    remote_tp_rank,
+                    transfer_entries_by_spec,
+                )
             except Exception:
                 if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
                     invalidate_cached_metadata(

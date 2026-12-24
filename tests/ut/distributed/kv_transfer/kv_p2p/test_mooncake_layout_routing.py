@@ -8,9 +8,9 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[5]
-PD_HETEROGENEOUS = ROOT / "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_pd_heterogeneous"
-TEST_PACKAGE = "_mooncake_layout_provider_test"
-PD_PACKAGE = f"{TEST_PACKAGE}.mooncake_pd_heterogeneous"
+PD_HETEROGENEOUS = ROOT / "vllm_ascend/distributed/kv_transfer/pd_heterogeneous"
+TEST_PACKAGE = "_layout_compatibility_provider_test"
+PD_PACKAGE = f"{TEST_PACKAGE}.pd_heterogeneous"
 
 
 def _ensure_package(name: str, path: Path) -> None:
@@ -33,10 +33,10 @@ def _load_module(name: str, path: Path, *, package: bool = False):
 
 _ensure_package(TEST_PACKAGE, PD_HETEROGENEOUS.parent)
 _ensure_package(PD_PACKAGE, PD_HETEROGENEOUS)
-LAYOUT_MODULE = _load_module(f"{PD_PACKAGE}.mooncake_layout", PD_HETEROGENEOUS / "mooncake_layout.py")
-_load_module(f"{PD_PACKAGE}.cache_layout_adapter", PD_HETEROGENEOUS / "cache_layout_adapter.py")
-PROVIDERS = _load_module(f"{PD_PACKAGE}.model_layouts", PD_HETEROGENEOUS / "model_layouts/__init__.py", package=True)
-DEEPSEEK = sys.modules[f"{PD_PACKAGE}.model_layouts.deepseek_v4"]
+LAYOUT_MODULE = _load_module(f"{PD_PACKAGE}.layout_compatibility", PD_HETEROGENEOUS / "layout_compatibility.py")
+_load_module(f"{PD_PACKAGE}.cache_schema", PD_HETEROGENEOUS / "cache_schema.py")
+PROVIDERS = _load_module(f"{PD_PACKAGE}.cache_schemas", PD_HETEROGENEOUS / "cache_schemas/__init__.py", package=True)
+DEEPSEEK = sys.modules[f"{PD_PACKAGE}.cache_schemas.deepseek_v4"]
 
 DSV4_FP8_PACKED = DEEPSEEK.DEEPSEEK_V4_FLASH_FP8_PACKED
 DSV4_INT8_BF16 = DEEPSEEK.DEEPSEEK_V4_FLASH_INT8_BF16

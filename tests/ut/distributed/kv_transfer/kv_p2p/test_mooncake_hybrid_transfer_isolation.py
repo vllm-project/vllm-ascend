@@ -29,9 +29,10 @@ import msgspec
 import regex as re
 
 ROOT = Path(__file__).resolve().parents[5]
-KV_P2P = ROOT / "vllm_ascend/distributed/kv_transfer/kv_p2p"
-PD_HETEROGENEOUS = KV_P2P / "mooncake_pd_heterogeneous"
-CONVERTER = PD_HETEROGENEOUS / "mooncake_heterogeneous.py"
+KV_TRANSFER = ROOT / "vllm_ascend/distributed/kv_transfer"
+KV_P2P = KV_TRANSFER / "kv_p2p"
+PD_HETEROGENEOUS = KV_TRANSFER / "pd_heterogeneous"
+CONVERTER = PD_HETEROGENEOUS / "strategies" / "deepseek_v4_executor.py"
 
 
 class HandshakeMetadata(msgspec.Struct):
@@ -71,7 +72,7 @@ def load_transfer_definitions():
         "GET_META_REPLY_MSG": b"get_meta_reply",
         "DONE_RECVING_MSG": b"done_recving_msg",
     }
-    layout_path = PD_HETEROGENEOUS / "mooncake_layout.py"
+    layout_path = PD_HETEROGENEOUS / "layout_compatibility.py"
     layout_source = layout_path.read_text(encoding="utf-8")
     layout_tree = ast.parse(layout_source)
     layout_tree.body = [
@@ -102,14 +103,14 @@ def load_transfer_definitions():
     tree.body = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.Assign))]
     exec(compile(tree, str(CONVERTER), "exec"), namespace)
 
-    layout_contract = (PD_HETEROGENEOUS / "transfer_layout.py").read_text(encoding="utf-8")
+    layout_contract = (PD_HETEROGENEOUS / "transfer_contract.py").read_text(encoding="utf-8")
     contract_tree = ast.parse(layout_contract)
     storage_size_helper = next(
         node
         for node in contract_tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "_get_group_storage_block_size"
     )
-    exec(compile(ast.Module(body=[storage_size_helper], type_ignores=[]), "transfer_layout.py", "exec"), namespace)
+    exec(compile(ast.Module(body=[storage_size_helper], type_ignores=[]), "transfer_contract.py", "exec"), namespace)
     return namespace
 
 
@@ -126,10 +127,10 @@ class TestHeterogeneousTransfer(unittest.TestCase):
             **{"data_ptr.return_value": 1000 + (span.start or 0)}
         )
         self.cache = MagicMock(shape=(100, 16, 1, 608), dtype="torch.float8_e4m3fn")
-        self.converter = self.ns["HeterogeneousKVCacheTransfer"](
+        self.converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine, {"layer.k_cache": self.cache}, [16], self.staging
         )
-        self.peer = self.ns["HeterogeneousPeerMetadata"](
+        self.peer = self.ns["DeepSeekV4PeerPayload"](
             base_addrs=[100000],
             block_strides=[131072],
             tensor_layouts=[
@@ -206,7 +207,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
 
         ready_buffer = MagicMock()
         busy_buffer = MagicMock()
-        converter = self.ns["HeterogeneousKVCacheTransfer"](
+        converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine, {"layer.k_cache": self.cache}, [16], [busy_buffer, ready_buffer]
         )
         busy_event = Event(False)
@@ -223,7 +224,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
     def test_multi_buffer_pool_owns_independent_npu_streams(self):
         streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
         self.torch.npu.Stream.side_effect = streams
-        converter = self.ns["HeterogeneousKVCacheTransfer"](
+        converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
         )
 
@@ -242,13 +243,13 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
         self.torch.npu.Stream.side_effect = streams
         second_cache = MagicMock(shape=(100, 16, 1, 608), dtype="torch.float8_e4m3fn")
-        converter = self.ns["HeterogeneousKVCacheTransfer"](
+        converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine,
             {"layer.k_cache": self.cache, "layer2.k_cache": second_cache},
             [16],
             [MagicMock(), MagicMock()],
         )
-        peer = self.ns["HeterogeneousPeerMetadata"](
+        peer = self.ns["DeepSeekV4PeerPayload"](
             base_addrs=[100000, 300000],
             block_strides=[131072, 131072],
             tensor_layouts=[
@@ -266,7 +267,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
             transfer_port=6001,
         )
 
-        converter._transfer_heterogeneous_groups_locked(self.req, peer, batch_blocks=1)
+        converter._transfer_deepseek_v4_groups_locked(self.req, peer, batch_blocks=1)
 
         self.assertEqual(self.torch.ops.cann_ops_transformer.kv_compress_epilog.call_count, 4)
         self.assertEqual(streams[1].wait_event.call_count, 2)
@@ -283,7 +284,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
             def synchronize(self):
                 self.synchronize_calls += 1
 
-        converter = self.ns["HeterogeneousKVCacheTransfer"](
+        converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
         )
         first_event = Event()
@@ -303,7 +304,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
 
     def test_concurrent_acquire_release_never_pins_or_duplicates_buffers(self):
         buffers = [MagicMock(name=f"buffer-{index}") for index in range(8)]
-        converter = self.ns["HeterogeneousKVCacheTransfer"](self.engine, {"layer.k_cache": self.cache}, [16], buffers)
+        converter = self.ns["DeepSeekV4CacheMaterializer"](self.engine, {"layer.k_cache": self.cache}, [16], buffers)
         # ``torch.npu.Event()`` is a MagicMock here, so ``query()`` reports a
         # completed writeback and no thread has to wait on a device event.
         in_flight: set[int] = set()
@@ -342,7 +343,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
     def test_failed_ready_event_synchronizes_the_stream_before_reuse(self):
         streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
         self.torch.npu.Stream.side_effect = streams
-        converter = self.ns["HeterogeneousKVCacheTransfer"](
+        converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
         )
         state = converter._staging_free.pop(0)
@@ -363,7 +364,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
         streams[0].synchronize.side_effect = RuntimeError("sync failed")
         self.torch.npu.Stream.side_effect = streams
-        converter = self.ns["HeterogeneousKVCacheTransfer"](
+        converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
         )
         state = converter._staging_free.pop(0)
@@ -375,7 +376,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         self.assertEqual(converter._staging_free, remaining)
 
     def test_event_query_separates_unsupported_from_pending(self):
-        converter = self.ns["HeterogeneousKVCacheTransfer"](
+        converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
         )
 
@@ -390,7 +391,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         self.assertEqual(self.ns["logger"].warning.call_count, 1)
 
     def test_unqueryable_event_blocks_acquire_instead_of_reusing_the_buffer(self):
-        converter = self.ns["HeterogeneousKVCacheTransfer"](
+        converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
         )
         first, second = converter._staging_free
@@ -502,7 +503,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
             self.assertTrue(self.converter._staging_lock.locked())
             raise RuntimeError("kernel failed")
 
-        self.converter._transfer_heterogeneous_groups_locked = MagicMock(side_effect=fail)
+        self.converter._transfer_deepseek_v4_groups_locked = MagicMock(side_effect=fail)
         with self.assertRaisesRegex(RuntimeError, "kernel failed"):
             self.converter.transfer(self.req, self.peer)
         self.assertFalse(self.converter._staging_lock.locked())

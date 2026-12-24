@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..cache_layout_adapter import CacheLayoutPlugin, generic_physical_encoding
-from ..mooncake_layout import CacheLayoutRegistry
+from ..cache_schema import CacheLayoutPlugin, generic_physical_encoding
+from ..layout_compatibility import CacheLayoutRegistry
 from .common import model_configs, normalized_model_types, primary_model_type
 
 LEGACY_DSA_INT8_BF16 = "DSA_INT8_BF16"

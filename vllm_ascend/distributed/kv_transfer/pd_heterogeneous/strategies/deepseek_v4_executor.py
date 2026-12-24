@@ -21,7 +21,7 @@ from vllm.logger import logger
 if TYPE_CHECKING:
     from typing import Protocol
 
-    from .transfer_layout import KVCacheTensorLayout
+    from ..transfer_contract import KVCacheTensorLayout
 
     class _TransferReader(Protocol):
         def batch_transfer_sync_read(
@@ -125,7 +125,7 @@ def iter_block_token_spans(
 
 
 @dataclass(frozen=True)
-class HeterogeneousPeerMetadata:
+class DeepSeekV4PeerPayload:
     """Physical peer layout captured by the connector under its metadata lock."""
 
     base_addrs: list[int]
@@ -142,7 +142,7 @@ class _StagingBufferState:
     stream: Any | None = None
 
 
-class HeterogeneousKVCacheTransfer:
+class DeepSeekV4CacheMaterializer:
     """Convert peer KV layouts while keeping staging reuse safe and batched."""
 
     def __init__(
@@ -179,15 +179,15 @@ class HeterogeneousKVCacheTransfer:
     def transfer(
         self,
         req_meta: dict[str, Any],
-        peer: HeterogeneousPeerMetadata,
+        peer: DeepSeekV4PeerPayload,
     ) -> None:
         if not peer.tensor_layouts or any(len(layout.group_ids) != 1 for layout in peer.tensor_layouts):
             raise RuntimeError("Heterogeneous conversion requires unambiguous per-group tensor layouts")
         if len(self.heterogeneous_staging_buffers) == 1:
             with self._staging_lock:
-                self._transfer_heterogeneous_groups_locked(req_meta, peer)
+                self._transfer_deepseek_v4_groups_locked(req_meta, peer)
             return
-        self._transfer_heterogeneous_groups_locked(req_meta, peer, batch_blocks=HETEROGENEOUS_STAGING_BATCH_BLOCKS)
+        self._transfer_deepseek_v4_groups_locked(req_meta, peer, batch_blocks=HETEROGENEOUS_STAGING_BATCH_BLOCKS)
 
     def _acquire_staging_buffer(self) -> _StagingBufferState:
         # The event protects a device-to-device writeback that was enqueued on
@@ -320,7 +320,7 @@ class HeterogeneousKVCacheTransfer:
         if batch:
             yield batch
 
-    def _transfer_compressor_state(
+    def _transfer_deepseek_v4_compressor_state(
         self,
         session_id: str,
         layouts: list[KVCacheTensorLayout],
@@ -347,10 +347,10 @@ class HeterogeneousKVCacheTransfer:
         if ret < 0:
             raise RuntimeError(f"Mooncake compressor state transfer failed: ret={ret}")
 
-    def _transfer_heterogeneous_groups_locked(
+    def _transfer_deepseek_v4_groups_locked(
         self,
         req_meta: dict[str, Any],
-        peer: HeterogeneousPeerMetadata,
+        peer: DeepSeekV4PeerPayload,
         batch_blocks: int | None = None,
     ) -> None:
         if batch_blocks is None:
@@ -455,7 +455,7 @@ class HeterogeneousKVCacheTransfer:
 
                     state_layouts = [layout for layout in layouts if layout.dtype == "torch.float32"]
                     if state_layouts:
-                        self._transfer_compressor_state(
+                        self._transfer_deepseek_v4_compressor_state(
                             session_id,
                             state_layouts,
                             remote_base,

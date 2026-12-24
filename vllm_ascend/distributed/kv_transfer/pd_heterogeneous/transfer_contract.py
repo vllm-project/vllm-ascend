@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Any, Protocol
 import msgspec
 import torch
 
-from .model_layouts import BUILTIN_CACHE_LAYOUT_REGISTRY, CACHE_LAYOUT_PLUGINS, resolve_cache_layout
-from .mooncake_layout import LAYOUT_METADATA_VERSION, build_layout_kind, resolve_metadata_route
+from .cache_schemas import BUILTIN_CACHE_LAYOUT_REGISTRY, CACHE_LAYOUT_PLUGINS, resolve_cache_layout
+from .layout_compatibility import LAYOUT_METADATA_VERSION, build_layout_kind, resolve_metadata_route
 
 if TYPE_CHECKING:
-    from ..mooncake.metadata import (
+    from ..kv_p2p.mooncake.metadata import (
         MooncakePPTransferMetadata,
         MooncakeTransferMetadata,
         MooncakeTransferMetadataGroups,
@@ -147,7 +147,7 @@ class TransferPlan(Protocol):
     def execute(self, pp_rank: int, pcp_rank: int, tp_rank: int, entries: Bucket) -> None: ...
 
 
-class ModelTransferStrategy(Protocol):
+class CacheTransferStrategy(Protocol):
     target_kind: str
     converter_key: str
 
