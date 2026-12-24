@@ -1,0 +1,9 @@
+pr: 28350
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a runtime error that could occur under heavy load on decode
+      nodes using DyntraLB (`scheduler_config.dyntra_lb_config.enabled=true`
+      in `--additional-config`) with a standalone draft model
+      (`method="draft_model"` in `--speculative-config`).
+      No configuration change is required.
