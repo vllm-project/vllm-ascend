@@ -1,0 +1,10 @@
+pr: 28246
+entries:
+  - category: bugfix
+    hardware: [310P]
+    text: >-
+      Users no longer get a wrong first generated token on Ascend 310P (Model
+      Runner V2) when async scheduling and chunked prefill are both active: a
+      prompt longer than --max-num-batched-tokens previously emitted a first
+      token sampled from the partial first chunk rather than the full prompt.
+      No configuration change is required.
