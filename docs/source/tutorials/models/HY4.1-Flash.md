@@ -66,13 +66,14 @@ Before promoting this guide from draft, supply public Prefill and Decode checkpo
 
 ### 4.1 Docker Image Installation
 
-The proposed environment uses an openEuler A5 base image. The exact runtime image, CANN version, and compatible vLLM/vLLM-Ascend commit pair must be supplied and validated before this guide is ready. The repository installation guide describes general installation requirements; it does not establish compatibility with these unpublished checkpoints.
+Choose the Hy4.1-Flash image for your container environment:
 
 | Image Variant | Image |
 | --- | --- |
-| openEuler A5 | Pending publication and validation |
+| Ubuntu | [quay.io/ascend/vllm-ascend:hy4.1-flash-a5](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5) |
+| openEuler | [quay.io/ascend/vllm-ascend:hy4.1-flash-a5-openeuler](https://quay.io/repository/ascend/vllm-ascend?tab=tags&tag=hy4.1-flash-a5-openeuler) |
 
-Run the following on each 950DT host. Use a prepared runtime image and set `ROLE=prefill` on the Prefill host or `ROLE=decode` on the Decode host.
+Run the following on each 950DT products host. Set the model path to the FP8 checkpoint. The example uses the openEuler image; set `IMAGE` to `quay.io/ascend/vllm-ascend:hy4-flash-a5` for the Ubuntu image. Run the following on each 950DT host. Use a prepared runtime image and set `ROLE=prefill` on the Prefill host or `ROLE=decode` on the Decode host.
 
 ```bash
 export IMAGE="<HY41_RUNTIME_IMAGE>"  # Replace with the validated image when published.
@@ -122,7 +123,7 @@ Run the serving commands in Section 5 inside the container. For the remaining en
 
 For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.vllm.ai/en/latest/cli/serve/#arguments). For Ascend-specific options, refer to [Additional Configuration](../../user_guide/configuration/additional_config.md) and [Environment Variables](../../user_guide/configuration/env_vars.md).
 
-Both role commands explicitly enable hybrid KV cache management with `--no-disable-hybrid-kv-cache-manager` and prefix reuse with `--enable-prefix-caching`. They set both `--kv-cache-dtype fp8` and `--attention_config.indexer_kv_dtype fp8`, as in the existing [Hy4-Flash tutorial](HY4-Flash.md). Confirm that the selected runtime accepts these arguments before launching all ranks. This guide does not enable optional FlashInfer operators through additional configuration: the corresponding integration and package API must be checked against the selected revision.
+Both role commands explicitly enable hybrid KV cache management with `--no-disable-hybrid-kv-cache-manager` and prefix reuse with `--enable-prefix-caching`. They set both `--kv-cache-dtype fp8` and `--attention_config.indexer_kv_dtype fp8`. Confirm that the selected runtime accepts these arguments before launching all ranks.
 
 ### 5.1 Prefill-Decode Disaggregation with KV Cache Pool (4P8D)
 
@@ -131,8 +132,6 @@ Both role commands explicitly enable hybrid KV cache management with `--no-disab
 Set `MODEL_PATH`, `VLLM_PATH`, and `VLLM_ASCEND_PATH` for each serving environment. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to the reachable IP addresses of the two hosts.
 
 The following two-host configuration uses four NPUs for Prefill and eight NPUs for Decode (TP1 with EP on both sides). Prefill uses eager execution and Decode uses FULL decode graphs with five-token Fuse012 DFly. Both roles use shared Engram tables. MooncakeConnectorV2 transfers the FP8 KV cache, and the MindIE Motor coordinator serves the OpenAI-compatible endpoint on port `18085`. Verify end-to-end KV transfer and service readiness before sending requests.
-
-Use the separate W4A4/BF16 Engram and W4A8/INT8g16 Engram checkpoints from Section 3.1. The role templates use the model alias `hy4.1-flash` and text-only settings for the default deployment.
 
 | Role | NPUs | TP | DP | API Ports | DP RPC Port | KV Port |
 | --- | --- | ---: | ---: | --- | ---: | ---: |
@@ -219,7 +218,7 @@ Save the following as `run_prefill.sh`:
 set -euo pipefail
 
 # Set these paths for the serving environment.
-MODEL_PATH="/mnt/share/weight/Hy4.1-flash-bf16-w4a4-prefill-ceilx-engram-bf16"
+MODEL_PATH="/models/Hy4.1-flash-w4a4-prefill"
 VLLM_PATH="<VLLM_SOURCE_DIRECTORY>"
 VLLM_ASCEND_PATH="<VLLM_ASCEND_SOURCE_DIRECTORY>"
 
@@ -271,7 +270,6 @@ exec vllm serve "$MODEL_PATH" \
     --max-num-batched-tokens 4096 \
     --enable-expert-parallel \
     --trust-remote-code \
-    --limit-mm-per-prompt '{"image":0,"video":0}' \
     --quantization ascend \
     --dtype bfloat16 \
     --kv-cache-dtype fp8 \
@@ -344,7 +342,7 @@ Save the following as `run_decode.sh`:
 set -euo pipefail
 
 # Set these paths for the serving environment.
-MODEL_PATH="/mnt/share/weight/Hy4.1-flash-bf16-w4a8-decode-ceilx-engram-int8g16"
+MODEL_PATH="/models/Hy4.1-flash-w4a8-decode"
 VLLM_PATH="<VLLM_SOURCE_DIRECTORY>"
 VLLM_ASCEND_PATH="<VLLM_ASCEND_SOURCE_DIRECTORY>"
 
@@ -396,7 +394,6 @@ exec vllm serve "$MODEL_PATH" \
     --max-num-batched-tokens 4096 \
     --enable-expert-parallel \
     --trust-remote-code \
-    --limit-mm-per-prompt '{"image":0,"video":0}' \
     --quantization ascend \
     --dtype bfloat16 \
     --kv-cache-dtype fp8 \
@@ -548,15 +545,6 @@ done
 curl --fail "http://${DECODE_HOST_IP}:18085/v1/models"
 ```
 
-#### Verify KV transfer and pool activity
-
-Send the same text request twice through the coordinator, using the example in Section 6.1. Check the Decode worker logs for the request ID and KV transfer from host P. On host P, compare these counters before and after the requests:
-
-```bash
-curl -fsS "http://${PREFILL_HOST_IP}:50383/metrics" | grep -E '^memcache_(stored_keys|segment_allocated_bytes|query_hit_keys_total)'
-```
-
-An increase in stored keys confirms pool writes. A local Prefill cache hit can satisfy a repeated request without reading from the pool.
 
 ## 6 Functional Verification
 
