@@ -818,6 +818,161 @@ def test_allgather_bf16_lora_skips_quant_backend_validation():
     assert output.dynamic_scale is None
 
 
+@pytest.mark.parametrize("with_expert_map", [False, True])
+def test_allgather_apply_router_weight_on_input_avoids_double_weighting(with_expert_map: bool):
+    dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=4, num_local_experts=2)
+    hidden_states = torch.tensor([[2.0, 4.0], [8.0, 12.0]], dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.5], [0.25]], dtype=torch.float32)
+    orig_weights = topk_weights.clone()
+    if with_expert_map:
+        expert_map = torch.tensor([-1, -1, 0, 1], dtype=torch.int32)
+        topk_ids = torch.tensor([[2], [0]], dtype=torch.int32)
+        expected_combine_weights = torch.tensor([[1.0], [0.0]], dtype=torch.float32)
+        expected_out = torch.tensor([[3.0, 6.0], [0.0, 0.0]], dtype=torch.bfloat16)
+    else:
+        expert_map = None
+        topk_ids = torch.tensor([[0], [1]], dtype=torch.int32)
+        expected_combine_weights = torch.tensor([[1.0], [1.0]], dtype=torch.float32)
+        expected_out = torch.tensor([[3.0, 6.0], [6.0, 9.0]], dtype=torch.bfloat16)
+
+    token_dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+        apply_router_weight_on_input=True,
+    )
+
+    def fake_init_routing(x, _topk_ids, **_kwargs):
+        return (
+            x.clone(),
+            torch.arange(x.shape[0], dtype=torch.int32),
+            torch.ones(2, dtype=torch.int32),
+            None,
+        )
+
+    def fake_unpermute(*, permuted_tokens, sorted_indices, probs):
+        return permuted_tokens[sorted_indices] * probs
+
+    with (
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group",
+            return_value=SimpleNamespace(rank_in_group=1),
+        ),
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            side_effect=fake_init_routing,
+        ),
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_token_unpermute",
+            side_effect=fake_unpermute,
+        ),
+    ):
+        dispatch_out = dispatcher.token_dispatch(token_dispatch_input)
+        expert_out = dispatch_out.hidden_states * 3.0
+        combined = dispatcher.token_combine(expert_out, dispatch_out.combine_metadata)
+
+    torch.testing.assert_close(dispatch_out.combine_metadata.topk_weights, expected_combine_weights)
+    torch.testing.assert_close(combined, expected_out)
+    torch.testing.assert_close(topk_weights, orig_weights)
+
+
+def test_allgather_and_all2allv_match_for_nonlinear_apply_router_weight_on_input():
+    hidden_states = torch.tensor([[2.0, 2.0], [3.0, 1.0]], dtype=torch.float32)
+    topk_weights = torch.tensor([[0.5], [0.25]], dtype=torch.float32)
+    topk_ids = torch.tensor([[1], [0]], dtype=torch.int32)
+    orig_weights = topk_weights.clone()
+
+    def nonlinear_expert(x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.silu(x) * x
+
+    def fake_init_routing(x, _topk_ids, **_kwargs):
+        return (
+            x.clone(),
+            torch.arange(x.shape[0], dtype=torch.int32),
+            torch.ones(2, dtype=torch.int32),
+            None,
+        )
+
+    def fake_permute(tokens, indices, num_out_tokens=None):
+        perm = torch.argsort(indices.reshape(-1), stable=True)
+        inv = torch.argsort(perm)
+        return tokens[perm].clone(), inv.to(torch.int32)
+
+    def fake_unpermute(*args, **kwargs):
+        if args:
+            permuted_tokens, sorted_indices = args[0], args[1]
+            probs = args[2] if len(args) > 2 else kwargs.get("probs")
+        else:
+            permuted_tokens = kwargs["permuted_tokens"]
+            sorted_indices = kwargs["sorted_indices"]
+            probs = kwargs.get("probs")
+        out = permuted_tokens[sorted_indices.long()]
+        return out if probs is None else out * probs
+
+    def fake_all_to_all(tensor, _output_splits, _input_splits, _group):
+        return None, tensor.clone(), MagicMock()
+
+    dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        apply_router_weight_on_input=True,
+    )
+
+    ag_dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2, num_local_experts=2)
+    with (
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            side_effect=fake_init_routing,
+        ),
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_token_unpermute",
+            side_effect=fake_unpermute,
+        ),
+    ):
+        ag_dispatch = ag_dispatcher.token_dispatch(dispatch_input)
+        ag_out = ag_dispatcher.token_combine(nonlinear_expert(ag_dispatch.hidden_states), ag_dispatch.combine_metadata)
+
+    input_splits_cpu = torch.empty(1, dtype=torch.int64)
+    output_splits_cpu = torch.empty(1, dtype=torch.int64)
+    with (
+        patch.object(TokenDispatcherWithAll2AllV, "ep_group", new_callable=PropertyMock, return_value=MagicMock()),
+        patch.object(TokenDispatcherWithAll2AllV, "ep_rank", new_callable=PropertyMock, return_value=0),
+        patch.object(TokenDispatcherWithAll2AllV, "ep_size", new_callable=PropertyMock, return_value=1),
+        patch("torch.distributed.get_rank", return_value=0),
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.torch.npu.current_device", return_value="cpu"),
+        patch("torch.histc", return_value=torch.tensor([1, 1], dtype=torch.int64)),
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.gather_from_sequence_parallel_region",
+            return_value=torch.tensor([[1, 1]], dtype=torch.int64),
+        ),
+        patch("torch_npu.npu_moe_token_permute", side_effect=fake_permute, create=True),
+        patch("torch_npu.npu_moe_token_unpermute", side_effect=fake_unpermute, create=True),
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.async_all_to_all", side_effect=fake_all_to_all),
+    ):
+        a2a_dispatcher = TokenDispatcherWithAll2AllV(top_k=1, num_experts=2, num_local_experts=2)
+        with patch.object(
+            a2a_dispatcher,
+            "_get_split_copy_state",
+            return_value=(input_splits_cpu, output_splits_cpu, MagicMock()),
+        ):
+            a2a_dispatch = a2a_dispatcher.token_dispatch(dispatch_input)
+            a2a_out = a2a_dispatcher.token_combine(
+                nonlinear_expert(a2a_dispatch.hidden_states),
+                a2a_dispatch.combine_metadata,
+            )
+
+    expected = nonlinear_expert(hidden_states * topk_weights)
+    wrong_post_weighted = nonlinear_expert(hidden_states) * topk_weights
+    torch.testing.assert_close(ag_out, expected)
+    torch.testing.assert_close(a2a_out, expected)
+    torch.testing.assert_close(ag_out, a2a_out)
+    assert not torch.allclose(a2a_out, wrong_post_weighted)
+    torch.testing.assert_close(a2a_dispatch.combine_metadata.topk_weights, torch.ones_like(topk_weights))
+    torch.testing.assert_close(topk_weights, orig_weights)
+
+
 class TestTokenDispatcherWithAllGather(TestBase):
     def setUp(self):
         # Mock dependencies

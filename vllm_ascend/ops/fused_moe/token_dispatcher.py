@@ -435,10 +435,14 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
             mask = expert_map[topk_ids] != -1
-            topk_weights = topk_weights * mask
+            # Router weights were already applied to hidden_states above; keep
+            # only the expert ownership mask during unpermute.
+            topk_weights = mask.to(topk_weights.dtype) if apply_router_weight_on_input else topk_weights * mask
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:
+            if apply_router_weight_on_input:
+                topk_weights = torch.ones_like(topk_weights)
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
@@ -565,6 +569,14 @@ class TokenDispatcherWithAll2AllV(MoETokenDispatcher[MoEAllToAllCombineMetadata]
         hidden_states = token_dispatch_input.hidden_states
         topk_weights = token_dispatch_input.topk_weights
         topk_ids = token_dispatch_input.topk_ids
+        if token_dispatch_input.routing.apply_router_weight_on_input:
+            assert topk_weights.dim() == 2, "`topk_weights` should be in shape (num_tokens, topk)"
+            _, topk = topk_weights.shape
+            assert topk == 1, "Only support topk=1 when `apply_router_weight_on_input` is True"
+            hidden_states = (
+                hidden_states.reshape(-1, hidden_states.size(-1)) * topk_weights.to(hidden_states.dtype)
+            ).view(hidden_states.shape)
+            topk_weights = torch.ones_like(topk_weights)
 
         (
             permutated_local_input_tokens,
