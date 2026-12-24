@@ -26,11 +26,14 @@ from torch import nn
 from transformers import PretrainedConfig
 from vllm.config import LoRAConfig
 from vllm.lora.layers import MergedColumnParallelLinearWithLoRA
+from vllm.lora.layers.custom_layer import Glm5NextIndexerWkWeightsWithLoRA
 from vllm.lora.model_manager import LoRAModelManager
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+from vllm.model_executor.models.deepseek_v2 import DeepSeekV2FusedQkvAProjLinear
 from vllm.model_executor.models.interfaces import SupportsLoRA
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.models.glm5next.common.attention import Glm5NextIndexerWkWeightsLinear
 
 from vllm_ascend.attention.utils import mark_fused_preprocess_lora_unsupported
 from vllm_ascend.lora.fused_moe import AscendFusedMoE3DWithLoRA, AscendFusedMoEWithLoRA
@@ -40,6 +43,8 @@ from vllm_ascend.lora.utils import (
     AscendMergedColumnParallelLinearWithLoRA,
     AscendMergedQKVParallelLinearWithLoRA,
     AscendRowParallelLinearWithLoRA,
+    AscendUnshardedMergedSubclassWithLoRA,
+    AscendVariableSliceWithLoRA,
     refresh_all_lora_classes,
     register_lora_wrappers,
 )
@@ -50,6 +55,115 @@ from vllm_ascend.ops.linear import (
 )
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+
+def test_kda_lora_load_preserves_replicated_b() -> None:
+    """Keep replicated KDA B rows intact through upstream weight loading."""
+    tp_size, tp_rank, rank, input_size = 4, 3, 8, 4
+    source_sizes = (8, 8, 8, 4, 4, 4)
+    replicated = (4, 5)
+    # KDA scales replicated output_sizes so the upstream TP division retains
+    # their complete width on every rank. Avoid distributed layer allocation.
+    base = object.__new__(MergedColumnParallelLinear)
+    nn.Module.__init__(base)
+    base.input_size, base.tp_size, base.tp_rank = input_size, tp_size, tp_rank
+    base.replicated_shard_ids = replicated
+    base.output_sizes = [size * tp_size if i in replicated else size for i, size in enumerate(source_sizes)]
+    base.output_size_per_partition = sum(base.output_sizes) // tp_size
+    base.weight = nn.Parameter(torch.zeros(base.output_size_per_partition, input_size))
+    config = LoRAConfig(max_loras=1, max_lora_rank=rank, lora_dtype=torch.float32)
+    with patch("vllm.lora.layers.base_linear.current_platform.is_cuda_alike", return_value=False):
+        wrapper = AscendVariableSliceWithLoRA(base)
+        wrapper.create_lora_weights(1, config)
+    a = [torch.full((rank, input_size), float(i + 1)) for i in range(len(source_sizes))]
+    b = [
+        torch.arange(size * rank, dtype=torch.float32).reshape(size, rank) + (i + 1) * 1000
+        for i, size in enumerate(source_sizes)
+    ]
+
+    wrapper.set_lora(0, a, b)
+
+    for i, source in enumerate(b):
+        expected = source if i in replicated else source.chunk(tp_size)[tp_rank]
+        torch.testing.assert_close(wrapper.lora_b_stacked[i][0, 0], expected, rtol=0, atol=0)
+        torch.testing.assert_close(wrapper.lora_a_stacked[i][0, 0], a[i], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("kind", "fully_sharded", "tp_size", "expected_replace"),
+    [
+        ("kda", False, 2, True),
+        ("mla", False, 1, True),
+        ("mla", True, 1, True),
+        ("mla", True, 2, False),
+        ("kda", True, 2, False),
+        ("indexer", False, 1, True),
+    ],
+)
+def test_fused_subclasses_get_lora_wrapper(
+    kind: str, fully_sharded: bool, tp_size: int, expected_replace: bool
+) -> None:
+    # These projections derive from the core class, not the platform's
+    # separately registered OOT replacement. Keep their CPU weights real.
+    if kind == "kda":
+        source_type = type("KDAProjection", (MergedColumnParallelLinear,), {})
+    elif kind == "mla":
+        source_type = DeepSeekV2FusedQkvAProjLinear
+    else:
+        source_type = Glm5NextIndexerWkWeightsLinear
+    platform_type = type("PlatformMerged", (MergedColumnParallelLinear,), {})
+    base: MergedColumnParallelLinear = object.__new__(source_type)
+    nn.Module.__init__(base)
+    base.input_size = 4
+    base.tp_size, base.tp_rank = tp_size, tp_size - 1
+    if kind == "kda":
+        base.replicated_shard_ids = (4, 5)
+        base.output_sizes = [8, 8, 8, 2, 8, 8]
+        targets = ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"]
+        expected_type = AscendVariableSliceWithLoRA
+    elif kind == "mla":
+        base.output_sizes = [6, 4]
+        targets = ["q_a_proj", "kv_a_proj_with_mqa"]
+        expected_type = AscendUnshardedMergedSubclassWithLoRA
+    else:
+        base.output_sizes = [6, 4]
+        targets = ["wk", "weights_proj"]
+        expected_type = Glm5NextIndexerWkWeightsWithLoRA
+    base.output_size_per_partition = sum(base.output_sizes) // base.tp_size
+    base.weight = nn.Parameter(torch.zeros(base.output_size_per_partition, base.input_size))
+    assert isinstance(base, MergedColumnParallelLinear)
+    assert not isinstance(base, platform_type)
+    config = LoRAConfig(max_loras=1, max_lora_rank=8, lora_dtype=torch.float32, fully_sharded_loras=fully_sharded)
+    original = lora_utils._all_lora_classes
+    try:
+        refresh_all_lora_classes()
+        with (
+            patch(
+                "vllm.lora.layers.column_parallel_linear.maybe_get_oot_by_class",
+                side_effect=lambda cls: platform_type if cls is MergedColumnParallelLinear else cls,
+            ),
+            patch(
+                "vllm_ascend.lora.utils.maybe_get_oot_by_class",
+                side_effect=lambda cls: platform_type if cls is MergedColumnParallelLinear else cls,
+            ),
+            patch("vllm.lora.layers.base_linear.current_platform.is_cuda_alike", return_value=False),
+        ):
+            if not expected_replace:
+                # Leave sharded layouts to their existing wrappers.
+                assert not expected_type.can_replace_layer(
+                    source_layer=base, lora_config=config, packed_modules_list=targets
+                )
+                return
+            wrapper = lora_utils.from_layer(base, 1, config, targets)
+        assert type(wrapper) is expected_type
+        assert wrapper.base_layer is base
+        assert wrapper.output_slices == tuple(size // base.tp_size for size in base.output_sizes)
+        for size, a, b in zip(wrapper.output_slices, wrapper.lora_a_stacked, wrapper.lora_b_stacked):
+            assert a.shape == (1, 1, config.max_lora_rank, base.input_size)
+            assert b.shape == (1, 1, size, config.max_lora_rank)
+            assert a.device == b.device == torch.device("cpu")
+    finally:
+        lora_utils._all_lora_classes = original
 
 
 def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
@@ -64,6 +178,8 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
         classes = list(lora_utils._all_lora_classes)
         expected_prefix = [
             AscendLoRAValidation,
+            AscendVariableSliceWithLoRA,
+            AscendUnshardedMergedSubclassWithLoRA,
             AscendRowParallelLinearWithLoRA,
             AscendColumnParallelLinearWithLoRA,
             AscendMergedColumnParallelLinearWithLoRA,
@@ -73,6 +189,8 @@ def test_refresh_all_lora_classes_prepends_ascend_wrappers() -> None:
         ]
         assert classes[: len(expected_prefix)] == expected_prefix
         assert classes[-1] is sentinel
+        register_lora_wrappers(*expected_prefix)
+        assert lora_utils._all_lora_classes == tuple(classes)
         # Model-specific registration must never get ahead of validation.
         for wrappers in ((EarlierWrapper,), (EarlierWrapper, AscendLoRAValidation), (EarlierWrapper,)):
             register_lora_wrappers(*wrappers)
