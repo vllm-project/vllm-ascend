@@ -119,7 +119,8 @@ def reduce_sum(
     # is None, CPU tensors, unsupported dtypes, explicit dtype) falls back to the
     # saved native torch.sum.
     if dtype is None and x.device.type == "npu" and (dim == -1 or dim == x.dim() - 1) and x.dtype in _SUPPORTED_DTYPES:
-        # The Python wrapper adapts scalar dims to the installed extension's schema.
+        # The new batch_invariant_ops extension changes dim from int to int[].
+        # Use the Python wrapper to support both old and new extensions.
         return batch_invariant_ops.npu_reduce_sum_batch_invariant(x, dim, keepdim)
     if dtype is None:
         return torch_sum(x, dim, keepdim)
