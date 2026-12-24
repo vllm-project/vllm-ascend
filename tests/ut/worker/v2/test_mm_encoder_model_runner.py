@@ -9,12 +9,12 @@ import vllm.distributed.device_communicators.cuda_communicator as cuda_comm
 from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
 
 from vllm_ascend.worker.v2 import utils
-from vllm_ascend.worker.v2.mm_encoder_model_runner import NPUEncoderModelRunner
+from vllm_ascend.worker.v2.mm_encoder_model_runner import NPUMMEncoderModelRunner
 
 
-class TestNPUEncoderModelRunner(TestCase):
+class TestNPUMMEncoderModelRunner(TestCase):
     def test_capture_context_and_restoration(self):
-        runner = NPUEncoderModelRunner.__new__(NPUEncoderModelRunner)
+        runner = NPUMMEncoderModelRunner.__new__(NPUMMEncoderModelRunner)
         original_communicator = cuda_comm.CudaCommunicator
         npu_communicator = object()
         cuda, npu = MagicMock(), MagicMock()
@@ -52,7 +52,7 @@ class TestNPUEncoderModelRunner(TestCase):
                     self.assertIs(cuda_comm.CudaCommunicator, original_communicator)
 
     def test_disabled_encoder_graph_preserves_upstream_noop(self):
-        runner = NPUEncoderModelRunner.__new__(NPUEncoderModelRunner)
+        runner = NPUMMEncoderModelRunner.__new__(NPUMMEncoderModelRunner)
         encoder = MagicMock()
         encoder.has_cudagraph.return_value = False
         runner.model_state = SimpleNamespace(encoder_runner=encoder)
