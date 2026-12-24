@@ -26,7 +26,7 @@ from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer, Deeps
 @pytest.fixture(autouse=True)
 def base_device(monkeypatch):
     monkeypatch.setattr(deepseek_v41_module, "DeviceOperator", BaseDeviceAdaptor)
-    monkeypatch.setattr("vllm_ascend.utils.enable_custom_op", lambda: True)
+    monkeypatch.setattr(deepseek_v41_module, "enable_custom_op", lambda: True)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None, raising=False)
 
 
@@ -847,14 +847,21 @@ def test_v41_dspark_propagates_delayed_mix_and_collapses_final_stream(cross_laye
     ]
 
 
-@pytest.mark.parametrize("adapter", [BaseDeviceAdaptor, A5DeviceAdaptor])
-def test_v41_mhc_fallback_stays_on_selected_device(monkeypatch, adapter):
+@pytest.mark.parametrize(
+    ("adapter", "custom_ops"),
+    [(BaseDeviceAdaptor, True), (BaseDeviceAdaptor, False), (A5DeviceAdaptor, True)],
+)
+def test_v41_mhc_fallback_stays_on_selected_device(monkeypatch, adapter, custom_ops):
+    enabled = MagicMock(return_value=custom_ops)
+    monkeypatch.setattr(deepseek_v41_module, "enable_custom_op", enabled)
     monkeypatch.setattr(deepseek_v41_module, "DeviceOperator", adapter)
     native = MagicMock()
     monkeypatch.setattr(deepseek_v41_module, "mega_mhc", native)
     layer = _layer()
     custom = MagicMock()
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", custom if adapter is A5DeviceAdaptor else None)
+    monkeypatch.setattr(
+        torch.ops._C_ascend, "npu_hc_post_pre_norm", custom if adapter is A5DeviceAdaptor or not custom_ops else None
+    )
     x = torch.ones(2, 5120, dtype=torch.bfloat16)
     residual = x[:, None].expand(-1, 4, -1)
     mixes = MHCMixes(torch.ones(2, 4), torch.ones(2, 4), torch.eye(4).repeat(2, 1, 1))
@@ -872,9 +879,11 @@ def test_v41_mhc_fallback_stays_on_selected_device(monkeypatch, adapter):
         assert result[0] is residual and result[1] is x and result[2] == mixes
         assert layer._try_fuse_attention_input(x, residual, mixes, deepseek_v41_module.DecoderMHCState()) is None
         if adapter is A5DeviceAdaptor:
-            dispatch.assert_not_called()
-        else:
+            enabled.assert_not_called()
+        if adapter is BaseDeviceAdaptor and custom_ops:
             assert dispatch.call_count == 2
+        else:
+            dispatch.assert_not_called()
     native.assert_not_called()
     custom.assert_not_called()
 
