@@ -1450,10 +1450,9 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
       model in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model
       and allows graph execution for the DSpark draft model as well.
 
-      For A3 W4A8 performance benchmarks with direct PD or a Memcache pool,
-      replace `--speculative-config` on the Decode node only with the option below.
-      It simulates a mean acceptance length of 4.4 tokens per decoding step.
-      Keep the original DSpark configuration for serving and accuracy evaluation.
+      For A3 W4A8 performance tests with direct PD or a Memcache pool, you can
+      use a fixed DSpark acceptance rate to reduce run-to-run variation.
+      To do so, replace `--speculative-config` only on the Decode node as shown below.
 
       ```bash
       --speculative-config '{
