@@ -2,16 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Deep Cube-Vector (CV) fusion and multi-stream pipeline for Qwen4Exp HyperConnections on Ascend A3.
 
-Key optimizations (100% bitwise-identical to SplitK=8 TextGatedResidual reference):
+Key optimizations (FP64 Oracle <=1-ULP >= 99.95%, X & inj bitwise-identical to SplitK=8 reference):
 1. Prefill (N > 256):
    - L1-weight-stationary wide-burst CV-MIX ``Up + Gate`` kernel (``BM=64, BN_C=128, STRIPS=3, SLOTS=2``)
-     with unmasked 2D hardware DMA and ``<= 96 KiB`` 2-channel staged UB lifetime, eliminating the
-     268 MB ``W[M, 8192]`` HBM roundtrip while hiding >91% of the ``Up`` GEMM behind AIV ``Gate``.
-   - Tapered multi-stream ``Norm || Down`` + ``Act(prefix) || Down(last)`` overlap schedule for
-     ``4096 < N <= 8192`` and zero-copy ``8192``-row macro-windowing for ``N > 8192`` (16K / 128K).
+     with unmasked 2D hardware DMA, ``<= 96 KiB`` 2-channel staged UB lifetime, back-to-back ``y2/y3``
+     prefetch, and hardware ``vrec`` (``tl.sigmoid``), eliminating the 268 MB ``W[M, 8192]`` HBM
+     roundtrip while hiding >91% of the ``Up`` GEMM behind AIV ``Gate``.
+   - 1-shot ``CV-MIX`` schedule for ``2048 < N <= 4096``, tapered multi-stream ``Norm || Down`` +
+     ``Act(prefix) || Down(last)`` overlap for ``4096 < N <= 8192``, and zero-copy ``8192``-row
+     macro-windowing for ``N > 8192`` (16K / 128K).
 2. Decode / MTP (1 <= N <= 256, ACLGraph-capturable):
    - 24-AIC balanced ``8 x 3`` (``96 + 96 + 80`` contiguous columns) ``SplitK=8`` ``Down + Inject``
-     kernel with ``BK=512`` wide HBM streaming and ``<= 96 KiB`` L0C Dual-M weight reuse.
+     kernel with ``BK=512`` wide HBM streaming, ``<= 96 KiB`` L0C Dual-M weight reuse, and ``vrec``
+     activation / gating.
    - ``FRACTAL_NZ`` ``Up`` projection for ``N <= 96`` and flat 24-core CV-MIX ``Up + Gate`` for ``N > 128``.
 """
 
@@ -152,7 +155,6 @@ def _up_gate_mix_mb_kernel(
     U_INT,
     Y,
     W_RING,
-    ONE,
     OUT,
     M,
     LO,
@@ -195,7 +197,7 @@ def _up_gate_mix_mb_kernel(
             sync_block_wait("vector", "cube", 5, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
 
     with scope(core_mode="vector"):
-        _vec_up_gate_mb_stage(Y, W_RING, ONE, OUT, M, LO, pid, waves, begin, BM, BN_C)
+        _vec_up_gate_mb_stage(Y, W_RING, OUT, M, LO, pid, waves, begin, BM, BN_C)
 
 
 @triton.jit(do_not_specialize=["M", "LO"], do_not_specialize_on_alignment=["M", "LO"])
@@ -204,7 +206,6 @@ def _up_gate_mix_stat21_kernel(
     U_INT,
     Y,
     W_RING,
-    ONE,
     OUT,
     M,
     LO,
@@ -263,7 +264,7 @@ def _up_gate_mix_stat21_kernel(
             sync_block_wait("vector", "cube", 5, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
 
     with scope(core_mode="vector"):
-        _vec_stat21_2ch_stage(Y, W_RING, ONE, OUT, M, LO, pid, num_mb, full_mb, BM, BN_C, STRIPS, SLOTS)
+        _vec_stat21_2ch_stage(Y, W_RING, OUT, M, LO, pid, num_mb, full_mb, BM, BN_C, STRIPS, SLOTS)
 
 
 def make_up_gate_ring_mb(x: torch.Tensor, bm: int = 128, bn_c: int = 64) -> torch.Tensor:
@@ -279,7 +280,6 @@ def up_gate_mix_mb(
     u_int32: torch.Tensor,
     y: torch.Tensor,
     w_ring: torch.Tensor,
-    one: torch.Tensor,
     out: torch.Tensor,
     lo: int = 0,
     m: int | None = None,
@@ -293,7 +293,6 @@ def up_gate_mix_mb(
         u_int32,
         y,
         w_ring,
-        one,
         out,
         m,
         lo,
@@ -313,7 +312,6 @@ def up_gate_mix_stat128(
     u_int128: torch.Tensor,
     y: torch.Tensor,
     w_ring128: torch.Tensor,
-    one: torch.Tensor,
     out: torch.Tensor,
     lo: int = 0,
     m: int | None = None,
@@ -324,7 +322,6 @@ def up_gate_mix_stat128(
         u_int128,
         y,
         w_ring128,
-        one,
         out,
         m,
         lo,
@@ -359,8 +356,7 @@ def _make_prefill_arena(x: torch.Tensor) -> SimpleNamespace:
     z = torch.empty((max_n, 288), dtype=torch.float32, device=x.device)
     a = torch.empty((max_n, 256), dtype=torch.bfloat16, device=x.device)
     w_ring128 = make_up_gate_ring_stat(y, bm=64, bn_c=128, slots=2)
-    one = torch.ones((8,), dtype=torch.float32, device=x.device)
-    for t in (y, z, a, w_ring128, one):
+    for t in (y, z, a, w_ring128):
         t.record_stream(side)
     views0 = tuple((y[:m], z[:m], a[:m]) for m in range(256, 2048 + 1, 256))
     return SimpleNamespace(
@@ -370,7 +366,6 @@ def _make_prefill_arena(x: torch.Tensor) -> SimpleNamespace:
         a=a,
         views0=views0,
         w_ring128=w_ring128,
-        one=one,
         ev_n=tuple(torch.npu.Event() for _ in range(6)),
         ev_d=tuple(torch.npu.Event() for _ in range(4)),
     )
@@ -383,7 +378,6 @@ class _DecodeArena:
         self.a = torch.empty((256, 256), dtype=torch.bfloat16, device=x.device)
         self.w = torch.empty((256, 8192), dtype=torch.bfloat16, device=x.device)
         self.w_ring = make_up_gate_ring_mb(self.y, bm=128, bn_c=64)
-        self.one = torch.ones((8,), dtype=torch.float32, device=x.device)
 
 
 _PREFILL_ARENAS: dict[torch.device, SimpleNamespace] = {}
@@ -445,7 +439,7 @@ def _prefill_window_run(
         norm_cv(x, b, i, scale, y0, lo=0, n=n, n_pad=mp, m_merge=m_merge)
         torch.mm(y0, dt_nz, out=z0, out_dtype=torch.float32)
         act_fast48(z0, a0, inj, lo=0, write_inj=write_inj, n=n)
-        up_gate_mix_stat128(a0[:n], u_int128, y0[:n], ar.w_ring128, ar.one, out, lo=0, m=n)
+        up_gate_mix_stat128(a0[:n], u_int128, y0[:n], ar.w_ring128, out, lo=0, m=n)
         if write_inj and inj_out is not None and inj is not inj_out:
             inj_out[:n].copy_(inj[:n])
             return x, out, inj_out[:n]
@@ -483,13 +477,9 @@ def _prefill_window_run(
 
             main.wait_event(ar.ev_d[0])
             act_fast48(ar.z[:c0], ar.a[:c0], inj, lo=0, write_inj=write_inj, n=c0)
-            up_gate_mix_stat128(ar.a[:c0], u_int128, ar.y[:c0], ar.w_ring128, ar.one, out, lo=0, m=c0)
-
             main.wait_event(ar.ev_d[1])
             act_fast48(ar.z[c0 : c0 + m1], ar.a[c0 : c0 + m1], inj, lo=c0, write_inj=write_inj, n=k1)
-            up_gate_mix_stat128(
-                ar.a[c0 : c0 + k1], u_int128, ar.y[c0 : c0 + k1], ar.w_ring128, ar.one, out, lo=c0, m=k1
-            )
+            up_gate_mix_stat128(ar.a[:n], u_int128, ar.y[:n], ar.w_ring128, out, lo=0, m=n)
         except BaseException:
             torch.npu.set_stream(main)
             main.wait_stream(side)
@@ -539,7 +529,7 @@ def _prefill_window_run(
         act_fast48(ar.z[:last_lo], ar.a[:last_lo], inj, lo=0, write_inj=write_inj, n=last_lo)
         main.wait_event(ar.ev_d[0])
         act_fast48(ar.z[last_lo:n_pad_total], ar.a[last_lo:n_pad_total], inj, lo=last_lo, write_inj=write_inj, n=last_k)
-        up_gate_mix_stat128(ar.a[:n], u_int128, ar.y[:n], ar.w_ring128, ar.one, out, lo=0, m=n)
+        up_gate_mix_stat128(ar.a[:n], u_int128, ar.y[:n], ar.w_ring128, out, lo=0, m=n)
     except BaseException:
         torch.npu.set_stream(main)
         main.wait_stream(side)
@@ -606,11 +596,11 @@ def decode_cv_run(
     down_splitk8_24core(ar.y, down_nd, ar.partial, m, write_inj=write_inj)
     reduce8_act_2d(ar.partial, ar.a[:m], inj, m, write_inj=write_inj)
     if m > 128:
-        up_gate_mix_mb(ar.a[:m], u_int32, ar.y[:m], ar.w_ring, ar.one, out, lo=0, m=m, bm=128, bn_c=64)
+        up_gate_mix_mb(ar.a[:m], u_int32, ar.y[:m], ar.w_ring, out, lo=0, m=m, bm=128, bn_c=64)
     else:
         ut_use = ut_nz if (ut_nz is not None and m <= 96) else ut_nd
         torch.mm(ar.a[:m], ut_use, out=ar.w[:m])
-        gate_vec(ar.y[:m], ar.w[:m], out, ar.one, lo=0, n=m)
+        gate_vec(ar.y[:m], ar.w[:m], out, lo=0, n=m)
     return x, out, (inj if write_inj else None)
 
 

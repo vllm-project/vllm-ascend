@@ -239,7 +239,7 @@ def _reduce8_act_2d_kernel(P, A, INJ, M, B: tl.constexpr, G: tl.constexpr, WRITE
         for k in tl.static_range(8):
             v = v + tl.load(P + (k * 256 + src_row) * 288 + col)
         x = tl.where(valid, v.to(tl.bfloat16).to(tl.float32) * 0.25, 0.0)
-        tl.store(A + row * 256 + col, x / (1.0 + tl.exp(-x)), valid)
+        tl.store(A + row * 256 + col, x * tl.sigmoid(x), valid)
         if WRITE_INJ and (pid % G == 0):
             j = tl.arange(0, 4)[None, :]
             g = tl.full((B, 4), 0.0, tl.float32)
@@ -251,8 +251,8 @@ def _reduce8_act_2d_kernel(P, A, INJ, M, B: tl.constexpr, G: tl.constexpr, WRITE
         v = tl.full((B, 256 // G), 0.0, tl.float32)
         for k in tl.static_range(8):
             v = v + tl.load(P + (k * 256 + row) * 288 + col)
-        x = tl.where(row < M, v.to(tl.bfloat16).to(tl.float32) * 0.25, 0.0)
-        tl.store(A + row * 256 + col, x / (1.0 + tl.exp(-x)))
+        x = v.to(tl.bfloat16).to(tl.float32) * 0.25
+        tl.store(A + row * 256 + col, x * tl.sigmoid(x))
         if WRITE_INJ and (pid % G == 0):
             j = tl.arange(0, 4)[None, :]
             g = tl.full((B, 4), 0.0, tl.float32)
@@ -279,24 +279,21 @@ def reduce8_act_2d(partial, a, inj, m: int, write_inj: bool = True):
 
 
 @triton.jit(do_not_specialize=["N", "LO"], do_not_specialize_on_alignment=["N", "LO"])
-def _gatefast_kernel(Y, W, OUT, ONE, N, LO):
-    one = tl.load(ONE)
+def _gatefast_kernel(Y, W, OUT, N, LO):
     pid = tl.program_id(0)
     for r in range(pid, N, 48):
         offsets = r * 8192 + tl.arange(0, 8192)
         v = tl.load(Y + offsets).to(tl.float32)
-        h_raw = tl.load(W + offsets).to(tl.float32)
-        h = tl.where(r < N, h_raw, 0.0)
-        t = v * (one / (1.0 + tl.exp(-h)))
+        h = tl.load(W + offsets).to(tl.float32)
+        t = v * tl.sigmoid(h)
         acc = ce.extract_slice(t, [0], [2048], [1])
         for c in tl.static_range(1, 4):
             acc = acc + ce.extract_slice(t, [c * 2048], [2048], [1])
-        tl.store(OUT + (LO.to(tl.int64) + r) * 2048 + tl.arange(0, 2048), (acc + (one - 1.0)) * 0.25)
+        tl.store(OUT + (LO.to(tl.int64) + r) * 2048 + tl.arange(0, 2048), (acc * 0.25).to(tl.bfloat16))
 
 
 @triton.jit(do_not_specialize=["N", "LO"], do_not_specialize_on_alignment=["N", "LO"])
-def _gate_small_kernel(Y, W, OUT, ONE, N, LO, B: tl.constexpr, PERSIST: tl.constexpr):
-    one = tl.load(ONE)
+def _gate_small_kernel(Y, W, OUT, N, LO, B: tl.constexpr, PERSIST: tl.constexpr):
     pid = tl.program_id(0)
     per_row: tl.constexpr = 2048 // B
     if PERSIST:
@@ -307,9 +304,9 @@ def _gate_small_kernel(Y, W, OUT, ONE, N, LO, B: tl.constexpr, PERSIST: tl.const
             for c in tl.static_range(4):
                 off = row * 8192 + c * 2048 + col
                 v = tl.load(Y + off).to(tl.float32)
-                h = tl.where(row < N, tl.load(W + off).to(tl.float32), 0.0)
-                acc = acc + v * (one / (1.0 + tl.exp(-h)))
-            tl.store(OUT + (LO.to(tl.int64) + row) * 2048 + col, (acc + (one - 1.0)) * 0.25)
+                h = tl.load(W + off).to(tl.float32)
+                acc = acc + v * tl.sigmoid(h)
+            tl.store(OUT + (LO.to(tl.int64) + row) * 2048 + col, (acc * 0.25).to(tl.bfloat16))
     else:
         row = pid // per_row
         col = (pid % per_row) * B + tl.arange(0, B)
@@ -317,28 +314,27 @@ def _gate_small_kernel(Y, W, OUT, ONE, N, LO, B: tl.constexpr, PERSIST: tl.const
         for c in tl.static_range(4):
             off = row * 8192 + c * 2048 + col
             v = tl.load(Y + off).to(tl.float32)
-            h = tl.where(row < N, tl.load(W + off).to(tl.float32), 0.0)
-            acc = acc + v * (one / (1.0 + tl.exp(-h)))
-        tl.store(OUT + (LO.to(tl.int64) + row) * 2048 + col, (acc + (one - 1.0)) * 0.25)
+            h = tl.load(W + off).to(tl.float32)
+            acc = acc + v * tl.sigmoid(h)
+        tl.store(OUT + (LO.to(tl.int64) + row) * 2048 + col, (acc * 0.25).to(tl.bfloat16))
 
 
-def gate_vec(y, w, out, one, lo: int = 0, n: int | None = None):
+def gate_vec(y, w, out, lo: int = 0, n: int | None = None):
     n = len(y) if n is None else n
     if n >= 72:
-        _gatefast_kernel[(48,)](y, w, out, one, n, lo)
+        _gatefast_kernel[(48,)](y, w, out, n, lo)
     elif n <= 12:
-        _gate_small_kernel[(n * 4,)](y, w, out, one, n, lo, 512, False)
+        _gate_small_kernel[(n * 4,)](y, w, out, n, lo, 512, False)
     elif n <= 24:
-        _gate_small_kernel[(n * 2,)](y, w, out, one, n, lo, 1024, False)
+        _gate_small_kernel[(n * 2,)](y, w, out, n, lo, 1024, False)
     else:
-        _gate_small_kernel[(48,)](y, w, out, one, n, lo, 1024, True)
+        _gate_small_kernel[(48,)](y, w, out, n, lo, 1024, True)
 
 
 @triton.jit
 def _vec_up_gate_mb_stage(
     Y,
     W_RING,
-    ONE,
     OUT,
     M,
     LO,
@@ -352,7 +348,6 @@ def _vec_up_gate_mb_stage(
     half: tl.constexpr = BM // 2
     num_cb: tl.constexpr = 2048 // BN_C
     w_stride: tl.constexpr = 4 * BN_C
-    one = tl.load(ONE)
     r_local = sid * half + tl.arange(0, half)[:, None]
     col_local = tl.arange(0, BN_C)[None, :]
     w_cols = tl.arange(0, w_stride)[None, :]
@@ -373,22 +368,22 @@ def _vec_up_gate_mb_stage(
         sync_block_set("vector", "cube", 5, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
 
         w0_s = tl.where(rmask, extract_slice(w_all, [0, 0], [half, BN_C], [1, 1]).to(tl.float32), 0.0)
-        acc = y0.to(tl.float32) * (one / (1.0 + tl.exp(-w0_s)))
+        acc = y0.to(tl.float32) * tl.sigmoid(w0_s)
 
         w1_s = tl.where(rmask, extract_slice(w_all, [0, BN_C], [half, BN_C], [1, 1]).to(tl.float32), 0.0)
-        acc = acc + y1.to(tl.float32) * (one / (1.0 + tl.exp(-w1_s)))
+        acc = acc + y1.to(tl.float32) * tl.sigmoid(w1_s)
 
         y2 = tl.load(Y + r64 * 8192 + 4096 + base_col, mask=rmask, other=0.0)
         w2_s = tl.where(rmask, extract_slice(w_all, [0, 2 * BN_C], [half, BN_C], [1, 1]).to(tl.float32), 0.0)
-        acc = acc + y2.to(tl.float32) * (one / (1.0 + tl.exp(-w2_s)))
+        acc = acc + y2.to(tl.float32) * tl.sigmoid(w2_s)
 
         y3 = tl.load(Y + r64 * 8192 + 6144 + base_col, mask=rmask, other=0.0)
         w3_s = tl.where(rmask, extract_slice(w_all, [0, 3 * BN_C], [half, BN_C], [1, 1]).to(tl.float32), 0.0)
-        acc = acc + y3.to(tl.float32) * (one / (1.0 + tl.exp(-w3_s)))
+        acc = acc + y3.to(tl.float32) * tl.sigmoid(w3_s)
 
         tl.store(
-            OUT + (LO.to(tl.int64) + r) * 2048 + base_col,
-            ((acc + (one - 1.0)) * 0.25).to(tl.bfloat16),
+            OUT + (LO.to(tl.int64) + r64) * 2048 + base_col,
+            (acc * 0.25).to(tl.bfloat16),
             mask=rmask,
         )
 
@@ -397,7 +392,6 @@ def _vec_up_gate_mb_stage(
 def _vec_stat21_2ch_stage(
     Y,
     W_RING,
-    ONE,
     OUT,
     M,
     LO,
@@ -415,7 +409,6 @@ def _vec_stat21_2ch_stage(
     total_strips: tl.constexpr = STRIPS * num_cb
     w_stride: tl.constexpr = 4 * BN_C
 
-    one = tl.load(ONE)
     r_local = sid * half + tl.arange(0, half)[:, None]
     col_local = tl.arange(0, BN_C)[None, :]
     w_cols = tl.arange(0, w_stride)[None, :]
@@ -429,7 +422,7 @@ def _vec_stat21_2ch_stage(
         mb_fast_end = tl.minimum(mb_end, full_mb)
         base_col = cb * BN_C + col_local
 
-        # Unmasked 2D DMA + <=96 KiB 2-channel staged preload (mb < full_mb guarantees all r64 < M).
+        # Unmasked 2D DMA + <=96 KiB 2-channel staged preload + native hardware vrec (mb < full_mb -> r64 < M).
         for mb in range(mb_beg, mb_fast_end):
             r64 = (mb * BM + r_local).to(tl.int64)
             y0 = tl.load(Y + r64 * 8192 + base_col)
@@ -443,21 +436,18 @@ def _vec_stat21_2ch_stage(
             sync_block_set("vector", "cube", 5, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
 
             w0 = extract_slice(w_all, [0, 0], [half, BN_C], [1, 1]).to(tl.float32)
-            acc = y0.to(tl.float32) * (one / (1.0 + tl.exp(-w0)))
             w1 = extract_slice(w_all, [0, BN_C], [half, BN_C], [1, 1]).to(tl.float32)
-            acc = acc + y1.to(tl.float32) * (one / (1.0 + tl.exp(-w1)))
+            acc = y0.to(tl.float32) * tl.sigmoid(w0) + y1.to(tl.float32) * tl.sigmoid(w1)
 
             y2 = tl.load(Y + r64 * 8192 + 4096 + base_col)
-            w2 = extract_slice(w_all, [0, 2 * BN_C], [half, BN_C], [1, 1]).to(tl.float32)
-            acc = acc + y2.to(tl.float32) * (one / (1.0 + tl.exp(-w2)))
-
             y3 = tl.load(Y + r64 * 8192 + 6144 + base_col)
+            w2 = extract_slice(w_all, [0, 2 * BN_C], [half, BN_C], [1, 1]).to(tl.float32)
             w3 = extract_slice(w_all, [0, 3 * BN_C], [half, BN_C], [1, 1]).to(tl.float32)
-            acc = acc + y3.to(tl.float32) * (one / (1.0 + tl.exp(-w3)))
+            acc = acc + y2.to(tl.float32) * tl.sigmoid(w2) + y3.to(tl.float32) * tl.sigmoid(w3)
 
             tl.store(
                 OUT + (LO.to(tl.int64) + r64) * 2048 + base_col,
-                ((acc + (one - 1.0)) * 0.25).to(tl.bfloat16),
+                (acc * 0.25).to(tl.bfloat16),
             )
 
         # Masked tail path (NaN-safe for any M % BM != 0).
@@ -476,20 +466,17 @@ def _vec_stat21_2ch_stage(
             sync_block_set("vector", "cube", 5, PIPE.PIPE_MTE2, PIPE.PIPE_FIX)
 
             w0 = tl.where(rmask, extract_slice(w_all, [0, 0], [half, BN_C], [1, 1]).to(tl.float32), 0.0)
-            acc = y0.to(tl.float32) * (one / (1.0 + tl.exp(-w0)))
             w1 = tl.where(rmask, extract_slice(w_all, [0, BN_C], [half, BN_C], [1, 1]).to(tl.float32), 0.0)
-            acc = acc + y1.to(tl.float32) * (one / (1.0 + tl.exp(-w1)))
+            acc = y0.to(tl.float32) * tl.sigmoid(w0) + y1.to(tl.float32) * tl.sigmoid(w1)
 
             y2 = tl.load(Y + r64 * 8192 + 4096 + base_col, mask=rmask, other=0.0)
-            w2 = tl.where(rmask, extract_slice(w_all, [0, 2 * BN_C], [half, BN_C], [1, 1]).to(tl.float32), 0.0)
-            acc = acc + y2.to(tl.float32) * (one / (1.0 + tl.exp(-w2)))
-
             y3 = tl.load(Y + r64 * 8192 + 6144 + base_col, mask=rmask, other=0.0)
+            w2 = tl.where(rmask, extract_slice(w_all, [0, 2 * BN_C], [half, BN_C], [1, 1]).to(tl.float32), 0.0)
             w3 = tl.where(rmask, extract_slice(w_all, [0, 3 * BN_C], [half, BN_C], [1, 1]).to(tl.float32), 0.0)
-            acc = acc + y3.to(tl.float32) * (one / (1.0 + tl.exp(-w3)))
+            acc = acc + y2.to(tl.float32) * tl.sigmoid(w2) + y3.to(tl.float32) * tl.sigmoid(w3)
 
             tl.store(
                 OUT + (LO.to(tl.int64) + r64) * 2048 + base_col,
-                ((acc + (one - 1.0)) * 0.25).to(tl.bfloat16),
+                (acc * 0.25).to(tl.bfloat16),
                 mask=rmask,
             )
