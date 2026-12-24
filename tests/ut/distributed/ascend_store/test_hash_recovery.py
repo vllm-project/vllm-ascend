@@ -520,6 +520,19 @@ def test_aligned_boundary_put_uses_exact_state_without_positional_mamba_save(par
     assert coord.store_mask(16, 16)[1] == [not partial_hits]
 
 
+def _boundary_sender(requires_exists=False, exists=()):
+    send = object.__new__(KVCacheStoreSendingThread)
+    send.token_database = SimpleNamespace(
+        hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-", unowned_pp_group_ids=frozenset()
+    )
+    send.m_store = SimpleNamespace(
+        requires_exists_before_put=requires_exists, exists=Mock(return_value=exists), put=Mock(return_value=True)
+    )
+    send._get_block_size = Mock(return_value=16)
+    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
+    return send
+
+
 @pytest.mark.parametrize(
     "requires_exists, exists, expected_keys",
     [
@@ -529,15 +542,7 @@ def test_aligned_boundary_put_uses_exact_state_without_positional_mamba_save(par
     ],
 )
 def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exists, exists, expected_keys):
-    send = object.__new__(KVCacheStoreSendingThread)
-    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
-    send.m_store = SimpleNamespace(
-        requires_exists_before_put=requires_exists,
-        exists=Mock(return_value=exists),
-        put=Mock(return_value=True),
-    )
-    send._get_block_size = Mock(return_value=16)
-    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
+    send = _boundary_sender(requires_exists, exists)
     req = metadata.ReqMeta(
         "boundary",
         block_hashes=[BlockHash(bytes([1]) * 8), BlockHash(bytes([2]) * 8)],
@@ -558,11 +563,7 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
 
 
 def test_boundary_put_keeps_session_affinity():
-    send = object.__new__(KVCacheStoreSendingThread)
-    send.token_database = SimpleNamespace(hash_block_size=4, _get_key_prefix=lambda group: f"g{group}-")
-    send.m_store = SimpleNamespace(requires_exists_before_put=False, put=Mock(return_value=True))
-    send._get_block_size = Mock(return_value=16)
-    send._prepare_value = Mock(side_effect=lambda *args, block_id, **kwargs: ([block_id * 100], [16], block_id))
+    send = _boundary_sender()
     req = metadata.ReqMeta(
         "turn-2",
         session_id="conversation-A",
@@ -572,3 +573,20 @@ def test_boundary_put_keeps_session_affinity():
     assert send._store_boundary_puts(req) is True
     _, _, _, session_ids = send.m_store.put.call_args.args
     assert session_ids == ["conversation-A", "conversation-A"]
+
+
+@pytest.mark.parametrize("unowned", [frozenset(), frozenset({0}), frozenset({1})])
+def test_boundary_put_missing_buffers(unowned):
+    send = _boundary_sender()
+    send.token_database.unowned_pp_group_ids = unowned
+    send._prepare_value = Mock(return_value=([], [], 0))
+    req = metadata.ReqMeta(
+        "boundary", block_hashes=[BlockHash(b"12345678")], boundary_puts=[metadata.BoundaryPut(1, 2, 4)]
+    )
+    if 1 in unowned:
+        assert send._store_boundary_puts(req)
+        send._prepare_value.assert_not_called()
+        send.m_store.put.assert_not_called()
+    else:
+        with pytest.raises(ValueError, match="no transferable buffers"):
+            send._store_boundary_puts(req)

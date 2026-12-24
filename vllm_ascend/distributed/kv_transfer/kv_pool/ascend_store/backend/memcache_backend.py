@@ -31,9 +31,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     MemoryLocation,
     buffer_arrays,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
-    get_sharded_mamba_group_ids,
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     infer_group_block_sizes,
+    infer_sharded_mamba_group_ids,
+    native_pp_group_owners,
 )
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
@@ -319,23 +320,28 @@ class MemcacheBackend(Backend):
         pp_size = parallel.pipeline_parallel_size
         pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
         dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
-        pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
-
+        owners = {}
+        global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ())
+        if pp_size > 1 and global_groups:
+            owners = native_pp_group_owners(kv_cache_config)
+            if any(not owners.get(i) for i in range(len(global_groups))):
+                raise ValueError("Missing PP ownership for a layerwise cache group")
+            if all(len(stages) == pp_size for stages in owners.values()):
+                owners = {}  # Use the default of querying every stage.
         # With TP1 and PCP=DCP, distinct KV owners all have head rank zero.
         # Their GVA payloads start at offset zero: use separate objects instead
         # of the shared-region layout used by standalone TP+DCP. Recurrent
         # states already have separate PCP head-shard keys, not DCP token shards.
         separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
-        groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
-        raw_block_sizes = infer_group_block_sizes(1, groups)
-        corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
-            size * dcp_size for size in raw_block_sizes
-        ]
-        namespace = (
-            _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
-            if separate_dcp_shards or corrected_state_spans
-            else ""
-        )
+        groups = global_groups if owners else getattr(kv_cache_config, "kv_cache_groups", None)
+        pcp_sharded_group_ids = infer_sharded_mamba_group_ids(groups)
+        spans = infer_group_block_sizes(1, groups, dcp_size=dcp_size)
+        if owners and list(grouped_block_size) != spans:
+            raise ValueError("Layerwise group spans differ from the PP cache plan")
+        if owners or separate_dcp_shards or spans != [size * dcp_size for size in infer_group_block_sizes(1, groups)]:
+            namespace = _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
+        else:
+            namespace = ""
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
@@ -349,6 +355,7 @@ class MemcacheBackend(Backend):
             dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
             # Old objects may contain overwritten shards; never reuse them.
             namespace=namespace,
+            owner_stages=owners,
         )
 
     def __init__(

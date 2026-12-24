@@ -273,18 +273,30 @@ def infer_group_block_sizes(
     return [resolve_dcp_kv_block_size(group, dcp_size) for group in kv_cache_groups]
 
 
-def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig | None) -> set[int]:
+def native_pp_group_owners(config: KVCacheConfig) -> dict[int, tuple[int, ...]]:
+    """Collect the PP ranks owning each global group from Core's stage projections."""
+    owners: dict[int, list[int]] = {}
+    for rank, stage in enumerate(config.pipeline_stages):
+        for group_id, group in enumerate(config.stage_groups(stage.layers)):
+            if group.layer_names:
+                owners.setdefault(group_id, []).append(rank)
+    return {i: tuple(ranks) for i, ranks in owners.items()}
+
+
+def infer_sharded_mamba_group_ids(groups: Sequence[KVCacheGroup] | None) -> set[int]:
     """Return IDs of Mamba cache groups whose states are not TP-replicated."""
-    if kv_cache_config is None:
-        return set()
     return {
-        group_id
-        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        i
+        for i, group in enumerate(groups or ())
         if any(
             isinstance(spec, MambaSpec) and not spec.tp_replicated
             for spec in (group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values())
         )
     }
+
+
+def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig | None) -> set[int]:
+    return infer_sharded_mamba_group_ids(kv_cache_config.kv_cache_groups if kv_cache_config is not None else None)
 
 
 def infer_cacheable_group_ids(kv_cache_groups: Sequence[KVCacheGroup] | None) -> list[int]:

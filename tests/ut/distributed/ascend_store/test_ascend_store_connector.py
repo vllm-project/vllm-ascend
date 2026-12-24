@@ -144,6 +144,40 @@ class TestAscendStoreKVEvents(unittest.TestCase):
         self.assertEqual(ev.pop_common_events(), [partial])
         self.assertEqual(set(ev.get_all_events()), {replicated})
 
+    def test_pp_events_wait_only_for_group_owners(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        # PP0 holds neither the sharded state nor the partial attention group.
+        # Its empty batch can still be the first batch in the aggregator.
+        worker = KVPoolWorker.__new__(KVPoolWorker)
+        worker.pp_size = 3
+        worker._group_pp_ranks = {0: (0, 1, 2), 1: (1,), 2: (1, 2)}
+        worker.num_kv_cache_groups = 3
+        worker.tp_size = worker.put_step = 2
+        worker.pcp_size = 2
+        worker.dcp_size = 1
+        worker.use_kvpp = False
+        worker.sharded_mamba_group_ids = {1}
+        worker.group_uses_align_state = [False, True, False]
+        worker.kv_send_thread = MagicMock()
+        worker.kv_send_thread.get_kv_events.return_value = []
+        worker._init_kv_events(
+            types.SimpleNamespace(kv_events_config=types.SimpleNamespace(enable_kv_cache_events=True))
+        )
+        connector = types.SimpleNamespace(connector_worker=worker)
+        events = AscendStoreConnector.get_kv_connector_kv_cache_events(connector)
+        events.increment_workers(11)
+
+        full, state, partial = [_cpu_event(b"same", i) for i in range(3)]
+        unknown = _cpu_event(b"unknown", None)
+        events.add_events([full, full, state, state, state, partial, unknown])
+        self.assertEqual(events.pop_common_events(), [])
+        events.add_events([state, partial])
+        self.assertEqual(set(events.pop_common_events()), {state, partial})
+        events.add_events([full])
+        self.assertEqual(events.pop_common_events(), [full])
+        self.assertEqual(events.get_all_events(), [unknown])
+
     def test_group_replication_factors(self):
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
 
@@ -166,7 +200,7 @@ class TestAscendStoreKVEvents(unittest.TestCase):
         # across the tp*pcp/dcp replica groups, so the factor is the group
         # count and the quorum closes when the duty group has reported.
         worker.dcp_size = 2
-        worker.sharded_mamba_group_ids = set()
+        self.assertEqual(factor(worker, 2), 1)
         worker.group_uses_align_state = [False]
         self.assertEqual(factor(worker, 0), 2)
 
@@ -923,6 +957,7 @@ class TestAscendStoreConnector(unittest.TestCase):
 
         worker.kv_send_thread = object()
         worker.group_tp_replication_factors = (2,)
+        worker.group_event_worker_counts = {}
         worker.get_kv_events.return_value = []
         empty = connector.get_kv_connector_kv_cache_events()
         self.assertIsInstance(empty, AscendStoreKVEvents)

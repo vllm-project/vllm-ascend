@@ -43,6 +43,10 @@ class _NativeKVCacheGroup:
     dcp_sharded: bool
 
     @property
+    def layer_names(self):
+        return list(self.kv_cache_specs)
+
+    @property
     def distinct_specs(self) -> tuple[object, ...]:
         return tuple(self.kv_cache_specs.values())
 
@@ -89,7 +93,10 @@ def _load_production():
         code = "from __future__ import annotations\n" + ast.unparse(ast.Module(body=nodes, type_ignores=[]))
         exec(compile(code, str(_STORE / path), "exec"), namespace)
 
-    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
+    load(
+        "cache_config.py",
+        {"native_pp_group_owners", "infer_sharded_mamba_group_ids", "infer_group_block_sizes"},
+    )
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
     constants: list[ast.stmt] = [
@@ -99,7 +106,13 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
-    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
+    load(
+        "backend/layerwise_keys.py",
+        {
+            "LayerwiseKeyBuilder",
+            "layerwise_cp_layout_digest",
+        },
+    )
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
@@ -181,6 +194,60 @@ class TestMemcachePCPDCP(unittest.TestCase):
             use_hybrid=mamba,
             grouped_block_size=self.production["infer_group_block_sizes"](16, specs, dcp_size=dcp),
         )
+
+    def _bind_pp(self, config, stages, local_groups=None):
+        groups = self.groups()
+        layout = SimpleNamespace(
+            kv_cache_groups=groups if local_groups is None else local_groups,
+            global_kv_cache_groups=tuple(groups),
+            pipeline_stages=[SimpleNamespace(layers=g) for g in stages],
+            stage_groups=lambda layers: layers,
+        )
+        return self.production["MemcacheBackend"].bind_layerwise_keys(
+            vllm_config=config, kv_cache_config=layout, model_name="model", use_hybrid=True, grouped_block_size=[32, 32]
+        )
+
+    def test_native_pp_keys_match_for_projected_workers(self):
+        scheduler = self.config(pp=2, pcp=2, dcp=2)
+        scheduler.cache_config.mamba_block_size = 143360
+        worker = self.config(pp=2, pcp=2, dcp=2)
+        worker.cache_config.block_size = 128
+        worker.cache_config.mamba_block_size = 32
+        groups = self.groups()
+        stages = [self.groups(), self.groups()]
+        stages[0][1] = _NativeKVCacheGroup(kv_cache_specs={}, block_size=32, dcp_sharded=False)
+
+        reader = self._bind_pp(scheduler, stages)
+        writers = [self._bind_pp(worker, stages, stage) for stage in stages]
+        self.assertEqual(reader.owner_stages, {0: (0, 1), 1: (1,)})
+        layout = SimpleNamespace(kv_cache_groups=groups, global_kv_cache_groups=groups)
+        self.assertEqual(reader.namespace, self.production["_cp_layout_namespace"](scheduler, layout, [32, 32]))
+        for group, owners in enumerate(((0, 1), (1,))):
+            expected = {
+                writers[stage].make_full_key(group, "hash", 0, stage, rank, rank)
+                for stage in owners
+                for rank in range(2)
+            }
+            self.assertEqual(len(expected), len(owners) * 2)
+            for keys in [reader, *writers]:
+                self.assertEqual(set(keys.make_hit_check_keys(group, "hash", 1)), expected)
+        self.assertTrue(all("@pcp_rank:" in key for key in reader.make_hit_check_keys(1, "hash", 1)))
+        stages.reverse()
+        moved = self._bind_pp(scheduler, stages)
+        self.assertEqual(moved.owner_stages[1], (0,))
+        self.assertEqual(moved.namespace, reader.namespace)
+        self.assertEqual(
+            moved.make_hit_check_keys(1, "hash", 1),
+            [moved.make_full_key(1, "hash", 0, 0, rank, rank) for rank in range(2)],
+        )
+        stages[1] = self.groups()
+        uniform = self._bind_pp(scheduler, stages)
+        self.assertEqual(uniform.owner_stages, {})
+        self.assertEqual(uniform.namespace, self._bind_pp(worker, stages, stages[0]).namespace)
+
+    def test_native_pp_rejects_group_without_any_owner(self):
+        with self.assertRaisesRegex(ValueError, "Missing PP ownership"):
+            self._bind_pp(self.config(pp=2, pcp=2, dcp=2), [self.groups(mamba=False) for _ in range(2)])
 
     def test_all_eight_shards_survive_real_byte_round_trip(self):
         keys = self.bind(mamba=False)

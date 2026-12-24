@@ -355,14 +355,11 @@ def make_worker(
         config.kv_events_config = MagicMock(enable_kv_cache_events=True)
 
     kv_cache_config = make_resolved_cache_config(config, kv_cache_config)
-    if config.parallel_config.pipeline_parallel_size > 1 and not use_layerwise:
-        # The default fixture gives every PP rank the same groups.
-        def gather_groups(gathered, local_groups, *, group):
-            assert group is pp_group.cpu_group
-            gathered[:] = [local_groups] * len(gathered)
-
-        with patch.object(torch.distributed, "all_gather_object", side_effect=gather_groups):
-            return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
+    if config.parallel_config.pipeline_parallel_size > 1 and not use_layerwise and not kv_cache_config.pipeline_stages:
+        kv_cache_config.pipeline_stages = [
+            SimpleNamespace(layers=kv_cache_config.kv_cache_groups)
+        ] * config.parallel_config.pipeline_parallel_size
+        kv_cache_config.stage_groups = lambda layers: layers
     return create_kv_pool_worker(config, use_layerwise=use_layerwise, kv_cache_config=kv_cache_config)
 
 
@@ -1534,6 +1531,33 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
 
 
 class TestKVPPPoolWorker(unittest.TestCase):
+    def test_layerwise_worker_uses_scheduler_stage_owners(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
+
+        # Group 0 belongs to PP1. Group 1 defaults to both stages.
+        keys = LayerwiseKeyBuilder(lambda g, h, rank, pp: f"{g}@{h}@{rank}@{pp}", pp_size=2, owner_stages={0: (1,)})
+        spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
+        groups = [KVCacheGroupSpec([f"model.layers.{i}.attn"], spec) for i in range(2)]
+        written = []
+        with patch.object(MemcacheBackend, "bind_layerwise_keys", return_value=keys):
+            for stage in range(2):
+                worker = make_worker(
+                    self,
+                    pp_size=2,
+                    pp_rank=stage,
+                    use_layerwise=True,
+                    extra_config={"backend": "memcache"},
+                    kv_cache_config=SimpleNamespace(kv_cache_groups=groups, num_blocks=4),
+                )
+                self.addCleanup(worker.shutdown)
+                written.extend(worker._make_layerwise_full_key(i, "hash") for i in worker.cacheable_group_ids)
+            with patch.object(MemcacheBackend, "create_scheduler_client", return_value=worker.m_store):
+                scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
+            lookup = [key for i in range(2) for key in scheduler._make_layerwise_hit_check_keys(i, "hash")]
+        self.assertCountEqual(written, lookup)
+        self.assertEqual(len(written), 3)
+
     @patch.dict("os.environ", {"VLLM_PP_LAYER_PARTITION": "42,36"})
     def test_memcache_layerwise_prefix_hits_after_every_kvpp_owner_publishes(self):
         published: set[str] = set()
@@ -1755,40 +1779,46 @@ class TestKVPPPoolWorker(unittest.TestCase):
             self.assertTrue(all(f"@head_or_tp_rank:{shard % 4}@" in key for key in shard_keys))
 
     def test_lookup_uses_projected_group_pp_owners(self):
-        worker = make_worker(self, pp_size=4, pp_partition=[1, 1, 1, 1])
-        worker.kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[
-                SimpleNamespace(layer_names=["group.0"]),
-                SimpleNamespace(layer_names=[]),
-                SimpleNamespace(layer_names=[]),
-            ]
+        class CompressedSpec(FullAttentionSpec):
+            compress_ratio = 4
+
+        spec = CompressedSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
+        attn = KVCacheGroupSpec(["model.layers.0.attn"], spec)
+        compressed = KVCacheGroupSpec(["model.layers.2.attn"], spec)
+        state = LegacyMambaSpec(block_size=16, shapes=((8,),), dtypes=(torch.float32,), mamba_cache_mode="align")
+        remote = KVCacheGroupSpec(["state"], state)
+        empty = KVCacheGroupSpec([], state)
+        empty_attn = KVCacheGroupSpec([], spec)
+        stages = [
+            [attn, empty, empty_attn],
+            [attn, empty, empty_attn],
+            [attn, remote, compressed],
+            [attn, empty, compressed],
+        ]
+        cache = SimpleNamespace(
+            kv_cache_groups=stages[0],
+            global_kv_cache_groups=(attn, remote, compressed),
+            pipeline_stages=[SimpleNamespace(layers=groups) for groups in stages],
+            stage_groups=lambda layers: layers,
+            num_blocks=4,
         )
-        worker.group_uses_align_state = [False, False, False]
+        with patch.object(torch.distributed, "all_gather_object", side_effect=AssertionError):
+            worker = make_worker(self, pp_size=4, pp_partition=[1, 1, 1, 1], kv_cache_config=cache)
 
-        cpu_group = object()
-
-        def gather(gathered, local_groups, *, group):
-            self.assertEqual(local_groups, (True, False, False))
-            self.assertIs(group, cpu_group)
-            gathered[:] = [
-                (True, False, False),
-                (True, False, False),
-                (True, True, True),
-                (True, False, True),
-            ]
-
-        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
-        with (
-            patch(f"{module}.get_pp_group", return_value=SimpleNamespace(cpu_group=cpu_group)),
-            patch.object(torch.distributed, "all_gather_object", side_effect=gather),
-        ):
-            worker._group_pp_ranks = worker._collect_group_pp_ranks()
-
-        key = "model@pp_rank:0@group:0@"
-        keys_by_group = [worker._expand_lookup_keys_by_rank([key], group_id) for group_id in range(3)]
+        self.assertEqual(worker.sharded_mamba_group_ids, {1})
+        self.assertEqual(worker.kv_cache_config.kv_cache_groups[1].layer_names, [])
+        self.assertEqual(worker._group_key_head_mode(1).name, "TP_PCP_IDX")
+        self.assertEqual(worker.kv_cache_group_families, ["c4", "default", "c4"])
+        keys_by_group = [
+            worker._expand_lookup_keys_by_rank([f"model@pp_rank:0@cache_family:{family}@"], group_id)
+            for group_id, family in enumerate(worker.kv_cache_group_families)
+        ]
         self.assertEqual([len(keys) for keys in keys_by_group], [4, 1, 2])
         self.assertIn("@pp_rank:2@", keys_by_group[1][0])
-        self.assertEqual({key.split("@pp_rank:")[1].split("@")[0] for key in keys_by_group[2]}, {"2", "3"})
+        worker.pcp_size = worker.dcp_size = 2
+        keys = worker._expand_lookup_keys_by_rank(["m@dcp:0@head_or_tp_rank:0@pp_rank:0@cache_family:default@x"], 1)
+        self.assertEqual(keys, [f"m@dcp:{r}@head_or_tp_rank:{r}@pp_rank:2@cache_family:default@x" for r in range(2)])
+        self.assertEqual(keys_by_group[2], ["model@pp_rank:2@cache_family:c4@", "model@pp_rank:3@cache_family:c4@"])
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.threading.Event")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.KVCacheStoreRecvingThread")

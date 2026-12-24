@@ -1,0 +1,7 @@
+pr: 27496
+entries:
+  - category: bugfix
+    text: >-
+      AscendStore can reuse cached prefixes when only some pipeline stages own
+      a hybrid cache group. Upgrade layerwise Memcache readers and writers
+      together for uneven pipeline layouts.

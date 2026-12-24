@@ -925,12 +925,17 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             index = boundary // self.token_database.hash_block_size - 1
             if index >= len(req_meta.block_hashes):
                 raise ValueError("Boundary state has no committed hash")
+            # The handoff uses global group IDs, including groups absent on this PP stage.
+            if group in self.token_database.unowned_pp_group_ids:
+                continue
             key = self.token_database._get_key_prefix(group) + block_hash_to_str(req_meta.block_hashes[index])
             page = self._get_block_size(group)
             addrs, sizes, _ = self._prepare_value(0, page, [], kv_cache_group_id=group, block_id=block)
             if not addrs or len(addrs) != len(sizes):
                 raise ValueError("Boundary state has no transferable buffers")
             boundary_values[key] = (addrs, sizes)
+        if not boundary_values:
+            return True
         keys = list(boundary_values)
         missing_indices = self._get_missing_indices(keys, req_id=req_meta.req_id)
         if missing_indices is None:
