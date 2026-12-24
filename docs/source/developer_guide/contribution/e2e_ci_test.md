@@ -5,13 +5,13 @@ comment command, without running the PR-selected test suite.
 
 ## When to use /ci e2e
 
-The `E2E` workflow ([`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml)) runs a PR-selected set of tests when a PR has the `ready-precise` or `main2main` label. `main2main` runs the full suite twice, once against the verified vLLM main commit and once against the matched vLLM release tag, which is expensive in CI resources and time. On release branches (`releases/v*`) the workflow tests only the matched vLLM release tag, because those branches are matched to a released upstream version.
+The `PR CI` workflow ([`pr_test.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/pr_test.yaml)) runs a PR-selected set of tests from a `/ci run` comment when the PR carries the `ready-precise` or `main2main` label (the label authorizes the suite; it does not trigger anything by itself). `main2main` runs the full suite twice, once against the verified vLLM main commit and once against the matched vLLM release tag, which is expensive in CI resources and time. On release branches (`releases/v*`) the workflow tests only the matched vLLM release tag, because those branches are matched to a released upstream version.
 
 That full-suite cost is why the per-test trigger exists: authorized users can
 trigger only the specific test files they care about by posting a `/ci e2e` comment
 on the PR. Use it while iterating on a fix or when you need one test re-run on
-real hardware; the label-driven gate still covers pre-merge validation (see
-[Submit a pull request](./pull_requests.md)).
+real hardware; the label-plus-`/ci run` gate still covers pre-merge validation
+(see [Submit a pull request](./pull_requests.md)).
 
 ## Triggering
 
@@ -23,6 +23,9 @@ Post a comment on the PR specifying which test paths to run:
 /ci e2e [test-path-1] [test-path-2] ...
 ```
 
+- The PR must carry one of the `ready-precise` or `main2main` labels
+  before `/ci e2e` can run; otherwise the bot rejects the request without
+  allocating NPU runners.
 - Each path must be a valid pytest path under `tests/e2e/pull_request/<subdir>/`;
   paths from other directories (for example `tests/e2e/nightly/`) are rejected.
 - Multiple paths can be listed in a single comment, separated by spaces.
@@ -48,9 +51,10 @@ gate on the latest commit.
 
 ### Who can trigger
 
-The PR author, or any user with Triage permission or above (`triage`, `write`,
-`maintain`, or `admin`) on the repository, can post the `/ci e2e` command. Anyone
-else gets a bot error reply and must ask someone authorized to post it.
+The PR author, or any user with triage permission or above (`triage`, `write`,
+`maintain`, or `admin`, plus custom repository roles that grant push) on the
+repository, can post the `/ci e2e` command. Anyone else gets a bot error reply
+and must ask someone authorized to post it.
 
 ## Test path layout
 

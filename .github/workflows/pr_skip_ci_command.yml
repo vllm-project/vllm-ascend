@@ -1,0 +1,266 @@
+#
+# Copyright (c) 2026 vLLM Ascend contributors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: Handle /ci skip Command
+
+# `/ci skip` grants the revert CI waiver; `/ci skip revoke` revokes it
+# (RFC #26486 phase 4). Runs directly on a bare CPU runner (no container)
+# and dispatches `ci-gate-evaluate` to `bot_ci_gate_status.yaml` so gate
+# status writes stay serialized per head SHA.
+on:
+  repository_dispatch:
+    types: [skip-ci-command, skip-ci-revoke-command]
+
+concurrency:
+  # Serialize grant/revoke evaluations per PR so an in-flight grant cannot
+  # overwrite a newer revoke's failure status.
+  group: skip-ci-pr-${{ github.event.client_payload.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash -el {0}
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  skip-ci:
+    name: Grant or revoke the revert CI waiver
+    runs-on: linux-cpu-2
+    timeout-minutes: 10
+    steps:
+      - name: Resolve command direction
+        id: cmd
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          if [ "$EVENT_ACTION" = "skip-ci-revoke-command" ]; then
+            {
+              echo "mode=revoke"
+              echo "word=/ci skip revoke"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "mode=grant"
+              echo "word=/ci skip"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check user authorization
+        id: auth
+        env:
+          GITHUB_TOKEN: ${{ secrets.PAT_TOKEN }}
+          ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
+          REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import sys
+          import urllib.request
+
+          repo = os.environ["REPO"]
+          actor = os.environ["ACTOR"]
+          token = os.environ["GITHUB_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/collaborators/{actor}/permission",
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+          except Exception as exc:
+              print(f"::error::Failed to query permission for {actor}: {exc}", file=sys.stderr)
+              print("authorized=false")
+              raise SystemExit(0)
+          # Maintainer means write access or above (see governance.md).
+          # role_name lists the standard roles; the legacy `permission`
+          # field also catches custom repository roles that grant push.
+          role = data.get("role_name") or ""
+          legacy = data.get("permission") or ""
+          if role in ("write", "maintain", "admin") or legacy in ("write", "admin"):
+              print(f"User {actor} authorized (role_name={role}, permission={legacy}).", file=sys.stderr)
+              print("authorized=true")
+          else:
+              print(
+                  f"::error::User {actor} does not have write+ permission (role={role}, permission={legacy}).",
+                  file=sys.stderr,
+              )
+              print("authorized=false")
+          PY
+
+      - name: Post unauthorized comment
+        if: steps.auth.outputs.authorized == 'false'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
+          body: |
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `${{ steps.cmd.outputs.word }}` permission denied
+            > Only users with **write** permission or above can use `${{ steps.cmd.outputs.word }}`.
+          reactions: confused
+
+      - name: Fail if unauthorized
+        if: steps.auth.outputs.authorized == 'false'
+        run: exit 1
+
+      - name: Checkout base branch CODEOWNERS
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.client_payload.pull_request.base.ref }}
+          persist-credentials: false
+          sparse-checkout: .github
+          fetch-depth: 1
+
+      - name: Checkout gate scripts from default branch
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts
+          fetch-depth: 1
+          path: gate-scripts
+
+      - name: Check waiver eligibility
+        id: eligible
+        if: steps.cmd.outputs.mode == 'grant'
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pull_request.number }}
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE/gate-scripts/.github/workflows/scripts"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import sys
+
+          sys.path.insert(0, os.environ["PYTHONPATH"])
+          import ci_gate_status as cgs
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          pr_number = int(os.environ["PR_NUMBER"])
+          pull = cgs.current_pull(repo, token, pr_number)
+          if pull is None or pull.get("state") != "open":
+              print("eligible=false")
+              print("reason=the pull request is not open")
+          else:
+              ok, why = cgs.verify_waiver(pull, f"https://api.github.com/repos/{repo}", token)
+              print(f"eligible={'true' if ok else 'false'}")
+              print(f"reason={why}")
+          PY
+
+      - name: Post ineligible comment
+        if: steps.eligible.outputs.eligible == 'false'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
+          body: |
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci skip` refused
+            > The waiver is not granted: ${{ steps.eligible.outputs.reason }} The `skip_ci` label only waives CI for eligible `[Revert]` PRs that do not touch protected `.github/` paths, and the label must be applied by a user with write access or higher. Regular CI applies: comment `/ci run` to test this commit.
+          reactions: confused
+
+      - name: Fail if waiver is ineligible
+        if: steps.eligible.outputs.eligible == 'false'
+        run: exit 1
+
+      - name: Remove skip_ci label on revoke
+        id: revoke
+        if: steps.cmd.outputs.mode == 'revoke'
+        env:
+          GITHUB_TOKEN: ${{ secrets.PAT_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pull_request.number }}
+        run: |
+          # GitHub DELETE /issues/{n}/labels/{name} returns 200 (removed) or 404 (not present).
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/issues/$PR_NUMBER/labels/skip_ci")
+          if [ "$CODE" != "200" ] && [ "$CODE" != "404" ]; then
+            echo "::error::Removing the skip_ci label failed (HTTP $CODE)."
+            exit 1
+          fi
+          if [ "$CODE" = "200" ]; then REMOVED=true; else REMOVED=false; fi
+          echo "removed=$REMOVED" >> "$GITHUB_OUTPUT"
+
+      - name: Request serialized ci-gate evaluation
+        id: eval
+        if: >-
+          ${{ steps.auth.outputs.authorized == 'true' &&
+              (steps.cmd.outputs.mode == 'revoke' || steps.eligible.outputs.eligible == 'true') }}
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pull_request.number }}
+          HEAD_SHA: ${{ github.event.client_payload.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.client_payload.pull_request.base.ref }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          PAYLOAD=$(python3 - <<'PY'
+          import json, os
+          print(json.dumps({
+              "event_type": "ci-gate-evaluate",
+              "client_payload": {
+                  "pr_number": int(os.environ["PR_NUMBER"]),
+                  "head_sha": os.environ["HEAD_SHA"],
+                  "base_ref": os.environ["BASE_REF"],
+                  "target_url": os.environ["TARGET_URL"],
+              },
+          }))
+          PY
+          )
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/dispatches" \
+            -d "$PAYLOAD")
+          [ "$CODE" = "204" ] || { echo "::error::Dispatching ci-gate-evaluate failed (HTTP $CODE)."; exit 1; }
+          echo "evaluated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Comment grant accepted on PR
+        if: steps.cmd.outputs.mode == 'grant' && steps.eval.outputs.evaluated == 'true'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
+          body: |
+            ***
+            > [!NOTE]
+            > **🤖 vLLM Ascend Bot** · `/ci skip` accepted
+            > The CI waiver for this eligible revert PR is granted: `ci-gate` status re-evaluation has been queued for commit `${{ github.event.client_payload.pull_request.head.sha }}`. Comment `/ci skip revoke` to revoke it; a failed `/ci nightly` still blocks.
+          reactions: rocket
+
+      - name: Comment revoke accepted on PR
+        if: steps.cmd.outputs.mode == 'revoke' && steps.eval.outputs.evaluated == 'true'
+        uses: peter-evans/create-or-update-comment@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
+          comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
+          body: |
+            ***
+            > [!NOTE]
+            > **🤖 vLLM Ascend Bot** · `/ci skip revoke` accepted
+            > The `skip_ci` waiver is revoked (label removed: ${{ steps.revoke.outputs.removed == 'true' && 'yes' || 'it was not on the PR' }}). `ci-gate` status re-evaluation has been queued; comment `/ci run` on the latest commit to run regular CI.
+          reactions: rocket

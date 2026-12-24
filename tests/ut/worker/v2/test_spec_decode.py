@@ -71,6 +71,7 @@ def test_eager_ngram_forwards_current_request_state(monkeypatch):
         "vllm.v1.worker.gpu.spec_decode.ngram.speculator",
         "NgramGPUSpeculator",
     )
+    assert not v2_spec_decode.can_reuse_speculator(config)
     result = init_speculator(config, device, req_states)
     assert result is speculator_cls.return_value
     speculator_cls.assert_called_once()
@@ -103,6 +104,7 @@ def test_draft_compilation_config_respects_enforce_eager(monkeypatch, enforce_ea
         cudagraph_capture_sizes=[6, 12, 24],
         max_cudagraph_capture_size=24,
     )
+    assert not v2_spec_decode.can_reuse_speculator(config)
     target_compilation = config.compilation_config
     speculator_cls = _mock_speculator_module(
         monkeypatch,
@@ -364,50 +366,19 @@ def test_init_speculator_main_rejects_none_speculator_class():
         init_speculator(config, torch.device("cpu"))
 
 
-def test_init_speculator_main_actual_native_config_xpress_rejected_vs_dflash(monkeypatch):
-    """Real XPressSpeculatorConfig (method='dflash') rejects XPress explicitly instead of generic DFlash."""
-    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-    from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
-
-    assert issubclass(XPressSpeculatorConfig, DFlashSpeculatorConfig)
-    assert XPressSpeculatorConfig.base_method == "dflash"
-
-    dflash_ctor = _mock_speculator_module(
-        monkeypatch,
-        "vllm_ascend.worker.v2.spec_decode.dflash.speculator",
-        "AscendDFlashSpeculator",
-    )
+def test_init_speculator_main_native_dflash_dispatch(monkeypatch):
+    spec = object.__new__(SpeculativeConfig)
+    spec.method = "dflash"
+    spec.custom_method = None
+    spec.enforce_eager = False
+    spec.draft_model_config = cast(Any, SimpleNamespace(speculator_config_class=None))
+    config = SimpleNamespace(speculative_config=spec)
     device = torch.device("cpu")
-
-    xpress_spec = object.__new__(SpeculativeConfig)
-    xpress_spec.method = "dflash"
-    xpress_spec.custom_method = None
-    xpress_spec.enforce_eager = False
-    xpress_spec.draft_model_config = cast(
-        Any,
-        SimpleNamespace(speculator_config_class="vllm.v1.worker.gpu.spec_decode.xpress.config.XPressSpeculatorConfig"),
+    ctor = _mock_speculator_module(
+        monkeypatch, "vllm_ascend.worker.v2.spec_decode.dflash.speculator", "AscendDFlashSpeculator"
     )
-    assert isinstance(xpress_spec.speculator_config, XPressSpeculatorConfig)
-    expected_xpress_cls = "vllm.v1.worker.gpu.spec_decode.xpress.speculator.XPressSpeculator"
-    assert xpress_spec.speculator_config.speculator_class == expected_xpress_cls
-
-    with pytest.raises(NotImplementedError) as exc_info:
-        init_speculator(SimpleNamespace(speculative_config=xpress_spec), device)
-
-    assert expected_xpress_cls in str(exc_info.value)
-    assert "dflash is not supported yet" not in str(exc_info.value)
-    dflash_ctor.assert_not_called()
-
-    dflash_spec = object.__new__(SpeculativeConfig)
-    dflash_spec.method = "dflash"
-    dflash_spec.custom_method = None
-    dflash_spec.enforce_eager = False
-    dflash_spec.draft_model_config = cast(Any, SimpleNamespace(speculator_config_class=None))
-    assert type(dflash_spec.speculator_config) is DFlashSpeculatorConfig
-
-    dflash_cfg = SimpleNamespace(speculative_config=dflash_spec)
-    assert init_speculator(dflash_cfg, device) is dflash_ctor.return_value
-    dflash_ctor.assert_called_once_with(dflash_cfg, device)
+    assert init_speculator(config, device) is ctor.return_value
+    ctor.assert_called_once_with(config, device)
 
 
 @pytest.fixture
@@ -464,6 +435,12 @@ def test_init_speculator_main_supports_custom_speculator(custom_speculators):
     with pytest.raises(ValueError, match="requires request states"):
         init_speculator(cfg_with_req, device, None)
 
+    cfg_with_req.speculative_config.enforce_eager = True
+    cfg_with_req.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
+    assert v2_spec_decode.can_reuse_speculator(cfg_with_req)
+    cfg_with_req.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    assert not v2_spec_decode.can_reuse_speculator(cfg_with_req)
+
     cfg_invalid = _make_config(
         "eagle",
         custom_method="my_invalid",
@@ -473,10 +450,16 @@ def test_init_speculator_main_supports_custom_speculator(custom_speculators):
         init_speculator(cfg_invalid, device)
 
 
-def test_310p_custom_mtp_receives_request_state(monkeypatch, custom_speculators):
-    _install_310p_spec_decode_patch(monkeypatch)
-    config = _make_config("mtp", "tests.fake_custom_speculator.CustomWithReqStates", custom_method="my_custom_mtp")
+@pytest.mark.parametrize("use_310p", [False, True])
+@pytest.mark.parametrize("takes_states", [False, True])
+def test_custom_mtp_with_builtin_class_name(monkeypatch, custom_speculators, use_310p, takes_states):
+    if use_310p:
+        _install_310p_spec_decode_patch(monkeypatch)
+    cls = custom_speculators.CustomWithReqStates if takes_states else custom_speculators.CustomNoReqStates
+    custom_speculators.MTPSpeculator = cls
+    config = _make_config("mtp", "tests.fake_custom_speculator.MTPSpeculator", custom_method="my_custom_mtp")
     req_states = object()
-    draft = init_speculator(config, torch.device("cpu"), req_states)
-    assert isinstance(draft, custom_speculators.CustomWithReqStates)
-    assert draft.args[2] is req_states
+    device = torch.device("cpu")
+    draft = init_speculator(config, device, req_states)
+    assert isinstance(draft, cls)
+    assert draft.args == ((config, device, req_states) if takes_states else (config, device))

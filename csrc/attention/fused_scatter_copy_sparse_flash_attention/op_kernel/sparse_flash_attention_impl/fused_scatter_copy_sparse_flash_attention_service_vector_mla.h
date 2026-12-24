@@ -2458,6 +2458,13 @@ SFAVectorService<SFAT>::Stage2MergeAndCopyOut(const RunInfo &info, LocalTensor<T
     AscendC::PipeBarrier<PIPE_V>();
     Add(mergedLUb, prevLUb, curLUb, dealRowCount);
     AscendC::PipeBarrier<PIPE_V>();
+    // Zero-valid-KV rows have mergedLUb == 0 and a zero numerator; guard the
+    // denominator so the merged row is 0 instead of 0 / 0 = NaN.
+    LocalTensor<uint8_t> cmpMaskUb = scaleTmpUb.template ReinterpretCast<uint8_t>();
+    CompareScalar(cmpMaskUb, mergedLUb, ConstInfo::FLOAT_ZERO, CMPMODE::NE, dealRowCount);
+    AscendC::PipeBarrier<PIPE_V>();
+    Select(mergedLUb, cmpMaskUb, mergedLUb, static_cast<T>(1.0f), SELMODE::VSEL_TENSOR_SCALAR_MODE, dealRowCount);
+    AscendC::PipeBarrier<PIPE_V>();
 
     uint32_t brcbCount = rowAlign * FP32_BLOCK_ELEMENT_NUM;
     LocalTensor<T> coefPrevRowUb = scratch[8 * rowAlign];

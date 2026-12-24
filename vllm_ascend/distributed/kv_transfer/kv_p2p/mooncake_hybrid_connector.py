@@ -564,7 +564,9 @@ class KVCacheRecvingThread(threading.Thread):
         self.use_compress = hasattr(self.vllm_config.model_config.hf_config, "compress_ratios")
         self.use_hybrid = use_hybrid
         self.has_mamba = has_mamba
-        self.kv_cache_specs = [next(iter(group.distinct_specs), None) for group in kv_cache_config.kv_cache_groups]
+        self.kv_cache_specs = [
+            next(iter(group.kv_cache_specs.values()), None) for group in kv_cache_config.kv_cache_groups
+        ]
         self.block_size = self.vllm_config.cache_config.block_size
         self.num_layers = self.model_config.hf_text_config.num_hidden_layers
         self.pp_layer_indices = {
@@ -1296,6 +1298,10 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self._connector_metadata = MooncakeConnectorMetadata()
 
         if role == KVConnectorRole.SCHEDULER:
+            logger.warning_once(
+                "MooncakeHybridConnector is deprecated. Migrate both Prefill and Decode to "
+                "MooncakeConnectorV2 with kv_connector_extra_config.use_layerwise=false (the default)."
+            )
             self.connector_scheduler: MooncakeConnectorScheduler | None = MooncakeConnectorScheduler(
                 vllm_config, str(self.engine_id), kv_cache_config
             )
@@ -1446,7 +1452,7 @@ class MooncakeConnectorScheduler:
         sw_sizes_tokens: list[tuple[int, int]] = []
         self.group_block_size = []
         for group in kv_cache_config.kv_cache_groups:
-            specs = list(group.distinct_specs)
+            specs = list(dict.fromkeys(group.kv_cache_specs.values()))
             block_size = group.block_size
             window = group.sliding_window_reach
             self.kv_cache_specs.append(specs)

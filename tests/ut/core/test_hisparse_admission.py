@@ -3,6 +3,7 @@
 # ruff: noqa: E402
 
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,6 @@ from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -126,8 +126,14 @@ def _cache_configs(
 
 def _cache_manager(config, cache):
     block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([cache])
+    else:
+        scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
-        generate_scheduler_kv_cache_config([cache]),
+        scheduler_config,
         max_model_len=config.model_config.max_model_len,
         scheduler_block_size=block_size,
         hash_block_size=block_size,
@@ -138,14 +144,12 @@ def _cache_manager(config, cache):
 
 def test_hybrid_ascendstore_admission_only_replaces_resident():
     from tests.ut.core.test_kv_cache_config_builder import builder_inputs, make_hisparse_runtime, sparse_attention_specs
-    from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
         AscendStoreHiSparseResidentManager,
         AscendStoreHiSparseResidentSpec,
     )
 
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     runtime = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
     state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
     inputs = builder_inputs({**sparse_attention_specs(), "state": state})

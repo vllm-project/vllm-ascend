@@ -1,0 +1,14 @@
+pr: 26319
+entries:
+  - category: performance
+    text: >-
+      Balanced disaggregated KV cache pull traffic across producer replicas in
+      `MooncakeConnectorV2` by persisting per-engine round-robin selection counters
+      across queue items with rank-based initial offset staggering, enabled
+      automatically for both `request` and `batch` pull modes with no configuration
+      changes. On 4x Ascend A3 (2P+2D, `request` mode), Qwen3-8B `PCP2 -> TP2`
+      producer reads balanced from 99.0%/1.0% to 50.0%/50.0% with 0.0%
+      intra-request collision (mean TTFT reduced by 5.4%, throughput +5.9%), and
+      60-layer BF16 MLA `TP2/DCP1 -> TP2/DCP2` reduced mean/P95 worker KV pull
+      latency by 7.5%/4.9% with 0.0% intra-request collision.
+    hardware: [A2, A3, A5]

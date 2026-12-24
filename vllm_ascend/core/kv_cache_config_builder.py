@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -110,7 +111,6 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_groups,
     is_step5_kv_cache_spec,
 )
-from vllm_ascend.platform import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 from vllm_ascend.utils import vllm_version_is
 
@@ -305,7 +305,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def get_kv_cache_config_from_groups(self, vllm_config, kv_cache_groups, num_blocks) -> KVCacheConfig:
         if is_qsa_hisparse_enabled(vllm_config):
             # Core places the Host, device and dense MTP groups together.
-            return super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+            config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+            config.scheduler_metadata_fields = ()
+            return config
         host_pool_plan: AbstractContextManager[None] = nullcontext()
         hisparse_enabled = _is_hisparse_enabled(vllm_config)
         if hisparse_enabled:
@@ -468,7 +470,7 @@ def _get_native_replicated_draft_pools(groups):
         if (
             not group.dcp_sharded
             and issubclass(group.manager_cls, FullAttentionManager)
-            and all(not isinstance(spec, MLAAttentionSpec) for spec in group.distinct_specs)
+            and all(not isinstance(spec, MLAAttentionSpec) for spec in group.kv_cache_specs.values())
             and group.layer_names
         ):
             draft_pools.append([group])
@@ -648,15 +650,17 @@ def _attach_transfer_and_speculation_metadata(
     no native field, and the PD prefill-producer role read back by the kv-cache
     coordinator (see ``patch_kv_cache_coordinator.py``) must ride on the config
     object - the coordinator factory receives ``KVCacheConfig`` but not
-    ``VllmConfig``. The attribute survives the scheduler-side ``copy.deepcopy``
-    in ``generate_scheduler_kv_cache_config`` and is dropped by worker pickle
-    IPC, which never reads it. The hybrid cache coordinator treats a config
+    ``VllmConfig``. Release copies the worker config. Main builds
+    the scheduler config separately, so patch_kv_cache_owner_map forwards
+    the declared fields after planning. The hybrid cache coordinator treats a config
     without the role as standalone and would skip the EAGLE replay block drop
     used for external cache loads, so the upstream default materializer's
     result carries it too.
     """
     kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
     kv_cache_config.kv_transfer_config = kv_transfer_config
+    # Declare names so the scheduler reads the final transfer config after reuse planning.
+    kv_cache_config.scheduler_metadata_fields = ("kv_transfer_config",)
     speculative_config = getattr(vllm_config, "speculative_config", None)
     if speculative_config is not None and speculative_config.method == "dspark":
         groups = kv_cache_config.kv_cache_groups
@@ -664,6 +668,7 @@ def _attach_transfer_and_speculation_metadata(
         kv_cache_config.dspark_draft_only_group_ids = tuple(
             i for i, group in enumerate(groups) if group.draft_prefix_only
         )
+        kv_cache_config.scheduler_metadata_fields += ("dspark_context_group_ids", "dspark_draft_only_group_ids")
     reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
     if reuse_layout is not None:
         assert kv_transfer_config is not None

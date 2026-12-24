@@ -77,12 +77,13 @@ def _preserve_global_kv_state():
 @pytest.mark.parametrize("speculative_method", [None, "mtp", "dspark"])
 def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_connector, block_size, monkeypatch):
     monkeypatch.setattr(KVConnectorFactory, "_registry", KVConnectorFactory._registry.copy())
-    if kv_connector not in KVConnectorFactory._registry:
-        KVConnectorFactory.register_connector(
-            kv_connector,
-            "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
-            CONNECTOR_CLASSES[kv_connector],
-        )
+    # Exercise the Ascend implementation even when vLLM has registered the same name.
+    KVConnectorFactory._registry.pop(kv_connector, None)
+    KVConnectorFactory.register_connector(
+        kv_connector,
+        "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector",
+        CONNECTOR_CLASSES[kv_connector],
+    )
     config = create_vllm_config(
         max_num_batched_tokens=2 * block_size,
         block_size=block_size,

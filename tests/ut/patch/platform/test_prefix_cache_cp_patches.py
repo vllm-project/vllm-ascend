@@ -12,7 +12,6 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.kv_cache_utils import (
     BlockHashListWithBlockSize,
-    generate_scheduler_kv_cache_config,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -43,7 +42,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
-    register_ascend_kv_cache_specs,
 )
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
@@ -52,6 +50,7 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     get_kv_cache_coordinator as _get_kv_cache_coordinator,
 )
 from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
+from vllm_ascend.utils import vllm_version_is
 
 # vLLM #60043 removed the leftover `mamba_cache_mode="all"` path and now asserts
 # that prefix caching requires `mamba_cache_mode="align"` in both supported lanes.
@@ -101,7 +100,6 @@ def _native_manager(group, dcp, scheduler_block_size, enable_caching=True):
 
 def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = [
         FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.bfloat16),
         AscendSlidingWindowMLASpec(
@@ -121,6 +119,8 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroupSpec([f"group{i}"], spec) for i, spec in enumerate(specs)],
     )
+    if not vllm_version_is("0.35.0"):
+        cfg.needs_kv_cache_zeroing = cfg.has_mamba_layers or cfg.has_mixed_precision_kv_cache
     assert cfg.needs_kv_cache_zeroing
     coordinator = get_kv_cache_coordinator(
         cfg,
@@ -149,7 +149,6 @@ def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_swa_only_replay_keeps_private_blocks_without_prefix_hits(group_count, wrapped):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     spec = AscendSlidingWindowMLASpec(
         block_size=16,
         num_kv_heads=1,
@@ -187,7 +186,6 @@ def test_swa_only_replay_keeps_private_blocks_without_prefix_hits(group_count, w
 @pytest.mark.parametrize("with_private_tail", [False, True])
 def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_tail):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     full = FullAttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     groups = [KVCacheGroupSpec(["full"], full)]
     if with_private_tail:
@@ -255,7 +253,6 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     full = FullAttentionSpec(block_size=scheduler_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
@@ -302,8 +299,7 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
     assert full_mgr.cache_hit_alignment_tokens == scheduler_size
     assert tail_mgr.cache_hit_alignment_tokens == scheduler_size
     assert tail_mgr.req_to_blocks["old"][0].block_hash is None
-    full_mgr.free("old")
-    tail_mgr.free("old")
+    coordinator.free(request)
     result = coordinator.find_longest_cache_hit(hashes, 64)
     assert result[1] == 64
     assert len(result[0]) == 2
@@ -311,7 +307,7 @@ def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrappe
     assert result[0][1] == []
     tail_mgr.allocate_external_computed_blocks("new", 64, 0)
     assert len(tail_mgr.req_to_blocks["new"]) == 1
-    tail_mgr.free("new")
+    coordinator.free(SimpleNamespace(request_id="new"))
 
 
 def _make_kv_cache_tensor(size: int, layer_names: list[str]) -> KVCacheTensor:
@@ -322,7 +318,6 @@ def _make_kv_cache_tensor(size: int, layer_names: list[str]) -> KVCacheTensor:
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     full = FullAttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
@@ -360,7 +355,6 @@ def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp)
 
 def test_partial_hash_alignment_reaches_real_managers_and_cached_blocks():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = [
         FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=8, dtype=torch.bfloat16),
         LegacyMambaSpec(block_size=64, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
@@ -769,7 +763,12 @@ def test_glm5_next_hashes_exclude_private_tail_after_engine_min_block_update(
         ],
     )
     worker_config.kv_cache_groups = _native_groups_from_layouts(worker_config.kv_cache_groups)
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = replace(worker_config, kv_cache_tensors=[])
     full_group = scheduler_config.kv_cache_groups[0]
     assert full_group.kv_cache_specs == {"layer.main": main_spec, "layer.indexer": indexer_spec}
     scheduler_full_spec = full_group.kv_cache_specs["layer.main"]
@@ -946,6 +945,8 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         groups.append(KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=group_spec))
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=groups)
 
+    if not vllm_version_is("0.35.0"):
+        config.needs_kv_cache_zeroing = config.has_mamba_layers or config.has_mixed_precision_kv_cache
     assert KVCacheConfig.has_mamba_layers.fget.__module__ == "vllm.v1.kv_cache_interface"
     assert config.has_mamba_layers is (group_kind in ("mamba", "mixed"))
     assert config.needs_kv_cache_zeroing is config.has_mamba_layers
@@ -1009,6 +1010,10 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
         kv_cache_groups=groups,
     )
 
+    if not vllm_version_is("0.35.0"):
+        worker_config.needs_kv_cache_zeroing = (
+            worker_config.has_mamba_layers or worker_config.has_mixed_precision_kv_cache
+        )
     assert worker_config.has_mamba_layers
     assert worker_config.needs_kv_cache_zeroing
     worker_mamba_widths = {
@@ -1017,14 +1022,19 @@ def test_kimi_k3_gqa_mixed_groups_preserve_scheduler_and_mamba_contracts() -> No
     assert worker_mamba_widths == {354}
 
     worker_config.kv_cache_groups = _native_groups_from_layouts(groups)
-    scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+    else:
+        scheduler_config = replace(worker_config, kv_cache_tensors=[])
     full_group, *mamba_groups = scheduler_config.kv_cache_groups
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
     assert full_group.manager_cls is FullAttentionManager
     assert full_group.kv_cache_specs == groups[0].kv_cache_specs
     assert all(issubclass(group.manager_cls, MambaManager) for group in mamba_groups)
-    assert all(isinstance(spec, MambaSpec) for group in mamba_groups for spec in group.distinct_specs)
+    assert all(isinstance(spec, MambaSpec) for group in mamba_groups for spec in group.kv_cache_specs.values())
     scheduler_mamba_widths = {group.max_num_blocks_per_req(vllm_config, max_model_len) for group in mamba_groups}
     assert scheduler_mamba_widths == worker_mamba_widths
     assert scheduler_config.needs_kv_cache_zeroing
@@ -1689,7 +1699,7 @@ def test_native_replicated_draft_owns_separate_group_and_block_span(dcp):
     assert any(
         not g.dcp_sharded
         and g.manager_cls is FullAttentionManager
-        and all(isinstance(spec, FullAttentionSpec) for spec in g.distinct_specs)
+        and all(isinstance(spec, FullAttentionSpec) for spec in g.kv_cache_specs.values())
         for g in groups
     )
     config = _make_vllm_config(enable_prefix_caching=True, dcp=dcp, block_size=384)

@@ -90,7 +90,7 @@ class TestScatterMXFPPaNzKvCache(TestBase):
             * (mxfp_packet_size_bytes(self.NUM_KV_HEADS, self.BLOCK_SIZE, self.HEAD_DIM, self.HEAD_DIM)),
             dtype=torch.int8,
         )
-        self.key_cache, self.value_cache, _, _ = mxfp_paged_cache_views(
+        self.key_cache, _, self.value_cache, _ = mxfp_paged_cache_views(
             raw,
             self.NUM_BLOCKS,
             self.NUM_KV_HEADS,

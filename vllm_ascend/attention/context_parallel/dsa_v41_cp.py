@@ -27,24 +27,18 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    apply_prefill_as_decode_mask,
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
-    uses_pcp_sharded_layout,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 def get_v41_cp_classes():
-    # Read the current model config: DSpark's target uses PCP, while its
-    # replicated draft is constructed under a separate PCP=1 config.
-    use_pcp = is_pcp_enabled()
-    if use_pcp:
+    if is_pcp_enabled():
         return AscendDSAV41PCPMetadataBuilder, AscendDSAV41PCPImpl
     return AscendDSAV41MetadataBuilder, AscendDSAV41Impl
 
@@ -141,8 +135,7 @@ def build_v41_pcp_c2_metadata(
     rank,
     device,
     *,
-    decode_sharded,
-    dcp_world_size=1,
+    rank_segments,
     min_send_rows,
     num_local_reqs,
     num_ring_rows,
@@ -150,15 +143,15 @@ def build_v41_pcp_c2_metadata(
     buffer_capacity,
 ):
     """Use runner segment ownership; send chunk ends and each request's ring tail."""
-    query_lens = batch.num_scheduled_tokens[: batch.num_reqs]
-    query_start_rows = batch.query_start_loc_np[: batch.num_reqs + 1]
-    is_prefilling = apply_prefill_as_decode_mask(
-        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
-    )[: batch.num_reqs]
-    manager = AscendPCPManager.__new__(AscendPCPManager)
-    manager.pcp_world_size, manager.dcp_world_size = world, dcp_world_size
-    manager.shard_decode_requests = decode_sharded
-    rank_segments = [manager._get_rank_segments(r, query_lens, is_prefilling, query_start_rows) for r in range(world)]
+    num_reqs = batch.num_reqs
+    if batch.is_dummy:
+        # Capture and idle DP skip partitioning. Keep padded collectives but no valid ring writes.
+        rank_segments = [[] for _ in range(world)]
+        num_reqs = 0
+    elif rank_segments is None:
+        raise ValueError("Missing PCP segments for V4.1 C2 metadata")
+
+    query_start_rows = batch.query_start_loc_np
     rank_send_rows = []
     for peer_segments in rank_segments:
         global_to_local_rows = {}
@@ -191,7 +184,7 @@ def build_v41_pcp_c2_metadata(
             else -1
         )
     ring_source_row_indices, ring_request_indices, ring_token_offsets = [], [], []
-    for req_idx in range(len(query_lens)):
+    for req_idx in range(num_reqs):
         request_end_row = min(int(query_start_rows[req_idx + 1]), batch.num_tokens)
         for global_row in range(
             max(int(query_start_rows[req_idx]), request_end_row - STATE_RING_ROWS), request_end_row
@@ -238,7 +231,7 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     local_num_tokens_after_padding: int
     # Maps scheduler token order to the rank-major gathered layout.
     hidden_restore_idx: torch.Tensor
-    c2_metadata: V41PCPC2Metadata
+    c2_metadata: V41PCPC2Metadata | None
 
     @classmethod
     def from_local_metadata(
@@ -247,7 +240,7 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
         global_metadata: AscendDSAV41Metadata,
         local_num_tokens_after_padding: int,
         hidden_restore_idx: torch.Tensor,
-        c2_metadata: V41PCPC2Metadata,
+        c2_metadata: V41PCPC2Metadata | None,
     ) -> "AscendDSAV41PCPMetadata":
         values = {field.name: getattr(local, field.name) for field in fields(AscendDSAV41Metadata)}
         values["global_metadata"] = global_metadata
@@ -267,9 +260,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, build_local_compressor_metadata=True)
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.use_pcp = self._pcp_world_size > 1
-        # DSpark drafts use a replicated PCP=1 configuration even on a sharded target.
-        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size if self.use_pcp else 1
+        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size if is_pcp_enabled(vllm_config) else 1
         self._pcp_rank = get_pcp_group().rank_in_group
         self._is_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -485,19 +476,16 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         num_actual_reqs: int | None = None,
         **kwargs: Any,
     ) -> AscendDSAV41Metadata:
-        pcp_context = common_attn_metadata.pcp_context
-        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
-        if not uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp):
-            # Without a PCP context the batch runs replicated on every rank,
-            # like a PCP=1 model (e.g. a replicated draft decode), so build the
-            # ordinary V4.1 metadata that the impl executes without PCP.
+        if not common_attn_metadata.pcp_partitioned:
+            # Replicated draft decode uses the ordinary metadata on every rank.
             if num_actual_reqs is not None:
                 kwargs["num_actual_reqs"] = num_actual_reqs
             metadata = super().build(common_prefix_len, common_attn_metadata, fast_build, **kwargs)
             self._attach_dcp_read_layout(metadata)
             return metadata
-        assert pcp_context is not None
-        assert pcp_cache_group_idx is not None
+        pcp_context = common_attn_metadata.pcp_context
+        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
+        assert pcp_context is not None and pcp_cache_group_idx is not None
         batch_shared = kwargs.get("common_v41_batch_metadata")
         if batch_shared is None:
             batch_shared = {}
@@ -571,7 +559,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 num_actual_reqs=pcp_context.global_batch.num_reqs,
                 build_query=False,
                 update_cache=True,
-                build_compressor_metadata=True,
             )
             global_rope = self._build_pcp_rope_views(
                 global_common, global_cache=True, shared_rope=shared.setdefault("global_rope", {})
@@ -592,7 +579,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 # C2 needs each local chunk's start, length and ring page;
                 # token cache writes still use the global metadata.
                 update_cache=not needs_global_metadata or self._cache_kind == "compressor_state",
-                build_compressor_metadata=True,
             )
             for name in ("common_v41_metadata", "common_v41_batch_metadata"):
                 cache = kwargs.get(name)
@@ -623,15 +609,13 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 shared[key] = indices
             local_metadata.dcp_read_layout = layout.for_query_rows(indices, local_metadata.num_reqs)
         c2_metadata = shared.get("c2_metadata")
-        if c2_metadata is None:
-            batch = pcp_context.global_batch
+        if c2_metadata is None and kwargs.get("build_compressor_metadata", True):
             c2_metadata = build_v41_pcp_c2_metadata(
-                batch,
+                pcp_context.global_batch,
                 self._pcp_world_size,
                 self._pcp_rank,
                 self._seq_lens.device,
-                decode_sharded=self._is_decode_sharded,
-                dcp_world_size=self.dcp_size,
+                rank_segments=pcp_context.segments_by_rank,
                 min_send_rows=local_common.num_input_tokens if full_graph_mode else 0,
                 num_local_reqs=local_common.num_reqs,
                 num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
@@ -774,6 +758,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         from vllm_ascend.ops.triton.compressor.compressor_triton import write_pcp_ring_rows
 
         c2_metadata = local_metadata.swa.c2_metadata
+        assert c2_metadata is not None
         compressor = attn.compressor
         hidden_states_fp32 = hidden_states.float()
         kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)

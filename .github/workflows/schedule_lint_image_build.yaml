@@ -16,9 +16,15 @@ on:
     # Runs daily at 20:00 UTC
     - cron: '0 20 * * *'
   workflow_dispatch:
+    inputs:
+      release_branch:
+        description: 'Run from main to rebuild a release (e.g. releases/v0.30.0). Leave blank to build the selected branch.'
+        type: string
+        required: false
   push:
     branches:
       - main
+      - 'releases/v*'
     paths:
       - '.github/workflows/schedule_lint_image_build.yaml'
       - '.github/vllm-main-verified.commit'
@@ -31,7 +37,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ inputs.release_branch && format('refs/heads/{0}', inputs.release_branch) || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -48,19 +54,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Resolve image tag
+      - name: Resolve build branch and image tag
         id: image
         env:
-          LINT_REF: ${{ github.base_ref || github.ref_name }}
+          LINT_REF: ${{ inputs.release_branch || github.base_ref || github.ref_name }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
         shell: bash
         run: |
-          tag=lint-main
-          if [[ "$LINT_REF" != main ]]; then
+          if [[ -n "$RELEASE_BRANCH" && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Run the workflow from main when specifying release_branch"
+            exit 1
+          fi
+          if [[ -z "$RELEASE_BRANCH" && "$LINT_REF" == main ]]; then
+            tag=lint-main
+          else
             [[ "$LINT_REF" =~ ^releases/v[0-9][0-9A-Za-z._-]*$ ]] || {
               echo "::error::Unsupported release branch: $LINT_REF"
               exit 1
@@ -68,6 +75,14 @@ jobs:
             tag="lint-${LINT_REF//\//-}"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        id: checkout
+        with:
+          # Leave ref empty for event-based builds, including PR merge commits.
+          ref: ${{ inputs.release_branch && format('refs/heads/{0}', inputs.release_branch) || '' }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Log in to Quay
         if: github.event_name != 'pull_request'
@@ -97,6 +112,7 @@ jobs:
           provenance: false
           build-args: |
             VLLM_COMMIT=${{ steps.vllm.outputs.commit }}
+            RUN_LINT_CHECK=${{ github.event_name == 'pull_request' }}
           labels: |
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.checkout.outputs.commit }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

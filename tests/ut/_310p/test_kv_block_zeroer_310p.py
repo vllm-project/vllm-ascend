@@ -18,11 +18,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests.ut.base import TestBase
 from vllm_ascend._310p import kv_block_zeroer
 from vllm_ascend._310p.kv_block_zeroer import AscendKVBlockZeroer310
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 
 
 class TestAscendKVBlockZeroer310(TestBase):
@@ -30,7 +30,7 @@ class TestAscendKVBlockZeroer310(TestBase):
         self.zeroer = AscendKVBlockZeroer310(torch.device("cpu"), pin_memory=False)
 
     def _init_kv_cache(self, k_cache, v_cache):
-        spec = FullAttentionSpec(
+        spec = AttentionSpec(
             block_size=128,
             num_kv_heads=2,
             head_size=64,

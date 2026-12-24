@@ -1,7 +1,5 @@
 from importlib import import_module
 
-from vllm import ModelRegistry
-
 # Keep scheduler-side layout selection independent of the model's device code.
 _KV_TRANSFER_ADAPTERS = {
     "MiniMaxM3SparseForCausalLM": ".minimax_m3.fp8_wire_cache",
@@ -23,6 +21,18 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
+    from vllm import ModelRegistry
+
+    # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
+    if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
+        from .mistral5.config import register_mistral5_config
+
+        register_mistral5_config()
+        # The upstream Pixtral wrapper resolves its text decoder through ModelRegistry.
+        ModelRegistry.register_model(
+            "Mistral5ForCausalLM", "vllm_ascend.models.mistral5.model:AscendMistral5NanoForCausalLM"
+        )
+
     # Both upstream HY4 architecture names need the Ascend cache/Engram adapter.
     # String registrations keep model imports lazy in non-worker processes.
     ModelRegistry.register_model(
@@ -32,6 +42,10 @@ def register_model():
     ModelRegistry.register_model(
         "HYV4FlashVLForConditionalGeneration",
         "vllm_ascend.models.hy_v4_flash.model:AscendHYV4FlashVLForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
+        "Inkling2LoopForConditionalGeneration",
+        "vllm_ascend.models.inkling2.loop:AscendInkling2LoopForConditionalGeneration",
     )
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
@@ -129,6 +143,12 @@ def register_model():
         "Qwen3OmniDSparkModel",
         "vllm_ascend.models.qwen3_dspark:AscendQwen3DSparkForCausalLM",
     )
+    for architecture in ("Qwen3XPressModel", "DFlashQwen3XPressModel"):
+        ModelRegistry.register_model(architecture, "vllm_ascend.models.qwen3_xpress:AscendQwen3XPressForCausalLM")
+    ModelRegistry.register_model(
+        "DFlashDraftModel",
+        "vllm_ascend.models.qwen3_dflash:AscendDFlashQwen3ForCausalLM",
+    )
     ModelRegistry.register_model(
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",
@@ -177,6 +197,14 @@ def register_model():
     ModelRegistry.register_model(
         "LlamaForCausalLMEagle3", "vllm_ascend.models.llama_eagle3:AscendEagle3LlamaForCausalLM"
     )
+    ModelRegistry.register_model(
+        "MistralLarge4ForCausalLM",
+        "vllm_ascend.models.mistral_large4:AscendMistralLarge4ForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "MistralLarge4DSparkModel",
+        "vllm_ascend.models.mistral_large4:AscendMistralLarge4DSparkForCausalLM",
+    )
     # Ascend Step5: MRV2 port reusing the vLLM 0.33 upstream skeleton (ring +
     # summary CSA state, MoE, weight loading) with the NPU compute kernels
     # proven in the MRV1 implementation; overwrites the upstream mappings.
@@ -192,3 +220,18 @@ def register_model():
         "Step5MTP",
         "vllm_ascend.models.step5.mtp:AscendStep5MTP",
     )
+
+    # The minimal HY4 target owns checkpoint/Engram loading. When both split
+    # components are installed, select the native backend by default. Keeping
+    # this registration last makes the selection independent of merge order.
+    from importlib.util import find_spec
+
+    if find_spec("vllm_ascend.models.hy_v4_flash.engram") is not None:
+        ModelRegistry.register_model(
+            "HYV4FlashForCausalLM",
+            "vllm_ascend.models.hy_v4_flash.native_model:AscendHYV4FlashForCausalLM",
+        )
+        ModelRegistry.register_model(
+            "HYV4FlashVLForConditionalGeneration",
+            "vllm_ascend.models.hy_v4_flash.vl_model:HYV4FlashVLForConditionalGeneration",
+        )

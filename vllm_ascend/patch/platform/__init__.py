@@ -16,7 +16,6 @@
 
 
 import vllm_ascend.patch.platform.patch_distributed  # noqa
-import vllm_ascend.patch.platform.patch_dp_supervisor  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
@@ -47,22 +46,22 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs`
+#   1. `vllm.v1.core.kv_cache_planning.get_kv_cache_configs` (v0.35.0)
+#   2. `vllm.v1.engine.core.plan_kv_cache` (main)
 #    Why:
-#       The scheduler keeps only one worker's projected cache config, so it
+#       On v0.35.0 the scheduler keeps one worker's projected config and
 #       cannot tell which PP stage owns a group that is empty on that worker.
-#       This includes global-only layers such as PLE state and draft-only
-#       groups, not just one model.
+#       On main, the separate scheduler config lacks the worker builder's
+#       transfer and DSpark metadata.
 #    How:
-#       After all worker configs are resolved, record the PP stages that have
-#       local layers for each projected group and attach the map to every
-#       config. Mooncake layerwise uses it for lookup and empty-group checks.
+#       On v0.35.0 attach group owners to each worker before the scheduler
+#       copies one config. On main propagate only transfer and DSpark
+#       metadata unless QSA HiSparse is enabled.
 #    Related PR (if no, explain why):
-#       No upstream API currently exposes per-group PP ownership on the
-#       scheduler config.
+#       vLLM #71176 exposes the stage plan to both halves of Mooncake.
 #    Future Plan:
-#       Remove this patch when upstream carries group ownership metadata on
-#       the scheduler KV cache config.
+#       Drop the owner map when v0.35.0 support ends. Remove the remaining
+#       patch once upstream supports attaching scheduler KV cache metadata.
 #
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -102,14 +101,13 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #       alignment constraints.
 #
 # ** File: platform/patch_kv_cache_admission.py **
-# Targets SWA and chunked-local admission in SingleTypeKVCacheManager.
-# First-time admission shifts the cap past skipped prefix entries. Existing
-# requests offset the cap only with non-NULL blocks held exclusively by that
-# request; releasing shared blocks does not return capacity to the pool.
-# Uncapped allocation and full-attention managers retain upstream behavior.
-# Upstream plan: contribute physical-block accounting to vLLM and remove this
-# patch once both supported vLLM versions cover first-time and shared-block
-# admission accounting.
+# Targets SWA and chunked-local admission in SingleTypeKVCacheManager on
+# v0.35.0. First-time admission shifts the cap past skipped prefix entries.
+# Existing requests offset the cap only with non-NULL blocks held exclusively
+# by that request; releasing shared blocks does not return capacity to the
+# pool. Uncapped allocation and full-attention managers retain upstream
+# behavior. Main uses upstream's recycling-aware admission calculation.
+# Upstream plan: remove this patch once v0.35.0 support ends.
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 

@@ -501,6 +501,11 @@ def test_owner_ready_file_failure_stops_service(rdma, monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setattr(sys.modules["vllm_ascend"], "ops", sys.modules["vllm_ascend.ops"], raising=False)
     monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.models.deepseek_v41.engram.shared_pool",
+        SimpleNamespace(has_ple_checkpoint=lambda _: False),
+    )
+    monkeypatch.setitem(
         sys.modules, "vllm_ascend.models.deepseek_v41.engram.shared_rdma", SimpleNamespace(SharedOwner=Owner)
     )
     monkeypatch.setattr(torch, "npu", SimpleNamespace(set_device=lambda device: None), raising=False)
@@ -841,35 +846,33 @@ def test_batch_plan_rejects_invalid_layout_before_ids(rdma, lookups):
         rdma._lookup_plan(dict(op="lookup_batch", lookups=lookups), tables, 6)
 
 
-def test_worker_continues_cleanup_when_reader_close_fails(rdma):
-    worker_file = Path(rdma.__file__).resolve().parents[3] / "worker" / "worker.py"
-    module = ast.parse(worker_file.read_text())
-    worker_class = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "NPUWorker")
-    shutdown = next(node for node in worker_class.body if isinstance(node, ast.FunctionDef) and node.name == "shutdown")
+def test_worker_continues_cleanup_when_reader_close_fails(monkeypatch):
+    from vllm.v1.worker import gpu_worker
+
+    from vllm_ascend.worker import worker as worker_module
+
     events = []
 
     def fail_close():
         events.append("reader")
         raise RuntimeError("reader close failed")
 
-    namespace: dict[str, Any] = {
-        "AscendEplbState": type("AscendEplbState", (), {}),
-        "ensure_kv_transfer_shutdown": lambda: events.append("kv"),
-        "ensure_ec_transfer_shutdown": lambda: events.append("ec"),
-    }
-    exec(compile(ast.Module(body=[shutdown], type_ignores=[]), str(worker_file), "exec"), namespace)
-    worker = SimpleNamespace(
-        _static_kernel_runtime_initialized=False,
-        model_runner=SimpleNamespace(
-            model=SimpleNamespace(close_shared_engram=fail_close, modules=lambda: ()),
-            shutdown=lambda: events.append("runner"),
-        ),
-        profiler=None,
-        weight_transfer_engine=None,
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker._static_kernel_runtime_initialized = False
+    model = torch.nn.Module()
+    model.close_shared_engram = fail_close
+    worker.model_runner = SimpleNamespace(
+        model=model,
+        shutdown=lambda: events.append("runner"),
     )
+    worker.profiler = None
+    worker.weight_transfer_engine = None
+    worker.elastic_ep_executor = SimpleNamespace(shutdown=lambda: events.append("elastic_ep"))
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: events.append("kv"))
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", lambda: events.append("ec"))
     with pytest.raises(RuntimeError, match="reader close failed"):
-        namespace["shutdown"](worker)
-    assert events == ["reader", "kv", "ec", "runner"]
+        worker.shutdown()
+    assert events == ["reader", "kv", "ec", "elastic_ep", "runner"]
 
 
 def test_checkpoint_samples_detect_same_metadata_changed_weights(rdma, tmp_path):
