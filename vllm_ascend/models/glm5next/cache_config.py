@@ -345,7 +345,7 @@ def _get_glm5_next_cache_layout(
     )
 
 
-def group_interleaved_mamba_layers(
+def _group_glm5_next_mamba_layer_names(
     kv_cache_spec: dict[str, KVCacheSpec],
     mamba_specs: dict[str, MambaSpec],
 ) -> list[list[str]]:
@@ -425,7 +425,7 @@ def get_glm5_next_kv_cache_groups(
         # no recurrent groups.
         return groups
 
-    grouped_names = group_interleaved_mamba_layers(aligned_specs, mamba_specs)
+    grouped_names = _group_glm5_next_mamba_layer_names(aligned_specs, mamba_specs)
     groups.extend(_create_mamba_groups(mamba_specs, grouped_names))
     return groups
 

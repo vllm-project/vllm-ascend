@@ -246,17 +246,23 @@ def test_pooled_hisparse_keeps_native_page_and_shared_stride(monkeypatch):
         sparse_attention_specs()["main"], head_size=528, state_content_bytes=528, block_stride_alignment=128 * 528
     )
     state = MambaSpec(block_size=128, shapes=((8, 3072), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32))
-    layers = {f"model.layers.{i}.state": state for i in range(28) if i % 4 != 3}
-    layers.update({"model.layers.7.attn": main, "model.layers.7.idx": index})
+    states = {f"model.layers.{i}.state": state for i in range(45) if i % 4 != 3}
+    layers = builder_inputs({**states, "model.layers.7.attn": main, "model.layers.7.idx": index})
+    # The tail ring and KDA states have different page sizes in the regular pool.
+    layers["model.layers.7.tail"] = kv_cache.Glm5NextTailCache(
+        head_dim=128, dtype=torch.float32, compress_ratio=4, prefix="tail", ring_capacity=9
+    ).get_kv_cache_config(config)
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, builder_inputs(layers))
-    host, indexer, device, hot, *states = groups
+    groups = builder.get_kv_cache_groups(config, layers)
+    host, indexer, *_ = groups
     assert host.host_resident and not indexer.host_resident
-    assert [len(g.layer_names) for g in states] == [6, 1] * 3
+    state_groups = [g.layer_names for g in groups if g.layer_names[0] in states]
+    assert state_groups == [[name] for name in states]
     spec = indexer.kv_cache_specs["model.layers.7.idx"]
     assert (indexer.block_size, spec.num_states, spec.page_size_bytes) == (1152, 288, 38016)
     # Address a block above 4 GiB without allocating a real slab.
-    stride = 3446784
+    stride = kv_cache_planning._pool_bytes_per_block(config, groups)
+    assert stride == 608256
     page = (1 << 32) // stride + 1
     raw = torch.empty((page + 1) * stride, dtype=torch.uint8, device="meta")
     views = {
@@ -268,7 +274,7 @@ def test_pooled_hisparse_keeps_native_page_and_shared_stride(monkeypatch):
     assert scales[page].storage_offset() * 4 == page * stride + 128 + 288 * 128
     config.parallel_config.prefill_context_parallel_size = 2
     with pytest.raises(ValueError, match="Pooled HiSparse"):
-        builder.get_kv_cache_groups(config, builder_inputs(layers))
+        builder.get_kv_cache_groups(config, layers)
 
 
 def test_hybrid_hisparse_keeps_different_physical_page_sizes_separate():

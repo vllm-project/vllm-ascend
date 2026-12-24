@@ -177,7 +177,6 @@ class PooledSFAHiSparseLayout(HybridSFAHiSparseLayout):
     @staticmethod
     def make_groups(vllm_config, layers, specs):
         from vllm_ascend.hisparse.c8 import C8_NOPE_ROW_BYTES
-        from vllm_ascend.models.glm5next.cache_config import group_interleaved_mamba_layers
 
         if not supports_pooled_hisparse(vllm_config) or vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
             raise ValueError("Pooled HiSparse requires A5 FP8 NoPE, KPool 4, hybrid KV management and DP/PP/PCP/DCP=1.")
@@ -193,9 +192,8 @@ class PooledSFAHiSparseLayout(HybridSFAHiSparseLayout):
         tokens = padded // C8_NOPE_ROW_BYTES
         groups = get_hisparse_kv_cache_groups(vllm_config, layers)
         assert groups is not None
-        result = []
-        states = {name: spec for name, spec in specs.items() if isinstance(spec, MambaSpec)}
-        for group in groups:
+        # Keep Core's group membership and block tables. Only KPool needs its native page size.
+        for i, group in enumerate(groups):
             if group.role is KVCacheGroupRole.HISPARSE_INDEXER:
                 if not all(
                     is_pooled_hisparse_indexer(spec)
@@ -207,20 +205,8 @@ class PooledSFAHiSparseLayout(HybridSFAHiSparseLayout):
                 ):
                     raise ValueError("Pooled HiSparse requires KPool 4 with FP8 keys and one FP32 scale.")
                 pages = {name: specs[name].copy_with_new_block_size(tokens) for name in group.layer_names}
-                group = replace(group, kv_cache_specs=pages, block_size=tokens)
-            if group.layer_names[0] not in states:
-                result.append(group)
-
-        # The widest group sets the pitch of *every* device block. Bound
-        # recurrent groups to six layers while retaining the native order.
-        if states:
-            for names in group_interleaved_mamba_layers(specs, states):
-                for start in range(0, len(names), 6):
-                    chunk = {name: layers[name] for name in names[start : start + 6]}
-                    result.extend(
-                        KVCacheGroup.from_layers(bucket) for bucket in kv_cache_planning._bucket_layers(chunk)
-                    )
-        return result
+                groups[i] = replace(group, kv_cache_specs=pages, block_size=tokens)
+        return groups
 
 
 def get_hisparse_layout(specs: Collection[KVCacheSpec]) -> HiSparseLayout:
