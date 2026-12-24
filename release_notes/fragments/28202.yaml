@@ -1,0 +1,8 @@
+pr: 28202
+entries:
+  - category: documentation
+    model: Qwen3.8-Flash-Next
+    hardware: [A2]
+    text: >-
+      Fixed the A2 image tag in the Qwen3.8-Flash-Next deployment tutorial so
+      the image export uses the published `quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}` tag.
