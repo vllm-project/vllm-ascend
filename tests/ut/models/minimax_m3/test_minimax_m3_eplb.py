@@ -233,6 +233,131 @@ class TestMiniMaxM3EPLB(unittest.TestCase):
             4,
         )
 
+    def test_expert_mapping_includes_redundant_slots(self) -> None:
+        """Redundant EPLB slots need loader entries or they stay uninitialized.
+
+        The loader writes experts through these mapping entries only; a missing
+        redundant count left the extra physical slots holding uninitialized
+        memory, and every routed token touching them read garbage.
+        """
+        moe = _make_moe_metadata()
+        model = minimax_module.MiniMaxM3Model.__new__(minimax_module.MiniMaxM3Model)
+        nn.Module.__init__(model)
+        model.config = SimpleNamespace(num_local_experts=8)
+        model.layers = nn.ModuleList([_FakeDecoderLayer(), _FakeDecoderLayer(moe)])
+
+        with (
+            patch.object(minimax_module, "MiniMaxM3DecoderLayer", _FakeDecoderLayer),
+            patch.object(
+                minimax_module,
+                "fused_moe_make_expert_params_mapping",
+                return_value=[],
+            ) as mapping,
+        ):
+            self.assertEqual(model.get_expert_mapping(), [])
+
+        kwargs = mapping.call_args.kwargs
+        self.assertEqual(kwargs["num_experts"], 8)
+        self.assertEqual(kwargs["num_redundant_experts"], 2)
+
+    def test_expert_mapping_spans_every_redundant_physical_slot(self) -> None:
+        """The real mapping generation must cover the replicated slots too."""
+        from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
+
+        mapping = fused_moe_make_expert_params_mapping(nn.Module(), "w1", "w2", "w3", 8, 2)
+
+        logical_by_slot: dict[int, set[int]] = {}
+        shards_by_slot: dict[int, set[str]] = {}
+        for _param_name, weight_name, expert_id, shard_id in mapping:
+            shards_by_slot.setdefault(expert_id, set()).add(shard_id)
+            logical_by_slot.setdefault(expert_id, set()).add(int(weight_name.split("experts.")[1].split(".")[0]))
+
+        # 8 routed experts plus 2 redundant slots, replicated from experts 0 and 1.
+        self.assertEqual(sorted(shards_by_slot), list(range(10)))
+        expected_logical = {**{i: i for i in range(8)}, 8: 0, 9: 1}
+        self.assertEqual({slot: next(iter(logical)) for slot, logical in logical_by_slot.items()}, expected_logical)
+        for shards in shards_by_slot.values():
+            self.assertEqual(shards, {"w1", "w2", "w3"})
+
+    def test_load_weights_writes_every_local_slot_of_a_replicated_expert(self) -> None:
+        """A replicated expert must be written into every local physical slot."""
+        model = minimax_module.MiniMaxM3Model.__new__(minimax_module.MiniMaxM3Model)
+        nn.Module.__init__(model)
+        model.config = SimpleNamespace(num_hidden_layers=1, num_mtp_modules=0)
+        model.layers = nn.ModuleList()
+        model.get_expert_mapping = lambda: [
+            ("experts.w13_weight", "experts.0.w1.weight", 0, "w1"),
+            ("experts.w13_weight", "experts.0.w1.weight", 8, "w1"),
+        ]
+
+        written: list[int] = []
+        param = nn.Parameter(torch.zeros(2, 2))
+
+        def weight_loader(_param, _weight, _name, shard_id, expert_id, return_success):
+            self.assertEqual(shard_id, "w1")
+            self.assertTrue(return_success)
+            written.append(expert_id)
+            return True
+
+        param.weight_loader = weight_loader
+        model._parameters["layers.0.block_sparse_moe.experts.w13_weight"] = param
+
+        model.load_weights([("layers.0.block_sparse_moe.experts.0.w1.weight", torch.zeros(2, 2))])
+
+        self.assertEqual(written, [0, 8])
+
+    def test_load_weights_counts_once_when_a_replica_is_not_local(self) -> None:
+        """A failed replica slot must not lose the parameter nor count it twice."""
+        model = minimax_module.MiniMaxM3Model.__new__(minimax_module.MiniMaxM3Model)
+        nn.Module.__init__(model)
+        model.config = SimpleNamespace(num_hidden_layers=1, num_mtp_modules=0)
+        model.layers = nn.ModuleList()
+        model.get_expert_mapping = lambda: [
+            ("experts.w13_weight", "experts.0.w1.weight", 0, "w1"),
+            ("experts.w13_weight", "experts.0.w1.weight", 8, "w1"),
+        ]
+
+        written: list[int] = []
+        param = nn.Parameter(torch.zeros(2, 2))
+
+        def weight_loader(_param, _weight, _name, shard_id, expert_id, return_success):
+            self.assertEqual(shard_id, "w1")
+            self.assertTrue(return_success)
+            written.append(expert_id)
+            return expert_id == 0
+
+        param.weight_loader = weight_loader
+        model._parameters["layers.0.block_sparse_moe.experts.w13_weight"] = param
+
+        loaded_params = model.load_weights([("layers.0.block_sparse_moe.experts.0.w1.weight", torch.zeros(2, 2))])
+
+        # Both local slots are attempted; the checkpoint tensor is counted once.
+        self.assertEqual(written, [0, 8])
+        self.assertEqual(loaded_params, {"layers.0.block_sparse_moe.experts.w13_weight"})
+
+    def test_expert_mapping_spreads_redundant_slots_over_ep_ranks(self) -> None:
+        """With EP > 1 the replicated slots are spread over the ranks, so the mapping must follow that layout."""
+        from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
+        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+        # The mapping takes the EP size from the routed experts of the model.
+        experts = RoutedExperts.__new__(RoutedExperts)
+        nn.Module.__init__(experts)
+        experts.moe_config = SimpleNamespace(ep_size=2)
+        experts.shared_expert_online_loader = None
+        model = nn.Module()
+        model.add_module("experts", experts)
+
+        mapping = fused_moe_make_expert_params_mapping(model, "w1", "w2", "w3", 8, 2)
+
+        logical_by_slot = {
+            expert_id: int(weight_name.split("experts.")[1].split(".")[0])
+            for _param_name, weight_name, expert_id, shard_id in mapping
+            if shard_id == "w1"
+        }
+        # Rank 0 owns the slots 0..4 and rank 1 the slots 5..9; each rank ends with a replicated expert.
+        self.assertEqual(logical_by_slot, {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 4, 6: 5, 7: 6, 8: 7, 9: 0})
+
     def test_model_without_sparse_layers_has_zero_expert_metadata(
         self,
     ) -> None:

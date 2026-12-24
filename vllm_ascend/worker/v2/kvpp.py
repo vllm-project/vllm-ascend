@@ -5,12 +5,31 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import torch
+from vllm.distributed.kv_transfer import get_kv_transfer_group
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_placement import build_kvpp_layer_layout, create_kvpp_cache_allocation_plan
+from vllm_ascend.core.kv_cache_placement import (
+    bundle_bytes,
+    get_kvpp_allocation_plan,
+)
 from vllm_ascend.distributed.kvpp import BroadcastKVPPTransport
 from vllm_ascend.distributed.parallel_state import get_kvpp_group
-from vllm_ascend.worker.kvpp_cache import get_kvpp_cache_specs
+
+
+def _uses_layerwise_store(transfer: Any) -> bool:
+    if transfer is None:
+        return False
+    extra_config = getattr(transfer, "kv_connector_extra_config", None) or {}
+    connectors = (
+        extra_config.get("connectors", [])
+        if transfer.kv_connector == "MultiConnector"
+        else [{"kv_connector": transfer.kv_connector, "kv_connector_extra_config": extra_config}]
+    )
+    return any(
+        connector.get("kv_connector") == "AscendStoreConnector"
+        and (connector.get("kv_connector_extra_config") or {}).get("use_layerwise", False)
+        for connector in connectors
+    )
 
 
 class KVPPRuntime:
@@ -38,17 +57,18 @@ class KVPPRuntime:
                 for name in group.layer_names
             }
         group = get_kvpp_group()
-        plan = create_kvpp_cache_allocation_plan(
-            vllm_config, get_kvpp_cache_specs(kv_cache_config), group.rank_in_group
-        )
+        plan = get_kvpp_allocation_plan(kv_cache_config)
+        if plan is None:
+            raise ValueError("KVPP requires an initialized KVPP allocation plan on kv_cache_config.")
         if not plan.layer_owner_ranks:
             return cls()
         layer_buffers = {}
         for name, bundle in plan.layer_bundles.items():
             if name not in plan.layer_owner_ranks:
                 continue
-            _, size = build_kvpp_layer_layout(bundle, plan.tensor_sizes, kv_cache_config.num_blocks)
-            first = kv_caches[name][0]
+            size = bundle_bytes(bundle, plan.logical_cache_spec, kv_cache_config.num_blocks)
+            cache = kv_caches[name]
+            first = cache if isinstance(cache, torch.Tensor) else cache[0]
             storage = first.untyped_storage()
             base = first.storage_offset() * first.element_size()
             # The allocator binds every component to this contiguous layer span.
@@ -57,6 +77,7 @@ class KVPPRuntime:
         scheduler = KVPPScheduler(
             transport=BroadcastKVPPTransport(group, plan.layer_owner_ranks, layer_buffers),
             attention_layer_names=tuple(layer_buffers),
+            layerwise=_uses_layerwise_store(vllm_config.kv_transfer_config),
         )
         for name in layer_buffers:
             static_forward_context[name].impl.layerwise_kv_cache_hook = scheduler
@@ -74,7 +95,10 @@ class KVPPRuntime:
 class KVPPScheduler:
     """Prefetch one layer ahead; Target execution ordinal selects scratch."""
 
-    def __init__(self, transport: BroadcastKVPPTransport, attention_layer_names: tuple[str, ...]) -> None:
+    def __init__(
+        self, transport: BroadcastKVPPTransport, attention_layer_names: tuple[str, ...], *, layerwise: bool = False
+    ) -> None:
+        self.layerwise = layerwise
         self.transport = transport
         self.attention_layer_names = attention_layer_names
         self._has_history = False
@@ -87,7 +111,7 @@ class KVPPScheduler:
     def schedule_forward(self, has_history: bool) -> None:
         self._has_history = has_history
         self._next_attention_layer_index = 0
-        if has_history:
+        if has_history and not self.layerwise:
             self.start_layer_prefetch(self.attention_layer_names[0])
 
     def start_layer_prefetch(self, layer_name: str) -> None:
@@ -97,11 +121,15 @@ class KVPPScheduler:
 
     def run_layer_prefetch(self, layer_name: str, cache_ready: Any) -> None:
         torch.npu.set_device(self._npu_device_id)
+        if self.layerwise:
+            get_kv_transfer_group().wait_for_layer_load_ready(layer_name)
         self.transport.prefetch(layer_name, cache_ready, self._kv_transfer_stream)
 
     def wait_for_layer(self, layer_name: str) -> None:
         if not self._has_history:
             return
+        if self.layerwise and self._prefetch_future is None:
+            self.start_layer_prefetch(layer_name)
         assert self._prefetch_future is not None
         self._prefetch_future.result()
         self._prefetch_future = None

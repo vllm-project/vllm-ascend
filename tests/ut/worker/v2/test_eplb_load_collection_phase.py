@@ -50,6 +50,8 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
             eplb_config=SimpleNamespace(
                 log_balancedness=log_balancedness,
                 policy=policy,
+                rebalance=True,
+                window_size=2,
                 communicator="torch_gloo",
             ),
         )
@@ -84,60 +86,15 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
 
     def test_setup_from_mapping_uses_current_upstream_contract(self):
         controller = self._make_controller()
-        model = MagicMock()
         model_config = object()
         mapping = torch.zeros((1, 1), dtype=torch.int32)
         state = MagicMock()
 
-        if not vllm_version_is("0.31.0"):
-            controller.state = state
-            with patch.object(AscendEplbState, "from_mapping") as from_mapping:
-                controller.setup_from_mapping(model_config, mapping)
-            state.update_mapping.assert_called_once_with(model_config, mapping)
-            from_mapping.assert_not_called()
-            self.assertIs(controller.state, state)
-            return
-
-        with (
-            patch("vllm_ascend.worker.v2.eplb.is_mixture_of_experts", return_value=True),
-            patch.object(AscendEplbState, "from_mapping", return_value=state) as from_mapping,
-        ):
-            controller.setup_from_mapping(model, model_config, mapping)
-
-        from_mapping.assert_called_once_with(
-            model=model,
-            model_config=model_config,
-            device=controller.device,
-            parallel_config=controller.parallel_config,
-            expanded_physical_to_logical=mapping,
-            policy=controller.eplb_policy,
-        )
-        self.assertIs(controller.state, state)
-        self.assertTrue(controller._has_registered_models)
-
-    @unittest.skipUnless(vllm_version_is("0.31.0"), "verified main updates the existing mapping state")
-    def test_setup_from_mapping_accepts_release_upstream_contract(self):
-        controller = self._make_controller()
-        model = MagicMock()
-        model_config = object()
-        mapping = torch.zeros((1, 2), dtype=torch.int32)
-        state = MagicMock()
-
-        with (
-            patch("vllm_ascend.worker.v2.eplb.is_mixture_of_experts", return_value=True),
-            patch.object(AscendEplbState, "from_mapping", return_value=state) as from_mapping,
-        ):
-            controller.setup_from_mapping(model, model_config, mapping, 1)
-
-        from_mapping.assert_called_once_with(
-            model=model,
-            model_config=model_config,
-            device=controller.device,
-            parallel_config=controller.parallel_config,
-            expanded_physical_to_logical=mapping,
-            num_valid_physical_experts=1,
-            policy=controller.eplb_policy,
-        )
+        controller.state = state
+        with patch.object(AscendEplbState, "from_mapping") as from_mapping:
+            controller.setup_from_mapping(model_config, mapping)
+        state.update_mapping.assert_called_once_with(model_config, mapping)
+        from_mapping.assert_not_called()
         self.assertIs(controller.state, state)
         self.assertTrue(controller._has_registered_models)
 
@@ -152,7 +109,12 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
                 controller.state = state
                 controller.set_batch_phase(batch_has_prefill=batch_has_prefill)
 
-                controller.prepare_forward(object(), 7)
+                if vllm_version_is("0.35.0"):
+                    controller.prepare_forward(object(), 7)
+                    state.set_step_kind.assert_not_called()
+                else:
+                    controller.prepare_forward(object(), 7, None, batch_has_prefill)
+                    state.set_step_kind.assert_called_once_with(batch_has_prefill)
 
                 state.prepare_forward.assert_not_called()
                 state._should_record_current_step.assert_called_once_with(log_stats=False)
@@ -171,7 +133,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state._suspended = False
         state.parallel_config = SimpleNamespace(
             enable_elastic_ep=False,
-            eplb_config=SimpleNamespace(log_balancedness_interval=1),
+            eplb_config=SimpleNamespace(log_balancedness_interval=1, rebalance=True),
         )
         state.device = torch.device("cpu")
         state.model_states = {}
@@ -180,7 +142,11 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state.expert_rearrangement_step_interval = 2
         state.expert_load_window_step = 0
         state.expert_load_window_size = 2
+        if not vllm_version_is("0.35.0"):
+            state.step_has_prefill = False
+            state.expert_load_window_has_prefill = torch.zeros(state.expert_load_window_size, dtype=torch.bool)
         state.should_record_tensor = None
+        state._should_record_value = None
         state._has_fresh_recorded_load = False
         return state
 
@@ -289,3 +255,63 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
                     state._has_fresh_recorded_load,
                     is_profile,
                 )
+
+
+def test_suppress_mirrors_onto_the_host_record_gate():
+    # step() reads the host mirror instead of the device tensor on the
+    # stepping hot path; suppression must keep it in lockstep with upstream's
+    # should_record_tensor clearing, including through nested scopes.
+    controller = TestEplbLoadCollectionPhase._make_controller()
+    state = MagicMock()
+    state._should_record_value = True
+    controller.state = state
+
+    with controller.suppress():
+        assert state._should_record_value is False
+        with controller.suppress():
+            assert state._should_record_value is False
+        assert state._should_record_value is False
+    assert state._should_record_value is True
+
+
+def test_suppress_clears_the_device_record_gate_for_synthetic_forwards():
+    # Warmup and capture forwards route synthetic tokens: upstream clears the
+    # device gate for the window, and the host mirror follows it.
+    controller = TestEplbLoadCollectionPhase._make_controller()
+    state = MagicMock()
+    state._should_record_value = True
+    controller.state = state
+
+    with controller.suppress():
+        state.should_record_tensor.fill_.assert_called_once_with(False)
+        assert controller.suppressed is True
+    assert controller.suppressed is False
+    assert state._should_record_value is True
+
+
+def test_idle_dummy_recording_keeps_both_record_gates():
+    # An idle DP dummy forward executes the tokens the other ranks sent; the
+    # suppression window must hold off stepping without clearing either the
+    # device gate (the kernels record under it) or the host mirror (step()
+    # reads it to keep those counts).
+    controller = TestEplbLoadCollectionPhase._make_controller()
+    state = MagicMock()
+    state._should_record_value = True
+    controller.state = state
+
+    with controller.idle_dummy_recording():
+        with controller.suppress():
+            state.should_record_tensor.fill_.assert_not_called()
+            assert state._should_record_value is True
+            assert controller.suppressed is True
+        assert controller.suppressed is False
+    assert state._should_record_value is True
+
+
+def test_suppress_without_a_state_is_a_passthrough():
+    controller = TestEplbLoadCollectionPhase._make_controller()
+    controller.state = None
+
+    with controller.suppress():
+        assert controller.suppressed is True
+    assert controller.suppressed is False

@@ -1,9 +1,13 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.batch_invariant.matmul import (
     addmm_batch_invariant,
     bmm_batch_invariant,
@@ -13,7 +17,7 @@ from vllm_ascend.ops.triton.batch_invariant.matmul import (
     matmul_persistent,
     mm_batch_invariant,
 )
-from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant, mean_dim
+from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant
 from vllm_ascend.ops.triton.batch_invariant.rmsnorm import rms_norm
 from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
@@ -45,6 +49,9 @@ def assert_kernel_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     )
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     ("m", "k", "n", "with_bias"),
@@ -74,6 +81,9 @@ def test_matmul_bias_persistent_kernel_precision(dtype, m, k, n, with_bias):
     assert_kernel_close(actual, expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
     ("m", "k", "n"),
@@ -95,13 +105,19 @@ def test_linear_persistent_kernel_precision(dtype, m, k, n):
     assert_kernel_close(actual, expected)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize(
-    ("shape", "dim", "keepdim"),
+    ("shape", "dim", "keepdim", "dtype"),
     [
-        pytest.param((3, 1031, 17), 1, False, id="middle-dim-multi-block"),
-        pytest.param((5, 7, 2051), -1, True, id="negative-last-dim-keepdim"),
-        pytest.param((2051, 3), 0, True, id="first-dim-keepdim"),
+        pytest.param(shape, dim, keepdim, dtype, id=f"{name}-{dtype_name}")
+        for shape, dim, keepdim, name, low_precision_dtype in (
+            ((3, 1031, 17), 1, False, "middle-dim-multi-block", (torch.bfloat16, "dtype1")),
+            ((5, 7, 2051), -1, True, "negative-last-dim-keepdim", (torch.bfloat16, "dtype1")),
+            ((2051, 3), 0, True, "first-dim-keepdim", (torch.float16, "dtype0")),
+        )
+        for dtype, dtype_name in (low_precision_dtype, (torch.float32, "dtype2"))
     ],
 )
 def test_mean_kernel_precision(dtype, shape, dim, keepdim):
@@ -109,12 +125,15 @@ def test_mean_kernel_precision(dtype, shape, dim, keepdim):
     torch.manual_seed(SEED)
     input_ = (torch.randn(shape, dtype=torch.float32) * 0.5).to(dtype=dtype, device=DEVICE)
 
-    actual = mean_dim(input_, dim=dim, keepdim=keepdim, dtype=dtype)
+    actual = mean_batch_invariant(input_, dim=[dim], keepdim=keepdim)
     expected = input_.cpu().float().mean(dim=dim, keepdim=keepdim).to(dtype)
 
     assert_kernel_close(actual, expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
     ("shape", "eps"),
@@ -140,6 +159,9 @@ def test_rms_norm_kernel_precision(dtype, shape, eps):
     assert_kernel_close(actual, expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize(
     ("shape", "dim"),
@@ -160,6 +182,9 @@ def test_softmax_batch_invariant_precision(dtype, shape, dim):
     assert_kernel_close(actual, expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_softmax_batch_invariant_numerical_stability(dtype):
     """Large logits must remain finite after max subtraction."""
@@ -176,6 +201,9 @@ def test_softmax_batch_invariant_numerical_stability(dtype):
     assert_kernel_close(actual, expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_matmul_wrappers_2d_precision(dtype):
     """Guard mm, addmm, and linear wrappers, including their bias paths."""
@@ -195,6 +223,9 @@ def test_matmul_wrappers_2d_precision(dtype):
     assert_kernel_close(linear_actual, biased_expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     ("a_shape", "b_shape"),
@@ -217,6 +248,9 @@ def test_matmul_batch_invariant_supported_shapes(dtype, a_shape, b_shape):
     assert_kernel_close(actual, expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("use_matmul", [False, True], ids=["bmm", "matmul"])
 def test_batched_matmul_out_parameter(use_matmul):
     """The out overload must write into and return the supplied tensor."""
@@ -235,12 +269,17 @@ def test_batched_matmul_out_parameter(use_matmul):
     assert_kernel_close(out, expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("keepdim", [False, True])
 def test_mean_batch_invariant_multiple_dims(dtype, keepdim):
     """Guard the wrapper's multi-dimension reduction path."""
     torch.manual_seed(SEED)
     input_ = (torch.randn((3, 17, 65), dtype=torch.float32) * 0.5).to(dtype=dtype, device=DEVICE)
+    # The sum of this sample overflows FP16 if cast before division.
+    input_[0].fill_(10000.0)
 
     actual = mean_batch_invariant(input_, dim=[1, 2], keepdim=keepdim, dtype=None)
     expected = input_.cpu().float().mean(dim=(1, 2), keepdim=keepdim).to(dtype)
@@ -248,6 +287,9 @@ def test_mean_batch_invariant_multiple_dims(dtype, keepdim):
     assert_kernel_close(actual, expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 def test_softmax_batch_invariant_honors_float32_dtype():
     """A requested FP32 output must not be silently cast back to BF16."""
     torch.manual_seed(SEED)
@@ -265,6 +307,9 @@ def test_softmax_batch_invariant_honors_float32_dtype():
     )
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "input_shape",
@@ -297,6 +342,9 @@ def test_linear_batch_invariant_nd_precision(dtype, input_shape):
     assert_kernel_close(actual, expected)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     ("alpha", "beta"),
@@ -327,3 +375,49 @@ def test_addmm_batch_invariant_alpha_beta_precision(dtype, alpha, beta):
     expected = (expected + beta * input_.cpu().float()).to(dtype)
 
     assert_kernel_close(actual, expected)
+
+
+def _check_mean_dispatch(_rank):
+    import vllm_ascend.batch_invariant as bi
+
+    init_device_properties_triton()
+    x = torch.full((1, 8), 10000.0, dtype=torch.float16, device=DEVICE)
+    with patch.object(bi, "mean_batch_invariant", wraps=mean_batch_invariant) as spy:
+        bi.enable_batch_invariant_mode()
+        actual = torch.mean(x, dim=1)
+        spy.assert_called_once()
+        torch.testing.assert_close(actual.cpu(), torch.tensor([10000.0], dtype=torch.float16), rtol=0, atol=0)
+
+        torch.manual_seed(SEED)
+        batch = torch.randn((5, 3, 1031), device=DEVICE)
+        single = torch.mean(batch[:1], dim=(1, 2))
+        batched = torch.mean(batch, dim=(1, 2))
+        torch.testing.assert_close(single.cpu(), batched[:1].cpu(), rtol=0, atol=0)
+
+        # Converting this integer to FP32 would lose the low bit.
+        integer = torch.tensor([16777217], dtype=torch.int32, device=DEVICE)
+        torch.testing.assert_close(torch.mean(integer, dim=0).cpu(), integer[0].cpu())
+
+        values = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        device_values = values.to(DEVICE)
+        for dim, dtype in [(None, None), ((), None), (-1, torch.float16), ((-1, 1), torch.bfloat16)]:
+            expected = values.mean(dim=dim, keepdim=True, dtype=dtype)
+            result = torch.mean(device_values, dim=dim, keepdim=True, dtype=dtype)
+            torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+        for value, dim in [(values[0, 0, 0], 0), (values[:0], 1)]:
+            result = torch.mean(value.to(DEVICE), dim=dim)
+            torch.testing.assert_close(result.cpu(), value.mean(dim=dim))
+
+        with pytest.raises(RuntimeError):
+            torch.mean(device_values, dim=(1, -2))
+        with pytest.raises(IndexError):
+            torch.mean(device_values, dim=3)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+def test_mean_batch_invariant_dispatch():
+    # Registration and the AscendC monkey patches are process-wide.
+    torch.multiprocessing.spawn(_check_mean_dispatch, nprocs=1)

@@ -33,6 +33,61 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     _resolve_vocab_parallel_plan,
 )
 
+
+@pytest.mark.parametrize(
+    ("has_hook", "tp_size", "has_bias", "accepted"),
+    [
+        (True, 1, False, True),
+        (True, 1, False, False),
+        (False, 1, False, False),
+        (True, 2, False, False),
+        (True, 1, True, False),
+    ],
+)
+def test_optional_head_projection(monkeypatch, has_hook, tp_size, has_bias, accepted):
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    hidden = torch.empty((4, 8), device="meta")
+    bias = torch.empty(16, device="meta") if has_bias else None
+    head = SimpleNamespace(tp_size=tp_size)
+    logits = torch.empty((4, 16), device="meta")
+    hook = MagicMock(return_value=logits if accepted else None)
+    if has_hook:
+        head.projection_hook = hook
+    fallback = MagicMock()
+    monkeypatch.setattr(LogitsProcessor, "_apply_head", fallback)
+    config = MagicMock()
+    config.model_config.head_dtype = None
+    with set_current_vllm_config(config):
+        processor = AscendLogitsProcessor(16)
+        result = processor._apply_head(head, hidden, bias)
+
+    if has_hook and tp_size == 1 and not has_bias:
+        hook.assert_called_once_with(head, hidden, processor.head_dtype)
+    else:
+        hook.assert_not_called()
+    if accepted:
+        assert result is logits
+        fallback.assert_not_called()
+    else:
+        assert result is fallback.return_value
+        fallback.assert_called_once_with(head, hidden, bias)
+
+
+def test_draft_projection_uses_local_shard_without_changing_target():
+    config = MagicMock()
+    config.model_config.head_dtype = torch.float32
+    with set_current_vllm_config(config):
+        processor = AscendLogitsProcessor(16)
+    head = SimpleNamespace(tp_size=4, projection_hook=MagicMock())
+    hidden = torch.empty((4, 8), device="meta")
+    project = MagicMock()
+    processor.projection_hook = project
+    assert processor._apply_head(head, hidden, None) is project.return_value
+    project.assert_called_once_with(head, hidden, processor.head_dtype)
+    head.projection_hook.assert_not_called()
+
+
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 128
 
 
@@ -52,9 +107,6 @@ class TestCustomVocabParallelEmbedding(unittest.TestCase):
         self.mock_pcp_group.world_size = 1
         self.mock_pcp_group.rank_in_group = 0
 
-        parallel_state._MLP_TP = self.mock_group
-        parallel_state._OTP = self.mock_group
-
         mock_vllm_config = MagicMock()
         mock_vllm_config.additional_config = {}
         self.mock_ascend_config = MagicMock()
@@ -62,6 +114,8 @@ class TestCustomVocabParallelEmbedding(unittest.TestCase):
         self.mock_ascend_config.finegrained_tp_config.embedding_tensor_parallel_size = 2
 
         self.patches = [
+            patch.object(parallel_state, "_MLP_TP", self.mock_group),
+            patch.object(parallel_state, "_OTP", self.mock_group),
             patch("vllm_ascend.utils.get_ascend_config", return_value=self.mock_ascend_config),
             patch("vllm_ascend.distributed.parallel_state.get_lmhead_tp_group", return_value=self.mock_group),
             patch(
@@ -337,7 +391,13 @@ def _exchange_embedding(monkeypatch, mode, tp_rank=0, tp_size=1, exchange_rank=0
 
 @pytest.mark.parametrize(
     "mode,tp_size",
-    [(VocabParallelMode.PCP_X_TP, 1), (VocabParallelMode.PCP_X_TP, 2), (VocabParallelMode.FINE_GRAINED, 1)],
+    [
+        (VocabParallelMode.PCP_X_TP, 1),
+        (VocabParallelMode.PCP_X_TP, 2),
+        (VocabParallelMode.FINE_GRAINED, 1),
+        # Fine-grained embedding TP composed with standard TP.
+        (VocabParallelMode.FINE_GRAINED, 2),
+    ],
 )
 def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
     def run_batch(layer, weight, ids, span, tp_rank, rank):
@@ -349,6 +409,13 @@ def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
         local_contribution = expected * (gathered // layer.num_embeddings_per_partition == layer.tp_rank).unsqueeze(-1)
         tp_contribution = expected * (gathered // (8 // tp_size) == tp_rank).unsqueeze(-1)
         events = []
+        embedding = layer.quant_method.embedding
+        lookup_output = None
+
+        def capture_embedding(*args):
+            nonlocal lookup_output
+            lookup_output = embedding(*args)
+            return lookup_output
 
         def all_gather(input_, dim):
             events.append("gather")
@@ -359,6 +426,7 @@ def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
         def reduce_scatter(input_, dim):
             events.append("scatter")
             assert dim == 0
+            assert lookup_output is not None and input_.data_ptr() == lookup_output.data_ptr()
             torch.testing.assert_close(input_, local_contribution)
             return tp_contribution.reshape(2, span, 2)[rank].clone()
 
@@ -371,7 +439,8 @@ def test_embedding_exchange_batch_lifecycle(monkeypatch, mode, tp_size):
         monkeypatch.setattr(layer.token_exchange_group, "all_gather", all_gather, raising=False)
         monkeypatch.setattr(layer.token_exchange_group, "reduce_scatter", reduce_scatter, raising=False)
         monkeypatch.setattr(torch.ops.vllm, "all_reduce", all_reduce)
-        output = layer(ids[rank])
+        with patch.object(layer.quant_method, "embedding", capture_embedding):
+            output = layer(ids[rank])
         torch.testing.assert_close(output, weight[ids[rank]])
         assert events == ["gather", "scatter"] + (["reduce"] if tp_size > 1 else [])
 
@@ -410,11 +479,12 @@ def test_embedding_exchange_rejects_invalid_batch_before_communication(monkeypat
     gather.assert_not_called()
 
 
-def test_embedding_exchange_compilation(monkeypatch):
+@pytest.mark.parametrize("mode", [VocabParallelMode.PCP_X_TP, VocabParallelMode.FINE_GRAINED])
+def test_embedding_exchange_compilation(monkeypatch, mode):
     """AOT must keep scratch batch-sized and preserve outputs across calls."""
     # CPU UTs mock NPU APIs; Dynamo must not query a real accelerator stream.
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
-    layer, weight = _exchange_embedding(monkeypatch, VocabParallelMode.PCP_X_TP)
+    layer, weight = _exchange_embedding(monkeypatch, mode)
     monkeypatch.setattr(layer.token_exchange_group, "all_gather", lambda x, dim: x.repeat(2), raising=False)
     monkeypatch.setattr(
         layer.token_exchange_group, "reduce_scatter", lambda x, dim: x[: x.shape[0] // 2].clone(), raising=False
@@ -427,17 +497,90 @@ def test_embedding_exchange_compilation(monkeypatch):
 
     torch._dynamo.reset()
     compiled = torch.compile(layer.forward, backend=aot_autograd(fw_compiler=compiler), fullgraph=True, dynamic=True)
+    # The mock returns only rank 0's contribution, including zeros for non-local IDs.
+    weight[layer.num_embeddings_per_partition :] = 0
     outputs = []
     with override_forward_context(ForwardContext({}, {}, {})):
-        for ids in [[1, 2], [3], [2, 1, 3, 2], [], [1, 3]]:
+        for ids in [[0, 4], [3], [2, 1, 3, 2], [], [1, 3]]:
             ids = torch.tensor(ids, dtype=torch.long)
             output = compiled(ids)
             outputs.append((output, weight[ids]))
         for output, expected in outputs:
             torch.testing.assert_close(output, expected)
     assert graphs
+    for graph in graphs:
+        targets = [node.target for node in graph.graph.nodes]
+        # The mock ReduceScatter slices the masked rows and clones its result.
+        lookup = targets.index(torch.ops.aten.embedding.default)
+        scatter = targets.index(torch.ops.aten.slice.Tensor, lookup)
+        masking = set(targets[lookup + 1 : scatter])
+        assert torch.ops.aten.where.self in masking
+        assert masking.isdisjoint(
+            {torch.ops.aten.masked_fill.Scalar, torch.ops.aten.clone.default, torch.ops.aten.copy_.default}
+        )
     assert all("slice_scatter" not in str(node.target) for graph in graphs for node in graph.graph.nodes)
     assert not any(name.startswith("_embed_") for name in vars(layer))
+
+
+def _composed_lmhead(monkeypatch, lmtp_rank, lmtp_world, tp_rank, tp_world):
+    """Build an LM head under a composed finegrained x standard-TP topology."""
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    lmtp_group = SimpleNamespace(rank_in_group=lmtp_rank, world_size=lmtp_world)
+    tp_group = SimpleNamespace(rank_in_group=tp_rank, world_size=tp_world)
+    for name, value in (
+        ("get_tp_group", tp_group),
+        ("get_lmhead_tp_group", lmtp_group),
+        ("enable_pcp_embedding_lmhead_weight_sharding", False),
+        ("embedding_tp_enable", False),
+        ("lmhead_tp_enable", True),
+    ):
+        monkeypatch.setattr(f"{module}.{name}", lambda value=value: value)
+    return AscendParallelLMHead(
+        num_embeddings=50,
+        embedding_dim=8,
+        org_num_embeddings=40,
+        padding_size=8,
+        prefix="lm_head",
+    )
+
+
+def test_composed_lmhead_shards_tile_padded_vocabulary(monkeypatch):
+    """The composed (finegrained x TP) encoding shards the vocabulary over the
+    TP-outer / fine-grained-inner grid: every tp_rank x lmtp_rank combination
+    gets a unique shard that tiles the padded vocabulary evenly."""
+    heads = [_composed_lmhead(monkeypatch, lmtp_rank, 2, tp_rank, 2) for tp_rank in range(2) for lmtp_rank in range(2)]
+
+    # shard ranks are unique, consecutive, and drive an even vocab split.
+    assert sorted(h.tp_rank for h in heads) == list(range(4))
+    for head in heads:
+        assert head.tp_size == 4
+        assert head.output_gather_group is not None
+        assert head.num_embeddings_per_partition == head.num_embeddings_padded // 4
+        assert head.shard_indices.org_vocab_start_index == head.org_vocab_size_padded * head.tp_rank // head.tp_size
+    # Org spans, concatenated in shard order, tile [0, org_vocab_size_padded).
+    org_spans = sorted((h.shard_indices.org_vocab_start_index, h.shard_indices.org_vocab_end_index) for h in heads)
+    assert org_spans[0][0] == 0
+    assert all(org_spans[i][1] == org_spans[i + 1][0] for i in range(len(org_spans) - 1))
+    assert org_spans[-1][1] == heads[0].org_vocab_size_padded
+
+
+@pytest.mark.parametrize(
+    "lmtp_world,tp_world,expected_padding",
+    [(2, 2, 8), (4, 4, 16), (8, 3, 24)],
+)
+def test_composed_lmhead_padding_covers_shard_count(monkeypatch, lmtp_world, tp_world, expected_padding):
+    """The padding granularity grows to the lcm with the shard count so the
+    padded vocabulary always divides evenly across the composed grid."""
+    head = _composed_lmhead(monkeypatch, 0, lmtp_world, 0, tp_world)
+
+    assert head.tp_size == lmtp_world * tp_world
+    assert head.padding_size == expected_padding
+    assert head.num_embeddings_padded % head.tp_size == 0
+    assert head.output_gather_group is not None
+    # tp_world == 1 keeps the legacy padding untouched (backwards compatible).
+    pure_dp = _composed_lmhead(monkeypatch, 1, lmtp_world, 0, 1)
+    assert pure_dp.padding_size == 8
+    assert pure_dp.output_gather_group is None
 
 
 class TestVocabParallelPlan(unittest.TestCase):
@@ -447,36 +590,68 @@ class TestVocabParallelPlan(unittest.TestCase):
         def group(rank, world_size):
             return MagicMock(rank_in_group=rank, world_size=world_size)
 
-        tp_group = group(1, 2)
         pcp_group = group(1, 2)
         embed_group = group(2, 4)
         lmhead_group = group(3, 4)
         pcp_config = MagicMock()
         pcp_config.parallel_config.prefill_context_parallel_size = 2
-        cases: tuple[tuple[str, str, bool, bool, bool, bool, VocabParallelMode, int, int], ...] = (
-            ("replicated", "layers.0.markov_head", True, False, False, False, VocabParallelMode.REPLICATED, 0, 1),
-            ("standard", "model.norm", False, False, False, False, VocabParallelMode.STANDARD, 1, 2),
+        cases: tuple[
+            tuple[str, str, bool, bool, bool, bool, int, int, VocabParallelMode, int, int],
+            ...,
+        ] = (
+            ("replicated", "layers.0.markov_head", True, False, False, False, 0, 1, VocabParallelMode.REPLICATED, 0, 1),
+            ("standard", "model.norm", False, False, False, False, 1, 2, VocabParallelMode.STANDARD, 1, 2),
             (
-                "fine-grained embedding",
+                "fine-grained embedding (pure dp)",
                 "model.embed_tokens",
                 False,
                 False,
                 True,
                 False,
+                0,
+                1,
                 VocabParallelMode.FINE_GRAINED,
                 2,
                 4,
             ),
             (
-                "fine-grained lm head",
+                "composed embedding (finegrained x tp)",
+                "model.embed_tokens",
+                False,
+                False,
+                True,
+                False,
+                1,
+                2,
+                VocabParallelMode.FINE_GRAINED,
+                1 * 4 + 2,
+                4 * 2,
+            ),
+            (
+                "fine-grained lm head (pure dp)",
                 "lm_head",
                 False,
                 False,
                 False,
                 True,
+                0,
+                1,
                 VocabParallelMode.FINE_GRAINED,
                 3,
                 4,
+            ),
+            (
+                "composed lm head (finegrained x tp)",
+                "lm_head",
+                False,
+                False,
+                False,
+                True,
+                1,
+                2,
+                VocabParallelMode.FINE_GRAINED,
+                1 * 4 + 3,
+                4 * 2,
             ),
             (
                 "pcp embedding",
@@ -485,6 +660,8 @@ class TestVocabParallelPlan(unittest.TestCase):
                 True,
                 False,
                 False,
+                1,
+                2,
                 VocabParallelMode.PCP_X_TP,
                 3,
                 4,
@@ -496,13 +673,16 @@ class TestVocabParallelPlan(unittest.TestCase):
                 True,
                 False,
                 False,
+                1,
+                2,
                 VocabParallelMode.PCP_X_TP,
                 3,
                 4,
             ),
         )
 
-        for name, prefix, disable_tp, pcp, embed_tp, lmhead_tp, mode, rank, world_size in cases:
+        for name, prefix, disable_tp, pcp, embed_tp, lmhead_tp, tp_rank, tp_world, mode, rank, world_size in cases:
+            tp_group = group(tp_rank, tp_world)
             with (
                 self.subTest(name=name),
                 patch(
@@ -524,12 +704,17 @@ class TestVocabParallelPlan(unittest.TestCase):
 
             self.assertIs(plan.mode, mode)
             self.assertEqual((plan.shard_rank, plan.shard_world_size), (rank, world_size))
+            expected_tp_gather = tp_group if name == "composed lm head (finegrained x tp)" else None
+            self.assertIs(plan.output_gather_group, expected_tp_gather)
             if name == "pcp embedding":
                 self.assertIs(plan.token_exchange_group, pcp_group)
                 self.assertIs(plan.output_reduce_group, tp_group)
-            elif name == "fine-grained embedding":
+            elif name == "fine-grained embedding (pure dp)":
                 self.assertIs(plan.token_exchange_group, embed_group)
                 self.assertIsNone(plan.output_reduce_group)
+            elif name == "composed embedding (finegrained x tp)":
+                self.assertIs(plan.token_exchange_group, embed_group)
+                self.assertIs(plan.output_reduce_group, tp_group)
             elif mode is VocabParallelMode.STANDARD:
                 self.assertIsNone(plan.token_exchange_group)
                 self.assertIs(plan.output_reduce_group, tp_group)
@@ -539,6 +724,7 @@ class TestVocabParallelPlan(unittest.TestCase):
 
         non_pcp_config = MagicMock()
         non_pcp_config.parallel_config.prefill_context_parallel_size = 1
+        tp_group = group(1, 2)
         with (
             patch(
                 "vllm_ascend.ops.vocab_parallel_embedding.enable_pcp_embedding_lmhead_weight_sharding",
@@ -601,6 +787,8 @@ class TestAscendLogitsProcessor(unittest.TestCase):
         self.mock_group.world_size = 2
         self.mock_group.rank_in_group = 0
         self.mock_pcp_group = MagicMock(world_size=1, rank_in_group=0)
+        # Trivial TP group keeps the pure-DP (pre-composition) semantics.
+        self.mock_tp_group = MagicMock(world_size=1, rank_in_group=0)
         self.mock_ascend_config = MagicMock()
 
         self.mock_quant_method = MagicMock()
@@ -610,6 +798,7 @@ class TestAscendLogitsProcessor(unittest.TestCase):
         self.patches = [
             patch("vllm_ascend.ops.vocab_parallel_embedding.get_lmhead_tp_group", return_value=self.mock_group),
             patch("vllm_ascend.ops.vocab_parallel_embedding.lmhead_tp_enable", return_value=True),
+            patch("vllm_ascend.ops.vocab_parallel_embedding.get_tp_group", return_value=self.mock_tp_group),
             patch(
                 "vllm_ascend.ops.vocab_parallel_embedding.get_pcp_group",
                 return_value=self.mock_pcp_group,
@@ -654,6 +843,8 @@ class TestAscendLogitsProcessor(unittest.TestCase):
         self.mock_all_to_all_single.assert_called_once()
         # [N/P, V] after redistribution, then truncated to org_vocab_size.
         self.assertEqual(logits.shape, (1, self.vocab_size))
+        # Pure fine-grained TP (tp == 1) must not touch TP state at all.
+        self.mock_tp_group.all_gather.assert_not_called()
 
     def test_get_logits_replicated_head_takes_normal_path(self):
         """A replicated head (tp_size==1, e.g. the DSpark Markov w2) must not
@@ -692,6 +883,42 @@ class TestAscendLogitsProcessor(unittest.TestCase):
         mock_lmheadtp.assert_called_once_with(hidden_states, sharded_head, None)
         mock_normal.assert_not_called()
 
+    def test_get_logits_lmheadtp_composes_tp_gather(self):
+        """With standard TP composed in, the LM-head path reconstructs the
+        fine-grained spans first (all-to-all) and only then gathers the
+        remaining vocabulary spans over the TP group, so the TP collective
+        carries the local token rows rather than the whole group's."""
+        processor = AscendLogitsProcessor(vocab_size=self.vocab_size)
+        # Composed layout: fine-grained group of 2 x standard TP of 2. The
+        # setUp patches keep the fine-grained exchange; retarget the TP group.
+        self.mock_tp_group.configure_mock(world_size=2, rank_in_group=1)
+        events = []
+
+        def tp_all_gather(logits, *, dim):
+            events.append(("tp", dim, tuple(logits.shape)))
+            return torch.cat((logits, logits + 20), dim=dim)
+
+        self.mock_tp_group.all_gather.side_effect = tp_all_gather
+        lmhead = AscendParallelLMHead(
+            num_embeddings=self.num_embeddings, embedding_dim=self.embedding_dim, prefix="lm_head"
+        )
+        # The head itself must have resolved the composed layout.
+        self.assertEqual((lmhead.tp_rank, lmhead.tp_size), (1 * 2 + 0, 4))
+        # Emit the real per-partition width so the gathered shape is meaningful:
+        # P fine-grained shards of one TP column add up to V / T.
+        shard_width = lmhead.num_embeddings_per_partition
+        self.mock_quant_method.apply.return_value = torch.randn(2, shard_width)
+        lmhead.quant_method = self.mock_quant_method
+        lmhead.quant_method.apply = self.mock_quant_method.apply
+
+        logits = processor._get_logits(torch.randn(1, self.org_num_embeddings), lmhead, None)
+
+        # The TP gather runs after the all-to-all and carries the redistributed
+        # [N/P, P * V/(P*T)] shape; the truncated result is the org vocabulary.
+        self.assertEqual(events, [("tp", -1, (1, 2 * shard_width))])
+        self.assertEqual(logits.shape, (1, self.vocab_size))
+        self.mock_all_to_all_single.assert_called_once()
+
     def test_get_logits_pcp_reconstructs_vocab_in_group_order(self):
         processor = AscendLogitsProcessor(vocab_size=7)
         lm_head = MagicMock(parallel_mode=VocabParallelMode.PCP_X_TP)
@@ -719,3 +946,17 @@ class TestAscendLogitsProcessor(unittest.TestCase):
 
         self.assertEqual(events, [("pcp", -1), ("tp", -1)])
         self.assertTrue(torch.equal(logits, torch.tensor([[0.0, 1.0, 10.0, 11.0, 20.0, 21.0, 30.0]])))
+
+
+def test_tied_embedding_uses_lmhead_exchange(monkeypatch):
+    layer, _ = _exchange_embedding(monkeypatch, VocabParallelMode.FINE_GRAINED)
+    group = SimpleNamespace(world_size=2, device_group=None, all_gather=lambda hidden, dim: torch.cat((hidden, hidden)))
+    module = "vllm_ascend.ops.vocab_parallel_embedding"
+    monkeypatch.setattr(f"{module}.get_lmhead_tp_group", lambda: group)
+    monkeypatch.setattr(f"{module}.dist.all_to_all_single", lambda output, source, **kwargs: output.copy_(source))
+    config = MagicMock()
+    config.model_config.head_dtype = None
+    with set_current_vllm_config(config):
+        processor = AscendLogitsProcessor(vocab_size=8)
+        logits = processor._get_logits(torch.ones(1, 2), layer)
+    assert logits.shape == (1, 8)

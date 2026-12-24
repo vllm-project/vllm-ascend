@@ -19,7 +19,7 @@ the host between steps, then ``run_fullgraph`` per step.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
@@ -40,10 +40,13 @@ from vllm_ascend._310p.worker.v2.spec_utils import set_draft_step_host
 from vllm_ascend.compilation.updatable_graph import SharedSource, UpdatableGraph
 from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
-from vllm_ascend.worker.v2.spec_decode.autoregressive.aclgraph import (
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 
 class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
@@ -82,6 +85,7 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        pcp_manager: PCPManager | None = None,
     ) -> None:
         if not self.is_draft_model_prefill:
             self._capture_decode_per_step(
@@ -103,6 +107,7 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                 attn_groups,
                 kv_cache_config,
                 progress_bar_desc=progress_bar_desc,
+                pcp_manager=pcp_manager,
             )
 
         from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -140,6 +145,7 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                 attn_groups,
                 kv_cache_config,
                 progress_bar_desc=progress_bar_desc,
+                pcp_manager=pcp_manager,
             )
         finally:
             AscendInputBatch.make_dummy = orig_make_dummy  # type: ignore[method-assign]
@@ -159,10 +165,19 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
             "(CPU slot_mapping updated between steps, outside capture)."
         )
 
+        # Graphs bind tensor addresses: retain metadata for their lifetime.
+        self._decode_capture_attn_metadata = {}
+        # Capture-stable staging buffers for per-step decode outputs so step >= 2
+        # never overwrites draft_tokens[:, 1] and can feed hidden_states forward.
+        self._decode_step_draft_tokens = torch.empty(
+            (self.max_num_reqs,),
+            dtype=self.speculator.draft_tokens.dtype,
+            device=self.speculator.device,
+        )
+        self._decode_step_hidden_states = torch.empty_like(self.speculator.hidden_states[: self.max_num_reqs])
         with communicator_switch(), model_capture_wrapper(self.speculator, False):
 
-            def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
-                del warmup
+            def create_forward_fn(desc: BatchExecutionDescriptor):
                 num_tokens = desc.num_tokens
                 num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
                 num_tokens_across_dp = (
@@ -208,12 +223,11 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                 set_draft_step_host(1)
 
                 def run(cg_mode: CUDAGraphMode) -> None:
-                    del cg_mode
                     # Record model forward + sample + device-only draft write.
                     # Do NOT call update_draft_inputs_cpu / attn metadata H2D
                     # (pageable memcpy is banned under NPU GLOBAL capture).
                     self.speculator._prepare_eplb_forward(num_reqs)
-                    last_hidden_states, _hidden_states = self.speculator._run_model(
+                    last_hidden_states, hidden_states = self.speculator._run_model(
                         num_tokens,
                         attn_metadata,
                         slot_by_layer,
@@ -232,14 +246,17 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
                         self.speculator.current_draft_step,
                         self.speculator.draft_logits,
                     )
-                    # Persist sampled drafts into the capture-stable buffer.
-                    self.speculator.draft_tokens[:num_reqs, 1].copy_(draft_tokens[:num_reqs])
+                    # Persist sampled drafts and feedback hidden states into staging buffers.
+                    self._decode_step_draft_tokens[:num_reqs].copy_(draft_tokens[:num_reqs])
+                    self._decode_step_hidden_states[:num_reqs].copy_(hidden_states[:num_reqs])
+                    if cg_mode == CUDAGraphMode.FULL:
+                        self._decode_capture_attn_metadata[desc] = attn_metadata
 
                 return run
 
             CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
 
-    def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+    def run_fullgraph(self, desc: BatchExecutionDescriptor) -> Any:
         logger.info_once(
             "ACL graph replay is active for the 310P draft model (%s, logged once).",
             "prefill" if self.is_draft_model_prefill else "per-step decode",
@@ -260,5 +277,16 @@ class AutoRegressiveAclGraphManager310(AutoRegressiveAclGraphManager):
         # after host-side slot/seq updates (done by the speculator loop).
         pending_attn = getattr(self.speculator, "_pending_draft_attn_metadata", None)
         if pending_attn is not None:
+            capture_attn = self._decode_capture_attn_metadata[desc]
+            if capture_attn is not None:
+                for layer_name, captured in capture_attn.items():
+                    runtime = pending_attn[layer_name]
+                    if captured is None or runtime is None:
+                        continue
+                    # Python metadata replacement does not rebind PA arguments.
+                    captured.seq_lens.copy_(runtime.seq_lens, non_blocking=True)
+                    if captured.block_tables.data_ptr() != runtime.block_tables.data_ptr():
+                        captured.block_tables.copy_(runtime.block_tables, non_blocking=True)
             ms.attn_metadata = pending_attn
-        return CudaGraphManager.run_fullgraph(self, desc)
+        CudaGraphManager.run_fullgraph(self, desc)
+        return self._decode_step_draft_tokens, self._decode_step_hidden_states

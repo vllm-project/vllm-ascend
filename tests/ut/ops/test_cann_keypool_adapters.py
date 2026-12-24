@@ -17,8 +17,8 @@ def mock_triton_launch_config(monkeypatch):
     monkeypatch.setattr(adapters, "triton", triton)
 
 
-@pytest.mark.parametrize("retained_width,cp_start", [(0, None), (3, 2)])
-def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch, retained_width, cp_start):
+@pytest.mark.parametrize("retained_width", [0, 3])
+def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch, retained_width):
     launch = MagicMock()
     monkeypatch.setattr(adapters, "_build_keypool_metadata_kernel", launch)
     common = SimpleNamespace(
@@ -43,17 +43,7 @@ def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch
     buffers = SimpleNamespace(
         **{name: torch.empty(5, dtype=torch.int64) for name in (*fields, "start_offsets", "pooled_slot_mapping")}
     )
-    query = (
-        None
-        if cp_start is None
-        else SimpleNamespace(
-            positions=buffers.positions[cp_start:4],
-            **{name: torch.empty(2, dtype=torch.int64) for name in ("cum_query_lens", "seq_lens", "pool_tail")},
-        )
-    )
-    result = adapters.build_keypool_metadata(
-        common, buffers, 4, 3, 128, 4, query_metadata=query, local_start=cp_start or 0
-    )
+    result = adapters.build_keypool_metadata(common, buffers, 4, 3, 128, 4)
     for view, name, size in zip(result, fields, (4, 4, 2, 2, 3, 2, 2, 2)):
         assert view.data_ptr() == getattr(buffers, name).data_ptr()
         assert view.shape == (size,)
@@ -63,14 +53,6 @@ def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch
     assert args[1] is common.seq_lens
     assert args[2] is common.positions
     assert args[3] is common.slot_mapping
-    if query is None:
-        assert args[-6:] == (None, None, None, 0, 0, False)
-    else:
-        assert args[-6] is query.cum_query_lens
-        assert args[-5] is query.seq_lens
-        assert args[-4] is query.pool_tail
-        assert args[-3:] == (cp_start, 4, True)
-
     tail_buffers = {name: torch.empty(2, 7, dtype=torch.int64) for name in ("history", "writes", "state", "retained")}
     tail_buffers["history"] = torch.empty(2, 4, dtype=torch.int64)
     tail = adapters.build_tail_inputs(common, 4, 7, 80, retained_width, tail_buffers)
@@ -101,35 +83,44 @@ def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch
 
 
 @pytest.mark.parametrize("use_output_buffer", [False, True])
-def test_business_shape_index_packing_reuses_output_without_running_kernel(monkeypatch, use_output_buffer):
+@pytest.mark.parametrize("pooled_indices", [False, True], ids=["token-ids", "pool-ids"])
+def test_index_packing_launch_and_output_storage(monkeypatch, pooled_indices, use_output_buffer):
     launch = MagicMock()
     monkeypatch.setattr(adapters, "_pack_indices_kernel", launch)
-    adapters.triton.next_power_of_2.return_value = 4096
-    indices = torch.empty(3, 2051, dtype=torch.int32)
+    indices = torch.empty(3, 512 if pooled_indices else 2051, dtype=torch.int32)
     storage = torch.empty(5, 2080, dtype=torch.int32) if use_output_buffer else None
     metadata = SimpleNamespace(
         positions=torch.empty(2, dtype=torch.int64), cum_query_lens=torch.empty(2, dtype=torch.int64)
     )
-    result = adapters.pack_keypool_indices(indices, metadata, 2048, 4, storage)
-    output = storage if use_output_buffer else indices
+    options = {"pooled_indices": True} if pooled_indices else {}
+    result = adapters.pack_keypool_indices(indices, metadata, 2048, 4, storage, **options)
     assert result.shape == (3, 1, 2051)
-    assert result.data_ptr() == output.data_ptr()
-    assert result.stride(0) == output.stride(0)
+    if storage is not None:
+        assert result.data_ptr() == storage.data_ptr()
+    elif pooled_indices:
+        assert result.data_ptr() != indices.data_ptr()
+    else:
+        assert result.data_ptr() == indices.data_ptr()
+    width = storage.shape[1] if storage is not None else 2051
+    assert result.stride(0) == width
+    launch.__getitem__.assert_called_once_with((3,))
     args = launch.__getitem__.return_value.call_args.args
     assert args[0] is indices
     assert args[1] is metadata.positions
     assert args[2] is metadata.cum_query_lens
-    assert args[3].data_ptr() == output.data_ptr()
-    assert args[4:11] == (2051, output.stride(0), 2048, 4, 2, output.shape[1], 4096)
+    assert args[3].data_ptr() == result.data_ptr()
+    assert args[4:] == (indices.stride(0), width, 2048, 4, 2, width, pooled_indices, 4096)
 
 
-def test_cache_writer_passes_padded_page_and_block_layout_without_running_kernel(monkeypatch):
+@pytest.mark.parametrize("quantized", [False, True])
+def test_cache_writer_passes_padded_page_and_block_layout_without_running_kernel(monkeypatch, quantized):
     launch = MagicMock()
     monkeypatch.setattr(adapters, "_write_keypool_caches_kernel", launch)
     dim = 128
     tail = torch.empty(3, 80, 2 * dim)[:, :7]
-    cache = torch.empty(3, 48, 1, dim)[:, :32]
-    pooled = torch.empty(4, dim + 64)[:, :dim]
+    cache = torch.empty(3, 48, 1, dim, dtype=torch.float8_e4m3fn if quantized else torch.bfloat16)[:, :32]
+    scale_cache = torch.empty(3 * 64 + 7).as_strided((3, 32, 1, 1), (64, 1, 1, 1), 3) if quantized else None
+    pooled = torch.empty(4, dim + 64, dtype=torch.bfloat16)[:, :dim]
     writes = torch.tensor([[1, 81, 241]], dtype=torch.int64)
     state_rows = torch.empty_like(writes)
     slots = torch.tensor([0, 33, 96, -1], dtype=torch.int64)
@@ -138,11 +129,17 @@ def test_cache_writer_passes_padded_page_and_block_layout_without_running_kernel
         cann_inputs=SimpleNamespace(write_indices=writes, state_indices=state_rows, page_rows=80)
     )
     state = torch.empty(5, 4, 2 * dim)
-    adapters.write_keypool_caches(tail, cache, None, None, pooled, metadata, tail_metadata, state)
+    adapters.write_keypool_caches(
+        tail, cache, None, None, pooled, metadata, tail_metadata, state, scale_cache=scale_cache
+    )
     args = launch.__getitem__.return_value.call_args.args
     assert launch.__getitem__.call_args.args == ((7,),)
     assert args[0] is tail
     assert args[1] is cache
+    assert args[2] is scale_cache
+    assert args[19] == (scale_cache.stride(0) if quantized else 0)
+    assert args[24] is quantized
+    assert args[25] is False
     tensors = [arg for arg in args if isinstance(arg, torch.Tensor)]
     assert any(arg is slots for arg in tensors)
     assert any(arg is writes for arg in tensors)

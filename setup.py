@@ -348,6 +348,25 @@ class cmake_build_ext(build_ext):
         ]
         try:
             subprocess.check_call(["cmake", *build_args], cwd=self.build_temp)
+        except subprocess.CalledProcessError as e:
+            if num_jobs <= 1:
+                raise
+            logger.warning(
+                "Parallel CMake build failed with MAX_JOBS=%d, retrying with MAX_JOBS=1.",
+                num_jobs,
+            )
+            serial_build_args = [
+                "--build",
+                ".",
+                "-j=1",
+                *[f"--target={name}" for name in targets],
+            ]
+            try:
+                subprocess.check_call(["cmake", *serial_build_args], cwd=self.build_temp)
+            except subprocess.CalledProcessError as serial_e:
+                raise serial_e from e
+            except OSError as serial_e:
+                raise RuntimeError(f"Build library failed: {serial_e}") from e
         except OSError as e:
             raise RuntimeError(f"Build library failed: {e}")
         # Install the libraries
@@ -484,7 +503,7 @@ setup(
     ],
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
     package_data={
-        "vllm_ascend.observability": ["config/*.yaml"],
+        "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
     },
     python_requires=">=3.10",
     install_requires=get_requirements(),
@@ -500,7 +519,7 @@ setup(
             "ascend_model = vllm_ascend:register_model",
         ],
         "ms_service_metric.providers": [
-            "vllm-ascend = vllm_ascend.observability:get_metric_provider",
+            "vllm-ascend = vllm_ascend.observability.ms_metrics:get_metric_provider",
         ],
     },
 )

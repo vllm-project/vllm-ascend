@@ -13,10 +13,14 @@ Covers the review-critical configurations:
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from PIL import Image
-from vllm.model_executor.models.qwen3_vl import Qwen3VLMultiModalProcessor
+from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
+from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer, Qwen3VLMultiModalProcessor
+from vllm.multimodal.processing.processor import apply_token_matches
 
+from vllm_ascend.models import qwen3_5_vl
 from vllm_ascend.models.qwen3_5_vl import (
     _DEVICE_PREPROCESS_DONE,
     AscendQwen2VLImageProcessor,
@@ -122,7 +126,7 @@ def test_float32_input_keeps_stock_pipeline():
     """Floating-point pixels must not be quantized by the raw device path
     (review example: a constant 128.4 image must survive, not round to 128)."""
     proc = _make_image_processor()
-    img = np.full((56, 56, 3), 128.4, dtype=np.float32)
+    img: np.ndarray = np.full((56, 56, 3), 128.4, dtype=np.float32)
     out = proc(images=[img], return_tensors="pt", **RAW_KWARGS)
     assert "image_hw" not in out
     assert out["pixel_values"].shape == (16, PATCH_DIM)
@@ -154,6 +158,62 @@ def test_field_config_follows_emitted_keys(monkeypatch):
     raw_cfg = proc._get_mm_fields_config({"image_hw": torch.tensor([[56, 56], [28, 56]])}, {})
     assert raw_cfg["pixel_values"] is not base["pixel_values"]
     assert "image_hw" in raw_cfg
+
+
+# ---------------------------------------------------------------------------
+# EVS video placeholder replacement
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("enable_evs", [True, False], ids=["evs", "stock"])
+@pytest.mark.parametrize("upstream_bare_only", [True, False], ids=["transformers-lt-5.25", "transformers-ge-5.25"])
+def test_evs_replaces_complete_video_placeholder(monkeypatch, enable_evs, upstream_bare_only):
+    """EVS frame wrappers must replace, not nest inside, Qwen3.5's wrapper."""
+    vision_start, video_pad, vision_end = 10, 11, 12
+    hf_config = SimpleNamespace(
+        vision_start_token_id=vision_start,
+        video_token_id=video_pad,
+        vision_end_token_id=vision_end,
+    )
+    tokenizer = SimpleNamespace(encode=lambda text, **kwargs: [{"<0.0 seconds>": 101, "<1.0 seconds>": 201}[text]])
+    info = SimpleNamespace(
+        ctx=SimpleNamespace(
+            tokenizer=tokenizer,
+            get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: ("evs", 0.75) if enable_evs else None),
+        ),
+        get_data_parser=lambda: None,
+        get_hf_config=lambda: hf_config,
+        get_hf_processor=lambda **kwargs: SimpleNamespace(image_token_id=13),
+        get_image_processor=lambda **kwargs: SimpleNamespace(merge_size=1),
+        get_tokenizer=lambda: tokenizer,
+    )
+    monkeypatch.setattr(Qwen3VLMultiModalProcessor, "_expands_only_video_token", upstream_bare_only)
+    proc = AscendQwen3_5VLProcessor(info, dummy_inputs=None)
+    # Enabling EVS on one processor must not change the default for other engines.
+    assert AscendQwen3_5VLProcessor._expands_only_video_token is upstream_bare_only
+    out_mm_kwargs = {
+        "video": [
+            {
+                "video_grid_thw": SimpleNamespace(data=torch.tensor([2, 1, 2])),
+                "timestamps": SimpleNamespace(data=[0.0, 1.0]),
+            }
+        ],
+    }
+
+    updates = proc._get_prompt_updates(None, {}, out_mm_kwargs)
+    assert [u.target for u in updates if u.modality == "image"] == [[13]]
+    video_updates = [u.resolve(0) for u in updates if u.modality == "video"]
+    wrapper = [vision_start, video_pad, vision_end]
+    second_frame = [] if enable_evs else [video_pad, video_pad]
+    frames = [101, vision_start, video_pad, video_pad, vision_end, 201, vision_start, *second_frame, vision_end]
+
+    bare_ids, _ = apply_token_matches([1, video_pad, 2], {"video": [video_updates]})
+    assert bare_ids == [1, *frames, 2]
+    expanded_ids, _ = apply_token_matches([1, *wrapper, 2], {"video": [video_updates]})
+    if not enable_evs and upstream_bare_only:
+        # Older HF processors keep the outer markers when pruning is disabled.
+        frames = [vision_start, *frames, vision_end]
+    assert expanded_ids == [1, *frames, 2]
 
 
 # ---------------------------------------------------------------------------
@@ -411,3 +471,88 @@ def test_resize_and_patchify_empty_input():
         torch.zeros((0, 3), dtype=torch.long),
     )
     assert out.shape == (0, PATCH_DIM)
+
+
+class _ReachedPatchEmbed(Exception):
+    """Stop the real upstream ViT forward before allocating transformer layers."""
+
+
+class _VisionNormProbe:
+    device = torch.device("cpu")
+    dtype = torch.float16
+
+    def __init__(self, norm):
+        self.input_norm = norm
+        self.seen = None
+
+    def patch_embed(self, pixels):
+        self.seen = pixels
+        raise _ReachedPatchEmbed
+
+    def __call__(self, *args, **kwargs):
+        return Qwen3_VisionTransformer.forward(self, *args, **kwargs)
+
+
+def _initialized_norm_probe(monkeypatch, enabled):
+    """Run the real Ascend constructor over a small upstream-model stand-in."""
+
+    def build_norm(config):
+        return _CountingNorm() if enabled else IdentityInputNorm()
+
+    class ModelBase:
+        def __init__(self, *, vllm_config, prefix):
+            self.model_config = SimpleNamespace(multimodal_config=SimpleNamespace(mm_device_do_normalize=enabled))
+            self.config = SimpleNamespace(
+                vision_config=SimpleNamespace(
+                    in_channels=C, patch_size=PS, temporal_patch_size=TPS, spatial_merge_size=MS
+                )
+            )
+            self.visual = _VisionNormProbe(build_norm(self.model_config))
+            self.use_data_parallel = False
+
+        get_input_modality = _StubVLModel.get_input_modality
+        _get_grid_thw_by_modality = _StubVLModel._get_grid_thw_by_modality
+
+    class Model(_AscendVLPreprocessMixin, ModelBase):
+        pass
+
+    monkeypatch.setattr(qwen3_5_vl, "build_mm_input_norm", build_norm)
+    return Model(vllm_config=None, prefix="model")
+
+
+@pytest.mark.parametrize("path", ["image", "video", "raw_image", "graph_image", "graph_video", "graph_raw_image"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_normalization_through_upstream_vision(monkeypatch, path, enabled):
+    """Exercise constructor + preprocessing + real upstream ViT normalization.
+
+    Earlier tests replaced _run_visual, hiding v0.32's second normalization.
+    Stop at patch embedding and check the actual values and dtype it receives.
+    """
+    if "raw" in path and not enabled:
+        pytest.skip("Raw uint8 offload is only selected with device normalization enabled")
+    model = _initialized_norm_probe(monkeypatch, enabled)
+    video = "video" in path
+    pv_key = "pixel_values_videos" if video else "pixel_values"
+    grid_key = "video_grid_thw" if video else "image_grid_thw"
+    pixels = torch.full((16, PATCH_DIM), 255.0)
+    expected = _affine_norm(pixels, model.visual.dtype)
+    inputs = {pv_key: pixels if enabled else expected.float(), grid_key: torch.tensor([[1, 4, 4]])}
+    if "raw" in path:
+        inputs[pv_key] = torch.full((C * 56 * 56,), 255, dtype=torch.uint8)
+        inputs["image_hw"] = torch.tensor([[56, 56]])
+
+    with pytest.raises(_ReachedPatchEmbed):
+        if path.startswith("graph"):
+            selected = model.select_encoder_cudagraph_items(inputs, [0])
+            # The graph manager can select the same items again for DP packing.
+            selected = model.select_encoder_cudagraph_items(selected, [0])
+            model.visual(selected[pv_key], grid_thw=selected[grid_key])
+        elif video:
+            model._process_video_input({"type": pv_key, **inputs})
+        else:
+            model._process_image_input({"type": pv_key, **inputs})
+
+    torch.testing.assert_close(model.visual.seen, expected)
+    assert model.visual.seen.dtype == model.visual.dtype
+    if enabled:
+        assert model.input_norm.calls == 1

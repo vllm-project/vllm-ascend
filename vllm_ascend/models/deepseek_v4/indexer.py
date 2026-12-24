@@ -31,12 +31,14 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from torch import nn
-from transformers import DeepseekV2Config, DeepseekV3Config
+
+# DeepseekV4Config is provided by Transformers on both supported versions.
+from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -49,17 +51,9 @@ from vllm_ascend.quantization.methods import (
 )
 from vllm_ascend.utils import (
     npu_stream_switch,
-    vllm_version_is,
+    super_kernel_scope,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
-
-# vLLM #61392 switched DeepseekV4Config to the upstream Transformers class on
-# main; the v0.31.0 lane still ships it under
-# `vllm.transformers_utils.configs.deepseek_v4`.
-if vllm_version_is("0.31.0"):
-    from vllm.transformers_utils.configs.deepseek_v4 import DeepseekV4Config  # type: ignore[import-not-found]
-else:
-    from transformers import DeepseekV4Config
 
 
 def hadamard_linear(x: torch.Tensor, hadamard: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...], int]:
@@ -103,34 +97,35 @@ def _is_mxfp8_dynamic(linear) -> bool:
     return isinstance(inner_method, AscendW8A8MXFP8DynamicLinearMethod)
 
 
+# The indexer K cache dtype each Ascend part implements. A5 quantizes to fp8
+# inside ``indexer_compress_epilog_v2``; A3's scatter
+# (``npu_scatter_nd_update_sk``) only takes int8 updates. Same shape as
+# ``DSA_INDEXER_KV_DTYPES`` in ``vllm/v1/attention/backends/mla/indexer.py``.
+_A5_INDEXER_KV_DTYPES = ("fp8",)
+_A3_INDEXER_KV_DTYPES = ("int8",)
+
+
 def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
     """Resolve the DeepSeek V4 indexer K cache dtype.
 
-    The indexer K cache has no bf16 write path: the Non-A5 scatter
-    (``npu_scatter_nd_update_sk``) only accepts int8 updates, and A5
-    quantizes to fp8 inside ``indexer_compress_epilog_v2``. Resolve
-    ``indexer_kv_dtype="auto"`` to the platform default and reject
-    unsupported combinations early instead of failing later with a
-    cryptic ACLNN dtype mismatch error.
+    The indexer K cache has no bf16 write path, so ``indexer_kv_dtype="auto"``
+    resolves to the dtype this part implements and any other request is rejected
+    up front, instead of failing later with a cryptic ACLNN dtype mismatch.
     """
-    supports_compressed_cache = get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
-    default_kv_dtype = "fp8" if supports_compressed_cache else "int8"
+    if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
+        supported, default_kv_dtype, expected_dtype = _A5_INDEXER_KV_DTYPES, "fp8", torch.float8_e4m3fn
+    else:
+        supported, default_kv_dtype, expected_dtype = _A3_INDEXER_KV_DTYPES, "int8", torch.int8
     indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(default_kv_dtype)
-    expected_dtype = torch.float8_e4m3fn if supports_compressed_cache else torch.int8
-    error_msg = (
-        f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the DeepSeek V4 "
-        f"indexer on this platform; expected {default_kv_dtype!r}."
-    )
-    try:
-        k_dtype = kv_cache_dtype_str_to_dtype(indexer_kv_dtype, vllm_config.model_config)
-        dtype_is_supported = k_dtype == expected_dtype
-    except KeyError:
-        # Unknown indexer_kv_dtype string (e.g. not present in
-        # STR_DTYPE_TO_TORCH_DTYPE for this vllm version).
-        dtype_is_supported = False
-    if not dtype_is_supported:
-        raise ValueError(error_msg)
-    return k_dtype
+    if indexer_kv_dtype not in supported:
+        raise ValueError(
+            f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the DeepSeek V4 "
+            f"indexer on this platform (expected one of {supported})."
+        )
+    # The compute dtype the indexer kernels expect. Do not derive it from
+    # upstream's ``STR_DTYPE_TO_TORCH_DTYPE``: that table maps ``"fp8"`` to the
+    # storage dtype ``torch.uint8``, not ``torch.float8_e4m3fn``.
+    return expected_dtype
 
 
 class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
@@ -144,16 +139,17 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
     ):
         super().__init__(head_dim, dtype, prefix, cache_config, compress_ratio)
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        spec = self.get_kv_cache_spec(vllm_config)
+        return FullAttentionManager.layer_config(spec)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
         from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
 
-        storage_block_size = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
-        # vLLM #51718 replaced MLAAttentionSpec.compress_ratio with
-        # AttentionSpec.tokens_per_state on main.
-        ratio_kwargs = {"tokens_per_state": self.compress_ratio}
+        num_states = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]
         return AscendMLAAttentionSpec(
-            block_size=storage_block_size * self.compress_ratio,
+            block_size=num_states * self.compress_ratio,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
@@ -163,7 +159,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             scale_dtype=torch.float
             if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
             else torch.float16,
-            **ratio_kwargs,
+            tokens_per_state=self.compress_ratio,
         )
 
     def forward(self): ...
@@ -171,9 +167,9 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
     def get_attn_backend(self):
         # Keep these imports lazy to avoid a model-inspection circular import.
         if self.compress_ratio == 4:
-            from vllm_ascend.attention.dsa_v1 import AscendDSAC4Backend
+            from vllm_ascend.attention.dsa_v1 import AscendDSAIndexerBackend
 
-            return AscendDSAC4Backend
+            return AscendDSAIndexerBackend
         if self.compress_ratio == 128:
             from vllm_ascend.attention.dsa_v1 import AscendDSAC128Backend
 
@@ -454,28 +450,29 @@ class DeepseekV4Indexer(nn.Module):
         if self.skip_topk:
             topk_indices = self._get_cached_topk_indices(num_tokens)
         elif aux_stream is not None:
-            indexer_q = self._cv_compute_query_and_update_cache_multistream(
-                hidden_states,
-                qr,
-                kv_cache,
-                metadata,
-                cos,
-                sin,
-                aux_stream,
-                qr_pertoken_scale,
-            )
-            compressed_kv, compress_slot_mapping = overlap_plan.compute_attention_compressed_kv()
-            topk_indices = self._select_topk_multistream(
-                hidden_states,
-                indexer_q,
-                kv_cache,
-                metadata,
-                aux_stream,
-                lambda: overlap_plan.scatter_attention_compressed_kv(
-                    compressed_kv,
-                    compress_slot_mapping,
-                ),
-            )
+            with super_kernel_scope(None, enabled=True):
+                indexer_q = self._cv_compute_query_and_update_cache_multistream(
+                    hidden_states,
+                    qr,
+                    kv_cache,
+                    metadata,
+                    cos,
+                    sin,
+                    aux_stream,
+                    qr_pertoken_scale,
+                )
+                compressed_kv, compress_slot_mapping = overlap_plan.compute_attention_compressed_kv()
+                topk_indices = self._select_topk_multistream(
+                    hidden_states,
+                    indexer_q,
+                    kv_cache,
+                    metadata,
+                    aux_stream,
+                    lambda: overlap_plan.scatter_attention_compressed_kv(
+                        compressed_kv,
+                        compress_slot_mapping,
+                    ),
+                )
         else:
             topk_indices = self._select_topk_serial(
                 hidden_states,
@@ -549,8 +546,8 @@ class DeepseekV4Indexer(nn.Module):
 
         # Aux: kv_quant + scatter_k_cache (parallel with main matmul + rope)
         if kv is not None:
+            aux_stream.wait_event(e_kv_ready)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_kv_ready)
                 kv, kv_scale = self.ops.quantize_key_and_update_cache(
                     kv,
                     indexer_k_cache,
@@ -596,8 +593,8 @@ class DeepseekV4Indexer(nn.Module):
         # and scale_cache in one fused operation, so Part3 is skipped
         # (kv_scale is None on A5 from indexer_quant_scatter_part1).
         if kv is not None and kv_scale is not None:
+            aux_stream.wait_event(e_rope_done)
             with npu_stream_switch(aux_stream, enabled=True):
-                torch.npu.current_stream().wait_event(e_rope_done)
                 self.ops.update_scale_cache(
                     kv_scale,
                     indexer_scale_cache,
@@ -630,8 +627,8 @@ class DeepseekV4Indexer(nn.Module):
         """Overlap Indexer selection inputs with caller-provided main-stream work."""
         main_stream = torch.npu.current_stream()
         weights_proj_start = main_stream.record_event()
+        aux_stream.wait_event(weights_proj_start)
         with npu_stream_switch(aux_stream, enabled=True):
-            torch.npu.current_stream().wait_event(weights_proj_start)
             weights_proj_output = self.weights_proj(hidden_states)
             weights_proj_done = torch.npu.current_stream().record_event()
 

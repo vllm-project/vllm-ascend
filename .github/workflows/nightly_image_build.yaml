@@ -15,22 +15,17 @@
 # This file is a part of the vllm-ascend project.
 #
 
-# This workflow builds nightly images as a layer-cache warm-up at 21:00 Beijing time,
-# and as a build-only verification when the 'nightly-image-build' label is added to a PR.
+# This workflow builds nightly images as a layer-cache warm-up when manually dispatched.
 # The nightly test workflows (Nightly-A2, Nightly-A3) each rebuild the image fresh
-# before running tests, so the schedule only serves to pre-populate the build cache.
-# PR builds: add the 'nightly-image-build' label to a PR to run a build-only
-# verification (login/push/merge are skipped, no image is published).
+# before running tests, so this workflow only serves to pre-populate the build cache.
+# PR build-only verification is handled by pr_image_command.yml via `/image nightly`
+# (requires the `image-build` label on the PR).
 #
-# Dependency versions are pinned in the root Dockerfiles; this workflow does not
-# select versions.
+# Dependency versions are pinned in requirements.txt and the root Dockerfiles;
+# this workflow does not select versions.
 name: Nightly Image Build Schedule
 
 on:
-  pull_request:
-    branches:
-      - 'main'
-    types: [ labeled ]
   workflow_dispatch:
     inputs:
       vllm_ascend_branch:
@@ -53,54 +48,53 @@ on:
           - releases/v0.20.2rc
           - releases/v0.18.0
 
+permissions:
+  contents: read
+
 jobs:
   build-a2:
-    if: ${{ github.event_name != 'pull_request' || github.event.label.name == 'nightly-image-build' }}
     uses: ./.github/workflows/_nightly_image_build.yaml
     with:
       target: a2
-      vllm_ascend_branch: ${{ github.event.pull_request.head.sha || inputs.vllm_ascend_branch || 'main' }}
-      base_image_branch: ${{ github.event.pull_request.base.ref || inputs.vllm_ascend_branch || 'main' }}
-      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event_name != 'pull_request' }}
+      vllm_ascend_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
+      base_image_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
+      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' }}
       soc: '910b'
     secrets:
       SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
       SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
 
   build-a3:
-    if: ${{ github.event_name != 'pull_request' || github.event.label.name == 'nightly-image-build' }}
     uses: ./.github/workflows/_nightly_image_build.yaml
     with:
       target: a3
-      vllm_ascend_branch: ${{ github.event.pull_request.head.sha || inputs.vllm_ascend_branch || 'main' }}
-      base_image_branch: ${{ github.event.pull_request.base.ref || inputs.vllm_ascend_branch || 'main' }}
-      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event_name != 'pull_request' }}
+      vllm_ascend_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
+      base_image_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
+      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' }}
       soc: 'a3'
     secrets:
       SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
       SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
 
   build-310p:
-    if: ${{ github.event_name != 'pull_request' || github.event.label.name == 'nightly-image-build' }}
     uses: ./.github/workflows/_nightly_image_build.yaml
     with:
       target: 310p
-      vllm_ascend_branch: ${{ github.event.pull_request.head.sha || inputs.vllm_ascend_branch || 'main' }}
-      base_image_branch: ${{ github.event.pull_request.base.ref || inputs.vllm_ascend_branch || 'main' }}
-      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event_name != 'pull_request' }}
+      vllm_ascend_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
+      base_image_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
+      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' }}
       soc: '310p'
     secrets:
       SWR_USERNAME: ${{ secrets.SWR_USERNAME }}
       SWR_PASSWORD: ${{ secrets.SWR_PASSWORD }}
 
   build-a5:
-    if: ${{ github.event_name != 'pull_request' || github.event.label.name == 'nightly-image-build' }}
     uses: ./.github/workflows/_nightly_image_build.yaml
     with:
       target: a5
-      vllm_ascend_branch: ${{ github.event.pull_request.head.sha || inputs.vllm_ascend_branch || 'main' }}
-      base_image_branch: ${{ github.event.pull_request.base.ref || inputs.vllm_ascend_branch || 'main' }}
-      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' && github.event_name != 'pull_request' }}
+      vllm_ascend_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
+      base_image_branch: ${{ inputs.vllm_ascend_branch || 'main' }}
+      should_push: ${{ github.repository == 'vllm-project/vllm-ascend' }}
       soc: '950'
     secrets:
       SWR_USERNAME: ${{ secrets.SWR_USERNAME }}

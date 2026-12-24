@@ -1,15 +1,19 @@
+import gc
 import json
 import os
 import tempfile
+import weakref
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from safetensors.torch import save_file
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.models.utils import WeightsMapper
 
 from tests.ut.base import TestBase
@@ -20,7 +24,7 @@ from vllm_ascend.quantization.configs.modelslim_config import (
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
 )
-from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, get_rotation_path
+from vllm_ascend.utils import get_rotation_path
 
 
 class TestAscendModelSlimConfig(TestBase):
@@ -46,26 +50,6 @@ class TestAscendModelSlimConfig(TestBase):
     def test_repr(self):
         repr_str = repr(self.ascend_config)
         self.assertTrue(repr_str.startswith("AscendModelSlimConfig:\n"))
-
-    def test_get_name(self):
-        self.assertEqual(AscendModelSlimConfig.get_name(), ASCEND_QUANTIZATION_METHOD)
-
-    def test_get_supported_act_dtypes(self):
-        supported_dtypes = AscendModelSlimConfig.get_supported_act_dtypes()
-        self.assertEqual(len(supported_dtypes), 3)
-
-    def test_get_min_capability(self):
-        with self.assertRaises(NotImplementedError):
-            AscendModelSlimConfig.get_min_capability()
-
-    def test_get_config_filenames(self):
-        filenames = AscendModelSlimConfig.get_config_filenames()
-        self.assertEqual(filenames, [])
-
-    def test_from_config(self):
-        config = AscendModelSlimConfig.from_config(self.sample_config)
-        self.assertIsInstance(config, AscendModelSlimConfig)
-        self.assertEqual(config.quant_description, self.sample_config)
 
     def test_from_metadata_only_config_defers_description_load(self):
         config = AscendModelSlimConfig.from_config({"quant_method": "ascend", "model_quant_type": "W8A8_DYNAMIC"})
@@ -164,6 +148,7 @@ class TestAscendModelSlimConfig(TestBase):
     def test_get_quant_method_for_linear(self):
         mock_config = MagicMock()
         mock_config.model_config.hf_config.model_type = None
+        mock_config.model_config.hf_config.text_config = None
         linear_layer = MagicMock(spec=LinearBase)
         # Test skipped layer (quant_type is None)
         with (
@@ -184,7 +169,7 @@ class TestAscendModelSlimConfig(TestBase):
             patch("vllm_ascend.quantization.configs.modelslim_config.get_quant_type_for_layer", return_value="INT8"),
             patch(
                 "vllm_ascend.quantization.configs.modelslim_config.create_scheme_for_layer", return_value=mock_scheme
-            ),
+            ) as mock_create,
             patch(
                 "vllm_ascend.quantization.method_adapters.AscendLinearMethod", return_value=MagicMock()
             ) as mock_ascend_linear,
@@ -192,6 +177,40 @@ class TestAscendModelSlimConfig(TestBase):
             method = self.ascend_config.get_quant_method(linear_layer, ".attn")
             self.assertIs(method, mock_ascend_linear.return_value)
             mock_ascend_linear.assert_called_once_with(mock_scheme)
+            self.assertEqual(mock_create.call_args.args[2], "linear")
+
+    def test_deepseek_v4_family_mxfp8_linear_uses_ds_linear(self):
+        linear_layer = MagicMock(spec=LinearBase)
+        mock_scheme = MagicMock()
+        cases = (
+            ("deepseek_v4", "W8A8_MXFP8", "ds_linear"),
+            ("deepseek_v41", "W8A8_MXFP8", "ds_linear"),
+            ("qwen3", "W8A8_MXFP8", "linear"),
+            ("deepseek_v4", "W8A8_DYNAMIC", "linear"),
+            ("deepseek_v41", "W8A8_DYNAMIC", "linear"),
+        )
+        for model_type, quant_type, layer_type in cases:
+            mock_config = MagicMock()
+            mock_config.model_config.hf_config.model_type = model_type
+            mock_config.model_config.hf_config.text_config = None
+            with (
+                patch(
+                    "vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config",
+                    return_value=mock_config,
+                ),
+                patch(
+                    "vllm_ascend.quantization.configs.modelslim_config.get_quant_type_for_layer",
+                    return_value=quant_type,
+                ),
+                patch(
+                    "vllm_ascend.quantization.configs.modelslim_config.create_scheme_for_layer",
+                    return_value=mock_scheme,
+                ) as mock_create,
+                patch("vllm_ascend.quantization.method_adapters.AscendLinearMethod", return_value=MagicMock()),
+            ):
+                self.ascend_config.get_quant_method(linear_layer, "model.layers.0.attn.wo_a")
+            self.assertEqual(mock_create.call_args.args[0], quant_type)
+            self.assertEqual(mock_create.call_args.args[2], layer_type)
 
     def test_get_quant_method_for_attention(self):
         attention_layer = MagicMock(spec=Attention)
@@ -269,7 +288,7 @@ class TestAscendModelSlimConfig(TestBase):
             method = self.ascend_config.get_quant_method(layer, "model.layers.0.mlp.experts")
 
         self.assertIs(method, mock_ascend_fused_moe.return_value)
-        mock_ascend_fused_moe.assert_called_once_with(mock_scheme, layer.moe_config, None)
+        mock_ascend_fused_moe.assert_called_once_with(mock_scheme, layer.moe_config)
 
         param = torch.nn.Parameter(torch.empty(1))
         loaded_weight = torch.empty(1)
@@ -289,6 +308,66 @@ class TestAscendModelSlimConfig(TestBase):
             expert_id=0,
             return_success=True,
         )
+
+    def test_modelslim_moe_weight_loader_binds_to_owning_layer(self):
+        class MoELayer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.calls = []
+
+            def weight_loader(self, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
+                self.calls.append(weight_name)
+                return True
+
+        MoELayer.weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
+        layer = MoELayer()
+        mapped_loader = _make_modelslim_moe_weight_loader(layer.weight_loader)
+
+        # vLLM's sanitize_layer_refs can only drop the layer reference when the
+        # attribute is a bound method of that same layer.
+        self.assertIsInstance(mapped_loader, MethodType)
+        self.assertIs(mapped_loader.__self__, layer)
+        self.assertIs(mapped_loader.supports_moe_loading, True)
+        # The remaining `functools.wraps` metadata must also survive the copy.
+        self.assertEqual(mapped_loader.__name__, "weight_loader")
+        self.assertEqual(mapped_loader.__module__, MoELayer.weight_loader.__module__)
+        # `functools.wraps` would store the bound method back in `__wrapped__`.
+        self.assertFalse(hasattr(mapped_loader, "__wrapped__"))
+
+        param = torch.nn.Parameter(torch.empty(1))
+        result = mapped_loader(
+            param=param,
+            loaded_weight=torch.empty(1),
+            weight_name="model.layers.0.mlp.experts.w2_scale_bias",
+            shard_id="w2",
+            expert_id=0,
+            return_success=True,
+        )
+
+        self.assertTrue(result)
+        self.assertEqual(layer.calls, ["model.layers.0.mlp.experts.w2_scale"])
+
+    def test_modelslim_moe_weight_loader_does_not_retain_layer_via_reload_metadata(self):
+        class Expert(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.empty(1024, dtype=torch.int8), requires_grad=False)
+                self.weight_loader = _make_modelslim_moe_weight_loader(self._load_weight)
+                self.weight.weight_loader = self.weight_loader
+
+            def _load_weight(self, *args, **kwargs):
+                return None
+
+        layer = Expert()
+        layer_ref = weakref.ref(layer)
+        weight_ref = weakref.ref(layer.weight)
+        layerwise.record_metadata_for_reloading(layer)
+
+        del layer
+        gc.collect()
+
+        self.assertIsNone(layer_ref())
+        self.assertIsNone(weight_ref())
 
     def test_get_quant_method_for_c8_kv_cache_attention(self):
         c8_config = AscendModelSlimConfig(
@@ -327,12 +406,80 @@ class TestAscendModelSlimConfig(TestBase):
     def test_missing_k_eq_v_v_proj_shard_uses_present_shards(self):
         prefix = "model.layers.5.self_attn.qkv_proj"
         fused_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        for q_suffix in (".weight", ""):
+            for k_suffix in (".weight", ""):
+                for quant_type in ("W8A8_DYNAMIC", "FLOAT"):
+                    with self.subTest(q_suffix=q_suffix, k_suffix=k_suffix, quant_type=quant_type):
+                        quant_description = {
+                            f"model.layers.5.self_attn.q_proj{q_suffix}": quant_type,
+                            f"model.layers.5.self_attn.k_proj{k_suffix}": quant_type,
+                        }
+                        expected = None if quant_type == "FLOAT" else quant_type
+                        self.assertEqual(
+                            get_quant_type_for_layer(quant_description, prefix, fused_mapping, allow_missing_v=True),
+                            expected,
+                        )
+
+    def test_quant_method_only_allows_missing_v_for_gemma4_layers_that_reuse_k(self):
+        prefix = "language_model.model.layers.1.self_attn.qkv_proj"
+        attn_prefix = prefix.removesuffix(".qkv_proj")
+        linear_layer = MagicMock(spec=LinearBase)
+        cases = (
+            ("gemma4", True, "full_attention", True),
+            ("gemma4_text", True, "full_attention", True),
+            ("gemma4", True, "sliding_attention", False),
+            ("gemma4", False, "full_attention", False),
+            ("other_model", True, "full_attention", False),
+        )
+        for suffix in ("", ".weight"):
+            quant_description = {f"{attn_prefix}.{proj}{suffix}": "W8A8_DYNAMIC" for proj in ("q_proj", "k_proj")}
+            config = AscendModelSlimConfig(quant_description)
+            config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+            for model_type, k_eq_v, layer_type, allows_missing_v in cases:
+                with self.subTest(suffix=suffix, model_type=model_type, k_eq_v=k_eq_v, layer_type=layer_type):
+                    vllm_config = SimpleNamespace(
+                        model_config=SimpleNamespace(
+                            hf_config=SimpleNamespace(model_type=model_type),
+                            hf_text_config=SimpleNamespace(
+                                attention_k_eq_v=k_eq_v,
+                                layer_types=["full_attention", layer_type],
+                            ),
+                        ),
+                    )
+                    with (
+                        patch(
+                            "vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config",
+                            return_value=vllm_config,
+                        ),
+                        patch("vllm_ascend.quantization.configs.modelslim_config.create_scheme_for_layer") as scheme,
+                        patch("vllm_ascend.quantization.method_adapters.AscendLinearMethod") as linear_method,
+                    ):
+                        if allows_missing_v:
+                            self.assertIs(config.get_quant_method(linear_layer, prefix), linear_method.return_value)
+                            scheme.assert_called_once_with("W8A8_DYNAMIC", prefix, "linear")
+                        else:
+                            with self.assertRaisesRegex(KeyError, "v_proj.weight"):
+                                config.get_quant_method(linear_layer, prefix)
+
+    def test_missing_k_eq_v_v_proj_still_rejects_mixed_quant_types(self):
+        prefix = "model.layers.5.self_attn.qkv_proj"
+        fused_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
         quant_description = {
-            "model.layers.5.self_attn.q_proj.weight": "W8A8_DYNAMIC",
-            "model.layers.5.self_attn.k_proj.weight": "W8A8_DYNAMIC",
+            "model.layers.5.self_attn.q_proj": "W8A8_DYNAMIC",
+            "model.layers.5.self_attn.k_proj.weight": "FLOAT",
         }
 
-        self.assertEqual(get_quant_type_for_layer(quant_description, prefix, fused_mapping), "W8A8_DYNAMIC")
+        with self.assertRaisesRegex(ValueError, "Not all shards"):
+            get_quant_type_for_layer(quant_description, prefix, fused_mapping, allow_missing_v=True)
+
+    def test_missing_required_bare_packed_shards_still_raise(self):
+        prefix = "model.layers.5.self_attn.qkv_proj"
+        fused_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+        for projection in ("q_proj", "k_proj"):
+            with self.subTest(projection=projection):
+                quant_description = {f"model.layers.5.self_attn.{projection}": "W8A8_DYNAMIC"}
+                with self.assertRaises(KeyError):
+                    get_quant_type_for_layer(quant_description, prefix, fused_mapping, allow_missing_v=True)
 
     def test_missing_required_packed_shard_still_raises(self):
         prefix = "model.layers.5.self_attn.qkv_proj"
@@ -564,13 +711,57 @@ class TestGetCacheScaleMapper(TestBase):
         )
 
     @staticmethod
-    def _mxfp8_dtype():
-        # C8-MXFP is enabled with --kv-cache-dtype mxfp8; the config property
-        # reads the current vllm config, which tests must provide.
+    def _cache_dtype(dtype):
         return patch(
             "vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config_or_none",
-            return_value=SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="mxfp8")),
+            return_value=SimpleNamespace(cache_config=SimpleNamespace(cache_dtype=dtype)),
         )
+
+    def test_static_mxfp4_v_mapping_depends_on_recipe_and_cache_dtype(self):
+        static_v = "QK_MXFP4_DYNAMIC_V_MXFP4_PER_CHANNEL"
+        prefix = "model.layers.0.self_attn."
+        for dtype, recipe, enabled in (
+            ("mxfp4", static_v, True),
+            ("mxfp4", "QK_MXFP4_DYNAMIC", False),
+            ("auto", static_v, False),
+        ):
+            with self.subTest(dtype=dtype, recipe=recipe), self._cache_dtype(dtype):
+                config = AscendModelSlimConfig({"fa_quant_type": "FAKQuant", prefix + "quant_type": recipe})
+                mapper = config.get_cache_scale_mapper()
+                self.assertEqual(config.enable_fa_quant, not enabled)
+                target = "attn.v_cache_scale" if enabled else "mla_attn.mla_attn.fa_v.scale"
+                self.assertEqual(mapper._map_name(prefix + "fa_v.scale"), prefix + target)
+                if enabled:
+                    self.assertIsNone(mapper._map_name(prefix + "fa_k.scale"))
+                    self.assertIsNone(mapper._map_name(prefix + "fa_v.offset"))
+
+    def test_qfa_int8_quant_flag_detected_from_per_layer_quant_type(self):
+        config = AscendModelSlimConfig(
+            {
+                "model.layers.3.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8",
+                "model.layers.0.linear_attn.quant_type": "W8A8_DYNAMIC",
+            }
+        )
+        self.assertTrue(config.enable_qfa_int8_quant)
+
+    def test_qfa_int8_quant_flag_false_without_declaration(self):
+        config = AscendModelSlimConfig(
+            {
+                "model.layers.0.linear_attn.quant_type": "W8A8_DYNAMIC",
+                "kv_cache_type": "C8",
+            }
+        )
+        self.assertFalse(config.enable_qfa_int8_quant)
+
+    def test_qfa_int8_quant_flag_refreshes_on_reassignment(self):
+        # External code (e.g. qwen4_exp/mtp.py) rebuilds quant_description
+        # wholesale; the derived flag must follow without an explicit rescan.
+        config = AscendModelSlimConfig({"model.layers.3.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8"})
+        self.assertTrue(config.enable_qfa_int8_quant)
+        config.quant_description = {"model.layers.3.self_attn.quant_type": "W8A8_DYNAMIC"}
+        self.assertFalse(config.enable_qfa_int8_quant)
+        config._update_quant_description({"mtp.layers.0.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8"})
+        self.assertTrue(config.enable_qfa_int8_quant)
 
     def test_mxfp_c8_recipe_detected_from_per_layer_quant_type(self):
         # Newer ModelSlim checkpoints drop the model-wide kv_cache_type and
@@ -586,7 +777,7 @@ class TestGetCacheScaleMapper(TestBase):
         self.assertTrue(config._has_mxfp_c8_recipe)
         self.assertFalse(config.enable_mxfp_c8_quant)
 
-        with self._mxfp8_dtype():
+        with self._cache_dtype("mxfp8"):
             self.assertTrue(config.enable_mxfp_c8_quant)
             mapper = config.get_cache_scale_mapper()
         self.assertEqual(
@@ -607,7 +798,7 @@ class TestGetCacheScaleMapper(TestBase):
         )
         self.assertTrue(config._has_mxfp_c8_recipe)
 
-        with self._mxfp8_dtype():
+        with self._cache_dtype("mxfp8"):
             mapper = config.get_cache_scale_mapper()
             self.assertFalse(config.enable_fa_quant)
             self.assertEqual(
@@ -671,6 +862,25 @@ class TestGetRotationPath(TestBase):
         )
 
         self.assertIsNone(get_rotation_path(vllm_config))
+
+    def test_optional_safetensors_with_missing_rotation_map(self):
+        with tempfile.TemporaryDirectory() as directory:
+            optional_path = Path(directory) / "optional"
+            rotation_dir = optional_path / "rotation"
+            rotation_dir.mkdir(parents=True)
+            vllm_config = SimpleNamespace(
+                quant_config=SimpleNamespace(quant_description={}),
+                model_config=SimpleNamespace(model=directory),
+            )
+
+            save_file({"rot.weight": torch.ones(1)}, optional_path / "mtp.safetensors")
+            self.assertIsNone(get_rotation_path(vllm_config))
+
+            save_file({"global_rotation": torch.eye(2)}, rotation_dir / "weights.safetensors")
+            with self.assertRaisesRegex(ValueError, "Invalid model weights") as excinfo:
+                get_rotation_path(vllm_config)
+            self.assertIn(directory, str(excinfo.exception))
+            self.assertIn("optional.quarot.rotation_map.global_rotation", str(excinfo.exception))
 
 
 class TestApplyVllmMapper(TestBase):
@@ -965,49 +1175,29 @@ class TestQuantPrefixMapper(TestBase):
             )
         )
 
-    def test_glm5_multimodal_quant_prefix_matches_modelslim_checkpoint(self):
+    def test_glm5_quant_prefix_matches_modelslim_checkpoint(self):
         runtime_prefix = "language_model.model.layers.0.mlp.gate_up_proj"
         checkpoint_prefix = "model.language_model.layers.0.mlp.gate_up_proj"
         quant_description = {
             f"{checkpoint_prefix.replace('gate_up_proj', 'gate_proj')}.weight": "W8A8_DYNAMIC",
             f"{checkpoint_prefix.replace('gate_up_proj', 'up_proj')}.weight": "W8A8_DYNAMIC",
         }
-        config = AscendModelSlimConfig(quant_description)
-        config._update_packed_modules_mapping("glm5_next")
+        for model_type in ("glm5_next", "glm5_next_text"):
+            with self.subTest(model_type=model_type):
+                config = AscendModelSlimConfig(quant_description)
+                config._update_packed_modules_mapping(model_type)
 
-        prefix = config.quant_prefix_mapper("glm5_next", runtime_prefix)
+                prefix = config.quant_prefix_mapper(model_type, runtime_prefix)
 
-        self.assertEqual(prefix, checkpoint_prefix)
-        self.assertEqual(
-            get_quant_type_for_layer(
-                quant_description,
-                prefix,
-                config.packed_modules_mapping,
-            ),
-            "W8A8_DYNAMIC",
-        )
-
-    def test_glm5_text_quant_prefix_matches_modelslim_checkpoint(self):
-        runtime_prefix = "language_model.model.layers.0.mlp.gate_up_proj"
-        checkpoint_prefix = "model.language_model.layers.0.mlp.gate_up_proj"
-        quant_description = {
-            f"{checkpoint_prefix.replace('gate_up_proj', 'gate_proj')}.weight": "W8A8_DYNAMIC",
-            f"{checkpoint_prefix.replace('gate_up_proj', 'up_proj')}.weight": "W8A8_DYNAMIC",
-        }
-        config = AscendModelSlimConfig(quant_description)
-        config._update_packed_modules_mapping("glm5_next_text")
-
-        prefix = config.quant_prefix_mapper("glm5_next_text", runtime_prefix)
-
-        self.assertEqual(prefix, checkpoint_prefix)
-        self.assertEqual(
-            get_quant_type_for_layer(
-                quant_description,
-                prefix,
-                config.packed_modules_mapping,
-            ),
-            "W8A8_DYNAMIC",
-        )
+                self.assertEqual(prefix, checkpoint_prefix)
+                self.assertEqual(
+                    get_quant_type_for_layer(
+                        quant_description,
+                        prefix,
+                        config.packed_modules_mapping,
+                    ),
+                    "W8A8_DYNAMIC",
+                )
 
     def test_glm5_multimodal_quant_prefix_uses_language_model_alias(self):
         quant_prefix = "language_model.model.layers.0.self_attn.fused_qkv_a_proj"
@@ -1151,6 +1341,112 @@ class TestGetQuantTypeForLayer(TestBase):
         result = get_quant_type_for_layer(quant_desc, "model.layers.0.self_attn.qkv_proj", mapping)
         self.assertEqual(result, "W8A8_DYNAMIC")
 
+    def test_fused_module_accepts_modelslim_bare_shard_keys(self):
+        quant_desc = {
+            "model.layers.0.self_attn.q_proj": "W8A8_DYNAMIC",
+            "model.layers.0.self_attn.k_proj": "W8A8_DYNAMIC",
+            "model.layers.0.self_attn.v_proj": "W8A8_DYNAMIC",
+        }
+        mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+
+        result = get_quant_type_for_layer(
+            quant_desc,
+            "model.layers.0.self_attn.qkv_proj",
+            mapping,
+        )
+
+        self.assertEqual(result, "W8A8_DYNAMIC")
+
+    def test_packed_experts_accept_fused_float_description(self):
+        quant_desc = {
+            "mtp.layers.0.mlp.experts.gate_up_proj": "FLOAT",
+            "mtp.layers.0.mlp.experts.down_proj": "FLOAT",
+        }
+        mapping = {
+            "experts": [
+                "experts.0.gate_proj",
+                "experts.0.up_proj",
+                "experts.0.down_proj",
+            ]
+        }
+
+        result = get_quant_type_for_layer(
+            quant_desc,
+            "mtp.layers.0.mlp.experts",
+            mapping,
+        )
+
+        self.assertIsNone(result)
+
+    def test_packed_experts_reject_partial_split_and_fused_description(self):
+        quant_desc = {
+            "mtp.layers.0.mlp.experts.0.gate_proj.weight": "FLOAT",
+            "mtp.layers.0.mlp.experts.gate_up_proj": "FLOAT",
+            "mtp.layers.0.mlp.experts.down_proj": "FLOAT",
+        }
+        mapping = {
+            "experts": [
+                "experts.0.gate_proj",
+                "experts.0.up_proj",
+                "experts.0.down_proj",
+            ]
+        }
+
+        with self.assertRaisesRegex(KeyError, "experts.0.up_proj.weight"):
+            get_quant_type_for_layer(
+                quant_desc,
+                "mtp.layers.0.mlp.experts",
+                mapping,
+            )
+
+    def test_packed_experts_reject_inconsistent_fused_description(self):
+        quant_desc = {
+            "mtp.layers.0.mlp.experts.gate_up_proj": "FLOAT",
+            "mtp.layers.0.mlp.experts.down_proj": "W8A8_DYNAMIC",
+        }
+        mapping = {
+            "experts": [
+                "experts.0.gate_proj",
+                "experts.0.up_proj",
+                "experts.0.down_proj",
+            ]
+        }
+
+        with self.assertRaisesRegex(ValueError, "Not all shards"):
+            get_quant_type_for_layer(
+                quant_desc,
+                "mtp.layers.0.mlp.experts",
+                mapping,
+            )
+
+    def test_packed_module_accepts_direct_fused_description(self):
+        quant_desc = {"model.layers.0.mlp.gate_up_proj": "W8A8_DYNAMIC"}
+        mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+
+        result = get_quant_type_for_layer(
+            quant_desc,
+            "model.layers.0.mlp.gate_up_proj",
+            mapping,
+        )
+
+        self.assertEqual(result, "W8A8_DYNAMIC")
+
+    def test_non_packed_module_accepts_modelslim_bare_key(self):
+        quant_desc = {"model.layers.0.mlp.down_proj": "W8A8_DYNAMIC"}
+
+        result = get_quant_type_for_layer(
+            quant_desc,
+            "model.layers.0.mlp.down_proj",
+        )
+
+        self.assertEqual(result, "W8A8_DYNAMIC")
+
+    def test_has_quant_weight_accepts_bare_fused_gate_up_key(self):
+        config = AscendModelSlimConfig({"model.layers.0.mlp.gate_up_proj": "W8A8_DYNAMIC"})
+        config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+
+        self.assertTrue(config._has_quant_weight("model.layers.0.mlp.gate_up_proj"))
+
     def test_fused_module_inconsistent_shards_raises(self):
         """Fused module with inconsistent shard quant types raises ValueError."""
         quant_desc = {
@@ -1184,3 +1480,110 @@ class TestGetQuantTypeForLayer(TestBase):
         }
         result = get_quant_type_for_layer(quant_desc, "model.layers.0.mlp.gate_proj", None)
         self.assertEqual(result, "W8A8_DYNAMIC")
+
+
+class TestModelSlimHif8Metadata(TestBase):
+    """HIF8 C8 recipe parsing for ``--kv-cache-dtype hif8``.
+
+    The quant config is constructed once per model load inside
+    ``set_current_vllm_config``; the HIF8 metadata must also survive
+    construction without a current config (bare UT configs, offline tools).
+    """
+
+    _MODELSLIM_MODULE = "vllm_ascend.quantization.configs.modelslim_config"
+    _HIF8_C8_MODULE_REF = "vllm_ascend.quantization.methods.kv_cache.hif8_c8"
+
+    @staticmethod
+    def _hif8_description():
+        return {
+            "model.layers.3.self_attn.quant_type": "QK_HIF8_PER_TENSOR",
+            "model.layers.5.self_attn.quant_type": "QK_HIF8_PER_TENSOR",
+            "model.layers.4.self_attn.quant_type": "W8A8_DYNAMIC",
+        }
+
+    @staticmethod
+    def _hif8_vllm_config(cache_dtype="hif8"):
+        # validate_sparse_sfa_hif8 reads parallel_config for the PCP/DCP guard.
+        return SimpleNamespace(
+            cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        )
+
+    @staticmethod
+    def _hif8_profile():
+        return SimpleNamespace(supports_weight_format=lambda fmt: True)
+
+    def test_constructs_without_current_vllm_config(self):
+        # Outside a set_current_vllm_config context the dtype is not enabled;
+        # construction must not raise and the recipe stays dormant.
+        with patch(f"{self._MODELSLIM_MODULE}.get_current_vllm_config_or_none", return_value=None):
+            config = AscendModelSlimConfig(self._hif8_description())
+        self.assertFalse(config.enable_hif8_c8_quant)
+        self.assertEqual(config.hif8_quant_layers, [])
+
+    def test_hif8_layers_parsed_when_enabled(self):
+        with (
+            patch(f"{self._MODELSLIM_MODULE}.get_current_vllm_config_or_none", return_value=self._hif8_vllm_config()),
+            patch(f"{self._HIF8_C8_MODULE_REF}.get_current_hardware_profile", return_value=self._hif8_profile()),
+        ):
+            config = AscendModelSlimConfig(self._hif8_description())
+        self.assertTrue(config.enable_hif8_c8_quant)
+        # Only the QK_HIF8_PER_TENSOR recipes are HIF8 layers.
+        self.assertEqual(config.hif8_quant_layers, [3, 5])
+
+    def test_dtype_without_recipes_rejected(self):
+        with (
+            patch(f"{self._MODELSLIM_MODULE}.get_current_vllm_config_or_none", return_value=self._hif8_vllm_config()),
+            patch(f"{self._HIF8_C8_MODULE_REF}.get_current_hardware_profile", return_value=self._hif8_profile()),
+            self.assertRaises(ValueError) as ctx,
+        ):
+            AscendModelSlimConfig({"model_quant_type": "W8A8_DYNAMIC"})
+        self.assertIn("recipes", str(ctx.exception))
+
+    def test_fa_quant_stood_down_alongside_hif8(self):
+        # The legacy FAKQuant loader is TP-sharded and cannot consume the
+        # per-tensor HIF8 exports; the HIF8 recipe must own the dispatch.
+        description = self._hif8_description()
+        description["fa_quant_type"] = "FAKQuant"
+        with (
+            patch(f"{self._MODELSLIM_MODULE}.get_current_vllm_config_or_none", return_value=self._hif8_vllm_config()),
+            patch(f"{self._HIF8_C8_MODULE_REF}.get_current_hardware_profile", return_value=self._hif8_profile()),
+        ):
+            config = AscendModelSlimConfig(description)
+        self.assertFalse(config.enable_fa_quant)
+        self.assertEqual(config.hif8_quant_layers, [3, 5])
+
+    def test_is_hif8_quant_layer_membership(self):
+        with (
+            patch(f"{self._MODELSLIM_MODULE}.get_current_vllm_config_or_none", return_value=self._hif8_vllm_config()),
+            patch(f"{self._HIF8_C8_MODULE_REF}.get_current_hardware_profile", return_value=self._hif8_profile()),
+        ):
+            config = AscendModelSlimConfig(self._hif8_description())
+        self.assertTrue(config.is_hif8_quant_layer("model.layers.3.self_attn"))
+        self.assertFalse(config.is_hif8_quant_layer("model.layers.4.self_attn"))
+
+    def test_cache_scale_mapper_routes_hif8_fa_scales(self):
+        # GLM-5.3-Flash nests the fa modules as
+        # self_attn.mla_attn.mla_attn.fa_*; the checkpoint exports flat
+        # names. With HIF8 recipes present the mapper must rename the
+        # static scales onto the nested module path that create_weights
+        # registered, or the scale lands on no parameter.
+        with (
+            patch(f"{self._MODELSLIM_MODULE}.get_current_vllm_config_or_none", return_value=self._hif8_vllm_config()),
+            patch(f"{self._HIF8_C8_MODULE_REF}.get_current_hardware_profile", return_value=self._hif8_profile()),
+        ):
+            config = AscendModelSlimConfig(self._hif8_description())
+        mapper = config.get_cache_scale_mapper()
+        self.assertEqual(
+            mapper.map_name("model.layers.3.self_attn.fa_q.scale"),
+            "model.layers.3.self_attn.mla_attn.mla_attn.fa_q.scale",
+        )
+        self.assertEqual(
+            mapper.map_name("model.layers.5.self_attn.fa_k.scale"),
+            "model.layers.5.self_attn.mla_attn.mla_attn.fa_k.scale",
+        )
+        # Already-nested names pass through untouched (no double mapping).
+        self.assertEqual(
+            mapper.map_name("model.layers.3.self_attn.mla_attn.mla_attn.fa_q.scale"),
+            "model.layers.3.self_attn.mla_attn.mla_attn.fa_q.scale",
+        )

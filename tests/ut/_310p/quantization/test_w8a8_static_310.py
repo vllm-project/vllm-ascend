@@ -151,3 +151,40 @@ class TestAscendW8A8LinearMethod310(TestBase):
         self.method.process_weights_after_loading(layer)
 
         mock_npu_format_cast.assert_called_once()
+
+    @patch("vllm_ascend._310p.quantization.methods.w8a8_static.maybe_trans_nz", side_effect=lambda x: x)
+    def test_process_weights_preserves_derived_storage_on_reload(self, _mock_trans_nz):
+        layer = torch.nn.Module()
+        layer.weight = torch.nn.Parameter(torch.ones(3, 4, dtype=torch.int8), requires_grad=False)
+        layer.input_scale = torch.nn.Parameter(torch.tensor([0.25], dtype=torch.float16), requires_grad=False)
+        layer.input_offset = torch.nn.Parameter(torch.tensor([2], dtype=torch.int8), requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(torch.ones(3, 1, dtype=torch.float16), requires_grad=False)
+        layer.weight_offset = torch.nn.Parameter(torch.zeros(3, 1, dtype=torch.float16), requires_grad=False)
+
+        self.method.process_weights_after_loading(layer)
+
+        self.assertIsInstance(layer.aclnn_input_scale, torch.nn.Parameter)
+        self.assertIsInstance(layer.aclnn_input_scale_reciprocal, torch.nn.Parameter)
+        self.assertNotIsInstance(layer.aclnn_input_offset, torch.nn.Parameter)
+        self.assertNotIn("aclnn_input_offset", dict(layer.named_parameters()))
+        orig_scale = layer.aclnn_input_scale
+        orig_recip = layer.aclnn_input_scale_reciprocal
+        orig_scale_ptr = orig_scale.data_ptr()
+        orig_recip_ptr = orig_recip.data_ptr()
+        orig_offset_ptr = layer.aclnn_input_offset.data_ptr()
+
+        layer.weight.data = torch.ones(3, 4, dtype=torch.int8)
+        layer.input_scale.data.fill_(0.5)
+        layer.input_offset.data.fill_(5)
+        layer.weight_scale.data = torch.ones(3, 1, dtype=torch.float16)
+        layer.weight_offset.data = torch.zeros(3, 1, dtype=torch.float16)
+        self.method.process_weights_after_loading(layer)
+
+        self.assertIs(layer.aclnn_input_scale, orig_scale)
+        self.assertIs(layer.aclnn_input_scale_reciprocal, orig_recip)
+        self.assertEqual(layer.aclnn_input_scale.data_ptr(), orig_scale_ptr)
+        self.assertEqual(layer.aclnn_input_scale_reciprocal.data_ptr(), orig_recip_ptr)
+        self.assertEqual(layer.aclnn_input_offset.data_ptr(), orig_offset_ptr)
+        torch.testing.assert_close(layer.aclnn_input_scale.data, torch.full((4,), 0.5, dtype=torch.float16))
+        torch.testing.assert_close(layer.aclnn_input_scale_reciprocal.data, torch.full((4,), 2.0, dtype=torch.float16))
+        torch.testing.assert_close(layer.aclnn_input_offset, torch.full((4,), 5.0, dtype=torch.float16))

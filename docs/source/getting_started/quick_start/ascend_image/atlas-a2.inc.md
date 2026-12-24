@@ -9,6 +9,7 @@
         <span id="quick-start-atlas-a2-ubuntu"></span>
 
         <!-- doctest: quickstart-image-a2-ubuntu -->
+
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
         docker pull "$IMAGE"
@@ -19,17 +20,17 @@
         <span id="quick-start-atlas-a2-openeuler"></span>
 
         <!-- doctest: quickstart-image-a2-openeuler -->
+
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-openeuler
         docker pull "$IMAGE"
         ```
 
-    #### Start the container {: #quick-start-atlas-a2-container }
+    #### Start the Container {: #quick-start-atlas-a2-container }
 
     === "Ubuntu"
 
         ```bash
-        export DEVICE=/dev/davinci0
         export MODEL_CACHE="${HOME}/.cache"
 
         mkdir -p "$MODEL_CACHE"
@@ -37,15 +38,7 @@
         docker run --rm \
             --name vllm-ascend \
             --shm-size=1g \
-            --device "$DEVICE" \
-            --device /dev/davinci_manager \
-            --device /dev/devmm_svm \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-            -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
+            -e ASCEND_VISIBLE_DEVICES=0 \
             -v "$MODEL_CACHE:/root/.cache" \
             -p 8000:8000 \
             -it "$IMAGE" bash
@@ -54,7 +47,6 @@
     === "openEuler"
 
         ```bash
-        export DEVICE=/dev/davinci0
         export MODEL_CACHE="${HOME}/.cache"
 
         mkdir -p "$MODEL_CACHE"
@@ -62,15 +54,7 @@
         docker run --rm \
             --name vllm-ascend \
             --shm-size=1g \
-            --device "$DEVICE" \
-            --device /dev/davinci_manager \
-            --device /dev/devmm_svm \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-            -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
+            -e ASCEND_VISIBLE_DEVICES=0 \
             -v "$MODEL_CACHE:/root/.cache" \
             -p 8000:8000 \
             -it "$IMAGE" bash

@@ -1,3 +1,6 @@
+from typing import Any
+
+import pytest
 import vllm
 from vllm.lora.request import LoRARequest
 
@@ -84,13 +87,29 @@ def test_qwen3moe_lora_ep(qwen3moe_lora_files):
         generate_and_test(vllm_model.model, qwen3moe_lora_files, lora_id=1)
 
 
+class LoRAReplayWorker:
+    model_runner: Any  # Provided by the worker extension host.
+
+    def start_lora_replay_check(self) -> None:
+        manager = self.model_runner.cudagraph_manager
+        assert manager.recovery_replayed_graphs is None
+        manager.recovery_replayed_graphs = set()
+
+    def saw_lora_replay(self) -> bool:
+        # ModelAclGraphManager records the descriptor only after a successful FULL replay.
+        manager = self.model_runner.cudagraph_manager
+        replayed = manager.recovery_replayed_graphs
+        manager.recovery_replayed_graphs = None
+        return any(desc.num_active_loras > 0 for desc in replayed)
+
+
+@pytest.mark.parametrize("full_decode", [False, True])
 @wait_until_npu_memory_free()
 @wait_until_npu_memory_free(target_free_percentage=0.7)
-def test_qwen3moe_lora_multi_id_ep(qwen3moe_lora_files):
+def test_qwen3moe_lora_multi_id_ep(qwen3moe_lora_files, full_decode):
     """Test multiple different LoRA IDs (-1, 1, 2) in a single batch on EP path.
 
-    This exercises the AlltoAll + LoRA routing where different tokens carry
-    different lora_id values, including -1 for no-LoRA.
+    Exercise eager AlltoAllV and the automatic AllGather fallback for full decode.
     """
     # Per-prompt LoRA assignment: lora_id=1 / -1 / 2 / -1
     prompts = [
@@ -111,12 +130,20 @@ def test_qwen3moe_lora_multi_id_ep(qwen3moe_lora_files):
         max_model_len=1024,
         enable_lora=True,
         max_loras=4,
-        enforce_eager=True,
+        enforce_eager=not full_decode,
+        worker_extension_cls=f"{__name__}.LoRAReplayWorker",
+        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}
+        if full_decode
+        else {},
         enable_chunked_prefill=True,
         tensor_parallel_size=2,
         enable_expert_parallel=True,
     ) as vllm_model:
+        if full_decode:
+            vllm_model.model.collective_rpc("start_lora_replay_check")
         outputs = vllm_model.model.generate(prompts, sampling_params, lora_request=lora_requests)
+        if full_decode:
+            assert vllm_model.model.collective_rpc("saw_lora_replay") == [True, True]
 
     generated_texts: list[str] = []
     for i, output in enumerate(outputs):

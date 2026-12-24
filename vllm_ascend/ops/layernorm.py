@@ -22,7 +22,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormG
 
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
 # Scanning quant_description is O(number of quantized tensors) and every
 # RMSNorm used to redo it. The answer is a property of the checkpoint, so
@@ -52,15 +52,29 @@ class AscendRMSNorm(RMSNorm):
         var_hidden_size: int | None = None,
         has_weight: bool = True,
         dtype: torch.dtype | None = None,
+        enforce_enable: bool = False,
     ) -> None:
-        super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype)
+        kwargs = {}
+        if not vllm_version_is("0.35.0"):
+            kwargs["enforce_enable"] = enforce_enable
+        super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype, **kwargs)
+
+        # Register weight tensors that are neither parameters nor buffers as buffers
+        if not has_weight:
+            weight = self.weight
+            del self.weight
+            self.register_buffer("weight", weight, persistent=False)
+
         vllm_config = get_current_vllm_config()
         self.bias = None
         self.bias_loaded = False
 
-        # quantization with anti_method m4 will generate none-zero norm bias
-        quant_description = getattr(getattr(vllm_config, "quant_config", None), "quant_description", None) or {}
-        if _quant_description_has_norm_bias(quant_description):
+        quant_config = getattr(vllm_config, "quant_config", None)
+        has_norm_bias = getattr(quant_config, "rms_norm_has_bias", None)
+        if not isinstance(has_norm_bias, bool):
+            quant_description = getattr(quant_config, "quant_description", None) or {}
+            has_norm_bias = _quant_description_has_norm_bias(quant_description)
+        if has_norm_bias:
             self.bias = torch.nn.Parameter(torch.zeros(hidden_size), requires_grad=False)
             self.bias.weight_loader = self._bias_weight_loader
 
@@ -86,12 +100,16 @@ class AscendRMSNorm(RMSNorm):
         import torch_npu
 
         if residual is not None:
-            import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401, PLC0415
-
-            enable_custom_op()
-            x, _, residual = torch.ops._C_ascend.npu_add_rms_norm_bias(
-                x, residual, self.weight, self.bias, self.variance_epsilon
-            )
+            if enable_custom_op():
+                x, _, residual = torch.ops._C_ascend.npu_add_rms_norm_bias(
+                    x, residual, self.weight, self.bias, self.variance_epsilon
+                )
+            else:
+                # Under VLLM_BATCH_INVARIANT, batch_invariant.py patches npu_add_rms_norm
+                # for bitwise batch invariance; bias is added elementwise below.
+                x, _, residual = torch_npu.npu_add_rms_norm(x, residual, self.weight, self.variance_epsilon)
+                if self.bias is not None:
+                    x.add_(self.bias)
             return x, residual
 
         x, residual = torch_npu.npu_rms_norm(x, self.weight, self.variance_epsilon)
@@ -110,12 +128,7 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
         import torch_npu
 
         if residual is not None:
-            if enable_custom_op():
-                x, _, residual = torch.ops._C_ascend.npu_add_rms_norm_bias(
-                    x, residual, 1.0 + self.weight, None, self.variance_epsilon
-                )
-            else:
-                x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
+            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
             return x, residual
 
         x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)
@@ -136,22 +149,29 @@ class LayerNormFn(torch.autograd.Function):
         norm_before_gate=True,
         is_rms_norm=False,
         activation: str = "swish",
+        out: torch.Tensor | None = None,
     ):
         """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
 
         x_shape_og = x.shape
+        if out is not None and out.shape != x_shape_og:
+            raise ValueError("RMSNormGated output must have the same shape as the input")
         # reshape input data into 2D tensor
         x = x.reshape(-1, x.shape[-1])
         if x.stride(-1) != 1:
             x = x.contiguous()
         if z is not None:
             assert z.shape == x_shape_og
-            z = z.reshape(-1, z.shape[-1])
-            if z.stride(-1) != 1:
-                z = z.contiguous()
+            keep_3d_gate = out is not None and z.ndim == 3 and z.stride(-1) == 1
+            if not keep_3d_gate:
+                z = z.reshape(-1, z.shape[-1])
+                if z.stride(-1) != 1:
+                    z = z.contiguous()
         weight = weight.contiguous()
         if bias is not None:
             bias = bias.contiguous()
+        # A view guarantees that the kernel writes into the caller's buffer.
+        out_2d = out.view_as(x) if out is not None else None
         y, mean, rstd = layer_norm_fwd_npu(
             x,
             weight,
@@ -161,7 +181,13 @@ class LayerNormFn(torch.autograd.Function):
             group_size=group_size,
             norm_before_gate=norm_before_gate,
             is_rms_norm=is_rms_norm,
+            activation=activation,
+            out=out_2d,
         )
+        if out is not None:
+            ctx.mark_dirty(out)
+            ctx.mark_non_differentiable(out)
+            return out
         ctx.save_for_backward(x, weight, bias, mean, rstd, z)
         ctx.x_shape_og = x_shape_og
         ctx.eps = eps
@@ -208,9 +234,20 @@ class AscendRMSNormGated(RMSNormGated):
     def reset_parameters(self):
         torch.nn.init.ones_(self.weight)
 
-    def forward_oot(self, x, z=None):
+    def forward_oot(self, x, z=None, out=None):
         """If z is not None, we do norm(x) * silu(z) if norm_before_gate, else norm(x * silu(z))"""
-        return LayerNormFn.apply(x, self.weight, self.bias, z, self.eps, self.group_size, self.norm_before_gate, True)
+        return LayerNormFn.apply(
+            x,
+            self.weight,
+            self.bias,
+            z,
+            self.eps,
+            self.group_size,
+            self.norm_before_gate,
+            True,
+            self.activation,
+            out,
+        )
 
 
 def __getattr__(name: str):

@@ -14,10 +14,9 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
 from vllm_ascend.models import register_model
-from vllm_ascend.models.qwen3_dspark import (
-    AscendQwen3DSparkForCausalLM,
-    process_weight,
-)
+from vllm_ascend.models.quarot_utils import process_weight
+from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
+from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import (
     AscendDSparkSpeculator,
 )
@@ -28,6 +27,7 @@ _HIDDEN = 8
 def _spec(vllm_config, draft_hf_config) -> AscendDSparkSpeculator:
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.vllm_config = vllm_config
+    spec.context_kv_only = False
     spec.draft_model_config = SimpleNamespace(hf_config=draft_hf_config)
     vllm_config.speculative_config = SimpleNamespace(draft_model_config=spec.draft_model_config)
     return spec
@@ -35,17 +35,8 @@ def _spec(vllm_config, draft_hf_config) -> AscendDSparkSpeculator:
 
 def _target() -> SimpleNamespace:
     return SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=object()),
+        model=SimpleNamespace(embed_tokens=object(), dspark_aux_capture_materialized=False),
         lm_head=object(),
-        set_dspark_aux_capture_materialized=MagicMock(),
-    )
-
-
-def _gqa_config() -> SimpleNamespace:
-    return SimpleNamespace(
-        architectures=["Qwen3DSparkModel"],
-        model_type="qwen3",
-        dspark_aux_hidden_state_format="materialized",
     )
 
 
@@ -60,13 +51,6 @@ def _vllm_config(*, quarot: bool) -> SimpleNamespace:
         model_config=SimpleNamespace(model="/target"),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
     )
-
-
-def _draft():
-    draft = AscendQwen3DSparkForCausalLM.__new__(AscendQwen3DSparkForCausalLM)
-    torch.nn.Module.__init__(draft)
-    draft.config = _gqa_config()
-    return draft
 
 
 @pytest.mark.parametrize("architecture", ["Qwen3DSparkModel", "Qwen3OmniDSparkModel", "DSparkDraftModel"])
@@ -84,9 +68,8 @@ def test_registered_draft_class_declares_capabilities(architecture, monkeypatch)
         _get_transformers_backend_cls=lambda: "TransformersForCausalLM",
     )
     draft_cls = get_model_cls(config)
-    if architecture == "DSparkDraftModel":
-        assert not hasattr(draft_cls, "configure_target_aux_hidden_capture")
-    else:
+    assert not hasattr(draft_cls, "configure_target_aux_hidden_capture")
+    if architecture != "DSparkDraftModel":
         assert draft_cls is AscendQwen3DSparkForCausalLM
 
 
@@ -100,57 +83,8 @@ def test_draft_without_hook_preserves_target_capture(monkeypatch):
 
     monkeypatch.setattr(DSparkSpeculator, "load_draft_model", load)
     assert _spec(_vllm_config(quarot=True), config).load_draft_model(target, set()) is draft
-    target.set_dspark_aux_capture_materialized.assert_not_called()
+    assert target.model.dspark_aux_capture_materialized is False
     assert vars(config) == {"architectures": ["DSparkDraftModel"]}
-
-
-def test_qwen3_class_selects_materialized_target_capture():
-    target = _target()
-    _draft().configure_target_aux_hidden_capture(target)
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
-
-
-def test_undeclared_format_uses_materialized_capture():
-    target = _target()
-    draft = _draft()
-    del draft.config.dspark_aux_hidden_state_format
-    draft.configure_target_aux_hidden_capture(target)
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
-
-
-def test_wrapped_target_capture():
-    target = _target()
-    _draft().configure_target_aux_hidden_capture(SimpleNamespace(get_language_model=lambda: target))
-    target.set_dspark_aux_capture_materialized.assert_called_once_with(True)
-
-
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_missing_target_setter_preserves_native_behavior(wrapped):
-    target = SimpleNamespace()
-    model = SimpleNamespace(get_language_model=lambda: target) if wrapped else target
-    _draft().configure_target_aux_hidden_capture(model)
-    assert vars(target) == {}
-
-
-def test_configures_capture_after_loading_draft(monkeypatch):
-    events = []
-    target = _target()
-    target.set_dspark_aux_capture_materialized = lambda enabled: events.append(("capture", enabled))
-    draft = _draft()
-    draft.post_process = MagicMock()
-    monkeypatch.setattr(
-        "vllm_ascend.worker.v2.spec_decode.dspark.speculator.set_current_vllm_config", lambda _: nullcontext()
-    )
-
-    def _load(self, target_model, target_attn_layer_names):
-        events.append(("load", None))
-        return draft
-
-    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", _load)
-    spec = _spec(_vllm_config(quarot=False), _gqa_config())
-
-    assert spec.load_draft_model(target, set()) is draft
-    assert events == [("load", None), ("capture", True)]
 
 
 def test_process_weight_preserves_the_unrotated_projection():
@@ -165,31 +99,41 @@ def test_process_weight_preserves_the_unrotated_projection():
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=3e-6)
 
 
-@pytest.mark.parametrize("num_rows", [0, 3, 8, 9])
-def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_rows):
+@pytest.mark.parametrize(
+    "num_rows,mode",
+    [(rows, "tp") for rows in (0, 3, 8, 9)] + [(9, "disabled"), (3, "adaptive"), (3, "context-only")],
+)
+def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_rows, mode):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.context_kv_only = mode == "context-only"
     spec.max_num_reqs, spec.num_speculative_steps = 4, 2
-    inputs_seen = []
+    spec.use_local_argmax_reduction = False
+    spec.enable_adaptive_verification = mode == "adaptive"
     weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-
-    def compute_logits(hidden):
-        inputs_seen.append(hidden.clone())
-        return hidden @ weight
-
+    compute_logits = MagicMock(side_effect=lambda hidden: hidden @ weight)
     model = SimpleNamespace(compute_draft_logits=compute_logits)
-    monkeypatch.setattr(dspark_module, "lmhead_tp_enable", lambda: True)
+    for module in (dspark_module, lmhead_tp_utils):
+        monkeypatch.setattr(module, "lmhead_tp_enable", lambda: mode != "disabled")
+    if mode == "adaptive":
+        spec._lmhead_tp_validate_draft_sampling()
     spec._lmhead_tp_wrap_draft_logits(model)
-    hidden = torch.arange(num_rows * 2, dtype=torch.float32).reshape(num_rows, 2)
 
-    if num_rows > 8:
+    if mode in ("disabled", "context-only"):
+        assert model.compute_draft_logits is compute_logits
+    if spec.context_kv_only:
+        return
+    hidden = torch.arange(num_rows * 2, dtype=torch.float32).reshape(num_rows, 2)
+    if mode != "disabled" and num_rows > 8:
         with pytest.raises(ValueError, match="exceed the group-agreed capacity"):
             model.compute_draft_logits(hidden)
-        assert inputs_seen == []
-    else:
-        torch.testing.assert_close(model.compute_draft_logits(hidden), hidden @ weight)
-        assert inputs_seen[0].shape == (8, 2)
-        torch.testing.assert_close(inputs_seen[0][:num_rows], hidden)
-        assert torch.count_nonzero(inputs_seen[0][num_rows:]) == 0
+        compute_logits.assert_not_called()
+        return
+    torch.testing.assert_close(model.compute_draft_logits(hidden), hidden @ weight)
+    compute_logits.assert_called_once()
+    padded = compute_logits.call_args.args[0]
+    assert padded.shape == (num_rows if mode == "disabled" else 8, 2)
+    torch.testing.assert_close(padded[:num_rows], hidden)
+    assert torch.count_nonzero(padded[num_rows:]) == 0
 
 
 def _context_speculator(monkeypatch, group_ids=(0, 1), layer_map=(1, 0)):
@@ -197,15 +141,12 @@ def _context_speculator(monkeypatch, group_ids=(0, 1), layer_map=(1, 0)):
     spec.model = SimpleNamespace(get_draft_kv_cache_layer_names=lambda: ("draft.0", "draft.1"))
     spec.draft_kv_cache_group_ids = group_ids
     spec._layer_group_idx = layer_map
-    spec.kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=size)) for size in (64, 128)]
-    )
+    spec.kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(block_size=size) for size in (64, 128)])
     spec.attn_architecture, spec.use_dcp = "MLA", False
     spec.device = torch.device("cpu")
-    spec.max_model_len = 16
     spec.speculative_config = object()
     spec.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(get_hidden_size=lambda: 4),
+        model_config=SimpleNamespace(get_hidden_size=lambda: 4, max_model_len=16),
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
     )
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
@@ -282,14 +223,41 @@ def test_dspark_local_context_validates_before_writing_kv(monkeypatch, invalid):
         assert kwargs["block_sizes_by_group"] == {0: 64, 1: 128}
 
 
-@pytest.mark.parametrize("replicated_pcp", [False, True])
-def test_dspark_sampling_uses_replicated_backbone_output(monkeypatch, replicated_pcp):
+@pytest.mark.parametrize("architecture,use_flashmla", [("MLA", True), ("GQA", False), (None, False)])
+def test_non_dcp_draft_does_not_copy_lengths_to_host(architecture, use_flashmla):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
-    spec.replicated_pcp = replicated_pcp
-    local, replicated = torch.ones(3, 2), torch.zeros(3, 2)
-    monkeypatch.setattr(DSparkSpeculator, "_run_model", lambda *args: local)
-    broadcast = MagicMock(return_value=(replicated, replicated))
-    monkeypatch.setattr(dspark_module.AscendPCPManager, "broadcast_replicated_hidden_states", broadcast)
+    spec.use_dcp = False
+    spec.attn_architecture = architecture
+    spec.use_flashmla = use_flashmla
+    spec.input_buffers = MagicMock()
+    spec.input_buffers.seq_lens.__getitem__.side_effect = AssertionError("unexpected host length access")
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
+    assert lengths is None
 
-    assert spec._run_model(3, None, None, None) is replicated
-    broadcast.assert_called_once_with(local, local, 3, replicated_pcp=replicated_pcp)
+
+def test_non_dcp_fia_mla_copies_exact_lengths_and_zeros_padding():
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.use_dcp = False
+    spec.use_flashmla = False
+    spec.attn_architecture = "MLA"
+    spec.input_buffers = SimpleNamespace(seq_lens=torch.tensor([11, 23, 99], dtype=torch.int32))
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
+    torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("use_flashmla", [False, True])
+def test_mla_dcp_draft_uses_exact_device_lengths(monkeypatch, use_flashmla):
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.use_dcp = True
+    spec.use_flashmla = use_flashmla
+    spec.attn_architecture = "MLA"
+    spec.target_input_buffers = SimpleNamespace(seq_lens_cpu=object())
+    spec.input_buffers = SimpleNamespace(seq_lens=torch.tensor([11, 23, 99], dtype=torch.int32))
+    monkeypatch.setattr(AscendDSparkSpeculator, "max_model_len", 1024, raising=False)
+    spec.dcp_manager = MagicMock()
+    lengths = spec._prepare_draft_dcp_metadata_inputs(2, 3)
+    if use_flashmla:
+        assert lengths is None
+    else:
+        torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
+    spec.dcp_manager.prepare_draft_dcp_metadata_inputs.assert_not_called()

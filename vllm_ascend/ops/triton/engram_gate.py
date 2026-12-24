@@ -45,7 +45,7 @@ def _engram_gate_kernel(
     active = tl.load(mask + token * mask_stride) != 0
     gate = tl.where(active, gate, 0.0)
     value = tl.load(kv + token * kv_stride_t + HC * DIM + col, valid, 0).to(tl.float32)
-    tl.store(output + (token * HC + branch) * DIM + col, h + gate * value, valid)
+    tl.store(output + (token * HC + branch) * DIM + col, tl.where(active, h + gate * value, h), valid)
 
 
 def fused_engram_gate(hidden, kv, q_weight, k_weight, token_mask, eps):

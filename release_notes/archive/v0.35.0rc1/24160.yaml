@@ -1,0 +1,4 @@
+pr: 24160
+entries:
+  - category: bugfix
+    text: Fixed startup hanging in a process-wide `migratepages` when `enable_cpu_binding` is enabled together with a CPU offloading connector such as `OffloadingConnector` or `TieringOffloadingSpec`, or with the CPU encoder-cache connector `ECCPUConnector`.

@@ -21,14 +21,11 @@ import torch
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.base import TestBase
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import (
     ShortRequestFirstRequestQueue,
 )
@@ -75,6 +72,7 @@ class TestRecomputeSchedulerWithoutShortRequestFirst(TestBase):
         model_config.multimodal_config = None
         model_config.served_model_name = MODEL
         model_config.hf_config = MagicMock()
+        model_config.model_arch_config = MagicMock(is_deepseek_mla=False)
         model_config.hf_config.canvas_length = None
         model_config.hf_config.get_text_config.return_value = model_config.hf_config
         model_config.hf_text_config = MagicMock()
@@ -118,7 +116,7 @@ class TestRecomputeSchedulerWithoutShortRequestFirst(TestBase):
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
             block_size=BLOCK_SIZE,
-            log_stats=True,
+            collect_stats=True,
             structured_output_manager=MagicMock(spec=StructuredOutputManager),
         )
 

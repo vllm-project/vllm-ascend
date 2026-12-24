@@ -1,0 +1,71 @@
+#
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+name: CI Gate Review Signal
+
+# Review-event trigger for the `ci-gate` check run (RFC #26486 phase
+# 4): a submitted or dismissed review changes the CODEOWNERS approval
+# state, so the required `ci-gate` check run must re-judge. This
+# workflow is a pure signal: it runs no logic and ships no payload,
+# because ci_gate_status.py re-derives the whole verdict from live API
+# state (reviews, statuses, labels, waiver) - a stale review cannot
+# change it, so there is nothing trustworthy to forward.
+#
+# Why a relay at all: GITHUB_TOKEN is read-only for every workflow run
+# tied to a fork PR (#22134) regardless of the triggering event, and fork
+# runs see no repository secrets either - this context cannot write a
+# commit status on a fork head SHA. `workflow_run` workflows (the CI Gate
+# Status bot) always execute in the base repository context with a
+# writable token, so the review event only has to start one.
+#
+# Replaced machinery: the old Refresh CI Gate -> CI Gate Refresh relay
+# re-ran the ci-gate JOB inside the original pr_test.yaml run; that
+# check-run hop is gone. The old pair still runs for release branches
+# (their frozen copies of the old relay are what the CI Gate Refresh bot
+# on the default branch listens for).
+
+on:
+  # No `branches` filter here: pull_request_review does not support one.
+  # The evaluator's ownership guard (only PRs with at least one PR CI
+  # suite status, or a skip_ci label) makes extra triggers harmless for
+  # PRs targeting release branches on the old flow.
+  pull_request_review:
+    types:
+      - submitted
+      - dismissed
+
+concurrency:
+  # One signal run per PR: a new review cancels the in-flight one and
+  # replaces it. The cancelled run loses nothing - the bot re-judges from
+  # live state anyway, and the incoming run is a fresh signal. This group
+  # is separate from the PR CI workflows', so a review never cancels the
+  # run being judged.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  review-signal:
+    # Bot reviews cannot change the gate verdict (the CODEOWNERS gate
+    # ignores them), so they do not start an evaluation.
+    if: ${{ github.event.review.user.type != 'Bot' }}
+    runs-on: linux-cpu-1
+    timeout-minutes: 5
+    steps:
+      - name: Signal the CI Gate Status bot
+        run: echo 'A review changed the approval state; the CI Gate Status bot re-evaluates the ci-gate check run.'

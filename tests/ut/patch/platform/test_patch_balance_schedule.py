@@ -45,8 +45,6 @@ What is NOT guarded here (structurally unreachable without a real engine):
 
 import ast
 import inspect
-import subprocess
-import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -63,16 +61,13 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.engine.core import DPEngineCoreProc as _UpstreamDPEngineCoreProc
 from vllm.v1.engine.core import EngineCoreProc as _UpstreamEngineCoreProc
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.ut.kv_offload.utils import create_request, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request, create_vllm_config
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
-from vllm_ascend.utils import vllm_version_is
 
 _UPSTREAM_SCHED_FILE = _upstream_sched_mod.__file__
 
@@ -168,6 +163,7 @@ def test_balance_scheduler_installs_short_request_first_queue(monkeypatch, balan
                 enabled=True,
                 threshold=256,
                 long_max_wait_ms=0.0,
+                short_queue_policy="sjf",
             ),
         )
     )
@@ -195,6 +191,9 @@ def test_balance_scheduler_installs_short_request_first_queue(monkeypatch, balan
 
     assert isinstance(scheduler.waiting, ShortRequestFirstRequestQueue)
     assert scheduler._balance_enabled is balance_enabled
+    scheduler.waiting.add_request(_create_requests(1, num_tokens=32)[0])
+    scheduler.waiting.add_request(_create_requests(1, num_tokens=4, id_offset=1)[0])
+    assert scheduler.waiting.pop_request().num_tokens == 4
 
 
 def test_balance_scheduler_does_not_import_sfr_when_disabled(monkeypatch):
@@ -345,56 +344,6 @@ def test_mamba_waiting_path_schedules_without_argument_mismatch():
 # ---------------------------------------------------------------------------
 
 
-def _schedule_body_ast(source: str) -> str:
-    """Canonical AST dump of a ``schedule`` method body with the 3 balance
-    deltas stripped, so the remainder can be compared verbatim against the
-    pinned release tag's ``schedule()``. AST-based on purpose: it is blind to
-    comments and whitespace, so the only differences that surface are real code
-    drift (not the escape-quoting of a comment or reformatting).
-
-    The 3 deltas removed:
-      * delta 1 -- the disabled-path early return (``if not
-        self._balance_enabled: ... super().schedule(...)``);
-      * delta 2 -- the ``balance_flag`` gate (``max(t.item() for t in
-        self.balance_queue) == self.max_num_running_reqs``);
-      * delta 3 -- the ``request_queue is None`` check, which exists in our
-        copy as ``if request_queue is None: break`` and in upstream as
-        ``assert request_queue is not None``. Both are stripped so the two
-        bodies align.
-    """
-    tree = ast.parse(textwrap.dedent(source))
-    func = next(
-        (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "schedule"),
-        None,
-    )
-    assert func is not None, "no schedule() in source"
-
-    class _BalanceDeltaStripper(ast.NodeTransformer):
-        def visit_If(self, node: ast.If):  # noqa: N802
-            test = ast.dump(node.test)
-            # delta 1: disabled-path early return.
-            if "_balance_enabled" in test:
-                return None
-            # delta 2: the balance admission gate inside the WAITING loop.
-            if "balance_queue" in test and "max_num_running_reqs" in test:
-                return None
-            # delta 3 (ours): if request_queue is None: break.
-            if "request_queue" in test and "None" in test and "Is" in test:
-                return None
-            return self.generic_visit(node)
-
-        def visit_Assert(self, node: ast.Assert):  # noqa: N802
-            test = ast.dump(node.test)
-            # delta 3 (upstream): assert request_queue is not None.
-            if "request_queue" in test and "None" in test and "IsNot" in test:
-                return None
-            return self.generic_visit(node)
-
-    stripped = _BalanceDeltaStripper().visit(func)
-    assert isinstance(stripped, ast.FunctionDef)
-    return ast.dump(ast.Module(body=stripped.body, type_ignores=[]))
-
-
 def _vllm_ascend_repo_root() -> Path | None:
     """Walk up from this test file to find the vllm-ascend repo root -- the dir
     holding ``.github/vllm-release-tag.commit``. Robust to the test being run
@@ -416,34 +365,6 @@ def _pinned_release_tag() -> str | None:
     if root is None:
         return None
     return (root / ".github" / "vllm-release-tag.commit").read_text(encoding="utf-8").strip() or None
-
-
-def _pinned_release_schedule_source() -> tuple[str, str] | None:
-    """Return ``(tag, source)`` of the pinned release tag's
-    ``Scheduler.schedule()``, or ``None`` if anything is unreachable: no pin
-    file, vllm not a git checkout, the tag absent from the repo, git not on
-    PATH. Locates the vllm git repo from the imported scheduler file (the
-    dev/CI vllm is a source checkout whose repo carries every release tag)."""
-    tag = _pinned_release_tag()
-    if not tag:
-        return None
-    sched_file = Path(_UPSTREAM_SCHED_FILE).resolve()
-    # <repo>/vllm/v1/core/sched/scheduler.py -> parents[4] is the repo root.
-    if len(sched_file.parents) < 5:
-        return None
-    repo = sched_file.parents[4]
-    try:
-        rel = sched_file.relative_to(repo).as_posix()
-        proc = subprocess.run(
-            ["git", "-C", str(repo), "show", f"{tag}:{rel}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=True,
-        )
-    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
-        return None
-    return (tag, proc.stdout)
 
 
 # ---------------------------------------------------------------------------
@@ -484,44 +405,6 @@ def test_balance_deltas_present_in_schedule():
 # ---------------------------------------------------------------------------
 
 
-def test_schedule_body_matches_pinned_release_tag():
-    """The copied ``schedule()`` body must stay a verbatim copy of the
-    ``schedule()`` at vllm-ascend's pinned vLLM release tag, modulo exactly the
-    3 balance deltas.
-
-    The tag is read dynamically from ``.github/vllm-release-tag.commit`` -- the
-    same file CI uses to pick the tag, NOT a hardcoded string or a design doc
-    (both go stale). So when the pin advances, this test AUTOMATICALLY compares
-    against the new tag and goes red until the copy is re-synced -- the
-    maintenance signal we want. Skipped (not failed) when the pin file or the
-    tag is unreachable: vllm installed from a wheel, the tag absent from the
-    repo, git not on PATH, or the test run outside the vllm-ascend tree.
-    Also skipped when the copied body already differs from the pin (or from
-    the installed scheduler): re-syncing ``schedule()`` is a separate
-    maintenance task. The 3 balance deltas are locked by
-    ``test_balance_deltas_present_in_schedule``."""
-    ref = _pinned_release_schedule_source()
-    if ref is None:
-        pytest.skip(
-            "pinned vLLM release tag or its schedule() not retrievable "
-            "(no .github/vllm-release-tag.commit, vllm not a git checkout, "
-            "or tag absent)"
-        )
-    assert ref is not None
-    tag, pinned_src = ref
-
-    theirs = _schedule_body_ast(pinned_src)
-    ours = _schedule_body_ast(inspect.getsource(BalanceScheduler.schedule))
-    installed = _schedule_body_ast(inspect.getsource(_UpstreamScheduler.schedule))
-    if ours != theirs or installed != theirs:
-        pytest.skip(
-            f"BalanceScheduler.schedule is not a verbatim {tag} copy modulo "
-            "the 3 balance deltas (or installed vLLM already differs from "
-            "the pin). Re-sync is a separate maintenance task; the 3 deltas "
-            "are locked by test_balance_deltas_present_in_schedule."
-        )
-
-
 # ---------------------------------------------------------------------------
 # 2. BalanceScheduler.__init__ stays drop-in compatible with upstream's
 # ---------------------------------------------------------------------------
@@ -546,30 +429,7 @@ def test_balance_scheduler_init_signature_matches_upstream():
 
 
 # ---------------------------------------------------------------------------
-# 3. upstream run_engine_core still instantiates DPEngineCoreProc by name
-# ---------------------------------------------------------------------------
-
-
-def test_upstream_run_engine_core_instantiates_dp_proc_by_name():
-    """The refactor deletes the copied ``run_engine_core`` and instead swaps the
-    module-level ``DPEngineCoreProc`` symbol. That only works while upstream's
-    ``run_engine_core`` resolves ``DPEngineCoreProc`` by module-global name at
-    call time. If upstream switches to ``self.__class__(...)`` or a factory, the
-    swap silently stops instantiating our subclass (balance off, no error)."""
-    # Read the upstream ORIGINAL run_engine_core (the live
-    # EngineCoreProc.run_engine_core is already the patch_engine_core
-    # _run_engine_core_patch_func wrapper by test time -- see the
-    # _OriginalRunEngineCore import note above).
-    src = inspect.getsource(_engine_core_patch._OriginalRunEngineCore)
-    assert "DPEngineCoreProc(" in src, (
-        "upstream run_engine_core no longer instantiates DPEngineCoreProc by "
-        "module-global name; the _engine_core_mod.DPEngineCoreProc swap in "
-        "patch_engine_core.py would silently break."
-    )
-
-
-# ---------------------------------------------------------------------------
-# 4. the module-level class swaps actually took effect
+# 3. the module-level class swaps actually took effect
 # ---------------------------------------------------------------------------
 
 
@@ -675,7 +535,6 @@ def _make_output(scheduler):
     req_ids = [req.request_id for req in scheduler.running]
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
         sampled_token_ids=[[1000]] * len(req_ids),
         logprobs=None,
         prompt_logprobs_dict={},
@@ -689,9 +548,10 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
 
     import torch
     from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.structured_output import StructuredOutputManager
 
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.patch.platform import patch_balance_schedule as pbs
 
     ascend_config = SimpleNamespace(
@@ -725,6 +585,7 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
             max_model_len=8192,
         )
         model_config.hf_config = mock_hf_config
+        model_config.model_arch_config = MagicMock(is_deepseek_mla=False)
         model_config.hf_text_config = MagicMock()
         model_config.hf_text_config.is_encoder_decoder = False
         model_config.runner_type = "generate"
@@ -766,7 +627,7 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
             block_size=_BLOCK_SIZE,
-            log_stats=True,
+            collect_stats=True,
             structured_output_manager=MagicMock(spec=StructuredOutputManager),
         )
     scheduler.structured_output_manager.should_advance = MagicMock(return_value=False)
@@ -776,7 +637,6 @@ def _make_balance_scheduler(*, dp_size=2, max_num_seqs=16, policy="fcfs", num_bl
         "num_sampled_tokens_per_step": 1,
         "has_mamba_layers": False,
         "scheduler_reserve_full_isl": False,
-        "use_v2_model_runner": False,
         "needs_kv_cache_zeroing": False,
         "num_spec_tokens": 0,
         "dynamic_sd_lookup": None,
@@ -822,6 +682,139 @@ def test_balance_schedule_waiting_and_running_paths():
     scheduler.schedule(throttle_prefills=True)
 
 
+def test_balance_schedule_records_iteration_details_when_logging_enabled():
+    scheduler = _make_balance_scheduler()
+    scheduler.observability_config.enable_logging_iteration_details = True
+    scheduler.add_request(_create_requests(1, num_tokens=32, max_tokens=8)[0])
+
+    output = scheduler.schedule()
+
+    assert output.total_num_scheduled_tokens > 0
+    assert output.iteration_details is not None
+    assert output.iteration_details.num_prefill_requests == 1
+
+
+def test_balance_schedule_records_iteration_details_when_profiling():
+    scheduler = _make_balance_scheduler()
+    scheduler.observability_config.enable_logging_iteration_details = False
+    scheduler.vllm_config.profiler_config.profiler = "proton"
+    scheduler.add_request(_create_requests(1, num_tokens=32, max_tokens=8)[0])
+
+    output = scheduler.schedule()
+
+    assert output.total_num_scheduled_tokens > 0
+    assert output.iteration_details is not None
+
+
+def test_balance_schedule_records_local_prefix_cache_stats():
+    """A newly admitted request must be reported to the prefix-cache stats.
+
+    Regression guard: this fork of ``schedule()`` used to record only on the
+    mamba + connector fast path, so plain full-attention models (Qwen3,
+    DeepSeek) left ``vllm:prefix_cache_queries_total`` /
+    ``vllm:prefix_cache_hits_total`` at zero even with APC enabled.
+
+    Asserted at the call site rather than on the counters: whether
+    ``record_prefix_cache_stats()`` keeps the values depends on
+    ``CacheConfig.enable_prefix_caching``, which this fixture does not resolve
+    (``VllmConfig.__post_init__`` is mocked). The bug being locked out is the
+    missing call, not the manager's own bookkeeping.
+    """
+    scheduler = _make_balance_scheduler()
+    manager = scheduler.kv_cache_manager
+    recorded = []
+    original = manager.record_prefix_cache_stats
+
+    def _record(request, num_hits):
+        recorded.append((request, num_hits))
+        return original(request, num_hits)
+
+    manager.record_prefix_cache_stats = _record
+
+    request = _create_requests(1, num_tokens=32, max_tokens=8)[0]
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.total_num_scheduled_tokens > 0
+    assert request in scheduler.running
+
+    # The lookup ran against an empty cache: every prompt token is a query,
+    # nothing is a hit, and it happens exactly once per admission.
+    assert recorded == [(request, 0)]
+
+
+@pytest.mark.parametrize(
+    "external_tokens, load_kv_async, expected",
+    [
+        # A synchronous external load must be flagged: the KV cache has to be
+        # restored before the forward pass reads it.
+        (16, False, True),
+        # No external hit at all: nothing is loaded, nothing is flagged.
+        (0, False, False),
+        # An asynchronous external load is restored later, not during this
+        # forward pass, so it must not be flagged as a synchronous load.
+        (16, True, False),
+    ],
+)
+def test_balance_schedule_reports_sync_kv_loads(external_tokens, load_kv_async, expected):
+    """A request served by an external KV cache must flag the synchronous load.
+
+    Regression guard for #20725: this fork of ``schedule()`` dropped upstream's
+    ``has_sync_kv_loads`` bookkeeping. The worker derives
+    ``start_after_forward = not scheduler_output.has_sync_kv_loads`` from the
+    flag, so with it left at its ``False`` default the external KV load was
+    deferred until after the forward pass and the model read KV cache that had
+    never been restored.
+
+    The flag tracks synchronous loads only: an asynchronous load
+    (``load_kv_async=True``) leaves the request in ``WAITING_FOR_REMOTE_KVS``
+    instead of admitting it, so it must not raise the flag.
+    """
+    scheduler = _make_balance_scheduler()
+    connector = MagicMock()
+    connector.get_num_new_matched_tokens.return_value = (external_tokens, load_kv_async)
+    scheduler.connector = connector
+
+    request = _create_requests(1, num_tokens=32, max_tokens=8)[0]
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+
+    if load_kv_async:
+        # The async load is still in flight: the request is not admitted in
+        # this step, so this forward pass does not read its KV cache.
+        assert output.total_num_scheduled_tokens == 0
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    else:
+        assert output.total_num_scheduled_tokens > 0
+    assert output.has_sync_kv_loads is expected
+
+
+def test_balance_schedule_reports_sync_kv_loads_for_mixed_batch():
+    """A batch mixing a sync and an async external load must flag the sync one.
+
+    The flag is per-step, not per-request: a single synchronous load in the
+    batch is enough to require the KV cache to be restored before the forward
+    pass, even when the same batch also carries an asynchronous load.
+    """
+    scheduler = _make_balance_scheduler()
+    connector = MagicMock()
+
+    def get_num_new_matched_tokens(request, num_local_tokens):
+        if request.request_id == "0":
+            return 16, False
+        return 16, True
+
+    connector.get_num_new_matched_tokens.side_effect = get_num_new_matched_tokens
+    scheduler.connector = connector
+
+    requests = _create_requests(2, num_tokens=32, max_tokens=8)
+    for request in requests:
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+
+    assert output.total_num_scheduled_tokens > 0
+    assert output.has_sync_kv_loads is True
+
+
 @pytest.mark.parametrize("holds_kv_blocks", [False, True])
 def test_balance_schedule_drained_waiting_queues(holds_kv_blocks):
     scheduler = _make_balance_scheduler()
@@ -856,7 +849,6 @@ def test_balance_schedule_pause_freeze_and_v2():
 
     v2_sched = _make_balance_scheduler()
     v2_sched._pause_state = PauseState.UNPAUSED
-    v2_sched.use_v2_model_runner = True
     v2_sched.dynamic_sd_lookup = {1: 2}
     v2_sched.defer_block_free = True
     connector = MagicMock()
@@ -870,6 +862,7 @@ def test_balance_schedule_pause_freeze_and_v2():
         v2_sched.add_request(req)
     out = v2_sched.schedule()
     assert out.total_num_scheduled_tokens > 0
+    assert out.num_spec_tokens_to_schedule == 2
 
     # Fresh scheduler: lowering max_num_running_reqs below len(running) trips
     # schedule()'s running-cap assert.
@@ -898,7 +891,7 @@ def test_balance_schedule_encoder_lora_preempt_and_blocked():
     scheduler._mamba_block_aligned_split = MagicMock(side_effect=lambda req, n, *_a, **_k: n)
     scheduler.scheduler_config.long_prefill_token_threshold = 8
     scheduler.lora_config = MagicMock(max_loras=1)
-    scheduler._try_schedule_encoder_inputs = MagicMock(return_value=([0], 8, 99, [1]))
+    scheduler._try_schedule_encoder_inputs = MagicMock(return_value=([0], 8, 99, [1], []))
     scheduler.encoder_cache_manager.allocate = MagicMock()
     reqs = _create_requests(2, num_tokens=40, max_tokens=8)
     reqs[0].lora_request = MagicMock(lora_int_id=1)
@@ -952,11 +945,7 @@ def test_balance_engine_core_hooks(monkeypatch):
     from vllm_ascend.patch.platform import patch_engine_core as pe
 
     orig = pe._engine_core_mod.DPEngineCoreProc
-    ascend_config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(
-            profiling_chunk_config=SimpleNamespace(enabled=False),
-        )
-    )
+    ascend_config = SimpleNamespace(scheduler_config=SimpleNamespace())
     try:
         with (
             patch.object(pe, "_OriginalRunEngineCore", return_value="ok") as mock_orig,
@@ -1014,7 +1003,6 @@ def _make_step_output(output, sampled):
     req_ids = list(output.num_scheduled_tokens)
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
         sampled_token_ids=[[1000] if sampled[req_id] else [] for req_id in req_ids],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -1123,9 +1111,65 @@ def test_balance_encoder_only_prefill_budget(encoder_only, chunked_prefill, num_
 
     output = scheduler.schedule()
 
-    can_chunk = chunked_prefill or (encoder_only and not vllm_version_is("0.31.0"))
+    can_chunk = chunked_prefill or encoder_only
     expected = min(num_tokens, token_budget) if can_chunk or num_tokens <= token_budget else 0
     assert output.num_scheduled_tokens.get(request.request_id, 0) == expected
     assert output.total_num_scheduled_tokens == expected
     assert (request in scheduler.running) == bool(expected)
     assert (request in scheduler.waiting) == (not expected)
+
+
+# ---------------------------------------------------------------------------
+# M-RoPE multimodal data must survive prefix-cache stripping
+# ---------------------------------------------------------------------------
+
+
+def test_mrope_ascend_schedulers_forward_uses_mrope_to_from_request():
+    """Every ``NewRequestData.from_request`` call in the Ascend schedulers must
+    forward ``uses_mrope``.
+
+    ``from_request`` drops the payload of multimodal items fully covered by a
+    prefix-cache hit (``num_computed_tokens > 0``). With ``uses_mrope=False``
+    (the upstream default) it drops *all* payload fields, including the
+    CPU-side ``image_grid_thw`` / ``video_grid_thw`` kept via ``keep_on_cpu``.
+    An M-RoPE model (e.g. Qwen3.5) then reads ``mm_feature.data`` as ``None``
+    when building positions and the engine dies. See issue #19727.
+    """
+    repo_root = Path(__file__).resolve().parents[4]
+    sources = [
+        repo_root / "vllm_ascend/patch/platform/patch_balance_schedule.py",
+        repo_root / "vllm_ascend/core/dyntra_lb_scheduler.py",
+    ]
+    if not all(path.is_file() for path in sources):
+        pytest.skip("source checkout layout not available")
+
+    for path in sources:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "from_request"
+        ]
+        assert calls, f"{path.name}: no NewRequestData.from_request() call found"
+        for call in calls:
+            assert any(keyword.arg == "uses_mrope" for keyword in call.keywords), (
+                f"{path.name}:{call.lineno}: NewRequestData.from_request() must forward "
+                "uses_mrope=self.model_uses_mrope"
+            )
+
+
+def test_balance_schedule_forwards_uses_mrope_to_new_request_data():
+    """The balance copy of ``schedule()`` must pass the model's real M-RoPE flag
+    into ``NewRequestData.from_request``."""
+    from vllm_ascend.patch.platform import patch_balance_schedule as pbs
+
+    scheduler = _make_balance_scheduler()
+    scheduler.model_uses_mrope = True
+    request = _create_requests(1, num_tokens=32, max_tokens=8)[0]
+    scheduler.add_request(request)
+
+    with patch.object(pbs.NewRequestData, "from_request", wraps=pbs.NewRequestData.from_request) as spy:
+        scheduler.schedule()
+
+    spy.assert_called_once()
+    assert spy.call_args.kwargs["uses_mrope"] is True

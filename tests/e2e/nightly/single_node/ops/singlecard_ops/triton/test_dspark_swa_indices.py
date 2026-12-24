@@ -9,6 +9,8 @@ graph-mode specifics that the integration review called out:
 * capacity grid with max_num_reqs > active num_reqs (pad rows must be
   explicitly reset to -1/0 rather than left stale);
 * out-variant buffers whose extent exceeds the active rows;
+* reused fixed-size buffers with unchanged request-slot count and shrinking
+  active rows, including ACL graph replay;
 * non-contiguous (column-sliced) block tables: the kernel takes the row
   pitch from ``stride(0)``, not ``shape[1]``;
 * int32 metadata inputs (query_start_loc / seq_lens / block_table);
@@ -19,6 +21,8 @@ graph-mode specifics that the integration review called out:
 import pytest
 import torch
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.dspark_swa_indices import (
     build_dspark_swa_slot_indices_triton,
     dspark_swa_indices_supported,
@@ -40,7 +44,7 @@ def eager_dspark_swa_indices(
     """Reference implementation (mirrors dsa_v1.build_dspark_swa_indices)."""
 
     if index_width is None:
-        min_width = int(window_size) + int(num_speculative_tokens)
+        min_width = int(window_size) + int(num_speculative_tokens) + 1
         index_width = ((min_width + 127) // 128) * 128
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
@@ -86,6 +90,10 @@ def _make_inputs(
     return query_start_loc, seq_lens, block_table
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 @pytest.mark.parametrize(
     (
         "num_reqs",
@@ -97,6 +105,8 @@ def _make_inputs(
     ),
     [
         pytest.param(1, 4, 944, 128, 1200, 16, id="single-req"),
+        pytest.param(2, 4, 124, 16, 512, 32, id="fill-in-at-alignment-boundary"),
+        pytest.param(2, 4, 252, 16, 512, 32, id="fill-in-with-384-columns"),
         pytest.param(8, 4, 944, 128, 1200, 16, id="shape-under-review"),
         pytest.param(64, 4, 944, 128, 4096, 64, id="r64"),
         pytest.param(8, 4, 944, 128, 600, 8, id="seq-len-under-window"),
@@ -154,8 +164,13 @@ def test_triton_matches_eager(
 
     torch.testing.assert_close(out_slots, ref_slots)
     torch.testing.assert_close(out_lens, ref_lens)
+    torch.testing.assert_close((out_slots[:, 0] >= 0).sum(dim=1), out_lens)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_capacity_grid_padding():
     """max_num_reqs > num_reqs: pad rows are reset to (-1, 0), not stale."""
 
@@ -230,6 +245,90 @@ def test_capacity_grid_padding():
     )
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("use_graph", [False, True], ids=["eager-launch", "acl-graph-replay"])
+@torch.inference_mode()
+def test_reused_buffers_clear_inactive_rows(use_graph):
+    """Keep six request slots and 90 output rows while active rows shrink."""
+    num_reqs, num_speculative_tokens = 6, 14
+    window_size, block_size, max_seq_len, max_num_blocks = 944, 128, 2000, 32
+    if not dspark_swa_indices_supported(block_size, max_num_blocks):
+        pytest.skip("triton fast path not supported in this environment")
+
+    qsl_cpu, seq_lens_cpu, block_table_cpu = _make_inputs(
+        num_reqs, num_speculative_tokens, window_size, block_size, max_seq_len, max_num_blocks
+    )
+    query_start_loc = qsl_cpu.to(dtype=torch.int32, device=DEVICE)
+    seq_lens = seq_lens_cpu.to(DEVICE)
+    block_table = block_table_cpu.to(DEVICE)
+    num_decode_tokens = num_reqs * (num_speculative_tokens + 1)
+    index_width = ((window_size + num_speculative_tokens + 127) // 128) * 128
+    slots_buf = torch.full((num_decode_tokens, 1, index_width), 12345, dtype=torch.int32, device=DEVICE)
+    lens_buf = torch.full((num_decode_tokens,), 777, dtype=torch.int64, device=DEVICE)
+
+    def launch():
+        return build_dspark_swa_slot_indices_triton(
+            block_table,
+            num_speculative_tokens,
+            window_size,
+            block_size,
+            query_start_loc,
+            seq_lens,
+            num_decode_tokens=num_decode_tokens,
+            index_width=index_width,
+            indices_output=slots_buf,
+            lens_output=lens_buf,
+            max_num_reqs=num_reqs,
+        )
+
+    # Compile before capture, then replay using the same input/output addresses.
+    launch()
+    torch.npu.synchronize()
+    if use_graph:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            out_slots, out_lens = launch()
+
+    for offsets in ([0, 15, 30, 45, 60, 75, 90], [0, 15, 30, 30, 30, 30, 30], [0, 0, 0, 0, 0, 0, 0]):
+        qsl_cpu = torch.tensor(offsets, dtype=torch.int32)
+        current_seq_lens = seq_lens_cpu.clone()
+        current_seq_lens[qsl_cpu.diff() == 0] = 0
+        query_start_loc.copy_(qsl_cpu)
+        seq_lens.copy_(current_seq_lens)
+        if use_graph:
+            graph.replay()
+        else:
+            out_slots, out_lens = launch()
+        torch.npu.synchronize()
+
+        active_rows = offsets[-1]
+        ref_slots, ref_lens = eager_dspark_swa_indices(
+            block_table_cpu,
+            num_speculative_tokens,
+            window_size,
+            block_size,
+            qsl_cpu,
+            current_seq_lens,
+            num_decode_tokens=active_rows,
+            index_width=index_width,
+        )
+        torch.testing.assert_close(out_slots[:active_rows].cpu(), ref_slots, rtol=0, atol=0)
+        torch.testing.assert_close(out_lens[:active_rows].cpu(), ref_lens, rtol=0, atol=0)
+        assert torch.all(slots_buf[active_rows:] == -1)
+        assert torch.all(lens_buf[active_rows:] == 0)
+        assert out_slots.shape == (num_decode_tokens, 1, index_width)
+        assert out_lens.shape == (num_decode_tokens,)
+        assert out_slots.data_ptr() == slots_buf.data_ptr()
+        assert out_lens.data_ptr() == lens_buf.data_ptr()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_num_decode_tokens_is_authoritative():
     """num_decode_tokens drives T_active without any D2H sync."""
 
@@ -269,6 +368,10 @@ def test_num_decode_tokens_is_authoritative():
     torch.testing.assert_close(out_lens, ref_lens)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_capacity_grid_exact_sized_inputs():
     """Capacity grid over exact-sized (non-padded) input tensors is safe.
 
@@ -330,6 +433,10 @@ def test_capacity_grid_exact_sized_inputs():
     assert torch.equal(lens_buf[T_active:], torch.zeros_like(lens_buf[T_active:]))
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_active_sized_buffer_warns_and_disables_cleanup():
     """A buffer sliced to the active rows under graph intent must warn.
 
@@ -395,6 +502,10 @@ def test_active_sized_buffer_warns_and_disables_cleanup():
         )
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_anchor_sampling_num_query_per_req():
     """num_query_per_req=spec (anchor sampling) sizes the grid correctly.
 
@@ -461,6 +572,10 @@ def test_anchor_sampling_num_query_per_req():
     assert torch.equal(lens_buf[T_active:], torch.zeros_like(lens_buf[T_active:]))
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_capacity_grid_exact_allocation_boundary():
     """num_reqs == R_alloc: every grid program owns an active request.
 
@@ -526,6 +641,10 @@ def test_capacity_grid_exact_allocation_boundary():
     assert torch.equal(out_slots.view(T_active, index_width), slots_buf.view(T_active, index_width))
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_non_contiguous_block_table():
     """A column-sliced block table must resolve rows via stride(0), not B.
 
@@ -574,6 +693,10 @@ def test_non_contiguous_block_table():
     torch.testing.assert_close(out_lens, ref_lens)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_int32_metadata_inputs():
     """int32 query_start_loc / seq_lens / block_table must work end-to-end.
 
@@ -617,6 +740,10 @@ def test_int32_metadata_inputs():
     torch.testing.assert_close(out_lens, ref_lens.to(torch.int64))
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 @pytest.mark.parametrize("bad_block_size", [100, 96, 0])
 def test_gate_rejects_non_pow2_block_size(bad_block_size):
     """The host-side gate must reject non-power-of-two block sizes."""
@@ -624,5 +751,9 @@ def test_gate_rejects_non_pow2_block_size(bad_block_size):
     assert not dspark_swa_indices_supported(bad_block_size, 16)
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_gate_accepts_valid_config():
     assert dspark_swa_indices_supported(128, 64)

@@ -9,58 +9,119 @@ on:
       - 'main'
     paths:
       - 'docs/source/**/*.md'
+      - 'docs/requirements-linkcheck.txt'
+      - '.github/workflows/schedule_doc_linkcheck.yaml'
+      - '.github/workflows/scripts/check_md_links.py'
+      - '.github/lychee.toml'
   workflow_dispatch:
 
 defaults:
   run:
-    shell: bash -el {0}
+    shell: bash -e {0}
 
 permissions:
   contents: read
+  issues: read
   pull-requests: read
 
 concurrency:
-  group: docs-linkcheck-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR checks; scheduled/manual full scans share one group.
+  group: docs-linkcheck-${{ github.event.pull_request.number || 'full' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linkcheck:
     name: Markdown link check
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.1.0-910b-ubuntu22.04-py3.12
+      # Lychee v0.24.2 requires GLIBC 2.39; Bookworm only provides 2.36.
+      image: python:3.12-slim-trixie
     timeout-minutes: 30
     steps:
+      - name: Install checkout runtime
+        run: |
+          # The slim image needs Git and the shared C++ runtime for JS actions.
+          apt-get update
+          apt-get install -y --no-install-recommends git libstdc++6 curl tar ca-certificates
+
       - name: Checkout vllm-project/vllm-ascend repo
         uses: actions/checkout@v7
 
-      - name: Collect changed docs files
-        id: changed-docs
+      - name: Collect changed files
+        id: changed
         if: ${{ github.event_name == 'pull_request' }}
         uses: tj-actions/changed-files@v47
         with:
           use_rest_api: true
-          files: |
-            docs/source/**/*.md
+          json: true
+          escape_json: false
+          files_yaml: |
+            docs:
+              - 'docs/source/**/*.md'
+            checker:
+              - 'docs/requirements-linkcheck.txt'
+              - '.github/workflows/schedule_doc_linkcheck.yaml'
+              - '.github/workflows/scripts/check_md_links.py'
+              - '.github/lychee.toml'
 
-      - name: Install docs dependencies
-        if: ${{ github.event_name != 'pull_request' || steps.changed-docs.outputs.any_changed == 'true' }}
+      - name: Install checker dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r docs/requirements-docs.txt
+          python -m pip install -r docs/requirements-linkcheck.txt
 
-      - name: Run full link check
-        if: ${{ github.event_name != 'pull_request' }}
-        run: |
-          python .github/workflows/scripts/check_md_links.py docs/source --exclude 'docs/source/zh'
-
-      - name: Run link check for changed docs
-        if: ${{ github.event_name == 'pull_request' && steps.changed-docs.outputs.any_changed == 'true' }}
+      - name: Prepare link check
+        id: prepare
+        if: >-
+          github.event_name != 'pull_request' ||
+          steps.changed.outputs.checker_any_changed == 'true' ||
+          steps.changed.outputs.docs_any_changed == 'true'
         env:
-          CHANGED_DOCS: ${{ steps.changed-docs.outputs.all_changed_files }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CHANGED_DOCS: ${{ steps.changed.outputs.docs_all_changed_files }}
+          FULL_SCAN: ${{ github.event_name != 'pull_request' || steps.changed.outputs.checker_any_changed == 'true' }}
         run: |
-          # shellcheck disable=SC2153
-          read -r -a changed_docs <<< "${CHANGED_DOCS}"
-          echo "Changed docs files:"
-          printf '  %s\n' "${changed_docs[@]}"
-          python .github/workflows/scripts/check_md_links.py "${changed_docs[@]}"
+          if [[ "${FULL_SCAN}" == 'true' ]]; then
+            python .github/workflows/scripts/check_md_links.py --prepare docs/source
+          else
+            printf '%s' "${CHANGED_DOCS}" > /tmp/changed-docs.json
+            python .github/workflows/scripts/check_md_links.py --prepare --files-from /tmp/changed-docs.json
+          fi
+
+      - name: Check network links
+        id: lychee
+        if: ${{ steps.prepare.outputs.target_count != '0' && steps.prepare.outcome == 'success' }}
+        timeout-minutes: 20
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          # The composite action resolves its entrypoint to a host path outside this container.
+          tool_dir="$(mktemp -d)"
+          archive="${tool_dir}/lychee.tar.gz"
+          curl -fsSL -o "${archive}" \
+            https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz
+          echo "1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" -C "${tool_dir}" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
+
+          # Exit code 2 also produces a report. Let the checker classify the results.
+          status=0
+          "${tool_dir}/lychee" --config .github/lychee.toml --format json \
+            --output docs/_build/linkcheck/lychee.json docs/_build/linkcheck/targets.html || status=$?
+          echo "exit_code=${status}" >> "${GITHUB_OUTPUT}"
+
+      - name: Reconcile results
+        if: ${{ !cancelled() && steps.prepare.outcome != 'skipped' }}
+        env:
+          LYCHEE_EXIT_CODE: ${{ steps.lychee.outputs.exit_code }}
+          LYCHEE_OUTCOME: ${{ steps.lychee.outcome }}
+        run: |
+          python .github/workflows/scripts/check_md_links.py --check-results \
+            --lychee-exit-code "${LYCHEE_EXIT_CODE}" --lychee-outcome "${LYCHEE_OUTCOME}"
+
+      - name: Upload linkcheck reports
+        if: ${{ !cancelled() && steps.prepare.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: docs-linkcheck-${{ github.run_id }}-${{ github.run_attempt }}
+          path: docs/_build/linkcheck/output.json
+          if-no-files-found: warn
+          retention-days: 14

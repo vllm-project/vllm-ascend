@@ -19,6 +19,11 @@ name: Selected Tests
 on:
   workflow_call:
     inputs:
+      request_id:
+        type: string
+        required: false
+        default: ''
+        description: 'Daily round identity; empty for non-Daily callers.'
       vllm:
         type: string
         required: true
@@ -32,6 +37,11 @@ on:
         required: false
         default: ''
         description: 'The vllm-ascend ref to test.'
+      repository:
+        type: string
+        required: false
+        default: ''
+        description: 'The vllm-ascend repository to test (e.g. a fork); empty uses the current repository.'
       base_ref:
         type: string
         required: false
@@ -57,12 +67,19 @@ on:
         required: false
         default: false
         description: 'Whether to run tests with coverage enabled.'
+      coverage-file-suffix:
+        type: string
+        required: false
+        default: ''
+        description: 'Filename suffix for release coverage, such as v0.30.0rc2. Empty keeps coverage.tar.'
       timeout-minutes:
         type: number
         required: false
         default: 120
         description: 'Selected tests job timeout in minutes.'
     secrets:
+      PAT_TOKEN:
+        required: false
       OBS_ACCESS_KEY_PRECISION:
         required: false
       OBS_SECRET_ACCESS_KEY_PRECISION:
@@ -78,7 +95,12 @@ defaults:
 
 permissions:
   contents: read
-  pull-requests: write
+  # paths-filter reads the PR changed-file list through the API, which needs
+  # pull-requests: read. Write is deliberately not requested: nothing here
+  # calls the API with the GITHUB_TOKEN (the daily-issue dispatch passes
+  # PAT_TOKEN), and a caller whose permissions block omits pull-requests
+  # would fail workflow validation if this asked for write.
+  pull-requests: read
 
 jobs:
   selected-tests:
@@ -97,16 +119,16 @@ jobs:
       AWS_REGION: ap-southeast-1
       RUNS_ON_RUNNER_NAME: ""
     container:
+      # Use the canonical registry for both CPU and NPU pools so jobs scheduled
+      # on the generic Linux CPU pool work regardless of runner region.
       image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:${{ matrix.group.image_tag }}
       env:
         VLLM_LOGGING_LEVEL: ERROR
         VLLM_USE_MODELSCOPE: True
         HF_HUB_OFFLINE: 1
         MAX_JOBS: 4
-        UV_INDEX_URL: http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple
-        UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi http://cache-service.nginx-pypi-cache.svc.cluster.local/whl/cpu/"
+        UV_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://download.pytorch.org/whl/cpu/"
         UV_INDEX_STRATEGY: unsafe-best-match
-        UV_INSECURE_HOST: cache-service.nginx-pypi-cache.svc.cluster.local
         UV_HTTP_TIMEOUT: 120
         UV_NO_CACHE: 1
         UV_SYSTEM_PYTHON: 1
@@ -118,9 +140,6 @@ jobs:
 
       - name: Install packages
         run: |
-          sed -Ei 's@(ports|archive).ubuntu.com@cache-service.nginx-pypi-cache.svc.cluster.local:8081@g' /etc/apt/sources.list
-          pip config set global.index-url http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple
-          pip config set global.trusted-host cache-service.nginx-pypi-cache.svc.cluster.local
           apt-get update -y
           apt-get install -y python3-pip git vim wget net-tools gcc g++ cmake libnuma-dev curl gnupg2 zstd
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -136,12 +155,28 @@ jobs:
       - name: Install vllm-project/vllm from source
         working-directory: ./vllm-empty
         run: |
+          # The container-level UV_EXTRA_INDEX_URL also carries the PyTorch index
+          # (https://download.pytorch.org/whl/cpu/), and uv looks every package up
+          # there, one HTTPS request per package; most of them are not on that index
+          # and end in a 403. That path drops packets for this pool, so the install
+          # stalls or fails (e.g.
+          # https://github.com/vllm-project/vllm-ascend/actions/runs/47787067715/job/146600498273).
+          # The mirror is the same PEP 503 index (same packages, same wheel sha256),
+          # so the lookups stay identical and the wheels stay the same, they just no
+          # longer leave the country. Only the 310P branch takes it; every other pool
+          # keeps the container-level env.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           VLLM_TARGET_DEVICE=empty uv pip install .
           pip uninstall -y triton
 
-      - name: Checkout vllm-project/vllm-ascend repo
+      - name: Checkout vllm-ascend repo
         uses: actions/checkout@v7
         with:
+          # A caller can point this at a fork branch (e.g. the main2main fix
+          # chain's verification branch); empty falls back to this repository.
+          repository: ${{ inputs.repository || github.repository }}
           ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
           submodules: recursive
@@ -150,20 +185,76 @@ jobs:
         env:
           BASE_REF: ${{ inputs.base_ref }}
           FIXED_BASE_SHA: ${{ inputs.base_sha }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          # Reproduce the snapshot used by the cache coordinator. Falling back
-          # to FETCH_HEAD is only for callers that do not provide a fixed SHA.
+          # Attempt 1 reproduces the snapshot resolved by select-tests so test
+          # selection, cache production and cache consumption all see one
+          # base. A rerun (attempt > 1) instead advances to the current tip of
+          # the base branch when it moved forward linearly: that is the "main
+          # broke, main got fixed" case, where only the failed jobs re-execute
+          # and the frozen base_sha would keep testing the broken snapshot.
+          # Cache keys embed a csrc source hash, not the base SHA, so a
+          # refreshed rebase at worst costs a rebuild. If the csrc control
+          # files themselves drifted, pairing would be unsafe, so demand a
+          # full rerun the same way select-tests does. Falling back to
+          # FETCH_HEAD is only for callers that do not provide a fixed SHA.
           git config user.name "vllm-ascend-ci"
           git config user.email "vllm-ascend-ci@users.noreply.github.com"
           git fetch origin "$BASE_REF"
+          FRESH_BASE_SHA=$(git rev-parse FETCH_HEAD)
           BASE_SHA="$FIXED_BASE_SHA"
           if [ -z "$BASE_SHA" ]; then
-            BASE_SHA=$(git rev-parse FETCH_HEAD)
+            BASE_SHA="$FRESH_BASE_SHA"
+          elif [ "$RUN_ATTEMPT" != "1" ] && [ "$BASE_SHA" != "$FRESH_BASE_SHA" ]; then
+            if git merge-base --is-ancestor "$BASE_SHA" "$FRESH_BASE_SHA"; then
+              if ! git diff --quiet "$BASE_SHA" "$FRESH_BASE_SHA" -- \
+                .github/workflows/_ensure_csrc_cache.yaml \
+                .github/workflows/_build_csrc_cache.yaml \
+                .github/workflows/configs/csrc_cache_targets.json \
+                .github/workflows/scripts/resolve_csrc_cache_targets.py; then
+                echo "::error::csrc cache control files changed on $BASE_REF since the first attempt; re-run all jobs or comment /run so selection and cache keys regenerate."
+                exit 1
+              fi
+              echo "::notice::rerun: rebase target advanced $BASE_SHA -> $FRESH_BASE_SHA (latest $BASE_REF)."
+              BASE_SHA="$FRESH_BASE_SHA"
+            else
+              echo "::warning::rerun: $BASE_REF diverged from the selection snapshot $BASE_SHA; keeping the pinned snapshot."
+            fi
           fi
           git cat-file -e "${BASE_SHA}^{commit}"
           git rebase "$BASE_SHA"
           git submodule sync --recursive
           git submodule update --init --recursive
+
+      - uses: dorny/paths-filter@v4
+        id: filter
+        # Runs before the test steps on purpose: the coverage steps below
+        # read steps.filter.outputs.src, and a skipped step yields empty
+        # outputs. This step must therefore never be skipped by a failing
+        # test step, so it sits here, right after the checkout.
+        with:
+          base: ${{ inputs.base_ref }}
+          predicate-quantifier: some-with-excludes
+          filters: |
+            # Source paths that require precision/full test execution.
+            # Mirrors the src category in pr_test.yaml's paths-filter step.
+            src:
+              - 'vllm_ascend/**'
+              - 'setup.py'
+              - 'csrc/**'
+              - 'packages.txt'
+              - 'requirements.txt'
+              - 'requirements-dev.txt'
+              - 'pyproject.toml'
+              - 'cmake/**'
+              - 'tests/ut/**'
+              - 'tools/**'
+              # Developer-run tooling tests; not in any CI lane (same policy
+              # as .github/workflows/scripts/tests). Mirrors pr_test.yaml.
+              - '!tools/tests/**'
+              - 'CMakeLists.txt'
+              - '!**/*.md'
+              - '!vllm_ascend/patch/__init__.py'
 
       - name: Get csrc hash
         id: get_csrc_hash
@@ -212,10 +303,16 @@ jobs:
           # Restore fail-on-cache-miss to true after the transition period.
           fail-on-cache-miss: false
 
+      # Stage manifests where both the job container and runner can read them.
+      - name: Check layout and stage actions
+        if: ${{ startsWith(inputs.request_id, 'daily-') || (matrix.group.npu_type != 'cpu' && steps.cache-csrc.outputs.cache-hit != 'true') }}
+        shell: bash
+        run: bash .github/workflows/scripts/stage_ci_actions.sh
+
       - name: Restore incremental cache
         id: fallback-l1
         if: ${{ matrix.group.npu_type != 'cpu' && steps.cache-csrc.outputs.cache-hit != 'true' }}
-        uses: $/.github/actions/csrc-l1-restore
+        uses: ./../../_temp/ci-workflow/.github/actions/csrc-l1-restore
         with:
           cache-dir: csrc/build_cache
           architecture: ${{ steps.get_arch.outputs.arch }}
@@ -223,7 +320,7 @@ jobs:
           source-root: .
           csrc-hash: ${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
 
-      - name: Install Mooncake wheel
+      - name: Install Mooncake runtime dependencies
         if: ${{ matrix.group.npu_type != 'cpu' }}
         run: |
           set -euxo pipefail
@@ -235,21 +332,26 @@ jobs:
             libnuma1
           ldconfig
 
-          pip install --no-cache-dir --no-deps \
-            -i https://mirrors.aliyun.com/pypi/simple/ \
-            mooncake-transfer-engine-npu==0.3.11.post1
-
-          pip show mooncake-transfer-engine-npu || true
-
       - name: Install vllm-project/vllm-ascend with device
         if: ${{ matrix.group.npu_type != 'cpu' }}
         env:
           CSRC_CACHE_HIT: ${{ steps.cache-csrc.outputs.cache-hit }}
         run: |
           export MAX_JOBS=$(( ${{ matrix.group.num_npus }} * 23 ))
+          # Same reason as the 310P vllm install above: the container-level
+          # UV_EXTRA_INDEX_URL carries the PyTorch index, and uv looks every package
+          # up there (226 lookups for requirements-dev.txt, 129 for the editable
+          # install below) even though almost none of them are on it. Pointing that
+          # index at the domestic mirror keeps the same wheels and the same resolved
+          # set, and takes the lookups off the cross-border path.
+          if [ "${{ matrix.group.npu_type }}" = "310p" ]; then
+            export UV_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/"
+          fi
           pip install uc-manager
           uv pip install -r requirements-dev.txt
-          uv pip install --force-reinstall --no-deps triton-ascend==3.2.2
+          uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
+          # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
+          uv pip install --force-reinstall --no-deps 'triton-ascend===3.6.0+dev20261215'
           # Preserve CI availability during the transition by compiling on the
           # NPU only when the new CPU-produced cache is unavailable.
           if [ "$CSRC_CACHE_HIT" = "true" ]; then
@@ -264,51 +366,97 @@ jobs:
         if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' || matrix.group.npu_type == 'a5' }}
         env:
           NPU_TYPE: ${{ matrix.group.npu_type }}
-          GIT_PROXY: https://gh-proxy.test.osinfra.cn/
         run: |
           set -euo pipefail
-          FLA_VERSION=26.9.1+deva4a7958
-          FLA_RELEASE_TAG=v26.9.1-beta2
-          case "$NPU_TYPE:$(uname -m)" in
-            a2:aarch64)
-              FLA_WHL="flash_linear_attention_npu_a2-${FLA_VERSION}-py3-none-manylinux_2_34_aarch64.whl"
-              FLA_SHA256=7c3d3d07419a9cb1a17ca0d683d4d5de82d69c6523ada96396c9d6d0317e583a
-              ;;
-            a2:x86_64)
-              FLA_WHL="flash_linear_attention_npu_a2-${FLA_VERSION}-py3-none-manylinux_2_34_x86_64.whl"
-              FLA_SHA256=c51b11871b5e8a66b6a0612ef95ea446fd96ba3d8d02b693d93a7b7b5f1b1d0f
-              ;;
-            a3:aarch64)
-              FLA_WHL="flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-manylinux_2_34_aarch64.whl"
-              FLA_SHA256=6a6f298a23fbc4902e8379a469696bca1cce108db8159d9c5bf6dfe819a22d58
-              ;;
-            a3:x86_64)
-              FLA_WHL="flash_linear_attention_npu_a3-${FLA_VERSION}-py3-none-manylinux_2_34_x86_64.whl"
-              FLA_SHA256=da53bc5cd19fc7968c38c3b2684910012243ee9c1ae20cbc86a9667626614ff9
-              ;;
-            a5:aarch64)
-              FLA_WHL="flash_linear_attention_npu_a5-${FLA_VERSION}-py3-none-manylinux_2_34_aarch64.whl"
-              FLA_SHA256=014ccd0cce4f21f4b030341a42e6be3065c2e6a436e7595e629de9d5c0547c48
-              ;;
-            a5:x86_64)
-              FLA_WHL="flash_linear_attention_npu_a5-${FLA_VERSION}-py3-none-manylinux_2_34_x86_64.whl"
-              FLA_SHA256=2f7eef7be3cafdda698f533063dea67bf581fd6837488304c0f5f1a5e67a2fd8
-              ;;
-            *)
-              echo "::error::Unsupported FLA NPU target: $NPU_TYPE:$(uname -m)"
-              exit 1
-              ;;
-          esac
-          FLA_DOWNLOAD_URL="https://github.com/flashserve/flash-linear-attention-npu/releases/download/${FLA_RELEASE_TAG}/${FLA_WHL}"
-          if [ -n "${GIT_PROXY:-}" ]; then
-            FLA_DOWNLOAD_URL="${GIT_PROXY}${FLA_DOWNLOAD_URL}"
-          fi
-          curl --fail --location --show-error --silent --retry 3 --retry-delay 5 --retry-all-errors \
-            "$FLA_DOWNLOAD_URL" -o "/tmp/$FLA_WHL"
-          echo "$FLA_SHA256  /tmp/$FLA_WHL" | sha256sum --check
-          uv pip install --no-deps "/tmp/$FLA_WHL"
+          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261210"
           python3 -c "import fla_npu.ops.ascendc"
-          rm -f "/tmp/$FLA_WHL"
+
+      - name: Install FlashInfer Ascend for A2 and A3 selected tests
+        if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' }}
+        env:
+          NPU_TYPE: ${{ matrix.group.npu_type }}
+        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b4"
+
+      - name: Install FlashInfer Ascend for A5 selected tests
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.dev20261223
+
+      - name: Install A5 TileLang
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        timeout-minutes: 10
+        run: |
+          set -eo pipefail
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          tilelang_packages=(
+            'tilelang==0.1.15'
+            'apache-tvm-ffi==0.1.12'
+          )
+          mkdir -p "$RUNNER_TEMP/tilelang-a5"
+          python3 -m pip install --force-reinstall --no-deps --only-binary=:all: \
+            --index-url https://pypi.org/simple \
+            --report "$RUNNER_TEMP/tilelang-a5/manifest.json" "${tilelang_packages[@]}"
+          python3 -m pip install "${tilelang_packages[@]}" \
+            "torch==$(python3 -c 'from importlib.metadata import version; print(version("torch"))')" \
+            "numpy==$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')"
+          cat "$RUNNER_TEMP/tilelang-a5/manifest.json"
+
+      - name: Install A5 deep-build wheels and JIT cache
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        timeout-minutes: 10
+        run: |
+          set -eo pipefail
+          if [[ "$(uname -m)" != "aarch64" ]]; then
+            echo "Skipping deep-build on $(uname -m)"
+            exit 0
+          fi
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly" \
+          python3 -m pip install --no-cache-dir --no-deps --force-reinstall --only-binary=:all: \
+            "deep-gemm-ascend===0.1.6+gfd5d22d.p3.cann9.3.0.20261222201300" \
+            "deep-gemm-pod===0.1.6+gb2b3853.p3.cann9.3.0.20261222201300" \
+            "deep-ep-ascend===1.1.0+ga161447.p3.cann9.3.0.20261222201300" \
+            "deep-select-ascend===1.0.0+gbfa4507.p3.cann9.3.0.20261222201300" \
+            "flash-mla-ascend===0.1.0+gbfba1fd.p3.cann9.3.0.20261222201300" \
+            "tile-kernels===2.2.0+g370fc7f.p3.cann9.3.0.20261222201300" \
+            "deep-jit-cache-a5===26.12.0+p3.cann9.3.0.20261222201300.tl0115"
+          cache_dir="$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_DIR)')"
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c \
+            "import deep_gemm, deep_gemm_pod, deep_ep, deep_select, flash_mla_ascend, tile_kernels, deep_jit_cache_a5"
+          {
+            echo "DG_JIT_CACHE_DIR=$RUNNER_TEMP/deep_gemm_jit:${cache_dir}/dg_jit"
+            echo "EP_JIT_CACHE_DIR=$RUNNER_TEMP/deep_ep_jit:${cache_dir}/ep_jit"
+            echo "TILELANG_CACHE_DIR=${cache_dir}/tilelang"
+          } >> "$GITHUB_ENV"
+
+      - name: Build MemFabric AccOffload for sparse KV lifecycle test
+        if: ${{ matrix.group.npu_type == 'a3' && contains(matrix.group.tests, 'test_sparse_kv_offload_lifecycle.py') }}
+        timeout-minutes: 15
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: |
+          set -eo pipefail
+          source /usr/local/Ascend/ascend-toolkit/set_env.sh
+          python3 -m memfabric_hybrid.cli kernel install --soc-version A3
+          python3 - <<'PY'
+          import hashlib
+          import importlib.metadata
+
+          import torch
+          import torch_npu
+          from memfabric_hybrid import offload
+
+          dist = importlib.metadata.distribution('memfabric-hybrid')
+          lib = dist.locate_file('memfabric_hybrid/lib/libmf_hybm_accoffload.so')
+          print('python:', __import__('sys').executable)
+          print('memfabric-hybrid:', dist.version)
+          print('torch:', torch.__version__, 'torch_npu:', torch_npu.__version__)
+          print('library:', lib, 'bytes:', lib.stat().st_size)
+          data = lib.read_bytes()
+          assert data[:4] == b'\x7fELF', f'AccOffload library is not ELF: {lib}'
+          assert callable(getattr(offload, 'initialize', None)), 'MemFabric offload.initialize is unavailable'
+          print('sha256:', hashlib.sha256(data).hexdigest())
+          print('MemFabric offload loader entry point OK; runtime initialization is checked by lifecycle tests')
+          PY
 
       - name: Verify required AscendC custom ops are registered
         if: ${{ matrix.group.npu_type != 'cpu' }}
@@ -331,22 +479,10 @@ jobs:
         env:
           SOC_VERSION: ascend910b1
           COMPILE_CUSTOM_KERNELS: 0
-          GIT_PROXY: https://gh-proxy.test.osinfra.cn/
         run: |
           set -euo pipefail
-          pip install uc-manager
           uv pip install -r requirements-dev.txt
-          FLA_WHL=flash_linear_attention_npu_a3-26.9.1+deva4a7958-py3-none-manylinux_2_34_x86_64.whl
-          FLA_SHA256=da53bc5cd19fc7968c38c3b2684910012243ee9c1ae20cbc86a9667626614ff9
-          FLA_DOWNLOAD_URL="https://github.com/flashserve/flash-linear-attention-npu/releases/download/v26.9.1-beta2/$FLA_WHL"
-          if [ -n "${GIT_PROXY:-}" ]; then
-            FLA_DOWNLOAD_URL="${GIT_PROXY}${FLA_DOWNLOAD_URL}"
-          fi
-          curl --fail --location --show-error --silent --retry 3 --retry-delay 5 --retry-all-errors \
-            "$FLA_DOWNLOAD_URL" -o "/tmp/$FLA_WHL"
-          echo "$FLA_SHA256  /tmp/$FLA_WHL" | sha256sum --check
-          uv pip install --no-deps "/tmp/$FLA_WHL"
-          rm -f "/tmp/$FLA_WHL"
+          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
           uv pip install -e .
 
       - name: Uninstall Triton for 310P tests
@@ -355,6 +491,7 @@ jobs:
           pip uninstall -y triton-ascend triton
 
       - name: Run selected tests with device
+        id: tests-with-device
         if: ${{ matrix.group.npu_type != 'cpu' }}
         continue-on-error: ${{ inputs.continue_on_error }}
         env:
@@ -377,6 +514,7 @@ jobs:
             ${{ matrix.group.tests }}
 
       - name: Run selected tests without device
+        id: tests-without-device
         if: ${{ matrix.group.npu_type == 'cpu' }}
         continue-on-error: ${{ inputs.continue_on_error }}
         env:
@@ -393,6 +531,15 @@ jobs:
             "without-device" \
             ${{ matrix.group.tests }}
 
+      - name: Dispatch Daily Issue update
+        id: daily-report
+        if: ${{ !cancelled() && startsWith(inputs.request_id, 'daily-') && (steps.tests-with-device.outcome == 'failure' || steps.tests-without-device.outcome == 'failure') }}
+        uses: ./../../_temp/ci-workflow/.github/actions/dispatch-daily-issue
+        with:
+          github-token: ${{ secrets.PAT_TOKEN }}
+          request-id: ${{ inputs.request_id }}
+          case-name: run-all-tests (${{ inputs.vllm }}) / ${{ matrix.group.partition_name }} card-${{ matrix.group.partition && format('(part {0})', matrix.group.partition) || '' }}
+
       - name: Upload timing data
         if: ${{ inputs.upload_timing && matrix.group.npu_type != 'cpu' }}
         continue-on-error: true
@@ -402,6 +549,52 @@ jobs:
           path: ${{ runner.temp }}/selected-tests-*/test_timing_data.json
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Generate coverage XML
+        # tests/coverage.json is only produced by the slipcover pytest runs,
+        # which run on cpu only (NPU targets run plain pytest, see
+        # run_selected_tests.sh); without the guard this step fails on every
+        # NPU job. enable-coverage=true routes to the legacy coverage.py + OBS
+        # path, so the diff-cover trio is skipped in that case.
+        # !cancelled(): run even when the tests failed, so the coverage
+        # comment still describes a red run.
+        if: ${{ !cancelled() && matrix.group.npu_type == 'cpu' && inputs.enable-coverage != true && steps.filter.outputs.src == 'true' && github.base_ref != '' }}
+        run: |
+          python -m slipcover --merge ./tests/coverage.json \
+            --xml --out ./tests/coverage.xml
+
+      - name: Generate diff coverage
+        if: ${{ !cancelled() && matrix.group.npu_type == 'cpu' && inputs.enable-coverage != true && steps.filter.outputs.src == 'true' && github.base_ref != '' }}
+        run: |
+          diff-cover ./tests/coverage.xml --compare-branch=origin/${{ github.base_ref }} \
+            --markdown-report ./tests/diff_coverage.md
+
+      - name: Generate PR coverage comment
+        if: ${{ !cancelled() && matrix.group.npu_type == 'cpu' && inputs.enable-coverage != true && steps.filter.outputs.src == 'true' && github.base_ref != '' }}
+        run: |
+           python3 .github/workflows/scripts/coverage_comment.py \
+            --input-json ./tests/coverage.json \
+            --input-diff ./tests/diff_coverage.md \
+            --output ./tests/coverage_comment.md \
+            --summary-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+      - name: Upload diff coverage report
+        if: ${{ !cancelled() && matrix.group.npu_type == 'cpu' && inputs.enable-coverage != true && steps.filter.outputs.src == 'true' && github.base_ref != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            ./tests/diff_coverage.md
+            ./tests/coverage_comment.md
+            ./tests/coverage.json
+            ./tests/coverage.xml
+          if-no-files-found: ignore
+
+      - name: Generate coverage comment on summary
+        if: ${{ !cancelled() && matrix.group.npu_type == 'cpu' && inputs.enable-coverage != true && steps.filter.outputs.src == 'true' && github.base_ref != '' }}
+        run: |
+          cat ./tests/coverage_comment.md >> "${GITHUB_STEP_SUMMARY}"
+          cat ./tests/diff_coverage.md >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload coverage data
         if: ${{ !cancelled() && inputs.enable-coverage }}
@@ -430,11 +623,15 @@ jobs:
   upload-coverage-to-obs:
       if: ${{ !cancelled() && inputs.enable-coverage }}
       needs: selected-tests
-      runs-on: ubuntu-latest
+      runs-on: linux-cpu-2
+      container:
+        image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
       continue-on-error: true
       env:
         OBS_ACCESS_KEY: ${{ secrets.OBS_ACCESS_KEY_PRECISION }}
         OBS_SECRET_KEY: ${{ secrets.OBS_SECRET_ACCESS_KEY_PRECISION }}
+        COVERAGE_FILE_SUFFIX: ${{ inputs.coverage-file-suffix }}
+        COVERAGE_BASE_REF: ${{ inputs.base_ref }}
       steps:
         - name: Checkout vllm-ascend source code
           uses: actions/checkout@v7
@@ -457,6 +654,39 @@ jobs:
               --test-groups-json "${SELECTED_TEST_GROUPS}" \
               --current-root all-coverage
 
+        - name: Prepare coverage object names
+          run: |
+            python3 - <<'PY'
+            import os
+            import re
+            import sys
+
+            prefix = "ci/precision-test"
+            suffix = os.environ.get("COVERAGE_FILE_SUFFIX", "")
+            if suffix and re.fullmatch(r"v[0-9][0-9A-Za-z._-]*", suffix) is None:
+                print(f"::error::refusing coverage file suffix {suffix}", file=sys.stderr)
+                sys.exit(1)
+
+            def object_name(filename: str) -> str:
+                if not suffix:
+                    return f"{prefix}/{filename}"
+                stem, extension = filename.rsplit(".", 1)
+                return f"{prefix}/{stem}-{suffix}.{extension}"
+
+            names = {
+                "COVERAGE_OBJECT_TAR": object_name("coverage.tar"),
+                "COVERAGE_OBJECT_VERSION": object_name("coverage_version.txt"),
+                "COVERAGE_OBJECT_MAP": object_name("test_case_map.json"),
+                "COVERAGE_OBJECT_EXTRA": object_name("extra_recommended_tests.yaml"),
+            }
+            with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+                for key, value in names.items():
+                    print(f"{key}={value}", file=handle)
+            print("Coverage OBS objects:")
+            for value in names.values():
+                print(f"  {value}")
+            PY
+
         - name: Download previous coverage data from OBS
           if: steps.coverage-completeness.outputs.has_missing == 'true'
           run: |
@@ -466,8 +696,9 @@ jobs:
             # curl (no SDK or credentials needed). On the very first run there
             # is no history yet (HTTP 404); tolerate that so the downstream
             # backfill/assemble steps still proceed with the current data.
+            # Release-branch runs read their suffixed object, not main's package.
             if curl -fSL --retry 3 -o previous-coverage.tar \
-              "https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test/coverage.tar"; then
+              "https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/${COVERAGE_OBJECT_TAR}"; then
               tar xf previous-coverage.tar -C previous-coverage
             else
               echo "::warning::No previous coverage data found on OBS (first run?). Backfill will be skipped."
@@ -531,16 +762,6 @@ jobs:
             echo "=== task dir file count ==="
             find "${TASK_DIR}" -type f | wc -l
 
-            echo "=== building test_case_map.json ==="
-            pip install regex
-            python3 .github/workflows/scripts/test_selector.py \
-              --build-map \
-              --coverage-dir "${TASK_DIR}" \
-              --source-dir "${COVERAGE_PKG_DIR}/covstub" \
-              --map-file test_case_map.json
-            test -s test_case_map.json
-            du -h test_case_map.json
-
             tar cf coverage.tar -C coverage vllm-ascend
             echo "Packed coverage/vllm-ascend into coverage.tar"
             du -h coverage.tar
@@ -554,15 +775,55 @@ jobs:
               echo "TASK_NAME=${TASK_NAME}"
             } >> "${GITHUB_ENV}"
 
+        - name: Build test case map
+          uses: lb-actions/precision-test@v1.1.7
+          with:
+            repo-root: ${{ github.workspace }}
+            repo: vllm_ascend
+            build-map: true
+            coverage-dir: coverage/vllm-ascend/${{ env.TASK_NAME }}
+            source-dir: coverage/vllm-ascend/covstub
+            map-file: test_case_map.json
+
+        - name: Check test case map
+          run: |
+            set -euo pipefail
+            test -s test_case_map.json
+            du -h test_case_map.json
+
+        - name: Record current release coverage branch
+          run: |
+            python3 - <<'PY'
+            import os
+
+            def is_release_branch(name: str) -> bool:
+                prefix = "releases/v"
+                if not name.startswith(prefix):
+                    return False
+                version = name[len(prefix):]
+                if not version or not version[0].isdigit():
+                    return False
+                allowed = set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-")
+                return all(char in allowed for char in version)
+
+            base_ref = os.environ.get("COVERAGE_BASE_REF", "")
+            pointer = "coverage_release_branch.txt"
+            if not is_release_branch(base_ref):
+                print(f"Skip release branch pointer for {base_ref or 'main'}")
+                raise SystemExit(0)
+            with open(pointer, "w", encoding="utf-8") as handle:
+                handle.write(base_ref + "\n")
+            print(f"Recorded current release coverage branch: {base_ref}")
+            PY
+
         - name: Upload coverage to OBS
           run: |
-            pip install esdk-obs-python --quiet
+            set -euo pipefail
             python3 - <<'EOF'
             import os
             from obs import ObsClient
 
             OBS_BUCKET = 'vllm-ascend'
-            OBS_PREFIX = 'ci/precision-test'
             client = ObsClient(
                 access_key_id=os.environ['OBS_ACCESS_KEY'],
                 secret_access_key=os.environ['OBS_SECRET_KEY'],
@@ -570,10 +831,15 @@ jobs:
             )
 
             uploads = [
-                ('coverage.tar', f'{OBS_PREFIX}/coverage.tar'),
-                ('coverage_version.txt', f'{OBS_PREFIX}/coverage_version.txt'),
-                ('test_case_map.json', f'{OBS_PREFIX}/test_case_map.json'),
+                ('coverage.tar', os.environ['COVERAGE_OBJECT_TAR']),
+                ('coverage_version.txt', os.environ['COVERAGE_OBJECT_VERSION']),
+                ('test_case_map.json', os.environ['COVERAGE_OBJECT_MAP']),
             ]
+            if os.path.isfile('coverage_release_branch.txt'):
+                uploads.append((
+                    'coverage_release_branch.txt',
+                    'ci/precision-test/coverage_release_branch.txt',
+                ))
             for local_path, obs_path in uploads:
                 resp = client.putFile(OBS_BUCKET, obs_path, local_path)
                 if resp.status < 300:
@@ -588,14 +854,10 @@ jobs:
           run: |
             set +e
             echo "pruned=false" >> "$GITHUB_OUTPUT"
-            OBS_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/ci/precision-test/extra_recommended_tests.yaml"
-            if ! pip install pyyaml --quiet; then
-              echo "::warning::Failed to install pyyaml; skip prune"
-              exit 0
-            fi
+            OBS_URL="https://vllm-ascend.obs.cn-north-4.myhuaweicloud.com/${COVERAGE_OBJECT_EXTRA}"
             http_code=$(curl -sSL --retry 3 -o extra_recommended_tests.yaml -w "%{http_code}" "${OBS_URL}" || echo "000")
             if [ "${http_code}" != "200" ] || [ ! -s extra_recommended_tests.yaml ]; then
-              echo "No extra_recommended_tests.yaml on OBS (HTTP ${http_code}); skip prune"
+              echo "Unable to download ${COVERAGE_OBJECT_EXTRA} from OBS (HTTP ${http_code}); skip prune"
               exit 0
             fi
             python3 .github/workflows/scripts/merge_extra_recommended_tests.py \
@@ -630,12 +892,11 @@ jobs:
               echo "No pruned extra_recommended_tests.yaml to upload"
               exit 0
             fi
-            pip install esdk-obs-python --quiet
             python3 - <<'EOF'
             import os
             from obs import ObsClient
 
-            obs_path = 'ci/precision-test/extra_recommended_tests.yaml'
+            obs_path = os.environ['COVERAGE_OBJECT_EXTRA']
             client = ObsClient(
                 access_key_id=os.environ['OBS_ACCESS_KEY'],
                 secret_access_key=os.environ['OBS_SECRET_KEY'],

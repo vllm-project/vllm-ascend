@@ -9,9 +9,11 @@ import vllm.config as vllm_config_module
 
 import vllm_ascend.attention.indexer_kpool as backend_module
 import vllm_ascend.platform as platform
+from vllm_ascend.attention import backend_selector
+from vllm_ascend.attention.context_parallel.generic_dcp import validate_dcp_kv_interleave
 from vllm_ascend.attention.indexer_kpool import Glm5NextKPoolIndexerBackend
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, DeviceAdaptorFamily
-from vllm_ascend.utils import enable_sfa, model_uses_sfa_sparse
+from vllm_ascend.utils import enable_sfa, enable_sfa_dcp, enable_sfa_dcp_replicated_indexer, model_uses_sfa_sparse
 
 
 @pytest.mark.parametrize("kpool", [False, True])
@@ -27,14 +29,14 @@ def test_sparse_models_select_shared_sfa(monkeypatch, kpool, fp8_device):
         lambda: vllm_config,
     )
     monkeypatch.setattr(
-        platform,
+        backend_selector,
         "get_current_hardware_profile",
         lambda: SimpleNamespace(
             attention_backend_family=AttentionBackendFamily.STANDARD,
             device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED if fp8_device else None,
         ),
     )
-    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *args: False)
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *args: False)
     selector = SimpleNamespace(use_mla=True, use_sparse=enable_sfa(vllm_config), use_pcp=False)
     assert enable_sfa(vllm_config)
     assert model_uses_sfa_sparse(vllm_config.model_config) == (not kpool)
@@ -48,31 +50,46 @@ def test_kpool_without_sparse_main_attention_is_not_sfa(has_index_topk, has_comp
         config.index_topk = 2048
     if has_compress_ratios:
         config.compress_ratios = [4]
-    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=config))
-
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=config),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2, cp_kv_cache_interleave_size=32),
+        cache_config=SimpleNamespace(block_size=128),
+        kv_transfer_config=None,
+    )
     assert not enable_sfa(vllm_config)
+    assert not enable_sfa_dcp_replicated_indexer(vllm_config)
+    validate_dcp_kv_interleave(vllm_config, vllm_config.cache_config.block_size)
+    assert vllm_config.parallel_config.cp_kv_cache_interleave_size == 32
 
 
-@pytest.mark.parametrize("mode", ["310p", "pcp", "dcp"])
-def test_kpool_unsupported_routes_fail_explicitly(monkeypatch, mode):
+def test_outer_config_compression_excludes_sfa_dcp():
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(index_topk=2048), hf_config=SimpleNamespace(compress_ratios=[4])
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=2),
+    )
+    assert not enable_sfa_dcp(vllm_config)
+    assert not enable_sfa_dcp_replicated_indexer(vllm_config)
+
+
+def test_kpool_unsupported_routes_fail_explicitly(monkeypatch):
     monkeypatch.setattr(
         backend_module,
         "get_current_hardware_profile",
         lambda: SimpleNamespace(
-            attention_backend_family=AttentionBackendFamily.COMPATIBILITY
-            if mode == "310p"
-            else AttentionBackendFamily.STANDARD
+            attention_backend_family=AttentionBackendFamily.COMPATIBILITY,
         ),
     )
     source = SimpleNamespace(
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(
-                prefill_context_parallel_size=2 if mode == "pcp" else 1,
-                decode_context_parallel_size=2 if mode == "dcp" else 1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
             )
         )
     )
-    with pytest.raises(NotImplementedError, match="requires Ascend|PCP or DCP"):
+    with pytest.raises(NotImplementedError, match="requires Ascend"):
         Glm5NextKPoolIndexerBackend(source, qk_rope_head_dim=0)
 
 

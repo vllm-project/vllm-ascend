@@ -185,6 +185,17 @@ private:
         }
         inQueueX_.EnQue(xLocal);
         xLocal = inQueueX_.DeQue<X_T>();
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // xLocal is read by the scalar unit below, which the queue's
+        // MTE2->V wait does not cover.
+        vllm_ascend::SetWaitFlag<AscendC::HardEvent::MTE2_S>();
+        // Cache the raw X vector in scalar storage for the dot product in
+        // Compute(); re-reading it from UB in the inner loop is the dominant
+        // cost on 310P.
+        for (int32_t i = 0; i < static_cast<int32_t>(maxLoRARank_); i++) {
+            xScalar_[i] = xLocal.GetValue(i);
+        }
+#else
         AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
 
         // As we are generating multiple output elements with one API invocation,
@@ -207,6 +218,7 @@ private:
                 }
             }
         }
+#endif
         inQueueX_.FreeTensor(xLocal);
     }
 
@@ -237,7 +249,13 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
 
         AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.AllocTensor<Y_T>();
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // Atlas 310P mis-computes the calCount form of Cast with CAST_RINT for
+        // float->half, so use CAST_NONE (round to nearest even) instead.
+        Cast(yOutLocal, yLocal, AscendC::RoundMode::CAST_NONE, numElements);
+#else
         Cast(yOutLocal, yLocal, AscendC::RoundMode::CAST_RINT, numElements);
+#endif
         AscendC::PipeBarrier<PIPE_V>();
 
         outQueueY_.EnQue<Y_T>(yOutLocal);
@@ -249,9 +267,37 @@ private:
                                    int32_t pairReduceRepeat32=PAIR_REDUCE_NUM_REPEATS_32)
     {
         AscendC::LocalTensor<float> yLocal = tmpBufferY_.Get<float>();
-        AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.DeQue<W_T>();
         AscendC::LocalTensor<float> wTmpTensor = tmpBufferW_.Get<float>();
+
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        // Atlas 310P runs this on the AI Vector Core, where the explicit
+        // mask + per-repeat-stride form below (mixed half->float cast plus
+        // BlockReduceSum/PairReduceSum) does not reproduce the A2 layout.
+        // Convert the whole weight tile on the vector unit once, then reduce
+        // each rank-length row with an unrolled scalar dot product whose
+        // summation order matches the naive definition.
+        int32_t tileElements = blockReduceRepeatCount * NUM_ELEMENTS_PER_REPEAT;
+        int32_t rank = static_cast<int32_t>(maxLoRARank_);
+        int32_t groups = tileElements / rank;
+        Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, tileElements);
+        AscendC::PipeBarrier<PIPE_V>();
+        inQueueW_.FreeTensor(wLocal);
+        // The scalar unit must not read the converted tile before the vector
+        // unit has produced it.
+        vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
+        if (rank == static_cast<int32_t>(LORA_RANK_8)) {
+            ComputeRank<static_cast<int32_t>(LORA_RANK_8)>(progress, groups, wTmpTensor);
+        } else if (rank == static_cast<int32_t>(LORA_RANK_16)) {
+            ComputeRank<static_cast<int32_t>(LORA_RANK_16)>(progress, groups, wTmpTensor);
+        } else {
+            ComputeRankDynamic(progress, groups, rank, wTmpTensor);
+        }
+        // The scalar writes above must reach the vector unit before
+        // ScaleOutput() adds the incoming Y.
+        vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
+#else
+        AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
 
         Cast(wTmpTensor, wLocal, AscendC::RoundMode::CAST_NONE, MASK_COUNT, blockReduceRepeatCount, castParams_);
         AscendC::PipeBarrier<PIPE_V>();
@@ -289,7 +335,43 @@ private:
                           reduceSumParams_.dstRepStride, reduceSumParams_.srcBlkStride, reduceSumParams_.srcRepStride);
             AscendC::PipeBarrier<PIPE_V>();
         }
+#endif
     }
+
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+    // Reduce one converted weight tile. RANK is a compile-time constant, so the
+    // inner loop unrolls and the cached X values stay in scalar registers.
+    template <int32_t RANK>
+    __aicore__ inline void ComputeRank(int32_t progress, int32_t groups,
+                                       AscendC::LocalTensor<float> wTmpTensor)
+    {
+        AscendC::LocalTensor<float> yLocal = tmpBufferY_.Get<float>();
+        for (int32_t g = 0; g < groups; g++) {
+            int32_t base = g * RANK;
+            float acc = 0.0f;
+            for (int32_t r = 0; r < RANK; r++) {
+                acc += xScalar_[r] * wTmpTensor.GetValue(base + r);
+            }
+            yLocal.SetValue(progress + g, acc);
+        }
+    }
+
+    // Large ranks keep a runtime loop: fully unrolling 32/64 rows grows the
+    // live range of the cached X values and spills them on 310P.
+    __aicore__ inline void ComputeRankDynamic(int32_t progress, int32_t groups, int32_t rank,
+                                              AscendC::LocalTensor<float> wTmpTensor)
+    {
+        AscendC::LocalTensor<float> yLocal = tmpBufferY_.Get<float>();
+        for (int32_t g = 0; g < groups; g++) {
+            int32_t base = g * rank;
+            float acc = 0.0f;
+            for (int32_t r = 0; r < rank; r++) {
+                acc += xScalar_[r] * wTmpTensor.GetValue(base + r);
+            }
+            yLocal.SetValue(progress + g, acc);
+        }
+    }
+#endif
 
     __aicore__ inline void CopyOut(int32_t progress, int32_t numElements = Y_OUT_TILE_NUM_ELEMENTS)
     {
@@ -322,6 +404,8 @@ private:
     uint32_t numOutputElementsPerInputTile_;
     uint32_t numStreamInPerOutputTile_;
     uint64_t yOffset_;
+    // 310P scalar path: X cached once per token (max supported rank is 64).
+    float xScalar_[64];
 
     // The block stride is set to 1, and 8 blocks in the same repeat are processed continuously.
     // The repeat stride is 8, so the vector unit reads 8 consecutive blocks in the first repeat,
@@ -357,7 +441,9 @@ private:
 
 // declare all dtype kernel
 SGMV_EXPAND_TYPE_DECLARE(half)
-#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+#if defined(ASCEND_PLATFORM_310P)
+    // skip bf16 on 310P
+#elif !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
     SGMV_EXPAND_TYPE_DECLARE(bfloat16_t)
 #endif
 
@@ -375,7 +461,9 @@ extern void sgmv_expand_impl(AscendType type, void* stream, void* x, void* weigh
                                                         numTokensPerCore, maxLoRARank, outputHiddenDim, sliceOffset, 
                                                         outputFullDim);
     } else if (type == AscendType::BF16) {
-        #if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
+        #if defined(ASCEND_PLATFORM_310P)
+        // skip bf16 on 310P
+        #elif !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
         sgmv_expand_bfloat16_t<<<blockDim, nullptr, stream>>>(x, weight, loraIndices, loraIndicesSize, 
                                                                   seqLen, seqLenSize, yIn, yOut, batchSize,
                                                                   numTokensPerCore, maxLoRARank, outputHiddenDim,

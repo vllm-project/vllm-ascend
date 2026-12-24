@@ -20,6 +20,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
+from typing import Any
+
 import torch
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -31,7 +34,6 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 
-from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 
@@ -66,7 +68,9 @@ class IndexerWrapper(nn.Module):
                 self.register_parameter(name, parameter)
 
         backend_factory = getattr(type(vllm_indexer), "get_ascend_indexer_backend_cls", None)
-        backend_cls = backend_factory(vllm_indexer) if backend_factory is not None else AscendSFAIndexerBackend
+        backend_cls = (
+            backend_factory(vllm_indexer) if backend_factory is not None else vllm_indexer.k_cache.get_attn_backend()
+        )
         self.impl = backend_cls(vllm_indexer, qk_rope_head_dim)
 
     # Interface consumed by the SFA impl - delegated to the backend impl.
@@ -97,14 +101,22 @@ class IndexerWrapper(nn.Module):
     def process_weights_after_loading(self) -> None:
         self.impl.process_weights_after_loading()
 
+    def prepare_pcp_hidden(
+        self, hidden_states: torch.Tensor, indexer_metadata: AttentionMetadata
+    ) -> torch.Tensor | Callable[[], torch.Tensor]:
+        """Let pooled indexers launch key communication before SFA queries."""
+        prepare = getattr(self.impl, "prepare_pcp_hidden", None)
+        if prepare is None:
+            return hidden_states
+        return prepare(hidden_states, indexer_metadata)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        k_hidden_states: torch.Tensor,
+        k_hidden_states: torch.Tensor | Callable[[], torch.Tensor],
         indexer_metadata: AttentionMetadata,
         compute_topk: bool = True,
-        attn_q_gather_handle: torch.distributed.Work | None = None,
     ) -> torch.Tensor | None:
         return self.impl(
             hidden_states,
@@ -112,7 +124,6 @@ class IndexerWrapper(nn.Module):
             k_hidden_states,
             indexer_metadata,
             compute_topk,
-            attn_q_gather_handle=attn_q_gather_handle,
         )
 
 
@@ -134,6 +145,31 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         impl = getattr(getattr(self, "mla_attn", None), "impl", None)
         if impl is not None and hasattr(impl, "skip_topk"):
             impl.skip_topk = self.__dict__["_skip_topk"]
+
+    # Keep these below the skip_topk setter: a property split across
+    # non-adjacent statements reads as a redefinition, which costs the setter
+    # above its pair and makes skip_topk look read-only at the __init__
+    # assignment.
+    @property
+    def impl(self) -> Any:
+        """Expose the wrapped backend through the upstream MLA contract."""
+        return self.mla_attn.impl
+
+    @property
+    def kv_cache(self) -> Any:
+        return self.mla_attn.kv_cache
+
+    @kv_cache.setter
+    def kv_cache(self, value: Any) -> None:
+        self.mla_attn.kv_cache = value
+
+    @property
+    def kv_cache_dtype(self) -> Any:
+        return self.mla_attn.kv_cache_dtype
+
+    @property
+    def _k_scale(self) -> Any:
+        return self.mla_attn._k_scale
 
     @property
     def topk_indices_buffer(self) -> torch.Tensor | None:
@@ -176,11 +212,16 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         skip_topk: bool = False,
         non_causal_multi_token_decode: bool = False,
         allow_short_prefill_indexer_scoring_skip: bool = False,
+        kv_sharing_target_layer_name: str | None = None,
         # Upstream fuses the q_a/kv_a RMSNorms on the CUDA path. On Ascend the
         # whole MLA preprocess runs inside the attention impl, which receives
         # both layernorms as extra args, so this flag has no effect here and is
         # accepted for signature compatibility only.
         fuse_qkv_rmsnorm: bool = False,
+        shardq_eligible: bool = False,
+        *,
+        sliding_window: int | None = None,
+        dflash_draft_window: bool = False,
     ) -> None:
         nn.Module.__init__(self)
         self.hidden_size = hidden_size
@@ -198,7 +239,9 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         self.skip_topk = skip_topk
         # This is an upstream CUDA indexer hint. Ascend accepts it to preserve
         # constructor compatibility, but its indexer does not consume it.
-        del allow_short_prefill_indexer_scoring_skip
+        # ShardQ eligibility is another CUDA implementation hint (#63956).
+        # Ascend retains its own attention/indexer layout for both values.
+        del allow_short_prefill_indexer_scoring_skip, shardq_eligible
         hf_config = get_current_vllm_config().model_config.hf_text_config
         self.tp_size = get_tensor_model_parallel_world_size()
         self.layers = hf_config.num_hidden_layers
@@ -206,6 +249,8 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             ascend_indexer = IndexerWrapper(mla_modules.indexer, self.qk_rope_head_dim)
         else:
             ascend_indexer = None
+        q_projection = mla_modules.q_b_proj if q_lora_rank is not None else mla_modules.q_proj
+        self.dcp_q_replicate_enabled = getattr(q_projection, "qrep_active", False) is True
         # AscendMLAAttention opts into upstream's PCP+DCP guard by setting the
         # ``supports_pcp_dcp`` ClassVar on the Ascend backend layer (see
         # vllm_ascend.attention.mla_v1) instead of mutating the shared upstream
@@ -222,11 +267,16 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
+            dcp_q_replicate=self.dcp_q_replicate_enabled,
+            sliding_window=sliding_window,
+            dflash_draft_window=dflash_draft_window,
             use_sparse=mla_modules.is_sparse,
             indexer=ascend_indexer,
+            index_group_builder=mla_modules.index_group_builder,
             skip_topk=skip_topk,
             topk_indices_buffer=getattr(mla_modules, "topk_indices_buffer", None),
             non_causal_multi_token_decode=non_causal_multi_token_decode,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             # extra args
             rotary_emb=mla_modules.rotary_emb,
             fused_qkv_a_proj=mla_modules.fused_qkv_a_proj,
@@ -239,21 +289,30 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
             g_proj=mla_modules.g_proj,
             use_mla_rope=mla_modules.rotary_emb is not None,
             layer_name=f"{prefix}.attn",
+            layer_quant_config=quant_config,
         )
+        # Some model-specific speculative decoders (for example Mistral
+        # DSpark) access the cache layer directly through the outer MLA
+        # wrapper. Keep the same public layer-name contract as the wrapped
+        # attention layer so KV-cache discovery resolves the registered key.
+        self.layer_name = self.mla_attn.layer_name
 
-        # Fused preprocess (mlapo/prolog_v3) owns transpose+NZ for these
+        # Fused preprocessing owns transpose+NZ for these
         # layers, so quant methods must skip their own NZ conversion.
         # Mark before VLLM calls process_weights_after_loading on submodules.
         mark_fused_preprocess_weights(self.mla_attn.impl)
 
         original_process_weights = self.mla_attn.process_weights_after_loading
 
-        def wrapped_process_weights(act_dtype: torch.dtype):
+        def wrapped_process_weights(act_dtype: torch.dtype | None = None):
             from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 
-            if not isinstance(self.mla_attn.impl, AscendSFAImpl):
-                # Both supported vLLM versions dispatch to the impl here.
-                original_process_weights(act_dtype)
+            if act_dtype is None:
+                act_dtype = self.mla_attn.act_dtype
+            if self.dcp_q_replicate_enabled:
+                self.mla_attn.impl.process_weights_after_loading(act_dtype)
+            elif not isinstance(self.mla_attn.impl, AscendSFAImpl):
+                original_process_weights()
             else:
                 # SFA disposes kv_b_proj, so bypass upstream's dense packing.
                 self.mla_attn.impl.process_weights_after_loading(act_dtype)
@@ -272,12 +331,18 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         hidden_states: torch.Tensor,
         kv_cache: torch.Tensor | None = None,
         attn_metadata: AttentionMetadata | None = None,
+        # Per-step values for a model whose attention needs more than the
+        # generic contract carries; Mistral Large 4's scalable softmax is the
+        # one user. They go through the op rather than onto the impl so that a
+        # traced forward cannot hand the impl a previous step's tensor. A model
+        # that passes them must install a set_log_positions hook.
+        log_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden_dim = self.hidden_size
         num_output_tokens = (hidden_states.shape[0] + self.output_token_shard_size - 1) // self.output_token_shard_size
         output = torch.empty((num_output_tokens, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device)
 
-        torch.ops.vllm.mla_forward(hidden_states, output, self.prefix)
+        torch.ops.vllm.mla_forward(hidden_states, output, self.prefix, log_positions)
         output = output.view(-1, hidden_dim)
         return output
 
@@ -287,9 +352,25 @@ def mla_forward(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    log_positions: torch.Tensor | None = None,
 ) -> None:
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
+    if log_positions is not None:
+        # Per-step values a model needs to hand the impl outside the generic
+        # attention contract. They are delivered here, from inside the op, and
+        # not by the model's forward, because that forward is traced: Dynamo
+        # replays a plain attribute write *after* the compiled graph has
+        # already called this op, so the impl would read the previous step's
+        # values. An explicit op input is also what makes the value survive
+        # cudagraph replay, since the capture holds a reference to this tensor
+        # and the graph refills it each step.
+        set_log_positions = getattr(self, "set_log_positions", None)
+        if set_log_positions is None:
+            raise RuntimeError(
+                f"{layer_name} was handed log_positions but installed no set_log_positions hook to receive them."
+            )
+        set_log_positions(log_positions)
     if forward_context.attn_metadata:
         attn_metadata = forward_context.attn_metadata[self.mla_attn.layer_name]
     else:
@@ -303,6 +384,7 @@ def mla_forward_fake(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    log_positions: torch.Tensor | None = None,
 ) -> None:
     return
 

@@ -10,12 +10,13 @@ permissions:
 jobs:
   wait-feedback:
     name: Add wait-feedback label
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-1
     steps:
       - name: Check user authorization
         id: auth
+        env:
+          ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
         run: |
-          ACTOR='${{ github.event.client_payload.github.payload.comment.user.login }}'
           ALLOWED_USERS="bowgneo lilinsiman SOMEONEUNSEEN ZT-AIA Dawn952 earthmanylf LoganJane Tflowers-0129 evakang777 wangzhishenghw"
 
           if echo "$ALLOWED_USERS" | grep -qw "$ACTOR"; then
@@ -33,7 +34,10 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: wait-feedback command failed: you do not have permission. Only authorized users can trigger /wait-feedback.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/issue wait-feedback` permission denied
+            > Only authorized users can trigger `/issue wait-feedback`.
           reactions: confused
 
       - name: Fail if unauthorized

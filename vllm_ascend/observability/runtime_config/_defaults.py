@@ -16,22 +16,31 @@
 """Default ``runtime_config.json`` schema (hot-reload control plane).
 
 Detector sections are assembled from :mod:`detector_catalog` (each detector
-declares ``schema``). Shared dump/report/actions/ascend_log stay here.
+declares ``schema``). Shared dump/report/actions/ascend_log/metrics stay here.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-# Startup-only / internal knobs (not exposed in runtime_config.json).
-HOT_RELOAD_INTERVAL_SECONDS: float = 3.0
-ACTION_QUEUE_MAX_SIZE: int = 64
-DUMP_FREE_HEADROOM_BYTES: int = 5 * 1024 * 1024 * 1024
-SPEC_SHORT_LOG_INTERVAL_SECONDS: float = 2.0
-LOGITS_FINITE_DEFERRED_QUEUE_MAX: int = 256
+# Startup-only / internal knobs live in the dependency-free _constants module
+# (see its docstring for the import-cycle rationale). Re-exported here so all
+# existing ``from ..._defaults import <CONST>`` consumers keep working.
+from vllm_ascend.observability.runtime_config._constants import (  # noqa: F401
+    ACTION_QUEUE_MAX_SIZE,
+    DUMP_FREE_HEADROOM_BYTES,
+    HOT_RELOAD_INTERVAL_SECONDS,
+    LOGITS_FINITE_DEFERRED_QUEUE_MAX,
+    SPEC_SHORT_LOG_INTERVAL_SECONDS,
+)
 
 # Detector catalog (imports detector classes; only needs constants above).
-from vllm_ascend.observability.runtime_config.detector_catalog import (  # noqa: E402
+# INVARIANT: detector modules must NOT import this module at module level —
+# they import `_constants` / `schema` only. A detector importing `_defaults`
+# would re-create the cycle detector -> _defaults -> detector_catalog ->
+# detector(partial). This is pinned by tests/ut/observability/runtime_guard/
+# test_import_order.py (AST guard + first-entry import checks).
+from vllm_ascend.observability.runtime_config.detector_catalog import (  # noqa: E402,F401
     build_detector_defaults,
     detector_param_keys,
 )
@@ -65,6 +74,12 @@ _DEFAULTS: dict[str, Any] = {
         # Per-logger overrides, e.g. {"vllm.worker": "WARNING", "runtime_guard": "DEBUG"}.
         "modules": {},
     },
+    # Ascend-owned MS Service Metric level. Applied to this process on startup
+    # and again when hot-reload accepts a new JSON (same moments as ascend_log).
+    "metrics": {
+        # basic | detail, or 0-1. basic keeps only low-overhead metrics on.
+        "level": "basic",
+    },
     "report": {
         # Default False: anomaly reports store lengths only.
         # Set true to persist prompt_token_ids + cumulative output_token_ids
@@ -94,6 +109,7 @@ TOP_LEVEL_KEYS: frozenset[str] = frozenset(_DEFAULTS)
 DUMP_KEYS: frozenset[str] = frozenset(_DEFAULTS["dump"])
 REPORT_KEYS: frozenset[str] = frozenset(_DEFAULTS["report"])
 ASCEND_LOG_KEYS: frozenset[str] = frozenset(_DEFAULTS["ascend_log"])
+METRICS_KEYS: frozenset[str] = frozenset(_DEFAULTS["metrics"])
 ACTIONS_KEYS: frozenset[str] = frozenset(_DEFAULTS["actions"])
 # Per-detector action overrides (not in each detector's default dict).
 _DETECTOR_ACTION_KEYS: frozenset[str] = frozenset(

@@ -7,13 +7,18 @@ from typing import Any
 
 import torch
 from vllm.config import ParallelConfig
+from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
+
 # QoS range supported by the pooled KV store backends. A larger value
 # means a higher transfer priority.
+QOS_DEFAULT = 4
 QOS_VALUE_MIN = 0
-QOS_VALUE_MAX = 4
+QOS_VALUE_MAX = 7
+QOS_WARNING_THRESHOLD = 4
 
 
 def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | None:
@@ -35,6 +40,35 @@ def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | No
     return qos
 
 
+def query_block_hits(backend: Backend, keys_by_block: list[list[str]], max_transfer_blocks: int = 0) -> list[bool]:
+    """Query a cache group's physical keys in batches, then require every shard of each block."""
+    all_keys = [key for block_keys in keys_by_block for key in block_keys]
+    if not all_keys:
+        return []
+
+    keys_per_block = max(len(block_keys) for block_keys in keys_by_block)
+    batch_size = max_transfer_blocks * keys_per_block if max_transfer_blocks > 0 else len(all_keys)
+    readable: list[bool] = []
+    for start in range(0, len(all_keys), batch_size):
+        batch = all_keys[start : start + batch_size]
+        batch_readable = backend.batch_is_readable(batch)
+        if (
+            batch_readable is None
+            or len(batch_readable) != len(batch)
+            or any(type(state) is not bool for state in batch_readable)
+        ):
+            logger.error("Invalid layerwise readability results for %d keys, treating as misses", len(batch))
+            return [False] * len(keys_by_block)
+        readable.extend(batch_readable)
+
+    block_hits = []
+    offset = 0
+    for block_keys in keys_by_block:
+        block_hits.append(all(readable[offset : offset + len(block_keys)]))
+        offset += len(block_keys)
+    return block_hits
+
+
 class BatchResultShapeError(RuntimeError):
     """Raised when a backend returns malformed per-key batch results."""
 
@@ -46,12 +80,15 @@ def require_aligned_batch_results(
 ) -> list[int]:
     """Return integer results after validating one result per input key."""
     try:
-        raw_values = list(results) if results is not None else []
+        values = list(results) if results is not None else []
     except (TypeError, ValueError) as exc:
         raise BatchResultShapeError(f"{operation} returned non-integer batch results") from exc
-    if any(isinstance(value, bool) or not isinstance(value, Integral) for value in raw_values):
-        raise BatchResultShapeError(f"{operation} returned non-integer batch results")
-    values = [int(value) for value in raw_values]
+    # Native backends return Python ints for each block on every layer. Keep the
+    # snapshot above, but avoid ABC checks and conversion for these exact ints.
+    if not all(type(value) is int for value in values):
+        if any(isinstance(value, bool) or not isinstance(value, Integral) for value in values):
+            raise BatchResultShapeError(f"{operation} returned non-integer batch results")
+        values = [int(value) for value in values]
     if len(values) != len(keys):
         raise BatchResultShapeError(f"{operation} returned {len(values)} results for {len(keys)} keys")
     return values
@@ -72,8 +109,15 @@ def set_scheduler_device(parallel_config: ParallelConfig) -> None:
 
 class Backend(ABC):
     store: Any | None = None
+    layerwise_data_plane: str | None = None
     # Whether the connector must filter existing keys before calling put().
     requires_exists_before_put: bool = True
+    strict_get_results: bool = False
+
+    @classmethod
+    def validate_hisparse_colocated_config(cls) -> None:
+        """Opt in to whole-block transfer of both DDR and device buffers."""
+        raise ValueError(f"{cls.__name__} does not support mixed Host/Device bulk transfers")
 
     @abstractmethod
     def __init__(self, parallel_config: ParallelConfig, lazy_init: bool = False):
@@ -87,17 +131,59 @@ class Backend(ABC):
         """Release backend resources after all store operations have stopped."""
         return None
 
+    def release_for_recovery(self) -> None:
+        """Release backend resources before an in-place worker recovery."""
+        self.close()
+
+    def ensure_initialized(self) -> None:
+        """Initialize the store if this backend supports lazy initialization."""
+        return None
+
+    # The connector and scheduler need these capabilities before a store client exists.
+    @classmethod
+    def bind_layerwise_keys(
+        cls,
+        *,
+        vllm_config: Any,
+        kv_cache_config: Any,
+        model_name: str,
+        use_hybrid: bool,
+        grouped_block_size: list[int],
+    ) -> Any:
+        raise NotImplementedError(f"{cls.__name__} does not support layerwise keys")
+
+    @classmethod
+    def fence_drains_recv(cls) -> bool:
+        return False
+
+    @classmethod
+    def send_fence_backlog(cls) -> int:
+        return 0
+
     @abstractmethod
     def set_device(self):
         pass
 
     @abstractmethod
-    def register_buffer(self, ptrs: list[int], lengths: list[int]):
+    def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
+        """Register typed ranges; Host buffers require checked registration."""
         pass
+
+    def unregister_kv_caches(self) -> None:
+        """Release backend-owned KV registrations before the device memory is unmapped."""
+        return None
+
+    def restore_kv_caches(self) -> None:
+        """Restore backend-owned KV registrations after the device memory is remapped."""
+        return None
 
     @abstractmethod
     def exists(self, keys: list[str]) -> list[int]:
         pass
+
+    def exists_for_save(self, keys: list[str]) -> list[int]:
+        """Check key existence before an optional save, propagating SDK errors."""
+        return self.exists(keys)
 
     def batch_is_exist(self, keys: list[str]) -> list[int]:
         return self.exists(keys)
@@ -110,10 +196,18 @@ class Backend(ABC):
         """
         raise NotImplementedError(f"{type(self).__name__} does not support batch_is_readable")
 
-    def batch_get_key_info(self, keys: list[str], *, for_load: bool = False):
+    def batch_get_key_info(self, keys: list[str]):
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info")
 
-    def batch_alloc(self, keys: list[str], sizes: list[int], lease_ttl_ms: int = 0) -> list[int]:
+    def batch_alloc(
+        self,
+        keys: list[str],
+        sizes: list[int],
+        lease_ttl_ms: int = 0,
+        session_ids: list[str] | None = None,
+    ) -> list[int]:
+        # session_ids (per-key session affinity) is a MemCache-only placement
+        # hint; backends without placement control ignore it.
         raise NotImplementedError(f"{type(self).__name__} does not support batch_alloc")
 
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
@@ -138,6 +232,7 @@ class Backend(ABC):
         all_sizes: list[list[int]],
         all_dst_offsets: list[list[int]],
     ) -> list[int]:
+        """Treat size and offset rows as read-only because keys may share them."""
         raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_put")
 
     def batch_commit(self, keys: list[str]) -> list[int]:
@@ -156,20 +251,46 @@ class Backend(ABC):
         all_sizes: list[list[int]],
         all_src_offsets: list[list[int]],
     ) -> list[int]:
+        """Treat size and offset rows as read-only because keys may share them."""
         raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_get")
 
     def batch_get_end(self, keys: list[str]) -> int:
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_end")
 
     @abstractmethod
-    def put(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> bool | list[bool] | None:
+    def put(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        session_ids: list[str] | None = None,
+        *,
+        memory_location: MemoryLocation | None = None,
+    ) -> bool | list[bool] | None:
         """Store a batch, returning False for a detected backend failure.
 
         A per-key boolean list preserves partial-success information. ``None``
         remains valid for legacy backends that report failures by raising.
+        ``session_ids`` optionally carries one session id per key so backends
+        can co-locate the KV cache of the same request; backends without
+        placement control ignore it.
+        ``memory_location`` identifies the local source buffers for this batch.
+        ``None`` uses the original backend path and its result conventions.
         """
         pass
 
     @abstractmethod
-    def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]):
+    def get(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        *,
+        memory_location: MemoryLocation | None = None,
+    ):
+        """Read a batch into local buffers at the given memory location.
+
+        Returns one status per key (zero on success). ``None`` for
+        ``memory_location`` uses the original backend path.
+        """
         pass

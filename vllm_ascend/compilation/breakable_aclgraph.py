@@ -18,21 +18,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from typing import Any
 
 import torch
+from tqdm import tqdm
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed.parallel_state import is_global_first_rank
 from vllm.forward_context import get_forward_context
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.compilation.acl_graph import (
-    get_draft_graph_params,
-    get_draft_graph_prefill_params,
-    get_graph_params,
-    weak_ref_workspaces,
-)
 
 
 class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
@@ -42,10 +39,12 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
         vllm_config: VllmConfig,
         use_eagle: bool = False,
         enable_enpu: bool = False,
+        key_fn: Callable[..., Hashable] | None = None,
     ) -> None:
         super().__init__(
             runnable=runnable,
             vllm_config=vllm_config,
+            key_fn=key_fn,
         )
 
         self.use_eagle = use_eagle
@@ -66,11 +65,18 @@ class BreakableACLGraphWrapper(BreakableCUDAGraphWrapper):
 
         output = super()._capture(entry, args, kwargs)
 
-        if is_full_capture:
-            # Keep the same workspace lifetime contract as ACLGraphWrapper.
-            weak_ref_workspaces(get_graph_params())
-            weak_ref_workspaces(get_draft_graph_params())
-            weak_ref_workspaces(get_draft_graph_prefill_params())
+        if get_ascend_config().ascend_compilation_config.enable_super_kernel:
+            capture = entry.capture
+            # Only publish the capture for replay once every segment is optimized.
+            entry.capture = None
+            # Upstream interleaves graph.replay methods and eager callbacks.
+            for replay in tqdm(
+                capture.segments[::2],
+                desc="Optimizing SuperKernel graph segments",
+                disable=not is_global_first_rank(),
+            ):
+                replay.__self__.super_kernel_optimize()
+            entry.capture = capture
 
         return output
 

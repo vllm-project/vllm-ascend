@@ -3,8 +3,10 @@
 
 """Real HIXL registration/READ regression; no model weights are required."""
 
-import importlib.util
 import statistics
+import subprocess
+import sys
+import textwrap
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
@@ -17,13 +19,55 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch_npu  # noqa: F401
 from torch.multiprocessing.spawn import ProcessExitedException
+from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.executor.multiproc_executor import WorkerProc
 
-from vllm_ascend.distributed.eplb import eplb_communicator, hixl_compat
+from vllm_ascend.distributed.eplb import eplb_communicator
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.utils import vllm_version_is
 
 _MIB = 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    "first_module",
+    ["vllm_ascend.distributed.eplb.eplb_state", "vllm_ascend.ops.fused_moe.routed_experts"],
+)
+def test_eplb_imports_in_fresh_process(first_module, tmp_path):
+    # The worker module contains no application imports before the spawn target.
+    script = tmp_path / "check_eplb_imports.py"
+    script.write_text(
+        textwrap.dedent("""
+        import importlib
+        import multiprocessing as mp
+        import sys
+
+        def check_imports(first_module):
+            state_module = "vllm_ascend.distributed.eplb.eplb_state"
+            moe_module = "vllm_ascend.ops.fused_moe.routed_experts"
+            importlib.import_module(first_module)
+            if first_module == state_module:
+                assert "vllm_ascend.ops" not in sys.modules, "EPLB state initialized MoE execution"
+            importlib.import_module(moe_module if first_module == state_module else state_module)
+            import torch
+            assert hasattr(torch.ops.vllm, "ascend_eplb_map_to_physical")
+            assert hasattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens")
+
+        if __name__ == "__main__":
+            worker = mp.get_context("spawn").Process(target=check_imports, args=(sys.argv[1],))
+            worker.start()
+            worker.join(90)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+                raise RuntimeError("spawn import timed out")
+            sys.exit(worker.exitcode)
+        """),
+        encoding="utf-8",
+    )
+    result = subprocess.run([sys.executable, str(script), first_module], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def _migrate(communicator, buffers, rank: int) -> None:
@@ -33,10 +77,8 @@ def _migrate(communicator, buffers, rank: int) -> None:
     communicator.execute()
 
 
-def _async_buffer_reuse_worker(rank: int, port: int, binding: str) -> None:
+def _async_buffer_reuse_worker(rank: int, port: int, use_consumed_event: bool) -> None:
     torch.npu.set_device(rank)
-    if binding == "ctypes":
-        eplb_communicator._resolve_hixl_module = lambda: hixl_compat
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2, timeout=timedelta(seconds=300)
     )
@@ -71,14 +113,31 @@ def _async_buffer_reuse_worker(rank: int, port: int, binding: str) -> None:
     torch.npu.synchronize()
     assert torch.all(buffers[0][0].cpu() == 2 - rank)
     consumed = torch.empty_like(buffers[0][0])
-    consumed_event = torch.npu.Event()
+    consumed_event = CpuGpuEvent()
     with torch.npu.stream(consumer):
         delay.replay()
         consumed.copy_(buffers[0][0], non_blocking=True)
         consumed_event.record(consumer)
-    consumed_event.wait(background)
-    with torch.npu.stream(background):
-        read_layer(1)
+    consumed_event.wait(stream=background)
+    if use_consumed_event:
+        communicator.set_consumed_event(consumed_event._event)
+
+        def reject_stream_sync():
+            raise AssertionError("event-based buffer reuse must not synchronize the background stream")
+
+        communicator.set_stream(SimpleNamespace(synchronize=reject_stream_sync))
+        start_transfers = session._start_transfers
+
+        def check_read_dependency(reads):
+            assert consumed_event._event.query()
+            start_transfers(reads)
+
+        session._start_transfers = check_read_dependency
+    try:
+        with torch.npu.stream(background):
+            read_layer(1)
+    finally:
+        communicator.set_consumed_event(None)
     torch.npu.synchronize()
     assert torch.all(consumed.cpu() == 2 - rank)
     assert torch.all(buffers[0][0].cpu() == 12 - rank)
@@ -86,20 +145,16 @@ def _async_buffer_reuse_worker(rank: int, port: int, binding: str) -> None:
     dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("binding", ["ctypes", "official"])
-def test_async_read_waits_for_previous_layer_buffer_consumption(monkeypatch, binding):
+@pytest.mark.parametrize("use_consumed_event", [False, True])
+def test_async_read_waits_for_previous_layer_buffer_consumption(monkeypatch, use_consumed_event):
     if torch.npu.device_count() < 2:
         pytest.skip("requires two NPU devices")
-    if binding == "official" and importlib.util.find_spec("hixl") is None:
-        pytest.skip("CANN does not provide the official Python binding")
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
-    mp.spawn(_async_buffer_reuse_worker, args=(get_open_port(), binding), nprocs=2, join=True)
+    mp.spawn(_async_buffer_reuse_worker, args=(get_open_port(), use_consumed_event), nprocs=2, join=True)
 
 
-def _registration_worker(rank: int, port: int, binding: str) -> None:
+def _registration_worker(rank: int, port: int) -> None:
     torch.npu.set_device(rank)
-    if binding == "ctypes":
-        eplb_communicator._resolve_hixl_module = lambda: hixl_compat
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -158,7 +213,6 @@ def _registration_worker(rank: int, port: int, binding: str) -> None:
     if rank == 0:
         print(
             {
-                "binding": binding,
                 "requests_per_migration": 1,
                 "mean_transfer_ms": statistics.mean(t.transfer_ms for t in timings),
             }
@@ -166,14 +220,11 @@ def _registration_worker(rank: int, port: int, binding: str) -> None:
     dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("binding", ["ctypes", "official"])
-def test_expandable_registration_growth_reclaim_and_rebuild(monkeypatch, binding):
+def test_expandable_registration_growth_reclaim_and_rebuild(monkeypatch):
     if torch.npu.device_count() < 2:
         pytest.skip("requires two NPU devices")
-    if binding == "official" and importlib.util.find_spec("hixl") is None:
-        pytest.skip("CANN does not provide the official Python binding")
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
-    mp.spawn(_registration_worker, args=(get_open_port(), binding), nprocs=2, join=True)
+    mp.spawn(_registration_worker, args=(get_open_port(),), nprocs=2, join=True)
 
 
 class _FailedDeregistration:
@@ -185,12 +236,12 @@ class _FailedDeregistration:
         return getattr(self.engine, name)
 
     def deregister_mem(self, handle):
-        return hixl_compat.PARAM_INVALID if self.rank == 0 else self.engine.deregister_mem(handle)
+        invalid = eplb_communicator._resolve_hixl_module().PARAM_INVALID
+        return invalid if self.rank == 0 else self.engine.deregister_mem(handle)
 
 
 def _failed_close_worker(rank: int, port: int) -> None:
     torch.npu.set_device(rank)
-    eplb_communicator._resolve_hixl_module = lambda: hixl_compat
     dist.init_process_group(
         "gloo",
         init_method=f"tcp://127.0.0.1:{port}",
@@ -233,7 +284,6 @@ def test_failed_deregistration_terminates_workers(monkeypatch):
 
 def _failed_initialization_worker(rank: int, port: int) -> None:
     torch.npu.set_device(rank)
-    eplb_communicator._resolve_hixl_module = lambda: hixl_compat
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
     weights = torch.full((2, 1024), rank + 1, dtype=torch.float32, device=f"npu:{rank}")
     buffers = [torch.empty_like(weights)]
@@ -252,12 +302,14 @@ def _failed_initialization_worker(rank: int, port: int) -> None:
         session = eplb_communicator._HixlSession(dist.group.WORLD)
         session.initialize({"model": communicator})
 
-    def unexpected_response(_output):
+    def unexpected_response(_output, _call_id=None):
         raise AssertionError("failed rollback must bypass ordinary RPC error handling")
 
     rpc = SimpleNamespace(worker=SimpleNamespace(rebuild=rebuild), rank=rank, handle_output=unexpected_response)
+    payload: tuple[str, tuple[()], dict[str, object], None] = ("rebuild", (), {}, None)
+    rpc_request = payload if vllm_version_is("0.35.0") else (1, *payload)
     try:
-        WorkerProc._execute_worker_rpc(rpc, ("rebuild", (), {}, None))
+        WorkerProc._execute_worker_rpc(rpc, rpc_request)
     except SystemExit as error:
         cause = error.__cause__
         assert cause is not None and hasattr(cause, "hixl_session")
@@ -320,9 +372,9 @@ class _TrackingBinding:
         return engine
 
 
-def _shared_registration_worker(rank: int, port: int, binding: str) -> None:
+def _shared_registration_worker(rank: int, port: int) -> None:
     torch.npu.set_device(rank)
-    tracked = _TrackingBinding(hixl_compat if binding == "ctypes" else eplb_communicator._resolve_hixl_module())
+    tracked = _TrackingBinding(eplb_communicator._resolve_hixl_module())
     eplb_communicator._resolve_hixl_module = lambda: tracked
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2, timeout=timedelta(seconds=300)
@@ -387,7 +439,6 @@ def _shared_registration_worker(rank: int, port: int, binding: str) -> None:
     if rank == 0:
         print(
             {
-                "binding": binding,
                 "models": 2,
                 "registered_regions": len(engine.regions),
                 "registered_bytes": sum(size for _, size in engine.regions),
@@ -397,11 +448,8 @@ def _shared_registration_worker(rank: int, port: int, binding: str) -> None:
     dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("binding", ["ctypes", "official"])
-def test_main_and_draft_share_aligned_registration_after_empty_cache(monkeypatch, binding):
+def test_main_and_draft_share_aligned_registration_after_empty_cache(monkeypatch):
     if torch.npu.device_count() < 2:
         pytest.skip("requires two NPU devices")
-    if binding == "official" and importlib.util.find_spec("hixl") is None:
-        pytest.skip("CANN does not provide the official Python binding")
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
-    mp.spawn(_shared_registration_worker, args=(get_open_port(), binding), nprocs=2, join=True)
+    mp.spawn(_shared_registration_worker, args=(get_open_port(),), nprocs=2, join=True)
