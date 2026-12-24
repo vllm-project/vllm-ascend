@@ -1,0 +1,9 @@
+pr: 28293
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 text generation on Ascend supports pipeline parallelism in
+      eager mode. Set `VLLM_PP_LAYER_PARTITION=54,52` for two stages or
+      `26,28,28,24` for four, with the matching `--pipeline-parallel-size`.
+      Splitting the loop across stages requires a second copy of the loop
+      weights and main KV cache.
