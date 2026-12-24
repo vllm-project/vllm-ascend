@@ -1464,15 +1464,22 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
     layer_name: str,
     is_prefill: bool,
 ) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
+    forward_context = get_forward_context()
+    layer = forward_context.no_compile_layers[layer_name]
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    attn_metadata = getattr(forward_context, "attn_metadata", None)
+    layer_meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
+    prepare_kwargs: dict[str, object] = {"core_attn_out": core_attn_out}
+    if layer_meta is not None:
+        # Scatter path writes final norm outputs directly into norm_scatter_out.
+        prepare_kwargs["zero_from_token"] = mixed_qkvz.shape[0]
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,
         mixed_ba,
         qkv_width,
         layer.num_v_heads // layer.tp_size,
         layer.head_v_dim,
-        core_attn_out=core_attn_out,
+        **prepare_kwargs,
     )
     layer._forward_core(
         mixed_qkv,
@@ -1507,15 +1514,22 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     layer_name: str,
     is_prefill: bool,
 ) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
+    forward_context = get_forward_context()
+    layer = forward_context.no_compile_layers[layer_name]
     qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    attn_metadata = getattr(forward_context, "attn_metadata", None)
+    layer_meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
+    prepare_kwargs: dict[str, object] = {"core_attn_out": core_attn_out}
+    if layer_meta is not None and getattr(layer_meta, "num_actual_tokens", 0) > 0:
+        # Only zero graph-padding tail rows; live rows are overwritten by _forward_core.
+        prepare_kwargs["zero_from_token"] = layer_meta.num_actual_tokens
     mixed_qkv, z, b, a, _ = fused_gdn_prepare(
         mixed_qkvz,
         mixed_ba,
         qkv_width,
         layer.num_v_heads // layer.tp_size,
         layer.head_v_dim,
-        core_attn_out=core_attn_out,
+        **prepare_kwargs,
     )
     layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
 

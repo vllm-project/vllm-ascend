@@ -20,6 +20,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
 )
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 _FUSED_INDEX_HEAD_DIM = 128
 _PACKED_KEY_WORDS = _FUSED_INDEX_HEAD_DIM // 2  # Two BF16 key values per INT32 word.
@@ -119,29 +120,29 @@ def _store_qsa_rows_kernel(
     BLOCK_D: tl.constexpr,
     USE_SOURCE_ROW_MAP: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    per = num_rows // num_progs
+    rem = num_rows % num_progs
+    start_row = pid * per + tl.minimum(pid, rem)
+    end_row = start_row + per + (pid < rem)
     dims = tl.arange(0, BLOCK_D)
-    slot = tl.load(slots_ptr + row)
-    source_row = row
-    if USE_SOURCE_ROW_MAP:
-        source_row = tl.load(source_row_map_ptr + row, mask=row < num_rows, other=0)
-    source_valid = (source_row >= 0) & (source_row < num_source_rows)
-    safe_source_row = tl.minimum(tl.maximum(source_row, 0), num_source_rows - 1).to(tl.int64)
+    dim_mask = dims < WIDTH
     cache_capacity = num_blocks * PAGE_SIZE
-    valid = (row < num_rows) & source_valid & (slot >= 0) & (slot < cache_capacity)
-    mask = valid & (dims < WIDTH)
-    # Triton-Ascend can validate addresses before applying the store mask.
-    # Keep every lane in bounds even when graph padding supplies an invalid
-    # positive slot. Cast before multiplying by a potentially large stride so
-    # the physical cache offset cannot overflow int32 either.
-    safe_slot = tl.minimum(tl.maximum(slot, 0), cache_capacity - 1).to(tl.int64)
-    block = safe_slot // PAGE_SIZE
-    token = safe_slot % PAGE_SIZE
-    base_cache = block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim
-    base_row = safe_source_row * stride_rows_row + dims * stride_rows_dim
-    for h in tl.static_range(NUM_HEADS):
-        values = tl.load(rows_ptr + base_row + h * stride_rows_head, mask=mask, other=0)
-        tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=mask)
+    for row in tl.range(start_row, end_row):
+        slot = tl.load(slots_ptr + row)
+        source_row = row
+        if USE_SOURCE_ROW_MAP:
+            source_row = tl.load(source_row_map_ptr + row, mask=True, other=0)
+        if (source_row >= 0) & (source_row < num_source_rows) & (slot >= 0) & (slot < cache_capacity):
+            safe_slot = slot.to(tl.int64)
+            block = safe_slot // PAGE_SIZE
+            token = safe_slot % PAGE_SIZE
+            base_cache = block * stride_cache_block + token * stride_cache_token + dims * stride_cache_dim
+            base_row = source_row.to(tl.int64) * stride_rows_row + dims * stride_rows_dim
+            for h in tl.static_range(NUM_HEADS):
+                values = tl.load(rows_ptr + base_row + h * stride_rows_head, mask=dim_mask, other=0)
+                tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=dim_mask)
 
 
 @triton.jit(do_not_specialize=("stride_compressed_slots",))
@@ -597,7 +598,12 @@ def qsa_store_cache_rows(
     if not num_updates:
         return
     source_row_map_arg = slot_mapping if source_row_map is None else source_row_map
-    _store_qsa_rows_kernel[(num_updates,)](
+    try:
+        vcn = get_vectorcore_num()
+    except AssertionError:
+        vcn = 64
+    grid_rows = min(vcn, num_updates)
+    _store_qsa_rows_kernel[(grid_rows,)](
         cache,
         slot_mapping,
         rows,
