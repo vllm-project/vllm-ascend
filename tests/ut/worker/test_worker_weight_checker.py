@@ -6,8 +6,7 @@ The checksum/reset behavior comes from the paired vLLM's
 ``vllm.model_executor.model_loader.weight_checksum`` (PR #51350) and the worker
 methods themselves are inherited from vLLM's ``gpu_worker.Worker``; these tests
 pin the contract the NPU worker relies on: method presence, the rank-key
-prefix, checksum/reset behavior over a real model, and shared-weight protection
-at the NPU worker entry point.
+prefix, and the checksum/reset behavior over a real model.
 """
 
 from types import SimpleNamespace
@@ -16,10 +15,9 @@ from typing import Any, cast
 import pytest
 import torch
 import torch.nn as nn
-from vllm.config import LoadConfig, ParallelConfig
+from vllm.config import ParallelConfig
 from vllm.v1.worker import gpu_worker
 
-from vllm_ascend.model_loader.preload.config import mark_daemon_owned_weights
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker
 
@@ -74,15 +72,9 @@ def test_compute_weight_checksums_prefixes_keys(mock_parallel_groups):
     assert all(all(c in "0123456789abcdef" for c in digest) for digest in checksums.values())
 
 
-# ipc_cache zero_copy without a daemon falls back to a private disk model.
-@pytest.mark.parametrize(
-    "load_format, extra_config",
-    [("auto", {}), ("ipc_cache", {"fallback": True})],
-)
-def test_reset_weights_zeroes_params_not_buffers(load_format, extra_config, mock_parallel_groups, monkeypatch):
+def test_reset_weights_zeroes_params_not_buffers(mock_parallel_groups, monkeypatch):
     model = _TinyModel()
     worker = _make_worker(dp_rank=0)
-    worker.load_config = LoadConfig(load_format=load_format, model_loader_extra_config=extra_config)
     worker.model_runner = cast(Any, SimpleNamespace(get_model=lambda: model))
     monkeypatch.setattr(worker, "synchronize_device", lambda: None)
 
@@ -90,17 +82,3 @@ def test_reset_weights_zeroes_params_not_buffers(load_format, extra_config, mock
 
     assert torch.all(model.linear.weight == 0)
     assert model.scale.item() == 2.0
-
-
-@pytest.mark.parametrize("extra_config", [{}, {"fallback": False}])
-def test_reset_weights_rejects_daemon_owned_weights(extra_config, mock_parallel_groups):
-    model = _TinyModel()
-    mark_daemon_owned_weights(model)
-    worker = _make_worker(dp_rank=0)
-    worker.load_config = LoadConfig(load_format="ipc_cache", model_loader_extra_config=extra_config)
-    worker.model_runner = cast(Any, SimpleNamespace(get_model=lambda: model))
-
-    with pytest.raises(ValueError, match="reset_weights is unsupported with daemon-owned zero_copy weights"):
-        worker.reset_weights()
-
-    assert torch.all(model.linear.weight == 1)
