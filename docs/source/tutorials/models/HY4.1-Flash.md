@@ -66,7 +66,12 @@ Before promoting this guide from draft, supply public Prefill and Decode checkpo
 
 ### 4.1 Docker Image Installation
 
-Select a Hy4.1-Flash runtime image for Ubuntu or openEuler from the [vLLM Ascend image tags](https://quay.io/repository/ascend/vllm-ascend?tab=tags). Replace `<HY41_RUNTIME_IMAGE>` with the validated image reference for your environment.
+Choose a Hy4.1-Flash runtime image for your container environment. Check the [vLLM Ascend image tags](https://quay.io/repository/ascend/vllm-ascend?tab=tags) for availability.
+
+| Image Variant | Image |
+| --- | --- |
+| Ubuntu | Validated tag pending |
+| openEuler | Validated tag pending |
 
 On each host, set `MODEL_DIR` to the local checkpoint directory for that role. Both containers mount their own weights at `/models/Hy4.1-Flash`. Set `ROLE=prefill` on host P and `ROLE=decode` on host D.
 
@@ -254,7 +259,7 @@ exec vllm serve "$MODEL_PATH" \
     --data-parallel-rpc-port "$6" \
     --api-server-count 1 \
     --device-ids "$1" \
-    --served-model-name hy4.1flash \
+    --served-model-name hy4.1-flash \
     --tool-call-parser hy_v4 \
     --reasoning-parser hy_v4 \
     --enable-auto-tool-choice \
@@ -348,7 +353,7 @@ exec vllm serve "$MODEL_PATH" \
     --data-parallel-rpc-port "$6" \
     --api-server-count 1 \
     --device-ids "$1" \
-    --served-model-name hy4.1flash \
+    --served-model-name hy4.1-flash \
     --tool-call-parser hy_v4 \
     --reasoning-parser hy_v4 \
     --enable-auto-tool-choice \
@@ -515,7 +520,7 @@ done
 curl -fsS "$BASE_URL/v1/models"
 ```
 
-Each worker should return HTTP 200. The model list should include `hy4.1flash`. To check the DRAM pool capacity, run:
+Each worker should return HTTP 200. The model list should include `hy4.1-flash`. To check the DRAM pool capacity, run:
 
 ```bash
 curl -fsS "http://${PREFILL_HOST_IP}:50383/metrics" | grep '^memcache_segment_capacity_bytes'
@@ -529,7 +534,7 @@ Send requests to the PD coordinator on port `18085`:
 curl -fsS "http://${DECODE_HOST_IP}:18085/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d '{
-        "model":"hy4.1flash",
+        "model":"hy4.1-flash",
         "messages":[{"role":"user","content":"爱因斯坦的生日是？"}],
         "temperature":0.0,
         "max_tokens":1024,
@@ -537,11 +542,11 @@ curl -fsS "http://${DECODE_HOST_IP}:18085/v1/chat/completions" \
     }'
 ```
 
-Example response from the 4P8D coordinator (reasoning and unrelated fields omitted):
+Example response from the 4P8D coordinator (model alias normalized to match Section 5.1, reasoning and unrelated fields omitted):
 
 ```json
 {
-  "model": "hy4.1flash",
+  "model": "hy4.1-flash",
   "choices": [
     {
       "index": 0,
@@ -576,7 +581,7 @@ mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}[path.s
 encoded = base64.b64encode(path.read_bytes()).decode("ascii")
 client = OpenAI(base_url=os.environ["BASE_URL"] + "/v1", api_key="EMPTY")
 response = client.chat.completions.create(
-    model="hy4.1flash",
+    model="hy4.1-flash",
     messages=[{
         "role": "user",
         "content": [
@@ -619,14 +624,17 @@ No accuracy evaluation has been run for this guide. Results must include the exa
 
 ### 8.1 Decode Performance with AISBench
 
-We use AISBench to measure steady-state decode performance through the 4P8D coordinator on port `18085`. Each workload uses a single shared prefix with a 100% prefix reuse ratio.
+Run the following command from the test harness directory containing `aisbench_test.py`. This wrapper uses a custom AISBench configuration. Set `HOST_IP` to the Decode host IP, `HOST_PORT` to `'18085'`, `MODEL_NAME` to `'hy4.1-flash'`, and `DEFAULT_PERFORMANCE_TEST` to `'stable_stage'` in `config.py`.
 
-| Workload | Input tokens per request | Output tokens per request |
-| --- | ---: | ---: |
-| 130K | 133,120 | 600 |
-| 300K | 307,200 | 600 |
+```bash
+export HY4_FIXED_PREFIX=/path/to/300k/prefix.jsonl
+python3 aisbench_test.py --input_len 307200 --output_len 600 \
+    --data_num 750 --request_rate 0 --concurrency 75 --seed 1024 \
+    --dataset_type prefix_cache --repeat_rate 1 --prefix_test \
+    --dp 8 --npu_num 8 --prefix_num 1 --dataset /path/to/300k/data-750.jsonl
+```
 
-Warm up the prefix before measurement. Set `request_rate=0` (unlimited) and set the request count to 10 times the concurrency with the `stable_stage` summarizer. Use binary search to find the highest concurrency at which mean time per output token (TPOT) meets the 5 ms or 10 ms limit. Report the observed mean batch size per Decode NPU at each qualifying point.
+The wrapper uses eight copies of the shared prompt in `prefix.jsonl` for warmup and 750 copies in `data-750.jsonl` for measurement. Both files use JSON Lines with `question` and `answer` fields.
 
 ## 9 Performance Tuning
 
@@ -666,7 +674,7 @@ Both roles offload Engram tables to host memory. Set `"cpu_offload": true` and `
 
 ### 10.2 Why is the coordinator still waiting for workers?
 
-Prefill loads the Engram tables and Decode captures graphs during startup. Check the worker logs and run the [Section 5.1 health checks](#51-prefill-decode-disaggregation-with-kv-cache-pool-4p8d) from the Decode host. All four Prefill and eight Decode endpoints should return HTTP 200.
+Prefill loads the Engram tables and Decode captures graphs during startup. Check the worker logs and run the [Section 6 health checks](#6-functional-verification) from the Decode host. All four Prefill and eight Decode endpoints should return HTTP 200.
 
 ### 10.3 What should I check if KV cache transfer fails?
 
