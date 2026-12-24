@@ -11,6 +11,7 @@ from vllm.model_executor.layers.linear import MergedColumnParallelLinear, Replic
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.device.device_op import DeviceOperator
 
 _KV_WIDTH = 512
 _INDEX_WIDTH = 128
@@ -177,8 +178,6 @@ def native_attention(q, iq, weights, packed, index, kv_table, index_table, cu_q,
 
 
 def sparse_mqa(layer, indexer, x, q, k, v):
-    from vllm_ascend.device.device_op import DeviceOperator
-
     iq, ik, w = indexer(x)
     metadata = get_forward_context().attn_metadata
     meta = None if metadata is None else metadata[layer.layer_name]
@@ -197,7 +196,7 @@ def sparse_mqa(layer, indexer, x, q, k, v):
         (cache,) = layer.kv_cache
         block = cache.size(1)
         slots = meta.slot_mapping[:n]
-        if not meta.num_prefills:
+        if not meta.num_prefills and meta.num_decodes == n:
             cu_q = torch.arange(1, n + 1, device=q.device, dtype=torch.int32)
             lens = meta.seq_lens_gpu[:n].clamp_min(1)
         else:
