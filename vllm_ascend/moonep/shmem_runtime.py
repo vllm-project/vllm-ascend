@@ -11,7 +11,7 @@ import os
 import torch
 import torch.distributed as dist
 
-from ._C import acl_shmem_barrier_all, acl_shmem_get_unique_id  # type: ignore[import-untyped]
+from ._C import acl_shmem_barrier_all, acl_shmem_get_unique_id  # type: ignore[import-not-found, import-untyped]
 from ._common import ACLSHMEM_DATA_OP_MTE, ACLSHMEM_DATA_OP_UDMA
 from .buffer_c import (
     shmem_finalize,

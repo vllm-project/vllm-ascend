@@ -7,7 +7,7 @@ from contextlib import suppress
 
 import torch
 
-from ._C import (  # type: ignore[import-untyped]
+from ._C import (  # type: ignore[import-not-found, import-untyped]
     acl_shmem_finalize,
     acl_shmem_get_buffer_ptr,
     acl_shmem_init_with_buffers,
