@@ -3,8 +3,20 @@
 This branch includes the GLM-5.4 target from [#28115](https://github.com/vllm-project/vllm-ascend/pull/28115)
 at `3fd0b273`. With this checkout installed, run the offline examples directly
 from the repository root, replacing `/pr` with the checkout path. Use eager
-colocated inference with PP=PCP=DCP=1. The decoder captures committed residuals
+colocated inference with PP=1 or PP=4 and PCP=DCP=1. The decoder captures committed residuals
 inside the loop pass context. The public target accepts DFlash2 and DSpark.
+
+### Experimental four-stage pipeline
+
+Add `--pp 4` to the offline example for either draft. Use four times the
+requested TP width in devices, DP=1 and EP disabled. Both loop halves must
+be equal, with independent indexers at the prelude and coda cuts. The runner
+executes the draft on the last stage. Keep the target checkpoint accessible
+there so it can load the embedding shard. The two middle ranks process one
+whole verification batch and exchange features in execution order. This
+path reuses the PP routing primitive from [#28164](https://github.com/vllm-project/vllm-ascend/pull/28164)
+without requiring its split-batch scheduler. Validate greedy parity on NPUs
+before measuring acceptance or throughput. The legacy image patch is PP1 only.
 
 ## Legacy A3 and A5 images only
 

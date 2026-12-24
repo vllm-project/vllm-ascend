@@ -459,7 +459,11 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
 
     def post_process(self, vllm_config: VllmConfig) -> None:
         if get_rotation_path(vllm_config) is None:
-            return
+            parallel = getattr(vllm_config, "parallel_config", None)
+            if getattr(parallel, "pipeline_parallel_size", 1) != 4:
+                return
+            if getattr(vllm_config.model_config.hf_text_config, "model_type", None) != "glm_loop_text":
+                return
         if not hasattr(self.model, "fc"):
             raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
         align_draft_weights(self, self.model.fc, vllm_config)

@@ -96,6 +96,11 @@ def test_glm54_draft_capture_after_gates(method, architecture):
     )
     value.speculative_config = SimpleNamespace(method=method, draft_model_config=SimpleNamespace(hf_config=draft))
     validate_glm54_config(value)
+    value.parallel_config.pipeline_parallel_size = 4
+    validate_glm54_config(value)
+    value.parallel_config.enable_expert_parallel = True
+    with pytest.raises(ValueError, match="EP disabled"):
+        validate_glm54_config(value)
 
     def layer(positions, hidden, residual, extra):
         return hidden + 1, residual

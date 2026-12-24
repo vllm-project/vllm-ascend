@@ -165,7 +165,10 @@ def validate_glm54_config(vllm_config):
     loop = LoopConfig.from_hf_config(config)
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size != 1:
-        raise ValueError("GLM-5.4 currently requires PP=1")
+        if parallel.pipeline_parallel_size != 4 or loop.cycles != 2 or (loop.end - loop.start) % 2:
+            raise ValueError("GLM-5.4 ping-pong requires PP=4 and two equal loop halves")
+        if not model.enforce_eager or parallel.data_parallel_size != 1 or parallel.enable_expert_parallel:
+            raise ValueError("GLM-5.4 ping-pong requires eager TP with DP=1 and EP disabled")
     if (
         getattr(config, "position_embedding_type", "mrope-interleave") != "mrope-interleave"
         or not getattr(config, "rope_interleave", True)

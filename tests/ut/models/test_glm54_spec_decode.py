@@ -221,7 +221,7 @@ def test_local_eager_only():
         validate_ascend_draft(cfg, LAYOUT)
     cfg.kv_transfer_config = None
     cfg.parallel_config.decode_context_parallel_size = 2
-    with pytest.raises(ValueError, match="PP=PCP=DCP"):
+    with pytest.raises(ValueError, match="PCP=DCP"):
         validate_ascend_draft(cfg, LAYOUT)
 
 

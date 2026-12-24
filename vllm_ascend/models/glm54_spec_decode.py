@@ -189,7 +189,15 @@ def validate_ascend_draft(vllm_config, layout):
     # The image restores the GLM MLA architecture after Speculators conversion.
     # Upstream only recognizes the Qwen3 DSpark backbone.
     glm_mla = method == "dspark" and (getattr(draft, "architectures", None) or [])[:1] == ["Glm5DSparkForCausalLM"]
-    if validate_glm_loop_draft is None or glm_mla:
+    pp = parallel.pipeline_parallel_size
+    if pp == 4 and (
+        layout.cycles != 2
+        or layout.loop_layers % 2
+        or parallel.data_parallel_size != 1
+        or parallel.enable_expert_parallel
+    ):
+        raise ValueError("GLM-5.4 PP4 drafts require two equal loop halves, DP=1 and EP disabled")
+    if validate_glm_loop_draft is None or glm_mla or pp == 4:
         _validate_image_draft(method, draft, layout.effective_layers, width, glm_mla=glm_mla)
     else:
         validate_glm_loop_draft(
@@ -199,15 +207,18 @@ def validate_ascend_draft(vllm_config, layout):
             hidden_size=width,
             pipeline_parallel_size=parallel.pipeline_parallel_size,
         )
-    if not vllm_config.model_config.enforce_eager or any(
-        size != 1
-        for size in (
-            parallel.pipeline_parallel_size,
-            parallel.prefill_context_parallel_size,
-            parallel.decode_context_parallel_size,
+    if (
+        pp not in (1, 4)
+        or not vllm_config.model_config.enforce_eager
+        or any(
+            size != 1
+            for size in (
+                parallel.prefill_context_parallel_size,
+                parallel.decode_context_parallel_size,
+            )
         )
     ):
-        raise ValueError("GLM-5.4 draft decoding requires eager execution with PP=PCP=DCP=1")
+        raise ValueError("GLM-5.4 draft decoding requires eager execution with PP=1 or PP=4 and PCP=DCP=1")
     if (
         vllm_config.kv_transfer_config is not None
         or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None

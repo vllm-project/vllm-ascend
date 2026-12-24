@@ -78,6 +78,11 @@ def resolve_spec_pp_support(vllm_config: VllmConfig) -> SpecPPSupport | None:
     if speculative_config is None or vllm_config.parallel_config.pipeline_parallel_size <= 1:
         return None
 
+    if speculative_config.method in ("dflash", "dspark") and vllm_config.parallel_config.pipeline_parallel_size == 4:
+        text = getattr(vllm_config.model_config, "hf_text_config", None)
+        if getattr(text, "model_type", None) == "glm_loop_text":
+            return SpecPPSupport(needs_aux_hidden_states=True)
+
     support = _SPEC_PP_SUPPORT_BY_METHOD.get(speculative_config.method)
     if support is None:
         return None

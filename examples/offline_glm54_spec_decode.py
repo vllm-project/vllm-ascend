@@ -86,6 +86,7 @@ def generate(args, draft):
         enforce_eager=True,
         max_model_len=4096,
         tensor_parallel_size=args.tp,
+        pipeline_parallel_size=args.pp,
         disable_log_stats=False,
         speculative_config=spec,
     )
@@ -125,6 +126,7 @@ def main():
     parser.add_argument("--method", choices=("dflash", "dspark"), default="dflash")
     parser.add_argument("--tokens", type=int, help="Draft proposals per step (DFlash2 default 7)")
     parser.add_argument("--tp", type=int, required=True)
+    parser.add_argument("--pp", type=int, choices=(1, 4), default=1)
     parser.add_argument(
         "--probabilistic", action="store_true", help="Measure DFlash2 acceptance with block verification"
     )

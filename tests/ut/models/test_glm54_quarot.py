@@ -89,7 +89,8 @@ def test_eco_glm54_weights():
 
 @pytest.mark.parametrize("backbone", ["dflash2", "dspark", "glm_mla"])
 @pytest.mark.parametrize("own_embed,own_head", [(False, False), (False, True), (True, False), (True, True)])
-def test_glm54_draft_post_process(tmp_path, monkeypatch, backbone, own_embed, own_head):
+@pytest.mark.parametrize("plain_pp4", [False, True])
+def test_glm54_draft_post_process(tmp_path, monkeypatch, backbone, own_embed, own_head, plain_pp4):
     """Exercise the same post-share hook used by GLM-5.3 with a fused GLM Loop head."""
     from vllm_ascend.models import quarot_utils
     from vllm_ascend.models.glm5_dspark import Glm5DSparkForCausalLM
@@ -110,6 +111,11 @@ def test_glm54_draft_post_process(tmp_path, monkeypatch, backbone, own_embed, ow
     save_file({"global_rotation": r}, tmp_path / "optional/quarot.safetensors")
     embed = torch.arange(32).float().view(8, 4)
     head = embed.flip(0)
+    if plain_pp4:
+        cfg.parallel_config = SimpleNamespace(pipeline_parallel_size=4)
+        cfg.quant_config = None
+        monkeypatch.setattr(quarot_utils, "get_pp_group", lambda: SimpleNamespace(world_size=4))
+        r = torch.eye(4)
     save_file(
         {"model.language_model.embed_tokens.weight": embed @ r, "lm_head.weight": (head * gamma) @ r},
         tmp_path / "model.safetensors",
@@ -138,10 +144,11 @@ def test_glm54_draft_post_process(tmp_path, monkeypatch, backbone, own_embed, ow
     draft.post_process(cfg)
     x = torch.arange(8).float().view(2, 4)
     torch.testing.assert_close(proj((x @ r).flatten()), original @ x.flatten())
-    assert draft.has_own_embed_tokens and draft.has_own_lm_head
+    assert draft.has_own_embed_tokens
+    assert draft.has_own_lm_head == (own_head or not plain_pp4)
     for own, layer, old, initial, source in (
         (own_embed, draft.model.embed_tokens, old_embed, before[0], embed),
-        (own_head, draft.lm_head, old_head, before[1], head * gamma),
+        (own_head or plain_pp4, draft.lm_head, old_head, before[1], head * gamma),
     ):
         assert (layer is old) == own
         torch.testing.assert_close(old.weight, initial)

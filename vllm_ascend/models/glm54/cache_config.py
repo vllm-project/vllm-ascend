@@ -44,11 +44,12 @@ def is_glm54_model(config):
     return getattr(text, "model_type", None) == "glm_loop_text"
 
 
-def is_glm54_cache_groups(groups):
+def is_glm54_cache_groups(groups, config=None):
     """Identify the native GLM-5.4 layout, whose windows can alias MLA slots."""
     if any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups):
         return False
-    return any(
+    # A PP stage with only prelude or coda layers still uses per-owner slots.
+    return is_glm54_model(config) or any(
         isinstance(spec, Glm54WindowCacheSpec) for group in groups for spec in get_group_layer_layouts(group).values()
     )
 
@@ -71,7 +72,9 @@ def _target_cache_groups(config, specs):
     window = sorted(
         (name for name, spec in specs.items() if isinstance(spec, Glm54WindowCacheSpec)), key=extract_layer_index
     )
-    if not main or not window or len(main) + len(indexers) + len(window) != len(specs):
+    # Memory profiling sees only the local stage. The prelude and coda own no window.
+    needs_window = getattr(getattr(config, "parallel_config", None), "pipeline_parallel_size", 1) == 1
+    if not main or (needs_window and not window) or len(main) + len(indexers) + len(window) != len(specs):
         raise ValueError("Unexpected GLM-5.4 cache roles")
     if len({spec.block_size for spec in specs.values()}) != 1:
         raise ValueError("GLM-5.4 cache owners must share one logical block size")
