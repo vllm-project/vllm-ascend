@@ -848,6 +848,53 @@ def recompute_dp_config(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "device, requires_sync",
+    [
+        (AscendDeviceType.A2, True),
+        (AscendDeviceType.A3, True),
+        (AscendDeviceType.A5, False),
+    ],
+)
+@pytest.mark.parametrize(
+    "enable_fused_mc2, megamoe, shared_fusion",
+    [
+        (1, True, True),
+        (1, True, False),
+        (1, False, False),
+        (0, True, False),
+    ],
+)
+def test_megamoe_dp_sync(
+    monkeypatch, recompute_dp_config, device, requires_sync, enable_fused_mc2, megamoe, shared_fusion
+):
+    config, _ = recompute_dp_config
+    config.parallel_config = SimpleNamespace(
+        data_parallel_size=16, enable_expert_parallel=True, decode_context_parallel_size=1
+    )
+    config.speculative_config = SimpleNamespace(method="dspark", draft_model_config=SimpleNamespace())
+    ascend = utils.get_ascend_config()
+    ascend.enable_fused_mc2 = enable_fused_mc2
+    ascend.megamoe_shared_expert_fusion = shared_fusion
+    monkeypatch.setattr("vllm_ascend.ascend_config._MEGA_MOE_SUPPORTED", megamoe)
+    monkeypatch.setattr(utils, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
+    monkeypatch.setattr(utils, "lmhead_tp_enable", lambda: False)
+    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: MoECommType.FUSED_MC2)
+    monkeypatch.setattr(ascend_forward_context, "select_draft_moe_comm_routes", lambda *_: (MoECommType.FUSED_MC2, {}))
+
+    # Active MegaMoE on A2/A3 must keep DP sync; downgraded/disabled fused MC2 and A5 can skip.
+    expected_skip = not (requires_sync and bool(enable_fused_mc2) and megamoe)
+    assert utils.should_skip_allreduce_across_dp_group(config) is expected_skip
+    assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=True) is expected_skip
+    assert utils.should_skip_allreduce_across_dp_group(config, includes_draft_vote=True) is expected_skip
+    assert utils.can_force_lockstep_draft_without_dp_sync(config) is expected_skip
+
+    # A dense drafter also observes the worker-wide active MegaMoE guard.
+    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
+    assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=True) is expected_skip
+
+
+@pytest.mark.parametrize(
     "recompute, producer, decode_route, expected",
     [
         (False, False, MoECommType.FUSED_MC2, False),
