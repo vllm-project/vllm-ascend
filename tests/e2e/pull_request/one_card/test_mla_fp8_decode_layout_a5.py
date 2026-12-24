@@ -414,13 +414,15 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
         prefill=SimpleNamespace(
             chunked_context=SimpleNamespace(seq_tot=[4], starts=[starts], chunk_actual_seq_lengths_kv_list=[[4]]),
             actual_seq_lengths_q=[2],
+            flash_attn_plans=None,
         )
     )
 
     def project(latent):
         return (latent[:, : 2 * head_dim].repeat(1, heads),)
 
-    impl = SimpleNamespace(
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.__dict__.update(
         num_heads=heads,
         head_padding=0,
         qk_nope_head_dim=head_dim,
@@ -442,9 +444,7 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch):
     prefix_lse = torch.zeros(heads, 2, dtype=torch.float32, device=device)
 
     def prefill():
-        output, _ = AscendMLAImpl._compute_prefill_context(
-            impl, q_nope, q_pe, cache, rope_dim, metadata, prefix, prefix_lse
-        )
+        output, _ = impl._compute_prefill_context(q_nope, q_pe, cache, rope_dim, metadata, prefix, prefix_lse)
         return output.cpu()
 
     actual = prefill()

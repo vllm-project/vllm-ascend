@@ -82,7 +82,9 @@ class TestMLAPrefillMerge(unittest.TestCase):
             chunk_actual_seq_lengths_kv_list=[[2]] * len(sizes),
         )
         metadata = SimpleNamespace(
-            prefill=SimpleNamespace(chunked_context=None if no_context else chunked, actual_seq_lengths_q=[tokens])
+            prefill=SimpleNamespace(
+                chunked_context=None if no_context else chunked, actual_seq_lengths_q=[tokens], flash_attn_plans=None
+            )
         )
         cache = (torch.zeros(2, 2, 1, 8), torch.zeros(2, 2, 1, 2))
 
@@ -127,6 +129,141 @@ class TestMLAPrefillMerge(unittest.TestCase):
             remaining = (len(outputs) - 1) % 15 + 1
             self.assertEqual(calls[-1], (16, 1) if remaining == 1 else (remaining, 0))
         return result
+
+    def test_flash_attn_current_and_ragged_history(self):
+        impl = AscendMLAImpl.__new__(AscendMLAImpl)
+        impl.num_heads = 12
+        impl.head_padding = 4
+        impl.qk_nope_head_dim, impl.qk_rope_head_dim = 128, 64
+        impl.qk_head_dim, impl.v_head_dim = 192, 128
+        impl.fa_quant_layer = impl.use_quant_flashmla = False
+        impl.scale = 192**-0.5
+        impl.kv_b_proj = lambda x: (x.new_zeros(len(x), impl.num_heads * 256),)
+        # The first request has no history in chunk 0, the second has none in the last chunk.
+        chunks = SimpleNamespace(
+            seq_tot=[2, 0, 1],
+            max_seq_lens=[2, 0, 1],
+            starts=torch.zeros(3, 2, dtype=torch.int32),
+            cu_seq_lens=torch.tensor([[0, 0, 2], [0, 0, 0], [0, 1, 1]], dtype=torch.int32),
+            chunk_seq_lens_npu=torch.tensor([[0, 2], [0, 0], [1, 0]], dtype=torch.int32),
+        )
+        mask = torch.empty(2048, 2048, dtype=torch.int8)
+        builder_cls = mla_v1.AscendMLAMetadataBuilder
+        builder = builder_cls.__new__(builder_cls)
+        builder.__dict__.update(
+            num_decodes=1,
+            num_decode_tokens=1,
+            num_prefills=2,
+            query_lens=torch.tensor([1, 2, 1]),
+            seq_lens=torch.tensor([5, 3, 3]),
+            block_table=torch.zeros(3, 1, dtype=torch.int32),
+            use_mla_rope=False,
+            build_chunked_metadata=lambda *_: chunks,
+            attn_mask_builder=SimpleNamespace(get_splitfuse_attn_mask=lambda: mask),
+        )
+        common = SimpleNamespace(positions=torch.arange(4), query_start_loc=torch.tensor([0, 1, 3, 4, 99]))
+        plans = []
+        calls = []
+
+        def schedule(heads, kv_heads, dim, *, head_dim_v, **attrs):
+            self.assertEqual((heads, kv_heads, dim, head_dim_v), (12, 12, 192, 128))
+            self.assertEqual(attrs["cu_seqlens_q"].tolist(), [0, 2, 3])
+            self.assertEqual(attrs["cu_seqlens_q"].dtype, torch.int32)
+            self.assertEqual(attrs["cu_seqlens_kv"].tolist(), [[0, 2, 3], [0, 0, 2], [0, 1, 1]][len(plans)])
+            self.assertEqual(attrs["mask_mode"], 3 if not plans else 0)
+            self.assertEqual(attrs["max_seqlen_kv"], [2, 2, 1][len(plans)])
+            plans.append(attrs)
+            return len(plans) - 1
+
+        def attention(q, k, v, *, metadata, attn_mask, softmax_scale, return_softmax_lse, **attrs):
+            calls.append(metadata)
+            self.assertEqual(attrs, plans[metadata])
+            self.assertIs(attn_mask, mask if metadata == 0 else None)
+            self.assertTrue(return_softmax_lse)
+            self.assertEqual(softmax_scale, impl.scale)
+            self.assertEqual(q.shape, (3, 12, 192))
+            self.assertEqual(k.shape, ([3, 2, 1][metadata], 12, 192))
+            self.assertEqual(v.shape, (*k.shape[:-1], 128))
+            self.assertTrue(v.is_contiguous())
+            lse = torch.zeros(12, 3)
+            if metadata == 1:
+                lse[:, :2] = -torch.inf
+            elif metadata == 2:
+                lse[:, 2:] = -torch.inf
+            return q.new_full((3, 12, 128), metadata * 2), lse
+
+        builder.prefill_flash_attn = mla_v1.MLAPrefillFlashAttn(attention, schedule, 12, 192, 128)
+        prefill = builder.build_prefill_metadata(0, common)
+        self.assertIsNone(prefill.actual_seq_lengths_q)
+        self.assertEqual(len(plans), 3)
+        self.assertIsNone(prefill.flash_attn_plans.history[1])
+        q = torch.zeros(3, 12, 128, dtype=torch.bfloat16)
+        pe = q[..., :64]
+        cache = (q.new_zeros(1, 128, 1, 512), q.new_zeros(1, 128, 1, 64))
+        with (
+            patch.object(mla_v1.DeviceOperator, "kv_cache_load"),
+            patch.object(attention_utils, "torch_npu", SimpleNamespace(npu_attention_update=_cpu_update)),
+        ):
+            for _ in range(2):  # Two layers share the same batch but only three schedules.
+                out = impl._forward_prefill(q, pe, q, pe, q, cache, SimpleNamespace(prefill=prefill))
+                self.assertEqual(out.shape, (3, 12 * 128))
+                self.assertEqual(out[:, 0].tolist(), [2.0, 2.0, 1.0])
+        self.assertEqual(len(plans), 3)
+        self.assertEqual(calls, [0, 1, 2] * 2)
+
+    def test_flash_attn_selection_is_independent_of_decode(self):
+        select = mla_v1.MLAPrefillFlashAttn.select
+        impl = SimpleNamespace(
+            num_heads=12,
+            qk_head_dim=192,
+            v_head_dim=128,
+            dtype=torch.bfloat16,
+            sliding_window=None,
+            fa_quant_layer=False,
+        )
+        ops = (lambda: None, lambda *, head_dim_v: None)
+        with (
+            patch.object(mla_v1, "get_current_hardware_profile") as profile,
+            patch.object(attention_utils, "_get_cann_attention_ops", return_value=ops) as get_ops,
+        ):
+            profile.return_value.supports.return_value = True
+            for use_flashmla in (False, True):
+                impl.use_flashmla = use_flashmla
+                self.assertEqual(select([impl]), mla_v1.MLAPrefillFlashAttn(*ops, 12, 192, 128))
+            for change in (
+                dict(fa_quant_layer=True),
+                dict(sliding_window=128),
+                dict(num_heads=8),
+                dict(dtype=torch.float32),
+            ):
+                with self.subTest(change=change):
+                    other = SimpleNamespace(**(vars(impl) | change))
+                    self.assertIsNone(select([impl, other]))
+            self.assertIsNone(select([SimpleNamespace(qk_head_dim=96, v_head_dim=64)]))
+            profile.return_value.supports.return_value = False
+            self.assertIsNone(select([impl]))
+            profile.return_value.supports.return_value = True
+            get_ops.return_value = None
+            self.assertIsNone(select([impl]))
+            get_ops.return_value = (lambda: None, lambda head_dim: None)
+            self.assertIsNone(select([impl]))
+
+    def test_prefill_rebuilds_plan_for_new_boundaries(self):
+        calls = []
+
+        def schedule(*args, **kwargs):
+            calls.append(kwargs["cu_seqlens_q"].tolist())
+            return torch.tensor([len(calls)])
+
+        builder_cls = mla_v1.AscendMLAMetadataBuilder
+        builder = builder_cls.__new__(builder_cls)
+        builder.prefill_flash_attn = mla_v1.MLAPrefillFlashAttn(lambda: None, schedule, 12, 192, 128)
+        for i, offsets in enumerate(([0, 1, 3], [0, 2, 3]), start=1):
+            plans = builder._build_prefill_plans(torch.tensor(offsets, dtype=torch.int32), 2, None)
+            self.assertEqual(plans.history, [])
+            self.assertEqual(plans.current[0].item(), i)
+            self.assertIs(plans.current[1]["cu_seqlens_q"], plans.current[1]["cu_seqlens_kv"])
+        self.assertEqual(calls, [[0, 1, 3], [0, 2, 3]])
 
     def test_group_dtype_layout_matrix(self):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())

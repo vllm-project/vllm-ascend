@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, fields, replace
 from typing import Any, ClassVar, NamedTuple, TypeVar
@@ -64,6 +65,7 @@ from vllm_ascend.attention.utils import (
     ascend_chunked_prefill_workspace_size,
     enabling_mlapo,
     flashmla_supports_band,
+    get_mla_prefill_ops,
     get_quant_flashmla_ops,
     is_dcp_enabled,
     is_pcp_enabled,
@@ -521,6 +523,60 @@ class ChunkedContextMetadata:
     chunk_actual_seq_lengths_kv_list: list[list[int]]
 
 
+class MLAPrefillFlashAttn(NamedTuple):
+    """One attention group's expanded TND configuration, independent of its decode backend."""
+
+    attention: Callable
+    metadata: Callable
+    num_heads: int
+    qk_dim: int
+    v_dim: int
+
+    @classmethod
+    def select(cls, impls: list["AscendMLAImpl"]) -> "MLAPrefillFlashAttn | None":
+        if not impls or not get_current_hardware_profile().supports(HardwareCapability.DEVICE_LENGTH_FLASH_ATTN):
+            return None
+        first = impls[0]
+        if (first.qk_head_dim, first.v_head_dim) not in ((192, 128), (128, 128), (256, 256)):
+            return None
+        shape = first.num_heads, first.qk_head_dim, first.v_head_dim
+        if any(
+            impl.fa_quant_layer
+            or impl.dtype not in (torch.bfloat16, torch.float16)
+            or impl.sliding_window is not None
+            or (impl.num_heads, impl.qk_head_dim, impl.v_head_dim) != shape
+            for impl in impls
+        ):
+            return None
+        ops = get_mla_prefill_ops()
+        return cls(*ops, *shape) if ops is not None else None
+
+    def plan(
+        self, cu_q: torch.Tensor, cu_kv: torch.Tensor, max_q: int, max_kv: int, *, mask_mode: int
+    ) -> tuple[torch.Tensor, dict]:
+        # Both operators must see identical sequence boundaries, layout and mask.
+        attrs = dict(
+            cu_seqlens_q=cu_q,
+            cu_seqlens_kv=cu_kv,
+            max_seqlen_q=max_q,
+            max_seqlen_kv=max_kv,
+            layout_q="TND",
+            layout_kv="TND",
+            layout_out="TND",
+            mask_mode=mask_mode,
+            win_left=-1,
+            win_right=-1,
+        )
+        schedule = self.metadata(self.num_heads, self.num_heads, self.qk_dim, head_dim_v=self.v_dim, **attrs)
+        return schedule, attrs
+
+
+class MLAPrefillPlans(NamedTuple):
+    attention: Callable
+    current: tuple[torch.Tensor, dict]
+    history: list[tuple[torch.Tensor, dict] | None]
+
+
 @dataclass
 class AscendMLAPrefillMetadata:
     """Prefill Specific Metadata for Ascend"""
@@ -539,6 +595,7 @@ class AscendMLAPrefillMetadata:
     cos: torch.Tensor = None
     actual_seq_lengths_q: list[int] | None = None
     pcp_local_num_input_tokens: int | None = None
+    flash_attn_plans: MLAPrefillPlans | None = None
 
 
 @dataclass
@@ -634,6 +691,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     """
 
     decode_metadata_cls: type[AscendMLADecodeMetadata] = AscendMLADecodeMetadata
+    prefill_flash_attn: MLAPrefillFlashAttn | None = None
 
     def __init__(
         self,
@@ -685,6 +743,12 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         # MLA layers are grouped by RoPE mode before metadata builders are created.
         impl = static_forward_context[layer_names[0]].impl if layer_names else None
         self.use_mla_rope = impl.use_mla_rope if impl is not None else True
+        if self.pcp_size == 1 and not self.use_dcp:
+            self.prefill_flash_attn = MLAPrefillFlashAttn.select(
+                [static_forward_context[name].impl for name in layer_names]
+            )
+            if self.prefill_flash_attn is not None:
+                logger.info("MLA prefill backend for group starting at %s: CANN flash_attn", layer_names[0])
         self.rope_metadata_source = getattr(impl, "rope_metadata_source", None)
         self.rope_buffer_capacity = scheduler_config.max_num_batched_tokens
         self.rope_buffers: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -733,7 +797,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         )
 
     def _build_external_flashmla(self, common_prefix_len, common, *, retain_for_graph: bool = False):
-        """Keep FIA prefill metadata, but build decode inputs from device state."""
+        """Build expanded prefill and compressed decode metadata independently."""
         state = self.flashmla_state
         assert state is not None
         self.num_decodes, self.num_prefills, self.num_decode_tokens, self.num_prefill_tokens = split_flashmla_requests(
@@ -747,7 +811,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         prefill = None
         if self.num_prefills:
             # A graph for the target can pad requests even when FlashMLA is
-            # only used by draft layers. FIA gathers history for real rows.
+            # only used by draft layers. Prefill gathers history for real rows.
             num_real_reqs = self.num_decodes + self.num_prefills
             prefill_common = common.replace(
                 num_reqs=num_real_reqs,
@@ -755,13 +819,12 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
                 query_start_loc_cpu=common.query_start_loc_cpu[: num_real_reqs + 1],
             )
             self.block_table = self.block_table[:num_real_reqs]
-            # FIA's existing history gather needs exact host prefill lengths.
-            # Do not discard these mirrors as the reference's all-Flash path does.
+            # Planning the history gather still needs exact CPU lengths for each real request.
             prefill_offsets = prefill_common.query_start_loc_cpu
             self.query_lens = prefill_offsets[1:] - prefill_offsets[:-1]
             self.seq_lens = common._seq_lens_cpu if common._seq_lens_cpu is not None else common.seq_lens_cpu
             if self.seq_lens is None:
-                raise RuntimeError("FIA prefill requires the runner's CPU sequence lengths")
+                raise RuntimeError("MLA prefill context planning requires the runner's CPU sequence lengths")
             self.seq_lens = self.seq_lens[:num_real_reqs]
             prefill = self.build_prefill_metadata(common_prefix_len, prefill_common)
 
@@ -1092,9 +1155,9 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         )
         self.cu_seq_lens_cpu = torch.zeros(self.num_chunks, self.num_prefills + 1, dtype=torch.int32, pin_memory=True)
         torch.cumsum(self.chunk_seq_lens, dim=1, out=self.cu_seq_lens_cpu[:, 1:], dtype=torch.int32)
-        chunk_actual_seq_lengths_kv_list = [
-            torch.cumsum(self.chunk_seq_lens[i], dim=0).tolist() for i in range(self.num_chunks)
-        ]
+        chunk_actual_seq_lengths_kv_list = (
+            [] if self.prefill_flash_attn is not None else self.cu_seq_lens_cpu[:, 1:].tolist()
+        )
         return ChunkedContextMetadata(
             cu_seq_lens=self.cu_seq_lens_cpu.pin_memory().to(self.device, non_blocking=True),
             starts=chunk_starts.pin_memory().to(self.device, non_blocking=True),
@@ -1130,7 +1193,11 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         tokens_start = self.num_decode_tokens
         max_query_len = self.query_lens[reqs_start:].max().item()
         max_seq_lens = self.seq_lens[reqs_start:].max().item()
-        prefill_query_start_loc = query_start_loc[reqs_start:] - query_start_loc[reqs_start]
+        prefill_offsets = query_start_loc[reqs_start:]
+        if self.prefill_flash_attn is not None:
+            # TND boundaries must exclude any suffix used for graph padding.
+            prefill_offsets = prefill_offsets[: self.num_prefills + 1].int()
+        prefill_query_start_loc = prefill_offsets - prefill_offsets[0]
 
         prefill_input_positions = input_positions[tokens_start:]
         if self.use_mla_rope:
@@ -1138,7 +1205,12 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         else:
             cos = sin = None
         prefill_query_lens = self.query_lens[reqs_start:].to(torch.int32)
-        actual_seq_lengths_q = torch.cumsum(prefill_query_lens, dim=0).tolist()
+        plans = None
+        actual_seq_lengths_q = None
+        if self.prefill_flash_attn is not None:
+            plans = self._build_prefill_plans(prefill_query_start_loc, max_query_len, chunked_context_metadata)
+        else:
+            actual_seq_lengths_q = torch.cumsum(prefill_query_lens, dim=0).tolist()
         return AscendMLAPrefillMetadata(
             attn_mask=self.attn_mask_builder.get_splitfuse_attn_mask(),
             query_lens=prefill_query_lens,
@@ -1153,7 +1225,27 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             sin=sin,
             cos=cos,
             actual_seq_lengths_q=actual_seq_lengths_q,
+            flash_attn_plans=plans,
         )
+
+    def _build_prefill_plans(
+        self, cu_q: torch.Tensor, max_q: int, context: ChunkedContextMetadata | None
+    ) -> MLAPrefillPlans:
+        """Schedule each nonempty chunk once per step for all layers in this group."""
+        flash = self.prefill_flash_attn
+        assert flash is not None
+        current = flash.plan(cu_q, cu_q, max_q, max_q, mask_mode=3)
+        history: list[tuple[torch.Tensor, dict] | None] = []
+        if context is not None:
+            for i, max_kv in enumerate(context.max_seq_lens):
+                # Keep chunk indices aligned even when the gather has no work.
+                if not max_kv:
+                    history.append(None)
+                    continue
+                # Isolate each TND row from adjacent chunks in the same storage.
+                cu_kv = context.cu_seq_lens[i].clone()
+                history.append(flash.plan(cu_q, cu_kv, max_q, max_kv, mask_mode=0))
+        return MLAPrefillPlans(flash.attention, current, history)
 
     def build_decode_metadata(
         self,
@@ -1922,9 +2014,70 @@ class AscendMLAImpl(MLAAttentionImpl):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return kv_c_normed, k_pe
 
+    def _prefill_attention(
+        self,
+        query: torch.Tensor,
+        q_pe: torch.Tensor,
+        k_nope: torch.Tensor,
+        k_pe: torch.Tensor,
+        value: torch.Tensor,
+        prefill: AscendMLAPrefillMetadata,
+        chunk_idx: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Attend to the causal current chunk or one unmasked chunk of expanded history."""
+        current = chunk_idx is None
+        mask = prefill.attn_mask if current else None
+        plans = prefill.flash_attn_plans
+        if plans is not None:
+            selected = plans.current if chunk_idx is None else plans.history[chunk_idx]
+            assert selected is not None
+            plan, attrs = selected
+            return plans.attention(
+                query,
+                torch.cat((k_nope, k_pe), dim=-1),
+                value.contiguous(),
+                metadata=plan,
+                attn_mask=mask,
+                softmax_scale=self.scale,
+                return_softmax_lse=True,
+                **attrs,
+            )
+
+        actual_q = prefill.actual_seq_lengths_q
+        if chunk_idx is None:
+            actual_kv = actual_q
+        else:
+            assert prefill.chunked_context is not None
+            actual_kv = prefill.chunked_context.chunk_actual_seq_lengths_kv_list[chunk_idx]
+        kwargs: dict[str, Any] = {}
+        if current:
+            kwargs.update(block_table=None, block_size=0)
+        if self.head_padding > 0:
+            k_nope = torch.cat((k_nope, k_pe), dim=-1)
+        elif self.qk_rope_head_dim > 0:
+            # FIA rejects empty RoPE operands for NoPE-only layers.
+            kwargs.update(query_rope=q_pe, key_rope=k_pe.contiguous())
+        return torch_npu.npu_fused_infer_attention_score(
+            query,
+            k_nope.contiguous(),
+            value.contiguous(),
+            num_heads=self.num_heads,
+            num_key_value_heads=self.num_heads,
+            input_layout="TND",
+            atten_mask=mask,
+            sparse_mode=3 if current else 0,
+            scale=self.scale,
+            antiquant_mode=0,
+            antiquant_scale=None,
+            softmax_lse_flag=True,
+            actual_seq_lengths=actual_q,
+            actual_seq_lengths_kv=actual_kv,
+            **kwargs,
+        )
+
     def _compute_prefill_context(
         self,
-        q_nope: torch.Tensor,
+        query: torch.Tensor,
         q_pe: torch.Tensor,
         kv_c_and_k_pe_cache: tuple[torch.Tensor],
         rope_dim: int,
@@ -1945,12 +2098,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         num_heads = cache_k_pe.size(2)
         latent_kv_dim = kv_c_and_k_pe_cache[0].size(-1)
 
-        actual_seq_lengths_q = prefill_metadata.actual_seq_lengths_q
-
         if iters == 0:
             return prefix_output, prefix_lse
 
-        num_tokens = q_nope.size(0)
+        num_tokens = query.size(0)
         D = self.v_head_dim
         H = self.num_heads
 
@@ -1963,28 +2114,14 @@ class AscendMLAImpl(MLAAttentionImpl):
         lse_anchor = None
         has_context = False
 
-        if self.head_padding > 0:
-            query = torch.cat((q_nope, q_pe), dim=-1)
-
-        common_kwargs = {
-            "num_heads": self.num_heads,
-            "num_key_value_heads": self.num_heads,
-            "input_layout": "TND",
-            "atten_mask": None,
-            "sparse_mode": 0,
-            "scale": self.scale,
-            "antiquant_mode": 0,
-            "antiquant_scale": None,
-            "softmax_lse_flag": True,
-            "actual_seq_lengths": actual_seq_lengths_q,
-        }
-
         use_quant_flashmla = self.use_quant_flashmla
         if use_quant_flashmla and not (cache_kv_c.dtype == cache_k_pe.dtype == torch.float8_e4m3fn):
             raise ValueError("QuantFlashMLA prefill history requires FP8 latent and positional cache.")
 
         for i in range(iters):
             toks = prefill_metadata.chunked_context.seq_tot[i]
+            if not toks and prefill_metadata.flash_attn_plans is not None:
+                continue
             context_seq_len_npu = self.get_context_seq_len_npu(i, attn_metadata)
             context_start = prefill_metadata.chunked_context.starts[i]
             if use_quant_flashmla:
@@ -2036,7 +2173,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
             if kv_c_normed.numel() == 0:
                 continue
-            kv_c_normed = kv_c_normed.squeeze()
+            kv_c_normed = kv_c_normed.squeeze(1)
             if self.fa_quant_layer and self.support_fp8_attention:
                 kv_c_normed = torch.mul(kv_c_normed.to(self.fak_descale_float.dtype), self.fak_descale_float).to(
                     torch.bfloat16
@@ -2045,24 +2182,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             k_pe = k_pe.expand((*k_nope.shape[:-1], -1))
 
-            actual_seq_lengths_kv = prefill_metadata.chunked_context.chunk_actual_seq_lengths_kv_list[i]
-            common_kwargs["actual_seq_lengths_kv"] = actual_seq_lengths_kv
-
-            if self.head_padding > 0:
-                key = torch.cat((k_nope, k_pe), dim=-1)
-            else:
-                # mla_nope_chunked_ctx: with qk_rope_head_dim == 0 the rope
-                # operands are empty and FIA rejects them, same as the decode
-                # and non-chunked prefill paths.
-                if self.qk_rope_head_dim > 0:
-                    common_kwargs["query_rope"] = q_pe
-                    common_kwargs["key_rope"] = k_pe.contiguous()
-                query = q_nope
-                key = k_nope
-
-            chunk_out, chunk_lse = torch_npu.npu_fused_infer_attention_score(
-                query, key.contiguous(), v.contiguous(), **common_kwargs
-            )
+            chunk_out, chunk_lse = self._prefill_attention(query, q_pe, k_nope, k_pe, v, prefill_metadata, i)
 
             if chunk_lse.dim() == 2:
                 chunk_lse = chunk_lse.transpose(0, 1).unsqueeze(-1)
@@ -2105,12 +2225,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         num_tokens = q_nope.size(0)
         prefill_meta = attn_metadata.prefill
 
-        actual_seq_lengths_q = prefill_meta.actual_seq_lengths_q
-        actual_seq_lengths_kv = actual_seq_lengths_q.copy()
-
-        # FIA with TND layout only supports bfloat16, convert if needed
+        # Only the legacy FIA TND path requires conversion to BF16.
         original_dtype = q_nope.dtype
-        need_dtype_convert = original_dtype != torch.bfloat16
+        need_dtype_convert = prefill_meta.flash_attn_plans is None and original_dtype != torch.bfloat16
         if need_dtype_convert:
             q_nope = q_nope.to(torch.bfloat16)
             q_pe = q_pe.to(torch.bfloat16)
@@ -2118,46 +2235,20 @@ class AscendMLAImpl(MLAAttentionImpl):
             k_pe = k_pe.to(torch.bfloat16)
             value = value.to(torch.bfloat16)
 
-        attn_output = torch.empty(num_tokens, self.num_heads, self.v_head_dim, dtype=q_nope.dtype, device=q_nope.device)
-        attn_lse = torch.empty(self.num_heads, num_tokens, dtype=torch.float32, device=q_nope.device)
-
-        common_kwargs = {
-            "num_heads": self.num_heads,
-            "num_key_value_heads": self.num_heads,
-            "input_layout": "TND",
-            "atten_mask": prefill_meta.attn_mask,
-            "sparse_mode": 3,
-            "scale": self.scale,
-            "antiquant_mode": 0,
-            "antiquant_scale": None,
-            "block_table": None,
-            "block_size": 0,
-            "softmax_lse_flag": True,
-            "actual_seq_lengths": actual_seq_lengths_q,
-            "actual_seq_lengths_kv": actual_seq_lengths_kv,
-        }
-
-        if self.head_padding > 0:
+        # Pack Q once for the current chunk and all history chunks.
+        query = q_nope
+        if prefill_meta.flash_attn_plans is not None or self.head_padding > 0:
             query = torch.cat((q_nope, q_pe), dim=-1)
-            key = torch.cat((k_nope, k_pe), dim=-1)
-        else:
-            if self.qk_rope_head_dim > 0:
-                common_kwargs["query_rope"] = q_pe
-                common_kwargs["key_rope"] = k_pe.contiguous()
-            query, key = q_nope, k_nope
-
-        attn_output, attn_lse = torch_npu.npu_fused_infer_attention_score(
-            query, key.contiguous(), value.contiguous(), **common_kwargs
-        )
-
-        attn_output, attn_lse = self._compute_prefill_context(
-            q_nope, q_pe, kv_c_and_k_pe_cache, self.qk_rope_head_dim, attn_metadata, attn_output, attn_lse
+        attn_output, attn_lse = self._prefill_attention(query, q_pe, k_nope, k_pe, value, prefill_meta)
+        attn_output, _ = self._compute_prefill_context(
+            query, q_pe, kv_c_and_k_pe_cache, self.qk_rope_head_dim, attn_metadata, attn_output, attn_lse
         )
 
         attn_output = attn_output.reshape([num_tokens, self.num_heads * self.v_head_dim])
 
-        # Convert back to original dtype if needed
-        if need_dtype_convert:
+        # The history merge accumulates in FP32. Preserve the FP16 output
+        # contract even when FlashAttn accepted FP16 inputs directly.
+        if original_dtype != torch.bfloat16:
             attn_output = attn_output.to(original_dtype)
 
         return attn_output

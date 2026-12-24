@@ -1986,7 +1986,7 @@ class TestAscendMLAImpl(TestBase):
         kv_c_and_k_pe_cache = [torch.randn(10, 1, 1, 192), torch.randn(10, 1, 1, 32)]
 
         attn_metadata = MagicMock()
-        prefill_metadata = MagicMock()
+        prefill_metadata = MagicMock(flash_attn_plans=None)
         prefill_metadata.actual_seq_lengths_q = [10, 20]
         prefill_metadata.attn_mask = torch.randn(1, 1, 20, 20)
         prefill_metadata.chunked_context = MagicMock()
@@ -2073,7 +2073,7 @@ class TestAscendMLAImpl(TestBase):
         kv_c_and_k_pe_cache = [torch.randn(10, 1, 1, 192), torch.randn(10, 1, 1, 32)]
 
         attn_metadata = MagicMock()
-        prefill_metadata = MagicMock()
+        prefill_metadata = MagicMock(flash_attn_plans=None)
         prefill_metadata.actual_seq_lengths_q = [10, 20]
         prefill_metadata.attn_mask = torch.randn(1, 1, 20, 20)
         prefill_metadata.chunked_context = None
@@ -2465,7 +2465,7 @@ class TestAscendMLAImpl(TestBase):
         chunk_ctx.chunk_seq_lens_npu = [torch.tensor([8])]
         chunk_ctx.starts = [torch.tensor([0])]
 
-        prefill_meta = MagicMock()
+        prefill_meta = MagicMock(flash_attn_plans=None)
         prefill_meta.chunked_context = chunk_ctx
         prefill_meta.query_lens = torch.tensor([S])
         prefill_meta.block_table = torch.randint(0, 100, (S, 4))
@@ -2551,7 +2551,7 @@ class TestAscendMLAImpl(TestBase):
         chunk_ctx.starts = [torch.tensor([0])]
         chunk_ctx.chunk_actual_seq_lengths_kv_list = [[8]]
 
-        prefill_meta = MagicMock()
+        prefill_meta = MagicMock(flash_attn_plans=None)
         prefill_meta.chunked_context = chunk_ctx
         prefill_meta.query_lens = torch.tensor([S])
         prefill_meta.block_table = torch.randint(0, 100, (S, 4))

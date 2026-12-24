@@ -28,18 +28,19 @@ def _build_impl(rope_dim: int) -> AscendMLAImpl:
     impl.fa_quant_layer = False
     impl.use_quant_flashmla = False
     impl.kv_b_proj = lambda x: (torch.zeros(x.size(0), NUM_HEADS * (QK_NOPE_HEAD_DIM + V_HEAD_DIM)),)
-    impl.get_context_seq_len_npu = lambda index, metadata: torch.tensor([CHUNK_TOKS], dtype=torch.int32)
     return impl
 
 
 def _build_metadata():
     chunked_context = SimpleNamespace(
         seq_tot=[CHUNK_TOKS],
+        chunk_seq_lens_npu=torch.tensor([[CHUNK_TOKS]], dtype=torch.int32),
         starts=[torch.zeros(1, dtype=torch.int32)],
         chunk_actual_seq_lengths_kv_list=[[CHUNK_TOKS]],
     )
     prefill = SimpleNamespace(
         chunked_context=chunked_context,
+        flash_attn_plans=None,
         actual_seq_lengths_q=[NUM_TOKENS],
         block_table=torch.zeros(1, 1, dtype=torch.int32),
     )
