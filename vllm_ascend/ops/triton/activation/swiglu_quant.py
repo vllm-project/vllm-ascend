@@ -61,12 +61,13 @@ def _swiglu_quant_1pass_kernel(
     col_mask = col_off < HALF_COLS
 
     for row_idx in range(row_begin, row_end):
-        row_base = row_idx.to(tl.int64) * TOTAL_COLS
+        row_idx_i64 = tl.cast(row_idx, tl.int64)
+        row_base = row_idx_i64 * TOTAL_COLS
         x1 = tl.load(x_ptr + row_base + col_off, mask=col_mask, other=0.0).to(tl.float32)
         x2 = tl.load(x_ptr + row_base + HALF_COLS + col_off, mask=col_mask, other=0.0).to(tl.float32)
         out = x1 * tl.sigmoid(x1) * x2
 
-        o_offsets = row_idx.to(tl.int64) * HALF_COLS + col_off
+        o_offsets = row_idx_i64 * HALF_COLS + col_off
         if SCALE:
             row_max = tl.max(tl.abs(out), axis=0)
             scale = row_max / DTYPE_MAX
@@ -116,8 +117,9 @@ def _swiglu_quant_2pass_kernel(
 
     blk_arange = tl.arange(0, COL_BLOCK_SIZE)
     for row_idx in range(row_begin, row_end):
-        row_base = row_idx.to(tl.int64) * TOTAL_COLS
-        out_base = row_idx.to(tl.int64) * HALF_COLS
+        row_idx_i64 = tl.cast(row_idx, tl.int64)
+        row_base = row_idx_i64 * TOTAL_COLS
+        out_base = row_idx_i64 * HALF_COLS
         if SCALE:
             row_max = 0.0
             for col_start in range(0, HALF_COLS, COL_BLOCK_SIZE):
