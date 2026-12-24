@@ -38,10 +38,12 @@ from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackend,
+    AscendMXFP8CacheSpec,
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
     mxfp_paged_cache_views,
 )
+from vllm_ascend.attention.attention_int8_gqa import AscendQFAInt8CacheSpec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -3437,7 +3439,9 @@ def _packed_c8_layout(head_size_v: int = 64):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
-    return attn_utils.bridge_attention_layout(KVCacheLayerConfig(FullAttentionManager.config(), spec))
+    return attn_utils.bridge_attention_layout(
+        KVCacheLayerConfig(FullAttentionManager.config(), spec), AscendMXFP8CacheSpec
+    )
 
 
 def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec, backend=AscendAttentionBackend) -> dict:
@@ -3457,6 +3461,7 @@ def test_get_kv_cache_spec_uses_c8_mxfp_backend(monkeypatch, head_size_v):
     )["attn"]
 
     assert spec.dtype == torch.float8_e4m3fn
+    assert isinstance(spec, AscendMXFP8CacheSpec)
     # Scales are budgeted through state_content_bytes: K + V + E8M0 groups.
     assert spec.state_content_bytes == 64 + head_size_v + (64 + head_size_v) // 32
     assert spec.page_size_bytes == 2 * 512 * spec.state_content_bytes
@@ -3472,6 +3477,7 @@ def test_get_kv_cache_spec_budgets_qfa_int8_descale(monkeypatch, block_size):
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
     assert spec.dtype == torch.int8
+    assert isinstance(spec, AscendQFAInt8CacheSpec)
     assert spec.state_content_bytes == 2 * original.head_size + 4
     assert spec.page_size_bytes == original.num_kv_heads * block_size * spec.state_content_bytes
 
@@ -3500,6 +3506,7 @@ def test_qfa_int8_only_packs_plain_full_attention(monkeypatch):
     with set_current_vllm_config(config):
         assert AscendAttentionBackend.customize_spec(spec) == spec
     planned = attn_utils.get_kv_cache_layer_configs(config)
+    assert isinstance(planned["full"].spec, AscendQFAInt8CacheSpec)
     assert planned["full"].spec.state_content_bytes == 2 * spec.head_size + 4
     assert isinstance(planned["sliding"].spec, SlidingWindowSpec)
     assert planned["sliding"].spec.state_content_bytes is None
@@ -3538,6 +3545,8 @@ def test_qfa_int8_preserves_dense_draft_cache(monkeypatch, model_type, layout, d
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     with set_current_vllm_config(config):
         planned = attn_utils.get_kv_cache_layer_configs(config)
+        assert isinstance(planned["target"].spec, AscendQFAInt8CacheSpec)
+        assert type(planned["draft"].spec) is FullAttentionSpec
         assert planned["draft"].spec.dtype == draft_dtype
         assert planned["draft"].spec.state_content_bytes is None
         assert planned["draft"].spec.page_size_bytes == draft.page_size_bytes
@@ -3607,6 +3616,7 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
         original = replace(original, dtype=torch.int8)
     spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
 
+    assert type(spec) is FullAttentionSpec
     assert spec.dtype == original.dtype
     assert spec.state_content_bytes is None
     with set_current_vllm_config(config):
@@ -3699,12 +3709,31 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
         assert [view.stride(0) * view.element_size() for view in gqa] == [132128] * 3
     elif cache_dtype == "mxfp8":
         raw = torch.empty(num_blocks * page_bytes, dtype=torch.int8)
-        expected = mxfp_cache_views_for_spec(raw, gqa_spec, kernel_size)
-        # Independent of the legacy binder: K, K_scale, V, V_scale in each PA_NZ packet.
-        assert [view.dtype for view in gqa] == [torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8]
-        assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 262144, 270336, 401408]
-        assert [view.stride(0) * view.element_size() for view in gqa] == [405632] * 4
-        for view, reference in zip(gqa, expected, strict=True):
+        if cache_dtype == "int8":
+            expected = qfa_int8_paged_cache_views(
+                raw, num_blocks * ratio, 2, 256, kernel_size, page_stride_bytes=page_bytes // ratio
+            )
+            key, descale, value = gqa
+            assert key.shape == value.shape == (num_blocks * ratio, 2, 8, kernel_size, 32)
+            assert descale.shape == (num_blocks * ratio, 2, kernel_size, 1)
+            # Check raw byte addresses independently of the legacy binder.
+            assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 65536, 66560]
+            assert [view.stride(0) * view.element_size() for view in gqa] == [132128] * 3
+        else:
+            expected = mxfp_cache_views_for_spec(raw, gqa_spec, kernel_size)
+            # Independent of the legacy binder: K, K_scale, V, V_scale in each PA_NZ packet.
+            assert [view.dtype for view in gqa] == [torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8]
+            assert [view.storage_offset() * view.element_size() - offset for view in gqa] == [0, 262144, 270336, 401408]
+            assert [view.stride(0) * view.element_size() for view in gqa] == [405632] * 4
+        # Independent storage and Core-backed pages must use the same packet offsets.
+        separate = gqa_spec.split(raw, kernel_size)
+        for view, part, reference in zip(gqa, separate, expected, strict=True):
+            assert (part.shape, part.dtype, part.stride(), part.data_ptr()) == (
+                reference.shape,
+                reference.dtype,
+                reference.stride(),
+                reference.data_ptr(),
+            )
             assert (view.shape, view.dtype, view.stride()) == (reference.shape, reference.dtype, reference.stride())
             assert (view.storage_offset() - reference.storage_offset()) * view.element_size() == offset
     else:

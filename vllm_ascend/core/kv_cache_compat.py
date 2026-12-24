@@ -338,7 +338,9 @@ def _legacy_group_spec(group: kvi.KVCacheGroup, spec: kvi.KVCacheSpec) -> kvi.KV
     )
 
 
-def bridge_attention_layout(config: kvi.KVCacheLayerConfig) -> kvi.KVCacheSpec:
+def bridge_attention_layout(
+    config: kvi.KVCacheLayerConfig, full_spec_cls: type[FullAttentionSpec] = FullAttentionSpec
+) -> kvi.KVCacheSpec:
     """Retain the layout tags read by Ascend's pre-#61452 cache consumers."""
     from vllm.v1.core.single_type_kv_cache_manager import (
         CircularBufferManager,
@@ -352,7 +354,7 @@ def bridge_attention_layout(config: kvi.KVCacheLayerConfig) -> kvi.KVCacheSpec:
     params = config.manager_config.params
     layout = {field.name: getattr(spec, field.name) for field in fields(kvi.AttentionSpec) if field.init}
     if config.manager_cls is FullAttentionManager:
-        return FullAttentionSpec(**layout, is_draft=config.is_draft)
+        return full_spec_cls(**layout, is_draft=config.is_draft)
     if isinstance(params, SlidingWindowManager.Params):
         return SlidingWindowSpec(
             **layout,

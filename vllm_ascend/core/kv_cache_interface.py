@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
+import math
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -390,6 +391,52 @@ class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
     """Compressed indexer history with the same DCP token owners as MLA."""
 
 
+def create_cache_component_views(
+    raw_tensor: torch.Tensor,
+    cache_shapes: Sequence[tuple[int, ...]],
+    cache_dtypes: Sequence[torch.dtype],
+    block_stride: int,
+) -> tuple[torch.Tensor, ...]:
+    """Create dense page-internal components with a fixed physical page stride.
+
+    Components can have different ranks and dtypes. Keep the layer slice's
+    storage offset and the physical byte pitch, including any padding.
+    """
+    blocks = cache_shapes[0][0]
+    widths = []
+    offset = raw_tensor.storage_offset() * raw_tensor.element_size()
+    for shape, dtype in zip(cache_shapes, cache_dtypes, strict=True):
+        itemsize = get_dtype_size(dtype)
+        if shape[0] != blocks:
+            raise ValueError("Cache components must have the same block count.")
+        if offset % itemsize or block_stride % itemsize:
+            raise ValueError(f"Cache component placement is not aligned to {dtype}.")
+        widths.append(math.prod(shape[1:]) * itemsize)
+        offset += widths[-1]
+    size = sum(widths)
+    if size > block_stride:
+        raise ValueError("Cache components do not fit in a physical slot.")
+    if (blocks - 1) * block_stride + size > raw_tensor.nbytes:
+        raise ValueError("Cache view exceeds the backing allocation")
+    # Each kernel slot contains dense byte ranges in backend order. Keep
+    # the physical pitch, including padding, outside the component payloads.
+    slots = raw_tensor.view(torch.int8).as_strided((blocks, 1, 1, size), (block_stride, size, size, 1))
+    if hasattr(kvi, "MultiComponentSpec"):
+        spec = kvi.MultiComponentSpec(
+            block_size=1,
+            component_specs=tuple(
+                (str(i), kvi.ComponentSpec(block_size=1, state_content_bytes=width)) for i, width in enumerate(widths)
+            ),
+        )
+        parts = spec.split(slots).values()
+    else:  # v0.35 has no MultiComponentSpec.
+        parts = slots.split(widths, dim=-1)
+    return tuple(
+        part[:, 0, 0].view(dtype).view(shape)
+        for part, shape, dtype in zip(parts, cache_shapes, cache_dtypes, strict=True)
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
     """Attention with multiple components in each kernel cache page."""
@@ -398,9 +445,27 @@ class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
         self, num_blocks: int, kernel_block_size: int
     ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
         """Expand one packed kernel slot to the layer's physical components."""
+        if kernel_block_size <= 0 or self.block_size % kernel_block_size:
+            raise ValueError("Kernel block size must divide the manager block size.")
         blocks = num_blocks * (self.block_size // kernel_block_size)
         shapes, dtypes = self.get_packed_cache_layout(kernel_block_size)
         return tuple((blocks, *shape) for shape in shapes), dtypes
+
+    def split(
+        self, raw: torch.Tensor, kernel_block_size: int, page_stride: int | None = None
+    ) -> tuple[torch.Tensor, ...]:
+        """View packed kernel slots in a layer slice, including manager-page padding."""
+        pitch = self.page_size_bytes if page_stride is None else page_stride
+        if pitch < self.page_size_bytes or raw.nbytes < self.page_size_bytes:
+            raise ValueError("Packed cache slice is smaller than a page.")
+        blocks, remainder = divmod(raw.nbytes - self.page_size_bytes, pitch)
+        if remainder:
+            raise ValueError("Packed cache allocation must contain whole pages.")
+        shapes, dtypes = self.get_runtime_shapes_and_dtypes(blocks + 1, kernel_block_size)
+        ratio = self.block_size // kernel_block_size
+        if ratio > 1 and (pitch != self.page_size_bytes or pitch % ratio):
+            raise ValueError("Splitting manager pages requires adjacent physical kernel slots.")
+        return create_cache_component_views(raw, shapes, dtypes, pitch // ratio)
 
     @abstractmethod
     def get_packed_cache_layout(

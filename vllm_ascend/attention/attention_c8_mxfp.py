@@ -26,7 +26,7 @@ shared by the backend and the model runner.
 """
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -52,6 +52,7 @@ from vllm_ascend.attention.utils import (
     notify_kv_cache_written,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.core.kv_cache_interface import AscendPackedAttentionSpec
 from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connector
 
 if TYPE_CHECKING:
@@ -221,6 +222,17 @@ def mxfp_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     if result.page_size_padded is not None and result.page_size_padded < result.unpadded_page_size_bytes:
         raise ValueError("MXFP padded page is smaller than its K/V and scale payload.")
     return result
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendMXFP8CacheSpec(AscendPackedAttentionSpec):
+    """PA_NZ components in kernel packet order."""
+
+    def get_packed_cache_layout(self, kernel_block_size: int):
+        shapes, dtypes = mxfp_packet_shapes_and_dtypes(
+            1, self.num_kv_heads, self.head_size, self.head_size_v, kernel_block_size
+        )
+        return tuple(shape[1:] for shape in shapes), dtypes
 
 
 def mxfp_paged_cache_views(
