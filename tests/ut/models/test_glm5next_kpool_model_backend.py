@@ -327,26 +327,12 @@ def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_quer
 )
 def test_fused_keypool_is_eligible(monkeypatch, device, batch, query, padding, cache_dtype, safe_ring, expected):
     monkeypatch.setattr(keypool_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
-    pool_size, head_dim, weight = 4, 2, torch.zeros(4, 4, dtype=torch.bfloat16)
-    norm = nn.LayerNorm(head_dim, dtype=torch.float32)
-    fallback = keypool_module.CANNKeyPoolOp(
-        head_dim=head_dim,
+    pool_size, head_dim = 4, 2
+    op = SimpleNamespace(
         pool_size=pool_size,
-        wk_weights_proj=SimpleNamespace(weight=weight),
-        compress_gate=weight[:head_dim],
-        compress_ape=torch.zeros(pool_size, head_dim),
-        k_norm=norm,
+        _key_gate_weight=torch.zeros(2 * head_dim, 2, dtype=torch.bfloat16),
+        k_norm=SimpleNamespace(weight=torch.ones(head_dim), bias=torch.zeros(head_dim)),
     )
-    op = keypool_module.TritonFusedKeyPoolOp(
-        head_dim=head_dim,
-        pool_size=pool_size,
-        wk_weights_proj=SimpleNamespace(weight=weight),
-        compress_gate=weight[:head_dim],
-        compress_ape=fallback.compress_ape,
-        k_norm=norm,
-        fallback=fallback,
-    )
-    op.process_weights_after_loading()
     capacity = pool_size + query - 1 if safe_ring else pool_size
     tail_metadata = SimpleNamespace(
         decode_query_bound=query if safe_ring else 0,
@@ -354,7 +340,8 @@ def test_fused_keypool_is_eligible(monkeypatch, device, batch, query, padding, c
     )
     hidden = torch.zeros(batch * query + padding, 4, dtype=torch.bfloat16)
     assert (
-        op.is_eligible(
+        keypool_module.TritonFusedKeyPoolOp.is_eligible(
+            op,
             hidden,
             torch.empty(1, 1, 1, head_dim, dtype=cache_dtype),
             torch.empty(1, capacity, 2 * head_dim),
@@ -366,20 +353,16 @@ def test_fused_keypool_is_eligible(monkeypatch, device, batch, query, padding, c
 
 
 @pytest.mark.parametrize("eligible", [True, False], ids=["fused", "cann"])
-def test_keypool_op_dispatches_fused_or_cann(monkeypatch, eligible):
+def test_keypool_op_dispatches_fused_or_cann(eligible):
     fallback, fused = MagicMock(), MagicMock()
-    op = keypool_module.TritonFusedKeyPoolOp(
-        head_dim=4,
-        pool_size=4,
-        wk_weights_proj=SimpleNamespace(weight=torch.zeros(8, 2, dtype=torch.bfloat16)),
-        compress_gate=torch.zeros(4, 2, dtype=torch.bfloat16),
-        compress_ape=torch.zeros(4, 4),
+    op = SimpleNamespace(
+        is_eligible=lambda *args: eligible,
+        _fallback=fallback,
+        _key_gate_weight=torch.ones(8, 2, dtype=torch.bfloat16),
+        _fused_keypool_and_write_caches=fused,
         k_norm=nn.LayerNorm(4),
-        fallback=fallback,
+        compress_ape=torch.zeros(4, 4),
     )
-    op._key_gate_weight = torch.ones(8, 2, dtype=torch.bfloat16)
-    op._fused_keypool_and_write_caches = fused
-    monkeypatch.setattr(op, "is_eligible", lambda *args: eligible)
     args = (
         torch.zeros(1, 2, dtype=torch.bfloat16),
         torch.zeros(1, 1, 1, 4),
@@ -389,7 +372,7 @@ def test_keypool_op_dispatches_fused_or_cann(monkeypatch, eligible):
         SimpleNamespace(),
         SimpleNamespace(decode_query_bound=4),
     )
-    op.update_caches(*args)
+    keypool_module.TritonFusedKeyPoolOp.update_caches(op, *args)
     if eligible:
         fused.assert_called_once()
         fallback.update_caches.assert_not_called()
