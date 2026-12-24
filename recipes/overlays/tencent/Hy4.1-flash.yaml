@@ -28,7 +28,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Hy4.1-flash-w4a8c8-mxfp
     precision: int4
-    label: W4A8 colocated / W4A4 + W4A8 PD (Ascend 950DT)
+    label: W4A8 / P:W4A4 D:W4A8 (Ascend)
     vram_minimum_gb: 345
     description: >-
       Use a prepared W4A8 checkpoint for colocated serving. For PD deployment,
@@ -81,7 +81,7 @@ variants:
 
 presets:
   ascend_950dt_w4a8_colocated:
-    label: 950DT W4A8 colocated (DP8 + EP)
+    label: A5 W4A8 colocated (DP8 + EP)
     hardware: ascend_950dt
     strategy: single_node_dep
     variants: [ascend_w4a4_w4a8_950dt]
@@ -120,7 +120,7 @@ presets:
       eight-NPU host. Check cache capacity before sending requests at the
       configured context limit. KV Offload defaults to Off.
   ascend_950dt_p4d8:
-    label: 950DT P4D8 (DP4 + DP8)
+    label: A5 PD (DP4 + DP8)
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_w4a4_w4a8_950dt]
@@ -214,7 +214,7 @@ presets:
       request routing. Keep KV Offload set to Off for direct PD transfer.
 
   ascend_950dt_p4d8_memcache:
-    label: 950DT P4D8 with MemCache (32 GiB DRAM)
+    label: A5 PD with MemCache
     hardware: ascend_950dt
     strategy: pd_cluster
     variants: [ascend_w4a4_w4a8_950dt]
