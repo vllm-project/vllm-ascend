@@ -576,9 +576,10 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             # The scheduler rolls this back when speculative tokens are rejected.
             num_current_tokens = request.num_computed_tokens
             target_token_len = self.get_running_target_token_len(request, num_new_tokens)
-            new_token_ids = request.all_token_ids[num_current_tokens:target_token_len]
-            if request_tracker.token_ids is not None and new_token_ids:
-                request_tracker.token_ids.extend(new_token_ids)
+            if request_tracker.token_ids is not None:
+                # Include any prefill tokens skipped by the no-allocation fast path.
+                start = num_current_tokens if is_decoding else len(request_tracker.token_ids)
+                request_tracker.token_ids.extend(request.all_token_ids[start:target_token_len])
             request_tracker.token_len = target_token_len
         else:
             raise ValueError(f"Request {req_id} is not in _unfinished_requests, but it is scheduled to be cached")
@@ -714,7 +715,17 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                     and not self.save_decode_cache
                     and not self.enable_partial_hash_hits
                 ):
-                    continue
+                    # The final prefill chunk can fill an already allocated block.
+                    tracker = self._request_trackers.get(req_id)
+                    if tracker is None:
+                        continue
+                    prefill_end = tracker.prefill_end_tokens or tracker.num_prompt_tokens or 0
+                    computed = cached_reqs.num_computed_tokens[i]
+                    if (
+                        computed >= prefill_end
+                        or computed + scheduler_output.num_scheduled_tokens[req_id] != prefill_end
+                    ):
+                        continue
                 if req_id in self._preempted_req_ids:
                     if not new_block_ids:
                         continue
