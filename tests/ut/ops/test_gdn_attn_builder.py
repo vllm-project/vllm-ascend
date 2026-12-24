@@ -1309,6 +1309,135 @@ def test_spec_width_prompt_chunk_retains_prefill_metadata(
         assert metadata.num_accepted_tokens is None
 
 
+@pytest.mark.parametrize("width", [1, 6])
+def test_aligned_ling_indices_match_recomputed_graph_metadata(width):
+    device = torch.device("cpu")
+    common = create_common_attn_metadata(BatchSpec([640, 641, 0], [width, width, 0]), 640, device)
+    common.is_prefilling = torch.zeros(3, dtype=torch.bool)
+    common.block_table_tensor = torch.arange(30, dtype=torch.int32).view(3, 10)
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=5,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        mamba_cache_mode="align",
+        block_size=640,
+        num_speculative_blocks=5,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        architecture="BailingMoeV3VLForConditionalGeneration",
+        use_v2=True,
+    )
+    kwargs = dict(
+        num_accepted_tokens=torch.tensor([1, 6, 1], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([width - 1, width - 1, -1], dtype=torch.int32),
+        num_actual_reqs=2,
+    )
+    expected = builder.build(0, common, **kwargs)
+    expected_states = expected.spec_state_indices_tensor.clone()
+    expected_accepted = expected.num_accepted_tokens.clone()
+
+    aligned = torch.stack((common.block_table_tensor[0, :6], common.block_table_tensor[1, 1:7]))
+    with patch.object(
+        ascend_gdn_attn_builder, "mamba_get_block_table_tensor", side_effect=AssertionError("duplicate gather")
+    ):
+        actual = builder.build(0, common, aligned_state_indices=aligned, **kwargs)
+    torch.testing.assert_close(actual.spec_state_indices_tensor, expected_states)
+    torch.testing.assert_close(actual.num_accepted_tokens, expected_accepted)
+
+
+@pytest.mark.parametrize("graph_reqs", [2, 4])
+def test_prefilled_uniform_spec_graph_metadata_matches_build(graph_reqs):
+    device = torch.device("cpu")
+    actual_reqs = 2
+    width = 6
+    seq_lens = [640, 641] + [0] * (graph_reqs - actual_reqs)
+    common = create_common_attn_metadata(BatchSpec(seq_lens, [width] * graph_reqs), 640, device)
+    common.num_actual_tokens = actual_reqs * width
+    common.is_prefilling = torch.zeros(graph_reqs, dtype=torch.bool)
+    common.block_table_tensor = torch.arange(10 * graph_reqs, dtype=torch.int32).view(graph_reqs, 10)
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=width - 1,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        mamba_cache_mode="align",
+        block_size=640,
+        num_speculative_blocks=width - 1,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        architecture="BailingMoeV3VLForConditionalGeneration",
+        use_v2=True,
+    )
+    accepted = torch.tensor([1, width] + [0] * (graph_reqs - actual_reqs), dtype=torch.int32)
+    drafts = torch.full((graph_reqs,), width - 1, dtype=torch.int32)
+    expected = builder.build(0, common, accepted, drafts, num_actual_reqs=actual_reqs)
+    expected_spec = expected.spec_decode_metadata
+    expected_buffers = (
+        expected.spec_state_indices_tensor,
+        expected.spec_query_start_loc,
+        expected.num_accepted_tokens,
+        expected.spec_sequence_masks,
+        expected.spec_token_indx,
+        expected_spec.actual_seq_lengths,
+    )
+    expected_values = [tensor.clone() for tensor in expected_buffers]
+
+    assert builder.get_uniform_spec_decode_graph_buffers(0, graph_reqs) is None
+    assert builder.get_uniform_spec_decode_graph_buffers(actual_reqs, actual_reqs - 1) is None
+    assert builder.get_uniform_spec_decode_graph_buffers(actual_reqs, builder.decode_cudagraph_max_bs + 1) is None
+    buffers = builder.get_uniform_spec_decode_graph_buffers(actual_reqs, graph_reqs)
+    assert buffers is not None
+    for buf, expected_buf in zip(buffers, expected_buffers):
+        assert buf.is_contiguous()
+        assert buf.data_ptr() == expected_buf.data_ptr()
+        assert buf.dtype == expected_buf.dtype
+
+    state, query, graph_accepted, mask, token_indices, actual_lengths = buffers
+    state.fill_(NULL_BLOCK_ID)
+    state[0].copy_(common.block_table_tensor[0, :width])
+    state[1].copy_(common.block_table_tensor[1, 1 : width + 1])
+    query.copy_(torch.arange(graph_reqs + 1).clamp_max(actual_reqs) * width)
+    graph_accepted.fill_(1)
+    graph_accepted[:actual_reqs].copy_(accepted[:actual_reqs])
+    mask.copy_(torch.arange(graph_reqs) < actual_reqs)
+    token_indices.copy_(torch.arange(actual_reqs * width))
+    actual_lengths.zero_()
+    actual_lengths[1 : actual_reqs + 1].fill_(width)
+
+    with patch.object(ascend_gdn_attn_builder, "_build_actual_seq_lengths", side_effect=AssertionError("extra work")):
+        actual = builder.build_uniform_spec_decode_graph_metadata(actual_reqs, buffers)
+
+    for field in (
+        "num_prefills",
+        "num_prefill_tokens",
+        "num_decodes",
+        "num_decode_tokens",
+        "num_spec_decodes",
+        "num_spec_decode_tokens",
+        "num_actual_tokens",
+        "non_spec_decode_metadata",
+        "non_spec_prefill_metadata",
+        "pcp_context",
+    ):
+        assert getattr(actual, field) == getattr(expected, field)
+    actual_spec = actual.spec_decode_metadata
+    for actual_buf, expected_value in zip(
+        (
+            actual.spec_state_indices_tensor,
+            actual.spec_query_start_loc,
+            actual.num_accepted_tokens,
+            actual.spec_sequence_masks,
+            actual.spec_token_indx,
+            actual_spec.actual_seq_lengths,
+        ),
+        expected_values,
+    ):
+        torch.testing.assert_close(actual_buf, expected_value)
+    assert actual_spec.spec_causal_conv1d.cache_indices.data_ptr() == state.data_ptr()
+    assert actual_spec.spec_causal_conv1d.query_start_loc.data_ptr() == query.data_ptr()
+    assert actual_spec.spec_causal_conv1d.num_accepted_tokens.data_ptr() == graph_accepted.data_ptr()
+    assert actual.non_spec_token_indx.shape == expected.non_spec_token_indx.shape
+
+
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 def test_full_graph_without_runtime_spec_resets_captured_spec_inputs(builder_cls):
     capture_common_metadata = create_common_attn_metadata(

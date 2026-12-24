@@ -24,6 +24,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBuilder
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import (
     _align_hybrid_attention_page_sizes,
@@ -619,6 +620,90 @@ def test_prepare_attn_propagates_actual_request_count_to_metadata_builder():
 
     assert ast.unparse(keywords["num_reqs"]) == "num_reqs"
     assert ast.unparse(keywords["num_actual_reqs"]) == "input_batch.num_reqs"
+
+
+@patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.prepare_aligned_state_indices")
+def test_aligned_state_indices_use_current_batch_tables_once(launch):
+    groups = (1, 3)
+    tables = tuple(torch.zeros((4, 16), dtype=torch.int32) for _ in range(4))
+    out = torch.arange(2 * 4 * 6, dtype=torch.int32).view(2, 4, 6)
+    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    state._mamba_batch_table_addresses = tuple(tables[group].data_ptr() for group in groups)
+    state._mamba_ctx = SimpleNamespace(
+        aligned_state_indices=out,
+        aligned_index_block_table_ptrs=object(),
+        mamba_group_ids=groups,
+        block_table_stride_req=16,
+        block_size=640,
+    )
+    lengths = torch.tensor([641, 640, 0, 0], dtype=torch.int32)
+    result = state._prepare_aligned_state_indices(lengths, 2, tuple(table[:2] for table in tables))
+    launch.assert_called_once_with(
+        state._mamba_ctx.aligned_index_block_table_ptrs,
+        lengths,
+        out,
+        num_reqs=2,
+        table_row_stride=16,
+        cache_block_size=640,
+    )
+    assert result is not None
+    assert result.keys() == {1, 3}
+    assert result[1].data_ptr() == out[0].data_ptr()
+    assert result[3].data_ptr() == out[1].data_ptr()
+    assert result[3].shape == (2, 6)
+
+    launch.reset_mock()
+    replacements = (*tables[:3], tables[3].clone())
+    assert state._prepare_aligned_state_indices(lengths, 2, replacements) is None
+    launch.assert_not_called()
+
+
+@patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.prepare_uniform_spec_decode")
+def test_uniform_ling_replay_writes_current_groups_in_one_launch(launch):
+    groups = (1, 3)
+    tables = tuple(torch.empty((4, 16), dtype=torch.int32) for _ in range(4))
+    state = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    state._mamba_batch_table_addresses = tuple(tables[i].data_ptr() for i in groups)
+    state._mamba_ctx = SimpleNamespace(
+        aligned_index_block_table_ptrs=torch.tensor(state._mamba_batch_table_addresses),
+        mamba_group_ids=groups,
+        block_table_stride_req=16,
+        block_size=640,
+    )
+    state._ling_gdn_output_addresses = ()
+    state._ling_gdn_output_ptrs = None
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=5)
+    batch = SimpleNamespace(
+        seq_lens=torch.tensor([641, 640], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 6, 12, 18, 24], dtype=torch.int32),
+        num_reqs=2,
+        num_reqs_after_padding=4,
+        num_tokens=12,
+    )
+    builders = [AscendGDNHostMetadataBuilder.__new__(AscendGDNHostMetadataBuilder) for _ in groups]
+    outputs = [tuple(torch.empty(24, dtype=torch.int32) for _ in range(6)) for _ in groups]
+    expected = {i: object() for i in groups}
+    attn_groups = [[], [MagicMock()], [], [MagicMock()]]
+    for i, builder, buffers in zip(groups, builders, outputs, strict=True):
+        attn_groups[i][0].get_metadata_builder.return_value = builder
+        builder.get_uniform_spec_decode_graph_buffers = MagicMock(return_value=buffers)
+        builder.build_uniform_spec_decode_graph_metadata = MagicMock(return_value=expected[i])
+
+    accepted = torch.tensor([1, 6, 1, 1], dtype=torch.int32)
+    assert state._prepare_ling_gdn_replay(batch, accepted, tables, attn_groups) == expected
+    pointer_table = launch.call_args.args[1]
+    assert pointer_table.tolist() == [[buffer.data_ptr() for buffer in buffers] for buffers in outputs]
+    assert launch.call_args.kwargs["num_reqs"] == 2
+    assert launch.call_args.kwargs["graph_num_reqs"] == 4
+    assert launch.call_args.kwargs["num_live_tokens"] == 12
+
+    launch.reset_mock()
+    assert state._prepare_ling_gdn_replay(batch, accepted, tables, attn_groups) == expected
+    assert launch.call_args.args[1] is pointer_table
+    launch.reset_mock()
+    replacements = (*tables[:3], tables[3].clone())
+    assert state._prepare_ling_gdn_replay(batch, accepted, replacements, attn_groups) is None
+    launch.assert_not_called()
 
 
 @patch("vllm_ascend.worker.v2.model_states.mamba_hybrid.build_attn_metadata")
