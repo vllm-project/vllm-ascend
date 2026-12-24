@@ -612,11 +612,11 @@ The evaluation settings and results are listed in Section 7.2. For DeepSWE-mini,
 
 The accuracy results are shown in the table below.
 
-| Dataset | Result (%) |
-| --- | ---: |
-| GPQA-Diamond | 90.91 |
-| MMMU-Pro (Vision Only) | 76.06 |
-| DeepSWE-mini | 72.73 |
+| Dataset | Target Hardware | Result (%) |
+| --- | --- | ---: |
+| GPQA-Diamond | 950DT | 90.91 |
+| MMMU-Pro (Vision Only) | 950DT | 76.06 |
+| DeepSWE-mini | 950DT | 72.73 |
 
 ## 8 Performance Evaluation
 
