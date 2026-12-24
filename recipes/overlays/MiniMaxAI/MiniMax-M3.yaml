@@ -364,7 +364,7 @@ guide_sections:
       dp-local 4, both with the Eagle3 head. TP stays inside a node, DP spans
       them. The builder cannot emit a `dp-local` other than 1, so these stay
       hand-written.
-    - **Prefill/decode disaggregation**: `MooncakeConnectorV1` (and
+    - **Prefill/decode disaggregation**: `MooncakeConnectorV2` (and
       `MultiConnector` with `AscendStoreConnector` for the Mooncake KV cache
       pool) driven by the tutorial's `launch_online_dp.py`. The generator only
       offers the NIXL path and sizes each role as one whole-node TP pool, so the
