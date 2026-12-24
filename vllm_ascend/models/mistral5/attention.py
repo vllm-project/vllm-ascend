@@ -159,8 +159,8 @@ class NanoGDP(MistralGDPAttention):
         windows = inputs.unfold(1, weight.size(1), 1)
         filtered = torch.nn.functional.silu((windows.float() * weight.float()).sum(-1)).to(mixed.dtype)
         q, k, v = self._split_qkv(filtered.flatten(0, 1))
-        updates = _expand_householder_updates(q, k, v, decay, beta)
-        output, snapshots = verify_gdp_window(*updates, state, width)
+        q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
+        output, snapshots = verify_gdp_window(q, k, v, decay, beta, state, width)
         dest = slots.flatten().long()
         offsets = torch.arange(dest.numel() + 1, device=dest.device, dtype=torch.int32)
         write_decode_states(
