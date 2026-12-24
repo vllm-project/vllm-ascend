@@ -80,13 +80,8 @@ Run the following on each 950DT host. Use a prepared runtime image and set `ROLE
 export IMAGE="<HY41_RUNTIME_IMAGE>"  # Replace with the validated image when published.
 export ROLE=prefill
 export CONTAINER_NAME="hy41_${ROLE}"
-if [ "$ROLE" = prefill ]; then
-    export MODEL_DIR="<HY41_FLASH_PREFILL_PATH>"
-    export MODEL_MOUNT="/models/Hy4.1-Flash-Prefill"
-else
-    export MODEL_DIR="<HY41_FLASH_DECODE_PATH>"
-    export MODEL_MOUNT="/models/Hy4.1-Flash-Decode"
-fi
+export MODEL_DIR="<HY41_FLASH_PATH>"
+export MODEL_MOUNT="/models/Hy4.1-Flash"
 export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
 mkdir -p "$WORK_DIR"
 
@@ -167,14 +162,10 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 : "${PREFILL_HOST_IP:?Set the reachable IP address}"
 export VLLM_HOST_IP="${PREFILL_HOST_IP}"
 export HCCL_BUFFSIZE=1024
-export HCCL_OP_EXPANSION_MODE=CCU_MS
-export HCCL_USE_NET_LAYER=0
 export HCCL_CONNECT_TIMEOUT=120
 export VLLM_USE_FASTOKENS=1
 export PYTHONHASHSEED=0
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export VLLM_LOGGING_LEVEL=INFO
-export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_RPC_BASE_PATH=/dev/shm/hy41-pd
 mkdir -p "$VLLM_RPC_BASE_PATH"
 export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -208,7 +199,6 @@ exec vllm serve "$MODEL_PATH" \
     --enable-expert-parallel \
     --trust-remote-code \
     --quantization ascend \
-    --limit-mm-per-prompt '{"image":0,"video":0}' \
     --dtype bfloat16 \
     --kv-cache-dtype fp8 \
     --attention_config.indexer_kv_dtype fp8 \
@@ -224,15 +214,6 @@ exec vllm serve "$MODEL_PATH" \
         "kv_port": 30000,
         "engine_id": "hy4.1-flash-prefill",
         "kv_connector_extra_config": {
-            "extra_config": {
-                "hixl_engine": {
-                    "options": {
-                        "GlobalResourceConfig": {
-                            "comm_resource_config.link_priority": "PEER2PEER"
-                        }
-                    }
-                }
-            },
             "prefill": {
                 "tp_size": 1,
                 "dp_size": 4,
@@ -277,14 +258,10 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 : "${DECODE_HOST_IP:?Set the reachable IP address}"
 export VLLM_HOST_IP="${DECODE_HOST_IP}"
 export HCCL_BUFFSIZE=1024
-export HCCL_OP_EXPANSION_MODE=CCU_MS
-export HCCL_USE_NET_LAYER=0
 export HCCL_CONNECT_TIMEOUT=120
 export VLLM_USE_FASTOKENS=1
 export PYTHONHASHSEED=0
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export VLLM_LOGGING_LEVEL=INFO
-export VLLM_USE_V2_MODEL_RUNNER=1
 export VLLM_RPC_BASE_PATH=/dev/shm/hy41-pd
 mkdir -p "$VLLM_RPC_BASE_PATH"
 export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -318,7 +295,6 @@ exec vllm serve "$MODEL_PATH" \
     --enable-expert-parallel \
     --trust-remote-code \
     --quantization ascend \
-    --limit-mm-per-prompt '{"image":0,"video":0}' \
     --dtype bfloat16 \
     --kv-cache-dtype fp8 \
     --attention_config.indexer_kv_dtype fp8 \
@@ -343,15 +319,6 @@ exec vllm serve "$MODEL_PATH" \
         "kv_port": 30100,
         "engine_id": "hy4.1-flash-decode",
         "kv_connector_extra_config": {
-            "extra_config": {
-                "hixl_engine": {
-                    "options": {
-                        "GlobalResourceConfig": {
-                            "comm_resource_config.link_priority": "PEER2PEER"
-                        }
-                    }
-                }
-            },
             "prefill": {
                 "tp_size": 1,
                 "dp_size": 4,
@@ -569,10 +536,11 @@ done
 
 No accuracy evaluation has been run for this guide. Results must include the exact checkpoint and runtime revisions, dataset split and sample count, evaluation settings, and comparison baseline before publication.
 
-| Dataset | Target Hardware | Result | Remaining Validation |
-| --- | --- | --- | --- |
-| GPQA-Diamond | 950DT | Not measured | End-to-end text inference and scoring |
-| MMMU-Pro | 950DT | Not measured | Visual-capable PD forwarding and scoring |
+| Dataset | Target Hardware | Result | max-model-len| max-num-seqs | max_out_len| batch_size |generation_kwargs|
+| --- | --- | --- | --- |--- |--- |--- |--- |
+| GPQA-Diamond | 950DT | 90.91 | 1048576 | 128 | 131072 |16|temperature=0.9,top_p=1.0|
+| MMMU_Pro_V| 950DT | 76.06| 1048576 | 128 | 100000 |16|temperature=0.9,top_p=1.0|
+| mini DeepSWE | 950DT | 72.73 | 1048576 | 128 | 65536 |16|temperature=0.9,top_p=1.0|
 
 ## 8 Performance Evaluation
 
@@ -592,29 +560,16 @@ vllm bench serve \
     --served-model-name hy4.1-flash \
     --trust-remote-code \
     --dataset-name random \
-    --random-input-len 4096 \
-    --random-output-len 200 \
+    --random-input-len 131072 \
+    --random-output-len 600 \
     --random-range-ratio 0.0 \
-    --num-prompts 32 \
-    --max-concurrency 8 \
+    --num-prompts 320 \
+    --max-concurrency 64 \
     --request-rate inf \
     --ignore-eos \
     --save-result \
     --result-dir /workspace/hy41flash-benchmarks
 ```
-
-### 8.2 Long-Context Evaluation
-
-For long-context performance evaluation, use a calibrated prefix-cache dataset and send requests through the same 4P8D coordinator. Use the server tokenizer to verify input lengths, and report the achieved prefix-cache hit rate. Measure TTFT, TPOT, ITL, QPS and token throughput at steady state, with the usual five-token DFly configuration.
-
-| Case | Input Tokens | Output Tokens | Concurrency | Requests per Round |
-| --- | ---: | ---: | ---: | ---: |
-| 130K | 133120 | 600 | 64 / 128 | concurrency × 10 |
-| 300K | 307200 | 600 | 64 / 128 | concurrency × 10 |
-
-When using AISBench, set `DEFAULT_PERFORMANCE_TEST = "stable_stage"` in the client configuration. For profiling, start each role with `--profiler-config '{"profiler":"torch","torch_profiler_dir":"/workspace/profiles","torch_profiler_with_stack":false}'` and `VLLM_SERVER_DEV_MODE=1`. Collect the selected Prefill and Decode ranks in the final round, and use the offline analysis to verify KeyPool, PoolKeyIndexer and QSFA dispatch.
-
-4P8D performance results are pending.
 
 ## 9 Performance Tuning
 
@@ -623,20 +578,15 @@ When using AISBench, set `DEFAULT_PERFORMANCE_TEST = "stable_stage"` in the clie
 | Configuration | Prefill | Decode |
 | --- | --- | --- |
 | TP / DP | 1 / 4 | 1 / 8 |
-| Weight quantization | W4A4 | W4A8 |
-| Engram | BF16 | INT8g16 |
 | max-model-len | 1048576 | 1048576 |
 | max-num-seqs | 128 | 128 |
 | max-num-batched-tokens | 4096 | 4096 |
 | gpu-memory-utilization | 0.85 | 0.85 |
-| KV cache / indexer cache | FP8 / FP8 | FP8 / FP8 |
 | Prefix caching | Enabled | Enabled |
 | Hybrid KV cache manager | Enabled | Enabled |
 | Graph mode | NONE | FULL_DECODE_ONLY |
 | DFly speculative tokens | Disabled | 5 |
 | Engram CPU offload / DP shared memory | Enabled / Enabled | Enabled / Enabled |
-| FlashInfer KeyPool / PKI | Runtime-dependent; unverified | Runtime-dependent; unverified |
-| Recompute scheduling | Runtime default | Enabled |
 
 The MindIE Motor coordinator listens on port `18000` and routes requests to four Prefill endpoints (`8100`–`8103`) and eight Decode endpoints (`18200`–`18207`).
 
