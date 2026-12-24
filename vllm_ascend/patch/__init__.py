@@ -378,7 +378,7 @@
 # ========#
 # Entries are listed in alphabetical order by file name.
 #
-# ** File: worker/patch_deepseek_mtp.py**
+# ** 1. File: worker/patch_deepseek_mtp.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Target: vllm.model_executor.models.deepseek_mtp.fused_moe_make_expert_params_mapping
 #   Why: The inherited MTP checkpoint loader omits the draft's redundant expert count.
@@ -479,7 +479,7 @@
 #       Remove this patch once upstream exposes process-group reuse and teardown
 #       hooks.
 #
-# ** 6. File: worker/patch_fused_moe.py**
+# ** 4. File: worker/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
 #    Why:
@@ -496,7 +496,7 @@
 #       Remove this module together with platform/patch_fused_moe.py once upstream
 #       exposes a backend dispatch / plugin hook for selecting the MoE runner.
 #
-# ** 7. File: worker/patch_idex_310.py**
+# ** 5. File: worker/patch_idex_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Model and attention-backend level patches are listed below.
 #   1. `vllm.model_executor.layers.fla.ops.index.prepare_chunk_indices`
@@ -531,7 +531,7 @@
 #       chunk metadata, spec-decode input layout, backend selection, and
 #       vision rot_pos_emb that does not race on 310P RC.
 #
-# ** 9. File: worker/patch_mamba_utils.py**
+# ** 6. File: worker/patch_mamba_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Both overrides below are read by the V2 Mamba-Hybrid state at call time:
 #   `_TEMPORAL_TILES` by the preprocess/precopy kernels (the precopy kernel
@@ -563,7 +563,7 @@
 #      Route NPU inputs to the Ascend gather using the context's table pointers
 #      and output. Remove when the upstream method and kernel support NPU.
 #
-# ** 12. File: worker/patch_ascend_ops.py**
+# ** 7. File: worker/patch_ascend_ops.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_update`,
 #      `vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_fn`
@@ -600,7 +600,7 @@
 #    Future Plan:
 #       Remove this patch once the torch mHC kernels honour norm_weight/norm_eps.
 #
-# ** 14. File: worker/patch_qwen3_5.py**
+# ** 8. File: worker/patch_qwen3_5.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_core`
 #    Why:
@@ -644,7 +644,7 @@
 #       grows a dense sequence-parallelism config; until then the patch is
 #       gated on the FlashComm switch and the `qwen3_5_text` model type.
 #
-# ** 15. File: worker/patch_qwen3_dflash.py**
+# ** 9. File: worker/patch_qwen3_dflash.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3Model.precompute_and_store_context_kv`
 #   2. `vllm.model_executor.models.lilicorr.DFlash2Qwen3DecoderLayer`
@@ -675,7 +675,7 @@
 #       Remove the LiLiCorr binding when upstream exposes a platform decoder factory.
 #       Remove the mask file wrapper when vLLM handles ModelScope's absence error.
 #
-# ** 16. File: worker/patch_spec_decode_310.py**
+# ** 10. File: worker/patch_spec_decode_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   MRv2-only (310P): CPU spec-decode helpers + draft MTP routing. Every target
 #   lives under `vllm.v1.worker.gpu.spec_decode.*` / `vllm_ascend.worker.v2.*`.
@@ -715,7 +715,7 @@
 #    Future Plan:
 #       Remove the override when the shared MTP implementation supports 310P.
 #
-# ** 18. File: worker/patch_bind_kv_cache.py**
+# ** 11. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
 #   `worker/patch_attn_utils.py` installs it onto
@@ -725,7 +725,7 @@
 #   Other layers use a registered `kv_cache_adapter` or receive the views
 #   by direct assignment.
 #
-# ** 17. File: worker/patch_qwen3vl.py**
+# ** 12. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_vl.Qwen3VLForConditionalGeneration._get_deepstack_input_embeds`
 #   2. `vllm.model_executor.models.qwen3_vl_moe.Qwen3MoeLLMForCausalLM.start_layer`,
@@ -750,7 +750,7 @@
 #    Future Plan:
 #       Remove this patch when vllm-ascend supports pattern matching for this fused kernel.
 #
-# ** 20. File: worker/patch_step3p5.py**
+# ** 13. File: worker/patch_step3p5.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.step3p5.Step3p5Attention.forward`
 #    Why:
@@ -777,7 +777,7 @@
 #    Future Plan:
 #       Remove this patch once upstream SP completes refactor.
 #
-# ** 22. File: worker/patch_attn_utils.py**
+# ** 14. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs`
 #    Why:
@@ -854,7 +854,7 @@
 #    Future Plan:
 #       Remove when 310P target and draft paths supply manager block IDs.
 #
-# ** 23. File: worker/patch_block_table.py**
+# ** 15. File: worker/patch_block_table.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.block_table.BlockTables`
 #    Why:
@@ -867,7 +867,7 @@
 #       remove this patch when vLLM-ascend's BlockTables can initialize
 #       slot mapping as torch.int64 dtype.
 #
-# ** 24. File: worker/patch_dflash_speculator.py**
+# ** 16. File: worker/patch_dflash_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashCudaGraphManager`
 #    Why:
@@ -904,7 +904,7 @@
 #       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
 #       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
 #
-# ** 25. File: worker/patch_eagle_speculator.py**
+# ** 17. File: worker/patch_eagle_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.SpeculatorCudaGraphManager`
 #   2. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.SpeculatorCudaGraphManager`
@@ -921,7 +921,7 @@
 #       Remove this patch once upstream exposes a backend-dispatchable spec-decode
 #       graph manager abstraction.
 #
-# ** 26. File: worker/patch_input_batch.py**
+# ** 18. File: worker/patch_input_batch.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.input_batch.InputBatch`
 #    Why:
@@ -932,7 +932,7 @@
 #    Future Plan:
 #       remove this patch when vLLM-ascend's make_dummy behavior aligns with vLLM.
 #
-# ** 27. File: worker/patch_model_state.py**
+# ** 19. File: worker/patch_model_state.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.model_states.default.init_model_state`
 #    Why:
@@ -954,7 +954,7 @@
 #    Future Plan:
 #       Remove the wrapper once the paired vLLM includes the upstream guard.
 #
-# ** 29. File: worker/patch_uva.py**
+# ** 20. File: worker/patch_uva.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.buffer_utils.UvaBuffer`
 #    Why:
@@ -982,7 +982,7 @@
 #       Remove this override when upstream uses platform-specific device views
 #       and supports an explicit copy if mapping fails.
 #
-# ** 30. File: worker/patch_dspark.py**
+# ** 21. File: worker/patch_dspark.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.dspark.utils.load_dspark_model`,
 #      `vllm.v1.worker.gpu.spec_decode.dspark.speculator.load_dspark_model`
@@ -1012,7 +1012,7 @@
 #       Remove the draft scope when upstream exposes draft construction context
 #       to the platform validation hook.
 #
-# ** 32. File: worker/patch_model_runner.py**
+# ** 22. File: worker/patch_model_runner.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.model_runner.GPUModelRunner.initialize_kv_cache`
 #    Why:
@@ -1062,7 +1062,7 @@
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
 #
-# ** 34. File: worker/patch_worker_profiler.py **
+# ** 23. File: worker/patch_worker_profiler.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.profiler.wrapper.validate_worker_profiler_config`
 #      `vllm.v1.worker.gpu_worker.validate_worker_profiler_config`
@@ -1079,7 +1079,7 @@
 #       Once #65565 is included in all supported vLLM versions, remove this
 #       patch and implement the NPUWorker profiler-validation hook instead.
 #
-# ** 35. File: platform/patch_parallel_config.py**
+# ** File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.ParallelConfig._validate_parallel_config`
 #    Why:
@@ -1120,7 +1120,7 @@
 # Related PR: vllm-project/vllm#60050.
 # Future Plan: remove this initialization hook when a shared backend extension supports it.
 
-# ** 36. File: worker/patch_staged_writes.py**
+# ** 24. File: worker/patch_staged_writes.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.block_table.BlockTables.__init__`,
 #      `vllm.v1.worker.gpu.block_table.BlockTables.append_block_ids`
@@ -1141,7 +1141,7 @@
 #      Remove when upstream adds dirty tracking to UvaBackedTensor flushes.
 #
 
-# ** 37. File: worker/patch_external_weight_filter.py**
+# ** 25. File: worker/patch_external_weight_filter.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.model_loader.default_loader.DefaultModelLoader.get_all_weights`
 #    Why:
@@ -1189,7 +1189,7 @@
 #       Remove the override when upstream Kimi respects platform support
 #       for quantization, attention and cache defaults.
 #
-# ** File: worker/patch_dummy_weight.py **
+# ** 26. File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Targets:
 #       `vllm.model_executor.model_loader.weight_utils.initialize_single_dummy_weight`
