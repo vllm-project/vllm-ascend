@@ -633,8 +633,14 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 and not getattr(
                     getattr(self.vllm_config, "speculative_config", None), "enable_adaptive_verification", False
                 )
-                and self.mamba_prefix_caching
-                and get_mamba_cache_mode(self.vllm_config.cache_config) == "align"
+                and (
+                    (self.mamba_prefix_caching and get_mamba_cache_mode(self.vllm_config.cache_config) == "align")
+                    or (
+                        not self.mamba_prefix_caching
+                        and get_mamba_cache_mode(self.vllm_config.cache_config) == "none"
+                        and self.vllm_config.scheduler_config.max_num_seqs == num_reqs == input_batch.num_reqs == 1
+                    )
+                )
                 and getattr(self, "decoder_replay", None) is None
                 and not getattr(self, "_xlite_graph_enabled", False)
                 and not getattr(model_specific_metadata, "mamba_prefill_checkpoints", None)
@@ -647,12 +653,14 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             # Gather once for this step. A state-copy row and a scheduled
             # request row can have different addresses after reordering.
             prefill_indices = {}
-            if share_prefill and any(parent[1] is None for *_, parent in followers):
+            has_shared_prefill = share_prefill and any(parent[1] is None for *_, parent in followers)
+            if has_shared_prefill and self.mamba_prefix_caching:
                 if index_views is None:
                     ctx = self._ensure_align_ctx(kv_cache_config, mamba_group_ids, block_tables)
                     indices = ctx.compute_aligned_state_indices(input_batch.seq_lens, num_reqs)
                     index_views = self._get_aligned_state_index_views(indices)
                 prefill_indices = dict(zip(mamba_group_ids, index_views, strict=True))
+            if has_shared_prefill:
                 logger.info_once("Reusing KDA prefill metadata for %d followers", len(followers))
 
             def bind_gdn_followers(metadata: dict[str, Any]) -> None:
@@ -662,7 +670,10 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                     table = group.map_to_kernel_block_table(block_tables[group_id])
                     if updater is None:
                         updated = builder.update_block_table(
-                            metadata[first_layer], table, aligned_state_indices=prefill_indices[group_id]
+                            metadata[first_layer],
+                            table,
+                            # Without prefix caching the current state is already at slot zero.
+                            aligned_state_indices=prefill_indices[group_id] if self.mamba_prefix_caching else None,
                         )
                     else:
                         updated = builder.update_block_table(

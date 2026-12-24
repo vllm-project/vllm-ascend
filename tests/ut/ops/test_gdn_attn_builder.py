@@ -3063,15 +3063,17 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     assert not builder._can_pad_spec_decode(4, 16)
 
 
-@pytest.mark.parametrize("queries", [[39, 17], [6, 17], [6, 6, 11, 1]])
-def test_pooled_prefill_follower_owns_physical_indices(queries, monkeypatch):
+@pytest.mark.parametrize(
+    "queries, mode", [([39, 17], "align"), ([6, 17], "align"), ([6, 6, 11, 1], "align"), ([39], "none")]
+)
+def test_pooled_prefill_follower_owns_physical_indices(queries, mode, monkeypatch):
     kwargs = dict(
         device=torch.device("cpu"),
         num_heads=32,
         num_speculative_tokens=5,
         num_speculative_blocks=5,
         builder_cls=Glm5NextGDNHostMetadataBuilder,
-        mamba_cache_mode="align",
+        mamba_cache_mode=mode,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
     first, follower, reference = [_make_builder(**kwargs) for _ in range(3)]
@@ -3097,7 +3099,7 @@ def test_pooled_prefill_follower_owns_physical_indices(queries, monkeypatch):
     source = first.build(0, common, **opts)
     table = common.block_table_tensor + 1000
     expected = reference.build(0, common.replace(block_table_tensor=table), **opts)
-    aligned = follower._get_mamba_block_table(table, common.seq_lens, "align")
+    aligned = follower._get_mamba_block_table(table, common.seq_lens, mode) if mode == "align" else None
     rebound = follower.update_block_table(source, table, aligned_state_indices=aligned)
     assert follower._conv_output_buffer is not None
     assert first._conv_output_buffer.data_ptr() != follower._conv_output_buffer.data_ptr()
