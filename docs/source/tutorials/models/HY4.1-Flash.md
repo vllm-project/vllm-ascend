@@ -600,57 +600,17 @@ PY
 
 ## 7 Accuracy Evaluation
 
-### 7.1 Using EvalScope
+### 7.1 Using AISBench
 
-Install EvalScope in the evaluation client environment:
+This guide describes accuracy evaluation on three datasets using AISBench through the service's OpenAI-compatible endpoint (`http://<DECODE_HOST_IP>:18085/v1`, served model ID `hy4-flash`).
 
-```bash
-python -m pip install 'evalscope==1.15.0'
-```
+| Dataset | Evaluation Method |
+| --- | --- |
+| GPQA-Diamond | Run all 198 questions with zero-shot chain-of-thought prompts. Remove reasoning content, extract the final answer choice, and calculate accuracy against the reference answers. |
+| MMMU-Pro (Vision Only) | Use the `MMMU_Pro_V.tsv` vision-only split with a visual-capable service. Score the generated answers against the reference answers. |
+| DeepSWE-mini | Use AISBench agent mode with Harbor and `mini-swe-agent` in Docker. Run all 22 tasks once and report the proportion that pass their task verifiers. |
 
-Prepare the GPQA-Diamond and MMMU-Pro datasets and set their local paths. Use concurrency 16 and genuine DFly sampling. MMMU-Pro requires a visual-capable service as described in Section 6.2. Use the checkpoint's `<think>` and `</think>` reasoning markers to extract the final answer for scoring.
-
-```bash
-export API_URL=http://${DECODE_HOST_IP}:18085/v1
-export GPQA_DATA_PATH=/datasets/gpqa_diamond
-export MMMU_PRO_DATA_PATH=/datasets/mmmu_pro
-export EVAL_DIR=/workspace/hy41flash-evaluation
-
-for dataset in gpqa_diamond mmmu_pro; do
-    if [ "$dataset" = gpqa_diamond ]; then
-        data_path="$GPQA_DATA_PATH"
-    else
-        data_path="$MMMU_PRO_DATA_PATH"
-    fi
-    dataset_args=$(python - "$dataset" "$data_path" <<'PY'
-import json
-import sys
-
-print(json.dumps({sys.argv[1]: {"local_path": sys.argv[2]}}))
-PY
-)
-    evalscope eval \
-        --model hy4-flash \
-        --api-url "$API_URL" \
-        --api-key EMPTY \
-        --eval-type openai_api \
-        --datasets "$dataset" \
-        --dataset-hub modelscope \
-        --dataset-args "$dataset_args" \
-        --eval-batch-size 16 \
-        --generation-config '{
-            "temperature": 0.9,
-            "top_p": 1,
-            "top_k": -1,
-            "seed": 1024,
-            "max_tokens": 131072,
-            "stream": false,
-            "timeout": 1800
-        }' \
-        --work-dir "$EVAL_DIR/$dataset" \
-        --no-timestamp
-done
-```
+The evaluation settings and results are listed in Section 7.2. For DeepSWE-mini, the output token limit applies to each model call; a task may require multiple calls.
 
 ### 7.2 Accuracy Results
 
