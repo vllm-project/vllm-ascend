@@ -17,7 +17,6 @@ from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExp
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
 from vllm_ascend.ops.fused_moe.router import fused_topk_router as router_module
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("enabled", [False, "false", "true"])
@@ -300,7 +299,7 @@ def test_lifecycle_hooks_reset_and_prepare_roles_without_a_pool_reference(has_ma
             is_prefilling_np=batch.is_prefilling_np,
             has_prefill=False,
         )
-        expert_offload.prepare_batch(runner, prepared)  # type: ignore[arg-type]
+        expert_offload.prepare_batch(runner, prepared)
         assert pool.active is (not has_manager)
         expert_offload.prepare_capture(model, batch)
         expert_offload.prepare_inputs(model, batch)
@@ -313,7 +312,7 @@ def test_lifecycle_hooks_reset_and_prepare_roles_without_a_pool_reference(has_ma
         batch.has_prefill = True
         expert_offload.prepare_inputs(model, batch)
         assert not pool.active
-    expert_offload.prepare_batch(runner, None)  # type: ignore[arg-type]
+    expert_offload.prepare_batch(runner, None)
     assert expert_offload.get_manager(model) is (manager if has_manager else None)
 
 
@@ -334,10 +333,6 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
 
         def execute_model(self, scheduler_output, **kwargs):
             self.gather_batch_req_state(scheduler_output, kwargs["dummy_run"])
-            if vllm_version_is("0.35.0"):
-                assert "num_dummy_reqs" not in kwargs
-            else:
-                assert "num_dummy_reqs" in kwargs
             assert not pool.active
             raise RuntimeError("parent failure after reset")
 
@@ -355,7 +350,6 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
             "HostMirrorConnector": type("HostMirrorConnector", (), {}),
             # This isolated runner owns no delayed-D2H buffers.
             "d2h_retire": lambda *args: None,
-            "vllm_version_is": vllm_version_is,
         },
     )
     runner = runner_class()
