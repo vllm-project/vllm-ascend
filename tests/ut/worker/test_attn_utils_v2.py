@@ -565,9 +565,10 @@ def test_mrv2_attention_views_interleave_kv_per_physical_page():
         dtype=torch.int8,
     )
 
-    key, value = attn_utils._reshape_combined_attention_kv_cache(
+    key, value = attn_utils._reshape_combined_kv_cache(
         raw,
-        (2, num_blocks, block_size, num_heads, head_size),
+        (num_blocks, block_size, num_heads, head_size),
+        (num_blocks, block_size, num_heads, head_size),
         torch.float16,
         physical_page_elements * torch.float16.itemsize,
     )
@@ -2089,8 +2090,8 @@ def test_combined_attention_kernel_blocks_match_physical_rows(splits):
     shape = (2, 3 * splits, 128, 2, 256)
     block_elements = 128 * 2 * 256
     raw = torch.zeros(2 * shape[1] * block_elements, dtype=torch.float16)
-    key, value = attn_utils._reshape_combined_attention_kv_cache(
-        raw.view(torch.int8), shape, raw.dtype, splits * 2 * block_elements * 2, splits
+    key, value = attn_utils._reshape_combined_kv_cache(
+        raw.view(torch.int8), shape[1:], shape[1:], raw.dtype, splits * 2 * block_elements * 2, splits
     )
     physical = raw.view(3, splits, 2, 128, 2, 256)
     for block_id in range(shape[1]):
@@ -2101,9 +2102,9 @@ def test_combined_attention_kernel_blocks_match_physical_rows(splits):
     assert not key.is_contiguous()
     assert key.stride(0) == 2 * block_elements
     assert key.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
-    with pytest.raises(ValueError, match="Padded combined"):
-        attn_utils._reshape_combined_attention_kv_cache(
-            raw.view(torch.int8), shape, raw.dtype, 9 * 2 * block_elements * 2 + 64, 9
+    with pytest.raises(ValueError, match="dtype-aligned kernel slots"):
+        attn_utils._reshape_combined_kv_cache(
+            raw.view(torch.int8), shape[1:], shape[1:], raw.dtype, 9 * 2 * block_elements * 2 + 64, 9
         )
 
 
@@ -2117,8 +2118,8 @@ def test_padded_attention_kernel_writes_preserve_other_pages_and_padding(splits,
     kernel_stride_elements = page_bytes // splits // dtype_size
     raw = torch.full((num_blocks, splits, kernel_stride_elements), -7, dtype=dtype)
     shape = (2, num_blocks * splits, block_size, heads, dim)
-    key, value = attn_utils._reshape_combined_attention_kv_cache(
-        raw.view(torch.int8).flatten(), shape, dtype, page_bytes, splits
+    key, value = attn_utils._reshape_combined_kv_cache(
+        raw.view(torch.int8).flatten(), shape[1:], shape[1:], dtype, page_bytes, splits
     )
     assert key.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
     assert value.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
@@ -2141,24 +2142,24 @@ def test_padded_attention_kernel_writes_preserve_other_pages_and_padding(splits,
 
 @pytest.mark.parametrize(
     ("splits", "page_bytes", "message"),
-    [(0, 512, "positive"), (2, 1026, "dtype-aligned"), (2, 512, "too small")],
+    [(0, 512, "positive"), (2, 1026, "dtype-aligned"), (2, 512, "do not fit")],
 )
 def test_combined_attention_rejects_invalid_kernel_page_geometry(splits, page_bytes, message):
     raw = torch.zeros(4096, dtype=torch.int8)
     with pytest.raises(ValueError, match=message):
-        attn_utils._reshape_combined_attention_kv_cache(raw, (2, 4, 128, 1, 1), torch.float16, page_bytes, splits)
+        attn_utils._reshape_combined_kv_cache(raw, (4, 128, 1, 1), (4, 128, 1, 1), torch.float16, page_bytes, splits)
 
 
 def test_combined_attention_kv_cache_uses_v_head_size():
     page_bytes = 128 * (64 + 128) * 2
     raw = torch.zeros(4 * page_bytes, dtype=torch.int8)
-    key, value = attn_utils._reshape_combined_attention_kv_cache(
+    key, value = attn_utils._reshape_combined_kv_cache(
         raw,
-        kv_cache_shape=(2, 4, 128, 1, 64),
+        k_shape=(4, 128, 1, 64),
+        v_shape=(4, 128, 1, 128),
         dtype=torch.float16,
         page_stride_bytes=page_bytes,
         num_blocks_per_kv_block=1,
-        v_head_size=128,
     )
     assert key.shape == (4, 128, 1, 64)
     assert value.shape == (4, 128, 1, 128)
@@ -3918,7 +3919,7 @@ def test_hybrid_mla_manager_pages_do_not_alias_other_mamba_blocks(
 @pytest.mark.parametrize("num_blocks_per_kv_block", [0, -1])
 def test_combined_mla_cache_requires_positive_kernel_block_ratio(num_blocks_per_kv_block):
     with pytest.raises(ValueError, match="positive kernel-block ratio"):
-        attn_utils._reshape_combined_mla_kv_cache(
+        attn_utils._reshape_combined_kv_cache(
             torch.empty(64, dtype=torch.int8),
             (4, 2, 1, 2),
             (4, 2, 1, 1),
@@ -3933,14 +3934,14 @@ def test_combined_mla_cache_requires_aligned_kernel_slots(page_stride_bytes):
     # 30 bytes satisfy dtype alignment but cannot form two equally sized,
     # dtype-aligned kernel slots.
     with pytest.raises(ValueError, match="dtype-aligned kernel slots"):
-        attn_utils._reshape_combined_mla_kv_cache(
+        attn_utils._reshape_combined_kv_cache(
             torch.empty(64, dtype=torch.int8), (4, 2, 1, 2), (4, 2, 1, 1), torch.float16, page_stride_bytes, 2
         )
 
 
 def test_combined_mla_cache_requires_room_for_both_components():
-    with pytest.raises(ValueError, match="smaller than its K/V components"):
-        attn_utils._reshape_combined_mla_kv_cache(
+    with pytest.raises(ValueError, match="do not fit"):
+        attn_utils._reshape_combined_kv_cache(
             torch.empty(64, dtype=torch.int8), (4, 2, 1, 2), (4, 2, 1, 1), torch.float16, 16, 2
         )
 
@@ -3951,7 +3952,7 @@ def test_combined_mla_cache_bounds_views_to_raw_slice():
     # The backing storage has spare capacity, but the view must stay within
     # the current layer's raw slice.
     with pytest.raises(ValueError, match="exceed the layer's raw cache slice"):
-        attn_utils._reshape_combined_mla_kv_cache(raw_cache, (4, 2, 1, 2), (4, 2, 1, 1), torch.float16, 32, 2)
+        attn_utils._reshape_combined_kv_cache(raw_cache, (4, 2, 1, 2), (4, 2, 1, 1), torch.float16, 32, 2)
     assert torch.all(backing == 42)
 
 
@@ -3968,15 +3969,13 @@ def test_combined_mla_cache_bounds_views_to_raw_slice():
 )
 def test_combined_mla_cache_requires_matching_component_shapes(k_shape, v_shape):
     with pytest.raises(ValueError, match="matching block/token/head dimensions"):
-        attn_utils._reshape_combined_mla_kv_cache(
-            torch.empty(64, dtype=torch.int8), k_shape, v_shape, torch.float16, 32, 2
-        )
+        attn_utils._reshape_combined_kv_cache(torch.empty(64, dtype=torch.int8), k_shape, v_shape, torch.float16, 32, 2)
 
 
 def test_combined_mla_cache_requires_aligned_raw_offset():
     backing = torch.full((128,), 42, dtype=torch.int8)
-    with pytest.raises(ValueError, match="raw cache offset must be dtype-aligned"):
-        attn_utils._reshape_combined_mla_kv_cache(backing[1:65], (4, 2, 1, 2), (4, 2, 1, 1), torch.float16, 32, 2)
+    with pytest.raises(ValueError, match="not aligned"):
+        attn_utils._reshape_combined_kv_cache(backing[1:65], (4, 2, 1, 2), (4, 2, 1, 1), torch.float16, 32, 2)
     assert torch.all(backing == 42)
 
 
@@ -3990,7 +3989,7 @@ def test_combined_mla_cache_nonzero_offset_preserves_guards_and_slot_padding(dty
     guard_bytes = 12
     backing = torch.full((raw_offset_bytes + layer_bytes + guard_bytes,), 42, dtype=torch.int8)
     raw_cache = backing[raw_offset_bytes : raw_offset_bytes + layer_bytes]
-    k_cache, v_cache = attn_utils._reshape_combined_mla_kv_cache(
+    k_cache, v_cache = attn_utils._reshape_combined_kv_cache(
         raw_cache,
         (num_kernel_blocks, 2, 1, 3),
         (num_kernel_blocks, 2, 1, 1),

@@ -627,7 +627,7 @@ def _get_attention_kv_cache_dims(
     return kv_cache_spec.head_size, head_size_v
 
 
-def _reshape_combined_mla_kv_cache(
+def _reshape_combined_kv_cache(
     raw_cache: torch.Tensor,
     k_shape: tuple[int, ...],
     v_shape: tuple[int, ...],
@@ -635,54 +635,17 @@ def _reshape_combined_mla_kv_cache(
     page_stride_bytes: int,
     num_blocks_per_kv_block: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Place both MLA components in each page's kernel slots, preserving shared-pool page addresses."""
+    """Split a padded manager page into kernel slots containing two dense components."""
     if len(k_shape) != 4 or len(v_shape) != 4 or k_shape[:3] != v_shape[:3]:
-        raise ValueError("Combined MLA cache components must have matching block/token/head dimensions.")
-    dtype_size = get_dtype_size(dtype)
+        raise ValueError("Combined cache components must have matching block/token/head dimensions.")
     if num_blocks_per_kv_block < 1:
-        raise ValueError("Combined MLA cache requires a positive kernel-block ratio.")
-    if page_stride_bytes <= 0 or page_stride_bytes % (num_blocks_per_kv_block * dtype_size):
-        raise ValueError("Combined MLA pages must split into dtype-aligned kernel slots.")
+        raise ValueError("Combined cache requires a positive kernel-block ratio.")
+    if page_stride_bytes <= 0 or page_stride_bytes % (num_blocks_per_kv_block * get_dtype_size(dtype)):
+        raise ValueError("Combined pages must split into dtype-aligned kernel slots.")
     slot_stride_bytes = page_stride_bytes // num_blocks_per_kv_block
-    k_block_bytes = math.prod(k_shape[1:]) * dtype_size
-    v_block_bytes = math.prod(v_shape[1:]) * dtype_size
-    if k_block_bytes + v_block_bytes > slot_stride_bytes:
-        raise ValueError("Combined MLA kernel slot is smaller than its K/V components.")
-    if k_shape[0] * slot_stride_bytes > raw_cache.numel() * raw_cache.element_size():
-        raise ValueError("Combined MLA kernel slots exceed the layer's raw cache slice.")
-    storage_offset_bytes = raw_cache.storage_offset() * raw_cache.element_size()
-    if storage_offset_bytes % dtype_size:
-        raise ValueError("Combined MLA raw cache offset must be dtype-aligned.")
+    if k_shape[0] * slot_stride_bytes > raw_cache.nbytes:
+        raise ValueError("Kernel slots exceed the layer's raw cache slice.")
     key, value = create_cache_component_views(raw_cache, (k_shape, v_shape), (dtype, dtype), slot_stride_bytes)
-    return key, value
-
-
-def _reshape_combined_attention_kv_cache(
-    raw_cache: torch.Tensor,
-    kv_cache_shape: tuple[int, ...],
-    dtype: torch.dtype,
-    page_stride_bytes: int,
-    num_blocks_per_kv_block: int = 1,
-    v_head_size: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Create page-local K/V views: each kernel block stores [K_b | V_b] in its padded page."""
-    if len(kv_cache_shape) != 5 or kv_cache_shape[0] != 2:
-        raise ValueError("Combined Attention cache must have shape [K/V, blocks, block_size, heads, dim].")
-    k_shape = tuple(kv_cache_shape[1:])
-    v_shape = k_shape if v_head_size is None else (*k_shape[:-1], v_head_size)
-    dtype_size = get_dtype_size(dtype)
-    if page_stride_bytes % dtype_size:
-        raise ValueError("Physical Attention page is not aligned to its dtype.")
-    k_elements = math.prod(k_shape[1:])
-    v_elements = math.prod(v_shape[1:])
-    if num_blocks_per_kv_block < 1:
-        raise ValueError("The number of kernel blocks per KV block must be positive.")
-    if page_stride_bytes % (num_blocks_per_kv_block * dtype_size):
-        raise ValueError("Padded combined Attention pages must split into dtype-aligned kernel blocks.")
-    kernel_stride = page_stride_bytes // num_blocks_per_kv_block // dtype_size
-    if kernel_stride < k_elements + v_elements:
-        raise ValueError("Physical Attention page is too small for its kernel blocks.")
-    key, value = create_cache_component_views(raw_cache, (k_shape, v_shape), (dtype, dtype), kernel_stride * dtype_size)
     return key, value
 
 
@@ -1662,7 +1625,7 @@ def _reshape_kv_cache_v2(
 
                 # FIA keeps each component internally contiguous and puts
                 # the hybrid-page padding only in the leading block stride.
-                kv_caches[layer_name] = _reshape_combined_mla_kv_cache(
+                kv_caches[layer_name] = _reshape_combined_kv_cache(
                     single_raw_mla_cache,
                     (*component_shape, nope_dim),
                     (*component_shape, rope_dim),
@@ -1712,6 +1675,8 @@ def _reshape_kv_cache_v2(
                     v_dim = 0
                 v_shape: tuple[int, ...] = (num_blocks_, block_size_, num_kv_heads, v_dim)
             else:
+                if not isinstance(raw_cache, tuple) and (len(kv_cache_shape) != 5 or kv_cache_shape[0] != 2):
+                    raise ValueError("Attention cache must have shape [K/V, blocks, block_size, heads, dim].")
                 k_shape = kv_cache_shape[1:]
                 v_shape = (
                     *kv_cache_shape[1:-1],
@@ -1744,19 +1709,9 @@ def _reshape_kv_cache_v2(
             else:
                 if k_dtype != v_dtype:
                     raise ValueError("Combined hybrid K/V cache requires matching K/V dtypes.")
-                if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
-                    k_cache, v_cache = _reshape_combined_mla_kv_cache(
-                        raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
-                    )
-                else:
-                    k_cache, v_cache = _reshape_combined_attention_kv_cache(
-                        raw_cache,
-                        kv_cache_shape,
-                        k_dtype,
-                        page_stride_bytes,
-                        num_blocks_per_kv_block,
-                        v_head_size=v_shape[-1],
-                    )
+                k_cache, v_cache = _reshape_combined_kv_cache(
+                    raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
+                )
                 kv_caches[layer_name] = (k_cache, v_cache)
                 logger.debug(
                     "[non-contiguous-kv-cache][mrv2] attention layer=%s "
