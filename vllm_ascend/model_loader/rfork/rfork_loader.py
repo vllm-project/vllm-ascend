@@ -774,16 +774,14 @@ class RForkModelLoader(BaseModelLoader):
             return True
 
         try:
-            weight_nz_mode = getattr(get_ascend_config(), "weight_nz_mode", 0)
-            if not isinstance(weight_nz_mode, bool) and int(weight_nz_mode) == 2:
+            if get_ascend_config().weight_nz_mode == 2:
                 return True
-        except (TypeError, ValueError, RuntimeError):
+        except (AttributeError, RuntimeError):
             # AscendConfig may be unavailable during early or CPU-only loader inspection.
             pass
 
         try:
-            hardware_policy = getattr(get_current_hardware_profile(), "weight_layout_policy", None)
-            return getattr(hardware_policy, "name", str(hardware_policy).split(".")[-1]) == "FORCE_NZ"
+            return get_current_hardware_profile().weight_layout_policy.name == "FORCE_NZ"
         except (AttributeError, RuntimeError):
             return False
 
