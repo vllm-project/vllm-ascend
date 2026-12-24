@@ -40,6 +40,11 @@ def test_deepselect_bypassed_only_for_tree():
 class Rows(np.ndarray):
     """Small CPU tensor adapter for the indexer and metadata calls."""
 
+    fill_ = np.ndarray.fill
+
+    def zero_(self):
+        self.fill(0)
+
     def contiguous(self):
         return self
 
@@ -52,8 +57,9 @@ class Rows(np.ndarray):
     def data_ptr(self):
         return self.ctypes.data
 
-    def stride(self):
-        return self.strides
+    def stride(self, dim=None):
+        strides = tuple(s // self.itemsize for s in self.strides)
+        return strides if dim is None else strides[dim]
 
 
 def rows(values):
@@ -263,3 +269,88 @@ def test_engram_tree_warmup_mirrors_linear_cases(row_sharded):
         assert tree["tree_num_nodes"].shape == (1,)
         assert tree["tree_parents"].dtype == tree["tree_num_nodes"].dtype == "i32"
         assert all(tree[k] == v for k, v in base.items() if k != "TREE_WIDTH")
+
+
+def test_vl_wrapper_passes_engram_tree_inputs():
+    prepare = host_function(MODEL / "vl_model.py", "prepare_engram_inputs")
+    language = NS(prepare_engram_inputs=lambda *args, **kwargs: kwargs)
+    model = NS(language_model=language)
+    parents, counts = rows([[0, 1], [0, 0]]), rows([2, 0])
+    result = prepare(model, 1, 2, tree_parents=parents, tree_num_nodes=counts)
+    assert result["tree_parents"] is parents and result["tree_num_nodes"] is counts
+    linear = prepare(model, 1, 2)
+    assert linear.get("tree_parents") is linear.get("tree_num_nodes") is None
+
+
+@pytest.mark.parametrize(
+    "mode,capturing,recording,bind",
+    [
+        ("NONE", True, True, True),
+        ("FULL", True, True, True),
+        ("FULL", False, True, False),
+        ("FULL", True, False, False),
+        ("PIECEWISE", True, True, False),
+    ],
+)
+def test_mc2_binding_requires_active_target_capture(mode, capturing, recording, bind):
+    ctx = NS(cudagraph_runtime_mode=mode)
+    forward = host_function(
+        TREE.parents[1] / "aclgraph_utils.py",
+        "forward",
+        get_forward_context=lambda: ctx,
+        torch=NS(npu=NS(is_current_stream_capturing=lambda: capturing)),
+        _EXTRA_CTX=NS(),
+        CUDAGraphMode=NS(FULL="FULL", PIECEWISE="PIECEWISE"),
+    )
+    mask = Mock()
+    wrapper = NS(
+        tree_manager=NS(recording=NS(mc2_mask=mask) if recording else None),
+        original_model=lambda x: x + 1,
+        is_draft_model=False,
+        is_draft_model_prefill=False,
+        device_metadata=None,
+    )
+    assert forward(wrapper, 7) == 8
+    if bind:
+        mask.bind.assert_called_once_with(ctx, None)
+    else:
+        mask.bind.assert_not_called()
+
+
+def test_engram_graph_clears_tree_rows_for_linear_and_idle_batches(monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.triton.engram_lookback", NS(_gather_lookback_kernel=MagicMock()))
+    prepare = host_function(
+        MODEL / "engram/model_state.py",
+        "prepare_engram_inputs",
+        AscendInputBatch=object,
+        Any=object,
+        triton=NS(next_power_of_2=lambda n: n),
+        CUDAGraphMode=NS(FULL=1, PIECEWISE=2),
+    )
+    graph_inputs = dict(
+        engram_tree_parents=rows([[9, 9], [9, 9]]),
+        engram_tree_num_nodes=rows([9, 9]),
+        engram_query_start_loc=rows([0, 0, 0]),
+        engram_valid_token_count=rows([0]),
+    )
+    state = NS(
+        lookback_token_ids=rows([[0], [0]]),
+        kvpp_is_dummy_run=False,
+        pcp_context=None,
+        _engram_graph_inputs=graph_inputs,
+        _cg_mode=1,
+    )
+    req = NS(all_token_ids=NS(gpu=rows([[1, 2, 3]])), num_computed_tokens=NS(gpu=rows([1])))
+    batch = NS(is_dummy=False, num_reqs=1, num_tokens=3, query_start_loc=rows([0, 3]), idx_mapping=rows([0]))
+    for dummy in (False, True):
+        batch.is_dummy = False
+        batch.tree_plan = dict(parents=rows([[0, 1]]), counts=rows([2]))
+        tree = prepare(state, batch, req)
+        np.testing.assert_array_equal(tree["engram_tree_parents"], [[0, 1], [0, 0]])
+        np.testing.assert_array_equal(tree["engram_tree_num_nodes"], [2, 0])
+        batch.is_dummy = dummy
+        if not dummy:
+            del batch.tree_plan
+        result = prepare(state, batch, req)
+        assert not result["engram_tree_parents"].any() and not result["engram_tree_num_nodes"].any()
+        assert result["engram_valid_token_count"][0] == (0 if dummy else 3)

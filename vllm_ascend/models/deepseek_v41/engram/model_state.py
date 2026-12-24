@@ -315,10 +315,11 @@ class EngramModelState(AscendModelState):
             if "engram_tree_parents" in graph_inputs:
                 parents = graph_inputs["engram_tree_parents"]
                 counts = graph_inputs["engram_tree_num_nodes"]
-                n = 0 if dummy else batch.num_reqs
-                if n:
-                    parents[:n].copy_(batch.tree_plan["parents"])
-                    counts[:n].copy_(batch.tree_plan["counts"])
+                plan = None if dummy else getattr(batch, "tree_plan", None)
+                n = 0 if plan is None else batch.num_reqs
+                if plan is not None:
+                    parents[:n].copy_(plan["parents"])
+                    counts[:n].copy_(plan["counts"])
                 parents[n:].zero_()
                 counts[n:].zero_()
             model_inputs.update(graph_inputs)

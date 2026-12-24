@@ -172,7 +172,7 @@ class TreeTargetGraph:
         self.metadata = GraphMetadata(self.plan, block_tables)
 
     def capture_tail(self, output, stream):
-        hidden, aux = output
+        hidden, aux = output if isinstance(output, tuple) else (output, ())
         n = self.plan["n"]
         tensors = [value[:n] for value in unique_context(hidden, aux)]
         self.post = TreePostGraph(self.plan, stream)
@@ -229,12 +229,18 @@ class TreeFullGraphManager:
 
     def capture_tails(self, owner):
         self.recording = None
-        stream = owner.capture_stream
+        capture_stream = getattr(owner, "capture_stream", None)
+        stream = capture_stream or torch.npu.current_stream()
+        graph_outputs = getattr(owner, "graph_outputs", None)
         with torch.npu.stream(stream):
             for desc, target in self.targets.items():
-                outputs = owner.graph_outputs.get(desc, (owner.hidden_states, owner.aux_hidden_states))
-                target.capture_tail(outputs, stream)
-        torch.npu.current_stream().wait_stream(stream)
+                # Some runners only expose shared output buffers.
+                output = graph_outputs.get(desc) if graph_outputs is not None else None
+                if output is None:
+                    output = (owner.hidden_states, owner.aux_hidden_states)
+                target.capture_tail(output, stream)
+        if capture_stream is not None:
+            torch.npu.current_stream().wait_stream(capture_stream)
         self.capturing = False
 
     def stage(self, desc, *, runtime_idle):

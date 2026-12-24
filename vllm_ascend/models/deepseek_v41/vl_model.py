@@ -283,6 +283,8 @@ class AscendDeepseekV41ForCausalLM(
         block_table=None,
         *,
         token_indices=None,
+        tree_parents=None,
+        tree_num_nodes=None,
         force_dummy=False,
         cg_mode=None,
     ):
@@ -295,6 +297,8 @@ class AscendDeepseekV41ForCausalLM(
             slot_mapping,
             block_table,
             token_indices=token_indices,
+            tree_parents=tree_parents,
+            tree_num_nodes=tree_num_nodes,
             force_dummy=force_dummy,
             cg_mode=cg_mode,
         )

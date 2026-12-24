@@ -5,6 +5,7 @@
 import ast
 import runpy
 import sys
+from contextlib import nullcontext
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -53,8 +54,10 @@ def plan(rows, value=0):
     return plan
 
 
-def manager(capacity):
-    api = host_code(TREE / "full_graph.py", "_binding", "GraphMetadata", "TreeTargetGraph", "TreeFullGraphManager")
+def manager(capacity, **bindings):
+    api = host_code(
+        TREE / "full_graph.py", "_binding", "GraphMetadata", "TreeTargetGraph", "TreeFullGraphManager", **bindings
+    )
     owner = api.TreeFullGraphManager(NS(target_query_len=3))
     table = tensor((capacity, 8))
     target = api.TreeTargetGraph.__new__(api.TreeTargetGraph)
@@ -234,7 +237,53 @@ def test_tree_dp_lockstep(monkeypatch):
         assert utils.should_skip_allreduce_across_dp_group(cfg, is_draft_model=draft) is False
 
 
-def test_hot_swap_releases_native_tree_and_draft_graphs():
+@pytest.mark.parametrize("output_kind", ["shared", "bare", "missing_stream", "tuple"])
+def test_capture_tails_output_and_stream_fallbacks(output_kind):
+    current = Mock()
+    npu = NS(current_stream=lambda: current, stream=Mock(side_effect=nullcontext))
+    unique = host_code(TREE / "transport.py", "unique_context").unique_context
+    tree, target, desc, _ = manager(
+        1,
+        torch=NS(npu=npu),
+        TreePostGraph=Mock(),
+        TreeQueryGraph=lambda plan, post, tensors, positions, stream: tensors,
+        unique_context=unique,
+    )
+    tree.capturing = True
+    target.plan["positions"] = tensor(3)
+    owner = NS(hidden_states=tensor((6, 2), 1), aux_hidden_states=[tensor((6, 2), 2)])
+    hidden, aux = tensor((3, 2), 3), tensor((3, 2), 4)
+    if output_kind in ("shared", "missing_stream"):
+        if output_kind == "shared":
+            owner.capture_stream = None
+        else:
+            owner.graph_outputs = {}
+        expected = [owner.hidden_states, *owner.aux_hidden_states]
+    elif output_kind == "bare":
+        owner.capture_stream = None
+        owner.graph_outputs = {desc: hidden}
+        expected = [hidden]
+    else:
+        owner.capture_stream = object()
+        owner.graph_outputs = {desc: (hidden, [aux])}
+        expected = [hidden, aux]
+
+    tree.capture_tails(owner)
+    assert not tree.capturing and tree.recording is None
+    stream = owner.capture_stream if output_kind == "tuple" else current
+    npu.stream.assert_called_once_with(stream)
+    if stream is current:
+        current.wait_stream.assert_not_called()
+    else:
+        current.wait_stream.assert_called_once_with(stream)
+    tensors = target.query
+    assert len(tensors) == len(expected)
+    for view, source in zip(tensors, expected):
+        assert view.shape == (3, 2) and np.shares_memory(view, source)
+
+
+@pytest.mark.parametrize("has_graph_outputs", [False, True])
+def test_hot_swap_releases_native_tree_and_draft_graphs(has_graph_outputs):
     class Native:
         def __init__(self):
             self.graphs = {}
@@ -262,14 +311,15 @@ def test_hot_swap_releases_native_tree_and_draft_graphs():
         owner, target, desc, _ = manager(capacity)
         state.tree_full_graph_manager = model.tree_full_graph_manager = owner
         model.graphs[desc] = draft.graphs[desc] = object()
-        model.graph_outputs = {desc: object()}
+        if has_graph_outputs:
+            model.graph_outputs = {desc: object()}
         model.hidden_states = object()
         model.aux_hidden_states = [object()]
         draft.speculator.draft_graph_replay_metadata = {"key": object()}
         model.clear_graphs()
         model.release_graphs()
         assert state.tree_full_graph_manager is model.tree_full_graph_manager is None
-        assert not (model.graphs or model.graph_outputs or model.aux_hidden_states or draft.graphs)
+        assert not (model.graphs or getattr(model, "graph_outputs", None) or model.aux_hidden_states or draft.graphs)
         assert model.hidden_states is draft.speculator.draft_graph_replay_metadata is None
         assert not target.plan and not owner.targets and target.mc2_mask is None
 

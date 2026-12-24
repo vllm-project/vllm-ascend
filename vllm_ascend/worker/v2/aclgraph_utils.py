@@ -144,7 +144,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             tree.release_graphs()
             self.tree_full_graph_manager = None
             self.model_runner.model_state.tree_full_graph_manager = None
-            self.graph_outputs.clear()
+            graph_outputs = getattr(self, "graph_outputs", None)
+            if graph_outputs is not None:
+                graph_outputs.clear()
             self.hidden_states = None
             self.aux_hidden_states.clear()
             # Target recapture is followed by speculator.capture(). Drop the
@@ -309,7 +311,9 @@ class ModelWithContext(nn.Module):
             torch.npu.is_current_stream_capturing()
             and forward_context.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
         )
-        if self.tree_manager is not None and forward_context.cudagraph_runtime_mode == CUDAGraphMode.FULL:
+        # A FULL capture may enter with runtime mode NONE. Warmup must
+        # never bind the previous descriptor's mask.
+        if self.tree_manager is not None and _EXTRA_CTX.capturing and self.tree_manager.recording is not None:
             # The native forward context has resolved this EP group's route.
             # Bind outside the model so both overlap streams see the same view.
             self.tree_manager.recording.mc2_mask.bind(
