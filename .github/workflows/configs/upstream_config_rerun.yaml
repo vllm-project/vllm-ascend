@@ -1,0 +1,29 @@
+e2e-upstream_pr:
+  - name: tests/v1/worker/test_mamba_utils.py
+    estimated_time: 20
+e2e-upstream_singlecard:
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+  - name: tests/lora/test_qwenvl.py
+    estimated_time: 20
+e2e-upstream_online_1:
+  - name: tests/entrypoints/launchers/api_server/test_api_server_process_manager.py
+    estimated_time: 20
+e2e-upstream_a2_2:
+  - name: tests/compile/test_wrapper.py
+    estimated_time: 20
+e2e-upstream_a2_4:
+  - name: tests/distributed/test_elastic_ep.py
+    estimated_time: 20
