@@ -43,3 +43,20 @@ class TestAttentionMaskBuilder310(TestBase):
         attn_metadata.seq_lens = torch.tensor([7, 4])
         attn_mask = self.attention_mask_builder.get_splitfuse_mask(attn_metadata, torch.device("cpu"))
         self.assertEqual(attn_mask.shape, (1, self.max_seqlen // 16, 16, 16))
+
+
+@patch("torch_npu.npu_format_cast", side_effect=lambda x, _: x)
+def test_chunk_causal_mask_mixed_positions(_cast):
+    from vllm_ascend._310p.attention.attention_mask import make_chunk_causal_mask
+
+    cpu = torch.device("cpu")
+    assert make_chunk_causal_mask([4096], [8192], cpu) is None
+    assert make_chunk_causal_mask([4088], [4088], cpu) is None
+    assert make_chunk_causal_mask([16], [8192], cpu) is None
+    assert make_chunk_causal_mask([256], [4344], cpu) is not None
+    assert make_chunk_causal_mask([2048], [6136], cpu) is not None
+    mask = make_chunk_causal_mask([8, 4088], [40, 8176], cpu)
+    dense = mask.permute(0, 2, 1, 3).reshape(4096, 8176)
+    for row, pos in [(0, 32), (7, 39), (8, 4088), (16, 4096), (4095, 8175)]:
+        assert (dense[row, : pos + 1] == 0).all()
+        assert torch.isneginf(dense[row, pos + 1 :]).all()

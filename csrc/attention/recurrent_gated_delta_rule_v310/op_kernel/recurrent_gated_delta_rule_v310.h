@@ -503,6 +503,11 @@ private:
         CastOrCopy(stateOutLocal, stateInUb, AscendC::RoundMode::CAST_RINT, alignK_ * curSingleV);
         CastOrCopy(attnOutLocal, attnInUb, AscendC::RoundMode::CAST_RINT, curSingleV);
 #endif
+        // Apply the same state rounding as a separate single-token decode.
+        // The next step must consume the state that will be persisted to GM.
+        AscendC::PipeBarrier<PIPE_V>();
+        CastOrCopy(stateInUb, stateOutLocal, AscendC::RoundMode::CAST_NONE, alignK_ * curSingleV);
+        AscendC::PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE3>(evtVMte3_);
     }
 

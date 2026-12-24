@@ -8,6 +8,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 
 
 def _make_group(layer_names: list[str], spec: AttentionSpec | MambaSpec) -> KVCacheGroup:
@@ -85,3 +86,59 @@ def test_rejects_mixed_or_mismatched_per_layer_specs_in_group() -> None:
     groups = _make_groups()
     groups[1] = KVCacheGroup({"L0": _spec(groups[1]), "L4": _spec(groups[0])}, MambaManager.config(), 4)
     assert get_310p_shared_cache_slots(groups, KVCacheLayout.LBNHC) == {}
+
+
+def test_dflash_singleton_groups_share_only_compatible_storage():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from vllm_ascend._310p.kv_cache_sharing import get_dflash_cache_pools
+
+    target = FullAttentionSpec(block_size=8, num_kv_heads=1, head_size=32, dtype=torch.float16)
+    draft = replace(target, block_size=4, num_kv_heads=2, is_draft=True)
+    mamba = MambaSpec(block_size=4, shapes=((256,),), dtypes=(torch.float32,))
+    groups = [_make_group([name], spec) for name, spec in zip("abcdef", (target, target, draft, draft, mamba, mamba))]
+    config = SimpleNamespace(speculative_config=SimpleNamespace(method="dflash"))
+    pools, page, physical = get_dflash_cache_pools(groups, KVCacheLayout.LBNHC, config)
+    assert pools["a"] == pools["b"]
+    assert pools["c"] == pools["d"]
+    assert pools["e"] == pools["f"]
+    assert len(set(pools.values())) == 3
+    assert page == 1024 and physical == 3072
+    groups[0] = _make_group(["a", "g"], target)
+    pools, page, physical = get_dflash_cache_pools(groups, KVCacheLayout.LBNHC, config)
+    assert pools["a"] == pools["b"]
+    assert pools["a"] != pools["g"]
+    assert page == 2048 and physical == 4096
+
+
+def test_dflash_multilayer_hybrid_pools_compact_state_and_share_draft_slots():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from vllm_ascend._310p.kv_cache_sharing import get_dflash_cache_pools
+
+    target = FullAttentionSpec(block_size=896, num_kv_heads=2, head_size=256, dtype=torch.float16)
+    draft = replace(target, num_kv_heads=4, head_size=128, head_size_v=128, is_draft=True)
+    state = MambaSpec(
+        block_size=10240,
+        shapes=((10, 5120), (24, 128, 128)),
+        dtypes=(torch.float16, torch.float16),
+        page_size_padded=target.page_size_bytes,
+    )
+    full_layers = {f"target{i}": target for i in range(16)}
+    full_layers["draft4"] = draft
+    groups = [
+        KVCacheGroup(full_layers, FullAttentionManager.config(), 896),
+        _make_group([f"draft{i}" for i in range(4)], draft),
+        *[_make_group([f"state{group}_{i}" for i in range(16)], state) for group in range(3)],
+    ]
+    config = SimpleNamespace(speculative_config=SimpleNamespace(method="dflash"))
+    pools, planner_page, physical_page = get_dflash_cache_pools(groups, KVCacheLayout.LBNHC, config)
+    assert len(pools) == 69
+    assert len(set(pools.values())) == 37
+    assert pools["draft4"] != pools["draft0"]
+    assert pools["state0_0"] == pools["state1_0"] == pools["state2_0"]
+    assert pools["state0_0"] != pools["state0_1"]
+    assert planner_page == 31_195_136
+    assert physical_page == 52_756_480

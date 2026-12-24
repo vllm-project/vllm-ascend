@@ -112,3 +112,9 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
+
+if get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS):
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+
+    # 310P must retain the FP16 target dtype for BF16 draft checkpoints.
+    DFlashSpeculatorConfig.runs_bf16_draft_with_fp16_target = False

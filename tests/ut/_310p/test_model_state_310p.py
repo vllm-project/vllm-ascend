@@ -18,6 +18,30 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
 
+def test_dflash_verify_mask_refreshes_captured_storage_across_pages() -> None:
+    from vllm_ascend.attention.attention_v1 import AscendMetadata
+
+    state = SimpleNamespace(max_model_len=128, _dflash_mask_columns=None, _dflash_verify_masks={})
+    prepare = Ascend310PMambaHybridModelState._prepare_dflash_verify_mask
+    target = object.__new__(AscendMetadata)
+    target.causal = True
+    draft = object.__new__(AscendMetadata)
+    draft.causal = False
+    state.attn_metadata = {"target": target, "draft": draft, "gdn": object()}
+    with patch("torch_npu.npu_format_cast", side_effect=lambda x, fmt: x):
+        prepare(state, torch.arange(8))
+        captured = target.chunk_causal_mask
+        prepare(state, torch.arange(16))
+        assert target.chunk_causal_mask is not captured
+        prepare(state, torch.arange(60, 68))
+    assert target.chunk_causal_mask is captured
+    assert getattr(draft, "chunk_causal_mask", None) is None
+    dense = captured.permute(0, 2, 1, 3).reshape(16, 128)[:8]
+    blocked = torch.arange(128)[None, :] > torch.arange(60, 68)[:, None]
+    assert torch.equal(torch.isneginf(dense), blocked)
+    assert torch.all(dense[~blocked] == 0)
+
+
 def test_310p_hybrid_postprocess_filters_padding_indices() -> None:
     state = object.__new__(Ascend310PMambaHybridModelState)
     state.num_accepted_tokens_gpu = torch.zeros(4, dtype=torch.int32)

@@ -1198,6 +1198,16 @@ def _setup_worker_and_scheduler(
                 "vllm_ascend.core.batch_job_aware_scheduler.BatchJobAwareScheduler"
             )
 
+    if (
+        get_current_hardware_profile().device_adaptor_family is DeviceAdaptorFamily.COMPATIBILITY
+        and vllm_config.scheduler_config.scheduler_cls is None
+        and getattr(vllm_config.speculative_config, "method", None) in ("dflash", "mtp")
+        and vllm_config.model_config.is_hybrid
+        and not scheduler_config.enable_balance_scheduling
+    ):
+        name = "AsyncScheduler310" if vllm_config.scheduler_config.async_scheduling else "Scheduler310"
+        vllm_config.scheduler_config.scheduler_cls = f"vllm_ascend._310p.scheduler.{name}"
+
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
 
 

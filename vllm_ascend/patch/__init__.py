@@ -687,7 +687,7 @@
 #
 # ** 16. File: worker/patch_spec_decode_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   MRv2-only (310P): CPU spec-decode helpers + draft MTP routing. Every target
+#   MRv2-only (310P): CPU spec-decode helpers and MTP/DFlash routing. Every target
 #   lives under `vllm.v1.worker.gpu.spec_decode.*` / `vllm_ascend.worker.v2.*`.
 #   1. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_prefill_inputs`
 #   2. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_decode_inputs`
@@ -705,6 +705,10 @@
 #    Future Plan:
 #       Remove when the upstream AR speculator builds these inputs on CPU or
 #       behind a device-agnostic path.
+#    DFlash uses the 310P model-state input hook. Only v0.35 needs the
+#    scoped writer binding. Remove it when the minimum version has the hook.
+#    The platform patch keeps FP16 drafts on 310P until upstream can query
+#    the device-specific BF16 capability before adapting the draft config.
 #
 #   4. `vllm_ascend.worker.v2.aclgraph_utils.ModelWithContext.embed_input_ids`
 #    Why:

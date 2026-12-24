@@ -141,3 +141,81 @@ def test_builder310_pads_spec_decode_metadata_with_dummy_requests(overflow):
     assert spec_meta.cache_indices.data_ptr() == attn_metadata.spec_state_indices_tensor.data_ptr()
     assert spec_meta.num_accepted_tokens.data_ptr() == attn_metadata.num_accepted_tokens.data_ptr()
     assert attn_metadata.spec_decode_metadata.actual_seq_lengths is None
+
+
+def test_mixed_decode_keeps_recurrent_state(monkeypatch):
+    from vllm_ascend._310p.attention import gdn_310 as gdn
+
+    meta = SimpleNamespace(
+        num_actual_tokens=4,
+        num_prefills=2,
+        num_decodes=1,
+        spec_query_start_loc=None,
+        spec_sequence_masks=None,
+        spec_token_indx=None,
+        non_spec_token_indx=None,
+        spec_state_indices_tensor=None,
+        non_spec_query_start_loc=torch.tensor([0, 1, 2, 4]),
+        non_spec_state_indices_tensor=torch.tensor([2, 0, 1]),
+        has_initial_state=torch.tensor([True, False, True]),
+        prefill_query_start_loc=torch.tensor([0, 1, 3]),
+        prefill_state_indices=torch.tensor([0, 1]),
+        prefill_has_initial_state=torch.tensor([False, True]),
+    )
+    monkeypatch.setattr(gdn, "GDNAttentionMetadata", SimpleNamespace)
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"layer": meta}))
+    monkeypatch.setattr(gdn, "enable_sp", lambda: False)
+    monkeypatch.setattr(gdn, "maybe_save_kv_layer_to_connector", lambda *_: None)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_causal_conv1d_310", lambda x, *args, **kw: x, raising=False)
+    monkeypatch.setattr(gdn, "fused_gdn_gating_pytorch", lambda _, a, b, bias: (a[None], b[None]))
+
+    def recurrent(**kw):
+        assert kw["ssm_state_indices"].tolist() == [2]
+        assert kw["cu_seqlens"].tolist() == [0, 1]
+        kw["state"][2] = 7
+        return kw["q"] + 10
+
+    def chunk(**kw):
+        assert kw["initial_state"].flatten().tolist() == [0, 1]
+        assert kw["cu_seqlens"].tolist() == [0, 1, 3]
+        assert kw["g"].flatten().tolist() == [1, 2, 3]
+        return kw["q"] + 20, kw["initial_state"] + 2
+
+    monkeypatch.setattr(gdn, "npu_recurrent_gated_delta_rule_310", recurrent)
+    monkeypatch.setattr(gdn, "chunk_gated_delta_rule_310", chunk)
+    state = torch.ones(3, 1, 1, 1)
+    layer = SimpleNamespace(
+        prefix="layer",
+        kv_cache=(None, state),
+        activation=True,
+        conv1d=SimpleNamespace(weight=torch.ones(1, 1, 1), bias=None),
+        A_log=None,
+        dt_bias=None,
+        rearrange_mixed_qkv=lambda x: (None if x is None else x[None],) * 3,
+    )
+    x = torch.arange(4).view(4, 1)
+    out = torch.empty_like(x)
+    AscendGatedDeltaNetAttention310._forward_core(layer, x, x, x, out)
+    assert out.flatten().tolist() == [10, 21, 22, 23]
+    assert state.flatten().tolist() == [2, 3, 7]
+
+
+@pytest.mark.parametrize(
+    "budget,prefix,threshold,expected",
+    [(4088, False, 0, 64), (4096, False, 0, 64), (32, False, 0, 1), (4096, True, 0, 1), (4096, False, 32, 1)],
+)
+def test_prefill_chunk_alignment(budget, prefix, threshold, expected):
+    layer = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(enable_prefix_caching=prefix),
+            scheduler_config=SimpleNamespace(
+                max_num_scheduled_tokens=None,
+                max_num_batched_tokens=budget,
+                max_num_seqs=4,
+                long_prefill_token_threshold=threshold,
+                enable_chunked_prefill=True,
+                disable_chunked_mm_input=False,
+            ),
+        )
+    )
+    assert AscendGatedDeltaNetAttention310.get_prefill_chunk_alignment(layer) == expected

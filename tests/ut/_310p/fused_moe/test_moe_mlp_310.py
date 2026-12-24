@@ -315,7 +315,8 @@ class TestW8A8Hooks310(TestBase):
             layer=layer,
         )
 
-        method.apply_gmm1_act_quant(mlp_compute_input)
+        with patch("torch_npu.npu_swiglu", create=True):
+            method.apply_gmm1_act_quant(mlp_compute_input)
         method.apply_gmm2(mlp_compute_input, torch.randn(4, 32), None)
 
         # Both gmm1 and gmm2 must receive the SAME converted group_list, and
@@ -532,3 +533,48 @@ class TestAllGatherCommImpl310FusedExperts(TestBase):
             mock_ctx.moe_comm_method = object()
             with self.assertRaises(NotImplementedError):
                 comm.fused_experts(fused_experts_input=fused_experts_input)
+
+
+@patch("torch_npu.npu_quant_grouped_matmul_dequant", create=True)
+def test_w8a8_gmm_keeps_small_batches_above_rounding_boundary(gmm):
+    method = object.__new__(AscendW8A8DynamicFusedMoEMethod310)
+    weight = torch.empty((256, 512, 2048), dtype=torch.int8, device="meta")
+    layer = SimpleNamespace(w13_weight=weight)
+    for rows in (8, 40, 64, 65, 96, 256, 257, 960, 1023, 1024, 7744):
+        groups = torch.arange(1, 257, dtype=torch.int64) * rows // 256
+        original_groups = groups.clone()
+        inputs = SimpleNamespace(group_list=groups, group_list_type=0, layer=layer)
+        x = torch.arange(rows * 8, dtype=torch.float32).view(rows, 8)
+        gmm.reset_mock()
+        gmm.side_effect = lambda **kw: kw["x"]
+        result = method._run_gmm(inputs, x, weight, torch.ones(1))
+        assert gmm.call_count == (rows + 959) // 960
+        for start, gmm_call in zip(range(0, rows, 960), gmm.call_args_list):
+            chunk_rows = min(960, rows - start)
+            padded = gmm_call.kwargs["x"]
+            offsets = gmm_call.kwargs["group_list"]
+            expected_offsets = (groups - start).clamp(0, chunk_rows)
+            assert padded.size(0) == max(257, chunk_rows)
+            assert torch.count_nonzero(padded[chunk_rows:]) == 0
+            assert offsets[-1] == padded.size(0)
+            assert torch.equal(offsets[:-1], expected_offsets[:-1])
+        assert torch.equal(groups, original_groups)
+        torch.testing.assert_close(result, x)
+
+
+def test_renormalized_router_uses_selected_logits():
+    from vllm_ascend._310p.fused_moe.grouped_topk_router import AscendGroupedTopKRouter310
+
+    router = SimpleNamespace(
+        top_k=8,
+        scoring_func="softmax",
+        use_grouped_topk=False,
+        e_score_correction_bias=None,
+        renormalize=True,
+        routed_scaling_factor=1.5,
+    )
+    logits = torch.arange(256).half().expand(5, -1)
+    weights, ids = AscendGroupedTopKRouter310._compute_routing(router, torch.empty(5, 2048), logits, None)
+    expected = torch.arange(255, 247, -1, dtype=torch.int32).expand(5, -1)
+    torch.testing.assert_close(ids, expected)
+    torch.testing.assert_close(weights, expected.float().softmax(-1).half() * 1.5)

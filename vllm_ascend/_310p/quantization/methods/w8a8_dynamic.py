@@ -140,6 +140,41 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
             w2_scale=w2_scale,
         )
 
+    def _run_gmm(self, inputs: MoEMlpComputeInput, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor):
+        groups = self._get_group_list(inputs)
+        if inputs.layer.w13_weight.shape != (256, 512, 2048):
+            return torch_npu.npu_quant_grouped_matmul_dequant(
+                x=x, quantized_weight=weight, weight_scale=scale, group_list=groups, quant_mode="pertoken"
+            )
+
+        # Keep both prefill and verification in the validated M=257..960
+        # range. Large calls are split in expert-sorted row order;
+        # clipping the cumulative offsets preserves each row's expert.
+        if x.shape[0] <= 960:
+            return self._run_gmm_small(x, weight, scale, groups)
+        outputs = []
+        for start in range(0, x.shape[0], 960):
+            chunk = x[start : start + 960]
+            chunk_groups = (groups - start).clamp(0, chunk.shape[0])
+            outputs.append(self._run_gmm_small(chunk, weight, scale, chunk_groups))
+        return torch.cat(outputs, dim=0)
+
+    @staticmethod
+    def _run_gmm_small(x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, groups: torch.Tensor):
+        rows = x.shape[0]
+        if 0 < rows < 257:
+            # Avoid the separate 310P kernels for M <= 64 and 64 < M <= 256.
+            extra = 257 - rows
+            x = torch.nn.functional.pad(x, (0, 0, 0, extra))
+            # Routing already sorted by expert. Append zero rows to the last
+            # group without mutating shared offsets or the inverse permutation.
+            groups = groups.clone()
+            groups[-1:] += extra
+        out = torch_npu.npu_quant_grouped_matmul_dequant(
+            x=x, quantized_weight=weight, weight_scale=scale, group_list=groups, quant_mode="pertoken"
+        )
+        return out[:rows] if x.shape[0] != rows else out
+
     def apply_gmm1_act_quant(self, mlp_compute_input: MoEMlpComputeInput):
         """Fused gmm1 (quant + dequant) + swiglu via 310P kernels.
 
@@ -150,13 +185,7 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         layer = mlp_compute_input.layer
         assert layer is not None
         w1, w1_scale, _, _ = self._get_mlp_weights(layer)
-        hidden_states = torch_npu.npu_quant_grouped_matmul_dequant(
-            x=mlp_compute_input.hidden_states,
-            quantized_weight=w1,
-            weight_scale=w1_scale,
-            group_list=self._get_group_list(mlp_compute_input),
-            quant_mode="pertoken",
-        )
+        hidden_states = self._run_gmm(mlp_compute_input, mlp_compute_input.hidden_states, w1, w1_scale)
         hidden_states = torch_npu.npu_swiglu(hidden_states)
         return hidden_states, None
 
@@ -165,13 +194,7 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         layer = mlp_compute_input.layer
         assert layer is not None
         _, _, w2, w2_scale = self._get_mlp_weights(layer)
-        return torch_npu.npu_quant_grouped_matmul_dequant(
-            x=hidden_states,
-            quantized_weight=w2,
-            weight_scale=w2_scale,
-            group_list=self._get_group_list(mlp_compute_input),
-            quant_mode="pertoken",
-        )
+        return self._run_gmm(mlp_compute_input, hidden_states, w2, w2_scale)
 
     def process_weights_after_loading(self, layer):
         layer.w13_weight.data = maybe_trans_nz(layer.w13_weight.data)

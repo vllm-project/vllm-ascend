@@ -46,6 +46,13 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
         # dtype only; the default FP16 gate path needs no dtype conversion.
         router_logits = router_logits.to(torch.float16)
 
+        if self.renormalize and self.top_k == 8 and router_logits.shape[-1] == 256:
+            # The fused kernel can return different weights for identical
+            # selected experts. Normalize the selected logits directly.
+            scores, ids = torch.topk(router_logits.float(), self.top_k, dim=-1)
+            weights = scores.softmax(dim=-1).to(router_logits.dtype)
+            return weights * self.routed_scaling_factor, ids.to(torch.int32)
+
         if router_logits.shape[0] > self.MAX_TOKENS_PER_GATING_CALL:
             topk_results = [
                 torch_npu.npu_moe_gating_top_k_softmax(router_logits_chunk, k=self.top_k)

@@ -131,6 +131,10 @@ class _Ascend310PModelStateMixin:
             prepare_mrope_cos_sin_slices_from_runner(self, positions)
         return {"positions": positions}
 
+    def prepare_draft_inputs(self, shared, groups):
+        writer = getattr(self, "dflash_input_writer", None)
+        return writer(shared, groups) if writer is not None else False
+
     def custom_sampler(self, sampler):
         # MTP propose/_dummy_run reads sampler.sampling_states.temperature/seeds.
         # ``object.__new__`` UT fixtures may omit attrs set in real ``__init__``.
@@ -156,8 +160,12 @@ class _Ascend310PModelStateMixin:
         if spec_config is None:
             return base_sampler, None
         method = getattr(spec_config, "method", None)
-        if method != "mtp":
-            raise NotImplementedError(f"310P MRv2 only supports MTP speculative decoding, got {method!r}.")
+        if method == "dflash":
+            from vllm_ascend._310p.dflash_config import validate_dflash
+
+            validate_dflash(spec_config)
+        if method not in ("mtp", "dflash"):
+            raise NotImplementedError(f"310P MRv2 only supports MTP or DFlash speculative decoding, got {method!r}.")
         return base_sampler, RejectionSampler310V2(base_sampler, spec_config, device)
 
 
@@ -296,6 +304,8 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
             pin_memory=is_pin_memory_available(),
         )
         self._accepted_tokens_staging_np = self._accepted_tokens_staging.numpy()
+        self._dflash_verify_masks: dict[int, torch.Tensor] = {}
+        self._dflash_mask_columns: torch.Tensor | None = None
         self._mamba_copy_funcs_by_group = None
         if self.mamba_prefix_caching:
             self._mamba_state_idx_cpu = np.zeros(self.max_num_reqs, dtype=np.int32)
@@ -409,7 +419,35 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
             model_specific_attn_metadata=model_specific_metadata,
             for_cudagraph_capture=for_capture,
         )
+        if (
+            getattr(self.vllm_config.speculative_config, "method", None) == "dflash"
+            and self.vllm_config.parallel_config.tensor_parallel_size == 1
+            and not self.vllm_config.cache_config.enable_prefix_caching
+            and (for_capture or cudagraph_mode == CUDAGraphMode.FULL)
+            and num_input_tokens > num_reqs
+            and num_input_tokens == num_reqs * (self.vllm_config.num_speculative_tokens + 1)
+            and self.max_num_reqs <= 4
+        ):
+            self._prepare_dflash_verify_mask(input_batch.positions[:num_input_tokens])
         return self.attn_metadata
+
+    def _prepare_dflash_verify_mask(self, positions: torch.Tensor) -> None:
+        """Refresh the explicit causal mask shared by the target attention layers."""
+        from vllm_ascend._310p.attention.attention_mask import make_dflash_window_mask
+        from vllm_ascend.attention.attention_v1 import AscendMetadata
+
+        # Compressed SplitFuse can change target logits when a verification
+        # spans two 64-token pages. A full-context window keeps all past keys.
+        # Keep each NZ buffer at the address used during graph capture.
+        if self._dflash_mask_columns is None:
+            self._dflash_mask_columns = torch.arange(self.max_model_len, dtype=torch.int32, device=positions.device)
+        mask = make_dflash_window_mask(positions, self._dflash_mask_columns, self.max_model_len, causal=True)
+        cached = self._dflash_verify_masks.setdefault(positions.numel(), mask)
+        if cached is not mask:
+            cached.copy_(mask)
+        for metadata in self.attn_metadata.values():
+            if isinstance(metadata, AscendMetadata) and metadata.causal:
+                metadata.chunk_causal_mask = cached
 
     def preprocess_state(
         self,

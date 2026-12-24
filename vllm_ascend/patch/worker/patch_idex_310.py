@@ -17,6 +17,7 @@ fla_index.prepare_chunk_offsets = prepare_chunk_offsets_310
 QwenGatedDeltaNetAttention._warmup_prefill_kernels = lambda self, qkv_or_qkvz, v_dim: None  # type: ignore[method-assign]
 QwenGatedDeltaNetAttention._forward_core = AscendGatedDeltaNetAttention310._forward_core
 QwenGatedDeltaNetAttention.get_state_dtype = AscendGatedDeltaNetAttention310.get_state_dtype
+QwenGatedDeltaNetAttention.get_prefill_chunk_alignment = AscendGatedDeltaNetAttention310.get_prefill_chunk_alignment
 
 # 310P: make Qwen GDN use the 310P attention backend, including the
 # MTP ACL graph padding replay fixes provided by gdn_attn_builder_310.py.

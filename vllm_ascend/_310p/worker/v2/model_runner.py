@@ -14,6 +14,7 @@ import torch
 import torch_npu
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import initialize_mamba_ssu_backend
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import get_dtype_size
@@ -37,7 +38,11 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 from vllm_ascend._310p.attention.attention_v1 import AscendAttentionBackend310
-from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+from vllm_ascend._310p.kv_cache_sharing import (
+    get_310p_shared_cache_slots,
+    get_dflash_cache_pools,
+    get_dflash_state_page_bytes,
+)
 from vllm_ascend._310p.worker.v2.aclgraph import ModelAclGraphManager310
 from vllm_ascend._310p.worker.v2.block_table import Ascend310PBlockTables
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
@@ -71,6 +76,7 @@ else:
     from vllm.v1.worker.gpu.cp_utils import check_attention_cp_compatibility
 
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
+logger = init_logger(__name__)
 
 
 def _post_update_cpu(
@@ -223,11 +229,14 @@ class NPUModelRunner310V2(NPUModelRunner):
             raise NotImplementedError("Expert parallelism is not supported by model runner v2 on 310P.")
         if vllm_config.speculative_config is not None:
             spec = vllm_config.speculative_config
-            # Bare objects (UT fixtures) and non-MTP methods are out of scope.
             method = getattr(spec, "method", None)
-            if method != "mtp":
+            if method == "dflash":
+                from vllm_ascend._310p.dflash_config import validate_dflash
+
+                validate_dflash(spec)
+            if method not in ("mtp", "dflash"):
                 raise NotImplementedError(
-                    f"Speculative decoding is only supported via MTP on 310P model runner v2, got {method!r}."
+                    f"Speculative decoding is only supported via MTP or DFlash on 310P model runner v2, got {method!r}."
                 )
             if (
                 not vllm_version_is("0.35.0")
@@ -452,6 +461,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
             input_ids_cpu=self.input_ids_cpu[:num_tokens_after_padding],
+            positions_cpu=self.positions_cpu[:num_tokens],
             logits_indices_np=logits_indices_np,
         )
         input_batch_kwargs["has_prefill"] = batch_has_prefill
@@ -578,6 +588,20 @@ class NPUModelRunner310V2(NPUModelRunner):
         if not np.all(num_valid_tokens == 1):
             return True
 
+        # The captured SplitFuse v2 kernel cannot switch to the explicit
+        # causal mask. Check the worker's post-rejection cursor as well as
+        # the scheduler cursor, which may include asynchronous placeholders.
+        from vllm_ascend._310p.attention.attention_mask import crosses_compressed_mask_boundary
+
+        for req_id in req_ids:
+            if crosses_compressed_mask_boundary(computed_by_req[req_id], self.decode_query_len):
+                return True
+            req_idx = self.req_states.req_id_to_index.get(req_id)
+            if req_idx is not None and crosses_compressed_mask_boundary(
+                int(self.req_states.num_computed_tokens_np[req_idx]), self.decode_query_len
+            ):
+                return True
+
         # Allow concurrent uniform SpecDecoding FULL. Accuracy
         # regressions are caught by E2E; do not blanket-eager on num_reqs.
         seq_lens = np.fromiter(
@@ -657,13 +681,26 @@ class NPUModelRunner310V2(NPUModelRunner):
                     num_reqs=num_reqs,
                     num_active_loras=num_active_loras,
                 )
-            return orig_dispatch(
+            desc = orig_dispatch(
                 num_reqs,
                 num_tokens,
                 uniform_token_count,
                 num_active_loras,
-                max_query_len=max_query_len,
+                max_query_len,
             )
+            # Padded DFlash batches cannot use captured GDN state rows.
+            if (
+                getattr(runner.speculative_config, "method", None) == "dflash"
+                and desc.cg_mode == CUDAGraphMode.FULL
+                and (desc.num_reqs != num_reqs or desc.num_tokens != num_tokens)
+            ):
+                return BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_tokens=num_tokens,
+                    num_reqs=num_reqs,
+                    num_active_loras=num_active_loras,
+                )
+            return desc
 
         manager.dispatch = dispatch  # type: ignore[method-assign]
         manager._310p_pc_eager_wrapped = True  # type: ignore[attr-defined]
@@ -683,6 +720,11 @@ class NPUModelRunner310V2(NPUModelRunner):
         self._force_eager_pc_batch = False
         self._force_eager_spec_batch = False
         if not dummy_run:
+            if (
+                getattr(scheduler_output, "scheduled_encoder_inputs", None)
+                and getattr(self.speculator, "uses_dflash_host_meta", False) is True
+            ):
+                raise NotImplementedError("310P DFlash currently supports text inputs only.")
             self._force_eager_pc_batch = self._scheduler_output_needs_pc_eager(scheduler_output)
             self._force_eager_spec_batch = self._scheduler_output_needs_spec_eager(scheduler_output)
         try:
@@ -788,6 +830,73 @@ class NPUModelRunner310V2(NPUModelRunner):
         if pending_copies:
             self._copy_kv_cache_blocks_310p(pending_copies)
 
+    def _limit_dflash_decode_graph_sizes(self, kv_cache_config: KVCacheConfig, cudagraph_mode: CUDAGraphMode) -> None:
+        """Avoid capturing unreachable FULL batch sizes for hybrid DFlash."""
+        if (
+            getattr(self.speculative_config, "method", None) != "dflash"
+            or cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or self.cache_config.enable_prefix_caching
+            or self.vllm_config.parallel_config.pipeline_parallel_size != 1
+        ):
+            return
+
+        sizes = getattr(self.compilation_config, "decode_cudagraph_capture_request_sizes", None)
+        if not sizes:
+            return
+
+        # Device groups draw separate block IDs from one scheduler pool even
+        # when their physical cache buffers share storage. Count each group
+        # once; without APC a Mamba request holds one state plus draft slots.
+        blocks_per_request = 0
+        has_mamba = False
+        for group in kv_cache_config.kv_cache_groups:
+            if group.host_resident:
+                return
+            layouts = group.kv_cache_specs.values()
+            if layouts and all(isinstance(spec, MambaSpec) for spec in layouts):
+                has_mamba = True
+                blocks_per_request += 1 + group.manager_config.params.num_speculative_blocks
+            elif layouts and all(isinstance(spec, AttentionSpec) for spec in layouts):
+                # At least one block even for the shortest nonempty request.
+                blocks_per_request += 1
+            else:
+                return
+        if not has_mamba:
+            return
+
+        # Block zero is reserved for the null block. This is an upper bound
+        # on concurrency; longer contexts may reduce it further.
+        max_requests = min(self.max_num_reqs, (kv_cache_config.num_blocks - 1) // blocks_per_request)
+        if max_requests < 1:
+            return
+        limited_sizes = sorted({min(size, max_requests) for size in sizes})
+        # Target GDN and draft ATB both require exact replay shapes. Cover
+        # the shrinking tail for small TP1 batches without expanding TP
+        # graphs (HCCL events are limited) or custom multi-size schedules.
+        if (
+            self.vllm_config.parallel_config.tensor_parallel_size == 1
+            and 1 < self.max_num_reqs <= 4
+            and list(sizes) == [self.max_num_reqs]
+            and isinstance(self.vllm_config.additional_config, dict)
+            and self.vllm_config.additional_config.get("dflash_capture_tail_batches", True)
+        ):
+            limited_sizes = list(range(1, max_requests + 1))
+        if limited_sizes == list(sizes):
+            return
+        logger.info(
+            "310P DFlash adjusts FULL decode graph request sizes from %s to %s",
+            sizes,
+            limited_sizes,
+        )
+        self.compilation_config.decode_cudagraph_capture_request_sizes = limited_sizes
+        # EngineCore resolves the configuration again after worker startup.
+        # For decode-only DFlash keep the legacy token grid consistent with
+        # the request grid, otherwise the second validation rejects it.
+        if getattr(self.compilation_config, "cudagraph_capture_sizes", None):
+            token_sizes = [size * self.decode_query_len for size in limited_sizes]
+            self.compilation_config.cudagraph_capture_sizes = token_sizes
+            self.compilation_config.max_cudagraph_capture_size = token_sizes[-1]
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
@@ -828,6 +937,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             kv_cache_config=kv_cache_config,
             max_num_reqs=self.max_num_reqs,
         )
+        self._limit_dflash_decode_graph_sizes(kv_cache_config, cudagraph_mode)
         self.cudagraph_manager = ModelAclGraphManager310(
             self.vllm_config,
             self.device,
@@ -949,9 +1059,12 @@ class NPUModelRunner310V2(NPUModelRunner):
             for layer_name in group.layer_names
         }
         kv_caches: dict[str, Any] = {}
-        share_slots = get_310p_shared_cache_slots(
-            kv_cache_config.kv_cache_groups, self.cache_config.get_resolved_kv_cache_layout()
+        layout = self.cache_config.get_resolved_kv_cache_layout()
+        share_slots = get_310p_shared_cache_slots(kv_cache_config.kv_cache_groups, layout)
+        pools, _, _ = get_dflash_cache_pools(
+            kv_cache_config.kv_cache_groups, layout, getattr(self, "vllm_config", None)
         )
+        pool_caches = {}
         slot_caches: dict[tuple[Any, ...], Any] = {}
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             layer_names = [name for name in get_kv_cache_tensor_layers(kv_cache_tensor) if name not in shared_layers]
@@ -1000,9 +1113,14 @@ class NPUModelRunner310V2(NPUModelRunner):
                         raise NotImplementedError("310P MRV2 does not support asymmetric K/V head sizes.")
                     # Symmetric NZ only: K/V share the 4D view ``kv_cache_shape[1:]``.
                     kv_view_shape = kv_cache_shape[1:]
-                    # Attention layers in the single supported attention group
-                    # need separate NZ K/V storage for each layer.
                     for name in cache_layer_names:
+                        pool_key = pools.get(name)
+                        if pool_key in pool_caches:
+                            shape, kernel_size, backend_type, tensors = pool_caches[pool_key]
+                            if (shape, kernel_size, backend_type) != (kv_view_shape, kernel_block_size, backend):
+                                raise RuntimeError("Incompatible 310P DFlash KV pool layout")
+                            kv_caches[name] = tensors
+                            continue
                         k_cache = torch_npu.empty_with_format(
                             size=kv_view_shape,
                             dtype=kv_cache_spec.dtype,
@@ -1016,6 +1134,8 @@ class NPUModelRunner310V2(NPUModelRunner):
                             acl_format=ACL_FORMAT_FRACTAL_NZ,
                         )
                         kv_caches[name] = (k_cache, v_cache)
+                        if pool_key is not None:
+                            pool_caches[pool_key] = (kv_view_shape, kernel_block_size, backend, kv_caches[name])
                         storage_ptr = k_cache.untyped_storage().data_ptr()
                         if storage_ptr not in self._attn_kv_storage_ptrs:
                             self._attn_kv_storage_ptrs.add(storage_ptr)
@@ -1024,7 +1144,11 @@ class NPUModelRunner310V2(NPUModelRunner):
                     # Hybrid recurrent state stays ND (int8 raw plus views).
                     # Main's descriptor.size is the entire virtual backing;
                     # private 310P state uses only this layer's pages.
-                    raw_size = num_blocks * kv_cache_spec.page_size_bytes
+                    # The private component-major tensor does not use the
+                    # planner's padded stride. Pool accounting uses exactly
+                    # the same compact state size as this allocation.
+                    page_bytes = get_dflash_state_page_bytes(kv_cache_spec) if pools else kv_cache_spec.page_size_bytes
+                    raw_size = num_blocks * page_bytes
 
                     def allocate_mamba_cache(
                         raw_size: int = raw_size,
@@ -1057,7 +1181,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                         return state_tensors
 
                     for name in cache_layer_names:
-                        slot_key = (share_slots[name], cache_key) if name in share_slots else None
+                        slot_key = pools.get(name, (share_slots[name], cache_key) if name in share_slots else None)
                         if slot_key is not None and slot_key in slot_caches:
                             kv_caches[name] = slot_caches[slot_key]
                             continue
@@ -1397,6 +1521,12 @@ class NPUModelRunner310V2(NPUModelRunner):
         state = getattr(self, "execute_model_state", None)
         batch = state.input_batch if state is not None else None
         spec = getattr(self, "speculator", None)
+        if getattr(spec, "uses_dflash_host_meta", False) is True:
+            try:
+                return super().sample_tokens(grammar_output)
+            finally:
+                # Sampling can exit before propose consumes this step's mirrors.
+                spec._host_meta = None
         is_mtp_310 = type(spec).__name__ == "AscendMTPSpeculator310"
         n = batch.num_reqs if batch is not None else 0
         k = getattr(self, "num_speculative_steps", 0)
@@ -1560,6 +1690,15 @@ class NPUModelRunner310V2(NPUModelRunner):
                 last_sampled_np[self._postprocess_idx_mapping_np[valid_batch_np], 0] = np.asarray(sampled_tokens_cpu)[
                     valid_batch_np, num_sampled_np[valid_batch_np] - 1
                 ]
+            if getattr(self.speculator, "uses_dflash_host_meta", False) is True:
+                self.speculator._host_meta = dict(
+                    requests=self._postprocess_idx_mapping_np[:num_reqs].copy(),
+                    num_sampled_np=self._num_sampled_cpu.numpy(),
+                    num_rejected_np=self._num_rejected_cpu.numpy(),
+                    last_sampled_np=last_sampled_np,
+                    next_prefill_np=next_prefill_np,
+                )
+                return
             set_prefill_host_meta(
                 num_reqs=num_reqs,
                 num_sampled_np=self._num_sampled_cpu.numpy(),

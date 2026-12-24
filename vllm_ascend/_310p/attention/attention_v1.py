@@ -27,6 +27,7 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
 from vllm_ascend._310p.attention.attention_mask import (
     AttentionMaskBuilder310,
     is_compressed_mask_supported,
+    make_dflash_window_mask,
 )
 from vllm_ascend._310p.attention.metadata_builder import (
     AscendAttentionMetadataBuilder310,
@@ -285,9 +286,46 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
                 non_blocking=True,
             )
 
-        if self.support_compressed_mask:
+        window = getattr(attn_metadata, "dflash_window", None)
+        if window is not None:
+            mask = getattr(attn_metadata, "dflash_window_mask", None)
+            masks = getattr(attn_metadata, "dflash_window_masks", {})
+            mask_key = (window, attn_metadata.causal)
+            if mask is None:
+                mask = masks.get(mask_key)
+            if mask is None:
+                lengths = attn_metadata.seq_lens_cpu
+                width = max(int(lengths.max()), 1) if lengths.numel() else 1
+                columns = torch.arange(width, device=query.device, dtype=torch.int32)
+                mask = make_dflash_window_mask(
+                    attn_metadata.dflash_query_positions, columns, window, attn_metadata.causal
+                )
+                masks[mask_key] = mask
+            torch_npu._npu_paged_attention_splitfuse(
+                query=query,
+                key_cache=self.key_cache,
+                value_cache=self.value_cache,
+                mask=mask,
+                block_table=block_table,
+                seq_len=qlens,
+                context_lens=attn_metadata.seq_lens,
+                num_kv_heads=self.num_kv_heads,
+                num_heads=self.num_heads,
+                scale_value=self.scale,
+                out=output_slice,
+            )
+            return output
+
+        non_causal_draft = getattr(attn_metadata, "is_dflash_draft", False) and not attn_metadata.causal
+        mask = getattr(attn_metadata, "chunk_causal_mask", None)
+        if self.support_compressed_mask and mask is None:
             # splitfuse_v2 requires fixed ND [2048, 2048]; parent build() may set FRACTAL_NZ mask.
-            mask = AttentionMaskBuilder310.get_compressed_splitfuse_mask(query.device)
+            if not non_causal_draft:
+                mask = AttentionMaskBuilder310.get_compressed_splitfuse_mask(query.device)
+            else:
+                if self.sliding_window is not None:
+                    raise RuntimeError("Missing 310P DFlash sliding-window metadata.")
+                mask = AttentionMaskBuilder310.get_compressed_non_causal_mask(query.device)
             torch_npu._npu_paged_attention_splitfuse_v2(
                 query=query,
                 key_cache=self.key_cache,
@@ -304,8 +342,12 @@ class AscendAttentionBackendImpl310(AscendAttentionBackendImpl):
             )
             return output
 
+        if non_causal_draft:
+            raise NotImplementedError("310P non-causal paged attention requires SplitFuse v2.")
+
         # Generate the specific mask for splitfuse
-        mask = AttentionMaskBuilder310.get_splitfuse_mask(attn_metadata, query.device)
+        if mask is None:
+            mask = AttentionMaskBuilder310.get_splitfuse_mask(attn_metadata, query.device)
         torch_npu._npu_paged_attention_splitfuse(
             query=query,
             key_cache=self.key_cache,
