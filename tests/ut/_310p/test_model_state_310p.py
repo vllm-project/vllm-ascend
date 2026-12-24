@@ -549,6 +549,26 @@ def test_long_qsa_replay_isolates_four_requests_and_remaps_pages(monkeypatch, na
             assert row.kv_rows.eq(page * 4).all() and row.group_rows.eq(page if native else page * 2).all()
 
 
+def test_ple_commits_pending_ids_before_history_read():
+    state = object.__new__(AscendQwen4Exp310ModelState)
+    state.ngram_context_len = 2
+    state.ngram_eos_token_id = 99
+    state.ngram_context = torch.zeros((1, 2), dtype=torch.int32)
+    states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(cpu=torch.tensor([[1, 0, 0]], dtype=torch.int32)),
+        last_sampled_tokens_cpu=torch.zeros((1, 1), dtype=torch.int64),
+    )
+    batch = SimpleNamespace(pcp=None, num_reqs=1, idx_mapping_np=np.array([0]), num_computed_tokens_np=np.array([2]))
+    event = Mock()
+    host = torch.zeros((1, 1), dtype=torch.int32)
+    event.synchronize.side_effect = lambda: host.fill_(42)
+    state._pending_host_sample = (event, host, np.array([0]), np.array([0]), np.array([1]), np.array([1]))
+    assert state._prepare_ngram_context(batch, states).tolist() == [[1, 42]]
+    assert states.last_sampled_tokens_cpu.tolist() == [[42]]
+    state.flush_sampled_history(states)
+    event.synchronize.assert_called_once()
+
+
 def test_decode_ple_stages_reordered_and_padded_rows():
     state = object.__new__(AscendQwen4Exp310ModelState)
     state.ngram_context_len = 2

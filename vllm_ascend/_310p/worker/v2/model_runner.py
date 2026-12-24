@@ -747,14 +747,9 @@ class NPUModelRunner310V2(NPUModelRunner):
         # vLLM #56456 added the trailing num_active_loras positional
         # argument; the 310P path does not use it.
         del batch_req_state
-        state = getattr(self, "model_state", None)
-        flush = getattr(state, "flush_sampled_history", None)
-        # Prefill consumes CPU history. On a stable decode the token source is
-        # device state, so let the transfer overlap layout refresh until lookup.
-        batch = self._prepare_inputs_310p(scheduler_output, batch_desc)
-        if flush is not None and batch.is_single_token_decode:
-            flush(self.req_states)
-        return batch
+        # Non-decode batches flush before reading CPU tokens. Single-token
+        # decode consumes device IDs and commits host history at PLE lookup.
+        return self._prepare_inputs_310p(scheduler_output, batch_desc)
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
         state = getattr(self, "model_state", None)

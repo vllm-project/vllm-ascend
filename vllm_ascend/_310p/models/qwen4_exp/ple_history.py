@@ -88,7 +88,7 @@ class PLEHistory:
         )
 
     def _decode_ple_inputs(self, batch, states, history):
-        tokens = states.last_sampled_tokens_cpu[batch.idx_mapping_np[: batch.num_reqs], 0]
+        tokens = torch.from_numpy(states.last_sampled_tokens_cpu.numpy()[batch.idx_mapping_np[: batch.num_reqs], 0])
         padding = batch.num_tokens_after_padding - batch.num_reqs
         if padding:
             tokens = torch.nn.functional.pad(tokens, (0, padding))
@@ -100,12 +100,15 @@ class PLEHistory:
         slots = batch.idx_mapping_np[: batch.num_reqs]
         ends = batch.num_computed_tokens_np[: batch.num_reqs]
         indices = ends[:, None] + np.arange(-self.ngram_context_len, 0)
-        history = states.all_token_ids.cpu[slots[:, None], np.maximum(indices, 0)]
+        history = states.all_token_ids.cpu.numpy()[slots[:, None], np.maximum(indices, 0)]
         if np.any(indices < 0):
-            history.masked_fill_(torch.from_numpy(indices < 0), self.ngram_eos_token_id)
-        return history
+            history[indices < 0] = self.ngram_eos_token_id
+        return torch.from_numpy(history)
 
     def _prepare_ngram_context(self, input_batch, req_states):
+        # Only the host lookup needs accepted IDs. Let the previous step
+        # overlap page staging, slot mappings and rotary position setup.
+        self.flush_sampled_history(req_states)
         if input_batch.pcp is not None:
             return super()._prepare_ngram_context(input_batch, req_states)
 

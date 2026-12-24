@@ -662,21 +662,18 @@ def test_sample_masks_token_ids_before_grammar_and_sampling(mask_token_ids: bool
     assert output.sampled_token_ids.tolist() == [2 if mask_token_ids else 1] * num_rows
 
 
-def test_qwen4_runner_overlaps_decode_build_then_flushes_history():
+def test_qwen4_decode_defers_history_until_ple_lookup():
     runner = object.__new__(NPUModelRunner310V2)
     runner.req_states = object()
     state = Mock()
     runner.model_state = state
     batch = SimpleNamespace(is_single_token_decode=True)
     runner._prepare_inputs_310p = Mock(return_value=batch)
-    trace = Mock()
-    trace.attach_mock(state.flush_sampled_history, "flush")
-    trace.attach_mock(runner._prepare_inputs_310p, "prepare")
     scheduler = object()
     desc = SimpleNamespace(cg_mode=model_runner_module.CUDAGraphMode.FULL)
     assert runner.prepare_inputs(scheduler, None, desc, 0) is batch
-    assert [call[0] for call in trace.mock_calls] == ["prepare", "flush"]
-    state.flush_sampled_history.assert_called_once_with(runner.req_states)
+    runner._prepare_inputs_310p.assert_called_once_with(scheduler, desc)
+    state.flush_sampled_history.assert_not_called()
 
 
 @pytest.mark.parametrize(("finished_req_ids", "sync_count"), [({"finished"}, 1), (set(), 0)])

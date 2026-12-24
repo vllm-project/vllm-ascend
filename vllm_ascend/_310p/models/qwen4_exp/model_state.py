@@ -180,7 +180,3 @@ class AscendQwen4Exp310ModelState(QSAPageState, PLEHistory, AscendQwen4ExpModelS
         if active:
             padding_base = getattr(self, "_padding_base", None)
             prepare_ple_graph_inputs(metadata, batch, self._graph_ple, self._graph_query_len, capture, padding_base)
-
-    def prepare_inputs(self, input_batch, req_states):
-        self.flush_sampled_history(req_states)
-        return super().prepare_inputs(input_batch, req_states)
