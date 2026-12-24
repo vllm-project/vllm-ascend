@@ -1,0 +1,7 @@
+pr: 28164
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 text generation can interleave two loop passes across four
+      pipeline stages with `--pipeline-parallel-size 4 --enforce-eager`.
+      Use data parallel size 1 and leave expert parallelism disabled.
