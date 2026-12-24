@@ -127,7 +127,7 @@ class TestStairLoadStatistics(unittest.TestCase):
             predicted_mean_ratios=np.full(3, np.nan),
             imbalance_ratios=np.ones((3, 4)),
         )
-        values = torch.arange(9, dtype=torch.float64).reshape(1, 1, 3)
+        values = torch.arange(6, dtype=torch.float64).reshape(2, 1, 3)
         stats = PreparedLoadShard(values, np.array([1]), np.array([1, 1]))
 
         with patch.object(policy, "plan_sharded_rebalance", return_value=plan) as planner:
@@ -143,7 +143,7 @@ class TestStairLoadStatistics(unittest.TestCase):
         get_eplb_group.return_value.cpu_group.size.return_value = 2
         get_eplb_group.return_value.cpu_group.rank.return_value = 1
         stats = EplbStats(
-            global_expert_load_window=torch.arange(9, dtype=torch.float64).reshape(1, 1, 3),
+            global_expert_load_window=torch.arange(3, dtype=torch.float64).reshape(1, 1, 3),
             num_replicas=2,
             num_groups=1,
             num_nodes=1,
