@@ -205,6 +205,7 @@ def run_mla_attention_backend(
 
             mock_layer_entry = MagicMock()
             mock_layer_entry.impl.rope_metadata_source = None
+            mock_layer_entry.impl.model_writes_cos_sin = False
             for layer_name in ["placeholder"]:
                 vllm_config.compilation_config.static_forward_context[layer_name] = mock_layer_entry
 
