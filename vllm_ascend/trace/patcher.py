@@ -39,7 +39,7 @@ def iter_namelist_paths() -> list[Path]:
         else:
             logger.warning(
                 "VLLM_ASCEND_TRACE is enabled but PROFILING_NAMELIST does not "
-                "exist: %s. Falling back to packaged vLLM 0.23 namelist.",
+                "exist: %s. Falling back to the packaged trace namelist.",
                 custom_path,
             )
 
@@ -115,7 +115,10 @@ def apply_trace_patches(scope: str) -> None:
         return
 
     for path in paths:
-        _apply_trace_patches_from_path(path, scope)
+        try:
+            _apply_trace_patches_from_path(path, scope)
+        except Exception:
+            logger.exception("Failed to apply trace namelist %s; it is skipped", path)
     _APPLIED_SCOPES.add(scope)
 
 
