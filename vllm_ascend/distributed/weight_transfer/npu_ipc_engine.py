@@ -295,6 +295,21 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
             torch.distributed.barrier()
         torch.npu.synchronize()
 
+    def _sync_packed_chunk(self, failed: bool) -> None:
+        """Agree on the update result before any rank reuses the IPC buffer."""
+        if not torch.distributed.is_initialized() or torch.distributed.get_world_size() == 1:
+            self._post_send_sync()
+            return
+
+        # Replace the per-chunk barrier with a status reduction. A barrier in
+        # finally alone would let peers enter the next gather without the sender.
+        device = "cpu" if torch.distributed.get_backend() == "gloo" else "npu"
+        status = torch.tensor([int(failed)], dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(status)
+        torch.npu.synchronize()
+        if not failed and status.item():
+            raise RuntimeError("NPU IPC sender failed to update a packed weight chunk")
+
     def _send_packed(self, source: "WeightSource") -> None:
         """Send weights in bounded-memory chunks (packed mode)."""
         # Both supported versions drive the WeightSource iter_full protocol.
@@ -306,18 +321,17 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
             buffer_size_bytes=self.packed_buffer_size_bytes,
         ):
             ipc_handle = self._all_gather_and_merge_handles([chunk.ipc_handle])[0]
-            if self.is_sender:
-                update_info = NPUIPCWeightTransferUpdateInfo(
-                    names=chunk.names,
-                    dtype_names=chunk.dtype_names,
-                    shapes=chunk.shapes,
-                    ipc_handles=ipc_handle,
-                    tensor_sizes=chunk.tensor_sizes,
-                )
-                self.client.update_weights(asdict(update_info))
-            # Per-chunk barrier: the producer reuses a single IPC buffer
-            # across chunks. Without syncing every rank here, non-sender
-            # ranks race ahead and overwrite their buffer while their
-            # colocated worker is still reading the current chunk, silently
-            # corrupting the transfer.
-            self._post_send_sync()
+            failed = True
+            try:
+                if self.is_sender:
+                    update_info = NPUIPCWeightTransferUpdateInfo(
+                        names=chunk.names,
+                        dtype_names=chunk.dtype_names,
+                        shapes=chunk.shapes,
+                        ipc_handles=ipc_handle,
+                        tensor_sizes=chunk.tensor_sizes,
+                    )
+                    self.client.update_weights(asdict(update_info))
+                failed = False
+            finally:
+                self._sync_packed_chunk(failed)

@@ -321,6 +321,42 @@ def test_packed_sender_waits_before_reusing_each_chunk(is_sender):
 
 
 @pytest.mark.parametrize("is_sender", [False, True])
+def test_packed_update_failure_stops_every_rank_before_buffer_reuse(is_sender):
+    engine = object.__new__(NPUIPCTrainerWeightTransferEngine)
+    engine.client = MagicMock()
+    engine.client.update_weights.side_effect = ValueError("update rejected")
+    engine.is_sender = is_sender
+    engine.npu_uuid = "node-0"
+    engine.packed_buffer_size_bytes = 16
+    reports = []
+
+    def chunks(**kwargs):
+        yield NPUPackedIpcChunk(
+            names=["w"], dtype_names=["float32"], shapes=[[4]], tensor_sizes=[16], ipc_handle={"node-0": (0,)}
+        )
+        pytest.fail("packed buffer reused after the sender failed")
+
+    def reduce_status(status, **kwargs):
+        reports.append(status.item())
+        status.fill_(1)  # The sender reported failure.
+
+    with (
+        patch.object(engine, "_all_gather_and_merge_handles", side_effect=lambda handles: handles),
+        patch(f"{_MODULE}.packed_npu_ipc_producer", side_effect=chunks),
+        patch.object(torch.distributed, "is_initialized", return_value=True),
+        patch.object(torch.distributed, "get_world_size", return_value=2),
+        patch.object(torch.distributed, "get_backend", return_value="gloo"),
+        patch.object(torch.distributed, "barrier", side_effect=AssertionError("unmatched barrier")),
+        patch.object(torch.distributed, "all_reduce", side_effect=reduce_status),
+        patch.object(torch, "npu", MagicMock(), create=True),
+        pytest.raises(ValueError if is_sender else RuntimeError, match="update rejected" if is_sender else "sender"),
+    ):
+        engine._send_packed(MagicMock())
+    assert reports == [int(is_sender)]
+    assert engine.client.update_weights.call_count == int(is_sender)
+
+
+@pytest.mark.parametrize("is_sender", [False, True])
 def test_multi_rank_handles_are_merged_and_synchronized_on_npu(is_sender):
     engine = object.__new__(NPUIPCTrainerWeightTransferEngine)
     engine.is_sender = is_sender
