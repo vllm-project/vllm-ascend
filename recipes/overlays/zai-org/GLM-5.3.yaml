@@ -291,55 +291,6 @@ presets:
     workload: Legacy TP8 layout. Check native FP8 compatibility with RC1 before deployment.
     image:
       vllm: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
-  ascend_a2_w8a8c8_colocated:
-    label: A2 W8A8C8 on four nodes
-    hardware: ascend_910b
-    strategy: multi_node_dep
-    variants: [ascend_w8a8c8]
-    default: true
-    workload: 135,000 tokens on four A2 nodes with one TP8 rank per node.
-    source:
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.2.html#glm52-53-5-1-2-a2
-    select:
-      nodes: 4
-      features: {spec_decoding: mtp, tool_calling: false}
-    data_parallel_lb: internal
-    args:
-      - '--tensor-parallel-size'
-      - '8'
-      - '--data-parallel-size-local'
-      - '1'
-      - '--data-parallel-rpc-port'
-      - '12980'
-      - '--api-server-count'
-      - '1'
-      - '--max-model-len'
-      - '135000'
-      - '--max-num-seqs'
-      - '128'
-      - '--max-num-batched-tokens'
-      - '8192'
-      - '--safetensors-load-strategy'
-      - prefetch
-      - '--enable-prefix-caching'
-      - '--async-scheduling'
-      - '--compilation-config'
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-      - '--additional-config'
-      - '{"scheduler_config":{"enable_balance_scheduling":true},"ascend_compilation_config":{"fuse_muls_add":true},"multistream_overlap_shared_expert":true,"enable_flashcomm1":true}'
-    env:
-      HCCL_IF_IP: $NODE_IP
-      HCCL_SOCKET_IFNAME: $IFACE_NAME
-      TP_SOCKET_IFNAME: $IFACE_NAME
-      VLLM_RPC_TIMEOUT: '360000'
-      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
-      HCCL_EXEC_TIMEOUT: '3600'
-      HCCL_CONNECT_TIMEOUT: '120'
-      OMP_PROC_BIND: 'false'
-      OMP_NUM_THREADS: '10'
-      ACL_OP_INIT_MODE: '1'
-      CPU_AFFINITY_CONF: '1'
-      VLLM_ENGINE_READY_TIMEOUT_S: '1200'
   ascend_a3_w8a8c8_single:
     label: A3 W8A8C8 on one node
     hardware: ascend_910c

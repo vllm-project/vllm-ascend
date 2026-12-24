@@ -213,67 +213,6 @@ variants:
     hardware_overrides:
       ascend_950dt: *container_dt
 presets:
-  ascend_a2_w8a8_colocated:
-    label: A2 W8A8 · 2 nodes · TP8 × DP2
-    hardware: ascend_910b
-    strategy: multi_node_dep
-    variants: [ascend_w8a8]
-    default: true
-    data_parallel_lb: internal
-    description: Two 8-NPU A2 hosts share one API endpoint. Each host runs one TP8 rank with MTP3.
-    image: *image_a2
-    source:
-      label: GLM-5.3-Flash §5.2 · A2
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.3-Flash.html#glm53-flash-5-2-a2
-      revision: &tutorial_revision ce59f5c5777074c25d0ed974e6c08d40a7748f50
-    select:
-      frontend: python
-      nodes: 2
-      kv_offload: 'off'
-      features: {reasoning: false, tool_calling: false, spec_decoding: mtp}
-    args:
-      - --host
-      - 0.0.0.0
-      - --port
-      - '8000'
-      - --api-server-count
-      - '1'
-      - --data-parallel-rpc-port
-      - '12321'
-      - --tensor-parallel-size
-      - '8'
-      - --data-parallel-size-local
-      - '1'
-      - --max-model-len
-      - '133120'
-      - --max-num-seqs
-      - '32'
-      - --max-num-batched-tokens
-      - '8192'
-      - --limit-mm-per-prompt
-      - '{"image":1,"video":0}'
-      - --gpu-memory-utilization
-      - '0.85'
-      - --compilation-config
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[4,8,16,32,64,96,128]}'
-    env:
-      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-      HCCL_OP_EXPANSION_MODE: AIV
-      HCCL_BUFFSIZE: '1024'
-      VLLM_RPC_TIMEOUT: '3600000'
-      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
-      HCCL_EXEC_TIMEOUT: '3600'
-      HCCL_CONNECT_TIMEOUT: '1200'
-      GLOO_SOCKET_IFNAME: $IFACE_NAME
-      TP_SOCKET_IFNAME: $IFACE_NAME
-      HCCL_SOCKET_IFNAME: $IFACE_NAME
-      HCCL_IF_IP: $NODE_IP
-      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
-    runbook: >-
-      Use two 8-NPU A2 servers with one TP8 rank each. Set HEAD_IP to node 0 on
-      both servers, and set NODE_IP and IFACE_NAME locally. Start node 0 with
-      `--api-server-count 1` and run node 1 headless. Send requests to node 0 on port 8000.
-
   ascend_a2_w8a8_pd:
     label: A2 W8A8 · 2P + 2D · external Prefill DP
     hardware: ascend_910b
@@ -654,7 +593,7 @@ presets:
     source:
       label: GLM-5.3-Flash §5.1 · A3
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.3-Flash.html#glm53-flash-5-1-a3
-      revision: *tutorial_revision
+      revision: &tutorial_revision ce59f5c5777074c25d0ed974e6c08d40a7748f50
     description: >-
       One A3 host with 16 NPUs, INT8 KV cache, BF16 SSM state and MTP5.
       For Docker, add -v /etc/hccn.conf:/etc/hccn.conf:ro before the image name.

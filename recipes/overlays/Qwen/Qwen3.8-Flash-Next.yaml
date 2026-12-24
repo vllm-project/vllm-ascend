@@ -1,6 +1,6 @@
 # Overlay for Qwen/Qwen3.8-Flash-Next on Huawei Ascend.
 # Aligned with docs/source/tutorials/models/Qwen3.8-Flash-Next.md (v0.35.0rc1 / main):
-# - A2 (ascend_910b): Eco-Tech/Qwen3.8-Flash-Next-w4a8 (colocated TP8, two-node 1P1D TP4xPP2 + TP2xDP4)
+# - A2 (ascend_910b): Eco-Tech/Qwen3.8-Flash-Next-w4a8 (two-node 1P1D TP4xPP2 + TP2xDP4)
 # - A3 (ascend_910c): Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 default (colocated TP8, single-host 1P1D TP2xPP4 + TP2xDP4)
 # - 950DT (ascend_950dt): Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp default (colocated TP4, single-host 1P1D TP2xDP2 + TP2xDP2)
 meta:
@@ -308,45 +308,6 @@ variants:
           pip: false
 
 presets:
-  a2_single_node:
-    label: A2 single service, TP8 (W4A8)
-    hardware: ascend_910b
-    strategy: single_node_tp
-    tp: 8
-    variants: [ascend_w4a8]
-    default: true
-    select:
-      frontend: python
-      features:
-        reasoning: true
-        tool_calling: true
-        spec_decoding: true
-    args:
-      - '--port'
-      - '8088'
-      - '--served-model-name'
-      - 'qwen3.8-flash-next'
-      - '--data-parallel-size'
-      - '1'
-      - '--enable-expert-parallel'
-      - '--max-model-len'
-      - '131072'
-      - '--max-num-seqs'
-      - '8'
-      - '--max-num-batched-tokens'
-      - '4096'
-      - '--gpu-memory-utilization'
-      - '0.93'
-      - '--engram-config'
-      - '{"cpu_offload":true,"dp_shared_memory":false}'
-      - '--compilation-config'
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-      - '--additional-config'
-      - '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
-    env:
-      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
-      HCCL_OP_EXPANSION_MODE: AIV
-
   ascend_a2_w4a8_pd:
     label: A2 W4A8 PD Separation (two-node 1P1D)
     hardware: ascend_910b
