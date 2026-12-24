@@ -31,6 +31,13 @@ class XliteWorker(NPUWorker):
         self.xlite_runner = runner = XliteModelRunnerV2(self.vllm_config, self.device)
         return runner
 
+    def _deferred_non_torch_memory_bytes(self) -> int:
+        # Profiling bypasses the wrapper. Reserve the pool without creating streams before graph capture.
+        wrapper = self.xlite_runner.runner_model
+        if wrapper._runtime_initialized:
+            return 0
+        return wrapper.tensor_pool_size_mib * (1 << 20)
+
     def compile_or_warm_up_model(self):
         # Currently, the xlite runner does not need explicit compilation or warmup
         if not hasattr(self, "xlite_runner"):

@@ -502,6 +502,41 @@ def xlite_worker_module(monkeypatch):
                     package.xlite_worker = previous_attribute
 
 
+@pytest.mark.parametrize("initialized, pool_mib, reserved_mib", [(False, 103, 103), (True, 103, 0), (False, 0, 0)])
+def test_xlite_kv_budget_reserves_pending_pool(monkeypatch, xlite_worker_module, initialized, pool_mib, reserved_mib):
+    from contextlib import nullcontext
+
+    from vllm_ascend.worker import worker as module
+
+    worker = object.__new__(xlite_worker_module.XliteWorker)
+    worker.device = "npu:0"
+    worker.parallel_config = SimpleNamespace(data_parallel_size=1)
+    worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
+    worker.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=None))
+    worker.requested_memory = 512 << 20
+    worker.init_snapshot = SimpleNamespace(free_memory=worker.requested_memory)
+    wrapper = Mock(_runtime_initialized=initialized, tensor_pool_size_mib=pool_mib)
+    worker.model_runner = worker.xlite_runner = Mock(runner_model=wrapper, model_memory_usage=256 << 20)
+    profile = SimpleNamespace(
+        before_profile=SimpleNamespace(torch_peak=0),
+        after_profile=SimpleNamespace(free_memory=240 << 20),
+        weights_memory=256 << 20,
+        non_torch_increase=16 << 20,
+        torch_peak_increase=32 << 20,
+    )
+    monkeypatch.setattr(module, "maybe_apply_startup_plan", lambda _: None)
+    monkeypatch.setattr(module, "memory_profiling", lambda *a, **kw: nullcontext(profile))
+    monkeypatch.setattr(module, "set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(module.torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 32 << 20})
+    monkeypatch.setattr(worker, "_scale_kv_cache_memory_for_multi_group", lambda size: size // 2)
+    monkeypatch.setattr(worker, "_apply_kv_offload_decode_memory_constraints", lambda size: size)
+    monkeypatch.setattr(worker, "_apply_kvpp_memory_budget", lambda size: size)
+
+    assert worker.determine_available_memory() == ((208 - reserved_mib) << 20) // 2
+    assert worker.non_torch_memory == (16 + reserved_mib) << 20
+    wrapper._ensure_runtime.assert_not_called()
+
+
 @pytest.mark.parametrize("xlite", [False, True], ids=["default", "xlite"])
 def test_encoder_only_worker_token_capacity(worker_constructor, xlite_worker_module, xlite):
     from vllm_ascend import utils
