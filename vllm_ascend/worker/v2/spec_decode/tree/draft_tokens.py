@@ -35,10 +35,14 @@ class TreeDraftTokensHandler(DraftTokensHandler):
         self.speculator = speculator
 
     def set_draft_tokens(self, input_batch: InputBatch, draft_tokens: torch.Tensor) -> None:
-        # MRV2 passes only K columns after #57053. The completed tree proposal
-        # is already in request state, where storage retains its B-column width.
-        if not draft_tokens.shape[1]:
-            return super().set_draft_tokens(input_batch, draft_tokens)
-        num_nodes = self.speculator.tree_shape.validate_selected_nodes(self.speculator.tree_builder.num_selected_nodes)
-        tokens = self.req_states.draft_tokens[input_batch.idx_mapping, :num_nodes]
-        super().set_draft_tokens(input_batch, tokens)
+        # MRV2 pads the request-state tail with -1 on a shortened step.
+        # Only a full-depth proposal may expand back to the tree budget.
+        shape = self.speculator.tree_shape
+        width = draft_tokens.shape[1]
+        if width:
+            nodes = shape.validate_selected_nodes(self.speculator.tree_builder.num_selected_nodes)
+            if width < shape.depth:
+                draft_tokens = draft_tokens[:, : min(width, nodes)]
+            else:
+                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping, :nodes]
+        super().set_draft_tokens(input_batch, draft_tokens)

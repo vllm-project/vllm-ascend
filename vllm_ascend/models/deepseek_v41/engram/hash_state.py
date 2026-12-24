@@ -32,6 +32,7 @@ from vllm.triton_utils import triton
 
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.engram_hash import _engram_req_index_kernel, _hash_ids_kernel
+from vllm_ascend.tree_config import TreeSpecDecodeConfig
 
 _HASH_BLOCK_TOKENS = 32
 
@@ -114,7 +115,9 @@ def create_engram_hash_state(
     layout = EngramLayout.from_config(config)
     assert layout is not None, "Engram hash state needs at least one Engram layer"
     state = AscendNgramHashState(vllm_config, layout, AscendEngramSlotCache(swa_cache_layer))
+    tree = TreeSpecDecodeConfig.parse((vllm_config.additional_config or {}).get("tree_spec_decode", {}))
     state.register_hash_warmup(
+        tree_width=tree.budget if tree.enabled else 0,
         image_token_id=config.image_token_id,
         image_pad_token_id=getattr(config, "image_pad_token_id", config.image_token_id + 1),
         row_sharded=row_sharded,
@@ -215,7 +218,7 @@ class AscendNgramHashState(NgramHashState):
         return output
 
     def register_hash_warmup(
-        self, *, image_token_id: int, image_pad_token_id: int, row_sharded: bool, layer_first: bool
+        self, *, image_token_id: int, image_pad_token_id: int, row_sharded: bool, layer_first: bool, tree_width: int = 0
     ) -> None:
         # MRV2 uses contiguous input and lookback buffers. Token and request
         # counts are dynamic, but masking and the output layout specialize.
@@ -250,6 +253,12 @@ class AscendNgramHashState(NgramHashState):
                         layer_first=layer_first,
                     )
                 )
+        if tree_width:
+            # Parents and counts match allocate_layout's root-excluded INT32
+            # storage. Keep the linear signatures for prefill and dummy runs.
+            parents = TritonWarmupTensor(torch.int32, shape=(1, tree_width))
+            counts = TritonWarmupTensor(torch.int32, shape=(1,))
+            cases += [dict(case, tree_parents=parents, tree_num_nodes=counts, TREE_WIDTH=tree_width) for case in cases]
         _HASH_IDS.register_warmup(tuple(cases))
 
     def _hash_launch_args(

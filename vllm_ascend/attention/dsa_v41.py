@@ -762,6 +762,8 @@ class AscendDSAV41Impl:
     def _can_use_mqa(self, prepared_indexer, metadata):
         if (
             not self.use_deepselect_indexer
+            # Both dense cache preparation and MQA selection assume linear causality.
+            or getattr(metadata.swa, "tree_plan", None) is not None
             or prepared_indexer.quantized_query is None
             or metadata.indexer.cache.max_cache_seq_len <= 0
         ):

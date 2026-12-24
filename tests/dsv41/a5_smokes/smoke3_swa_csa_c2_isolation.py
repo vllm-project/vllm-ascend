@@ -13,6 +13,8 @@ from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.mixed_quant_attention import qsmla, write_attention_cache
 from vllm_ascend.ops.triton.compressor.compressor_triton import _cube_core_num
+from vllm_ascend.worker.v2.spec_decode.tree.commit import commit_verified, publish_packed
+from vllm_ascend.worker.v2.spec_decode.tree.kv_binding import CachePlane
 
 
 def sparse(paths, width):
@@ -51,9 +53,16 @@ def verify(x, score, q, paths, serial=False):
     write_attention_cache(win, i32([PAGE]).long(), x[:1].bfloat16(), kind="win")
     write_attention_cache(win, slots, x[1:].bfloat16(), kind="win")
     write_attention_cache(cmp, slots, pooled, kind="cmp")
-    ori, ol = sparse([[0] + [PAGE + j for j in p] for p in paths], 128)
-    ci, cl = sparse([[PAGE + j for j in p[::2]] for p in paths], 512)
-    starts = i32([0, n])
+    output = attend(
+        q, win, cmp, [[0] + [PAGE + j for j in p] for p in paths], [[PAGE + j for j in p[::2]] for p in paths], [1, 2]
+    )
+    return output, pooled, (win, cmp, state, prev)
+
+
+def attend(q, win, cmp, windows, compressed, pages):
+    ori, ol = sparse(windows, 128)
+    ci, cl = sparse(compressed, 512)
+    starts = i32([0, len(windows)])
     task = ops.mixed_quant_sparse_flash_mla_metadata(
         ol,
         cl,
@@ -68,7 +77,7 @@ def verify(x, score, q, paths, serial=False):
         has_cmp_kv=True,
     )
     swa = SimpleNamespace(
-        block_table=i32([[1, 2]]),
+        block_table=i32([pages]),
         seq_lens=None,
         ori_sparse_indices=ori,
         ori_topk_length=ol,
@@ -88,30 +97,91 @@ def verify(x, score, q, paths, serial=False):
         compressed_lengths=cl,
     )
     assert output.isfinite().all()
-    return output, pooled
+    return output
+
+
+def commit_and_continue(buffers, paths, x, score, q):
+    win, cmp, state, projected = buffers
+    ring = state.state_cache.kv_cache
+    # Real history page 1, private page 2. Node 3 is C, whose path skips B.
+    table = i32([[1]])
+    scratch = SimpleNamespace(req_pages_cpu=(2,), req_lane_offsets_cpu=(0,))
+    records = [(CachePlane(cache, table, ratio, PAGE, 2), scratch) for cache, ratio in ((win, 1), (cmp, 2))]
+    plan = dict(
+        n_req=1,
+        req_cu=(0, 5),
+        query_start_loc=i32([0, 5]),
+        prefix=i32([1]),
+        start=i32([1] * 5).long(),
+        counts=i32([4]),
+        max_q=3,
+        depths=i32([len(p) - 1 for p in paths]),
+        ancestors=i32([p + [0] * (3 - len(p)) for p in paths]),
+        records=records,
+        rings=[(ring, projected, i32([1]))],
+        publish=[publish_packed],
+    )
+    acceptance = SimpleNamespace(active=i32([1]).bool(), endpoint_node=i32([3]).long())
+    # publish_packed dispatches commit_packed_scratch_rows_direct and commit_ring_rows.
+    expected_win, expected_cmp, expected_ring = win.clone(), cmp.clone(), ring.clone()
+    expected_win[1, 1:4] = win[2, [0, 1, 3]]
+    expected_cmp[1, :2] = cmp[2, [0, 3]]
+    expected_ring[1, 1:4, 0] = projected[[0, 1, 3]]
+    commit_verified(SimpleNamespace(tree_plan=plan), acceptance)
+    for actual, expected in ((win, expected_win), (cmp, expected_cmp), (ring, expected_ring)):
+        assert torch.equal(actual, expected), "commit changed a rejected or unrelated row"
+
+    # Destroy scratch. Decode position 4, then 5 to force a C2 residual read
+    # from the updated ring. Only the committed page is present in the table.
+    win[2].zero_()
+    cmp[2].zero_()
+    outputs = []
+    state._ring_pooled = state._ring_pooled[:1]
+    for offset, pos in enumerate((4, 5)):
+        row = x[offset : offset + 1]
+        pooled = DeepseekV41Compressor.pool_projected(
+            state,
+            row,
+            score[offset : offset + 1],
+            SimpleNamespace(c2_ring_metadata=i32([[pos], [1], [0], [0], [1]]), max_query_len=1),
+            prev_rows=None,
+            prev_row_indices=None,
+            normalize=False,
+        )
+        write_attention_cache(win, i32([PAGE + pos]).long(), row.bfloat16(), kind="win")
+        if pos % 2:
+            write_attention_cache(cmp, i32([PAGE + pos // 2]).long(), pooled, kind="cmp")
+        outputs.append(
+            attend(q[offset : offset + 1], win, cmp, [list(range(pos + 1))], [list(range((pos + 1) // 2))], [1])
+        )
+    return torch.cat(outputs), ring
 
 
 def main():
     torch.manual_seed(7)
-    x, score = torch.randn(2, 7, 512, device="npu", dtype=torch.float32).unbind()
-    q = torch.randn(6, 64, 512, device="npu", dtype=torch.bfloat16)
+    x, score = torch.randn(2, 8, 512, device="npu", dtype=torch.float32).unbind()
+    q = torch.randn(7, 64, 512, device="npu", dtype=torch.bfloat16)
     paths = [[0], [0, 1], [0, 2], [0, 1, 3], [0, 2, 4]]
-    out, pool = verify(x[:6], score[:6], q[:5], paths)
+    out, pool, original = verify(x[:6], score[:6], q[:5], paths)
     for path in paths[-2:]:
         rows = [0] + [i + 1 for i in path]
-        ref, latent = verify(x[rows], score[rows], q[path], [list(range(j + 1)) for j in range(3)], True)
+        ref, latent, _ = verify(x[rows], score[rows], q[path], [list(range(j + 1)) for j in range(3)], True)
         torch.testing.assert_close(out[path], ref, rtol=0.015, atol=0.015)
         torch.testing.assert_close(pool[path][::2], latent[::2])
     x[[3, 5]] *= 100
     score[[3, 5]] += 100
-    alt, _ = verify(x[:6], score[:6], q[:5], paths)
+    alt, _, mutated = verify(x[:6], score[:6], q[:5], paths)
     torch.testing.assert_close(out[[0, 1, 3]], alt[[0, 1, 3]], atol=0, rtol=0)
-    # Continue with the accepted source rows only, including the new query.
-    keep = [0, 1, 2, 4, 6]
-    linear = [list(range(i + 1)) for i in range(4)]
-    ref, _ = verify(x[keep], score[keep], q[[0, 1, 3, 5]], linear, True)
-    nxt, _ = verify(x, score, q, paths + [[0, 1, 3, 5]])
-    torch.testing.assert_close(nxt[-1], ref[-1], rtol=0.015, atol=0.015)
+    keep = [0, 1, 2, 4, 6, 7]
+    linear = [list(range(i + 1)) for i in range(5)]
+    ref, _, serial = verify(x[keep], score[keep], q[[0, 1, 3, 5, 6]], linear, True)
+    continuations = []
+    for buffers in (original, mutated):
+        nxt, ring = commit_and_continue(buffers, paths, x[6:], score[6:], q[5:])
+        assert torch.equal(ring, serial[2].state_cache.kv_cache)
+        torch.testing.assert_close(nxt, ref[-2:], rtol=0.015, atol=0.015)
+        continuations.append(nxt)
+    torch.testing.assert_close(*continuations, rtol=0, atol=0)
     print("PASS packed SWA/CSA, C2 isolation, accepted continuation")
 
 

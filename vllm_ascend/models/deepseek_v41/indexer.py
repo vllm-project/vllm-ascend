@@ -280,6 +280,7 @@ class DeepseekV41Indexer(nn.Module):
             )
             if producer:
                 candidates.copy_(linear_candidates)
+        live = plan["req_valid"][:, None]
         used = (plan["prefix"] // ratio).int().contiguous()
         common = dict(
             cu_seqlens_q=plan["query_start_loc"].int().contiguous(),
@@ -297,8 +298,12 @@ class DeepseekV41Indexer(nn.Module):
         if consumer:
             if len(cache) != 3 or block_size != 8:
                 raise ValueError("A5 QSLI requires folded 8-row candidate blocks")
+            # The linear pass needs its original candidate lengths on every
+            # consumer. Only the prefix pass excludes prefill and empty prefixes.
+            # Keep zero-prefix tree rows live for the private ancestor merge.
+            prefix_lengths = torch.where(live & (plan["start"][:, None] >= ratio), lengths, 0).contiguous()
             op_meta = ops.quant_sparse_lightning_indexer_metadata(
-                lengths, **common, **geometry, quant_mode=1, candidate_block_size=block_size
+                prefix_lengths, **common, **geometry, quant_mode=1, candidate_block_size=block_size
             )
             ids, values = ops.quant_sparse_lightning_indexer(
                 q,
@@ -306,7 +311,7 @@ class DeepseekV41Indexer(nn.Module):
                 weights,
                 qs,
                 candidates,
-                lengths,
+                prefix_lengths,
                 topk,
                 1,
                 block_size,
@@ -337,10 +342,8 @@ class DeepseekV41Indexer(nn.Module):
                 return_value=True,
             )
             if producer:
-                live = plan["req_valid"][:, None]
-                if plan["mixed"]:
-                    blocks = torch.where(live[:, :, None], blocks, candidates)
-                    counts = torch.where(live, counts, lengths)
+                blocks = torch.where(live[:, :, None], blocks, candidates if plan["mixed"] else -1)
+                counts = torch.where(live, counts, lengths if plan["mixed"] else 0)
                 candidates.copy_(blocks)
                 lengths.copy_(counts)
         joint, sizes = merge_a5_tree_indexer_topk(
@@ -359,9 +362,8 @@ class DeepseekV41Indexer(nn.Module):
         )
         winners = joint.squeeze(1)
         if plan["mixed"]:
-            mask = plan["tree_rows"][:, None]
-            winners = torch.where(mask, winners, selected)
-            sizes = torch.where(mask, sizes, selected_lengths)
+            winners = torch.where(live, winners, selected)
+            sizes = torch.where(live, sizes, selected_lengths)
         selected.copy_(winners)
         selected_lengths.copy_(sizes)
         return selected, candidates

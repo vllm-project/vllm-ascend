@@ -5,7 +5,6 @@
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 
 
 def select_candidates(logits, width, *, keep_origin_chain=False):
@@ -100,35 +99,9 @@ class MarkovScorer(IndependentScorer):
         if self.model is not None:
             emb = self.model.markov_embed(ctx.frontier_tokens)
             emb_2d = emb.reshape(-1, emb.shape[-1])
-            used_fused = False
-            if logits.ndim == 3 and logits.shape[0] == 1 and logits.shape[1] == 1:
-                inner = getattr(self.model, "model", None)
-                head = getattr(inner, "markov_head", None) if inner is not None else None
-                w2 = getattr(head, "markov_w2", None) if head is not None else None
-                lp = getattr(self.model, "logits_processor", None)
-                w2_w = getattr(w2, "weight", None)
-                if (
-                    w2 is not None
-                    and getattr(w2, "bias", False) is None
-                    and getattr(lp, "scale", None) == 1.0
-                    and getattr(lp, "soft_cap", None) is None
-                    and isinstance(w2_w, torch.Tensor)
-                    and w2_w.ndim == 2
-                    and w2_w.dtype == torch.bfloat16
-                    and emb_2d.dtype == torch.bfloat16
-                    and logits.dtype == torch.bfloat16
-                    and emb_2d.is_contiguous()
-                    and logits.stride(-1) == 1
-                    and w2_w.shape[0] == logits.shape[-1]
-                    and w2_w.shape[1] == emb_2d.shape[1]
-                    and w2_w.device == emb_2d.device
-                    and logits.device == emb_2d.device
-                ):
-                    logits = F.linear(emb_2d, w2_w, logits[0, 0]).view(*emb.shape[:-1], -1)
-                    used_fused = True
-            if not used_fused:
-                bias = self.model.markov_bias(emb_2d)
-                logits = logits + bias.view(*emb.shape[:-1], -1)
+            # Preserve the rounded Markov projection before the separate logit add.
+            bias = self.model.markov_bias(emb_2d)
+            logits = logits + bias.view(*emb.shape[:-1], -1)
         scores, ids, origin = select_candidates(logits, state.width, keep_origin_chain=keep_origin_chain)
         if self.model is not None:
             ids = self.model.map_draft_to_target(ids)

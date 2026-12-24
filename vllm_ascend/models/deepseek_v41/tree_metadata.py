@@ -5,6 +5,7 @@
 from dataclasses import replace
 
 import torch
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.ops import packaged_attention as ops
@@ -91,10 +92,30 @@ def prepare_tree_attention(metadata, q, compressed_lengths, window_size):
     swa, attention = metadata.swa, metadata.attention
     plan = swa.tree_plan
     ratio = attention.compress_ratio if attention is not None else 0
-    task = swa.a5_smla_plans[ratio]
-    wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task))
+    if get_tensor_model_parallel_world_size() != 1 or q.ndim != 3 or q.shape[1] != 64:
+        raise ValueError("A5 tree attention requires TP=1 with 64 query heads")
+    plans = getattr(swa, "a5_smla_plans", None)
+    if plans is None or plans.get(ratio) is None:
+        raise RuntimeError(f"Missing A5 tree MLA plan for compression ratio {ratio}")
+    if ratio and compressed_lengths is None:
+        raise ValueError("Tree CSA requires per-token Top-K lengths")
+    task = plans[ratio]
     width = swa.block_table.shape[1]
     key = (width, swa.storage_block_size, window_size)
+    # One step owns fixed visibility, including mixed prompt rows. The
+    # upstream candidate coverage check guarantees the same Top-K cardinality
+    # across layers of a ratio, even when index winners change. Slicing the
+    # shared length buffer creates a new Python object for each layer.
+    layout = None
+    if ratio:
+        layout = (compressed_lengths.data_ptr(), compressed_lengths.shape, compressed_lengths.stride())
+    signature = (key, ratio, layout)
+    cache = plan.setdefault("mla_metadata", {})
+    bound = plan.setdefault("mla_bindings", {})
+    needs_binding = bound.get(id(task)) != signature
+    if needs_binding:
+        wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task))
+
     windows = plan.setdefault("windows", {})
     if key not in windows:
         indices, lengths = build_a5_tree_ori_indices(
@@ -108,24 +129,25 @@ def prepare_tree_attention(metadata, q, compressed_lengths, window_size):
         windows[key] = indices, lengths
     indices, lengths = windows[key]
     qsl = plan["query_start_loc"].int().contiguous()
-    if ratio and compressed_lengths is None:
-        raise ValueError("Tree CSA requires per-token Top-K lengths")
-    cmp = compressed_lengths if ratio else torch.zeros_like(lengths)
-    task.copy_(
-        ops.mixed_quant_sparse_flash_mla_metadata(
-            lengths,
-            cmp,
-            cu_seqlens_q=qsl,
-            num_heads_q=64,
-            num_heads_kv=1,
-            head_dim=512,
-            quant_mode=1,
-            layout_q="TND",
-            layout_kv="PA_BBND",
-            has_ori_kv=True,
-            has_cmp_kv=bool(ratio),
-        )
-    )
+    if needs_binding:
+        if signature not in cache:
+            cache[signature] = ops.mixed_quant_sparse_flash_mla_metadata(
+                lengths,
+                compressed_lengths if ratio else torch.zeros_like(lengths),
+                cu_seqlens_q=qsl,
+                num_heads_q=64,
+                num_heads_kv=1,
+                head_dim=512,
+                quant_mode=1,
+                layout_q="TND",
+                layout_kv="PA_BBND",
+                has_ori_kv=True,
+                has_cmp_kv=bool(ratio),
+            )
+        # Keep each native producer's identity and restore its contents if
+        # another visibility contract reused the same destination buffer.
+        task.copy_(cache[signature])
+        bound[id(task)] = signature
     swa = replace(
         swa,
         ori_sparse_indices=indices,
