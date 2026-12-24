@@ -88,7 +88,7 @@ permissions:
 jobs:
   prepare:
     name: Prepare CI context
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 10
     # Only prepare (which never executes PR code on repository_dispatch) gets
     # checks: write to reset the ci-gate Check Run to in_progress; all test
@@ -122,6 +122,7 @@ jobs:
       cpu_ut_versions: ${{ steps.ctx.outputs.cpu_ut_versions }}
       lint_vllm_ref: ${{ steps.ctx.outputs.lint_vllm_ref }}
       lint_image: ${{ steps.ctx.outputs.lint_image }}
+      codeql_image: ${{ steps.ctx.outputs.codeql_image }}
       has_codeql: ${{ steps.ctx.outputs.has_codeql }}
       codeql_matrix: ${{ steps.ctx.outputs.codeql_matrix }}
     steps:
@@ -150,6 +151,7 @@ jobs:
           PAYLOAD_PR: ${{ github.event.client_payload.pull_request.number }}
           PAYLOAD_COMMENT: ${{ github.event.client_payload.github.payload.comment.id }}
           PAYLOAD_ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
+          CI_IMAGE_REGISTRY: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}
         run: python3 .github/workflows/scripts/pr_ci_prepare.py resolve
 
       - name: Post unauthorized comment
@@ -249,6 +251,7 @@ jobs:
           BASE_REF: ${{ steps.resolve.outputs.base_ref }}
           HAS_MAIN2MAIN: ${{ steps.resolve.outputs.mode == 'main2main' }}
           PR_TITLE: ${{ steps.resolve.outputs.pr_title }}
+          CI_IMAGE_REGISTRY: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}
         run: python3 .github/workflows/scripts/pr_ci_prepare.py context
 
   pre-commit:
@@ -265,7 +268,7 @@ jobs:
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
-    runs-on: linux-amd64-cpu-8-hk
+    runs-on: linux-cpu-8
     container:
       image: ${{ needs.prepare.outputs.lint_image }}
     steps:
@@ -369,12 +372,16 @@ jobs:
     # Shift-left CodeQL scanning in parallel with pre-commit (PR #26298).
     # Language detection runs inside prepare (0 extra codeql-detect job);
     # docs-only PRs skip this job entirely.
+    # Keep diff-informed queries enabled to support incremental overlay analysis.
+    # codeql_gate.py compares raw SARIF findings with open alerts on the base
+    # branch by rule ID and file path, without filtering by changed lines.
     name: codeql (${{ matrix.language }})
     permissions:
       contents: read
       security-events: read
     env:
-      CODEQL_ACTION_DIFF_INFORMED_QUERIES: "false"
+      # Must match ARG CODEQL_BUNDLE_VERSION in Dockerfile.codeql.
+      CODEQL_BUNDLE_VERSION: "2.27.7"
     needs: [prepare]
     if: >-
       ${{
@@ -385,8 +392,10 @@ jobs:
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
-    runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 20
+    runs-on: ${{ matrix.language == 'python' && 'linux-cpu-4' || 'linux-cpu-2' }}
+    container:
+      image: ${{ needs.prepare.outputs.codeql_image }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -397,17 +406,55 @@ jobs:
           ref: ${{ needs.prepare.outputs.head_sha }}
           persist-credentials: false
 
-      - name: Mark workspace safe for git
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Prepare CodeQL workspace
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # Keep the database on the job container's filesystem, outside runner temp.
+          db=$(mktemp -d /tmp/codeql.XXXXXXXX)
+          echo "CODEQL_DB_DIR=$db" >> "$GITHUB_ENV"
+
+      - name: Register prebuilt CodeQL toolcache
+        env:
+          PREBUILT_CODEQL_TOOLCACHE: /opt/codeql-toolcache
+        run: |
+          src="$PREBUILT_CODEQL_TOOLCACHE/CodeQL/${CODEQL_BUNDLE_VERSION}/x64"
+          dst="$RUNNER_TOOL_CACHE/CodeQL/${CODEQL_BUNDLE_VERSION}/x64"
+          if [ ! -x "$src/codeql/codeql" ]; then
+            echo "::warning::prebuilt CodeQL toolcache not found at $src; falling back to downloading the bundle"
+            exit 0
+          fi
+          mkdir -p "$(dirname "$dst")"
+          rm -rf "$dst" "${dst}.complete"
+          ln -s "$src" "$dst"
+          : > "${dst}.complete"
+
+      - name: Register prebuilt overlay-base database
+        if: matrix.language == 'python'
+        env:
+          PREBUILT_OVERLAY_BASE: /opt/codeql-overlay-base
+        run: |
+          src="$PREBUILT_OVERLAY_BASE"
+          if [ ! -d "$src/python" ] || [ ! -f "$src/base-database-oids.json" ]; then
+            echo "::notice::prebuilt overlay-base database not found at $src; running a full CodeQL scan"
+            exit 0
+          fi
+          start=$(date +%s)
+          cp -a "$src/." "${CODEQL_DB_DIR:?}/"
+          elapsed=$(( $(date +%s) - start ))
+          size=$(du -sh "$CODEQL_DB_DIR" | cut -f1)
+          files=$(find "$CODEQL_DB_DIR" -type f | wc -l)
+          echo "Copied Python overlay base in ${elapsed}s ($size, $files files)"
+          echo "CODEQL_OVERLAY_DATABASE_MODE=overlay" >> "$GITHUB_ENV"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
+          db-location: ${{ env.CODEQL_DB_DIR }}
           tools: linked
-          ram: 3072
-          threads: 2
+          # Auto-detection can see host CPUs instead of the job pod's quota.
+          threads: ${{ matrix.language == 'python' && 4 || 2 }}
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@v4
@@ -416,31 +463,26 @@ jobs:
           output: sarif-results
           upload: never
           upload-database: false
-          ram: 3072
-          threads: 2
-
-      - name: Checkout gate script from the base commit
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.base_sha }}
-          sparse-checkout: |
-            .github/workflows/scripts
-          sparse-checkout-cone-mode: false
-          path: base-scripts
-          persist-credentials: false
+          threads: ${{ matrix.language == 'python' && 4 || 2 }}
 
       - name: Fail on alerts introduced by this PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BASE_REF: ${{ needs.prepare.outputs.base_ref }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
         run: |
-          gate=base-scripts/.github/workflows/scripts/codeql_gate.py
-          if [ -f "$gate" ]; then
-            python3 "$gate" sarif-results
-          else
-            echo "::notice::No codeql_gate.py on the base commit; running the PR copy for this run."
-            python3 .github/workflows/scripts/codeql_gate.py sarif-results
+          # Fetch only the trusted gate, without a second checkout and its post-job hook.
+          gate=$(mktemp /tmp/codeql-gate.XXXXXXXX)
+          trap 'rm -f "$gate"' EXIT
+          status=$(curl -sS --retry 2 --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw+json" \
+            -o "$gate" -w '%{http_code}' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/codeql_gate.py?ref=${BASE_SHA:?}")
+          if [ "$status" != 200 ] || [ ! -s "$gate" ]; then
+            echo "::error::Could not load codeql_gate.py from $BASE_SHA (HTTP $status)"
+            exit 1
           fi
+          python3 -I "$gate" sarif-results
 
       - name: Upload CodeQL SARIF results
         if: ${{ always() }}
@@ -467,9 +509,9 @@ jobs:
           needs.prepare.outputs.mode == 'main2main'
         )
       }}
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.scope-smoke.outputs.has_tests || steps.noop.outputs.has_tests }}
       test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.scope-smoke.outputs.test_groups || steps.noop.outputs.test_groups }}
@@ -824,7 +866,7 @@ jobs:
     permissions:
       contents: read
       statuses: write
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     timeout-minutes: 15
     steps:
       - name: Compute suite verdict

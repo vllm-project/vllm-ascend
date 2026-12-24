@@ -1,4 +1,3 @@
-import math
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -32,9 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
-    infer_cache_transfer_granularity,
-    infer_cacheable_group_ids,
-    infer_group_block_sizes,
+    PoolCachePolicy,
     infer_group_cache_families,
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
@@ -66,7 +63,7 @@ def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
     return request.prompt_token_ids
 
 
-class BaseKVPoolScheduler(ABC):
+class BaseKVPoolScheduler(PoolCachePolicy, ABC):
     """Shared request tracking, metadata, and cache lifecycle for pool schedulers."""
 
     shared_pool_enabled = False
@@ -81,7 +78,7 @@ class BaseKVPoolScheduler(ABC):
         self.vllm_config = vllm_config
         if transfers_mtp_cache(vllm_config):
             self.shared_mtp_lookahead = vllm_config.num_prefill_lookahead_tokens
-        self.use_layerwise = use_layerwise
+        self._init_transfer_policy(vllm_config, use_layerwise)
         self.kv_cache_config = kv_cache_config
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self.shared_groups = None
@@ -105,55 +102,31 @@ class BaseKVPoolScheduler(ABC):
             else [0]
         )
         self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
-        self.num_mamba_speculative_blocks_by_group = self._infer_mamba_groups()
-        self.kv_role = vllm_config.kv_transfer_config.kv_role
-        self.enable_lookup = extra_config.get("enable_lookup", self.kv_role != "kv_consumer")
-        self.load_async = vllm_config.kv_transfer_config.kv_connector_extra_config.get("load_async", False)
+        self.num_mamba_speculative_blocks_by_group = {} if self.capacity_only else self._infer_mamba_groups()
         kv_event_config = vllm_config.kv_events_config
         self.enable_kv_events = bool(kv_event_config and kv_event_config.enable_kv_cache_events)
         self.retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
-        self.save_decode_cache = vllm_config.kv_transfer_config.kv_connector_extra_config.get(
-            "save_decode_cache", False
-        )
-        self.can_put = self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         # request_id -> (vllm cached tokes, kvpool cached tokens)
         self.load_specs: dict[str, LoadSpec] = {}
         self.pcp_size = getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
         self.dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
 
-        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
-        self.use_eagle = False
         self.use_eagle_block_drop = False
-        self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
-        self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
-        if self.shared_groups is not None:
-            self.cacheable_group_ids = self.shared_groups["prefix_groups"]
+        assert kv_cache_config is not None, "AscendStore requires Core's resolved KV cache configuration"
+        self._init_cache_blocks(
+            kv_cache_config,
+            vllm_config.cache_config.block_size,
+            self.dcp_size,
+            hisparse=has_hisparse_cache_layout(kv_cache_config),
+            prefix_groups=self.shared_groups["prefix_groups"] if self.shared_groups is not None else None,
+        )
+        self._block_size = self.grouped_block_size[0]
         self.swa_group_ids: set[int] = set()
         if kv_cache_groups is not None:
             for group_id in self.cacheable_group_ids:
                 if issubclass(kv_cache_groups[group_id].manager_cls, (SlidingWindowManager, RSWAManager)):
                     self.swa_group_ids.add(group_id)
-        self.grouped_block_size = infer_group_block_sizes(
-            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
-        )
-        assert kv_cache_config is not None, "AscendStore requires Core's resolved KV cache configuration"
-        self.hash_block_size = kv_cache_config.hash_block_size
-        for group_id in self.cacheable_group_ids:
-            group_block_size = self.grouped_block_size[group_id]
-            assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
-        self._block_size = self.grouped_block_size[0]
-        self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
-        # Layerwise and HiSparse external transfers use complete pages.
-        self.enable_partial_hash_hits = (
-            not use_layerwise
-            and self.shared_groups is None
-            and not has_hisparse_cache_layout(kv_cache_config)
-            and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
-        )
-        self.cache_transfer_granularity = infer_cache_transfer_granularity(
-            self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
-        )
-        self.cache_coordinator = self._build_cache_coordinator()
+        self.cache_coordinator = None if self.capacity_only else self._build_cache_coordinator()
         # request_id -> full_token_ids
         self._request_trackers: dict[str, RequestTracker] = {}
         self._finished_partial_tail_metas: dict[str, ReqMeta] = {}
