@@ -211,6 +211,9 @@ def _attn_group(backend, builder):
 @pytest.mark.parametrize("fail", [False, True])
 def test_c2_calibration_scopes_scratch_pages_without_replacing_step_timing(monkeypatch, fail):
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.ascend_config = SimpleNamespace(
+        adaptive_verification_config=SimpleNamespace(cost_mode="static", dp_mode="local")
+    )
     runner.model_state = SimpleNamespace(c2_calibration=None)
     runner.attn_groups = [[_attn_group(DeepseekV41StateBackend, Mock())]]
     runner.kv_cache_config = SimpleNamespace(num_blocks=3)
@@ -248,6 +251,7 @@ def test_c2_calibration_scopes_scratch_pages_without_replacing_step_timing(monke
         manager.set_initial_cost_curves.assert_called_once_with([valid])
     assert runner.step_timing is collector
     assert runner.model_state.c2_calibration is None
+    assert runner._av_policy is None
 
 
 def _adaptive_manager_kwargs(groups, enabled=True, steps=3):

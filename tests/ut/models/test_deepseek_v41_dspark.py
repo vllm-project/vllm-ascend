@@ -45,6 +45,7 @@ from vllm_ascend.worker.v2 import model_runner
 )
 def test_calibrated_verification_requires_model_opt_in_and_supported_topology(monkeypatch, target_cls, tp, enabled):
     runner = model_runner.NPUModelRunner.__new__(model_runner.NPUModelRunner)
+    runner.attn_groups = []
     runner.model = target_cls.__new__(target_cls)
     torch.nn.Module.__init__(runner.model)
     runner.ascend_config = SimpleNamespace(

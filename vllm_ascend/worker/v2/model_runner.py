@@ -770,7 +770,7 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
-    def profile_adaptive_verification(self) -> None:
+    def _profile_verification_costs(self) -> None:
         # Scope writable state to Core's timing loop, after graph capture.
         from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
 
@@ -816,7 +816,7 @@ class NPUModelRunner(GPUModelRunner):
 
     def profile_adaptive_verification(self) -> None:
         self._av_policy = None
-        super().profile_adaptive_verification()
+        self._profile_verification_costs()
         cfg = self.ascend_config.adaptive_verification_config
         if cfg.cost_mode == "static" and cfg.dp_mode == "local":
             return
