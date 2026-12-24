@@ -568,10 +568,16 @@ def test_model_rope_shares_group_metadata_without_overwriting_runner_buffers():
 
 
 @pytest.mark.parametrize("cycles", [2, 3])
+@pytest.mark.parametrize("hisparse", [False, True])
 @pytest.mark.parametrize("anchor", [1, 2])
-def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, cycles, anchor):
+def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, cycles, anchor, hisparse):
     value = config()
     text = value.model_config.hf_config
+    if hisparse:
+        value.cache_config.cache_dtype = "fp8"
+        value.attention_config = SimpleNamespace(hisparse_config=object())
+        monkeypatch.setattr(glm54_model, "get_sparse_mla_index_group_max_rows", lambda _: 8)
+        monkeypatch.setattr(glm54_model, "SparseMLAIndexGroupBuilder", lambda buffer, rows: object())
     text.loop_cycles = cycles
     text.hidden_size, text.vocab_size = 4, 8
     text.rms_norm_eps = 1e-5
@@ -627,6 +633,11 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     assert len(list(model.layers.parameters())) == 6
     implementations = [layer.self_attn.mla_attn.impl for layer in model.layers if isinstance(layer, PhysicalLayer)]
     assert len(implementations) == 6
+    if hisparse:
+        assert implementations[2].index_group_builder is implementations[3].index_group_builder
+        assert implementations[2].index_group_builder is not implementations[4].index_group_builder
+    else:
+        assert all(impl.index_group_builder is None for impl in implementations)
     window = model.layers[4].self_attn.mla_attn
     assert window.impl.source is model.layers[2].self_attn.mla_attn.mla_attn
     assert implementations[2].topk_indices_buffer is implementations[3].topk_indices_buffer
@@ -766,3 +777,17 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     positions = torch.arange(6).repeat(3, 1)
     torch.testing.assert_close(model(None, positions, inputs_embeds=inputs), inputs)
     assert value.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+
+def test_legacy_dummy_loop_bounds():
+    value = config()
+    value.model_config.hf_config = SimpleNamespace(
+        glm54_dummy=True,
+        loop_start_layer=2,
+        loop_end_layer=4,
+        loop_window_size=128,
+        num_hidden_layers=6,
+        num_attention_heads=16,
+    )
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
+    assert value.model_config.hf_config.loop_swa_window == 128

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm import envs as vllm_envs
+from vllm.config import KVTransferConfig
+from vllm.config.attention import HiSparseConfig
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts, resolve_kv_cache_layout
@@ -17,19 +19,29 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
+from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
+    KVCacheGroupRole,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.core.test_kv_cache_config_builder import builder_inputs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
+from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
 from vllm_ascend.models.glm54.attention import Glm54SFAImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 from vllm_ascend.models.glm54.config import GlmLoopTextConfig
 from vllm_ascend.models.glm54.loop import LoopKVCache
 from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -537,3 +549,206 @@ def test_disabled_hybrid_management_is_rejected():
     config.scheduler_config.disable_hybrid_kv_cache_manager = True
     with pytest.raises(ValueError, match="hybrid"):
         make_groups(config, specs)
+
+
+def make_hisparse_config(specs):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["Glm54DummyForCausalLM"], model_type="glm_moe_dsa"),
+            max_model_len=1024,
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
+        compilation_config=SimpleNamespace(
+            static_forward_context={name: SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64) for name in specs}
+        ),
+    )
+
+
+@pytest.mark.parametrize("use_ascend_store,use_memfabric_pd", [(False, False), (True, False), (False, True)])
+def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_store, use_memfabric_pd):
+    specs = {
+        "model.layers.0.attn": MLAAttentionSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=576,
+            dtype=torch.bfloat16,
+            topk_buffer_width=2048,
+            cache_role=SparseCacheRole.SPARSE,
+            is_index_group_leader=True,
+        ),
+        "model.layers.0.indexer": AscendSFAIndexerCacheSpec(
+            block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
+        ),
+        "model.layers.1.attn": AscendMLAAttentionSpec(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_size=128,
+            num_kv_heads=1,
+            head_size=576,
+            dtype=torch.bfloat16,
+        ),
+    }
+    config = make_hisparse_config(specs)
+    config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
+    config.model_config.hf_text_config = SimpleNamespace(model_type="glm_loop_text", index_topk=2048)
+    config.model_config.supports_kv_cache_grouping = False
+    config.cache_config.kv_cache_layout = KVCacheLayout.BLNHC
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLNHC
+    config.speculative_config = None
+    host_connector = {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"host_pool_gib": 1},
+    }
+    config.kv_transfer_config = KVTransferConfig(**host_connector)
+    if use_ascend_store:
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [host_connector, {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"}]
+            },
+        )
+    if not use_memfabric_pd:
+        monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
+    else:
+        from vllm.v1.hisparse import backend as core_hisparse_backend
+
+        from vllm_ascend.platform import NPUPlatform
+
+        config.parallel_config = SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            world_size=2,
+            nnodes_within_dp=1,
+            distributed_executor_backend="mp",
+        )
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    host_connector,
+                    {
+                        "kv_connector": "MooncakeConnectorV2",
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+                    },
+                ]
+            },
+        )
+        monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
+
+    builder = make_builder(config)
+    assert type(builder) is AscendKVCacheConfigBuilder
+    layers = builder_inputs(specs)
+    layers["model.layers.1.attn"] = SlidingWindowManager.layer_config(specs["model.layers.1.attn"], sliding_window=128)
+    groups = builder.get_kv_cache_groups(config, layers)
+
+    host, indexer, resident, hot, window = groups
+    assert host.host_resident
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager as HiSparseHostManager
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
+
+    assert host.manager_cls is HiSparseHostManager
+    assert host.layer_names == ["model.layers.0.attn"]
+    assert indexer.role is KVCacheGroupRole.HISPARSE_INDEXER
+    if use_ascend_store:
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
+            AscendStoreHiSparseResidentSpec,
+        )
+    resident_spec_type = AscendStoreHiSparseResidentSpec if use_ascend_store else HiSparseResidentSpec
+    assert all(type(spec) is resident_spec_type for spec in resident.kv_cache_specs.values())
+    assert all(isinstance(spec, HiSparseHotSpec) for spec in hot.kv_cache_specs.values())
+    assert window.layer_names == ["model.layers.1.attn"] and not window.host_resident
+    assert window.manager_cls is SlidingWindowManager
+    placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
+    assert placement.num_blocks == 32
+    assert placement.hisparse_host_num_blocks > 0
+    assert placement.hisparse_shared_host_pool is use_memfabric_pd
+    sizes = {tensor.size for tensor in placement.kv_cache_tensors if not tensor.host_resident}
+    assert sizes == {32 * _pool_bytes_per_block_from_builder(builder, config, groups)}
+
+
+@pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_moe_dsa"])
+def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type):
+    specs = {}
+    indexers = {0, 1, *range(2, 78, 4)}
+    for layer in range(78):
+        name = f"model.layers.{layer}"
+        if layer in indexers:
+            specs[name + ".indexer"] = AscendSFAIndexerCacheSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.float8_e4m3fn,
+                scale_dim=1,
+                scale_dtype=torch.float32,
+                cache_sparse_li_c8=True,
+                cache_role=SparseCacheRole.INDEXER,
+            )
+        specs[name + ".attn"] = MLAAttentionSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.float8_e4m3fn,
+            topk_buffer_width=2048,
+            cache_role=SparseCacheRole.SPARSE,
+            is_index_group_leader=layer in indexers,
+            block_stride_alignment=656,
+        )
+        if 26 <= layer < 54:
+            specs[name + ".loop"] = AscendMLAAttentionSpec(
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                block_size=128,
+                num_kv_heads=1,
+                head_size=656,
+                dtype=torch.float8_e4m3fn,
+                block_stride_alignment=656,
+                cache_sparse_sfa_c8=True,
+            )
+    config = make_hisparse_config(specs)
+    config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
+    config.model_config.max_model_len = 33792
+    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
+    config.scheduler_config.max_num_batched_tokens = 2048
+    config.max_in_flight_tokens = 2048
+    config.model_config.hf_text_config = SimpleNamespace(model_type=model_type, index_topk=2048)
+    config.model_config.supports_kv_cache_grouping = False
+    config.cache_config.kv_cache_layout = KVCacheLayout.BLNHC
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLNHC
+    config.speculative_config = None
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 12}
+    )
+    monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
+    builder = make_builder(config)
+    assert type(builder) is AscendKVCacheConfigBuilder
+    layers = builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656))
+    for name, spec in specs.items():
+        if name.endswith(".loop"):
+            layers[name] = SlidingWindowManager.layer_config(spec, sliding_window=128)
+    groups = builder.get_kv_cache_groups(config, layers)
+
+    (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
+    assert indexer.block_size == 128
+    assert all(spec.block_size == 128 for spec in indexer.kv_cache_specs.values())
+    window_names = {name for name in specs if name.endswith(".loop")}
+    windows = [group for group in groups if window_names.intersection(group.layer_names)]
+    assert sorted(name for group in windows for name in group.layer_names) == sorted(window_names)
+    assert all(group.block_size == 128 for group in windows)
+
+    stride = _pool_bytes_per_block_from_builder(builder, config, groups)
+    spec = specs["model.layers.0.indexer"]
+    assert stride % spec.head_size == 0
+    assert stride % 656 == 0
+    placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
+    assert placement.num_blocks == 32

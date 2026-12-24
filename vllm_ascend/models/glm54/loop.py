@@ -12,8 +12,11 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
-from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
-from vllm_ascend.models.glm54.attention import LoopAttentionImpl
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+from vllm_ascend.models.glm54.attention import Glm54SFAMetadataBuilder, LoopAttentionImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 
 
@@ -104,6 +107,13 @@ def use_model_rope(positions, frequency, axes, dtype, layer_names: tuple[str, ..
         context.attn_metadata = original
 
 
+class Glm54WindowBackend(AscendSFABackend):
+    @staticmethod
+    def get_builder_cls():
+        # The window is device-resident and has no HiSparse swap state.
+        return Glm54SFAMetadataBuilder
+
+
 class LoopKVCache(nn.Module, AttentionLayerBase):
     """An engine-managed window with its own page table and no parameters."""
 
@@ -118,14 +128,36 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
         self.kv_cache = torch.tensor([])
         self.kv_lora_rank = source.kv_lora_rank
         self.qk_rope_head_dim = source.qk_rope_head_dim
-        self.impl = LoopAttentionImpl(source, window)
+        if isinstance(source.impl, AscendHiSparseImpl):
+            from vllm_ascend.models.glm54.hisparse import HiSparseLoopAttentionImpl
+
+            self.impl = HiSparseLoopAttentionImpl(source, window)
+        else:
+            self.impl = LoopAttentionImpl(source, window)
         context[prefix] = self
 
     def get_attn_backend(self):
+        if isinstance(self.impl.source.impl, AscendHiSparseImpl):
+            return Glm54WindowBackend
         return self.impl.source.get_attn_backend()
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig):
-        return self.impl.source.get_kv_cache_spec(vllm_config)
+        source = self.impl.source
+        spec = source.get_kv_cache_spec(vllm_config)
+        if isinstance(source.impl, AscendHiSparseImpl):
+            return AscendMLAAttentionSpec(
+                block_size=spec.block_size,
+                num_kv_heads=spec.num_kv_heads,
+                head_size=C8_ROW_BYTES,
+                dtype=source.impl.c8_cache_dtype,
+                cache_dtype_str=spec.cache_dtype_str,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                cache_sparse_sfa_c8=True,
+                block_stride_alignment=spec.block_size * C8_ROW_BYTES,
+                dcp_sharded=False,
+            )
+        return spec
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> Glm54WindowLayerConfig:
         config = SlidingWindowManager.layer_config(self.get_kv_cache_spec(vllm_config), sliding_window=self.impl.window)

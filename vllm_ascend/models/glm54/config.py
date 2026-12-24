@@ -17,6 +17,16 @@ GLM54_MTP_TYPE = "glm_loop_mtp"
 
 
 def _validate_loop_config(config) -> Glm54Layout:
+    if getattr(config, "glm54_dummy", False) is True and not hasattr(config, "loop_prelude_layers"):
+        # Legacy dummy checkpoints encode the loop as an exclusive layer range.
+        start, end = config.loop_start_layer, config.loop_end_layer
+        if type(start) is not int or type(end) is not int:
+            raise ValueError("GLM-5.4 loop bounds must be integers")
+        config.loop_prelude_layers = start
+        config.loop_layers = end - start
+        config.loop_coda_layers = config.num_hidden_layers - end
+        config.loop_cycles = 2
+        config.loop_swa_window = config.loop_window_size
     layout = Glm54Layout.from_config(config)
     coda = getattr(config, "loop_coda_layers", None)
     if type(coda) is not int or layout.first_loop_end + coda != layout.physical_layers:
@@ -24,6 +34,8 @@ def _validate_loop_config(config) -> Glm54Layout:
     window = getattr(config, "loop_swa_window", None)
     if type(window) is not int or window <= 0:
         raise ValueError("GLM-5.4 requires a positive integer window size")
+    if getattr(config, "glm54_dummy", False) is True:
+        return layout
     if config.index_topk != GLM54_INDEX_TOPK:
         raise ValueError(f"GLM-5.4 requires index_topk={GLM54_INDEX_TOPK}")
     if config.n_group != 1 or config.topk_group != 1 or not config.norm_topk_prob:
@@ -73,6 +85,13 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
 
     @staticmethod
     def get_ascend_mla_backends():
+        from vllm.config import get_current_vllm_config_or_none
+
+        current = get_current_vllm_config_or_none()
+        if getattr(getattr(current, "attention_config", None), "hisparse_config", None) is not None:
+            # Let the platform select HiSparse and its indexer instead of the layer-major backends.
+            return None, None
+
         from vllm_ascend.models.glm54.attention import Glm54IndexerBackend, Glm54SFABackend
 
         return Glm54SFABackend, Glm54IndexerBackend
@@ -274,10 +293,14 @@ def validate_glm54_config(vllm_config):
     spec = vllm_config.speculative_config
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 only supports speculative decoding with method='mtp'")
-    if vllm_config.kv_transfer_config is not None:
-        raise ValueError("GLM-5.4 text generation requires colocated KV cache")
+    transfer = vllm_config.kv_transfer_config
     if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-        raise ValueError("GLM-5.4 text generation does not support HiSparse")
+        if transfer is not None and not transfer.has_connector("HiSparseConnector"):
+            raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
+        if cache_dtype not in ("int8", "fp8"):
+            raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
+    elif transfer is not None:
+        raise ValueError("GLM-5.4 text generation requires colocated KV cache")
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
         raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
     if getattr(parallel, "enable_eplb", False):
