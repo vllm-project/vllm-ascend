@@ -16,9 +16,6 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             raise ValueError("Ascend Mistral 5 currently supports the Nano and Flash preview checkpoints only")
         if model_config.dtype != torch.bfloat16:
             raise ValueError("Mistral 5 requires --dtype bfloat16")
-        mm = model_config.multimodal_config
-        if mm is not None and not mm.language_model_only:
-            raise ValueError("Mistral 5 requires --language-model-only")
         if model_config.quantization or model_config.quantization_config:
             raise ValueError("Mistral 5 uses the original MXFP4 checkpoint. Omit --quantization.")
         quant = model_config.model_arch_config.quantization_config

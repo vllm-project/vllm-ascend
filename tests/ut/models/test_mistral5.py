@@ -89,6 +89,29 @@ class TestMistral5Nano(unittest.TestCase):
         Mistral5NanoConfig.verify_and_update_model_config(model)
         self.assertEqual(text.nano_topk, 2048)
 
+    def test_multimodal_config(self):
+        for hidden_size, latent_size in ((3072, 768), (5632, 1536)):
+            with self.subTest(hidden_size=hidden_size):
+                text = SimpleNamespace(
+                    hidden_size=hidden_size, moe_latent_size=latent_size, linear_num_householder=3, index_topk=2048
+                )
+                vision = SimpleNamespace(image_token_id=10)
+                config = SimpleNamespace(
+                    hf_config=SimpleNamespace(text_config=text, vision_config=vision),
+                    hf_text_config=text,
+                    multimodal_config=SimpleNamespace(language_model_only=False),
+                    dtype=torch.bfloat16,
+                    quantization=None,
+                    quantization_config=None,
+                    model_arch_config=SimpleNamespace(quantization_config={"quant_method": "mistral5"}),
+                    max_model_len=2048,
+                )
+                Mistral5NanoConfig.verify_and_update_model_config(config)
+                self.assertFalse(config.multimodal_config.language_model_only)
+                self.assertIs(config.hf_config.vision_config, vision)
+                self.assertEqual(config.hf_config.text_config.nano_topk, 2048)
+                self.assertIsNone(config.model_arch_config.quantization_config)
+
     def test_nano_decode_graph_is_opt_in(self):
         config = SimpleNamespace(
             model_config=SimpleNamespace(enforce_eager=True),
