@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from pydantic import ValidationError
 from torch.nn import functional as F
 from vllm.config.compilation import CUDAGraphMode
 
@@ -45,8 +46,7 @@ def valid_config():
 
 @pytest.mark.parametrize("size", [0, 1, 2, 4, 8])
 def test_shared_size_is_independent_of_dense_mlp(size):
-    config = FinegrainedTPConfig(shared_expert_tensor_parallel_size=size)
-    config._validate_preconditions(valid_config())
+    config = FinegrainedTPConfig(vllm_config=valid_config(), shared_expert_tensor_parallel_size=size)
     assert config.mlp_tensor_parallel_size == 1
     assert config.shared_expert_tensor_parallel_size == size
 
@@ -70,8 +70,8 @@ def test_shared_size_is_independent_of_dense_mlp(size):
 def test_shared_tp_rejects_unsafe_config(section, key, value, error):
     vc = valid_config()
     setattr(getattr(vc, section) if section else vc, key, value)
-    with pytest.raises((ValueError, AssertionError), match=error):
-        FinegrainedTPConfig(shared_expert_tensor_parallel_size=2)._validate_preconditions(vc)
+    with pytest.raises(ValidationError, match=error):
+        FinegrainedTPConfig(vllm_config=vc, shared_expert_tensor_parallel_size=2)
 
 
 def test_shared_tp_rejects_negative_size():
@@ -83,12 +83,11 @@ def test_shared_tp_rejects_negative_size():
 def test_shared_tp_config_for_qwen3_moe_with_only_routed_experts(shared_size):
     vc = valid_config()
     vc.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_moe", num_experts=128)
-    config = FinegrainedTPConfig(shared_expert_tensor_parallel_size=shared_size)
     if shared_size > 1:
-        with pytest.raises(ValueError, match="requires a model with shared experts"):
-            config._validate_preconditions(vc)
+        with pytest.raises(ValidationError, match="requires a model with shared experts"):
+            FinegrainedTPConfig(vllm_config=vc, shared_expert_tensor_parallel_size=shared_size)
     else:
-        config._validate_preconditions(vc)
+        config = FinegrainedTPConfig(vllm_config=vc, shared_expert_tensor_parallel_size=shared_size)
         assert not config.requires_graph(vc)
 
 
@@ -256,18 +255,18 @@ def test_kimi_k31_qkv_tp_uses_the_outer_model_type():
     vc = valid_config()
     vc.model_config.hf_config = SimpleNamespace(model_type="kimi_k31")
     vc.model_config.hf_text_config = SimpleNamespace(model_type="kimi_linear", linear_attn_config={"num_heads": 4})
-    config = FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=2)
-    config._validate_preconditions(vc)
+    config = FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=2)
+    assert config.requires_graph(vc)
     vc.model_config.hf_config.model_type = "kimi_k3"
     with pytest.raises(ValueError, match="supports GLM-5.3-Flash and Kimi-K3.1 only"):
-        config._validate_preconditions(vc)
+        FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=2)
 
 
 def test_gproj_tp_accepts_kimi_k31_with_kimi_linear_text_config():
     vc = valid_config()
     vc.model_config.hf_config = SimpleNamespace(model_type="kimi_k31")
     vc.model_config.hf_text_config = SimpleNamespace(model_type="kimi_linear")
-    FinegrainedTPConfig(gproj_tensor_parallel_size=2)._validate_preconditions(vc)
+    FinegrainedTPConfig(vllm_config=vc, gproj_tensor_parallel_size=2)
 
 
 @pytest.mark.parametrize("dcp", [1, 2])
@@ -276,6 +275,5 @@ def test_glm_qkv_keeps_eager_execution_contract(dcp):
     vc.model_config.hf_text_config = SimpleNamespace(model_type="glm5_next", linear_num_heads=4)
     vc.parallel_config.decode_context_parallel_size = dcp
     vc.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    config = FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=2)
-    config._validate_preconditions(vc)
+    config = FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=2)
     assert not config.requires_graph(vc)

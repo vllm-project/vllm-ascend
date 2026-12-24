@@ -934,8 +934,8 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
     If GPU-specific or currently unsupported parameters are set by the user,
     log a warning and reset them to safe values.
 
-    ``additional_config`` is not modified here. It is validated and derived on the
-    typed config by ``AscendConfig.derive_and_validate``, which runs after this step.
+    This step leaves ``additional_config`` unchanged. The typed configs validate
+    the settings and derive their effective values during construction.
     """
     model_config = vllm_config.model_config
     # ==================== 1. Model Config ====================

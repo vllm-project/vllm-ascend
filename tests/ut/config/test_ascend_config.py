@@ -26,7 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from vllm.config import DeviceConfig, KernelConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -39,6 +39,7 @@ from vllm_ascend.ascend_config import (
     AscendFusionConfig,
     AscendWarmupConfig,
     DyntraLBConfig,
+    EngramOffloadConfig,
     EplbConfig,
     FinegrainedTPConfig,
     KVPPConfig,
@@ -64,7 +65,6 @@ from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabl
 
 def test_shared_engram_config_schema():
     import pytest
-    from pydantic import TypeAdapter
 
     config = SharedEngramConfig(backend="a3", endpoints=["owner:29500"])
     assert config.backend == "a3" and config.endpoints == ["owner:29500"]
@@ -189,48 +189,35 @@ class TestQuantizedAllReduceConfig(TestBase):
                 QuantizedAllReduceConfig(quant_dtype=value)
 
     def test_mxfp8_requires_a5(self):
-        config = QuantizedAllReduceConfig(enable=True, quant_dtype="mxfp8")
-        vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2))
+        vc = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=2))
         with (
             patch("vllm_ascend.ascend_config.is_950", return_value=False),
             self.assertRaisesRegex(ValueError, "requires Atlas A5"),
         ):
-            config._validate_preconditions(vllm_config)
+            QuantizedAllReduceConfig(enable=True, quant_dtype="mxfp8", vllm_config=vc)
 
     def test_mxfp8_tp_validation(self):
-        config = QuantizedAllReduceConfig(enable=True, quant_dtype="mxfp8")
-        vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=1))
         with patch("vllm_ascend.ascend_config.is_950", return_value=True):
             for tp_size in (1, 2, 4, 8):
-                vllm_config.parallel_config.tensor_parallel_size = tp_size
-                config._validate_preconditions(vllm_config)
-            vllm_config.parallel_config.tensor_parallel_size = 3
-            with self.assertRaisesRegex(ValueError, "TP=2/4/8"):
-                config._validate_preconditions(vllm_config)
+                vc = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp_size))
+                config = QuantizedAllReduceConfig(enable=True, vllm_config=vc)
+                self.assertEqual(config.quant_dtype, "mxfp8")
+                QuantizedAllReduceConfig(enable=True, quant_dtype="mxfp8", vllm_config=vc)
+            vc = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=3))
+            for options in ({}, {"quant_dtype": "mxfp8"}):
+                with self.subTest(options=options), self.assertRaisesRegex(ValueError, "TP=2/4/8"):
+                    QuantizedAllReduceConfig(enable=True, vllm_config=vc, **options)
 
     def test_rejects_tp_above_common_limit(self):
-        config = QuantizedAllReduceConfig(enable=True, quant_dtype="int8")
-        vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=16))
+        vc = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=16))
         with self.assertRaisesRegex(ValueError, "tensor_parallel_size <= 8"):
-            config._validate_preconditions(vllm_config)
-
-    def test_accepts_same_tp_sizes_on_a5(self):
-        with patch("vllm_ascend.ascend_config.is_950", return_value=True):
-            config = QuantizedAllReduceConfig(enable=True)
-            self.assertEqual(config.quant_dtype, "mxfp8")
-            for tp_size in (1, 2, 4, 8):
-                vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=tp_size))
-                config._validate_preconditions(vllm_config)
-            vllm_config.parallel_config.tensor_parallel_size = 3
-            with self.assertRaisesRegex(ValueError, "TP=2/4/8"):
-                config._validate_preconditions(vllm_config)
+            QuantizedAllReduceConfig(enable=True, quant_dtype="int8", min_numel=1, vllm_config=vc)
 
     def test_disabled_defaults_bypass_tp_validation(self):
         for is_a5 in (False, True):
             with self.subTest(is_a5=is_a5), patch("vllm_ascend.ascend_config.is_950", return_value=is_a5):
-                config = QuantizedAllReduceConfig()
-                vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=16))
-                config._validate_preconditions(vllm_config)
+                vc = SimpleNamespace(parallel_config=SimpleNamespace(tensor_parallel_size=16))
+                self.assertFalse(QuantizedAllReduceConfig(vllm_config=vc).enable)
 
 
 class TestAscendConfig(TestBase):
@@ -293,7 +280,7 @@ class TestAscendConfig(TestBase):
                     "scheduler_config": {"recompute_scheduler_enable": False},
                 }
                 if otp_size > 1 or mlp_size > 1:
-                    with self.assertRaisesRegex((AssertionError, ValueError), "recompute_scheduler_enable=true"):
+                    with self.assertRaisesRegex(ValidationError, "recompute_scheduler_enable=true"):
                         init_ascend_config(config)
                 else:
                     result = init_ascend_config(config)
@@ -365,7 +352,7 @@ class TestAscendConfig(TestBase):
             "decode",
         )
         # A static config without a placement path is rejected in
-        # AscendConfig.derive_and_validate, where --enable-eplb is known.
+        # EplbConfig.__post_init__ when --enable-eplb is known.
         invalid_cases: tuple[dict[str, Any], ...] = (
             {"mode": "auto"},
             {"expert_placement_path": ""},
@@ -813,24 +800,23 @@ class TestAscendConfig(TestBase):
             f"expected a production warning, got {warnings}",
         )
 
-    @_clean_up_ascend_config
-    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    def test_init_ascend_config_validates_mega_moe_max_tokens(self, mock_fix_incompatible_config):
-        # NOTE: pydantic coerces numeric strings (e.g. "65536") to int, and 0 is
-        # now a valid value (let the MegaMoe operator auto-compute), so only
-        # negative values are invalid.
-        invalid_values = [-1]
+    def test_local_constraints_are_checked_without_vllm_config(self):
+        with self.assertRaisesRegex(ValidationError, "mega_moe_max_tokens must be a non-negative integer"):
+            AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), mega_moe_max_tokens=-1)
+        with self.assertRaisesRegex(ValidationError, "mlapo_keep_prefill_weights=True requires enable_mlapo=True"):
+            AscendConfig(
+                sparse_kv_offload_config=SparseKVOffloadConfig(),
+                mlapo_keep_prefill_weights=True,
+                enable_mlapo=False,
+            )
 
-        for invalid_value in invalid_values:
-            clear_ascend_config()
-            test_vllm_config = VllmConfig()
-            test_vllm_config.additional_config = {"mega_moe_max_tokens": invalid_value}
-
-            with (
-                self.subTest(invalid_value=invalid_value),
-                self.assertRaisesRegex(ValueError, "mega_moe_max_tokens must be"),
-            ):
-                init_ascend_config(test_vllm_config)
+    def test_validating_an_existing_config_preserves_megamoe_mode(self):
+        with patch("vllm_ascend.ascend_config.importlib.util.find_spec", return_value=object()):
+            config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), enable_fused_mc2=2)
+        # Mode 2 is normalized to 1 during construction. Reinterpreting that 1
+        # as a new user request would silently disable MegaMoE.
+        self.assertEqual(config.enable_fused_mc2, 1)
+        self.assertTrue(TypeAdapter(AscendConfig).validate_python(config)._megamoe_supported)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
@@ -1093,7 +1079,7 @@ class TestAscendConfig(TestBase):
                 test_vllm_config.additional_config = {
                     "enable_shared_expert_dp": enable_shared_expert_dp,
                     # Keep the explicitly assigned all2all_backend: without an
-                    # explicit flashcomm switch, derive_and_validate forces
+                    # explicit flashcomm switch, _configure_parallelism forces
                     # flashinfer_all2allv and would clobber the SP setup above.
                     "enable_flashcomm1": True,
                 }
@@ -1229,20 +1215,19 @@ class TestSparseKVOffloadConfig(TestBase):
                     self.subTest(keep_device_kv_cache=keep_device_kv_cache, use_fused_overlap=use_fused_overlap),
                     self.assertRaisesRegex(ValueError, "not supported on 950PR&950DT Products"),
                 ):
-                    SparseKVOffloadConfig.from_additional_config(
-                        SimpleNamespace(speculative_config=None),
-                        {
-                            "enabled": True,
-                            "keep_device_kv_cache": keep_device_kv_cache,
-                            "use_fused_overlap": use_fused_overlap,
-                        },
+                    SparseKVOffloadConfig(
+                        vllm_config=SimpleNamespace(speculative_config=None),
+                        enabled=True,
+                        keep_device_kv_cache=keep_device_kv_cache,
+                        use_fused_overlap=use_fused_overlap,
                     )
         mock_is_950.assert_called()
 
     @patch("vllm_ascend.ascend_config.is_950", return_value=True)
     def test_a5_allows_sparse_offload_disabled(self, mock_is_950):
-        config = SparseKVOffloadConfig.from_additional_config(SimpleNamespace(speculative_config=None), {})
+        config = SparseKVOffloadConfig(vllm_config=SimpleNamespace(speculative_config=None))
         self.assertFalse(config.enabled)
+        self.assertEqual(config.topk_buffer_size, 2048)
         mock_is_950.assert_not_called()
 
     def test_preempt_offload_is_mutually_exclusive(self):
@@ -1649,25 +1634,23 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             "mlp_tensor_parallel_size",
         ):
             with self.subTest(field_name=field_name):
-                config = FinegrainedTPConfig(**{field_name: 2})
-                with self.assertRaisesRegex(ValueError, "not supported with pipeline_parallel_size > 1"):
-                    config._validate_preconditions(self._oproj_tp_vllm_config(pipeline_parallel_size=2))
+                vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2)
+                with self.assertRaisesRegex(ValidationError, "not supported with pipeline_parallel_size > 1"):
+                    FinegrainedTPConfig(vllm_config=vc, **{field_name: 2})
 
     def test_finegrained_tp_allows_pipeline_parallelism_when_disabled(self):
         vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2)
-        FinegrainedTPConfig()._validate_preconditions(vc)
-        FinegrainedTPConfig(embedding_tensor_parallel_size=0, lmhead_tensor_parallel_size=0)._validate_preconditions(vc)
+        FinegrainedTPConfig(vllm_config=vc)
+        FinegrainedTPConfig(vllm_config=vc, embedding_tensor_parallel_size=0, lmhead_tensor_parallel_size=0)
 
     def test_finegrained_tp_pipeline_check_uses_effective_sizes(self):
         vc = self._oproj_tp_vllm_config(pipeline_parallel_size=2, max_cudagraph_capture_size=128)
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=2)
-        config._validate_preconditions(vc)
+        config = FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=2)
         self.assertEqual(config.oproj_tensor_parallel_size, 1)
         self.assertEqual(config.mlp_tensor_parallel_size, 1)
 
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, embedding_tensor_parallel_size=2)
-        with self.assertRaisesRegex(ValueError, "not supported with pipeline_parallel_size > 1"):
-            config._validate_preconditions(vc)
+        with self.assertRaisesRegex(ValidationError, "not supported with pipeline_parallel_size > 1"):
+            FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2, embedding_tensor_parallel_size=2)
 
     def _oproj_tp_vllm_config(
         self,
@@ -1702,11 +1685,11 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         )
 
     def test_oproj_tp_requires_graph_mode(self):
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
+        vc = self._oproj_tp_vllm_config(cudagraph_mode=CUDAGraphMode.NONE)
         # VllmConfig.__post_init__ normalizes enforce_eager into NONE, so this
         # single check covers both spellings of "no graph mode".
-        with self.assertRaisesRegex(AssertionError, "only supported in graph mode"):
-            config._validate_preconditions(self._oproj_tp_vllm_config(cudagraph_mode=CUDAGraphMode.NONE))
+        with self.assertRaisesRegex(ValidationError, "only supported in graph mode"):
+            FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2)
 
     def test_qkv_iproj_tp_preconditions(self):
         def deployment():
@@ -1717,30 +1700,29 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             return vc
 
         for size in (2, 4, 8):
-            config = FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=size)
-            config._validate_preconditions(deployment())
+            config = FinegrainedTPConfig(vllm_config=deployment(), qkv_iproj_tensor_parallel_size=size)
             self.assertEqual(config.qkv_iproj_tensor_parallel_size, size)
         for field in ("tensor_parallel_size", "prefill_context_parallel_size", "pipeline_parallel_size"):
             vc = deployment()
             setattr(vc.parallel_config, field, 2)
             with self.assertRaisesRegex(ValueError, "TP=1, PCP=1 and PP=1"):
-                FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=2)._validate_preconditions(vc)
+                FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=2)
         vc = deployment()
         vc.kv_transfer_config.is_kv_consumer = False
         with self.assertRaisesRegex(ValueError, "PD decode node"):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=2)._validate_preconditions(vc)
+            FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=2)
         vc = deployment()
         vc.model_config.hf_text_config.model_type = "other"
         with self.assertRaisesRegex(ValueError, "supports GLM-5.3-Flash and Kimi-K3.1 only"):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=2)._validate_preconditions(vc)
+            FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=2)
         for size in (0, 1):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=size)._validate_preconditions(vc)
+            FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=size)
         with self.assertRaisesRegex(ValueError, "divide the KDA head count"):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=3)._validate_preconditions(deployment())
+            FinegrainedTPConfig(vllm_config=deployment(), qkv_iproj_tensor_parallel_size=3)
         vc = deployment()
         vc.parallel_config.data_parallel_size = 6
-        with self.assertRaisesRegex(AssertionError, "divide by data_parallel_size"):
-            FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=4)._validate_preconditions(vc)
+        with self.assertRaisesRegex(ValidationError, "divide by data_parallel_size"):
+            FinegrainedTPConfig(vllm_config=vc, qkv_iproj_tensor_parallel_size=4)
         with self.assertRaisesRegex(ValueError, "qkv_iproj_tensor_parallel_size must be non-negative"):
             FinegrainedTPConfig(qkv_iproj_tensor_parallel_size=-1)
 
@@ -1750,50 +1732,41 @@ class TestSubconfigPydanticTypeValidation(TestBase):
             with self.subTest(model_type=model_type):
                 vc.model_config.hf_config = SimpleNamespace(model_type=model_type)
                 with self.assertRaisesRegex(ValueError, "supported only on Kimi K3.1 Pro"):
-                    FinegrainedTPConfig(gproj_tensor_parallel_size=2)._validate_preconditions(vc)
+                    FinegrainedTPConfig(vllm_config=vc, gproj_tensor_parallel_size=2)
                 for size in (0, 1):
-                    FinegrainedTPConfig(gproj_tensor_parallel_size=size)._validate_preconditions(vc)
+                    FinegrainedTPConfig(vllm_config=vc, gproj_tensor_parallel_size=size)
 
     def test_oproj_tp_rejects_pcp(self):
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
-        with self.assertRaisesRegex(AssertionError, "not supported with prefill_context_parallel_size"):
-            config._validate_preconditions(self._oproj_tp_vllm_config(prefill_context_parallel_size=2))
+        vc = self._oproj_tp_vllm_config(prefill_context_parallel_size=2)
+        with self.assertRaisesRegex(ValidationError, "not supported with prefill_context_parallel_size"):
+            FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2)
 
     def test_oproj_tp_size_one_skips_the_checks(self):
-        # Size 1 requests no split: no exchange groups to align, so the preconditions do not apply.
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=1)
-        config._validate_preconditions(self._oproj_tp_vllm_config(cudagraph_mode=CUDAGraphMode.NONE))
+        vc = self._oproj_tp_vllm_config(cudagraph_mode=CUDAGraphMode.NONE)
+        config = FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=1)
         self.assertEqual(config.oproj_tensor_parallel_size, 1)
 
     def test_oproj_tp_capture_bound_check(self):
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
-        config._validate_preconditions(self._oproj_tp_vllm_config())
-        # max_num_batched_tokens can cap the step below the capture bound.
-        config._validate_preconditions(self._oproj_tp_vllm_config(max_num_batched_tokens=512))
-        self.assertEqual(config.oproj_tensor_parallel_size, 2)
-        # 300 reqs x decode_query_len 2 (spec window) = 600 > 512: disabled with a warning.
-        config._validate_preconditions(self._oproj_tp_vllm_config(max_num_seqs=300, num_speculative_tokens=1))
-        self.assertEqual(config.oproj_tensor_parallel_size, 1)
-        # An explicit capture size that covers the step keeps the knob on.
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
-        config._validate_preconditions(
-            self._oproj_tp_vllm_config(max_num_seqs=300, num_speculative_tokens=1, max_cudagraph_capture_size=1024)
-        )
-        self.assertEqual(config.oproj_tensor_parallel_size, 2)
-        # Before _set_cudagraph_sizes backfills it, an explicit sizes list is the bound.
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2)
-        config._validate_preconditions(
-            self._oproj_tp_vllm_config(max_cudagraph_capture_size=None, cudagraph_capture_sizes=[8, 16, 512])
-        )
-        self.assertEqual(config.oproj_tensor_parallel_size, 2)
+        # With one speculative token, 300 requests can require 600 tokens per step.
+        speculative = {"max_num_seqs": 300, "num_speculative_tokens": 1}
+        for options, expected in (
+            ({}, 2),
+            ({**speculative, "max_num_batched_tokens": 512}, 2),
+            (speculative, 1),
+            ({**speculative, "max_cudagraph_capture_size": 1024}, 2),
+            ({"max_cudagraph_capture_size": None, "cudagraph_capture_sizes": [8, 16, 512]}, 2),
+        ):
+            with self.subTest(options=options):
+                vc = self._oproj_tp_vllm_config(**options)
+                config = FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2)
+                self.assertEqual(config.oproj_tensor_parallel_size, expected)
 
     def test_mlp_tp_capture_bound_check(self):
-        config = FinegrainedTPConfig(mlp_tensor_parallel_size=2)
-        config._validate_preconditions(self._oproj_tp_vllm_config())
+        config = FinegrainedTPConfig(vllm_config=self._oproj_tp_vllm_config(), mlp_tensor_parallel_size=2)
         self.assertEqual(config.mlp_tensor_parallel_size, 2)
-        # The step bound is knob-independent, so an oversized step disables both knobs together.
-        config = FinegrainedTPConfig(oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=4)
-        config._validate_preconditions(self._oproj_tp_vllm_config(max_num_seqs=300, num_speculative_tokens=1))
+        # An oversized step disables both splits together.
+        vc = self._oproj_tp_vllm_config(max_num_seqs=300, num_speculative_tokens=1)
+        config = FinegrainedTPConfig(vllm_config=vc, oproj_tensor_parallel_size=2, mlp_tensor_parallel_size=4)
         self.assertEqual(config.oproj_tensor_parallel_size, 1)
         self.assertEqual(config.mlp_tensor_parallel_size, 1)
 
@@ -2064,7 +2037,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
     """Verify @config migration gives top-level AscendConfig switches type validation.
 
     These tests exercise the full ``init_ascend_config`` path (vllm_config +
-    factory + before/after validators), so they require a constructible
+    factory + field validation + ``__post_init__``), so they require a constructible
     VllmConfig. Run on NPU/Linux UT runners (Windows lacks torch_npu).
     """
 
@@ -2245,7 +2218,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         vc.model_config.architectures = ["MiniMaxM3SparseForCausalLM"]
         vc.additional_config = {"enable_fused_mc2": 1}
 
-        with self.assertRaisesRegex(AssertionError, "MiniMax M3 does not support enable_fused_mc2=1"):
+        with self.assertRaisesRegex(ValidationError, "MiniMax M3 does not support enable_fused_mc2=1"):
             init_ascend_config(vc)
 
     @_clean_up
@@ -2331,7 +2304,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
             with (
                 draft_config_context(),
-                self.assertRaisesRegex(AssertionError, "MiniMax M3 does not support enable_fused_mc2=1"),
+                self.assertRaisesRegex(ValidationError, "MiniMax M3 does not support enable_fused_mc2=1"),
             ):
                 init_ascend_config(draft_vc)
 
@@ -2340,8 +2313,11 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
-    @patch.object(AscendConfig, "derive_and_validate")
-    def test_deepgemm_uses_mode_3_without_cann(self, _derive, _platform):
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_deepgemm_uses_mode_3_without_cann(self, _profile, _platform):
         for options in ({}, {"enable_fused_mc2": 0}, {"enable_fused_mc2": 3}):
             with self.subTest(options=options):
                 vc = VllmConfig(kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe"))
@@ -2505,8 +2481,65 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
         config = init_ascend_config(vc)
 
-        self.assertNotIn("vllm_config", config.__pydantic_fields__)
-        self.assertFalse(hasattr(config, "vllm_config"))
+        for obj in (
+            config,
+            config.ascend_compilation_config,
+            config.eplb_config,
+            config.quantized_all_reduce_config,
+            config.sparse_kv_offload_config,
+            config.kvpp_config,
+            config.finegrained_tp_config,
+            config.xlite_graph_config,
+        ):
+            with self.subTest(config=type(obj).__name__):
+                self.assertNotIn("vllm_config", vars(obj))
+                self.assertNotIn("vllm_config", {field.name for field in dataclasses.fields(obj)})
+                adapter = TypeAdapter(type(obj))
+                self.assertNotIn("vllm_config", adapter.dump_python(obj))
+                self.assertNotIn("vllm_config", adapter.json_schema()["properties"])
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_factory_binds_shared_engram_without_mutating_input(self, mock_fix):
+        vc = VllmConfig()
+        vc.engram_config = SimpleNamespace(cpu_offload=False)
+        options = {"store_url": "tcp://127.0.0.1:8500", "world_size": 1, "contribute": True}
+        for pool in (options, EngramOffloadConfig(**options)):
+            with self.subTest(pool=pool):
+                vc.additional_config = {"shared_engram": pool}
+                with self.assertRaisesRegex(ValueError, "requires Engram cpu_offload"):
+                    init_ascend_config(vc)
+                self.assertIs(vc.additional_config["shared_engram"], pool)
+                self.assertNotIn("vllm_config", options)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_unified_engram_uses_resolved_config_and_keeps_pool_serializable(self, mock_fix):
+        from vllm_ascend.ascend_config import normalize_engram_config
+
+        vc = VllmConfig()
+        vc.model_config.enable_sleep_mode = False
+        options = {"store_url": "tcp://127.0.0.1:8500", "world_size": 1, "contribute": True}
+        vc.additional_config = {"engram_config": {"cpu_offload": True, "embedded_pool": options}}
+        normalize_engram_config(vc)
+        self.assertEqual(vc.additional_config, {"shared_engram": options})
+        config = init_ascend_config(vc)
+        self.assertIsInstance(config.shared_engram, EngramOffloadConfig)
+        self.assertEqual(dataclasses.asdict(config.shared_engram), {**options, "timeout_seconds": 1800})
+        self.assertEqual(vc.additional_config, {"shared_engram": options})
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_runtime_inputs_cannot_be_supplied_in_additional_config(self, mock_fix):
+        vc = VllmConfig()
+        for options in (
+            {"vllm_config": None},
+            {"shared_engram": {"vllm_config": None}},
+            {"finegrained_tp_config": {"recompute_scheduler_enable": True}},
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "factory-only"):
+                vc.additional_config = options
+                init_ascend_config(vc)
 
     @_clean_up
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True)
@@ -2778,12 +2811,11 @@ class TestKVPPConfig(TestBase):
                 config.model_config.enforce_eager = False
                 config.compilation_config = SimpleNamespace(cudagraph_mode=mode)
                 if mode == CUDAGraphMode.PIECEWISE:
-                    kvpp = KVPPConfig.from_vllm_config(config)
-                    kvpp.validate(config)
+                    kvpp = KVPPConfig.from_vllm_config(config, check_compatibility=True)
                     self.assertEqual(kvpp.size, 3)
                 else:
                     with self.assertRaisesRegex(ValueError, "PIECEWISE"):
-                        KVPPConfig.from_vllm_config(config).validate(config)
+                        KVPPConfig.from_vllm_config(config, check_compatibility=True)
 
     def test_kv_transfer_connectors(self):
         mooncake = {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_producer"}
@@ -2813,12 +2845,11 @@ class TestKVPPConfig(TestBase):
             with self.subTest(transfer=transfer):
                 config = make_kvpp_config()
                 config.kv_transfer_config = KVTransferConfig(**deepcopy(transfer))
-                kvpp = KVPPConfig.from_vllm_config(config)
                 if message:
                     with self.assertRaisesRegex(ValueError, message):
-                        kvpp.validate(config)
+                        KVPPConfig.from_vllm_config(config, check_compatibility=True)
                 else:
-                    kvpp.validate(config)
+                    kvpp = KVPPConfig.from_vllm_config(config, check_compatibility=True)
                     self.assertEqual(kvpp.size, config.parallel_config.tensor_parallel_size)
 
     def test_replica_domain_excludes_pp_and_dp(self):
@@ -2889,20 +2920,19 @@ class TestEngramSharedMemoryDefaults(TestBase):
                     config.parallel_config.prefill_context_parallel_size = pcp
                     config.engram_config = None if shared is None else EngramConfig(dp_shared_memory=shared)
                     config._resolve_and_verify_engram_config()
-                    ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
                     if shared is False:
                         with self.assertRaisesRegex(ValueError, rf"dp_shared_memory=true.*DP={dp}, PCP={pcp}"):
-                            ascend_config.derive_and_validate(config)
+                            AscendConfig(vllm_config=config, sparse_kv_offload_config=SparseKVOffloadConfig())
                     else:
                         assert config.engram_config is not None
                         self.assertTrue(config.engram_config.dp_shared_memory)
-                        ascend_config.derive_and_validate(config)
+                        AscendConfig(vllm_config=config, sparse_kv_offload_config=SparseKVOffloadConfig())
 
     def test_dp_shared_memory_not_set_when_cpu_offload_false(self):
         """dp_shared_memory requires cpu_offload=True (upstream constraint).
 
         When cpu_offload=False (e.g. ETP path with embedding_across_dp=True),
-        derive_and_validate must NOT auto-enable dp_shared_memory, otherwise
+        AscendConfig must not auto-enable dp_shared_memory, otherwise
         the upstream _validate_shared_memory raises ValueError.
         """
         topologies = (
@@ -2918,15 +2948,14 @@ class TestEngramSharedMemoryDefaults(TestBase):
                     config.parallel_config.data_parallel_size = dp
                     config.parallel_config.prefill_context_parallel_size = pcp
                     config.engram_config = SimpleNamespace(cpu_offload=False, dp_shared_memory=shared)
-                    ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
-                    ascend_config.derive_and_validate(config)
+                    AscendConfig(vllm_config=config, sparse_kv_offload_config=SparseKVOffloadConfig())
                     # dp_shared_memory must remain unchanged when cpu_offload=False.
                     self.assertEqual(config.engram_config.dp_shared_memory, shared)
 
     def test_no_engram_config_is_preserved(self):
         config = VllmConfig(device_config=DeviceConfig(device="cpu"))
         config.engram_config = None
-        AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig()).derive_and_validate(config)
+        AscendConfig(vllm_config=config, sparse_kv_offload_config=SparseKVOffloadConfig())
         self.assertIsNone(config.engram_config)
 
 
@@ -2936,15 +2965,10 @@ class TestEplbPhaseForcing(TestBase):
         config.parallel_config.data_parallel_size = 4
         config.parallel_config.enable_eplb = True
         config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
-        ascend_config = AscendConfig(
-            sparse_kv_offload_config=SparseKVOffloadConfig(),
-            eplb_config=EplbConfig(load_collection_phase="prefill"),
-        )
-
         with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
-            ascend_config.derive_and_validate(config)
+            eplb = EplbConfig(vllm_config=config, load_collection_phase="prefill")
 
-        self.assertEqual(ascend_config.eplb_config.load_collection_phase, "all")
+        self.assertEqual(eplb.load_collection_phase, "all")
         warning.assert_called_once()
         rendered_warning = warning.call_args.args[0] % warning.call_args.args[1:]
         self.assertIn("load_collection_phase", rendered_warning)
@@ -2959,15 +2983,10 @@ class TestEplbPhaseForcing(TestBase):
         config.parallel_config.data_parallel_size = 1
         config.parallel_config.enable_eplb = True
         config.additional_config = {"eplb_config": {"load_collection_phase": "prefill"}}
-        ascend_config = AscendConfig(
-            sparse_kv_offload_config=SparseKVOffloadConfig(),
-            eplb_config=EplbConfig(load_collection_phase="prefill"),
-        )
-
         with patch("vllm_ascend.ascend_config.logger.warning_once") as warning:
-            ascend_config.derive_and_validate(config)
+            eplb = EplbConfig(vllm_config=config, load_collection_phase="prefill")
 
-        self.assertEqual(ascend_config.eplb_config.load_collection_phase, "prefill")
+        self.assertEqual(eplb.load_collection_phase, "prefill")
         warning.assert_not_called()
         expected_config = {"eplb_config": {"load_collection_phase": "prefill"}}
         self.assertEqual(config.additional_config, expected_config)
@@ -2977,17 +2996,16 @@ class TestEplbConfig(TestBase):
     """additional_config.eplb_config is validated on the derived AscendConfig."""
 
     @staticmethod
-    def _build(eplb_config):
+    def _build(eplb_config, vllm_config=None):
         return AscendConfig(
             sparse_kv_offload_config=SparseKVOffloadConfig(),
-            eplb_config=EplbConfig.from_additional_config(eplb_config),
+            eplb_config=EplbConfig.from_additional_config(eplb_config, vllm_config=vllm_config),
         )
 
     @staticmethod
     def _validate(eplb_config, vllm_config):
         # Same order as NPUPlatform.check_and_update_config.
-        ascend_config = TestEplbConfig._build(eplb_config)
-        ascend_config.derive_and_validate(vllm_config)
+        ascend_config = TestEplbConfig._build(eplb_config, vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         return ascend_config
 
@@ -3085,7 +3103,7 @@ class TestEplbConfig(TestBase):
 
         config.parallel_config.enable_eplb = False
         with self.assertRaisesRegex(ValueError, "requires --enable-eplb"):
-            self._build({"expert_placement_path": "/tmp/placement.json"}).derive_and_validate(config)
+            self._build({"expert_placement_path": "/tmp/placement.json"}, config)
 
         with self.assertRaisesRegex(ValueError, "must point to a .json file"):
             self._build({"expert_placement_path": "/tmp/.json"})

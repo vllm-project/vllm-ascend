@@ -31,7 +31,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as target_speculator_module
 
 from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
-from vllm_ascend.ascend_config import AscendConfig, EplbConfig, SparseKVOffloadConfig
+from vllm_ascend.ascend_config import AscendConfig, SparseKVOffloadConfig
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 from vllm_ascend.patch.worker import patch_dspark
 from vllm_ascend.platform import _fix_upstream_eplb_config
@@ -172,9 +172,11 @@ def validate_eplb_on_cpu(monkeypatch):
 
     def check_and_update_config(config):
         original_check(config)
-        eplb_config = EplbConfig.from_additional_config((config.additional_config or {}).get("eplb_config", {}))
-        ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), eplb_config=eplb_config)
-        ascend_config.derive_and_validate(config)
+        ascend_config = AscendConfig(
+            vllm_config=config,
+            sparse_kv_offload_config=SparseKVOffloadConfig(),
+            eplb_config=(config.additional_config or {}).get("eplb_config", {}),
+        )
         _fix_upstream_eplb_config(config, ascend_config)
 
     monkeypatch.setattr(platform, "check_and_update_config", check_and_update_config)
@@ -301,9 +303,7 @@ def test_dspark_preserves_shared_engram_config(eplb_worker_config, pool):
     assert draft.additional_config == config.additional_config == original
     with draft_config_context():
         _validate_engram_config(draft)
-        AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), **draft.additional_config).derive_and_validate(
-            draft
-        )
+        AscendConfig(vllm_config=draft, sparse_kv_offload_config=SparseKVOffloadConfig(), **draft.additional_config)
 
 
 def test_dspark_loader_preserves_physical_pcp_dcp_topology(eplb_worker_config):

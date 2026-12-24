@@ -28,12 +28,8 @@ def test_invalid_target_is_still_rejected(phase):
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     config.additional_config = {"eplb_config": {"load_collection_phase": phase}}
     config.parallel_config.enable_eplb = False
-    ascend_cfg = ascend_config.AscendConfig(
-        sparse_kv_offload_config=ascend_config.SparseKVOffloadConfig(),
-        eplb_config=ascend_config.EplbConfig(load_collection_phase=phase),
-    )
     with pytest.raises(ValueError, match="requires --enable-eplb"):
-        ascend_cfg.derive_and_validate(config)
+        ascend_config.EplbConfig(vllm_config=config, load_collection_phase=phase)
 
 
 def test_draft_marker_restored_after_nested_failure():

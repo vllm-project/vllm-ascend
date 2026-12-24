@@ -56,7 +56,7 @@ def _flashcomm_switch_enabled(vllm_config) -> bool:
     """Whether the user explicitly turned on the FlashComm switch.
 
     Mirrors the ``enable_flashcomm1`` read in
-    ``AscendConfig.derive_and_validate`` (additional_config first, then the
+    ``_flashcomm1_requested`` (additional_config first, then the
     ``VLLM_ASCEND_ENABLE_FLASHCOMM1`` env var) so this predicate and the
     config-time resolution can never diverge.
     """

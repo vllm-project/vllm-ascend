@@ -6,6 +6,7 @@ import ctypes
 import json
 import sys
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -357,18 +358,6 @@ def test_model_constructor_rolls_back_pool_at_every_wrapper(filename, classname,
     pool.close.assert_called_once()
 
 
-@pytest.fixture
-def offload_config_check():
-    source = Path(__file__).resolve().parents[3] / "vllm_ascend/ascend_config.py"
-    module = ast.parse(source.read_text())
-    cls = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == "AscendConfig")
-    derive = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "derive_and_validate")
-    check = next(
-        n for n in derive.body if isinstance(n, ast.If) and ast.unparse(n.test) == "offload_config is not None"
-    )
-    return compile(ast.Module(body=[check], type_ignores=[]), str(source), "exec")
-
-
 @pytest.mark.parametrize(
     "load_format,strategy",
     [
@@ -382,10 +371,9 @@ def offload_config_check():
     ],
 )
 @pytest.mark.parametrize("sleep", [False, True])
-def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(
-    offload_config_check, load_format, strategy, sleep
-):
+def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(load_format, strategy, sleep):
     vc = SimpleNamespace(
+        engram_config=SimpleNamespace(cpu_offload=True),
         model_config=SimpleNamespace(enable_sleep_mode=sleep),
         load_config=SimpleNamespace(load_format=load_format, safetensors_load_strategy=strategy),
         parallel_config=SimpleNamespace(
@@ -396,21 +384,17 @@ def test_memfabric_validates_sleep_and_checkpoint_loading_before_allocation(
             data_parallel_size=1,
         ),
     )
-    namespace = dict(
-        vc=vc,
-        engram_config=SimpleNamespace(cpu_offload=True),
-        offload_config=SimpleNamespace(world_size=2),
+    invalid = sleep or (load_format != "dummy" and (load_format == "pt" or strategy == "eager"))
+    expected = (
+        pytest.raises(ValueError, match="sleep mode" if sleep else "lazy safetensors") if invalid else nullcontext()
     )
-    if sleep or (load_format != "dummy" and (load_format == "pt" or strategy == "eager")):
-        with pytest.raises(ValueError, match="sleep mode" if sleep else "lazy safetensors"):
-            exec(offload_config_check, namespace)
-    else:
-        exec(offload_config_check, namespace)
+    with expected:
+        EngramOffloadConfig(vllm_config=vc, store_url="tcp://127.0.0.1:8500", world_size=2, contribute=True)
 
 
 @pytest.mark.parametrize("backend", ["mp", "external_launcher"])
 @pytest.mark.parametrize("pcp_size", [1, 2])
-def test_memfabric_pool_counts_workers_once(offload_config_check, monkeypatch, backend, pcp_size):
+def test_memfabric_pool_counts_workers_once(monkeypatch, backend, pcp_size):
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     parallel_config = ParallelConfig(
@@ -419,20 +403,17 @@ def test_memfabric_pool_counts_workers_once(offload_config_check, monkeypatch, b
         prefill_context_parallel_size=pcp_size,
         distributed_executor_backend=backend,
     )
-    pool = SimpleNamespace(world_size=8 * pcp_size)
-    namespace = dict(
-        vc=SimpleNamespace(
-            model_config=SimpleNamespace(enable_sleep_mode=False),
-            load_config=SimpleNamespace(load_format="auto", safetensors_load_strategy="lazy"),
-            parallel_config=parallel_config,
-        ),
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        load_config=SimpleNamespace(load_format="auto", safetensors_load_strategy="lazy"),
+        parallel_config=parallel_config,
         engram_config=SimpleNamespace(cpu_offload=True),
-        offload_config=pool,
     )
-    exec(offload_config_check, namespace)
-    pool.world_size -= 1
+    pool = EngramOffloadConfig(
+        vllm_config=vc, store_url="tcp://127.0.0.1:8500", world_size=8 * pcp_size, contribute=True
+    )
     with pytest.raises(ValueError, match="engine worker count exceeds the pool world size"):
-        exec(offload_config_check, namespace)
+        replace(pool, vllm_config=vc, world_size=pool.world_size - 1)
 
 
 def test_loader_finalization_uses_ascend_storage_lifecycle_without_upstream_peers():

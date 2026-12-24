@@ -48,6 +48,32 @@ def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
             raise AssertionError("Hybrid models do not support recompute mode kv load failure policy now.")
 
 
+def validate_mooncake_c8_kv_cache_quant(vllm_config: VllmConfig) -> None:
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_transfer_config is None:
+        return
+
+    quant_config = getattr(vllm_config, "quant_config", None)
+    enable_c8_quant = getattr(quant_config, "enable_c8_quant", False)
+    if enable_c8_quant is not True:
+        return
+
+    from vllm_ascend.utils import is_gqa_backend, uses_mooncake_connector
+
+    if not is_gqa_backend(vllm_config):
+        return
+
+    if not uses_mooncake_connector(kv_transfer_config):
+        return
+
+    raise ValueError(
+        "MooncakeConnector does not support C8 KV cache quantization on GQA models. "
+        "The producer keeps KV cache in bf16 while the consumer allocates int8 KV cache, so raw "
+        "Mooncake transfer would reinterpret bf16 bytes as int8. Please disable C8 KV cache quantization "
+        "or use MooncakeLayerwiseConnector, which quantizes KV cache before transfer."
+    )
+
+
 def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
     """MooncakeConnectorV1 does not support kv_role='kv_both'.
 
@@ -123,9 +149,7 @@ def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendC
 def _validate_parallel_config(vllm_config: VllmConfig) -> None:
     parallel_config = vllm_config.parallel_config
 
-    kvpp_config = KVPPConfig.from_vllm_config(vllm_config)
-    if kvpp_config.size > 1:
-        kvpp_config.validate(vllm_config)
+    KVPPConfig.from_vllm_config(vllm_config, check_compatibility=True)
 
     # A separate draft model shares the target model's CacheConfig and must use
     # its resolved cache layout. Model-free proposers may alias the target as
@@ -228,9 +252,9 @@ def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> N
 def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     """Validate the upstream EPLB switches that do not depend on ``additional_config``.
 
-    The settings under ``additional_config.eplb_config`` are validated and derived
-    in ``AscendConfig.derive_and_validate``. The upstream fixes that depend on the
-    EPLB mode run in ``_fix_upstream_eplb_config``, once the ``AscendConfig`` exists.
+    ``EplbConfig.__post_init__`` validates ``additional_config.eplb_config``.
+    Mode-dependent upstream fixes run in ``_fix_upstream_eplb_config`` once
+    ``AscendConfig`` has been constructed.
     """
     if not vllm_config.parallel_config.enable_eplb:
         return
@@ -251,6 +275,29 @@ def _validate_sparse_kv_offload_config(vllm_config: VllmConfig, ascend_config: A
         and ascend_config.sparse_kv_offload_config.enabled
     ):
         raise ValueError("Sparse KV offload cannot be combined with HiSparse")
+
+
+def validate_batch_sharded_sampling(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    # batch-sharded sampling (Model Runner V2) shards the sampler inputs
+    # per TP rank, while lmhead TP overrides NPUModelRunner.sample with a
+    # whole-group LM-head collective path; the two are mutually exclusive.
+    if not vllm_config.parallel_config.enable_batch_sharded_sampling:
+        return
+    if ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+        raise ValueError(
+            "enable_batch_sharded_sampling is incompatible with "
+            "finegrained_tp_config.lmhead_tensor_parallel_size. "
+            "Please disable one of them."
+        )
+    if (
+        ascend_config.enable_pcp_embedding_lmhead_weight_sharding
+        and vllm_config.parallel_config.prefill_context_parallel_size > 1
+    ):
+        raise ValueError(
+            "batch-sharded sampling is incompatible with "
+            "enable_pcp_embedding_lmhead_weight_sharding when PCP is enabled. "
+            "Please disable one of them."
+        )
 
 
 def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:

@@ -37,7 +37,7 @@ class TestKVPPLayout(TestCase):
                         config.speculative_config = None
                         placement.register_kvpp_draft_layers(config, None, specs, is_last_pp_rank=True)
                         self.assertEqual(placement.find_draft_layers(config, specs), set())
-                    KVPPConfig.from_vllm_config(config).validate(config)
+                    KVPPConfig.from_vllm_config(config, check_compatibility=True)
                     plan = placement.create_kvpp_cache_allocation_plan(config, specs, 0)
                     reverse = placement.create_kvpp_cache_allocation_plan(
                         config, dict(reversed(list(specs.items()))), 1
