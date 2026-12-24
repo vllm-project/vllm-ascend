@@ -604,7 +604,7 @@ presets:
       Keep "0" on P0 and "2" on D0.
     router_port: 8000
     source:
-      href: https://github.com/vllm-project/vllm-ascend/blob/266d5fdbb118b8a744f6f08ae8b143d31116ab95/docs/source/tutorials/models/GLM5.2.md#L1697-L2250
+      href: https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L1719-L2287
     select: *pd_select
     args: &a3_pd_args
       - '--host'
@@ -652,7 +652,7 @@ presets:
           HCCL_BUFFSIZE: '512'
         json_args:
           --speculative-config: {method: mtp, num_speculative_tokens: 1}
-          --additional-config:
+          --additional-config: &a3_p_config
             enable_fused_mc2: 3
             eplb_config: {load_collection_phase: prefill}
           --kv-transfer-config:
@@ -684,23 +684,20 @@ presets:
         default: true
         roles:
           prefill:
-            args: [--gpu-memory-utilization, '0.92', --enforce-eager]
-            env: {VLLM_ENGINE_READY_TIMEOUT_S: '1800'}
-            json_args:
-              --additional-config: {enable_fused_mc2: 2, eplb_config: null}
-          decode:
-            remove_args: [--enable-prefix-caching]
-            args: [--no-enable-prefix-caching]
-            json_args:
-              --speculative-config: {enforce_eager: true}
-              --additional-config: {enable_fused_mc2: 2}
+            args:
+              - '--gpu-memory-utilization'
+              - '0.88'
+              - '--compilation-config'
+              - &a3_graph '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
+              - '--enable-eplb'
+              - '--eplb-config'
+              - &a3_eplb '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true,"policy":"stair"}'
       input_4k:
         label: 135K with eager PCP16 Prefill (4K inputs)
         roles:
           prefill:
             args: [--gpu-memory-utilization, '0.88', --max-num-batched-tokens, '8224',
-                   --enforce-eager, --enable-eplb, --eplb-config,
-                   '{"num_redundant_experts":32,"window_size":200,"step_interval":200,"use_async":true,"policy":"stair"}']
+                   --enforce-eager, --enable-eplb, --eplb-config, *a3_eplb]
             json_args:
               --additional-config: {enable_fused_mc2: 2}
       long_context:
@@ -737,11 +734,10 @@ presets:
       sed 's/"engine_id":"2"/"engine_id":"3"/' d1.sh > d1-ready.sh
       ```
 
-      Standard Prefill uses eager execution, 16,384 batched tokens and no
-      EPLB. Both roles use fused MC2 mode 2 and a memory fraction of 0.92.
-      The 4K point uses 8,224 batched tokens, a Prefill memory fraction of
-      0.88 and asynchronous EPLB with 32 redundant experts. Its Decode
-      configuration uses fused MC2 mode 3 and graph execution for MTP.
+      The standard point uses graph mode and asynchronous EPLB on Prefill.
+      The [4K point](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L6345-L6354)
+      switches both Prefill hosts to eager execution, 8,224 batched tokens
+      and fused MC2 mode 2. Decode and the 135,000-token limit stay unchanged.
 
       The [1M configuration](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L5692-L6185)
       uses port 8077 on the Prefill head and ports 8000–8001 on each Decode host.
@@ -1076,12 +1072,11 @@ presets:
     variants: [ascend_w8a8c8]
     router_port: 8000
     source:
-      href: &a3_pool_url https://github.com/vllm-project/vllm-ascend/blob/266d5fdbb118b8a744f6f08ae8b143d31116ab95/docs/source/tutorials/models/GLM5.2.md#L3461-L4133
+      href: &a3_pool_url https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L3465-L4099
     select: *pool_select
     args: *a3_pd_args
     env:
       <<: *a3_pd_env
-      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
       MMC_LOCAL_CONFIG_PATH: $MMC_LOCAL_CONFIG_PATH
       LD_LIBRARY_PATH: ${MEMFABRIC_LIB_DIR}:${PYTHON_LIB_DIR}:/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
     pd_launch:
@@ -1112,8 +1107,6 @@ presets:
             ock.mmc.local_service.dram.size = 0GB
             ock.mmc.local_service.max.dram.size = 1024GB
             ock.mmc.local_service.storage.enabled = false
-            ock.mmc.client.batch_option.chunk.size = 16MB
-            ock.mmc.client.aggregate.num = 2048
         - id: standalone
           host: proxy
           path: ${MEMCACHE_CONFIG_DIR}/mmc-standalone.conf
@@ -1157,16 +1150,16 @@ presets:
         pp: 2
         pcp: 16
         args: [--distributed-executor-backend, mp, --master-port, '7060', --max-num-seqs, '64',
-               --max-num-batched-tokens, '16384', --gpu-memory-utilization, '0.92',
-               --enforce-eager, --enable-eplb, --eplb-config,
-               '{"num_redundant_experts":16,"window_size":200,"step_interval":200,"use_async":true,"policy":"stair"}']
+               --max-num-batched-tokens, '16384', --gpu-memory-utilization, '0.88',
+               --compilation-config, *a3_graph, --enable-eplb, --eplb-config, *a3_eplb]
         env:
+          VLLM_ENGINE_READY_TIMEOUT_S: '3600'
           VLLM_PP_LAYER_PARTITION: 41,37
           VLLM_USE_FASTOKENS: '1'
           HCCL_BUFFSIZE: '512'
         json_args:
           --speculative-config: {method: mtp, num_speculative_tokens: 1}
-          --additional-config: {enable_fused_mc2: 3}
+          --additional-config: *a3_p_config
           --kv-transfer-config:
             kv_connector: MultiConnector
             kv_role: kv_producer
@@ -1186,19 +1179,17 @@ presets:
                   kv_connector_extra_config:
                     backend: memcache
                     use_layerwise: true
-                    use_scheduler_lookup: true
                     layerwise_prefetch_layers: 4
         processes:
           - {id: p0, host: p0, group: pp, dp_start: 0, local_dp: 1, devices: &a3_devices [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-             node_rank: 0, http_port: 8000, args: [--api-server-count, '8']}
+             node_rank: 0, http_port: 8000, args: [--api-server-count, '1']}
           - {id: p1, host: p1, group: pp, dp_start: 0, local_dp: 1, devices: *a3_devices,
              node_rank: 1, headless: true, http_port: 8000}
       decode:
         parallelism: dep
         tp: 2
         rank_arg: rank
-        remove_args: [--enable-prefix-caching]
-        args: [--no-enable-prefix-caching, --data-parallel-rpc-port, '16600', --max-num-seqs, '48', --max-num-batched-tokens, '288']
+        args: [--data-parallel-rpc-port, '16600', --max-num-seqs, '48', --max-num-batched-tokens, '288']
         env: {HCCL_BUFFSIZE: '1024'}
         json_args:
           --speculative-config: *a3_d_mtp
@@ -1241,10 +1232,6 @@ presets:
           - {id: d14, host: d1, dp_start: 14, local_dp: 1, devices: [12, 13], http_port: 8006}
           - {id: d15, host: d1, dp_start: 15, local_dp: 1, devices: [14, 15], http_port: 8007}
     runbook: |
-      This preset runs a DRAM-only provider. For the optional SSD tier,
-      follow the A3 standalone setup in the deployment guide instead of
-      running the generated DRAM-only provider commands.
-
       For a new pool, prepare a separate A3 proxy host with a free NPU
       visible as device 0 and 30 GB of host DRAM for the device_sdma
       provider. Start it after MetaService and leave it running while
@@ -1874,11 +1861,10 @@ guide_sections:
     for 200K pooling on both roles. For 1M, select `long_context`
     under `ascend_a2_w8a8c8_pcp`. This point uses direct transfer only.
 
-    A3 Decode uses shared-expert DP. Standard direct PD uses fused MC2
-    mode 2. MemCache uses mode 3, asynchronous EPLB with 16 redundant
-    experts on Prefill and four-layer prefetch. Check that `cann_ops_transformer`
-    is installed for these modes. For 4K inputs, choose `input_4k` in the
-    A3 direct preset.
+    A3 Decode uses shared-expert DP. Both 135K direct PD and MemCache
+    use asynchronous EPLB on A3 Prefill. Check that `cann_ops_transformer`
+    is installed before using fused MC2 mode 3. MemCache prefetches four
+    layers. For 4K inputs, choose `input_4k` in the A3 direct preset.
 
     On 950DT, the PD presets set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`.
     Follow the preset runbook to create `/dev/shm/vllm_metrics` in each
