@@ -355,9 +355,13 @@ def _assemble_index_pool_groups(
             is_history[:, None],
             other=0,
         )
+        # Ascend can lower a two-sided mask to a full tile copy followed by
+        # select. Keep even discarded lanes inside this segment's current keys.
+        is_current = (row < Rows) & ~is_history
+        current_row = Current + tl.where(is_current, row - Past, 0)
         current = tl.load(
-            Keys + (Current + row[:, None] - Past) * 128 + channel[None, :],
-            ((row < Rows) & ~is_history)[:, None],
+            Keys + current_row[:, None] * 128 + channel[None, :],
+            is_current[:, None],
             other=0,
         )
         key = tl.where(is_history[:, None], history, current)
