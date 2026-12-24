@@ -76,6 +76,8 @@ class HardwareCapability(Enum):
     CANN_MEGAMOE_MXFP = auto()
     # Allow the bundled Ascend DeepGEMM MegaMoE kernel for MXFP4 routed experts.
     DEEPGEMM_MEGA_MOE = auto()
+    # Reuse aligned BF16 expert planes across independent checkpoint and runtime descriptors.
+    EXPERT_RELOAD_STORAGE_ALIAS = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
     # The capability states that the platform can run the shared expert inside
     # the operator; which weight/scale family that payload uses is a property of
@@ -518,6 +520,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             capabilities=_A3_CAPABILITIES
             | {
                 HardwareCapability.KIMI_DECODE_FUSED_OPS,
+                HardwareCapability.EXPERT_RELOAD_STORAGE_ALIAS,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,
@@ -576,6 +579,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_FP8_WEIGHT_FORMATS,
             capabilities=frozenset(
                 {
+                    HardwareCapability.EXPERT_RELOAD_STORAGE_ALIAS,
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
                     HardwareCapability.SCATTER_ND_CACHE_STORE,
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,

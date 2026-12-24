@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import vllm.envs as envs_vllm
-
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
@@ -24,19 +22,6 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from vllm_ascend.ascend_config import AscendConfig
-
-
-def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
-    if (
-        getattr(envs_vllm, "VLLM_RELOAD_MODE", None) == "direct"
-        and ascend_config.enable_fused_mc2
-        and vllm_config.model_config is not None
-        and vllm_config.model_config.is_moe
-    ):
-        raise ValueError(
-            "Direct weight reload does not support fused MC2 or MegaMoE. "
-            "Set enable_fused_mc2=0 or use VLLM_RELOAD_MODE=layerwise."
-        )
 
 
 def _validate_kv_load_failure_policy(vllm_config: VllmConfig) -> None:
@@ -284,7 +269,6 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_draft_decode_context_parallel_config(vllm_config)
     _validate_parallel_config(vllm_config)
     _validate_eplb_config(vllm_config)
-    _validate_direct_reload_config(vllm_config, ascend_config)
     _validate_kv_load_failure_policy(vllm_config)
     _validate_mooncake_connector_v1_role(vllm_config)
     _validate_sparse_kv_offload_config(vllm_config, ascend_config)

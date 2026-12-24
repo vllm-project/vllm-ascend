@@ -548,6 +548,12 @@ class NPUWorker(GPUWorker):
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
+        config = get_ascend_config()
+        if config.enable_fused_mc2 and config.rl_config.enabled and hasattr(model, "_ckpt_owner"):
+            from vllm_ascend.model_loader.fused_expert_reload import expert_checkpoint_views
+
+            with expert_checkpoint_views(model):
+                return super()._start_weight_update(is_draft=is_draft)
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
