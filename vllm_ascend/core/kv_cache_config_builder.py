@@ -104,6 +104,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
     is_qsa_hisparse_enabled,
     qsa_cold_range,
+    qsa_resident_packing,
 )
 from vllm_ascend.models.step5.cache_config import (
     get_step5_kv_cache_config_from_groups,
@@ -271,12 +272,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     )
             if is_qsa_hisparse_enabled(vllm_config):
                 start, end = qsa_cold_range(vllm_config)
-                if end:
+                packing = qsa_resident_packing(vllm_config)
+                if end or packing > 1:
                     from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
                     from vllm_ascend.hisparse.qsa import QSADeviceManager
 
-                    policy = QSADeviceManager.config(cold_start=start, cold_end=end)
+                    policy = QSADeviceManager.config(cold_start=start, cold_end=end, resident_packing=packing)
                     return [
                         replace(group, manager_config=policy) if group.manager_cls is HiSparseDeviceManager else group
                         for group in hisparse_groups

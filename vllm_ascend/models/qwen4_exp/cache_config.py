@@ -1125,6 +1125,12 @@ def qsa_resident_max_len(vllm_config: VllmConfig) -> int | None:
 QSA_COLD_PAGES_PER_BLOCK = 6
 
 
+def qsa_resident_packing(vllm_config: VllmConfig) -> int:
+    """Number of resident 128-token pages charged to one device block."""
+    cache = getattr(vllm_config, "cache_config", None)
+    return 2 if getattr(cache, "cache_dtype", None) == "mxfp4" and qsa_resident_max_len(vllm_config) else 1
+
+
 def qsa_cold_range(vllm_config: VllmConfig) -> tuple[int, int]:
     """Half-open interval of logical 128-token pages backed by Host KV."""
     transfer = getattr(vllm_config, "kv_transfer_config", None)
@@ -1140,15 +1146,34 @@ def qsa_cold_range(vllm_config: VllmConfig) -> tuple[int, int]:
         raise ValueError("qsa_cold_start must be a nonnegative page index")
     if type(pages) is not int or pages <= 0 or pages % QSA_COLD_PAGES_PER_BLOCK:
         raise ValueError("qsa_cold_pages must be a positive multiple of 6")
+    if start % qsa_resident_packing(vllm_config):
+        raise ValueError("QSA cold range must start on a packed device block boundary")
     end = start + pages
     if end >= limit // GBSA_PAGE_SIZE:
         raise ValueError("QSA cold range must leave at least one full resident tail page")
     return start, end
 
 
+def qsa_lru_groups(vllm_config: VllmConfig) -> int:
+    """Per-request, per-layer capacity. Use only the existing cold HMA blocks."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    capacity = extra.get("qsa_lru_groups", 0)
+    if type(capacity) is not int or capacity < 0 or capacity > 2048 or capacity % 32:
+        raise ValueError("qsa_lru_groups must be a multiple of 32 between 0 and 2048")
+    if capacity:
+        start, end = qsa_cold_range(vllm_config)
+        # Even a disjoint MTP2 selection must fit without overwriting hits.
+        slots = (end - start) // QSA_COLD_PAGES_PER_BLOCK * 32
+        if slots < max(capacity, 3 * 515) or (end - start) * 32 >= 1 << 19:
+            raise ValueError("qsa_lru_groups needs enough cold pages for the cache and one MTP2 step")
+    return capacity
+
+
 def validate_qsa_c8_hisparse_transfer(vllm_config: VllmConfig) -> None:
     """C8 QSA can import its Host Source only through the Decode-side Pull adapter."""
     qsa_cold_range(vllm_config)
+    qsa_lru_groups(vllm_config)
     if qsa_resident_max_len(vllm_config) is not None:
         return
     transfer = getattr(vllm_config, "kv_transfer_config", None)

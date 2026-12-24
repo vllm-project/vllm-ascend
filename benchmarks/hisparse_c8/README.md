@@ -142,3 +142,75 @@ The local policies follow the CPU reference in
 Per-layer accounting and global planning follow
 [PR #25353](https://github.com/vllm-project/vllm-ascend/pull/25353).
 Neither PR needs to be installed.
+
+## Measuring local LRU on the device
+
+The trace and offline replay above use the original refill path. For a serving
+run without TopK tracing, use the same standalone HiSparseConnector with
+`kv_role=kv_consumer`, local prompt computation and prefix caching disabled.
+For 112 concurrent requests split across two TP2 replicas, set
+`kv_connector_extra_config` to the following object.
+
+```json
+{
+  "host_pool_gib": 128,
+  "qsa_resident_max_len": 134144,
+  "qsa_cold_start": 256,
+  "qsa_cold_pages": 426,
+  "qsa_lru_groups": 896
+}
+```
+
+Use 0 (default) for the original scratch-only path. Restart with 896 or 1824
+groups per request and QSA layer for the two persistent cache budgets. A
+group holds four tokens. Each layer reuses its own lane of the same 71 cold
+management blocks. Neither budget allocates a second KV payload pool.
+This experiment assumes 512 complete LI-v2 groups plus three residual
+columns and at most three query rows per request. Mixed prefill and longer
+verification batches use the original path and invalidate cached addresses.
+Requests still writing cold KV retain their original scratch layout.
+
+With LRU enabled, the per-worker shared `_qsa_offload_stats` vector appends
+two int64 fields to the four existing counters. Field 4 counts unique cold
+groups retained across steps. Field 5 counts transient groups served beyond
+capacity. Each transient group is already included in the refill count.
+Sample one copy of the vector per worker at target graph boundaries, then
+difference the samples after draining the batch. In a full Decode interval
+with no cold writes or invalid mappings, divide hits by hits plus group
+refills. Verify that Host bytes equal refills times 2080. Exclude prefill
+and always-resident groups. The offline trace checker assumes that every
+selected cold group is refilled, so leave LRU disabled when recording its
+input.
+
+## Local Decode with MXFP4 or MXFP8
+
+For pure Decode benchmarking on A5, use TP2, DP2, EP, MTP2,
+`FULL_DECODE_ONLY`, 8192 batched tokens and a KV dtype skip for layer 48.
+The worker computes the prompt locally. Disable prefix caching. Match the
+checkpoint and KV dtype (`mxfp4` for W4A4C4 OSCAR, `mxfp8` for W4A8C8).
+The packed C4 path targets local QSA with one local KV head and D256.
+Remote P/D import of C4 and prefix reuse are outside this path.
+
+Pass a standalone HiSparseConnector with `kv_role=kv_consumer`.
+Set `qsa_resident_max_len` to the configured model length. For an all-resident
+run, omit `qsa_cold_start`, `qsa_cold_pages` and `qsa_lru_groups`.
+A C4 management block holds two 128-token pages per QSA layer. GBSA reads
+the same allocation used for writes. Each 34,816-byte page contains
+16,384 bytes each of K and V, followed by 1,024 bytes of K scales and
+1,024 bytes of static V scales.
+
+With an optional Host interval, start on a resident block boundary
+(an even page index for C4). Choose a positive multiple of six pages and
+leave a full tail page. With LRU, allocate at least as many scratch slots
+as the larger of the cache capacity and 1,545 groups for MTP2. For example,
+384 cold pages supply 2,048 slots. For a request spanning P logical pages
+including C cold pages, the QSA device charge is
+`ceil((P-C)/packing) + ceil(C/6)`, where packing is 2 for C4 and 1 for C8.
+Also budget for the indexer, Hot group, recurrent states, circular buffers,
+draft attention and a reserved null block.
+
+A C4 refill copies 512 bytes each of K and V and 32 bytes of K scales per
+four-token group. The kernel writes V scales from the static per-channel
+vector. In the full Decode window check that Host-to-device bytes equal
+1,056 times the number of C4 misses, or 2,080 times the number of C8
+misses. An all-resident run has no cold counters or measurable LRU hit rate.

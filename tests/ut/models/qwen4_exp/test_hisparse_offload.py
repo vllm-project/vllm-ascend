@@ -9,8 +9,10 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 from vllm.v1.hisparse.runtime import PagedCacheView
 
+from vllm_ascend.hisparse.qsa import QSADeviceManager
 from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
+from vllm_ascend.models.qwen4_exp.hisparse_c8 import bind_resident_qsa_c8, prepare_resident_qsa_c8
 from vllm_ascend.models.qwen4_exp.hisparse_offload import bind_offload, prepare_offload
 
 
@@ -18,7 +20,7 @@ def _i32(values):
     return torch.tensor(values, dtype=torch.int32)
 
 
-def _plan(states, completed, sizes, decodes, padding=0, offset=0):
+def _plan(states, completed, sizes, decodes, padding=0, offset=0, cache_groups=False, packing=1):
     # The compressed device table is in scheduler-state order. Its six
     # physical entries cover two head, twelve cold and two tail pages.
     rows = len(states)
@@ -35,6 +37,7 @@ def _plan(states, completed, sizes, decodes, padding=0, offset=0):
     positions = [pos for done, length in zip(completed, lengths) for pos in range(done, length)]
     indexer = SimpleNamespace(seq_lens=_i32(lengths), logical_positions=_i32(positions + [0] * padding))
     metadata = SimpleNamespace(
+        max_query_len=max(sizes),
         num_reqs=rows,
         num_actual_tokens=len(ids) + padding,
         num_decodes=decodes,
@@ -43,7 +46,9 @@ def _plan(states, completed, sizes, decodes, padding=0, offset=0):
         query_start_loc=_i32([0] + sizes).cumsum(0, dtype=torch.int32),
         slot_mapping=_i32([1] * len(ids) + [-1] * padding),
     )
-    return prepare_offload(cache, metadata, indexer, start=2, end=14, limit=16 * 128)
+    return prepare_offload(
+        cache, metadata, indexer, start=2, end=14, limit=16 * 128, cache_groups=cache_groups, packing=packing
+    )
 
 
 @pytest.mark.parametrize("offset", [0, 2])
@@ -156,3 +161,61 @@ def test_layer_pairs_alias_scratch_without_overlapping_resident_planes(monkeypat
         start = index % 2 * page
         assert pairs[index // 2, start : start + 67584].eq(index).all()
     assert pairs[:, 2 * page :].eq(255).all() and slab[0].eq(255).all()
+
+
+def test_decode_can_read_disjoint_persistent_lanes_only_after_cold_kv_is_final():
+    plan = _plan([1, 0, -1], [14 * 128, 14 * 128 - 1, 0], [3, 3, 0], decodes=3, padding=3, cache_groups=True)
+    assert plan.persistent.tolist() == [True, False, False]
+    for lane, table in enumerate(plan.read_tables):
+        assert table[0, 2:4].tolist() == [13 * 6 + lane, 14 * 6 + lane]
+        assert torch.equal(table[0, :2], plan.batches[lane].table[0, :2])
+        assert torch.equal(table[0, 14:], plan.batches[lane].table[0, 14:])
+        assert torch.equal(table[1], plan.batches[lane].table[1])
+        assert not table[2].any()
+    assert plan.batches[0].table[0, 2:4].tolist() == [13 * 6, 13 * 6 + 1]
+
+
+@pytest.mark.parametrize("sizes,decodes", [([3, 4], 1), ([4, 4], 2), ([3, 3], 0)])
+def test_shared_scratch_fallback_for_mixed_prefill_or_large_speculation(sizes, decodes):
+    plan = _plan([0, 1], [14 * 128, 14 * 128], sizes, decodes, cache_groups=True)
+    assert plan.persistent is None and plan.read_tables is None
+
+
+def test_c4_two_banks_are_disjoint_and_follow_request_order():
+    pitch = 887808
+    slab = torch.full((4, pitch), 255, dtype=torch.uint8)
+    table = _i32([[2, 1, 0, 0], [3, 0, 0, 0]])
+    layer = SimpleNamespace(qsa_kv_format=QSAKVCacheFormat.MXFP4_C4, head_dim=256, num_kv_heads=1)
+    for i in range(12):
+        storage = slab.as_strided((4, 128, 272), (pitch, 272, 1), storage_offset=i * 34816)
+        native = bind_resident_qsa_c8(layer, storage, table, 512)
+        for bank in range(2):
+            for plane in (native.key, native.value, native.key_scale, native.value_scale):
+                plane[4 + bank].view(torch.uint8).fill_(i + bank * 12)
+    for bank in range(2):
+        start = bank * (pitch // 2)
+        for i in range(12):
+            off = start + i * 34816
+            assert slab[2, off : off + 34816].eq(i + 12 * bank).all()
+        assert slab[2, start + 12 * 34816 : start + pitch // 2].eq(255).all()
+    assert slab[:2].eq(255).all() and slab[3].eq(255).all()
+    meta = SimpleNamespace(
+        num_reqs=2, num_actual_tokens=5, req_id_per_token=_i32([0, 1, 1, 1, 0]), slot_mapping=_i32([0, 0, 0, 0, -1])
+    )
+    idx = SimpleNamespace(logical_positions=_i32([127, 254, 255, 256, 0]), seq_lens=_i32([128, 257]))
+    batch = prepare_resident_qsa_c8(native, meta, idx, _i32([1, 0]), _i32([-1] * 5))
+    assert batch.table.tolist() == [[6, 7, 0, 0], [4, 5, 2, 3]]
+    assert batch.slots.tolist() == [6 * 128 + 127, 5 * 128 + 126, 5 * 128 + 127, 2 * 128, -1]
+
+
+def test_c4_packed_cold_window_with_reordered_requests():
+    policy = QSADeviceManager.Params(cold_start=2, cold_end=14, resident_packing=2)
+    assert [policy.physical_pages(i * 128) for i in range(17)] == [0, 1, 1] + [2] * 6 + [3] * 6 + [4] * 2
+    plan = _plan([1, 0], [15 * 128, 14 * 128], [3, 1], 2, cache_groups=True, packing=2)
+    assert len(plan.batches) == 3
+    for lane, batch in enumerate(plan.batches):
+        assert batch.table[0, :2].tolist() == [11 * 6 + lane, 11 * 6 + lane + 3]
+        assert batch.table[0, 2:14].tolist() == list(range(12 * 6, 14 * 6))
+        assert batch.table[0, 14:].tolist() == [14 * 6 + lane, 14 * 6 + lane + 3]
+        assert plan.read_tables[lane, 0, 2:4].tolist() == [12 * 6 + lane, 13 * 6 + lane]
+        assert batch.slots[-1].item() == (4 * 6 + lane) * 128

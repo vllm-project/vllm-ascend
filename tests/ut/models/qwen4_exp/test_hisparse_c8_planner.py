@@ -320,3 +320,22 @@ def test_mixed_indexer_stride_fits_bf16_draft():
     (group,) = (g for g in groups if g.role == KVCacheGroupRole.HISPARSE_INDEXER)
     assert _pool_bytes_per_block(config, groups) == 480
     assert all(spec.page_size_bytes >= spec.unpadded_page_size_bytes for spec in group.kv_cache_specs.values())
+
+
+@pytest.mark.parametrize("capacity", [0, 896, 1824, 2048, -32, 31, True, 4096, None])
+def test_qsa_lru_capacity(capacity):
+    extra = {"qsa_resident_max_len": 134144, "qsa_cold_start": 256, "qsa_cold_pages": 426, "qsa_lru_groups": capacity}
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="HiSparseConnector", kv_role="kv_consumer", kv_connector_extra_config=extra
+        ),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        model_config=SimpleNamespace(max_model_len=134144),
+    )
+    if capacity in (0, 896, 1824, 2048):
+        validate_qsa_c8_hisparse_transfer(config)
+        if not capacity:
+            return
+        extra["qsa_cold_pages"] = 60
+    with pytest.raises(ValueError, match="qsa_lru_groups"):
+        validate_qsa_c8_hisparse_transfer(config)

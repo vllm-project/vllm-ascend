@@ -73,7 +73,7 @@ def qsa_c8_key_scale_bytes(kv_format: QSAKVCacheFormat, head_dim: int) -> int:
     """Return the byte width of one head's dynamic K scale in a HiSparse row."""
     if kv_format is QSAKVCacheFormat.INT8_C8 and head_dim > 0 and head_dim % INT8_C8_SCALE_BYTES == 0:
         return INT8_C8_SCALE_BYTES
-    if kv_format is QSAKVCacheFormat.MXFP8_C8 and head_dim > 0 and head_dim % MX_GROUP_SIZE == 0:
+    if kv_format.is_mx and head_dim > 0 and head_dim % MX_GROUP_SIZE == 0:
         return head_dim // MX_GROUP_SIZE
     raise ValueError("QSA C8 HiSparse requires aligned INT8 or MXFP8 head geometry")
 
@@ -82,6 +82,10 @@ def qsa_c8_row_width(kv_format: QSAKVCacheFormat, num_kv_heads: int, head_dim: i
     """Return the byte width of a padded opaque QSA C8 HiSparse token row."""
     if num_kv_heads <= 0:
         raise ValueError("QSA C8 HiSparse requires at least one KV head")
+    if kv_format is QSAKVCacheFormat.MXFP4_C4:
+        # Two packed E2M1 planes, E8M0 K scales and the two V-scale pairs
+        # per channel per page. An entire D256 page is 34,816 bytes.
+        return num_kv_heads * (head_dim + 2 * qsa_c8_key_scale_bytes(kv_format, head_dim))
     head_width = 2 * head_dim + qsa_c8_key_scale_bytes(kv_format, head_dim)
     return num_kv_heads * ((head_width + 31) // 32 * 32)
 

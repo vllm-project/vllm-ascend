@@ -31,7 +31,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indi
 from vllm_ascend.utils import vllm_version_is
 
 from .c8_formats import QSAKVCacheFormat, layer_kv_format, qsa_c8_row_width
-from .cache_config import qsa_cold_range, qsa_resident_max_len
+from .cache_config import qsa_cold_range, qsa_lru_groups, qsa_resident_max_len
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
 from .hisparse_c8 import (
     ResidentQsaBatch,
@@ -161,13 +161,14 @@ def bind_qsa_hisparse_kv_caches(forward_context: dict[str, AttentionLayerBase], 
 def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> None:
     kv_format = layer_kv_format(layer)
     limit = qsa_resident_max_len(config)
-    if limit is not None and kv_format is not QSAKVCacheFormat.MXFP8_C8:
-        raise ValueError("Resident HiSparse QSA requires MXFP8 C8")
+    if limit is not None and not kv_format.is_mx:
+        raise ValueError("Resident HiSparse QSA requires MXFP8 C8 or MXFP4 C4")
     if limit is not None:
         layer._resident_qsa_limit = limit
         cold = qsa_cold_range(config)
         if cold[1]:
             layer._qsa_cold_range = cold
+            layer._qsa_lru_groups = qsa_lru_groups(config)
     if kv_format is QSAKVCacheFormat.BF16:
         if layer.kv_cache_torch_dtype != torch.bfloat16:
             raise NotImplementedError("Unquantized QSA HiSparse requires BF16 KV")

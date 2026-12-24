@@ -228,6 +228,8 @@ def _store_mxfp4_kv_kernel(
     v_cache,
     scales,
     slots,
+    channel_scale,
+    v_scales,
     num_rows,
     capacity,
     slot_stride,
@@ -249,6 +251,7 @@ def _store_mxfp4_kv_kernel(
     scale_row,
     scale_head,
     scale_byte,
+    V_SCALE_PAGE: tl.constexpr,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     PAGE: tl.constexpr,
@@ -278,6 +281,16 @@ def _store_mxfp4_kv_kernel(
                 DIM,
                 PAIRS,
             )
+            if V_SCALE_PAGE:
+                # Pool blocks can be recycled across layer types. A run of
+                # consecutive writes to a page initializes its V scales once.
+                previous = tl.load(slots + tl.maximum(token - 1, 0) * slot_stride).to(tl.int64)
+                if (token == 0) | (previous < 0) | (previous // PAGE != page):
+                    channels = tl.load(channel_scale + tl.arange(0, DIM))
+                    pairs = tl.join(channels, channels).reshape(DIM * 2)
+                    dst = v_scales + page * V_SCALE_PAGE + tl.arange(0, DIM * 2)
+                    tl.store(dst, pairs)
+                    tl.store(dst + DIM * 2, pairs)
 
 
 def store_qsa_mxfp4_kv(
@@ -290,6 +303,8 @@ def store_qsa_mxfp4_kv(
     slots: torch.Tensor,
     *,
     is_hnd: bool,
+    v_scale: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
 ) -> None:
     """Quantize each live C4 row directly into its paged K, V and K-scale destinations."""
     tokens, heads, dim = key.shape
@@ -308,6 +323,26 @@ def store_qsa_mxfp4_kv(
     # The builder trims slots to the live batch. Projections may retain graph padding.
     if tokens < slots.numel():
         raise ValueError("QSA MXFP4 requires a K/V row for every slot")
+    scale_page = 0
+    if v_scale is not None or v_scale_cache is not None:
+        if (
+            is_hnd
+            or heads != 1
+            or dim != 256
+            or v_scale is None
+            or v_scale_cache is None
+            or v_scale.numel() != dim
+            or v_scale.element_size() != 1
+            or not v_scale.is_contiguous()
+            or v_scale_cache.shape != (pages, 2, 1, dim, 2)
+            or v_scale_cache.element_size() != 1
+            or not v_scale_cache[:1].is_contiguous()
+            or v_scale_cache.stride(0) < 4 * dim
+            or v_scale.device != key.device
+            or v_scale_cache.device != key.device
+        ):
+            raise ValueError("HiSparse MXFP4 V scales require single-head native D256 pages")
+        scale_page = v_scale_cache.stride(0)
     rows = slots.numel() * heads
     if rows and pages:
         _store_mxfp4_kv_kernel[_mxfp4_grid(rows)](
@@ -316,6 +351,8 @@ def store_qsa_mxfp4_kv(
             inverse_scale.contiguous(),
             *caches,
             slots,
+            v_scale.view(torch.uint8) if v_scale is not None else scale_cache,
+            v_scale_cache.view(torch.uint8) if v_scale_cache is not None else scale_cache,
             rows,
             pages * GBSA_PAGE_SIZE,
             slots.stride(0),
@@ -324,6 +361,7 @@ def store_qsa_mxfp4_kv(
             *caches[0].stride(),
             *caches[1].stride(),
             *caches[2].stride(),
+            V_SCALE_PAGE=scale_page,
             HEADS=heads,
             DIM=dim,
             PAGE=GBSA_PAGE_SIZE,

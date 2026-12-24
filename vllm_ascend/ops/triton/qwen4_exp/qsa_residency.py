@@ -188,16 +188,19 @@ def _record_refills(copied_ptr, stats_ptr, count, GROUPS: tl.constexpr, BYTES: t
 
 
 def _validate_refill(host, device, host_pages, device_pages, start, end, stats):
+    width = device.shape[-1]
+    if width not in (272, 544):
+        raise ValueError("Expected native MXFP4 or MXFP8 pages")
     for cache in (host, device):
         if (
             cache.dtype != torch.uint8
             or cache.ndim != 3
-            or cache.shape[1:] != (GBSA_PAGE_SIZE, 544)
-            or cache.stride()[1:] != (544, 1)
-            or cache.stride(0) < GBSA_PAGE_SIZE * 544
+            or cache.shape[1:] != (GBSA_PAGE_SIZE, width)
+            or cache.stride()[1:] != (width, 1)
+            or cache.stride(0) < GBSA_PAGE_SIZE * width
             or cache.stride(0) % 4
         ):
-            raise ValueError("Expected native MXFP8 byte pages with contiguous 128 x 544 interiors")
+            raise ValueError("Expected native MX byte pages with matching contiguous interiors")
     if (
         host_pages.ndim != 2
         or host_pages.shape != device_pages.shape
@@ -230,6 +233,7 @@ def qsa_refill_groups(
     and serializes updates to stats on the execution stream.
     """
     _validate_refill(host, device, host_pages, device_pages, start, end, stats)
+    plane = _PLANE // 2 if device.shape[-1] == 272 else _PLANE
     if (
         compact.ndim != 2
         or compact.shape[1] <= GBSA_RESIDUAL_TOKENS
@@ -290,14 +294,14 @@ def qsa_refill_groups(
         start,
         width,
         GROUPS=_GROUPS,
-        PLANE_WORDS=_PLANE // 4,
+        PLANE_WORDS=plane // 4,
         SCALE_WORDS=_SCALE // 4,
         HEAD_DIM=MXFP8_HEAD_DIM,
         BLOCK=block,
         PARALLEL=parallel,
         multibuffer=False,
     )
-    _record_refills[(1,)](copied, stats, copied.shape[1], GROUPS=1, BYTES=_GROUP_BYTES, BLOCK=1024)
+    _record_refills[(1,)](copied, stats, copied.shape[1], GROUPS=1, BYTES=(2 * plane + _SCALE) // _GROUPS, BLOCK=1024)
 
 
 def qsa_refill_pages(
@@ -313,6 +317,7 @@ def qsa_refill_pages(
 ) -> None:
     """Move four native planes per valid prefill page. offload=True copies device to Host."""
     _validate_refill(host, device, host_pages, device_pages, start, end, stats)
+    plane = _PLANE // 2 if device.shape[-1] == 272 else _PLANE
     width = end - start
     pages = host_pages.shape[0] * width
     if not pages:
@@ -337,10 +342,10 @@ def qsa_refill_pages(
         start,
         width,
         pages,
-        PLANE_WORDS=_PLANE // 4,
+        PLANE_WORDS=plane // 4,
         SCALE_WORDS=_SCALE // 4,
         multibuffer=False,
     )
     _record_refills[(1,)](
-        copied, stats, copied.shape[1], GROUPS=0 if offload else _GROUPS, BYTES=_PAGE_BYTES, BLOCK=1024
+        copied, stats, copied.shape[1], GROUPS=0 if offload else _GROUPS, BYTES=2 * (plane + _SCALE), BLOCK=1024
     )

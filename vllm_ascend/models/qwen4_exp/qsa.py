@@ -116,7 +116,7 @@ from .c8_formats import (
     uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
-from .cache_config import is_qsa_hisparse_enabled, validate_qsa_c8_hisparse_transfer
+from .cache_config import is_qsa_hisparse_enabled, qsa_resident_max_len, validate_qsa_c8_hisparse_transfer
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
@@ -2108,9 +2108,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             raise NotImplementedError(
                 f"QSA DCP gather does not support the separate {effective_cache_dtype.upper()} K/V scale caches"
             )
-        if hisparse and use_mxfp4:
-            raise NotImplementedError("QSA HiSparse does not support MXFP4 KV")
-        if hisparse and (use_mxfp8 or use_int8_c8):
+        if hisparse and use_mxfp4 and qsa_resident_max_len(vllm_config) is None:
+            raise NotImplementedError("MXFP4 HiSparse requires local decode without imported KV")
+        if hisparse and (use_mxfp8 or use_mxfp4 or use_int8_c8):
             validate_qsa_c8_hisparse_transfer(vllm_config)
         if hisparse and use_pcp:
             raise NotImplementedError("QSA HiSparse requires PCP=1")

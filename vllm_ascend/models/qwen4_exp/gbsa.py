@@ -47,6 +47,7 @@ def qsa_gbsa_attention(
     p_scale: torch.Tensor | None = None,
     used_q: torch.Tensor | None = None,
     has_visible: torch.Tensor | None = None,
+    group_map: tuple[int, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Execute BF16, A5 MXFP8/MXFP4, or A2/A3 INT8 GBSA attention over 128-token paged QSA caches."""
     if key_cache.ndim != 4 or value_cache.ndim != 4:
@@ -183,6 +184,7 @@ def qsa_gbsa_attention(
         num_kv_heads,
         query_start_loc,
         **({"saved_row_lengths": True} if saved_row_lengths else {}),
+        **({"group_map": group_map} if group_map is not None else {}),
     )
     # FULL graph slots can reserve more queries than a padded request has KV.
     # Keep storage offsets for indexing and pass the usable causal span separately.

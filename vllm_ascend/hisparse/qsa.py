@@ -23,11 +23,12 @@ class QSADeviceManager(HiSparseDeviceManager):
     class Params(HiSparseDeviceManager.Params):
         cold_start: int
         cold_end: int
+        resident_packing: int = 1
 
         def physical_pages(self, num_tokens: int) -> int:
             pages = cdiv(num_tokens, GBSA_PAGE_SIZE)
             cold = max(0, min(pages, self.cold_end) - self.cold_start)
-            return pages - cold + cdiv(cold, QSA_COLD_PAGES_PER_BLOCK)
+            return cdiv(pages - cold, self.resident_packing) + cdiv(cold, QSA_COLD_PAGES_PER_BLOCK)
 
     @classmethod
     def max_admission_blocks(cls, config, block_size, max_in_flight_tokens, max_model_len):

@@ -28,6 +28,9 @@ def _prepare_qsa_gbsa_rows_kernel(
     visible_lengths,
     cu_query,
     row_table,
+    group_map,
+    cold_start,
+    cold_width,
     indices_row_stride,
     indices_column_stride,
     table_row_stride,
@@ -46,6 +49,7 @@ def _prepare_qsa_gbsa_rows_kernel(
     REQUEST_LAYOUT: tl.constexpr,
     SORT_COMPLETE_GROUPS: tl.constexpr,
     SAVED_ROW_LENGTHS: tl.constexpr,
+    REMAP: tl.constexpr,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, GROUP_BLOCK)
@@ -87,6 +91,13 @@ def _prepare_qsa_gbsa_rows_kernel(
         ordered = tl.extra.cann.extension.sort(keys[None, :], dim=1, descending=False)
         ordered = ordered.reshape((GROUP_BLOCK,)).to(tl.int32, bitcast=True) - SORT_NORMAL_BIAS
         packed = tl.where(columns < count, ordered, -1)
+        if REMAP:
+            # Sort and filter LOGICAL groups first. Reordering the physical
+            # slots would change the FP8 accumulation order on every eviction.
+            offset = packed - cold_start
+            cold = (offset >= 0) & (offset < cold_width)
+            slot = tl.load(group_map + request * cold_width + tl.where(cold, offset, 0), cold, 0)
+            packed = tl.where(cold & (slot < 0), cold_start - slot - 1, packed)
         for head in tl.static_range(KV_HEADS):
             tl.store(packed_indices + (head * rows + row) * GROUPS + columns, packed, columns < GROUPS)
     elif tl.sum(((columns < count) & (~valid)).to(tl.int32), 0) == 0:
@@ -132,6 +143,7 @@ def prepare_qsa_gbsa_inputs(
     *,
     sort_complete_groups: bool = True,
     saved_row_lengths: bool = False,
+    group_map: tuple[int, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Prepare full-group indices for GBSA implicit residual mode.
 
@@ -165,6 +177,8 @@ def prepare_qsa_gbsa_inputs(
     # The native sorter operates on the padded tile; masked stores let partial
     # logical widths share it. Tiny widths retain the compacting fallback.
     sort_complete_groups = sort_complete_groups and group_block >= 32
+    if group_map is not None and not sort_complete_groups:
+        raise ValueError("C8 LRU remapping requires sorted logical groups")
     if sort_complete_groups and compact_indices.stride(1) != 1:
         # Ascend sort misreads a strided load's buffer. Materialize only this
         # uncommon layout; the standard contiguous decode path stays unchanged.
@@ -189,6 +203,9 @@ def prepare_qsa_gbsa_inputs(
         visible,
         cu_query,
         row_table,
+        group_map[1] if group_map is not None else None,
+        group_map[0] if group_map is not None else 0,
+        group_map[1].size(1) if group_map is not None else 0,
         compact_indices.stride(0),
         compact_indices.stride(1),
         block_table.stride(0),
@@ -207,6 +224,7 @@ def prepare_qsa_gbsa_inputs(
         REQUEST_LAYOUT=query_start_loc is not None,
         SORT_COMPLETE_GROUPS=sort_complete_groups,
         SAVED_ROW_LENGTHS=saved_row_lengths,
+        REMAP=group_map is not None,
         num_warps=1,
     )
     return sparse_idx, sparse_count, visible, cu_query, row_table
