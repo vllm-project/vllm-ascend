@@ -1603,6 +1603,7 @@ def _run_packed_gdn_core(
     core_attn_out: torch.Tensor,
     restore_idx: torch.Tensor | None,
     *,
+    zero_from_token: int = 0,
     norm_scatter_out: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
     scatter_mask: torch.Tensor | None = None,
@@ -1616,6 +1617,7 @@ def _run_packed_gdn_core(
         layer.head_v_dim,
         core_attn_out=core_attn_out,
         restore_idx=restore_idx,
+        zero_from_token=zero_from_token,
     )
     layer._forward_core(
         mixed_qkv,
@@ -1641,13 +1643,19 @@ def qwen_gdn_packed_attention_core_norm_scatter_with_output(
     layer_name: str,
     is_prefill: bool,
 ) -> None:
-    layer = get_forward_context().no_compile_layers[layer_name]
+    forward_context = get_forward_context()
+    layer = forward_context.no_compile_layers[layer_name]
+    attn_metadata = getattr(forward_context, "attn_metadata", None)
+    layer_meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
+    # Scatter path writes final norm outputs directly into norm_scatter_out.
+    zero_from_token = mixed_qkvz.shape[0] if layer_meta is not None else 0
     _run_packed_gdn_core(
         layer,
         mixed_qkvz,
         mixed_ba,
         core_attn_out,
         None,
+        zero_from_token=zero_from_token,
         norm_scatter_out=norm_scatter_out,
         scatter_idx=scatter_idx,
         scatter_mask=scatter_mask,
@@ -1678,18 +1686,25 @@ def qwen_gdn_packed_attention_core_norm_with_output(
 ) -> None:
     context = get_forward_context()
     layer = context.no_compile_layers[layer_name]
-    metadata = (context.attn_metadata or {}).get(layer_name) if packed_pcp else None
+    attn_metadata = getattr(context, "attn_metadata", None)
+    layer_meta = attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
+    metadata = layer_meta if packed_pcp else None
     scatter = None
     if metadata is not None and can_scatter_pcp_rows(metadata, graph_mode=context.cudagraph_runtime_mode):
         scatter = metadata
     # At TP1 the padded input and scatter extents match. Only the final norm writes
     # here after prepare, because the gated recurrent output has separate storage.
+    # For non-scatter paths, only zero graph-padding tail rows; live rows are overwritten by _forward_core.
+    zero_from_token = 0
+    if scatter is None and layer_meta is not None and getattr(layer_meta, "num_actual_tokens", 0) > 0:
+        zero_from_token = layer_meta.num_actual_tokens
     _run_packed_gdn_core(
         layer,
         mixed_qkvz,
         mixed_ba,
         core_attn_out,
         metadata.pcp_restore_idx if metadata is not None else None,
+        zero_from_token=zero_from_token,
         norm_scatter_out=core_attn_out if scatter is not None else None,
         scatter_idx=scatter.pcp_scatter_idx if scatter is not None else None,
         scatter_mask=scatter.pcp_scatter_mask if scatter is not None else None,
