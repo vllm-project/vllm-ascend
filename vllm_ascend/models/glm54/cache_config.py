@@ -27,6 +27,7 @@ from vllm_ascend.core.kv_cache_interface import (
 
 @dataclass(frozen=True, kw_only=True)
 class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
+    dcp_sharded: bool = False
     max_tp_shards: int | None = 1
     uses_packed_sfa_main_cache: bool = False
     source_layer_index: int | None = field(default=None, compare=False)
@@ -79,6 +80,8 @@ def _target_cache_groups(config, specs):
     if len({spec.block_size for spec in specs.values()}) != 1:
         raise ValueError("GLM-5.4 cache owners must share one logical block size")
     specs.update((name, replace(spec, page_size_padded=None)) for name, spec in list(specs.items()))
+    if any(specs[name].dcp_sharded for name in window):
+        raise ValueError("GLM-5.4 loop windows must be replicated")
     owners = {extract_layer_index(name) for name in main}
     for name in indexers:
         if extract_layer_index(name) not in owners:
@@ -106,6 +109,10 @@ def glm54_cache_groups(config, specs, layer_configs=None):
 
     from vllm_ascend.models.glm54_spec_decode import check_c8_draft_cache, split_draft_groups
 
+    target_dcp = getattr(getattr(config, "parallel_config", None), "decode_context_parallel_size", 1)
+    draft_dcp = getattr(config.speculative_config, "draft_decode_context_parallel_size", None)
+    if draft_dcp is None:
+        draft_dcp = 1 if method == "dflash" else target_dcp
     targets = {}
     drafts = defaultdict(list)
     for name, spec in specs.items():
@@ -129,8 +136,13 @@ def glm54_cache_groups(config, specs, layer_configs=None):
         else:
             targets[name] = spec
             continue
+        if target_dcp > 1:
+            if draft_dcp == 1:
+                spec = replace(spec, dcp_sharded=False)
+            elif not spec.dcp_sharded:
+                raise ValueError("GLM-5.4 sharded draft requires DCP-owned KV pages")
         specs[name] = replace(spec, page_size_padded=None)
-        drafts[type(spec), getattr(spec, "sliding_window", None)].append(name)
+        drafts[type(spec), getattr(spec, "sliding_window", None), spec.dcp_sharded].append(name)
 
     groups = _target_cache_groups(config, targets)
     specs.update(targets)

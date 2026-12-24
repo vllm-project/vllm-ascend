@@ -240,7 +240,11 @@ class Glm54Model(DeepseekV2Model, interfaces.EagleModelMixin):
                 impl.position_rope = rope
         positions = positions[0] if positions.ndim == 2 else positions
         if stage is not None and (
-            self.vllm_config.speculative_config is not None or not hasattr(self, "_run_pingpong")
+            self.vllm_config.speculative_config is not None
+            or not hasattr(self, "_run_pingpong")
+            # A split slot would also need its own PCP permutation and DCP gather descriptors.
+            or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or self.vllm_config.parallel_config.decode_context_parallel_size > 1
         ):
             if stage and not isinstance(intermediate_tensors, IntermediateTensors):
                 raise ValueError("Missing GLM-5.4 PP inputs")

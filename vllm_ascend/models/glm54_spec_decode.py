@@ -172,6 +172,30 @@ def expand_dflash2_weights(weights, copies, config):
         raise ValueError(f"Missing draft projections: {sorted(expected)}")
 
 
+def validate_context_parallel(vllm_config):
+    parallel = vllm_config.parallel_config
+    pcp = parallel.prefill_context_parallel_size
+    dcp = parallel.decode_context_parallel_size
+    tp = parallel.tensor_parallel_size
+    # DCP reuses TP ranks without PCP. Otherwise it spans PCP or TP x PCP.
+    if min(pcp, dcp, tp) < 1 or (tp % dcp != 0 if pcp == 1 else dcp not in (1, pcp, pcp * tp)):
+        raise ValueError(f"GLM-5.4 invalid context parallel layout: TP={tp}, PCP={pcp}, DCP={dcp}")
+    if pcp == dcp == 1:
+        return
+    if not vllm_config.model_config.enforce_eager:
+        raise ValueError("GLM-5.4 context parallelism requires eager execution")
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return
+    draft_dcp = getattr(spec, "draft_decode_context_parallel_size", None)
+    if draft_dcp is None:
+        draft_dcp = 1 if spec.method == "dflash" else dcp
+    if draft_dcp not in (1, dcp):
+        raise ValueError("GLM-5.4 draft DCP must be 1 or match target DCP")
+    if draft_dcp > 1 and (spec.method == "dflash" or (pcp > 1 and dcp != pcp)):
+        raise ValueError("GLM-5.4 requires draft_decode_context_parallel_size=1 for this draft layout")
+
+
 def validate_ascend_draft(vllm_config, layout):
     spec = vllm_config.speculative_config
     if spec is None or getattr(spec, "method", None) == "mtp":
@@ -207,18 +231,9 @@ def validate_ascend_draft(vllm_config, layout):
             hidden_size=width,
             pipeline_parallel_size=parallel.pipeline_parallel_size,
         )
-    if (
-        pp not in (1, 4)
-        or not vllm_config.model_config.enforce_eager
-        or any(
-            size != 1
-            for size in (
-                parallel.prefill_context_parallel_size,
-                parallel.decode_context_parallel_size,
-            )
-        )
-    ):
-        raise ValueError("GLM-5.4 draft decoding requires eager execution with PP=1 or PP=4 and PCP=DCP=1")
+    if pp not in (1, 4) or not vllm_config.model_config.enforce_eager:
+        raise ValueError("GLM-5.4 draft decoding requires eager execution with PP=1 or PP=4")
+    validate_context_parallel(vllm_config)
     if (
         vllm_config.kv_transfer_config is not None
         or getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
@@ -299,6 +314,11 @@ def check_draft_bindings(runner, layouts):
         sizes = getattr(getattr(runner, "block_tables", None), "block_sizes", None)
         if sizes is not None and (gid >= len(sizes) or any(p.block_size != sizes[gid] for p in layouts[gid].values())):
             raise ValueError(f"Draft block table size mismatch for group {gid}")
+        # The speculator may run DCP=1 under a sharded target. Check the
+        # resolved draft world, since its slot writer uses those coordinates.
+        draft_dcp = getattr(runner, "dcp_size", 1)
+        if draft_dcp > 1 and not all(page.dcp_sharded for page in layouts[gid].values()):
+            raise ValueError("GLM-5.4 sharded draft requires DCP-owned KV pages")
         check_c8_draft_cache(runner.vllm_config, layouts[gid], members)
     return names, [layouts[groups[idx]][name] for name, idx in zip(names, indices)]
 

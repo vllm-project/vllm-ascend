@@ -77,6 +77,9 @@ def generate(args, draft):
         spec["draft_tensor_parallel_size"] = args.tp
     if args.probabilistic:
         spec.update(draft_sample_method="probabilistic", rejection_sample_method="block", kv_cache_dtype="auto")
+    if draft and args.dcp > 1:
+        # Replicate draft KV independently of the sharded target history.
+        spec["draft_decode_context_parallel_size"] = 1
     options = target_options(args.w8a8c8, spec)
     llm = LLM(
         **options,
@@ -87,6 +90,8 @@ def generate(args, draft):
         max_model_len=4096,
         tensor_parallel_size=args.tp,
         pipeline_parallel_size=args.pp,
+        prefill_context_parallel_size=args.pcp,
+        decode_context_parallel_size=args.dcp,
         disable_log_stats=False,
         speculative_config=spec,
     )
@@ -126,6 +131,8 @@ def main():
     parser.add_argument("--method", choices=("dflash", "dspark"), default="dflash")
     parser.add_argument("--tokens", type=int, help="Draft proposals per step (DFlash2 default 7)")
     parser.add_argument("--tp", type=int, required=True)
+    parser.add_argument("--pcp", type=int, default=1)
+    parser.add_argument("--dcp", type=int, default=1)
     parser.add_argument("--pp", type=int, choices=(1, 4), default=1)
     parser.add_argument(
         "--probabilistic", action="store_true", help="Measure DFlash2 acceptance with block verification"

@@ -106,6 +106,13 @@ def sliding_window_indices(positions: torch.Tensor, window: int) -> torch.Tensor
 
 
 def merge_bank_attention(first_output, first_lse, window_output, window_lse):
+    if (
+        first_output.shape != window_output.shape
+        or first_lse.shape != window_lse.shape
+        or first_lse.shape != (*first_output.shape[:-1], 1)
+    ):
+        raise ValueError("GLM-5.4 bank output and LSE must agree on token and head dimensions")
+    first_lse, window_lse = first_lse.float(), window_lse.float()
     first_valid = torch.isfinite(first_lse)
     window_valid = torch.isfinite(window_lse)
     first_weight = (first_lse - window_lse).sigmoid().masked_fill(~window_valid, 1).masked_fill(~first_valid, 0)
@@ -417,33 +424,57 @@ class LoopKVCache(AscendMLAAttention):
         # The physical layer owns projection weights and their postprocessing.
         pass
 
-    def _attend_dcp(self, impl, q_latent, q_rope, main_cache, metadata, window_metadata):
-        num_tokens = q_latent.shape[0]
-        first_output, first_lse = impl._execute_sparse_flash_attention_process(
-            q_latent,
-            q_rope,
-            main_cache,
-            impl._get_indexcache_topk_indices(num_tokens),
-            metadata,
-            metadata.cum_query_lens,
-            metadata.seq_lens,
-            return_lse=True,
+    def _attend_cp(self, impl, q_latent, q_rope, main_cache, metadata, window_metadata):
+        # PCP rows can be discontiguous within a request. Use their absolute
+        # positions for both causal masks, never a right-aligned local prefix.
+        rows = q_latent.shape[0]
+        positions = window_metadata.positions[:rows]
+        indices = impl._get_indexcache_topk_indices(rows)
+
+        def replicated_bank(cache, selected, bank_metadata):
+            if cache[0].dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
+                tile = impl.sfa_qsfa_tile_size
+                selected = torch.nn.functional.pad(selected, (0, -selected.shape[-1] % tile), value=-1)
+            output, maximum, mass = DeviceOperator.execute_sparse_flash_attention_process(
+                impl,
+                q_latent,
+                q_rope,
+                cache,
+                selected,
+                bank_metadata,
+                bank_metadata.cum_query_lens,
+                bank_metadata.seq_lens,
+                block_table=bank_metadata.block_table,
+                sparse_mode=0,
+                return_lse=True,
+            )
+            return output, sfa_softmax_lse(maximum, mass)
+
+        if isinstance(impl, AscendSFADCPImpl):
+            # DCP owns index remapping and combines the main bank across
+            # ranks. The replicated window must enter the softmax only once.
+            main, main_lse = impl._execute_sparse_flash_attention_process(
+                q_latent,
+                q_rope,
+                main_cache,
+                indices,
+                metadata,
+                metadata.cum_query_lens,
+                metadata.seq_lens,
+                return_lse=True,
+            )
+        else:
+            selected = indices.masked_fill(indices > positions[:, None, None], -1)
+            if main_cache[0].dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
+                from vllm_ascend.hisparse.c8 import compact_c8_indices
+
+                selected = compact_c8_indices(selected.reshape(rows, -1)).unsqueeze(1)
+            main, main_lse = replicated_bank(main_cache, selected, metadata)
+
+        window, window_lse = replicated_bank(
+            self.kv_cache, sliding_window_indices(positions, self.window), window_metadata
         )
-        # Derive window indices inside the graph from the live positions buffer.
-        window_indices = sliding_window_indices(window_metadata.positions[:num_tokens], self.window)
-        window_output, softmax_max, softmax_sum = DeviceOperator.execute_sparse_flash_attention_process(
-            impl,
-            q_latent,
-            q_rope,
-            self.kv_cache,
-            window_indices,
-            window_metadata,
-            window_metadata.cum_query_lens,
-            window_metadata.seq_lens,
-            sparse_mode=0,
-            return_lse=True,
-        )
-        return merge_bank_attention(first_output, first_lse, window_output, sfa_softmax_lse(softmax_max, softmax_sum))
+        return merge_bank_attention(main, main_lse, window, window_lse)
 
     def _get_window_sinks(self, q_latent, q_rope, quant_block_size):
         packed = len(self.kv_cache) == 1
@@ -491,7 +522,7 @@ class LoopKVCache(AscendMLAAttention):
             attn_metadata=local_metadata,
         )
         impl._prefetch_o_proj_in_preprocess()
-        if gather_kv and isinstance(impl, AscendSFADCPImpl):
+        if isinstance(impl, AscendSFADCPImpl) and metadata.dcp_context.kv_gather_block_ids is not None:
             # Pass 1 consumed its gather. Supply the main history again on every
             # PCP rank, including ranks that will skip local window attention.
             impl._record_dcp_kv_gather_context(main_cache, metadata)
@@ -508,12 +539,11 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
-        if isinstance(impl, AscendSFADCPImpl):
-            latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
+        if isinstance(impl, AscendSFADCPImpl) or metadata.pcp_partitioned:
+            latent_output = self._attend_cp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
         elif (
             impl.enable_sparse_sfa_c8
             and main_cache[0].dtype == torch.int8
-            and not gather_kv
             and (q_latent.shape[-1], q_rope.shape[-1]) == (_FUSED_LATENT_DIM, _FUSED_ROPE_DIM)
         ):
             from vllm_ascend.models.glm54.attention import two_bank_mla_quant
@@ -534,8 +564,7 @@ class LoopKVCache(AscendMLAAttention):
                 sfa_impl=impl,
             )
         else:
-            positions = metadata.positions[:num_tokens] if gather_kv else None
-            sinks = None if gather_kv else self._get_window_sinks(q_latent, q_rope, quant_block_size)
+            sinks = self._get_window_sinks(q_latent, q_rope, quant_block_size)
             latent_output = two_bank_mla(
                 q_latent,
                 q_rope,
@@ -548,7 +577,6 @@ class LoopKVCache(AscendMLAAttention):
                 self.window,
                 impl.scale,
                 local_block_table=local_metadata.block_table,
-                query_positions=positions,
                 quant_block_size=quant_block_size,
                 separate_banks=True,
                 window_sinks=sinks,

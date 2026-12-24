@@ -3,8 +3,23 @@
 This branch includes the GLM-5.4 target from [#28115](https://github.com/vllm-project/vllm-ascend/pull/28115)
 at `3fd0b273`. With this checkout installed, run the offline examples directly
 from the repository root, replacing `/pr` with the checkout path. Use eager
-colocated inference with PP=1 or PP=4 and PCP=DCP=1. The decoder captures committed residuals
+colocated inference with PP=1 or PP=4. PCP and DCP default to 1. The decoder captures committed residuals
 inside the loop pass context. The public target accepts DFlash2 and DSpark.
+
+### Experimental context parallelism
+
+Use the public checkout with Model Runner V2 and eager execution. For example,
+add `--tp 8 --pcp 2 --dcp 2` to a DFlash2 or DSpark run (16 devices at PP=1).
+With PCP=1, DCP must divide TP. With PCP enabled, use DCP=1, PCP or TP × PCP.
+For a fixed TP, adding DCP does not increase the device count.
+
+The example sets `draft_decode_context_parallel_size=1` under a sharded
+target. DFlash2 keeps replicated draft pages. DSpark can also shard its
+draft at target DCP when the backend supports it and PCP is disabled or
+DCP equals PCP. The replicated loop window uses a separate block table.
+The final stage restores PCP token order before the draft consumes features.
+Validate greedy parity and memory use on your devices before benchmarking.
+The CPU tests use simulated SFA statistics and do not validate CANN or HCCL.
 
 ### Experimental four-stage pipeline
 

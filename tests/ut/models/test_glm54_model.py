@@ -97,6 +97,9 @@ def test_glm54_draft_capture_after_gates(method, architecture):
     value.speculative_config = SimpleNamespace(method=method, draft_model_config=SimpleNamespace(hf_config=draft))
     validate_glm54_config(value)
     value.parallel_config.pipeline_parallel_size = 4
+    value.parallel_config.prefill_context_parallel_size = 2
+    value.parallel_config.decode_context_parallel_size = 2
+    value.speculative_config.draft_decode_context_parallel_size = 1
     validate_glm54_config(value)
     value.parallel_config.enable_expert_parallel = True
     with pytest.raises(ValueError, match="EP disabled"):
@@ -161,7 +164,7 @@ def test_text_model_rejects_unsupported_runtime_modes(mode):
     if mode == "hisparse":
         value.attention_config = SimpleNamespace(hisparse_config=object())
     elif mode == "pcp":
-        value.parallel_config.prefill_context_parallel_size = 2
+        value.parallel_config.prefill_context_parallel_size = 0
     elif mode == "dcp":
         value.parallel_config.decode_context_parallel_size = 2
     elif mode == "eplb":

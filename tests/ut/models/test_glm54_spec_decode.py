@@ -214,6 +214,28 @@ def test_incomplete_capture():
         capture.finish(torch.ones(2, 4))
 
 
+@pytest.mark.parametrize("method,architecture", [("dflash", "DFlash2DraftModel"), ("dspark", "Qwen3DSparkModel")])
+@pytest.mark.parametrize("pcp,dcp", [(1, 2), (2, 1), (2, 2), (2, 8)])
+def test_draft_context_parallel(method, architecture, pcp, dcp):
+    cfg = config()
+    cfg.parallel_config.prefill_context_parallel_size = pcp
+    cfg.parallel_config.decode_context_parallel_size = dcp
+    spec = cfg.speculative_config
+    spec.method = method
+    spec.draft_model_config.hf_config.architectures = [architecture]
+    spec.draft_decode_context_parallel_size = 1
+    validate_ascend_draft(cfg, LAYOUT)
+    spec.draft_decode_context_parallel_size = dcp
+    if dcp > 1 and (method == "dflash" or (pcp > 1 and pcp != dcp)):
+        with pytest.raises(ValueError, match="draft_decode_context_parallel_size"):
+            validate_ascend_draft(cfg, LAYOUT)
+    else:
+        validate_ascend_draft(cfg, LAYOUT)
+    spec.draft_decode_context_parallel_size = 3
+    with pytest.raises(ValueError, match="draft DCP"):
+        validate_ascend_draft(cfg, LAYOUT)
+
+
 def test_local_eager_only():
     cfg = config()
     cfg.kv_transfer_config = object()
@@ -221,7 +243,9 @@ def test_local_eager_only():
         validate_ascend_draft(cfg, LAYOUT)
     cfg.kv_transfer_config = None
     cfg.parallel_config.decode_context_parallel_size = 2
-    with pytest.raises(ValueError, match="PCP=DCP"):
+    validate_ascend_draft(cfg, LAYOUT)
+    cfg.parallel_config.decode_context_parallel_size = 3
+    with pytest.raises(ValueError, match="context parallel layout"):
         validate_ascend_draft(cfg, LAYOUT)
 
 

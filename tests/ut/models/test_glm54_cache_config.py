@@ -385,3 +385,23 @@ def test_disabled_hybrid_management_is_rejected():
     config.scheduler_config.disable_hybrid_kv_cache_manager = True
     with pytest.raises(ValueError, match="hybrid"):
         glm54_cache_groups(config, specs)
+
+
+@pytest.mark.parametrize("draft_dcp", [1, 2])
+def test_dcp_history_replicated_window_and_dspark(draft_dcp):
+    specs = make_specs()
+    for name, spec in specs.items():
+        specs[name] = replace(spec, dcp_sharded=not name.endswith("loop_kv"))
+    draft = "draft.layers.0.attn"
+    specs[draft] = replace(specs["model.layers.0.attn"], is_draft=True)
+    config = make_config(specs)
+    config.parallel_config.decode_context_parallel_size = 2
+    config.speculative_config = SimpleNamespace(method="dspark", draft_decode_context_parallel_size=draft_dcp)
+    groups = glm54_cache_groups(config, specs)
+    assert len(groups) == 3 and groups[-1].is_eagle_group
+    assert [g.kv_cache_spec.dcp_sharded for g in groups] == [True, False, draft_dcp == 2]
+    assert specs[draft].dcp_sharded == (draft_dcp == 2)
+    name = "model.layers.2.loop_kv"
+    specs[name] = replace(specs[name], dcp_sharded=True)
+    with pytest.raises(ValueError, match="windows must be replicated"):
+        glm54_cache_groups(config, specs)
