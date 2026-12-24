@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Location**: [`activation/swiglu_quant.py`](../activation/swiglu_quant.py), wrapper `swiglu_quant` and kernel `_swiglu_quant_kernel`.
+- **Location**: [`activation/swiglu_quant.py`](../activation/swiglu_quant.py), wrapper `swiglu_quant` and kernels `_swiglu_quant_1pass_kernel` (`HALF_COLS <= 8192`) / `_swiglu_quant_2pass_kernel` (`HALF_COLS > 8192`).
 - **Function**: Computes SwiGLU from concatenated gate/up activations, optionally followed by per-token symmetric INT8 quantization. The W8A8 Dynamic MoE non-fused, non-MC2 path calls this implementation when Triton is available.
 - **Formula** for input `x` with shape `[S, 2N]`, per token `i`:
     - `gate = x[i, :N]`, `up = x[i, N:]`.
@@ -11,9 +11,9 @@
     - With `need_quant=False`: `out[i] = cast_to_input_dtype(y)`.
 - **Algorithm flow**:
     1. Read the number of valid token rows from the expert group metadata: the last cumulative count for `group_list_type=0`, or the sum of counts for `group_list_type=1`.
-    2. Distribute contiguous row ranges across vector cores. Each program processes its assigned rows independently.
-    3. Load one concatenated gate/up row, split it with `extract_slice`, and cast the gate to FP32 before sigmoid.
-    4. Compute SwiGLU. If quantization is enabled, reduce the row maximum, write its FP32 scale, and convert output chunks to INT8. Otherwise, store the activation in the input dtype.
+    2. Distribute balanced contiguous row ranges (`base_rows + (pid < rem_rows)`) across `min(num_vectorcore, S)` vector cores. Each program processes its assigned rows independently.
+    3. Load `gate` (`x1`) and `up` (`x2`) directly in FP32 without `extract_slice` (1-pass for `HALF_COLS <= 8192`, 2-pass `COL_BLOCK_SIZE=2048` tiling for `HALF_COLS > 8192` to stay within UB).
+    4. Compute SwiGLU. If quantization is enabled, reduce the row maximum, write its FP32 scale, guard `scale == 0` via `inv_scale = tl.where(scale > 0.0, 1.0 / scale, 0.0)`, and quantize with `out * inv_scale` in one vectorized pass. Otherwise, store the activation in the input dtype.
 - **Supported modes**: Ascend NPU inference. Targeted eager-mode tests for this change passed on Atlas A2 (Ascend910B4-1) and 950PR with Triton Ascend 3.6.0. Additional hardware and graph-capture validation for this change: N/A.
 
 ## Parameters
@@ -35,7 +35,7 @@
 - `x` must be two-dimensional with an even last dimension. The validated floating-point input types are FP16 and BF16; INT8 is the quantized output type, not a validated input type for this operator.
 - `group_list` must be one-dimensional and non-empty. Individual expert counts must be non-negative; cumulative counts must be non-negative and non-decreasing. Zero-token experts are allowed.
 - For all allocated output rows to be valid, the last cumulative count or the sum of individual counts must equal `S`. The wrapper validates the metadata dtype and `group_list_type`, but does not validate these count values or initialize unused output rows.
-- Quantization uses the row maximum directly as the scale numerator; the implementation has no explicit zero-scale guard for an all-zero activation row.
+- All-zero activation rows are explicitly guarded (`inv_scale = tl.where(scale > 0.0, 1.0 / scale, 0.0)`) so quantization writes exact `0` outputs and `0.0` scale without relying on `0.0 / 0.0` NaN saturation.
 - When `need_quant=False`, the returned `scale` tensor is allocated but not written and must not be used.
 
 ### Triton Ascend 3.6.0 compatibility
