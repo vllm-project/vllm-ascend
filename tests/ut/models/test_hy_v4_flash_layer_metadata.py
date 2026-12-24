@@ -188,12 +188,13 @@ def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(monkeypa
     assert head.projection_hook is (project_fp32_head if existing_hook is None else existing_hook)
 
 
+@pytest.mark.parametrize("owner", ["head", "processor"])
 @pytest.mark.parametrize("shape", [(3, 7), (2, 3, 7)])
-def test_public_draft_processor_uses_the_shared_fp32_projection(monkeypatch, shape):
+def test_public_draft_processor_uses_the_shared_fp32_projection(monkeypatch, shape, owner):
     from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
     from vllm_ascend.models.hy_v4_flash.vocab import project_fp32_head
-    from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor
+    from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, project_fp32_lm_head
 
     class NpuTensor(torch.Tensor):
         @property
@@ -205,12 +206,14 @@ def test_public_draft_processor_uses_the_shared_fp32_projection(monkeypatch, sha
     head = SimpleNamespace(
         weight=weight,
         quant_method=object.__new__(UnquantizedEmbeddingMethod),
-        tp_size=1,
-        projection_hook=project_fp32_head,
+        tp_size=1 if owner == "head" else 4,
+        projection_hook=project_fp32_head if owner == "head" else None,
     )
     processor = object.__new__(AscendLogitsProcessor)
     torch.nn.Module.__init__(processor)
     processor.head_dtype = torch.float32
+    if owner == "processor":
+        processor.projection_hook = project_fp32_lm_head
     mm = Mock(
         side_effect=lambda x, w, *, out_dtype: x.as_subclass(torch.Tensor).float() @ w.as_subclass(torch.Tensor).float()
     )
@@ -222,6 +225,7 @@ def test_public_draft_processor_uses_the_shared_fp32_projection(monkeypatch, sha
     mm.assert_called_once()
     assert mm.call_args.args[0].dtype == mm.call_args.args[1].dtype == torch.bfloat16
     assert mm.call_args.kwargs["out_dtype"] == torch.float32
+    assert head.projection_hook is (project_fp32_head if owner == "head" else None)
     assert project_fp32_head(head, hidden, torch.bfloat16) is None
     assert project_fp32_head(head, hidden.as_subclass(torch.Tensor), torch.float32) is None
 
