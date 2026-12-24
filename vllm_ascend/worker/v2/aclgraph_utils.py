@@ -16,12 +16,14 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+from collections import Counter
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
 from typing import Any
 
 import torch
 import torch.nn as nn
+from vllm import envs as vllm_envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
@@ -91,6 +93,8 @@ class AscendGraphManagerMixin:
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
 
+    _pending_sp_replays: frozenset[int] = frozenset()
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -158,6 +162,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 result = super().run_fullgraph(desc)
             if self.recovery_replayed_graphs is not None:
                 self.recovery_replayed_graphs.add(desc)
+            if num_tokens in self._pending_sp_replays:
+                logger.info_once("Replayed owner SP target graph for %d tokens.", num_tokens, scope="process")
+                self._pending_sp_replays = self._pending_sp_replays.difference((num_tokens,))
             logger.info_once("ACL graph replay is active for the V2 target model (logged once).")
             return result
         finally:
@@ -172,6 +179,52 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
         return ret
+
+    def _uniform_sp_buckets(self) -> frozenset[int]:
+        """Select fixed-width target graphs whose SP shard is one row per TP rank."""
+        config = self.vllm_config
+        parallel = config.parallel_config
+        spec = config.speculative_config
+        if (
+            self.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or config.model_config.dtype != torch.bfloat16
+            or config.lora_config is not None
+            or config.kv_transfer_config is not None
+            or parallel.pipeline_parallel_size != 1
+            or parallel.data_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or not parallel.enable_expert_parallel
+            or parallel.enable_eplb
+            or not vllm_envs.VLLM_MOE_SKIP_PADDING
+            or vllm_envs.VLLM_BATCH_INVARIANT
+            or self.varlen_decode
+            or (
+                spec is not None
+                and (
+                    spec.method != "mtp"
+                    or spec.uses_dynamic_speculative_decoding()
+                    or spec.enable_adaptive_verification
+                )
+            )
+        ):
+            return frozenset()
+        width = config.uniform_decode_query_len
+        # During capture batch_descriptor may be None. Reject ambiguous token
+        # counts across the entire table, including incompatible descriptors.
+        counts = Counter(desc.num_tokens for descs in self._capture_descs.values() for desc in descs)
+        return frozenset(
+            desc.num_tokens
+            for desc in self._capture_descs.get(CUDAGraphMode.FULL, ())
+            if desc.cg_mode == CUDAGraphMode.FULL
+            and counts[desc.num_tokens] == 1
+            and desc.num_reqs is not None
+            and desc.uniform_token_count == width
+            and desc.num_tokens == desc.num_reqs * width
+            and 1 < desc.num_tokens < parallel.tensor_parallel_size
+            and desc.num_active_loras == 0
+            and desc.num_ubatches == 1
+        )
 
     def capture(
         self,
@@ -192,6 +245,14 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
+        if (
+            not use_aux_hidden_state_outputs
+            and metadata is None
+            and pcp_manager is None
+            and getattr(type(model.original_model), "try_owner_sp_decode", None) is not None
+            and expert_offload.get_manager(model.original_model) is None
+        ):
+            model.sp_decode_tokens = self._uniform_sp_buckets()
         # vLLM main supplies a handler for layout-aware PP capture.
         capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
         try:
@@ -211,6 +272,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     **capture_kwargs,
                 )
         finally:
+            self._pending_sp_replays = frozenset(model.captured_sp_tokens)
             # Input preparation can fail before ModelWithContext.forward runs.
             if metadata is not None:
                 metadata.finish()
@@ -227,6 +289,8 @@ class ModelWithContext(nn.Module):
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.sp_decode_tokens: frozenset[int] = frozenset()
+        self.captured_sp_tokens: set[int] = set()
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -244,6 +308,21 @@ class ModelWithContext(nn.Module):
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
+            if (
+                self.sp_decode_tokens
+                and not args
+                and _EXTRA_CTX.num_tokens in self.sp_decode_tokens
+                and forward_context.is_padding is not None
+                and forward_context.is_padding.numel() == _EXTRA_CTX.num_tokens
+            ):
+                output = self.original_model.try_owner_sp_decode(**kwargs)
+                if output is not None:
+                    if _EXTRA_CTX.capturing:
+                        self.captured_sp_tokens.add(_EXTRA_CTX.num_tokens)
+                        logger.info_once(
+                            "Captured owner SP decode for %d tokens.", _EXTRA_CTX.num_tokens, scope="process"
+                        )
+                    return output
             return self.original_model(*args, **kwargs)
         finally:
             # Breakable PIECEWISE records metadata events before capture.
