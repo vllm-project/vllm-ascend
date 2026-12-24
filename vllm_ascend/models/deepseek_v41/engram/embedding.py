@@ -31,7 +31,6 @@ from vllm.distributed import (
 from vllm.distributed.parallel_state import get_tp_group, in_the_same_node_as
 from vllm.logger import logger
 from vllm.model_executor.model_loader.reload import weight_update_active
-from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 
@@ -235,11 +234,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         register_host_offload_storage(self)
 
     def process_weights_after_loading(self) -> None:
-        """Discard layerwise metadata for tables whose host storage is retained."""
-        if getattr(self, "_skip_layerwise_reload", False):
-            # The upstream loader records metadata before the post-load hook.
-            # Exclude host tables from the device reload memory estimate.
-            get_layerwise_info(self).restore_metadata = ({}, {})
+        """Ascend storage setup is complete at load time and has no GPU peer table to finalize."""
 
     def _get_shard_info(self) -> tuple[int, int]:
         if self.dp_size == 1:

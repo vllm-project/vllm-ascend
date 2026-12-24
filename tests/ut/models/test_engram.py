@@ -803,8 +803,6 @@ def test_host_offloaded_engram_skips_layerwise_reload(monkeypatch):
     model.linear = torch.nn.Linear(2, 2, bias=False)
     linear_weight = model.linear.weight
     layerwise.record_metadata_for_reloading(model)
-    table.process_weights_after_loading()
-    assert layerwise.get_layerwise_info(table).restore_metadata == ({}, {})
     monkeypatch.setattr(reload, "direct_reload_enabled", lambda: False)
     view = reload.layerwise_reload_model(model)
     layerwise.initialize_layerwise_reload(view)
