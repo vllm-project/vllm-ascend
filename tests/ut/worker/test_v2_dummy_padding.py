@@ -141,6 +141,15 @@ def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
     np.testing.assert_array_equal(batch.seq_lens.numpy(), expected_seq_lens)
     np.testing.assert_array_equal(batch.num_scheduled_tokens, expected_seq_lens[: batch.num_reqs])
 
+    if not vllm_version_is("0.35.0"):
+        # A smaller profile can reuse a graph after a full batch. Clear its stale rows.
+        buffers.seq_lens.fill_(7)
+        with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+            batch = AscendInputBatch.make_dummy(2, 4, buffers, num_reqs_after_padding=4)
+        assert (batch.num_reqs, batch.num_reqs_after_padding) == (2, 4)
+        np.testing.assert_array_equal(batch.seq_lens_np, [2, 2, 0, 0])
+        np.testing.assert_array_equal(batch.query_start_loc.numpy(), [0, 2, 4, 4, 4])
+
 
 @pytest.mark.parametrize("is_hybrid", [False, True])
 @pytest.mark.parametrize("draft_mode", [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE])
