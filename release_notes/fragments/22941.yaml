@@ -1,6 +1,0 @@
-pr: 22941
-entries:
-  - category: bugfix
-    text: >-
-      Fixed incorrect inference results after reloading MXFP8 linear weights on Ascend 950.
-      Unpacked HCCL transfers now accept FP8 weights without an unsupported dtype error.
