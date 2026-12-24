@@ -151,6 +151,10 @@ def _checked_callback(callback):
                 f"post_iter_func returned tensor {item[0]!r} with dtype={tensor.dtype}, "
                 f"numel={tensor.numel()}; expected dtype={original.dtype}, numel={original.numel()}"
             )
+        # contiguous() can retain a non-unit stride for an empty or single-element
+        # shard. The flattened byte view used by both producers requires stride 1.
+        if tensor.numel() <= 1 and tensor.ndim and tensor.stride(-1) != 1:
+            return tensor.clone(memory_format=torch.contiguous_format)
         return tensor
 
     return checked

@@ -981,6 +981,15 @@ def _assert_packed_roundtrip(backend, tensors, buffer_size):
     return chunk_count
 
 
+@pytest.mark.parametrize("backend", ["ipc", "hccl"])
+def test_packed_roundtrip_strided_singleton_scales(backend):
+    scales = torch.tensor([[1.5, 2.5], [3.5, 4.5]], dtype=torch.bfloat16)
+    # One column of one local expert. contiguous() retains the row stride.
+    scale = scales[1:, 1]
+    assert scale.is_contiguous() and scale.stride() == (2,)
+    _assert_packed_roundtrip(backend, [("scale", scale), ("empty", scales[:0, 1]), ("bias", scales[0])], 128)
+
+
 @pytest.mark.parametrize("buffer_size", [16, 32, 128])
 def test_packed_broadcast_roundtrip_mixed_scalar_empty_and_unaligned(buffer_size):
     tensors = [
