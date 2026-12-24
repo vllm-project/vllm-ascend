@@ -28,8 +28,19 @@ from vllm_ascend.ops.causal_conv1d import (
 )
 from vllm_ascend.ops.causal_conv1d import causal_conv1d_update as _npu_causal_conv1d_update_impl
 
+try:
+    from vllm_ascend.ops.triton.mamba.causal_conv1d import (
+        causal_conv1d_update_npu as _npu_triton_causal_conv1d_update,
+    )
+except Exception:  # pragma: no cover - Triton unavailable
+    _npu_triton_causal_conv1d_update = None
+
 
 def _npu_causal_conv1d_update(*args, **kwargs):
+    if _npu_triton_causal_conv1d_update is not None:
+        kwargs.pop("metadata", None)
+        kwargs.pop("enable_pdl", None)
+        return _npu_triton_causal_conv1d_update(*args, **kwargs)
     for key in (
         "null_block_id",
         "block_idx_first_scheduled_token",
