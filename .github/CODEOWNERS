@@ -59,6 +59,7 @@
 /.github/agent-review/L2/triton/ @ShyRa1n
 /.github/agent-review/L2/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /.github/agent-review/L2/agent-instructions/ @MrZ20
+/.github/agent-review/L2/graph-mode/ @yiz-liu @wxsIcey
 
 # Dockerfiles
 /Dockerfile* @zhangxinyuehfad @czydyy @winson-00178005 @LQDLove
@@ -249,7 +250,6 @@
 /vllm_ascend/worker/device_metadata.py @linfeng-yuan
 /vllm_ascend/worker/dspark_utils.py @wxsIcey @slippersss @lilinsiman @zhenwenqi2024 @jiajinzhu2
 /vllm_ascend/worker/encoder_acl_graph.py @yiz-liu
-/vllm_ascend/worker/kvpp_cache.py @weiguihua2 @pisceskkk @zhaochuang001 @recky-c @li1how
 /vllm_ascend/worker/spec_decode_utils.py @wxsIcey @slippersss @lilinsiman @zhenwenqi2024 @jiajinzhu2
 /vllm_ascend/worker/utils.py @wxsIcey @Tflowers-0129 @Ronald1995 @zhenwenqi2024 @pisceskkk @zzzzwwjj @linfeng-yuan
 
@@ -335,10 +335,10 @@
 /recipes/ @SOMEONEUNSEEN
 
 # tests
-/tests/ @wenjun91
+/tests/ @wenjun91 @CuixyHW
 # RLHF e2e tests
 /tests/e2e/common/rlhf/ @Ronald1995 @Liccol
-/tests/e2e/nightly @wenjun91
+/tests/e2e/nightly @wenjun91 @CuixyHW
 /tests/e2e/nightly/single_node/ops @Foriv
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/ @Foriv @ShyRa1n
 /tests/e2e/nightly/single_node/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
