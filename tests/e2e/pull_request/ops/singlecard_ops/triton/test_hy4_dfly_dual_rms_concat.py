@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.hy4_dfly_test_utils import (
+from tests.e2e.pull_request.ops.singlecard_ops.triton.hy4_dfly_test_utils import (
     assert_float_close,
     norm_inputs,
     rms_reference,

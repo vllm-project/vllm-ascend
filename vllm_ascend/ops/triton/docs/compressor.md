@@ -41,7 +41,7 @@ gathered predecessors, odd starts, changing graph inputs, empty ranks, invalid
 pages and large page indices. Run on an Ascend device:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compressor_triton.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_compressor_triton.py
 ```
 
 Reference comparisons check both output and mutated state. Recompilation

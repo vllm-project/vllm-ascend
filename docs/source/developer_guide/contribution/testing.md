@@ -90,15 +90,15 @@ The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `p
 
 For an offline inference example, see [`test_qwen3_0_6B_basic.py`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py).
 
-The nightly operator tests under `tests/e2e/nightly/single_node/ops/` run the same way:
+PR CI does not schedule the operator tests under `tests/e2e/pull_request/ops/`. Run them manually on the required hardware.
 
 ```bash
 cd /vllm-workspace/vllm-ascend/
 # Single-card operator tests.
-VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/
+VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/ops/singlecard_ops/
 
 # Multi-card operator tests on A3.
-VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/nightly/single_node/ops/multicard_ops_a3/
+VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/ops/multicard_ops_a3/
 ```
 
 A nightly model test is driven by a YAML case file. Set the two variables and run the shared entry point:
