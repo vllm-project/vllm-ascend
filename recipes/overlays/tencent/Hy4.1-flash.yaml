@@ -50,7 +50,6 @@ variants:
         docker_ub: true
         docker_serve_command: vllm serve
         extra_env:
-          VLLM_USE_V2_MODEL_RUNNER: '1'
           HCCL_BUFFSIZE: '1024'
           PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
         extra_args:
@@ -169,7 +168,6 @@ presets:
             ascend_compilation_config:
               enable_npugraph_ex: false
             enable_flashcomm1: false
-            enable_shared_expert_dp: true
           --kv-transfer-config:
             MooncakeConnectorV2:
               kv_port: 30000
@@ -380,7 +378,6 @@ presets:
             ascend_compilation_config:
               enable_npugraph_ex: false
             enable_flashcomm1: false
-            enable_shared_expert_dp: true
           --kv-transfer-config:
             kv_connector: MultiConnector
             kv_role: kv_producer
@@ -620,7 +617,6 @@ guide_sections:
     rank=$4
     export VLLM_HOST_IP=$5 HCCL_IF_IP=$5
     export HCCL_SOCKET_IFNAME="$IFACE_NAME" GLOO_SOCKET_IFNAME="$IFACE_NAME" TP_SOCKET_IFNAME="$IFACE_NAME"
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export HCCL_BUFFSIZE=1024
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -633,7 +629,7 @@ guide_sections:
             kv_role=kv_producer
             kv_port=30000
             compilation='{"mode":0,"cudagraph_mode":"NONE"}'
-            additional='{"enable_mlapo":false,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":false},"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
+            additional='{"enable_mlapo":false,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":false},"enable_flashcomm1":false}'
             role_args=(--enforce-eager)
             ;;
         decode)
