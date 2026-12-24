@@ -17,6 +17,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
 if TYPE_CHECKING:
+    from vllm.config import KVTransferConfig
     from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
 
 
@@ -27,6 +28,22 @@ def has_cann_prefill_operators(*names: str) -> bool:
     except ImportError:
         return False
     return all(hasattr(ops, name) for name in names)
+
+
+def validate_kv_transfer(transfer: KVTransferConfig | None) -> None:
+    """Allow layerwise pooling while keeping PD transfers in whole-page pull mode."""
+    if transfer is None:
+        return
+    if transfer.kv_connector == "MultiConnector":
+        connectors = [
+            (child["kv_connector"], child.get("kv_connector_extra_config", {}).get("use_layerwise", False))
+            for child in transfer.get_from_extra_config("connectors", [])
+        ]
+    else:
+        connectors = [(transfer.kv_connector, transfer.get_from_extra_config("use_layerwise", False))]
+    for name, layerwise in connectors:
+        if name != "AscendStoreConnector" and (name != "MooncakeConnectorV2" or layerwise):
+            raise ValueError("HY4 Flash requires MooncakeConnectorV2 in pull mode or AscendStoreConnector")
 
 
 def uses_prefill_ops(vllm_config) -> bool:

@@ -28,6 +28,7 @@ from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
+from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -1353,7 +1354,8 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict) or self.layer_name not in metadata:
             return out
-        return FlashAttentionImpl.forward_paged(
+        wait_for_kv_layer_from_connector(self.layer_name)
+        output = FlashAttentionImpl.forward_paged(
             self,
             metadata[self.layer_name],
             hidden,
@@ -1366,6 +1368,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             out,
             reuse_prefill_output=reuse_prefill_output,
         )
+        # The single packed tensor includes IndexPool and position state.
+        maybe_save_kv_layer_to_connector(self.layer_name, [self.kv_cache])
+        return output
 
     def _write_cache_rows(self, cache, meta, hidden, kv_c, k_pe, positions, num_tokens, *, full_graph):
         slots = meta.slot_mapping[:num_tokens]

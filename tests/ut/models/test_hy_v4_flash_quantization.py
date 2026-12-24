@@ -79,6 +79,25 @@ def test_flash_pd_accepts_only_whole_request_pull(runtime, tp, pp, dp, connector
             model.validate_runtime(runtime)
 
 
+@pytest.mark.parametrize("push", [False, True])
+def test_flash_layerwise_pool_keeps_pd_in_pull_mode(runtime, push):
+    runtime.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeConnectorV2", "kv_connector_extra_config": {"use_layerwise": push}},
+                {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {"use_layerwise": True}},
+            ]
+        },
+    )
+    if push:
+        with pytest.raises(ValueError, match="pull mode"):
+            model.validate_runtime(runtime)
+    else:
+        model.validate_runtime(runtime)
+
+
 def test_modelslim_mxfp4_weights_with_fp8_kv(runtime):
     model.validate_runtime(runtime)
 
