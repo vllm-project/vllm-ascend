@@ -28,6 +28,14 @@ def test_triton_cumsum_1d_matches_cpu_reference(length: int) -> None:
 
 
 @torch.inference_mode()
+def test_triton_cumsum_1d_int64_accumulation() -> None:
+    # Each count fits in int32, but the prefix sum exceeds INT32_MAX.
+    counts = torch.tensor([2**30, 2**30, 0, 1], dtype=torch.int64)
+    actual = triton_cumsum_1d(counts.to("npu"))
+    torch.testing.assert_close(actual.cpu(), counts.cumsum(dim=0), atol=0, rtol=0)
+
+
+@torch.inference_mode()
 def test_triton_cumsum_1d_fallback_at_1025(monkeypatch: pytest.MonkeyPatch) -> None:
     torch.manual_seed(1)
     x = torch.randint(0, 50, (1025,), device="npu", dtype=torch.int64)

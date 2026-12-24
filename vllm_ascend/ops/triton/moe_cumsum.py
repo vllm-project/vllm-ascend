@@ -6,7 +6,13 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+# A fixed tile and a non-specialized n let different expert counts share
+# a compiled kernel. Inputs larger than one tile use torch.cumsum.
 _MAX_TRITON_CUMSUM_1D_ELEMS = 1024
+
+
+def _fits_cumsum_tile(n: int) -> bool:
+    return 0 < n <= _MAX_TRITON_CUMSUM_1D_ELEMS
 
 
 def _triton_cumsum_1d_fake(x: torch.Tensor) -> torch.Tensor:
@@ -25,7 +31,7 @@ if HAS_TRITON:
 
     def _triton_cumsum_1d_impl(x: torch.Tensor) -> torch.Tensor:
         n = x.numel()
-        if n == 0 or n > _MAX_TRITON_CUMSUM_1D_ELEMS:
+        if not _fits_cumsum_tile(n):
             return x.cumsum(dim=0)
         out = torch.empty_like(x)
         _cumsum_1d_kernel[(1,)](x, out, n, BLOCK=_MAX_TRITON_CUMSUM_1D_ELEMS)
@@ -46,7 +52,7 @@ def triton_cumsum_1d(x: torch.Tensor) -> torch.Tensor:
         and x.ndim == 1
         and x.is_contiguous()
         and x.device.type == "npu"
-        and 0 < x.numel() <= _MAX_TRITON_CUMSUM_1D_ELEMS
+        and _fits_cumsum_tile(x.numel())
         and x.dtype == torch.int64
     ):
         return torch.ops.vllm.ascend_triton_cumsum_1d(x)

@@ -1,0 +1,6 @@
+pr: 26069
+entries:
+  - category: performance
+    text: >-
+      MoE inference on Ascend 910B2C with Triton now avoids an AI CPU fallback
+      when computing routing offsets from up to 1024 contiguous INT64 expert counts.
