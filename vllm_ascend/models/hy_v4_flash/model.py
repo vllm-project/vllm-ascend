@@ -27,11 +27,12 @@ from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4Dyna
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
+from vllm_ascend.utils import vllm_version_is
 
 from .attention import AscendHYV4FlashAttention
 from .attention_backend import FlashAttentionBackend
 from .config import group_hy4_packed_cache
-from .dfly_config import extra_target_ignored_prefixes
+from .dfly_config import DFLY_CHECKPOINT_PREFIX, extra_target_ignored_prefixes
 from .engram import FlashEngram, FlashModelState, FlashNgramHashState
 
 
@@ -254,6 +255,10 @@ class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
 
         def filtered():
             for name, value in weights:
+                # Main accepts this prefix for every DFly checkpoint. Ascend
+                # consumes it only when the draft declares logit correction.
+                if not ignored and name.startswith(f"{DFLY_CHECKPOINT_PREFIX}logit_correction."):
+                    raise ValueError(f"Undeclared auxiliary Flash weight: {name}")
                 if not name.startswith(ignored):
                     yield name, value
                     continue
@@ -261,7 +266,7 @@ class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
                     raise ValueError(f"Duplicate Flash checkpoint weight: {name}")
                 self._seen_weights.add(name)
 
-        return super()._target_weights(filtered() if ignored else weights)
+        return super()._target_weights(filtered() if ignored or not vllm_version_is("0.35.0") else weights)
 
     def load_weights(self, weights):
         return super().load_weights(remap_block_fp8_scale(name, value, self.quant_config) for name, value in weights)
