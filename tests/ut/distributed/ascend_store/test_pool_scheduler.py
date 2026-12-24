@@ -1356,8 +1356,9 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         self.assertTrue(len(meta.requests) >= 1)
         self.assertIs(scheduler._unfinished_requests["r1"][0], request)
         self.assertNotIn("old", scheduler._unfinished_requests)
-        self.assertEqual(meta.preempted_req_ids, {"r1", "old"})
-        self.assertEqual(meta.loading_req_ids, {"r1"})
+        self.assertEqual(meta.preempted_req_ids, {"old"})
+        self.assertEqual(meta.readmitted_req_ids, {"r1"})
+        self.assertEqual(meta.loading_req_ids, set())
         self.assertEqual(scheduler._request_trackers["r1"].allocated_block_ids_by_group, [[0, 1]])
 
         # A later preemption without another allocation must retire this state.
