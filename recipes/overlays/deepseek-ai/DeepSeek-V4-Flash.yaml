@@ -388,6 +388,12 @@ presets:
       kv_offload: 'off'
       features:
         spec_decoding: mtp
+    # The core recipe's base_args carry --kv-cache-dtype fp8 for the NVIDIA
+    # lanes. A3 does not register FP8_ATTENTION, so fp8 aborts startup on a
+    # message-less assert. Pin auto like the single-node A3 lanes do.
+    args:
+      - '--kv-cache-dtype'
+      - auto
     source:
       label: "vLLM Ascend DeepSeek-V4-Flash tutorial"
       href: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html"
