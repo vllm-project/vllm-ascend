@@ -1466,10 +1466,48 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     # A replacement table invalidates the Union plan and its physical page IDs.
     supports_update_block_table = False
 
-    # Ascend QSA must rebuild draft plans and compressed lengths before replay.
+    # Fail-closed default for subclasses (e.g. HiSparse); enabled in __init__ for
+    # standard non-DCP/non-PCP QSA decode graphs via update_draft_decode_metadata().
     supports_draft_decode_metadata_update = False
 
     # FULL_DECODE_ONLY captures the standard GBSA path.
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        parallel = getattr(vllm_config, "parallel_config", None)
+        dcp = getattr(parallel, "decode_context_parallel_size", 1) if parallel is not None else 1
+        pcp = getattr(parallel, "prefill_context_parallel_size", 1) if parallel is not None else 1
+        hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
+        self.supports_draft_decode_metadata_update = (
+            type(self) is AscendQSAMetadataBuilder and dcp == 1 and pcp == 1 and hisparse is None
+        )
+
+    def update_draft_decode_metadata(self, metadata) -> None:
+        """Refresh persistent QSA indexer length buffers in place inside draft graphs."""
+        state = getattr(metadata, "_qsa_draft_update_state", None)
+        if state is None:
+            return
+        compressed_metadata, buffers, ratio, rows, prepare_lengths = state
+        requests = compressed_metadata.seq_lens.shape[0]
+        if prepare_lengths is not None and compressed_metadata.seq_lens.device.type == "npu":
+            prepare_lengths(
+                compressed_metadata.seq_lens,
+                compressed_metadata.query_start_loc,
+                buffers["compressed_lengths"],
+                buffers["residual_lengths"],
+                buffers["cu_seqlens_q"],
+                requests,
+                rows,
+                ratio,
+            )
+        else:
+            lengths = compressed_metadata.seq_lens[:requests]
+            torch.div(lengths, ratio, rounding_mode="floor", out=buffers["compressed_lengths"][:requests])
+            torch.remainder(lengths, ratio, out=buffers["residual_lengths"][:requests])
+            torch.clamp(
+                compressed_metadata.query_start_loc[: requests + 1],
+                max=rows,
+                out=buffers["cu_seqlens_q"][: requests + 1],
+            )
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
     def uses_quantized_cache(self) -> bool:
@@ -1582,6 +1620,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         compressed_metadata.qsa_residual_lengths = buffers["residual_lengths"]
         compressed_metadata.qsa_cu_seqlens_q = buffers["cu_seqlens_q"]
         compressed_metadata.qsa_score_weights = buffers["score_weights"]
+        if getattr(main_metadata, "qsa_dcp_batches", None) is None and getattr(main_metadata, "qsa_request_plan", None) is None:
+            main_metadata._qsa_draft_update_state = (
+                compressed_metadata,
+                buffers,
+                int(layer.indexer.compress_ratio),
+                rows,
+                prepare_lengths,
+            )
 
         if getattr(main_metadata, "qsa_dcp_batches", None) is not None:
             # Gathered views have their own page tables and zero-based query offsets.
