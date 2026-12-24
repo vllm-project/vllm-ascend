@@ -721,6 +721,7 @@ class MooncakeBackend(Backend):
                 states = probe(keys)
                 if states is not None and len(states) == len(keys) and all(state in (0, 1) for state in states):
                     return states
+                logger.warning_once("Mooncake batch_probe_key returned invalid results, falling back to leased lookup.")
             except Exception as exc:
                 logger.warning_once("Mooncake probe failed (%s), falling back to leased lookup.", type(exc).__name__)
             return None

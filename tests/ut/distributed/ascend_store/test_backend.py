@@ -1335,7 +1335,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         self.assertEqual(result, [1, 0])
         b.store.batch_is_exist.assert_called_once_with(["k1", "k2"])
 
-    def test_probe_without_lease(self):
+    @patch.object(mooncake_module.logger, "warning_once")
+    def test_probe_without_lease(self, warning_once):
         backend = self._make_backend()
         backend.config.enable_ssd_offload = False
         probe = backend.store.batch_probe_key
@@ -1344,15 +1345,26 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         self.assertEqual(backend.probe_without_lease(keys), [1, 0])
         probe.assert_called_once_with(keys)
         backend.store.batch_is_exist.assert_not_called()
-
-        for response in ([1], [1, -1], None):
-            with self.subTest(response=response):
-                probe.return_value = response
-                self.assertIsNone(backend.probe_without_lease(keys))
-        probe.side_effect = RuntimeError("probe failed")
-        self.assertIsNone(backend.probe_without_lease(keys))
+        warning_once.assert_not_called()
         del backend.store.batch_probe_key
         self.assertIsNone(backend.probe_without_lease(keys))
+        warning_once.assert_not_called()
+
+    def test_probe_warns_on_invalid_results(self):
+        backend = self._make_backend()
+        backend.config.enable_ssd_offload = False
+        probe = backend.store.batch_probe_key
+        for response in ([1], [1, -1], None):
+            with self.subTest(response=response), patch.object(mooncake_module.logger, "warning_once") as warning_once:
+                probe.return_value = response
+                self.assertIsNone(backend.probe_without_lease(["a", "b"]))
+                warning_once.assert_called_once()
+                self.assertIn("invalid results", warning_once.call_args.args[0])
+        probe.side_effect = RuntimeError("probe failed")
+        with patch.object(mooncake_module.logger, "warning_once") as warning_once:
+            self.assertIsNone(backend.probe_without_lease(["a", "b"]))
+            warning_once.assert_called_once()
+            self.assertEqual(warning_once.call_args.args[1], "RuntimeError")
 
     def test_probe_preserves_lazy_and_ssd_lookups(self):
         backend = self._make_backend()

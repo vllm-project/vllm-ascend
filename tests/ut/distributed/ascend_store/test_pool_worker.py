@@ -2119,6 +2119,8 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         self.assertEqual(len(long), 8)
         self.assertEqual(store.exists.call_count, 2)
         self.assertTrue(all("@group:0@" in key for key in store.exists.call_args_list[0].args[0]))
+        # At 384 tokens the short window needs block 2 and the long window
+        # needs blocks 1 and 2. Each block contributes two rank keys.
         self.assertEqual(store.exists.call_args, call(short[4:6] + long[2:6]))
 
     def test_swa_lease_race_rechecks_shorter_prefix_with_leases(self):
@@ -2126,7 +2128,12 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
             with self.subTest(lost=lost):
                 worker, hashes = self._hybrid_lookup()
                 store = worker.m_store
-                store.exists.side_effect = [[1] * 8, lost, [1] * 8, [1] * 7 + [0]]
+                store.exists.side_effect = [
+                    [1] * 8,  # Initial full-attention lookup.
+                    lost,  # Lease confirmation for the final SWA block.
+                    [1] * 8,  # Retry full attention with leases.
+                    [1] * 7 + [0],  # Retry all SWA blocks with the last rank missing.
+                ]
                 hit = worker._lookup_with_coordinator(512, hashes, [0, 1], True)
                 self.assertEqual(hit, StoreLookupResult(384))
                 store.probe_without_lease.assert_called_once()
@@ -2134,7 +2141,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
                 self.assertEqual(store.exists.call_args_list[1], call(swa_keys[-2:]))
                 self.assertEqual(store.exists.call_args, call(swa_keys))
 
-    def test_swa_lease_skips_local_blocks_and_misses(self):
+    def test_swa_lease_skips_local_blocks(self):
         worker, hashes = self._hybrid_lookup((256,))
         store = worker.m_store
         hit = worker._lookup_with_coordinator(512, hashes, [0, 1], True, hbm_hit_tokens=384)
@@ -2142,10 +2149,22 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         keys = store.probe_without_lease.call_args.args[0]
         self.assertEqual(len(keys), 2)
         self.assertEqual(store.exists.call_args, call(keys))
-        store.reset_mock()
+
+    def test_swa_lease_skips_cache_misses(self):
+        worker, hashes = self._hybrid_lookup((256,))
+        store = worker.m_store
         store.probe_without_lease.side_effect = lambda keys: [0] * len(keys)
         self.assertEqual(worker._lookup_with_coordinator(512, hashes, [0, 1], True), StoreLookupResult(0))
         store.exists.assert_called_once()
+        self.assertTrue(all("@group:0@" in key for key in store.exists.call_args.args[0]))
+
+    def test_swa_lookup_ignores_non_callable_probe(self):
+        worker, hashes = self._hybrid_lookup()
+        worker.m_store.probe_without_lease = False
+        hit = worker._lookup_with_coordinator(512, hashes, [0, 1], True)
+        self.assertEqual(hit, StoreLookupResult(512))
+        self.assertEqual(worker.m_store.exists.call_count, 2)
+        self.assertEqual(len(worker.m_store.exists.call_args.args[0]), 8)
 
     def test_swa_lookup_keeps_leased_path_without_probe(self):
         for backend, all_ranks in (("mooncake", True), ("memcache", True), ("mooncake", False)):
