@@ -178,6 +178,48 @@ def test_oldest_long_request_promoted_after_cache_reorder(now, short_waiting, ex
         assert list(queue)[-1] is (warm if selected is cold else cold)
 
 
+def test_long_promotion_keeps_workload_without_scanning_tallied_queue():
+    tally = QueuedWorkloadTally()
+    scheduler = make_scheduler(tally=tally)
+    queue = install_short_request_first_waiting_queue(scheduler, threshold=256, long_max_wait_ms=100)
+    old = make_request("old", 1024)
+    warm = make_request("warm", 512)
+    short = make_request("short", 128)
+    with patch("vllm_ascend.core.short_request_first_scheduler.time") as clock:
+        clock.monotonic.return_value = 0.0
+        queue.add_request(old)
+        queue.add_request(warm)
+        queue.add_request(short)
+        queue.remove_requests([old, warm])
+        queue.prepend_requests([old, warm])
+        assert list(queue) == [short, warm, old]
+        assert tally.summary().sum_prefill_tokens == 1664
+
+        clock.monotonic.return_value = 0.2
+        with patch.object(type(queue._long_queue), "__iter__", side_effect=AssertionError("scanned the queue")):
+            assert queue.peek_request() is old
+            assert queue.pop_request() is old
+        assert tally.summary().sum_prefill_tokens == 640
+        queue.remove_requests([warm])
+        assert queue.pop_request() is short
+        assert tally.summary().num_prefill_requests == 0
+
+
+def test_tallied_long_queue_ignores_stale_bulk_cancel_after_id_reuse():
+    tally = QueuedWorkloadTally()
+    queue = install_short_request_first_waiting_queue(make_scheduler(tally=tally), threshold=256, long_max_wait_ms=100)
+    cancelled = make_request("same", 512)
+    replacement = make_request("same", 1024)
+    queue.add_request(cancelled)
+    queue.remove_requests([cancelled])
+    queue.add_request(replacement)
+    queue.remove_requests([cancelled])
+    assert replacement in queue
+    assert tally.summary().sum_prefill_tokens == 1024
+    queue.remove_request(replacement)
+    assert tally.summary().num_prefill_requests == 0
+
+
 def test_install_is_idempotent():
     scheduler = make_scheduler()
     queue = install_short_request_first_waiting_queue(
