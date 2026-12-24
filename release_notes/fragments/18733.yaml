@@ -1,0 +1,8 @@
+pr: 18733
+entries:
+  - category: performance
+    text: >-
+      Reduced the cost of applying grammar masks during batched structured
+      output decoding in Model Runner V2 by scheduling mask loads earlier
+      and adapting vocabulary tiles to the available Unified Buffer.
+    hardware: [A2, A5]
