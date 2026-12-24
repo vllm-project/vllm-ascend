@@ -21,6 +21,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+import vllm_ascend.envs as envs
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 # Fixed tile and packed-mask format; request/work counts remain runtime values.
@@ -30,10 +31,20 @@ FLAGS_PER_LOAD = tl.constexpr(4)
 FLAG_PACK_MULTIPLIER = tl.constexpr(0x01020408)
 
 VOCAB_BLOCK_SIZE = 4096
+_VOCAB_BLOCK_SIZE_CANDIDATES = (4096, 2048, 1024, 512)
+
+
+def _select_vocab_block_size(num_tokens: int, vocab_size: int, num_workers: int) -> int:
+    """Pick the largest UB-safe block size that utilizes at least half of vector cores."""
+    target_tiles = (num_workers + 1) // 2
+    for block_size in _VOCAB_BLOCK_SIZE_CANDIDATES:
+        if num_tokens * triton.cdiv(vocab_size, block_size) >= target_tiles:
+            return block_size
+    return _VOCAB_BLOCK_SIZE_CANDIDATES[-1]
 
 
 @triton.jit
-def _penalties_kernel(
+def _penalties_kernel_legacy(
     logits_ptr,
     logits_stride,
     expanded_idx_mapping_ptr,
@@ -131,6 +142,145 @@ def _penalties_kernel(
                 tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
 
 
+@triton.jit
+def _penalties_kernel(
+    logits_ptr,
+    logits_stride,
+    expanded_idx_mapping_ptr,
+    token_ids_ptr,
+    expanded_local_pos_ptr,
+    repetition_penalty_ptr,
+    frequency_penalty_ptr,
+    presence_penalty_ptr,
+    prompt_bin_mask_ptr,
+    prompt_bin_mask_stride,
+    output_bin_counts_ptr,
+    output_bin_counts_stride,
+    vocab_size,
+    total_tiles,
+    tiles_per_worker,
+    NUM_VOCAB_BLOCKS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # One program per vector core, each owning a contiguous run of the flattened
+    # (token, vocab_block) space.
+    start = tl.program_id(0) * tiles_per_worker
+    end = tl.minimum(start + tiles_per_worker, total_tiles)
+    if start >= end:
+        return
+
+    first_row = start // NUM_VOCAB_BLOCKS
+    last_row = (end - 1) // NUM_VOCAB_BLOCKS
+    num_packed_words = tl.cdiv(vocab_size, 32)
+
+    for token_idx in tl.range(first_row, last_row + 1):
+        req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
+        rep_penalty = tl.load(repetition_penalty_ptr + req_state_idx)
+        freq_penalty = tl.load(frequency_penalty_ptr + req_state_idx)
+        pres_penalty = tl.load(presence_penalty_ptr + req_state_idx)
+
+        use_rep_penalty = rep_penalty != 1.0
+        use_freq_penalty = freq_penalty != 0.0
+        use_pres_penalty = pres_penalty != 0.0
+
+        # NPU doesn't support chained 'or' operations like 'A or B or C'
+        use_penalty = use_rep_penalty or use_freq_penalty
+        use_penalty = use_penalty or use_pres_penalty
+        if use_penalty:
+            # Precompute scalar reciprocal once per token to avoid a vector division per vocab block.
+            inv_rep_penalty = tl.where(use_rep_penalty, 1.0 / rep_penalty, 1.0)
+            pos = tl.load(expanded_local_pos_ptr + token_idx)
+            start_idx = token_idx - pos
+            row_base = token_idx * NUM_VOCAB_BLOCKS
+            lo = tl.maximum(start - row_base, 0)
+            hi = tl.minimum(end - row_base, NUM_VOCAB_BLOCKS)
+
+            # Scalar pre-scan: check if any speculative draft token lands in [lo, hi) blocks.
+            slice_start = lo * BLOCK_SIZE
+            slice_end = hi * BLOCK_SIZE
+            has_draft_in_slice = pos < 0
+            for prev_pos in tl.range(pos):
+                prev_token = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
+                ge_s = prev_token >= slice_start
+                lt_e = prev_token < slice_end
+                hit = ge_s and lt_e
+                has_draft_in_slice = has_draft_in_slice or hit
+
+            if has_draft_in_slice:
+                for vocab_block_idx in tl.range(lo, hi):
+                    block = vocab_block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                    mask = block < vocab_size
+                    logits = tl.load(logits_ptr + token_idx * logits_stride + block, mask=mask)
+                    logits = logits.to(tl.float32)
+
+                    output_bin_counts = tl.load(
+                        output_bin_counts_ptr + req_state_idx * output_bin_counts_stride + block,
+                        mask=mask,
+                        other=0,
+                    )
+
+                    for prev_pos in tl.range(pos):
+                        prev_token = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
+                        token_match = block == prev_token
+                        output_bin_counts = output_bin_counts + token_match.to(tl.int32)
+                    output_bin_mask = output_bin_counts != 0
+
+                    if use_rep_penalty:
+                        packed_block = vocab_block_idx * BLOCK_SIZE // 32 + tl.arange(0, BLOCK_SIZE // 32)
+                        packed_mask = tl.load(
+                            prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + packed_block,
+                            mask=packed_block < num_packed_words,
+                            other=0,
+                        )
+                        bit_masks_expanded = (1 << tl.arange(0, 32))[None, :]
+                        bits_matrix = (packed_mask[:, None] & bit_masks_expanded) != 0
+                        prompt_bin_mask = bits_matrix.reshape(BLOCK_SIZE)
+                        scale = tl.where(
+                            prompt_bin_mask | output_bin_mask,
+                            tl.where(logits > 0, inv_rep_penalty, rep_penalty),
+                            1.0,
+                        )
+                        logits *= scale
+
+                    logits -= freq_penalty * output_bin_counts
+                    logits -= pres_penalty * output_bin_mask
+                    tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
+            else:
+                for vocab_block_idx in tl.range(lo, hi):
+                    block = vocab_block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                    mask = block < vocab_size
+                    logits = tl.load(logits_ptr + token_idx * logits_stride + block, mask=mask)
+                    logits = logits.to(tl.float32)
+
+                    output_bin_counts = tl.load(
+                        output_bin_counts_ptr + req_state_idx * output_bin_counts_stride + block,
+                        mask=mask,
+                        other=0,
+                    )
+                    output_bin_mask = output_bin_counts != 0
+
+                    if use_rep_penalty:
+                        packed_block = vocab_block_idx * BLOCK_SIZE // 32 + tl.arange(0, BLOCK_SIZE // 32)
+                        packed_mask = tl.load(
+                            prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + packed_block,
+                            mask=packed_block < num_packed_words,
+                            other=0,
+                        )
+                        bit_masks_expanded = (1 << tl.arange(0, 32))[None, :]
+                        bits_matrix = (packed_mask[:, None] & bit_masks_expanded) != 0
+                        prompt_bin_mask = bits_matrix.reshape(BLOCK_SIZE)
+                        scale = tl.where(
+                            prompt_bin_mask | output_bin_mask,
+                            tl.where(logits > 0, inv_rep_penalty, rep_penalty),
+                            1.0,
+                        )
+                        logits *= scale
+
+                    logits -= freq_penalty * output_bin_counts
+                    logits -= pres_penalty * output_bin_mask
+                    tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
+
+
 def apply_penalties(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -145,11 +295,38 @@ def apply_penalties(
     num_tokens, vocab_size = logits.shape
     if num_tokens == 0:
         return
-    num_vocab_blocks = triton.cdiv(vocab_size, VOCAB_BLOCK_SIZE)
     num_workers = max(1, get_vectorcore_num())
+    if envs.VLLM_ASCEND_DISABLE_PENALTIES_OPT:
+        num_vocab_blocks = triton.cdiv(vocab_size, VOCAB_BLOCK_SIZE)
+        total_tiles = num_tokens * num_vocab_blocks
+        tiles_per_worker = triton.cdiv(total_tiles, num_workers)
+        _penalties_kernel_legacy[(num_workers,)](
+            logits,
+            logits.stride(0),
+            expanded_idx_mapping,
+            token_ids,
+            expanded_local_pos,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
+            prompt_bin_mask,
+            prompt_bin_mask.stride(0),
+            output_bin_counts,
+            output_bin_counts.stride(0),
+            vocab_size,
+            total_tiles,
+            tiles_per_worker,
+            NUM_VOCAB_BLOCKS=num_vocab_blocks,
+            BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+        )
+        return
+
+    block_size = _select_vocab_block_size(num_tokens, vocab_size, num_workers)
+    num_vocab_blocks = triton.cdiv(vocab_size, block_size)
     total_tiles = num_tokens * num_vocab_blocks
-    tiles_per_worker = triton.cdiv(total_tiles, num_workers)
-    _penalties_kernel[(num_workers,)](
+    grid_size = min(num_workers, total_tiles)
+    tiles_per_worker = triton.cdiv(total_tiles, grid_size)
+    _penalties_kernel[(grid_size,)](
         logits,
         logits.stride(0),
         expanded_idx_mapping,
@@ -166,7 +343,7 @@ def apply_penalties(
         total_tiles,
         tiles_per_worker,
         NUM_VOCAB_BLOCKS=num_vocab_blocks,
-        BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
     )
 
 
