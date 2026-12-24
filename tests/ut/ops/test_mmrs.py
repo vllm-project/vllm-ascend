@@ -151,8 +151,12 @@ def test_decode_and_mixed_fallback_preserve_shards(harness, prefills, decodes, m
     x = torch.ones(3, 256, dtype=torch.bfloat16)
     torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
     h.fused.assert_not_called()
-    h.layer.quant_method.apply.assert_called_once_with(h.layer, x, None)
+    # The unaligned fallback GEMM writes into a zero-tailed aligned buffer,
+    # so sp_reduce_scatter receives 4 rows instead of padding 3 rows itself.
+    h.layer.quant_method.apply.assert_not_called()
     h.reduce_scatter.assert_called_once()
+    assert h.reduce_scatter.call_args.args[0].shape == (4, 32)
+    assert torch.count_nonzero(h.reduce_scatter.call_args.args[0][3:]) == 0
 
 
 @pytest.mark.parametrize("metadata", [None, {}, {"another.attn": SimpleNamespace(num_prefills=1, num_decodes=0)}])
@@ -488,26 +492,47 @@ def test_apply_into_uses_direct_reduce_scatter_for_aligned_decode(harness, megam
 
 
 @pytest.mark.parametrize("megamoe", [False, True])
-@pytest.mark.parametrize(
-    ("tokens", "custom_rs"),
-    [
-        # Unaligned token count (3 % 2 != 0) cannot use direct reduce_scatter_tensor.
-        (3, None),
-        # Aligned count with a custom_reduce_scatter communicator delegates to sp_reduce_scatter.
-        (4, object()),
-    ],
-    ids=["unaligned", "custom_rs"],
-)
-def test_apply_into_falls_back_to_sp_reduce_scatter_when_unaligned_or_custom_rs(harness, tokens, custom_rs, megamoe):
+def test_apply_into_aligns_unaligned_decode_for_direct_reduce_scatter(harness, megamoe):
+    # An unaligned token count used to pay a per-layer cat inside
+    # sp_reduce_scatter; the GEMM now writes into a zero-tailed aligned
+    # buffer so direct reduce_scatter_tensor can run without padding.
     h = harness
     op = make_op(h.layer, megamoe=megamoe)
     h.metadata.num_prefills = 0
     h.metadata.num_decodes = 2
-    h.group.device_communicator = (
-        SimpleNamespace() if custom_rs is None else SimpleNamespace(custom_reduce_scatter=custom_rs)
-    )
-    x = torch.arange(tokens * 256).remainder(4).reshape(tokens, 256).to(torch.bfloat16)
-    out = torch.full(((tokens + h.group.world_size - 1) // h.group.world_size, 32), float("nan"), dtype=torch.bfloat16)
+    h.group.device_communicator = SimpleNamespace()
+    x = torch.arange(3 * 256).remainder(4).reshape(3, 256).to(torch.bfloat16)
+    out = torch.full((2, 32), float("nan"), dtype=torch.bfloat16)
+    expected = h.scatter(h.projection(h.layer, x, None))
+
+    def fake_rs(output, input_, group=None):
+        assert group is h.group.device_group
+        assert input_.shape == (4, 32)
+        assert torch.count_nonzero(input_[3:]) == 0
+        output.copy_(h.scatter(input_))
+
+    with patch.object(mmrs.dist, "reduce_scatter_tensor", side_effect=fake_rs) as direct_rs:
+        returned = op.apply_into(x, out)
+
+    assert returned is out
+    torch.testing.assert_close(out, expected)
+    direct_rs.assert_called_once()
+    h.fused.assert_not_called()
+    h.reduce_scatter.assert_not_called()
+    h.layer.quant_method.apply.assert_not_called()
+
+
+@pytest.mark.parametrize("megamoe", [False, True])
+def test_apply_into_keeps_sp_reduce_scatter_for_custom_rs(harness, megamoe):
+    # A custom_reduce_scatter communicator owns the collective; the aligned
+    # input still reaches it through sp_reduce_scatter.
+    h = harness
+    op = make_op(h.layer, megamoe=megamoe)
+    h.metadata.num_prefills = 0
+    h.metadata.num_decodes = 2
+    h.group.device_communicator = SimpleNamespace(custom_reduce_scatter=object())
+    x = torch.arange(4 * 256).remainder(4).reshape(4, 256).to(torch.bfloat16)
+    out = torch.full((2, 32), float("nan"), dtype=torch.bfloat16)
     expected = h.scatter(h.projection(h.layer, x, None))
 
     with patch.object(mmrs.dist, "reduce_scatter_tensor") as direct_rs:

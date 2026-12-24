@@ -154,7 +154,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         assert self.quant_method is not None
         input_parallel = self.get_input_parallel(input_)
         bias = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        parallel_output = self.quant_method.apply(self.layer, input_parallel, bias)
+        parallel_output = self._aligned_mm_out(input_parallel, bias)
         if self._can_direct_reduce_scatter(parallel_output, output):
             dist.reduce_scatter_tensor(output, parallel_output.contiguous(), group=self.comm_group.device_group)
             return output
@@ -208,13 +208,38 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         )
         return basic and torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_ND
 
+    def _aligned_mm_out(self, input_parallel: torch.Tensor, bias) -> torch.Tensor:
+        """MM into a zero-tailed TP-aligned buffer so the RS skips its cat.
+
+        The GEMM writes only [0:num_tokens); the tail rows stay zero, so
+        sp_reduce_scatter / reduce_scatter_tensor receive an aligned input and
+        the per-layer zero-pad cat disappears. Only the plain BF16 matmul is
+        redirected; quantized methods keep the existing path.
+        """
+        rows = input_parallel.shape[0]
+        pad = (-rows) % self.tp_size
+        weight = self.layer.weight
+        # A BF16 weight has nothing to dequantize, so every quant adapter
+        # degrades to the plain linear; only then is it safe to redirect the
+        # GEMM output. Quantized methods keep the existing path.
+        if pad == 0 or weight.dtype != torch.bfloat16 or input_parallel.dtype != weight.dtype:
+            return self.quant_method.apply(self.layer, input_parallel, bias)
+        buf = torch.empty((rows + pad, weight.shape[0]), dtype=weight.dtype, device=weight.device)
+        buf[rows:].zero_()
+        out = buf[:rows]
+        if bias is not None:
+            torch.addmm(bias, input_parallel, weight.t(), out=out)
+        else:
+            torch.mm(input_parallel, weight.t(), out=out)
+        return buf
+
     def _run_fallback(self, input_: torch.Tensor) -> torch.Tensor:
         """Plain MM + ReduceScatter fallback returning the SP token shard."""
         assert self.quant_method is not None
         input_parallel = self.get_input_parallel(input_)
         # Only rank 0 adds the bias, so the ReduceScatter does not duplicate it.
         bias = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        output = self.quant_method.apply(self.layer, input_parallel, bias)
+        output = self._aligned_mm_out(input_parallel, bias)
         # The caller dropped its external ReduceScatter; this op returns
         # the SP token shard on every path.
         return sp_reduce_scatter(output)
