@@ -99,8 +99,8 @@ _ReplicaSearchState = tuple[npt.NDArray[np.int64], int]
 # (replica counts, unallocated extra slots)
 _MigrationFeasibilityCache = dict[tuple[tuple[int, int], ...], bool]
 _VARIANCE_ROUNDOFF_SAFETY_FACTOR = 8
-_FLOAT64_EPS = np.finfo(np.float64).eps
-_FLOAT64_TINY = np.finfo(np.float64).tiny
+_FLOAT64_EPS: float = float(np.finfo(np.float64).eps)
+_FLOAT64_TINY: float = float(np.finfo(np.float64).tiny)
 
 
 def _variance_roundoff_tolerance(num_experts: int | np.ndarray, scale: float | np.ndarray) -> float | np.ndarray:
