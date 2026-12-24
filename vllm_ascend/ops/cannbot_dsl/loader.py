@@ -82,12 +82,12 @@ def build(op, width, verify, *, verify_existing=True):
 _loaded = {}
 
 
-def _load(op, width, lazy):
+def _load(op, width, lazy, *, cached_only=False):
     try:
         path = artifact_path(op, width)
         key = (op, width, str(path))
-        if key in _loaded:
-            return _loaded[key]
+        if cached_only or key in _loaded:
+            return _loaded.get(key)
         if _ready(path):
             import cannbot_dsl as dsl
 
@@ -112,13 +112,38 @@ def is_capturing():
     probe = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
     if callable(probe) and probe():
         return True
-    return is_forward_context_available() and getattr(get_forward_context(), "capturing", False)
+    if not is_forward_context_available():
+        return False
+    ctx = get_forward_context()
+    # Ascend V2's _EXTRA_CTX proxy stores capturing in additional_kwargs.
+    return bool(getattr(ctx, "capturing", False) or (getattr(ctx, "additional_kwargs", None) or {}).get("capturing"))
+
+
+def preload_all(warmup=None):
+    """Load enabled prebuilt libraries only. A failed warmup stays on stock until retry."""
+    if is_capturing():
+        return
+    for op, widths in OPS.items():
+        enabled = (
+            envs.VLLM_ASCEND_CBD_RMSNORM_MXQUANT if op == "rmsnorm_mxquant" else envs.VLLM_ASCEND_CBD_CLIPPED_SWIGLU
+        )
+        if not enabled:
+            continue
+        for width in widths:
+            fn = _load(op, width, lazy=False)
+            if fn is not None and warmup is not None:
+                try:
+                    warmup(op, width, fn)
+                except Exception:
+                    _loaded.pop((op, width, str(artifact_path(op, width))), None)
+                    logger.warning("CBD %s H=%s warmup failed, using stock implementation", op, width, exc_info=True)
 
 
 def lookup(op, width):
-    # Neither form of capture can run the compiler or the synchronous accuracy gate.
-    lazy = envs.VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE and not is_capturing()
-    return _load(op, width, lazy)
+    # A late artifact must wait for the next preload, never dlopen during capture.
+    if is_capturing():
+        return _load(op, width, lazy=False, cached_only=True)
+    return _load(op, width, envs.VLLM_ASCEND_CBD_ALLOW_LAZY_COMPILE)
 
 
 def clear_cbd_cache():

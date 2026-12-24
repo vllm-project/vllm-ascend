@@ -8,9 +8,15 @@ import torch
 from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-from .loader import OPS, clear_cbd_cache, is_capturing, lookup
+from .loader import OPS, clear_cbd_cache, is_capturing, lookup, preload_all
 
-__all__ = ["clear_cbd_cache", "clipped_swiglu_bf16", "clipped_swiglu_mxquant", "rmsnorm_mxquant"]
+__all__ = [
+    "preload_available_cbd_kernels",
+    "clear_cbd_cache",
+    "clipped_swiglu_bf16",
+    "clipped_swiglu_mxquant",
+    "rmsnorm_mxquant",
+]
 
 
 def accepts_mx(layer):
@@ -50,6 +56,20 @@ def outputs(op, x, width):
             x.new_empty((x.shape[0], width // 64, 2), dtype=torch.uint8),
         )
     return result
+
+
+def _warmup(op, width, fn):
+    # Use the active device and stream, bypassing the capture-only runtime gate.
+    norm = op == "rmsnorm_mxquant"
+    x = torch.zeros((1, width if norm else 2 * width), device="npu", dtype=torch.bfloat16)
+    args = (x.new_ones((width,)), 1e-6) if norm else (7.0, 1.0, 0.0)
+    fn(x, *args, *outputs(op, x, width))
+
+
+def preload_available_cbd_kernels():
+    """Prime the device binaries before recording the first target graph."""
+    if get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_FUSION):
+        preload_all(warmup=_warmup)
 
 
 def _clipped(op, x, limit, alpha, beta):

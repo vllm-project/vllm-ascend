@@ -59,6 +59,13 @@ def poison(out):
         t.view(torch.uint8).fill_(0xFF)
 
 
+def _bf16_rank(t):
+    # Map signed BF16 encodings to consecutive numerical ranks around zero.
+    # Signed zeros share a rank but still differ in the strict bit count.
+    bits = t.view(torch.int16).int()
+    return torch.where(bits < 0, -32768 - bits, bits)
+
+
 def check(op, actual, expected, tag):
     if len(actual) != len(expected):
         raise AssertionError("output arity mismatch")
@@ -67,8 +74,9 @@ def check(op, actual, expected, tag):
         if got.shape != ref.shape or got.dtype != ref.dtype:
             raise AssertionError(f"{tag} {got.shape}/{got.dtype} != {ref.shape}/{ref.dtype}")
         if got.dtype == torch.bfloat16:
-            mismatches["bf16_max_abs"] = (got.float() - ref.float()).abs().max().item()
             mismatches["bf16_mismatch_cnt"] = (got.view(torch.int16) != ref.view(torch.int16)).sum().item()
+            mismatches["bf16_max_abs"] = (got.float() - ref.float()).abs().max().item()
+            mismatches["bf16_max_ulp"] = (_bf16_rank(got) - _bf16_rank(ref)).abs().max().item()
         else:
             label = "scale" if got.dtype == torch.uint8 else "fp8"
             mismatches[label + "_mismatch_cnt"] = (got.view(torch.uint8) != ref.view(torch.uint8)).sum().item()

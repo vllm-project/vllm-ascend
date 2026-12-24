@@ -243,8 +243,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         if self.tree_shape is not None and self.needs_capture():
+            from vllm_ascend.ops.cannbot_dsl import preload_available_cbd_kernels
             from vllm_ascend.worker.v2.spec_decode.tree.full_graph import TreeFullGraphManager
 
+            preload_available_cbd_kernels()
             self.tree_full_graph_manager = TreeFullGraphManager(self.tree_shape)
             model_state.tree_full_graph_manager = self.tree_full_graph_manager
         model = ModelWithContext(model, device_metadata=metadata, tree_manager=self.tree_full_graph_manager)

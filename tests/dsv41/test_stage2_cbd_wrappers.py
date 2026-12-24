@@ -33,6 +33,9 @@ class Tensor:
     def __getitem__(self, rows):
         return Tensor((rows.stop, *self.shape[1:]), self.dtype)
 
+    def new_ones(self, shape):
+        return Tensor(shape)
+
     def new_empty(self, shape, dtype=None):
         return Tensor(shape, dtype or self.dtype)
 
@@ -53,6 +56,7 @@ def cbd(monkeypatch, tmp_path):
         monkeypatch.delenv("VLLM_ASCEND_CBD_" + flag, raising=False)
     torch = NS(
         Tensor=Tensor,
+        zeros=Tensor,
         bfloat16="bf16",
         float8_e4m3fn="fp8",
         uint8="byte",
@@ -75,6 +79,8 @@ def cbd(monkeypatch, tmp_path):
 
 
 def test_missing_disabled_and_recapture(cbd, monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_CBD_EAGER", "1")
+    cbd.torch.npu.is_current_stream_capturing = lambda: False
     x = Tensor((16, 4608))
 
     def activate():
@@ -151,7 +157,85 @@ def test_capture_dispatch(cbd, monkeypatch, probe, context, eager, enabled):
     assert cbd.lookup.call_count == fn.call_count == (3 if enabled else 0)
 
 
+def test_bf16_ulp_order(cbd, monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch_npu", NS())
+    cbd.torch.int16 = "int16"
+    cbd.torch.where = lambda condition, left, right: left if condition else right
+    accuracy = module(monkeypatch, "_test_cbd.accuracy", CBD / "accuracy.py")
+
+    def rank(bits):
+        signed = bits if bits < 0x8000 else bits - 0x10000
+        return accuracy._bf16_rank(NS(view=lambda _: NS(int=lambda: signed)))
+
+    assert rank(0x8000) == rank(0)
+    assert rank(1) - rank(0x8001) == 2
+    assert rank(0x4000) - rank(0x3FFF) == 1
+    assert rank(0xBFFF) - rank(0xC000) == 1
+
+
+def test_preload_before_capture(cbd, monkeypatch):
+    load = Mock(side_effect=lambda path: Mock())
+    monkeypatch.setitem(sys.modules, "cannbot_dsl", NS(load=load))
+    cbd.loader._ready = lambda _: True
+    cbd.loader.build = Mock()
+    cbd.torch.npu.is_current_stream_capturing = lambda: False
+    cbd.preload_available_cbd_kernels()
+    assert load.call_count == 6
+    cbd.torch.npu.is_current_stream_capturing = lambda: True
+    for op, widths in cbd.loader.OPS.items():
+        for width in widths:
+            fn = cbd.lookup(op, width)
+            fn.assert_called_once()
+            args = fn.call_args.args
+            assert args[0].shape == (1, width if op == "rmsnorm_mxquant" else 2 * width)
+            if op == "rmsnorm_mxquant":
+                assert args[1].shape == (width,)
+                assert args[2] == 1e-6
+            else:
+                assert args[1:4] == (7.0, 1.0, 0.0)
+    cbd.clear_cbd_cache()
+    cbd.loader.preload_all()
+    assert cbd.lookup("rmsnorm_mxquant", 5120) is None
+    assert load.call_count == 6
+    cbd.loader.build.assert_not_called()
+
+
+def test_extra_context_blocks_first_load(cbd, monkeypatch):
+    del cbd.torch.npu.is_current_stream_capturing
+    cbd.loader.is_forward_context_available = lambda: True
+    ctx = NS(capturing=False, additional_kwargs={"capturing": True})
+    cbd.loader.get_forward_context = lambda: ctx
+    load = Mock(return_value=Mock())
+    monkeypatch.setitem(sys.modules, "cannbot_dsl", NS(load=load))
+    monkeypatch.setenv("VLLM_ASCEND_CBD_CLIPPED_SWIGLU", "0")
+    cbd.loader._ready = lambda _: True
+    cbd.loader.preload_all()
+    assert cbd.lookup("rmsnorm_mxquant", 5120) is None
+    load.assert_not_called()
+    ctx.additional_kwargs["capturing"] = False
+    cbd.loader.preload_all()
+    assert load.call_count == 4
+    ctx.additional_kwargs["capturing"] = True
+    assert cbd.lookup("rmsnorm_mxquant", 5120) is load.return_value
+
+
+def test_warmup_error_does_not_poison_recapture(cbd, monkeypatch):
+    cbd.torch.npu.is_current_stream_capturing = lambda: False
+    path = cbd.loader.artifact_path("rmsnorm_mxquant", 5120)
+    cbd.loader._ready = lambda p: p == path
+    fn = Mock()
+    load = Mock(side_effect=[Mock(side_effect=RuntimeError("device load failure")), fn])
+    monkeypatch.setitem(sys.modules, "cannbot_dsl", NS(load=load))
+    cbd.preload_available_cbd_kernels()
+    cbd.torch.npu.is_current_stream_capturing = lambda: True
+    assert cbd.lookup("rmsnorm_mxquant", 5120) is None
+    cbd.torch.npu.is_current_stream_capturing = lambda: False
+    cbd.preload_available_cbd_kernels()
+    fn.assert_called_once()
+
+
 def test_transient_load_and_path_change(cbd, monkeypatch, tmp_path):
+    cbd.torch.npu.is_current_stream_capturing = lambda: False
     first, second = Mock(), Mock()
     load = Mock(side_effect=[OSError("transient"), first, second])
     monkeypatch.setitem(sys.modules, "cannbot_dsl", NS(load=load))

@@ -31,9 +31,10 @@ def rmsnorm_mxquant(x: Tensor, weight: Tensor, eps: dtypes.float32, y: Tensor, q
                 value = load32(source, i * 64, m16)
                 acc = reg.vadd(acc, reg.vmul(value, value, mask=full), mask=full)
             total = reg.vdup(reg.vreduce_sum(acc, mask=full), mask=full)
-            mean = reg.vmuls(total, 1.0 / width, mask=full)
+            count = reg.vdups(width * 1.0, dtypes.float32, mask=full)
+            mean = reg.vdiv(total, count, mask=full, precision_mode=True)
             rms = reg.vsqrt(reg.vadds(mean, eps, mask=full), mask=full)
-            inv = reg.vdiv(reg.vdups(1.0, dtypes.float32, mask=full), rms, mask=full, precision_mode=False)
+            inv = reg.vdiv(reg.vdups(1.0, dtypes.float32, mask=full), rms, mask=full, precision_mode=True)
             for j in dsl.range(0, width // 64, 1):
                 value = reg.vmul(load32(source, j * 64, m16), inv, mask=full)
                 out = narrow(reg.vmul(value, load32(gamma, j * 64, m16), mask=full), full)
