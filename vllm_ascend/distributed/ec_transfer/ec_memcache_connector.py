@@ -334,6 +334,14 @@ class ECMemcacheConnector(ECConnectorBase):
                 matched_mm_hash,
             )
             similar_embedding_exists = []
+        if similar_embedding_exists == [0]:
+            # find_match may have cached several qualified scores. If the
+            # winner was evicted, reuse the best available alternative now
+            # instead of waiting for the next request for the same image.
+            alternative = cache_matcher.get_cached_match(current_image_mm_hash)
+            if alternative is not None and alternative != matched_mm_hash:
+                self._record_similarity_hit(current_image_mm_hash, alternative)
+                return
         if similar_embedding_exists != [1]:
             self._record_similarity_miss(
                 current_image_mm_hash,
