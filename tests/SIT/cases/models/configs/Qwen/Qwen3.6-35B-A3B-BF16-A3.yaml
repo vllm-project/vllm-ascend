@@ -4,7 +4,6 @@ test_cases:
   - name: Qwen3.6-35B-A3B-BF16-A3
     model: Qwen/Qwen3.6-35B-A3B
     envs:
-      ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3"
       SERVER_PORT: DEFAULT_PORT
       VLLM_USE_MODELSCOPE: "true"
       VLLM_ENGINE_READY_TIMEOUT_S: "2400"
@@ -58,16 +57,11 @@ test_cases:
         dataset_path: vllm-ascend/aime2025
         request_conf: vllm_api_general_chat
         dataset_conf: aime2025/aime2025_gen_0_shot_chat_prompt
-        max_out_len: 81920
-        batch_size: 6
+        max_out_len: 20480
+        batch_size: 32
         baseline: 93
         threshold: 10
-        temperature: 1.0
-        top_p: 0.95
-        top_k: 20
-        min_p: 0.0
-        presence_penalty: 1.5
-        repetition_penalty: 1.0
+        temperature: 0
       perf_gsm8k_2k:
         case_type: performance
         dataset_path: vllm-ascend/gsm8k
