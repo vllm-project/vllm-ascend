@@ -1639,22 +1639,38 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
     def _matches_dual_chunk_order(self, context) -> bool:
         # Check the same host slices on every rank, once per metadata build.
-        # Even local lengths alone do not rule out unequal head and tail chunks.
+        # Every rank must own a complete head chunk of `width` rows at local
+        # [0:width) and any trailing tail rows at [width:width + tail_len).
+        # Natural PCP padding then lands contiguously at [num_tokens:2*P*width),
+        # past the live rows sliced by GDN core attention.
         segments = getattr(context, "segments_by_rank", None)
         if not segments or len(segments) != self.pcp_size:
             return False
         width, remainder = divmod(context.local_num_tokens, 2)
         if not width or remainder:
             return False
+        num_tokens = context.global_batch.num_tokens
+        if not (self.pcp_size * width < num_tokens <= 2 * self.pcp_size * width):
+            return False
         for rank, pair in enumerate(segments):
-            if len(pair) != 2:
+            tail_start = (2 * self.pcp_size - 1 - rank) * width
+            tail_len = min(width, max(0, num_tokens - tail_start))
+            expected_len = 2 if tail_len else 1
+            if len(pair) != expected_len:
                 return False
-            for slot, chunk in enumerate((rank, 2 * self.pcp_size - 1 - rank)):
-                segment = pair[slot]
+            head = pair[0]
+            if (
+                head.global_batch_req_idx != 0
+                or head.global_batch_slice != slice(rank * width, (rank + 1) * width)
+                or head.rank_local_batch_slice != slice(0, width)
+            ):
+                return False
+            if tail_len:
+                tail = pair[1]
                 if (
-                    segment.global_batch_req_idx != 0
-                    or segment.global_batch_slice != slice(chunk * width, (chunk + 1) * width)
-                    or segment.rank_local_batch_slice != slice(slot * width, (slot + 1) * width)
+                    tail.global_batch_req_idx != 0
+                    or tail.global_batch_slice != slice(tail_start, tail_start + tail_len)
+                    or tail.rank_local_batch_slice != slice(width, width + tail_len)
                 ):
                     return False
         return True
@@ -1666,7 +1682,7 @@ class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAtt
             and self.pcp_size > 1
             and self.head_parallel_size == self.pcp_size
             and context.local_token_indices is not None
-            and 0 < context.global_batch.num_tokens == self.pcp_size * context.local_num_tokens
+            and 0 < context.global_batch.num_tokens <= self.pcp_size * context.local_num_tokens
             and metadata.num_actual_tokens == context.global_batch.num_tokens
             and metadata.num_prefills == context.global_batch.num_reqs == 1
             and metadata.num_decodes == metadata.num_spec_decodes == 0

@@ -3032,9 +3032,13 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     "case",
     [
         "balanced",
+        "trailing_padding",
+        "missing_tail",
         "tp2",
         "multi",
-        "padding",
+        "stale_segment",
+        "extra_graph_padding",
+        "head_hole",
         "odd_local",
         "decode",
         "spec",
@@ -3053,34 +3057,90 @@ def test_pcp_dual_gather_requires_two_complete_chunks_per_rank(case):
     with patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=3)):
         builder = ascend_gdn_attn_builder.AscendGDNPCPMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
 
-    rows = torch.tensor([[0, 7], [1, 6], [2, 5], [3, 4]])
-    if case == "multi":
-        rows = torch.cat((rows, rows + 8), dim=1)
-    elif case == "odd_local":
-        rows = torch.arange(4).view(4, 1)
-    # Rank 3 has no local padding even when rank 0 does. Eligibility must agree across ranks.
-    tokens = rows.numel() - int(case == "padding")
-    requests = 2 if case == "multi" else 1
-    segments = [
-        [
-            SimpleNamespace(
-                global_batch_req_idx=0,
-                global_batch_slice=slice(row, row + 1),
-                rank_local_batch_slice=slice(slot, slot + 1),
-            )
-            for slot, row in enumerate(pair)
+    def make_seg(start, stop, lstart, lstop, req_idx=0):
+        return SimpleNamespace(
+            global_batch_req_idx=req_idx,
+            global_batch_slice=slice(start, stop),
+            rank_local_batch_slice=slice(lstart, lstop),
+            num_tokens=stop - start,
+        )
+
+    if case == "trailing_padding":
+        # PCP=4, N=30, c=4: rank 0 has partial tail [28:30]; local_num_tokens=8.
+        tokens = 30
+        local_num_tokens = 8
+        segments = [
+            [make_seg(0, 4, 0, 4), make_seg(28, 30, 4, 6)],
+            [make_seg(4, 8, 0, 4), make_seg(24, 28, 4, 8)],
+            [make_seg(8, 12, 0, 4), make_seg(20, 24, 4, 8)],
+            [make_seg(12, 16, 0, 4), make_seg(16, 20, 4, 8)],
         ]
-        for pair in rows.tolist()
-    ]
-    if case == "offset":
-        # A bad local slice on a peer must disable the gather here too.
-        segments[0][1].rank_local_batch_slice = slice(0, 1)
+        local_indices = torch.arange(12, 20)
+        restore = torch.arange(tokens)
+        requests = 1
+    elif case == "missing_tail":
+        # PCP=4, N=25, c=4: rank 0 has head only, rank 1 has 1 tail token.
+        tokens = 25
+        local_num_tokens = 8
+        segments = [
+            [make_seg(0, 4, 0, 4)],
+            [make_seg(4, 8, 0, 4), make_seg(24, 25, 4, 5)],
+            [make_seg(8, 12, 0, 4), make_seg(20, 24, 4, 8)],
+            [make_seg(12, 16, 0, 4), make_seg(16, 20, 4, 8)],
+        ]
+        local_indices = torch.arange(12, 20)
+        restore = torch.arange(tokens)
+        requests = 1
+    elif case == "extra_graph_padding":
+        # Graph padding pushes local_num_tokens above 2*c: chunk(2) would split tails into heads.
+        tokens = 30
+        local_num_tokens = 12
+        segments = [
+            [make_seg(0, 4, 0, 4), make_seg(28, 30, 4, 6)],
+            [make_seg(4, 8, 0, 4), make_seg(24, 28, 4, 8)],
+            [make_seg(8, 12, 0, 4), make_seg(20, 24, 4, 8)],
+            [make_seg(12, 16, 0, 4), make_seg(16, 20, 4, 8)],
+        ]
+        local_indices = torch.arange(12, 20)
+        restore = torch.arange(tokens)
+        requests = 1
+    elif case == "head_hole":
+        # Rank 1 head is shorter than width, leaving a hole in the middle.
+        tokens = 31
+        local_num_tokens = 8
+        segments = [
+            [make_seg(0, 4, 0, 4), make_seg(27, 31, 4, 8)],
+            [make_seg(4, 7, 0, 3), make_seg(23, 27, 3, 7)],
+            [make_seg(7, 11, 0, 4), make_seg(19, 23, 4, 8)],
+            [make_seg(11, 15, 0, 4), make_seg(15, 19, 4, 8)],
+        ]
+        local_indices = torch.arange(11, 19)
+        restore = torch.arange(tokens)
+        requests = 1
+    else:
+        rows = torch.tensor([[0, 7], [1, 6], [2, 5], [3, 4]])
+        if case == "multi":
+            rows = torch.cat((rows, rows + 8), dim=1)
+        elif case == "odd_local":
+            rows = torch.arange(4).view(4, 1)
+        tokens = rows.numel() - int(case == "stale_segment")
+        requests = 2 if case == "multi" else 1
+        local_num_tokens = rows.shape[1]
+        segments = [
+            [make_seg(row, row + 1, slot, slot + 1) for slot, row in enumerate(pair)]
+            for pair in rows.tolist()
+        ]
+        if case == "offset":
+            # A bad local slice on a peer must disable the gather here too.
+            segments[0][1].rank_local_batch_slice = slice(0, 1)
+        local_indices = rows[3]
+        restore = rows.flatten().argsort()[:tokens]
     context = SimpleNamespace(
         global_batch=SimpleNamespace(num_tokens=tokens, num_reqs=requests),
         segments_by_rank=None if case == "unverified" else segments,
-        local_num_tokens=rows.shape[1],
-        local_token_indices=None if case == "dummy" else rows[3],
-        hidden_restore_idx=rows.flatten().argsort()[:tokens],
+        local_num_tokens=local_num_tokens,
+        local_token_indices=None if case == "dummy" else local_indices,
+        hidden_restore_idx=restore,
     )
     metadata = SimpleNamespace(
         num_actual_tokens=tokens - int(case == "mismatch"),
@@ -3089,4 +3149,4 @@ def test_pcp_dual_gather_requires_two_complete_chunks_per_rank(case):
         num_spec_decodes=int(case == "spec"),
     )
     result = builder._attach_pcp(metadata, None if case == "no_context" else context)
-    assert result.pcp_dual_gather is (case == "balanced")
+    assert result.pcp_dual_gather is (case in ("balanced", "trailing_padding", "missing_tail"))

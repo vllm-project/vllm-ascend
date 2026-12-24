@@ -7,10 +7,60 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import CUDAGraphMode
+
 from vllm_ascend.attention import gdn
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen4_exp import model
 from vllm_ascend.ops import head_parallel
+
+
+@pytest.mark.parametrize(
+    ("enforce_eager", "cudagraph_mode", "expected"),
+    [
+        (True, None, True),
+        (True, CUDAGraphMode.NONE, True),
+        (False, None, False),
+        (False, CUDAGraphMode.NONE, True),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, True),
+        (False, CUDAGraphMode.PIECEWISE, False),
+        (False, CUDAGraphMode.FULL_AND_PIECEWISE, False),
+        (False, CUDAGraphMode.FULL, False),
+    ],
+)
+def test_reverse_pcp_group_allowed_whenever_prefill_is_eager(enforce_eager, cudagraph_mode, expected, monkeypatch):
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=1,
+            enable_hc_sp=False,
+            use_sequence_parallel_moe=False,
+            use_ubatching=False,
+        ),
+        model_config=SimpleNamespace(
+            enforce_eager=enforce_eager,
+            hf_text_config=SimpleNamespace(
+                layer_types=["linear_attention"], linear_num_key_heads=8, linear_num_value_heads=8
+            ),
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
+    )
+    create_reverse = Mock()
+    shard_layer = Mock()
+
+    def init_layers(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.layers = [SimpleNamespace(linear_attn=SimpleNamespace())]
+        self.start_layer, self.end_layer = 0, 1
+
+    monkeypatch.setattr(head_parallel, "create_reverse_pcp_group", create_reverse)
+    monkeypatch.setattr(gdn, "shard_gdn_heads_over_pcp", shard_layer)
+    monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_layers)
+
+    backbone = model.AscendQwen4ExpModel(vllm_config=config)
+    assert create_reverse.call_count == int(expected)
+    assert backbone._reverse_pcp_group is (create_reverse.return_value if expected else None)
 
 
 @pytest.mark.parametrize("device_type", list(AscendDeviceType))

@@ -436,6 +436,20 @@ def test_restore_preserves_probe_error_if_cleanup_fails(module_env):
     assert group.device_group is None
 
 
+def test_gdn_input_ignores_sorted_cpu_group_and_destroyed_restore(module_env):
+    dist = module_env.distributed
+    orig_ranks = dist.get_process_group_ranks
+    dist.get_process_group_ranks = (
+        lambda group: sorted(group.ranks) if group.backend == "gloo" else orig_ranks(group)
+    )
+    # Ordered device probe should not depend on PCP global state or Gloo rank order.
+    module_env.module.vllm.distributed.get_pcp_group = MagicMock(side_effect=AssertionError("should not query PCP"))
+    group = _make_group(module_env, group_ranks=[[3, 2, 1, 0]], group_name="gdn_input")
+    assert group.device_group.ranks == (3, 2, 1, 0)
+    group.destroy()
+    assert not group.restore_hccl()
+
+
 def test_same_hccl_group_reuses_device_pg_once(module_env):
     first = _make_group(
         module_env,

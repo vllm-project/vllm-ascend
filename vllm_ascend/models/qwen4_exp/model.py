@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from typing_extensions import Self
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -147,6 +147,14 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _supports_eager_prefill_pcp_gather(vllm_config: VllmConfig) -> bool:
+    """Allow dual PCP input gather whenever prefill runs outside captured graphs."""
+    if getattr(vllm_config.model_config, "enforce_eager", False):
+        return True
+    cudagraph_mode = getattr(getattr(vllm_config, "compilation_config", None), "cudagraph_mode", None)
+    return cudagraph_mode is not None and cudagraph_mode.mixed_mode() == CUDAGraphMode.NONE
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -180,7 +188,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 has_gdn
                 and parallel.tensor_parallel_size == 1
                 and parallel.decode_context_parallel_size == 1
-                and vllm_config.model_config.enforce_eager
+                and _supports_eager_prefill_pcp_gather(vllm_config)
             ):
                 reverse_pcp_group = create_reverse_pcp_group()
         try:

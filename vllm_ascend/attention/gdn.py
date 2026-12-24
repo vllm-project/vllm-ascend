@@ -54,7 +54,6 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
-from vllm_ascend.ops.head_parallel import gather_pcp_head_tail
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
@@ -593,14 +592,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and metadata is not None
             and not self.out_proj.reduce_results
             # An inverse restore index only describes one copy of a replicated DCP row.
-            and (not self.pcp_uses_dcp or metadata.num_actual_tokens == metadata.pcp_restore_idx.numel())
+            and (
+                not getattr(self, "pcp_uses_dcp", False)
+                or not getattr(
+                    metadata,
+                    "pcp_has_replicated_tokens",
+                    metadata.num_actual_tokens != metadata.pcp_restore_idx.numel(),
+                )
+            )
             and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
             and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
         )
-        reverse = getattr(self, "reverse_pcp_group", None)
-        if reverse is not None and reverse.device_group is not None and getattr(metadata, "pcp_dual_gather", False):
-            hidden_states = gather_pcp_head_tail(hidden_states, pcp_group, reverse)
-        elif pcp_group is not None:
+        if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
         core_attn_out = None

@@ -49,17 +49,17 @@ def gather_pcp_head_tail(hidden_states: torch.Tensor, pcp: GroupCoordinator, rev
         return hidden_states
     if reverse.world_size != pcp.world_size or not hidden_states.shape[0] or hidden_states.shape[0] % 2:
         raise ValueError("Dual PCP gather requires matching groups and two equal nonempty chunks")
-    # Rank r owns chunk r followed by chunk 2P-1-r. The two collectives
-    # write disjoint halves, in ascending and descending PCP rank order.
+    # Rank r owns chunk r followed by chunk 2P-1-r. The two collectives write
+    # disjoint halves in ascending and descending PCP rank order. Order them
+    # sequentially on the current stream (async_op=False) rather than
+    # overlapping two HCCL communicators: under HCCL_OP_EXPANSION_MODE=AIV,
+    # back-to-back concurrent AIV collectives across distinct communicators can
+    # deadlock on device AIV resources without a stream dependency.
     head, tail = hidden_states.contiguous().chunk(2, dim=0)
     output = hidden_states.new_empty((pcp.world_size * hidden_states.shape[0], *hidden_states.shape[1:]))
     first, second = output.chunk(2, dim=0)
-    _, head_work = all_gather_async(head, pcp, output=first)
-    try:
-        _, tail_work = all_gather_async(tail, reverse, output=second)
-        tail_work.wait()
-    finally:
-        head_work.wait()
+    all_gather_async(head, pcp, output=first, async_op=False)
+    all_gather_async(tail, reverse, output=second, async_op=False)
     return output
 
 

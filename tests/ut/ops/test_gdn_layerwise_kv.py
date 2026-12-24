@@ -196,29 +196,37 @@ def test_a2_qwen4_decoder_scatters_without_layer_metadata(monkeypatch, metadata)
 )
 def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows(reverse, balanced):
     model = _GDNForwardWrapper()
-    model.out_proj.pcp_group = SimpleNamespace(world_size=2)
+    pcp_group = SimpleNamespace(world_size=2, all_gather=Mock(return_value=torch.zeros(4, 2)))
+    model.out_proj.pcp_group = pcp_group
     model.out_proj.reduce_results = True  # The decoder has HC sequence parallelism disabled.
     model.out_proj.can_reduce_scatter_rows = Mock(return_value=True)
-    metadata = SimpleNamespace(pcp_dual_gather=balanced)
+    metadata = SimpleNamespace(
+        pcp_dual_gather=balanced,
+        pcp_restore_idx=torch.arange(4),
+        pcp_restore_mask=torch.ones(4, dtype=torch.bool),
+    )
     model.reverse_pcp_group = None
     if reverse != "absent":
         model.reverse_pcp_group = SimpleNamespace(world_size=2, device_group=object() if reverse == "ready" else None)
     global_hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
     local_hidden = global_hidden[[0, 3]]
-    gather = Mock(return_value=global_hidden)
     output = torch.empty_like(local_hidden)
+    forward_ctx = SimpleNamespace(
+        attn_metadata={model.prefix: metadata},
+        no_compile_layers={model.prefix: model},
+    )
 
     def core(qkv, b, a, out, prefix, use_aiter):
         torch.testing.assert_close(qkv, global_hidden)
         out.copy_(qkv.view_as(out) + 1)
 
     with (
-        patch(
-            "vllm_ascend.attention.gdn.get_forward_context",
-            return_value=SimpleNamespace(attn_metadata={model.prefix: metadata}),
-        ),
-        patch.object(torch.ops.vllm, "pcp_gather_tokens", gather),
-        patch("vllm_ascend.attention.gdn.gather_pcp_head_tail", return_value=global_hidden) as dual,
+        patch("vllm_ascend.attention.gdn.get_forward_context", return_value=forward_ctx),
+        patch("vllm_ascend.ops.recurrent_pcp.get_forward_context", return_value=forward_ctx),
+        patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=pcp_group),
+        patch("vllm_ascend.ops.recurrent_pcp.pcp_index_mask", return_value=global_hidden) as masked_restore,
+        patch("vllm_ascend.ops.recurrent_pcp.gather_pcp_head_tail", return_value=global_hidden) as dual,
+        patch.object(torch.ops.vllm, "pcp_gather_tokens", recurrent_pcp.pcp_gather_tokens),
         patch.object(
             torch.ops.vllm,
             "qwen_gdn_attention_core_norm_with_output",
@@ -229,10 +237,12 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows(reverse,
         result = model(local_hidden, output)
 
     if reverse == "ready" and balanced:
-        dual.assert_called_once_with(local_hidden, model.out_proj.pcp_group, model.reverse_pcp_group)
-        gather.assert_not_called()
+        dual.assert_called_once_with(local_hidden, pcp_group, model.reverse_pcp_group)
+        pcp_group.all_gather.assert_not_called()
+        masked_restore.assert_not_called()
     else:
-        gather.assert_called_once_with(local_hidden, 2, model.prefix)
+        pcp_group.all_gather.assert_called_once()
+        masked_restore.assert_called_once()
         dual.assert_not_called()
     model.out_proj.can_reduce_scatter_rows.assert_not_called()
     torch.testing.assert_close(result, local_hidden + 1)
@@ -248,6 +258,7 @@ def test_head_sharded_gdn_projects_global_tokens_and_returns_local_rows(reverse,
         pytest.param(([0, 1, 6, 7], [2, 3, 4, 5]), False, True, id="unpadded"),
         pytest.param(([0, 1], [0, 1]), True, False, id="dcp-replicated-short-prefill"),
         pytest.param(([0, 1, 2, 5], [0, 1, 3, 4]), True, False, id="dcp-replicated-and-sharded"),
+        pytest.param(([0, 1, 6], [2, 3, 4, 5]), True, True, id="dcp-padded-fully-sharded"),
         pytest.param(([0, 1, 6, 7], [2, 3, 4, 5]), True, True, id="dcp-fully-sharded"),
     ],
 )
@@ -261,6 +272,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
     local_tokens = max(map(len, rank_rows))
     tokens = max(map(max, rank_rows)) + 1
     owners = [torch.tensor(rows) for rows in rank_rows]
+    segments_by_rank = [[SimpleNamespace(num_tokens=len(rows))] for rows in rank_rows]
     restore = torch.empty(tokens, dtype=torch.long)
     gathered = torch.full((2 * local_tokens, 8), -99.0)
     # Rank zero is the canonical source of any replicated rows.
@@ -313,6 +325,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(
                 global_batch=SimpleNamespace(num_tokens=tokens),
                 hidden_restore_idx=restore,
                 local_token_indices=indices,
+                segments_by_rank=segments_by_rank,
             ),
         )
         metadata.num_actual_tokens = tokens
