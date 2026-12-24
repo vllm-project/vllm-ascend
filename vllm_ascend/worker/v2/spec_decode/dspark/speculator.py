@@ -62,6 +62,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _context_only_prefill = False
     _ling_draft_graph = False
     _ling_replay_required = False
+    _ling_device_tiling = False
     _ling_step_metadata: dict[str, Any] | None = None
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin sample_draft alignment is not used; instead load_draft_model
@@ -260,6 +261,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                     attn_backends[layer_name] = attn_layers[layer_name].get_attn_backend()
 
             self.attn_backends = attn_backends
+            draft_builders = [group.get_metadata_builder(0) for groups in self.attn_groups for group in groups]
+            self._ling_device_tiling = bool(draft_builders) and all(
+                getattr(builder, "ling_device_tiling", False) for builder in draft_builders
+            )
+            if self._ling_device_tiling:
+                logger.info("Ling DSpark draft uses device-side window tiling for FULL decode")
             backend = _get_graph_update_backend(self.attn_groups)
             if issubclass(backend, AscendMLABackend):
                 self.attn_architecture = "MLA"
@@ -273,11 +280,11 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             )
 
     def _prepare_draft_dcp_metadata_inputs(
-        self, num_reqs: int, num_reqs_padded: int, step: int
+        self, num_reqs: int, num_reqs_padded: int, step: int, *, device_tiling: bool = False
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         is_prefilling = torch.zeros(num_reqs_padded, dtype=torch.bool)
         if not self.use_dcp:
-            if self.attn_architecture == "MLA":
+            if self.attn_architecture == "MLA" and not device_tiling:
                 # FIA consumes a host list of *valid* KV lengths. The target's
                 # optimistic upper bound includes rejected/lookahead tokens;
                 # adding the draft width again exposes unwritten cache slots
@@ -308,7 +315,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             return [self._ling_step_metadata]
         num_tokens_padded = num_reqs_padded * self.num_query_per_req
         seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
-            self.input_batch.num_reqs, num_reqs_padded, self.num_query_per_req
+            self.input_batch.num_reqs,
+            num_reqs_padded,
+            self.num_query_per_req,
+            device_tiling=self._ling_device_tiling,
         )
         with (
             build_attn_metadata_wrapper(),
@@ -371,7 +381,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # The draft forward may process padded inputs outside FULL graphs, but
         # attention only consumes the tokens owned by real requests there.
         num_tokens = batch_desc.num_tokens if batch_desc.cg_mode == CUDAGraphMode.FULL else int(query_start_loc_np[-1])
-        seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(num_reqs, num_reqs_padded, step)
+        seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
+            num_reqs,
+            num_reqs_padded,
+            step,
+            device_tiling=self._ling_device_tiling and batch_desc.cg_mode == CUDAGraphMode.FULL,
+        )
         with (
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
@@ -404,7 +419,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         """Match FULL-graph query lengths to the padded request count."""
         query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
         for metadata in attn_metadata.values():
-            if getattr(metadata, "external_flashmla", None) is not None:
+            if (
+                getattr(metadata, "external_flashmla", None) is not None
+                or getattr(getattr(metadata, "decode", None), "sparse_indices", None) is not None
+            ):
                 continue
             decode_metadata = metadata.decode if self.attn_architecture == "MLA" else metadata
             decode_metadata.actual_seq_lengths_q = query_lens_list

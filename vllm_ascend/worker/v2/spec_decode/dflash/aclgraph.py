@@ -148,16 +148,23 @@ class DFlashAclGraphManager(DFlashCudaGraphManager):
             params = get_draft_graph_params()
             layers = len(self.speculator.attn_backends)
             metadata = draft_attn_metadatas[0]
-            if (
-                len(metadata) != layers
-                or not all(getattr(m.decode, "graph_window_size", None) for m in metadata.values())
-                or params is None
-                or any(
-                    len(items[num_tokens]) != layers for items in (params.attn_params, params.handles, params.events)
-                )
+            device_tiling = self.speculator._ling_device_tiling
+            if len(metadata) != layers or not all(
+                getattr(m.decode, "graph_window_size", None)
+                and (getattr(m.decode, "sparse_indices", None) is not None) == device_tiling
+                for m in metadata.values()
+            ):
+                raise RuntimeError(f"Ling DSpark draft attention metadata mismatch for {num_tokens} tokens")
+            expected_fia_tasks = 0 if device_tiling else layers
+            if params is None or any(
+                len(items[num_tokens]) != expected_fia_tasks
+                for items in (params.attn_params, params.handles, params.events)
             ):
                 raise RuntimeError(f"Ling DSpark draft FIA registration mismatch for {num_tokens} tokens")
-            result = self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
+            if device_tiling:
+                result = super().run_fullgraph(desc)
+            else:
+                result = self._graph_replay(desc, attn_backend, num_tokens, draft_attn_metadatas)
             if not self.speculator._ling_replay_required:
                 return result  # Warmups do not count as live requests.
             self.ling_draft_replays += 1

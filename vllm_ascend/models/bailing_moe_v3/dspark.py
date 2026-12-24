@@ -24,7 +24,10 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLADecodeMetadata, AscendMLAMetadataBuilder
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_rows_by_slots
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
+from vllm_ascend.models.bailing_moe_v3.ops.ling_dspark_window import build_ling_dspark_compact_window
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM, align_draft_weights
+from vllm_ascend.utils import enable_custom_op
 
 
 def _draft_rope(rotary, positions):
@@ -39,20 +42,61 @@ class _LingDraftDecodeMetadata(AscendMLADecodeMetadata):
     # FULL captures the gather from the persistent draft input buffers.
     window_seq_lens: torch.Tensor | None = None
     graph_window_size: int | None = None
+    sparse_indices: torch.Tensor | None = None
+    query_ends: torch.Tensor | None = None
+    compact_lengths: torch.Tensor | None = None
+    compact_slots: torch.Tensor | None = None
+    compact_block_table: torch.Tensor | None = None
 
 
 class _LingDraftBuilder(AscendMLAMetadataBuilder):
     decode_metadata_cls = _LingDraftDecodeMetadata
+    ling_device_tiling = False
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         layers = vllm_config.compilation_config.static_forward_context
-        self.rotary = layers[layer_names[0]].impl.rotary_emb
+        impl = layers[layer_names[0]].impl
+        self.rotary = impl.rotary_emb
         self.use_mla_rope = False  # Skip the global table lookup in the base builder.
         self.graph_window_size = None
         spec = vllm_config.speculative_config
         if spec is not None and not spec.enforce_eager and vllm_config.compilation_config.cudagraph_mode:
             self.graph_window_size = _draft_window(spec.draft_model_config.hf_config, spec.num_speculative_tokens)
+            self.query_width = spec.num_speculative_tokens
+            # The V2 Ling draft graph manager handles replay without FIA updates.
+            self.ling_device_tiling = (
+                device.type == "npu"
+                and vllm_config.use_v2_model_runner
+                and not (self.use_pcp or self.use_dcp)
+                and impl.dtype == torch.bfloat16
+                and (impl.num_kv_heads, impl.kv_lora_rank, impl.qk_rope_head_dim) == (1, 512, 64)
+                and impl.num_heads in (1, 2, 4, 8, 16, 32, 64, 128)
+                and enable_custom_op()
+                and hasattr(torch.ops._C_ascend, "npu_sparse_flash_attention")
+            )
+            if self.ling_device_tiling:
+                self.kernel_block_size = kv_cache_spec.block_size
+                max_reqs = vllm_config.scheduler_config.max_num_seqs
+                pages = (self.graph_window_size + self.kernel_block_size - 1) // self.kernel_block_size
+                index_width = (self.graph_window_size + 31) // 32 * 32
+                self.window_indices = torch.empty(
+                    (max_reqs * self.query_width, 1, index_width), dtype=torch.int32, device=device
+                )
+                self.compact_slots = torch.empty(
+                    (max_reqs, pages * self.kernel_block_size), dtype=torch.int64, device=device
+                )
+                self.compact_lengths = torch.empty((max_reqs,), dtype=torch.int32, device=device)
+                self.compact_block_table = torch.arange(max_reqs * pages, dtype=torch.int32, device=device).view(
+                    max_reqs, pages
+                )
+                self.query_ends = torch.arange(
+                    self.query_width,
+                    (max_reqs + 1) * self.query_width,
+                    self.query_width,
+                    dtype=torch.int32,
+                    device=device,
+                )
             # V2 builds draft-layer metadata during target capture as well.
             # A full B=16 verification needs 96 rows before the 80-row draft
             # replay, and a real prefill chunk can use the whole token budget.
@@ -76,6 +120,27 @@ class _LingDraftBuilder(AscendMLAMetadataBuilder):
             # make_dummy and prepare_dflash_inputs share input_buffers.seq_lens.
             # Its values already account for rejected tokens.
             info.window_seq_lens = common_attn_metadata.seq_lens[: self.num_decodes]
+            if (
+                self.ling_device_tiling
+                and not common_attn_metadata.causal
+                and self.num_decodes == common_attn_metadata.num_reqs
+                and rows == self.num_decodes * self.query_width
+            ):
+                info.compact_slots = self.compact_slots[: self.num_decodes]
+                info.compact_lengths = self.compact_lengths[: self.num_decodes]
+                info.compact_block_table = self.compact_block_table[: self.num_decodes]
+                info.query_ends = self.query_ends[: self.num_decodes]
+                info.sparse_indices = self.window_indices[:rows]
+                build_ling_dspark_compact_window(
+                    info.window_seq_lens,
+                    info.block_table,
+                    self.query_width,
+                    self.graph_window_size,
+                    self.kernel_block_size,
+                    slots=info.compact_slots,
+                    kv_lengths=info.compact_lengths,
+                    indices=info.sparse_indices,
+                )
         return info
 
 
@@ -85,7 +150,37 @@ class _LingDraftBackend(AscendMLABackend):
         return _LingDraftBuilder
 
 
-def _windowed_decode(decode, width, result, block_size, metadata):
+def _ling_sparse_decode(impl, result, block_size, info):
+    # Read the suffix without asking CANN to repack the full strided KV cache.
+    cache = load_mla_cache_rows_by_slots(result.k_nope, result.k_pe, info.compact_slots)
+    k_nope, k_pe = cache.split((impl.kv_lora_rank, impl.qk_rope_head_dim), dim=-1)
+    k_nope = k_nope.contiguous().view(-1, block_size, 1, impl.kv_lora_rank)
+    k_pe = k_pe.contiguous().view(-1, block_size, 1, impl.qk_rope_head_dim)
+    q_nope = result.ql_nope.view(-1, impl.num_heads, impl.kv_lora_rank).contiguous()
+    q_pe = result.q_pe.view(-1, impl.num_heads, impl.qk_rope_head_dim).contiguous()
+    record_attention_compute_start()
+    latent, _, _ = torch.ops._C_ascend.npu_sparse_flash_attention(
+        query=q_nope,
+        key=k_nope,
+        value=k_nope,
+        sparse_indices=info.sparse_indices,
+        scale_value=impl.scale,
+        sparse_block_size=1,
+        block_table=info.compact_block_table,
+        actual_seq_lengths_query=info.query_ends,
+        actual_seq_lengths_kv=info.compact_lengths,
+        query_rope=q_pe,
+        key_rope=k_pe,
+        layout_query="TND",
+        layout_kv="PA_BSND",
+        sparse_mode=0,
+        attention_mode=2,
+        return_softmax_lse=False,
+    )
+    return impl._v_up_proj_batch_major(latent)
+
+
+def _windowed_decode(decode, width, result, block_size, metadata, *, impl=None):
     """All queries attend to the same history and the complete draft block.
 
     FIA's causal sliding mask would shift the left boundary per query.
@@ -93,6 +188,9 @@ def _windowed_decode(decode, width, result, block_size, metadata):
     the target's block table or the draft's persistent KV cache.
     """
     info = metadata.decode
+    if getattr(info, "sparse_indices", None) is not None:
+        assert impl is not None
+        return _ling_sparse_decode(impl, result, block_size, info)
     lengths = info.seq_lens_list
     graph_lengths = getattr(info, "window_seq_lens", None)
     if graph_lengths is None and max(lengths, default=0) <= width:
@@ -182,7 +280,7 @@ class LingDSparkModel(nn.Module):
             mla.impl.o_proj = _UnprojectedHeads()
             if mla.impl.enable_kv_nz or mla.impl.fa_quant_layer:
                 raise NotImplementedError("Ling DSpark requires BF16 ND MLA cache")
-            mla.impl._forward_decode = partial(_windowed_decode, mla.impl._forward_decode, window)
+            mla.impl._forward_decode = partial(_windowed_decode, mla.impl._forward_decode, window, impl=mla.impl)
             # Context writes need the unfused BF16 KV-A projection as well.
             mla.impl.enable_mlapo = False
             mark_fused_preprocess_weights(mla.impl)

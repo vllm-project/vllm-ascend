@@ -50,6 +50,14 @@ def test_exact_lengths_refresh_after_rejection():
     assert second.tolist() == [22667, 19059, 0, 0]
 
 
+def test_device_tiling_does_not_read_exact_lengths_on_cpu():
+    spec = _spec([22666])
+    spec.input_buffers.seq_lens = None  # CPU metadata must not touch the device buffer.
+    lengths, prefilling = spec._prepare_draft_dcp_metadata_inputs(1, 2, 5, device_tiling=True)
+    assert lengths is None
+    assert not prefilling.any()
+
+
 def test_padded_idle_has_zero_valid_lengths():
     actual, prefilling = _spec([99999] * 4)._prepare_draft_dcp_metadata_inputs(0, 4, 8)
     assert actual is not None

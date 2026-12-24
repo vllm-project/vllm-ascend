@@ -157,6 +157,33 @@ def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monke
     manager.speculator.build_draft_attn_metadatas.assert_not_called()
 
 
+def test_ling_device_tiling_replays_without_fia_tasks(monkeypatch):
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    manager._ling_draft_graph = True
+    manager.ling_draft_replays = 0
+    manager._ling_seen_sizes = set()
+    metadata = {"draft.0": SimpleNamespace(decode=SimpleNamespace(graph_window_size=2053, sparse_indices=object()))}
+    speculator = _speculator(
+        attn_backends={"draft.0": _BackendA},
+        input_batch=SimpleNamespace(num_reqs=3, seq_lens_cpu_upper_bound=None),
+        query_cudagraph_manager=manager,
+        _ling_device_tiling=True,
+    )
+    manager.speculator = speculator
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=15, num_reqs=3)
+    params = SimpleNamespace(attn_params={15: []}, handles={15: []}, events={15: []})
+    monkeypatch.setattr(aclgraph_module, "get_draft_graph_params", lambda: params)
+    replay = MagicMock(return_value=object())
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
+    manager._graph_replay = MagicMock(side_effect=AssertionError("unexpected FIA graph update"))
+
+    with speculator._require_ling_draft_replay():
+        speculator._ling_step_metadata = metadata
+        assert manager.run_fullgraph(desc) is replay.return_value
+    assert manager.ling_draft_replays == 1
+    replay.assert_called_once_with(desc)
+
+
 def _speculator(**attributes):
     speculator = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     speculator.attn_architecture = None
@@ -181,7 +208,7 @@ def test_set_attn_preserves_cache_group_order(monkeypatch):
     def parent_set_attn(self, *_args):
         assert active_context == [draft_config]
         self._context_slot_mappings = torch.zeros(2, dtype=torch.int64)
-        self.attn_groups = [[SimpleNamespace(backend=_BackendA)]]
+        self.attn_groups = [[SimpleNamespace(backend=_BackendA, get_metadata_builder=lambda _: object())]]
 
     def get_layers(config, layer_type, names):
         assert active_context == [draft_config]
