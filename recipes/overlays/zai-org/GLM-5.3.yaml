@@ -193,7 +193,6 @@ variants:
       - '--tokenizer-mode'
       - auto
     extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_OP_EXPANSION_MODE: AIV
     hardware_overrides:
@@ -233,7 +232,6 @@ variants:
       - '--max-num-batched-tokens'
       - '16384'
     extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       TASK_QUEUE_ENABLE: '1'
     hardware_overrides:
@@ -276,7 +274,6 @@ variants:
       - '--additional-config'
       - '{"enable_flashcomm1":true,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
     extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       TASK_QUEUE_ENABLE: '1'
       HCCL_OP_EXPANSION_MODE: AIV
@@ -1736,7 +1733,6 @@ presets:
           TP_SOCKET_IFNAME: $IFACE_NAME
           HCCL_ALGO: level0:fullmesh
           HCCL_BUFFSIZE: '1200'
-          VLLM_USE_V2_MODEL_RUNNER: '1'
           OMP_PROC_BIND: 'false'
           OMP_NUM_THREADS: '10'
           TASK_QUEUE_ENABLE: '1'
@@ -1786,7 +1782,6 @@ presets:
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
-          VLLM_USE_V2_MODEL_RUNNER: '1'
           VLLM_ASCEND_DP_ALLREDUCE_ON_NPU: '1'
           HCCL_ALGO: level0:fullmesh
           OMP_PROC_BIND: 'false'
