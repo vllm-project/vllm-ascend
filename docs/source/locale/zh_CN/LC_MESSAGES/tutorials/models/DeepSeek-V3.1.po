@@ -451,12 +451,16 @@ msgstr "此架构推荐用于具有并发多用户工作负载的生产部署，
 
 #: ../../source/tutorials/models/DeepSeek-V3.1.md:513
 msgid ""
-"Take Atlas 800 A3 (64GB × 16) for example, we recommend to deploy 2P1D (4 "
-"nodes) rather than 1P1D (2 nodes), because there is no enough NPU memory to "
-"serve high concurrency in 1P1D case."
+"For high concurrency on Atlas 800 A3 (64 GB × 16), we recommend 2P1D "
+"because the two-node 1P1D setup may run out of NPU memory. Here, 2P1D "
+"means two prefill instances and one decode instance. Each prefill instance"
+" (`p0`, `p1`) runs on its own node. A single decode instance spans two "
+"nodes, with data parallel ranks 0–15 on `d0` and 16–31 on `d1`. This "
+"brings the total to four nodes."
 msgstr ""
-"以Atlas 800 A3（64GB × "
-"16）为例，我们建议部署2P1D（4节点）而非1P1D（2节点），因为在1P1D场景下没有足够的NPU内存来支持高并发。"
+"在 Atlas 800 A3（64 GB × 16）上，双节点 1P1D 部署在高并发下可能出现 NPU 显存不足，建议采用 2P1D。这里的 "
+"2P1D 表示两个预填充实例和一个解码实例。两个预填充实例（`p0`、`p1`）各占一个节点。一个解码实例跨两个节点运行，`d0` 承载数据并行 "
+"rank 0–15，`d1` 承载数据并行 rank 16–31，因此共需四个物理节点。"
 
 #: ../../source/tutorials/models/DeepSeek-V3.1.md:515
 msgid ""
