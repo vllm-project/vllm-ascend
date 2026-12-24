@@ -54,10 +54,6 @@ Prepare the NPU interconnect by following [Verify inter-node connectivity](../fe
 
 For PD disaggregation, use HIXL 9.1.0 or later so that UB endpoints are discovered automatically. Set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'` in both role scripts; automatic discovery is supported. If using explicit UB endpoint files, configure `ascend_local_comm_res_path` in each role's connector configuration.
 
-### 3.3 Validation Checklist
-
-Before promoting this guide from draft, supply a reproducible image and the exact compatible vLLM/vLLM-Ascend commit pair. Validate the role-specific quantization and Engram formats, Fuse012 DFly, twelve healthy rank endpoints, end-to-end PD KV transfer, text generation, and multimodal forwarding separately. Record accuracy and performance results only after those checks pass.
-
 ## 4 Installation
 
 ### 4.1 Docker Image Installation
