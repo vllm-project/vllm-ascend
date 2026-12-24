@@ -24,8 +24,8 @@
   `AscendStoreConnector` for pooled KV, including layerwise storage.
   V2 must be present. Unknown children, custom connector module paths and
   non-layerwise stores with `discard_partial_chunks=false` keep native pages.
-  Use matching layouts on both PD endpoints and a fresh pool namespace
-  when switching from native pages to compact pages.
+  Use matching page layouts on both PD endpoints and a fresh pool namespace
+  whenever the stored byte order changes.
 
 ## Parameters
 
@@ -34,11 +34,15 @@
 | `key`, `value` | Input | Normalized/rotated K and V | BF16 | `[T,H,128]`, contiguous last dimension |
 | `caches` | Output | Accounted physical K/V byte containers | FP8 tensor storage | Two `[B,128,H,80]` planes |
 | `slots` | Input | Paged token locations; negative means padding | int64 | Contiguous `[active_tokens]` |
-| Data views | Output alias | Packed low/even and high/odd FP4 nibbles | uint8 | `[B,128,H,64]` |
-| Scale views | Output alias | One BF16 scale per 16 values | BF16 | `[B,128,H,8]` |
+| Data views | Output alias | Packed low/even and high/odd FP4 nibbles | uint8 | `[B,H,128,64]` |
+| Scale views | Output alias | One BF16 scale per 16 values | BF16 | `[B,H,128,8]` |
 
 ## Constraints
 
+- Both writers store each head's tokens together for GBSA `PA_BNBD` at all TP
+  sizes. Triton prefill reads the same pages through token-first views.
+  Compared with `PA_BBND`, the byte order changes for multiple local KV heads
+  (MiniMax-M3.1 TP1 and TP2) and stays the same for one head (TP4 and TP8).
 - FP8 dtype on the physical allocation is an allocator byte-container contract;
   its contents are not FP8 K/V values. Consumers must use the explicit views.
 - Block size is 128. Each block stores all packed data followed by all scales.

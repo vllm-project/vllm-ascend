@@ -12,11 +12,31 @@ from tests.e2e.pull_request.one_card.test_minimax_qknorm_rope_cache import (
     make_compile_case,
 )
 from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
+from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views, compact_cache_scatter
 
 
 def require_fp8_device():
     if not any(tag in torch.npu.get_device_name(0).lower() for tag in ("950", "910_95")):
         pytest.skip("FP8 query output requires A5")
+
+
+@pytest.mark.parametrize("heads", [2, 4])
+@torch.inference_mode()
+def test_compact_scatter_matches_independent_heads(heads):
+    require_fp8_device()
+    torch.manual_seed(22755)
+    slots = torch.tensor([128, 0, -1, 127, 255], device="npu", dtype=torch.int64)
+    k, v = torch.randn(2, 5, heads, 128, device="npu", dtype=torch.bfloat16)
+    pages = torch.zeros(2, 2, 128, heads, 80, device="npu", dtype=torch.uint8).view(torch.float8_e4m3fn)
+    cache = pages.unbind(1)
+    compact_cache_scatter(k, v, cache, slots)
+    views = compact_a8c4_cache_views(cache)
+    for head in range(heads):
+        ref = torch.zeros_like(pages[:, :, :, :1])
+        compact_cache_scatter(k[:, head : head + 1], v[:, head : head + 1], ref, slots)
+        for actual, expected in zip(views, compact_a8c4_cache_views(ref)):
+            for plane, single in zip(actual, expected):
+                assert_same_bytes(plane[:, head], single[:, 0])
 
 
 def make_fp8_case(tokens=136, q_heads=16, blocks=4, layout="dense", index_fp8=True, saturation=False):
