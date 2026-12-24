@@ -103,6 +103,8 @@ def test_sync_load_records_blocks_for_failure_recovery(scheduler_cls, local_bloc
     scheduler = _make_scheduler(scheduler_cls, enable_prefix_caching=bool(local_blocks))
     scheduler.connector = MagicMock()
     scheduler.connector.get_num_new_matched_tokens.return_value = (BLOCK_SIZE, False)
+    # The scheduler drops this state once the connector has built its metadata.
+    scheduler.connector.build_connector_meta.side_effect = lambda output: output.kv_connector_block_state
     local_tokens = local_blocks * BLOCK_SIZE
     request = create_request(1, num_tokens=local_tokens + PROMPT_TOKENS, max_tokens=4, block_size=BLOCK_SIZE)
     if local_tokens:
@@ -115,6 +117,7 @@ def test_sync_load_records_blocks_for_failure_recovery(scheduler_cls, local_bloc
     output = scheduler.schedule()
 
     assert output.has_sync_kv_loads
+    assert output.kv_connector_metadata.has_inflight_sync_kv_loads
     scheduler.connector.get_num_new_matched_tokens.assert_called_with(request, local_tokens)
     (blocks,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
     assert len(blocks) > local_blocks
@@ -489,8 +492,19 @@ def test_waiting_duplicate_encoder_input_keeps_cache_reference(scheduler_cls):
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM #72409 tracks new running encoder hits on main")
 @pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
-@pytest.mark.parametrize("kv_exhausted", [False, True])
-def test_running_zero_tokens_releases_only_new_hits(scheduler_cls, kv_exhausted):
+@pytest.mark.parametrize(
+    "kv_exhausted,connector_veto",
+    [
+        (False, False),
+        (True, False),
+        pytest.param(
+            True,
+            True,
+            marks=pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires connector preemption control"),
+        ),
+    ],
+)
+def test_running_zero_tokens_releases_only_new_hits(scheduler_cls, kv_exhausted, connector_veto):
     scheduler = _make_scheduler(scheduler_cls)
     scheduler.max_num_scheduled_tokens = 1
     scheduler.num_prefill_lookahead = 0
@@ -500,6 +514,9 @@ def test_running_zero_tokens_releases_only_new_hits(scheduler_cls, kv_exhausted)
     assert scheduler.schedule().num_scheduled_tokens == {"running": 1}
     assert manager.get_cached_input_ids(running) == {0}
 
+    if connector_veto:
+        scheduler.connector = MagicMock()
+        scheduler.connector.can_preempt.return_value = False
     scheduler.num_prefill_lookahead = 1 if kv_exhausted else 3
     owner = _image_request([("next", 1)], "owner")
     manager.allocate(owner, 0)
@@ -507,10 +524,12 @@ def test_running_zero_tokens_releases_only_new_hits(scheduler_cls, kv_exhausted)
     with (
         patch.object(manager, "check_and_update_cache", wraps=manager.check_and_update_cache) as lookup,
         patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None) as allocate,
-        patch.object(scheduler, "_request_blocks_can_be_freed", return_value=False),
+        patch.object(scheduler, "_request_blocks_can_be_freed", return_value=connector_veto),
     ):
         output = scheduler.schedule()
     assert allocate.call_count == int(kv_exhausted)
+    if connector_veto:
+        scheduler.connector.can_preempt.assert_called_once_with(running.request_id)
     lookup.assert_any_call(running, 1)
     assert running.status == RequestStatus.RUNNING
     assert not output.num_scheduled_tokens

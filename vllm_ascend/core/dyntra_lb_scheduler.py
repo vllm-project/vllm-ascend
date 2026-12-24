@@ -644,7 +644,9 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
 
                     # A deferred free will not help with immediate allocation.
                     # Check before removing the victim from the running queue.
-                    if not self._request_blocks_can_be_freed(preempted_req):
+                    if not self._request_blocks_can_be_freed(preempted_req) or (
+                        not vllm_version_is("0.35.0") and not self._connector_allows_preemption(preempted_req)
+                    ):
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
@@ -1362,6 +1364,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
                 boundary_state_offloads=boundary_state_offloads,
             )
+            if not vllm_version_is("0.35.0"):
+                kv_connector_block_state.has_inflight_sync_kv_loads = bool(self._sync_kv_load_blocks)
 
         schedule_metadata.update(take_step_cache_operations(self))
 
