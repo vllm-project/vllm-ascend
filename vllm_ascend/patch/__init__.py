@@ -1320,3 +1320,12 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** File: platform/patch_extensible_kv_cache.py **
+# Target: VllmConfig, VmmDriver selection, ExtensibleTensor and ExtensibleKVCache.
+# Why: vLLM 0.35 assumes CUDA-like devices and single-tensor layer views.
+# How: Opt in on supported NPUs, select ACL VMM, cap torch_npu and rebind
+#      kernel-sized component views after measuring the final cache size.
+# Related PR: https://github.com/vllm-project/vllm/pull/56492
+# Future plan: Remove once platform hooks cover VMM, allocator limits and
+#              committed cache view construction and binding.

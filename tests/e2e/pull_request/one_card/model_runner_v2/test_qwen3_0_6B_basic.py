@@ -21,6 +21,7 @@ import pytest
 from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
+from vllm_ascend.utils import vllm_version_is
 
 MODELS = ["Qwen/Qwen3-0.6B"]
 
@@ -130,3 +131,27 @@ def test_qwen3_dense_graph_mode(
             print(f"expected_output: {expected_output}")
 
     assert misses == 0
+
+
+@pytest.mark.skipif(not vllm_version_is("0.35.0"), reason="Ascend extensible cache adapter targets vLLM 0.35")
+@pytest.mark.parametrize("model", MODELS)
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_extensible_cache_graph_sleep(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Inspect the resolved config in the same process to catch silent fallback.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    prompts = ["The capital of France is", "def fibonacci(n):", "用一句话介绍长城。"]
+    params = SamplingParams(temperature=0, max_tokens=16)
+    with VllmRunner(
+        model,
+        block_size=128,
+        max_num_seqs=16,
+        enable_extensible_kv_cache=True,
+        enable_sleep_mode=True,
+        additional_config={"weight_nz_mode": 0},
+    ) as runner:
+        assert runner.model.llm_engine.vllm_config.cache_config.enable_extensible_kv_cache
+        before = runner.model.generate(prompts, params)
+        runner.model.sleep(level=1)
+        runner.model.wake_up()
+        after = runner.model.generate(prompts, params)
+        assert [out.outputs[0].token_ids for out in before] == [out.outputs[0].token_ids for out in after]

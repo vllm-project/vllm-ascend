@@ -387,6 +387,54 @@ class TestNPUWorkerV2(TestBase):
         worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
         return worker, mock_warmup_kernels, stack
 
+    def test_extensible_sizing_uses_full_batch_before_capture(self):
+        worker, warmup, stack = self._make_v2_warmup_worker(False, False)
+        self.addCleanup(stack.close)
+        worker.cache_config.enable_extensible_kv_cache = True
+        worker.vllm_config.kernel_config.enable_jit_warmup = False
+        worker.model_config.enforce_eager = False
+        worker.device = torch.device("npu:0")
+        worker.init_free_memory = 90
+        worker.requested_memory = 100
+        runner = worker.model_runner
+        runner.supports_v2_triton_warmup.return_value = True
+        runner.max_num_tokens = 8192
+        runner.req_states.req_id_to_index = requests = {"real": 1}
+        runner.req_states.remove_request.side_effect = requests.pop
+        cache = runner.extensible_kv_cache
+        cache.min_committed_blocks = 1
+        events = []
+        warmup.side_effect = lambda *args: events.append(runner.max_num_tokens)
+        cache.commit.side_effect = lambda count, shrink: events.append(("commit", count, shrink))
+        runner.block_tables.clear_input_block_tables.side_effect = lambda: events.append("clear")
+        cache.record_transient_peak.side_effect = lambda: events.append("peak")
+        runner.capture_model.side_effect = lambda: events.append("capture")
+        worker._warm_up_atb.side_effect = lambda: events.append("atb")
+
+        def size(*args):
+            requests["_v2_mixed_warmup_0"] = 2
+            events.append("size")
+
+        with (
+            patch.object(torch.accelerator, "reset_peak_memory_stats"),
+            patch.object(torch.npu, "empty_cache"),
+            patch.object(torch.npu, "mem_get_info", return_value=(1, 100)),
+            patch("vllm_ascend.worker.worker.freeze_gc_heap"),
+            patch("vllm.v1.worker.gpu.warmup.run_kv_cache_sizing_warmup", side_effect=size),
+            patch(
+                "vllm.v1.worker.gpu_worker.measure_kv_cache_blocks",
+                side_effect=lambda *a, **kw: events.append("measure") or 8,
+            ),
+            patch("vllm.v1.worker.gpu_worker._min_across_ranks", side_effect=lambda count: min(count, 7)),
+        ):
+            result = worker.compile_or_warm_up_model()
+        self.assertEqual(result.num_kv_blocks, 7)
+        self.assertEqual(requests, {"real": 1})
+        self.assertEqual(
+            events,
+            [8192, ("commit", 1, True), "clear", "size", "peak", ("commit", 1, True), "capture", "atb", "measure"],
+        )
+
     def test_compile_or_warm_up_model_skips_v2_warmup(self):
         """V2 Triton warmup must be skipped when either skip condition applies.
 

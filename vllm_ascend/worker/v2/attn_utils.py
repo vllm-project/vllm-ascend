@@ -1512,6 +1512,90 @@ if not vllm_version_is("0.35.0"):
             raise NotImplementedError("KV connectors requiring pool-relative spans need a unified Ascend KV cache.")
 
 
+def extensible_layer_unsupported_reason(backend: Any, layer_spec: KVCacheSpec) -> str | None:
+    if getattr(layer_spec, "store_on_host", False):
+        return "host-resident KV cache layers are unsupported"
+    if not _supports_kv_cache_runtime_views(backend, layer_spec):
+        return "the backend lacks runtime KV cache views"
+    if _uses_contiguous_cache_components(backend, layer_spec):
+        # The second component starts after the first component's full capacity,
+        # outside the mapped prefix until every block has been committed.
+        return "contiguous cache components cannot grow as a block prefix"
+    return None
+
+
+def extensible_layers_unsupported_reason(vllm_config: VllmConfig) -> str | None:
+    layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+    for name, spec in get_kv_cache_spec(vllm_config).items():
+        if reason := extensible_layer_unsupported_reason(layers[name].get_attn_backend(), spec):
+            return f"{name}: {reason}"
+    return None
+
+
+def can_use_extensible_unified_kv_cache(
+    kv_cache_config: KVCacheConfig, layout: KVCacheLayout, attn_groups: Sequence[AttentionGroup]
+) -> tuple[bool, str | None]:
+    if not (layout.is_layer_compact and layout.is_block_compact):
+        return False, "a layer-compact and block-compact layout is required"
+    for tensor in kv_cache_config.kv_cache_tensors:
+        if tensor.host_resident:
+            return False, "host-resident KV cache tensors are unsupported"
+        if tensor.layer_stride == 0:
+            return False, "zero layer stride (rotating or aliased layers) is unsupported"
+    for group in attn_groups:
+        for name in group.layer_names:
+            spec = _get_layer_kv_cache_spec(group.kv_cache_spec, name)
+            if reason := extensible_layer_unsupported_reason(group.backend, spec):
+                return False, f"{name}: {reason}"
+    return True, None
+
+
+def build_extensible_committed_views(
+    kv_cache,
+    kv_cache_config: KVCacheConfig,
+    layout: KVCacheLayout,
+    kernel_block_sizes: Sequence[int],
+    vllm_config: VllmConfig,
+) -> dict[str, Any]:
+    """Keep capture addresses and strides, exposing only each mapped prefix as storage."""
+    assert kv_cache_config.num_blocks == kv_cache.num_committed_blocks
+    _, shared, groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
+    placements = {
+        name: (tensor, tensor.offset + idx * tensor.layer_stride)
+        for tensor in kv_cache_config.kv_cache_tensors
+        for idx, name in enumerate(tensor.layers)
+    }
+    views: dict[str, Any] = {}
+    for group, _ in _runtime_cache_groups(groups, kernel_block_sizes):
+        for name in group.layer_names:
+            tensor, start = placements[name]
+            segment, offset = kv_cache._locate(start)
+            buf = kv_cache.buffer.segment_view(segment)
+            descriptor = replace(tensor, layers=[name], offset=offset, size=buf.nbytes)
+            views.update(
+                create_kv_cache_runtime_views(
+                    replace(kv_cache_config, kv_cache_tensors=[descriptor]),
+                    buf,
+                    [replace(group, layer_names=[name])],
+                    kernel_block_sizes,
+                    {},
+                    layout,
+                )
+            )
+    for name, target in shared.items():
+        views[name] = views[target]
+    return views
+
+
+def device_cache_tensors(caches: Mapping[str, Any], device: torch.device) -> list[torch.Tensor]:
+    return [
+        tensor
+        for cache in caches.values()
+        for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
+        if tensor is not None and tensor.device == device
+    ]
+
+
 def unified_allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     device: torch.device,
@@ -1520,6 +1604,7 @@ def unified_allocate_kv_cache(
     *,
     attn_groups: Sequence[AttentionGroup],
     shared_layers: Mapping[str, str],
+    allocate: Callable[[int], torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
@@ -1544,7 +1629,11 @@ def unified_allocate_kv_cache(
 
     # Preserve the existing 2 MiB base-address alignment for KV transfer.
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
-    buf = _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
+    buf = (
+        allocate(backing_size)
+        if allocate is not None
+        else _allocate_int8_cache_tensor(backing_size, KV_CACHE_BUFFER_ALIGNMENT, device)
+    )
     caches = create_kv_cache_runtime_views(
         kv_cache_config,
         buf,
@@ -1671,11 +1760,13 @@ def allocate_kv_cache_main(
     still consumes separate K/V (and backend-specific state) tensors, so keep
     the Ascend allocation/reshape contract behind the new entry point.
     """
-    if allocate is not None:
-        raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
-    if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
+    if allocate is not None:
+        eligible, reason = can_use_extensible_unified_kv_cache(kv_cache_config, layout, attn_groups)
+        if not eligible:
+            raise ValueError(f"Unsupported extensible KV cache: {reason}")
+    if allocate is not None or _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
         return unified_allocate_kv_cache(
             kv_cache_config,
             device,
@@ -1683,6 +1774,7 @@ def allocate_kv_cache_main(
             kernel_block_sizes,
             attn_groups=attn_groups,
             shared_layers=shared_layers,
+            allocate=allocate,
         )
 
     if get_kvpp_allocation_plan(kv_cache_config) is not None:

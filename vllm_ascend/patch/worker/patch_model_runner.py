@@ -12,6 +12,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm_ascend.worker.v2.attn_utils import device_cache_tensors
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -46,7 +47,12 @@ def initialize_kv_cache(
 ) -> None:
     self.extensible_kv_cache = None
     if extensible:
-        raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
+        self.extensible_kv_cache = upstream.ExtensibleKVCache(
+            kv_cache_config,
+            self.device,
+            self.cache_config.get_resolved_kv_cache_layout(),
+            export_handle_types=upstream.kv_cache_export_handle_types(self.vllm_config),
+        )
 
     # GPUWorker finalizes the PD interleave before KV cache initialization.
     self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
@@ -219,17 +225,12 @@ def initialize_kv_cache(
             kv_cache_allocation_context=kv_cache_allocation_context,
             block_tables=self.block_tables,
             attn_groups=attn_groups,
-            allocate=None,
+            allocate=self.extensible_kv_cache.allocate if extensible else None,
         )
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
         register_sparse_kv_caches(kv_caches_dict)
-    self.kv_caches = [
-        tensor
-        for cache in kv_caches_dict.values()
-        for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
-        if tensor is not None and tensor.device == self.device
-    ]
+    self.kv_caches = device_cache_tensors(kv_caches_dict, self.device)
     if not is_profiling:
         # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict
@@ -240,7 +241,7 @@ def initialize_kv_cache(
         self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
             self.compilation_config.static_forward_context
         )
-    if is_profiling:
+    if is_profiling or extensible:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
         if vllm_version_is("0.35.0"):

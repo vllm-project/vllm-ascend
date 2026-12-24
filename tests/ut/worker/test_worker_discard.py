@@ -453,3 +453,18 @@ def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
         call.synchronize_device(),
     ]
     calls.connector.restore_kv_caches.assert_not_called()
+
+
+def test_extensible_cache_sleep_and_partial_wake(monkeypatch, worker, calls):
+    monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
+    worker.model_runner.extensible_kv_cache = calls.cache
+    worker.sleep(level=1)
+    worker.wake_up(["weights"])
+    assert worker._kv_cache_suspended
+    calls.cache.recommit.assert_not_called()
+    worker.wake_up(["kv_cache"])
+    assert not worker._kv_cache_suspended
+    order = names(calls)
+    assert order.index("cache.release_physical") < order.index("backend.suspend")
+    assert order.index("backend.resume") < order.index("cache.recommit") < order.index("scale.restore_cache")
+    worker.model_runner._zero_null_block.assert_called_once()

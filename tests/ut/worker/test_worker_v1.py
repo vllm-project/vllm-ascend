@@ -617,6 +617,19 @@ class TestNPUWorker(TestBase):
             self.assertEqual(worker.init_snapshot, mock_snapshot)
             self.assertEqual(worker.requested_memory, 2000 * 0.5)
 
+            # Measured sizing treats utilization as a cap, even when free < total.
+            worker.cache_config.enable_extensible_kv_cache = True
+            worker.cache_config.gpu_memory_utilization = None
+            worker.cache_config.resolved_gpu_memory_utilization = 1.0
+            mock_current_platform.free_device_memory.return_value = 990
+            with (
+                patch("vllm_ascend.worker.worker.setup_ascend_local_comm_res"),
+                patch("vllm_ascend.worker.worker.set_random_seed"),
+            ):
+                worker._init_device()
+            self.assertEqual(worker.requested_memory, 2000)
+            self.assertEqual(worker.init_free_memory, 990)
+
     def test_init_device_selects_mm_encoder_runner_under_cuda_wrapper(self):
         from vllm_ascend.worker.worker import NPUWorker
 
