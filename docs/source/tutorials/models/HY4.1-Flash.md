@@ -638,6 +638,8 @@ The wrapper uses eight copies of the shared prompt in `prefix.jsonl` for warmup 
 
 ### 9.1 Proposed Configuration
 
+These reference settings apply to the 1M deployment in [Section 5](#5-online-service-deployment). They are not globally optimal. Use [Section 9.2](#92-tuning-guidelines) to tune them for your hardware and workload.
+
 | Configuration | Prefill | Decode |
 | --- | --- | --- |
 | TP / DP | 1 / 4 | 1 / 8 |
