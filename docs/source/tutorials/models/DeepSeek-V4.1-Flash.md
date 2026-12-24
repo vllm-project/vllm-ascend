@@ -1358,7 +1358,7 @@ vLLM Ascend revision.
       and allows graph execution for the DSpark draft model as well.
 
       For A3 W4A8 performance tests with direct PD or a Memcache pool, you can
-      use a fixed DSpark acceptance rate to reduce run-to-run variation.
+      use a fixed DSpark acceptance rate to reduce performance fluctuations.
       To do so, replace `--speculative-config` only on the Decode node as shown below.
 
       ```bash
