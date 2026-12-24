@@ -127,6 +127,10 @@ NPUs using the [Ascend device-occupancy troubleshooting procedure](https://www.h
 Coordinate with their owners before stopping them; an empty compute-process
 list alone does not establish that a container has released its devices.
 
+The `--shm-size` values below are examples. Adjust the limit to suit your
+workload and available host memory. Run `df -h /dev/shm` inside the container
+to check the available space.
+
 === "950DT products"
 
     Start the Docker container on each node.

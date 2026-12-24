@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B (Experimental)
+# Qwen4-35B-A3B
 
 ## 1 Introduction
 
@@ -12,7 +12,7 @@ Qwen4-35B-A3B is a multimodal Mixture-of-Experts (MoE) model in the Qwen4 series
 
 This tutorial covers preparation, deployment, verification, and evaluation on A2 series, A3 series, and 950DT products, including colocated, PD separation, and Memcache KV cache pooling deployment.
 
-`Qwen4-35B-A3B` was first supported in **vLLM Ascend v0.34.0rc1** as an initial 0-day experimental adaptation for evaluation and validation rather than a production support commitment, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for colocated (Section 5.1), PD separation (Section 5.2), and Memcache KV cache pooling (Section 5.3) deployments — using W4A8C8 checkpoints on A3 series and 950DT products and the updated `Qwen4-35B-A3B-w4a8-mtp` checkpoint on A2 series. See the image-and-checkpoint pairing notes in [Section 3.1](#31-model-weight) and [Section 4.1](#41-docker-image-installation) if reproducing the earlier 0-day images, and validate external DRAM hits and (when third-tier storage is enabled) SSD eviction and readback on your target runtime image.
+`Qwen4-35B-A3B` was first supported in **vLLM Ascend v0.34.0rc1**, and this document has been refreshed based on **vLLM Ascend v0.35.0rc1** for colocated (Section 5.1), PD separation (Section 5.2), and Memcache KV cache pooling (Section 5.3) deployments — using W4A8C8 checkpoints on A3 series and 950DT products and the updated `Qwen4-35B-A3B-w4a8` checkpoint on A2 series. See the image-and-checkpoint pairing notes in [Section 3.1](#31-model-weight) and [Section 4.1](#41-docker-image-installation) if reproducing the earlier 0-day images, and validate external DRAM hits and (when third-tier storage is enabled) SSD eviction and readback on your target runtime image.
 
 ## 2 Supported Features
 
@@ -24,16 +24,17 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 
 | Weight Version | Hardware Requirements | Download Links |
 | --- | --- | --- |
-| `Qwen4-35B-A3B-w4a8-mtp` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mtp) |
-| `Qwen4-35B-A3B-w4a8-mxfp-mtp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp) |
-| `Qwen4-35B-A3B-w4a8c8` (quantized version) | A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |
+| `Qwen4-35B-A3B-w4a8` (quantized, experimental; MTP unquantized) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) |
+| `Qwen4-35B-A3B-w4a8-mtp` (quantized version, experimental) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mtp) |
+| `Qwen4-35B-A3B-w4a8-mxfp-mtp` (quantized version, experimental) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp) |
+| `Qwen4-35B-A3B-w4a8c8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |
 | `Qwen4-35B-A3B-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp) |
 
-The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8-mtp` on A2 series with `VLLM_USE_MODELSCOPE=True`. If the checkpoint is pre-downloaded or accessed in an offline environment, replace the ModelScope ID in `vllm serve` with its local directory path. Both PD roles must load the same checkpoint.
+The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8` on A2 series with `VLLM_USE_MODELSCOPE=True`. If the checkpoint is pre-downloaded or accessed in an offline environment, replace the ModelScope ID in `vllm serve` with its local directory path. Both PD roles must load the same checkpoint.
 
 !!! note "Image and checkpoint pairing (0-day vs v0.35.0rc1)"
 
-    - **vLLM Ascend v0.35.0rc1 (`{{ vllm_ascend_version }}` / latest release or nightly images):** Use the W4A8C8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products) or the updated W4A8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8-mtp` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp` on 950DT products) listed in the table above.
+    - **vLLM Ascend v0.35.0rc1 (`{{ vllm_ascend_version }}` / latest release or nightly images):** Use the W4A8C8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products) or the updated W4A8 checkpoints (`Eco-Tech/Qwen4-35B-A3B-w4a8` on A2/A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp-mtp` on 950DT products; **experimental support**, as full performance validation data is not yet complete) listed in the table above.
     - **Initial 0-day images (`quay.io/ascend/vllm-ascend:qwen4-35b-a3b`, `qwen4-35b-a3b-a3`, `qwen4-35b-a3b-a5`):** Pair only with the earlier 0-day W4A8 checkpoints — [`Eco-Tech/Qwen4-35B-A3B-w4a8`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8) (A2 / A3 series) and [`Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp`](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp) (950DT products). Do not mix the initial 0-day images with the updated `*-mtp` or `w4a8c8*` checkpoints.
 
 ## 4 Installation {: #4-installation }
@@ -50,9 +51,9 @@ Select the container image for your target hardware (`{{ vllm_ascend_version }}`
 
     Run Docker on the host. `IMAGE` selects the vLLM Ascend image (replace `{{ vllm_ascend_version }}` with the `v0.35.0rc1` or `nightly-main` tag when copying raw Markdown); `NAME` is the container name used by `docker exec`. Use matching vLLM, vLLM Ascend, CANN, and TorchNPU versions across all participating hosts.
 
-    The refreshed W4A8C8 (`w4a8c8` / `w4a8c8-mxfp`) and updated W4A8 (`w4a8-mtp` / `w4a8-mxfp-mtp`) checkpoints target **vLLM Ascend v0.35.0rc1** (`{{ vllm_ascend_version }}` or `nightly-main` images). If you need to reproduce the initial 0-day adaptation with the legacy `Eco-Tech/Qwen4-35B-A3B-w4a8` or `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp` checkpoints instead, use the corresponding 0-day container image below:
+    The refreshed W4A8C8 (`w4a8c8` / `w4a8c8-mxfp`) and updated W4A8 (`w4a8` / `w4a8-mxfp-mtp`) checkpoints target **vLLM Ascend v0.35.0rc1** (`{{ vllm_ascend_version }}` or `nightly-main` images). If you need to reproduce the initial 0-day adaptation with the legacy `Eco-Tech/Qwen4-35B-A3B-w4a8` or `Eco-Tech/Qwen4-35B-A3B-w4a8-mxfp` checkpoints instead, use the corresponding 0-day container image below:
 
-    | Hardware | 0-day Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM-Ascend version |
+    | Hardware | 0-day Image Tag | Ascend HDK | CANN version | TorchNPU version | vLLM | vLLM Ascend version |
     | --- | --- | --- | --- | --- | --- | --- |
     | A2 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
     | A3 series | `quay.io/ascend/vllm-ascend:qwen4-35b-a3b-a3` | 26.2.RC1 | CANN 9.3.0 | 2.10.0.post7 | v0.34.0 (`65ada0c4`) | Based on v0.34.0rc1 |
@@ -119,7 +120,7 @@ Select the container image for your target hardware (`{{ vllm_ascend_version }}`
 
 The A2/A3 `/etc/hccn.conf` mount is optional if running only colocated deployment.
 
-Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM-Ascend can be imported:
+Ensure the CANN and ATB environments are initialized in the serving shell. If the image does not initialize them automatically, source the corresponding `set_env.sh` scripts from their installation directories. Then verify that vLLM and vLLM Ascend can be imported:
 
 ```bash
 python -c "import vllm, vllm_ascend; print('vllm and vllm-ascend are ready')"
@@ -172,7 +173,7 @@ Before starting:
     export OPENBLAS_NUM_THREADS=1
     export TASK_QUEUE_ENABLE=1
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 0.0.0.0 \
         --port 8000 \
         --served-model-name qwen4-35B \
@@ -202,7 +203,7 @@ Before starting:
 
 === "A3 series"
 
-    This W4A8C8 colocated deployment uses one A3 physical card (two visible dies `0,1`) with TP2 × PP1 × DP1 and expert parallelism, a maximum context length of 1048576 tokens, up to 8 active sequences (smoke-tested up to 64), and 8192 batched tokens. Set `local_ip` to the serving host IP and `nic_name` to its network interface.
+    This W4A8C8 colocated deployment uses one A3 physical card (two visible dies `0,1`) with TP2 × PP1 × DP1 and expert parallelism, a maximum context length of 1048576 tokens, up to 8 active sequences (smoke-tested up to 64), and 4096 batched tokens. Set `local_ip` to the serving host IP and `nic_name` to its network interface.
 
     **Validated scope note:** This profile binds the HTTP endpoint to `127.0.0.1:18440` and sets `--limit-mm-per-prompt '{"image":{"count":1,"width":448,"height":448},"video":0}'` (validated for text and single `448×448` image inputs per prompt with video input disabled).
 
@@ -248,23 +249,23 @@ Before starting:
         --data-parallel-rpc-port 19850 \
         --master-addr "${local_ip}" \
         --master-port 29950 \
-        --block-size 1024 \
+        --block-size 2048 \
         --max-model-len 1048576 \
         --max-num-seqs 8 \
-        --max-num-batched-tokens 8192 \
+        --max-num-batched-tokens 4096 \
         --gpu-memory-utilization 0.9 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64]}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}'
     ```
 
     **Key parameters:**
 
-    - TP2 × PP1 × DP1 uses two dies (`0,1`) with `--block-size 1024`, Model Runner V2, chunked prefill, prefix caching, Engram CPU offload (`dp_shared_memory=false`), shared expert DP, and shared expert multistream overlap (`enable_fused_mc2=0`).
-    - Uses `FULL_DECODE_ONLY` with `decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32,64]` and three-token MTP; static kernels and super kernels are disabled.
+    - TP2 × PP1 × DP1 uses two dies (`0,1`) with `--block-size 2048`, Model Runner V2, chunked prefill, prefix caching, Engram CPU offload (`dp_shared_memory=false`), shared expert DP, and shared expert multistream overlap (`enable_fused_mc2=0`).
+    - Uses `FULL_DECODE_ONLY` with three-token MTP; static kernels and super kernels are disabled.
 
 === "950DT products"
 
@@ -301,7 +302,7 @@ Before starting:
         --max-model-len 131072 \
         --max-num-seqs 8 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.85 \
         --engram-config '{"cpu_offload":true}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --enable-prefix-caching \
@@ -328,6 +329,12 @@ The response should list the configured model name. After startup, use [Section 
 
 Prepare the runtime from Section 4 and follow the [Mooncake installation guide](../features/pd_disaggregation_mooncake_single_node.md). Start Prefill and Decode in separate terminals. Once all endpoints are ready, start the proxy or MindIE Coordinator for the selected configuration.
 
+!!! tip "Set a 1M-token context limit on A3 series and 950DT products"
+
+    For long requests, replace `--max-model-len 135168` (A3) or `--max-model-len 143360` (950DT) with `--max-model-len 1000000` in both the Prefill and Decode commands. The same change applies to the [KV cache pool examples](#53-pd-separation-with-kv-cache-pool).
+
+    The limit includes the prompt and generated tokens. For example, to generate up to 1,024 tokens, keep the formatted prompt within 998,976 tokens. Check that both roles have enough KV cache for the target length before increasing concurrency.
+
 === "A2 series"
 
     | Parameter | Prefill | Decode |
@@ -338,9 +345,9 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | DP RPC port | 19511 | 19513 |
     | Master port | 29610 | 29630 |
     | Mooncake role / KV port | `kv_producer` / 33610 | `kv_consumer` / 33630 |
-    | Maximum context / sequences / batched tokens | 1048576 / 64 / 8192 | 1048576 / 32 / 8192 |
+    | Maximum context / sequences / batched tokens | 135168 / 64 / 8192 | 135168 / 32 / 8192 |
 
-    Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8-mtp`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host memory for Engram CPU offload.
+    Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8`. Set `local_ip` to the serving host address and `nic_name` to its network interface in each command block. Provide sufficient host memory for Engram CPU offload.
 
     **Prefill:**
 
@@ -359,7 +366,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export HCCL_NPU_SOCKET_PORT_RANGE=63000-63099
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export HCCL_BUFFSIZE=512
     export HCCL_BUFFSIZE_EP=512
     export VLLM_USE_V2_MODEL_RUNNER=1
@@ -369,7 +375,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
         --port 18511 \
         --served-model-name Qwen4-35B-A3B \
@@ -379,7 +385,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
         --data-parallel-size 1 \
         --tensor-parallel-size 1 \
         --pipeline-parallel-size 2 \
@@ -388,14 +393,17 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --data-parallel-rpc-port 19511 \
         --master-addr "${local_ip}" \
         --master-port 29610 \
-        --max-model-len 1048576 \
+        --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
+        --enable-prefix-caching \
+        --async-scheduling \
+        --mamba-ssm-cache-dtype bfloat16 \
         --enforce-eager \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":true,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
@@ -416,17 +424,16 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
     export HCCL_NPU_SOCKET_PORT_RANGE=63100-63199
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export HCCL_BUFFSIZE=768
     export HCCL_BUFFSIZE_EP=768
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=BLHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
-    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
         --port 18513 \
         --served-model-name Qwen4-35B-A3B \
@@ -436,7 +443,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
         --data-parallel-size 2 \
         --tensor-parallel-size 1 \
         --pipeline-parallel-size 1 \
@@ -445,43 +451,43 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --data-parallel-rpc-port 19513 \
         --master-addr "${local_ip}" \
         --master-port 29630 \
-        --max-model-len 1048576 \
+        --max-model-len 135168 \
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
+        --no-enable-prefix-caching \
+        --async-scheduling \
+        --mamba-ssm-cache-dtype bfloat16 \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":true,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
-    **Proxy:**
+    **MindIE Coordinator:**
 
-    Run the following command from the vLLM-Ascend repository root after both model APIs are ready:
+    In a separate terminal, run `python -m coord --help`. If `coord` is missing, follow the [standalone Coordinator guide (Chinese)](https://github.com/Ascend/MindIE-Motor/blob/master/docs/zh/user_guide/deployment/standalone.md) to install `mindie-motor-coord`. Start the MindIE Coordinator after both model APIs are ready:
 
     ```bash
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
-    python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-        --host 127.0.0.1 \
-        --port 18510 \
-        --prefiller-hosts 127.0.0.1 \
-        --prefiller-ports 18511 \
-        --decoder-hosts 127.0.0.1 \
-        --decoder-ports 18513
+    python -m coord --host 127.0.0.1 --port 18510 \
+        --prefill 127.0.0.1:18511 \
+        --decode 127.0.0.1:18513 \
+        --dispatch-mode cpcd
     ```
 
     **Service Verification:**
 
-    Check that both APIs list `Qwen4-35B-A3B` before starting the proxy:
+    Check that both APIs list `Qwen4-35B-A3B` before starting the Coordinator:
 
     ```bash
     curl --fail "http://127.0.0.1:18511/v1/models"
     curl --fail "http://127.0.0.1:18513/v1/models"
     ```
 
-    Once the proxy is listening, verify the complete PD path:
+    Once the Coordinator is listening, verify the complete PD path:
 
     ```bash
     curl --fail "http://127.0.0.1:18510/v1/chat/completions" \
@@ -491,9 +497,9 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     **A2 series key parameters:**
 
-    - Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 1048576`, and `--max-num-batched-tokens 8192`.
+    - Prefill runs TP1 × PP2 × DP1 on devices `0,1` (`--max-num-seqs 64`), and Decode runs TP1 × PP1 × DP2 on devices `2,3` (`--max-num-seqs 32`), both with `--enable-expert-parallel`, `--max-model-len 135168`, and `--max-num-batched-tokens 8192`.
     - Prefill uses `--enforce-eager`; Decode uses `FULL_DECODE_ONLY`.
-    - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, shared expert multistream overlap (`multistream_overlap_shared_expert=true`), `enable_fused_mc2=0`, and `enable_static_kernel=true` (`enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`). Both roles set `--limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}'`.
+    - Both roles enable Model Runner V2, `VLLM_KV_CACHE_LAYOUT=BLHNC` (for per-head Mooncake transfer at TP1), `PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`, `--async-scheduling`, `--mamba-ssm-cache-dtype bfloat16`, Engram CPU offload (`dp_shared_memory=false` for Prefill and `true` for Decode), three-token MTP, `enable_flashcomm1`, `enable_cpu_binding`, `enable_shared_expert_dp`, `multistream_overlap_shared_expert`, and `fuse_norm_quant=false` (Decode also enables `recompute_scheduler_enable`, `enable_npugraph_ex`, and `enable_static_kernel=true` with `enable_super_kernel=false`), with separate HCCL socket ranges (`63000-63099` / `63100-63199`) and buffer sizes (`512` / `768`).
     - Mooncake connects Prefill (`kv_producer`, port `33610`) and Decode (`kv_consumer`, port `33630`) via `MooncakeConnectorV2`.
 
 === "A3 series"
@@ -509,7 +515,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | Master port | 29450 | 29460 |
     | Mooncake KV port | 33470 | 33480 |
     | `HCCL_BUFFSIZE` | 1024 | 1536 |
-    | Maximum context / sequences / batched tokens | 135168 / 64 / 8192 | 135168 / 64 / 8192 |
+    | Maximum context / sequences / batched tokens | 135168 / 64 / 4096 | 135168 / 64 / 4096 |
 
     **Key parameters (W4A8C8):**
 
@@ -571,15 +577,15 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --data-parallel-rpc-port 19345 \
         --master-addr "$local_ip" \
         --master-port 29450 \
+        --block-size 2048 \
         --max-model-len 135168 \
         --max-num-seqs 64 \
-        --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.95 \
+        --max-num-batched-tokens 4096 \
+        --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
-        --prefix-match-unit 128 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
         --enforce-eager \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
@@ -620,24 +626,25 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --data-parallel-rpc-port 19346 \
         --master-addr "$local_ip" \
         --master-port 29460 \
+        --block-size 2048 \
         --max-model-len 135168 \
         --max-num-seqs 64 \
-        --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.95 \
+        --max-num-batched-tokens 4096 \
+        --gpu-memory-utilization 0.9 \
         --no-enable-prefix-caching \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,4,8,9,12,16,24,32,48,64],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}}'
     ```
 
-    **Proxy:**
+    **MindIE Coordinator:**
 
-    Once both health checks return HTTP 200, start the proxy from the vLLM Ascend repository root.
+    In a separate terminal, run `python -m coord --help`. If `coord` is missing, follow the [standalone Coordinator guide (Chinese)](https://github.com/Ascend/MindIE-Motor/blob/master/docs/zh/user_guide/deployment/standalone.md) to install `mindie-motor-coord`. Once both health checks return HTTP 200, start the MindIE Coordinator:
 
     ```bash
     curl --fail --noproxy '*' http://127.0.0.1:18347/health
@@ -646,10 +653,10 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     ```bash
     export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
-    python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-        --host 127.0.0.1 --port 18510 \
-        --prefiller-hosts 127.0.0.1 --prefiller-ports 18347 \
-        --decoder-hosts 127.0.0.1 --decoder-ports 18348
+    python -m coord --host 127.0.0.1 --port 18510 \
+        --prefill 127.0.0.1:18347 \
+        --decode 127.0.0.1:18348 \
+        --dispatch-mode cpcd
     ```
 
     Verify the PD path in a separate terminal.
@@ -670,7 +677,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     | Parallelism | TP1 × DP1 | TP1 × DP1 |
     | API ports | 8111 | 8112 |
     | Maximum context / sequences / batched tokens | 143360 / 128 / 8192 | 143360 / 128 / 8192 |
-    | `--gpu-memory-utilization` | 0.90 | 0.85 |
+    | `--gpu-memory-utilization` | 0.85 | 0.85 |
 
     Both roles load `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp`. Use matching vLLM and vLLM Ascend builds with MXFP8 support. Both commands set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`. If single-device process isolation causes HIXL automatic discovery to fail with `No endpoint edges generated`, prepare the host’s [HIXL endpoint files](../../getting_started/installation.md#installation-multi-node-physical), mount `/etc/hixlep` as shown in Section 4.1, and add `"ascend_local_comm_res_path":"/etc/hixlep"` to `kv_connector_extra_config`.
 
@@ -736,7 +743,7 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
         --max-model-len 143360 \
         --max-num-seqs 128 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.85 \
         --engram-config '{"cpu_offload":true}' \
         --enforce-eager \
         --enable-prefix-caching \
@@ -890,7 +897,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.local_service.storage.enabled = true
     # Dedicated block/loop disk (60 GiB per pooled NPU); re-initialized when force_new_disk = true.
     ubsio.disk.path = <LOOP_DEVICE>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = <WORKERS>
     ubsio.standalone.force_new_disk = true
     # Synchronous disk I/O for compatibility with default Docker seccomp profiles.
@@ -941,7 +948,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
         --port 18511 \
         --served-model-name Qwen4-35B-A3B \
@@ -951,7 +958,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
         --data-parallel-size 1 \
         --tensor-parallel-size 1 \
         --pipeline-parallel-size 2 \
@@ -960,15 +966,17 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --data-parallel-rpc-port 19511 \
         --master-addr "${local_ip}" \
         --master-port 29610 \
-        --max-model-len 1048576 \
+        --max-model-len 135168 \
         --max-num-seqs 64 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
+        --async-scheduling \
+        --mamba-ssm-cache-dtype bfloat16 \
         --enforce-eager \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":false}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_static_kernel":false,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33610,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_35b_pool_p","use_layerwise":true}}]}}'
     ```
 
@@ -998,11 +1006,11 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=BLHNC
     export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
-    export VLLM_ENGINE_READY_TIMEOUT_S=2400
+    export VLLM_ENGINE_READY_TIMEOUT_S=4800
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export LD_LIBRARY_PATH="$(python -c 'import memcache_hybrid, memfabric_hybrid, mooncake, pathlib; print(":".join([str(pathlib.Path(next(iter(memcache_hybrid.__path__))) / "lib"), str(pathlib.Path(next(iter(memfabric_hybrid.__path__))) / "lib"), str(next(iter(mooncake.__path__)))]))'):${LD_LIBRARY_PATH:-}"
 
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
         --host 127.0.0.1 \
         --port 18513 \
         --served-model-name Qwen4-35B-A3B \
@@ -1012,7 +1020,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --enable-auto-tool-choice \
         --tool-call-parser qwen4 \
         --reasoning-parser qwen4 \
-        --limit-mm-per-prompt '{"image":{"count":35,"width":448,"height":448},"video":0}' \
         --data-parallel-size 2 \
         --tensor-parallel-size 1 \
         --pipeline-parallel-size 1 \
@@ -1021,15 +1028,17 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --data-parallel-rpc-port 19513 \
         --master-addr "${local_ip}" \
         --master-port 29630 \
-        --max-model-len 1048576 \
+        --max-model-len 135168 \
         --max-num-seqs 32 \
         --max-num-batched-tokens 8192 \
         --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
+        --async-scheduling \
+        --mamba-ssm-cache-dtype bfloat16 \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-        --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --additional-config '{"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}' \
+        --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33630,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_35b_pool_d","use_layerwise":false,"save_decode_cache":true,"prefill_pp_size":2}}]}}'
     ```
 
@@ -1038,9 +1047,9 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     - Uses RoCE (`HCCL_INTRA_ROCE_ENABLE=1`) and unsets `ASCEND_ENABLE_USE_FABRIC_MEM`, `ASCEND_GLOBAL_RESOURCE_CONFIG`, and `ASCEND_LOCAL_COMM_RES`.
     - Loads `memcache_hybrid` and `memfabric_hybrid` libraries via `LD_LIBRARY_PATH` and points `MMC_LOCAL_CONFIG_PATH` to `mmc-local.conf`.
     - Prefill enables layerwise pool access (`use_layerwise: true`, `lookup_rpc_port: "qwen4_35b_pool_p"`); Decode writes decode cache back to the pool (`use_layerwise: false`, `save_decode_cache: true`, `prefill_pp_size: 2`, `lookup_rpc_port: "qwen4_35b_pool_d"`), and **both Prefill and Decode enable `--enable-prefix-caching`**.
-    - Leaves `enable_static_kernel` set to `false` on both roles.
+    - Keeps `enable_static_kernel` set to `false` on Prefill and `true` on Decode (matching A3 pooling).
 
-    After both APIs are ready, start the A2 proxy (`18510`) and run the verification `curl` commands from [Section 5.2](#52-basic-pd-separation-deployment). This pooling deployment reuses the Section 5.2 A2 API, DP RPC, master, and proxy ports (`18511`/`18513`, `19511`/`19513`, `29610`/`29630`, `18510`), so stop the Section 5.2 A2 deployment before starting it.
+    After both APIs are ready, start the A2 MindIE Coordinator (`18510`) and run the verification `curl` commands from [Section 5.2](#52-basic-pd-separation-deployment). This pooling deployment reuses the Section 5.2 A2 API, DP RPC, master, and Coordinator ports (`18511`/`18513`, `19511`/`19513`, `29610`/`29630`, `18510`), so stop the Section 5.2 A2 deployment before starting it.
 
 === "A3 series"
 
@@ -1065,11 +1074,11 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_sdma
-    ock.mmc.local_service.dram.size = 50GB
+    ock.mmc.local_service.dram.size = 80GB
     ock.mmc.local_service.max.dram.size = 2048GB
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = 1
     ubsio.standalone.force_new_disk = true
     ```
@@ -1159,12 +1168,12 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --data-parallel-rpc-port 19345 \
         --master-addr "${local_ip}" \
         --master-port 29450 \
+        --block-size 2048 \
         --max-model-len 135168 \
         --max-num-seqs 64 \
-        --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.95 \
+        --max-num-batched-tokens 4096 \
+        --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --prefix-match-unit 128 \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
@@ -1172,7 +1181,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --enforce-eager \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_prefill_mc2":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_p","use_layerwise":true,"layerwise_num_shared_buffers":4,"layerwise_prefetch_layers":4,"layerwise_independent_layers":[0,1,2,3]}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":33470,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_p","use_layerwise":true}}]}}'
     ```
 
     !!! note
@@ -1233,17 +1242,17 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --data-parallel-rpc-port 19346 \
         --master-addr "${local_ip}" \
         --master-port 29460 \
+        --block-size 2048 \
         --max-model-len 135168 \
         --max-num-seqs 64 \
-        --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.95 \
+        --max-num-batched-tokens 4096 \
+        --gpu-memory-utilization 0.9 \
         --enable-prefix-caching \
-        --prefix-match-unit 128 \
         --async-scheduling \
         --enable-expert-parallel \
         --mamba-ssm-cache-dtype bfloat16 \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
-        --compilation-config '{"decode_cudagraph_capture_request_sizes":[1,2,4,8,9,12,16,24,32,48,64],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --additional-config '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}' \
         --speculative-config '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":false}' \
         --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":33480,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":2},"decode":{"dp_size":2,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_pool_d","use_layerwise":false}}]}}'
@@ -1280,47 +1289,44 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         -d '{"model":"Qwen4-35B-A3B-C8","messages":[{"role":"user","content":"Reply with OK"}],"temperature":0,"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
     ```
 
-    After basic completion succeeds, perform the two-tier external DRAM hit check (and, when `storage.enabled = true`, the experimental third-tier SSD eviction/readback check) at the end of Section 5.3.
+    After basic completion succeeds, perform the two-tier external DRAM hit check (and, when `storage.enabled = true`, the third-tier SSD eviction/readback check) at the end of Section 5.3.
 
 === "950DT products"
 
-    On 950DT products (`Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp`, served as `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8`), the KV cache pool runs over `device_urma` with embedded `LocalService` (`mmc-local.conf`) and a standalone `MetaService` (`mmc-meta.conf`). Both `MooncakeConnectorV2` (Prefill and Decode) and Prefill's `AscendStoreConnector` enable layerwise transfer (`use_layerwise: true`), routed by `load_balance_proxy_layerwise_server_example.py` on port `8110` (as an alternative to the Section 5.2 MindIE Coordinator on port `8110`; run only one deployment mode on `8110` at a time).
+    On 950DT products (`Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp`, served as `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8`), the KV cache pool runs over `device_urma` with embedded `LocalService` (`mmc-local.conf`) and a standalone `MetaService` (`mmc-meta.conf`). `MooncakeConnectorV2` handles standard non-layerwise P→D transfer, while Prefill's `AscendStoreConnector` enables layerwise pool access (`use_layerwise: true`) and Decode's `AscendStoreConnector` uses `use_layerwise: false`. Requests are routed through the [Section 5.2](#52-basic-pd-separation-deployment) MindIE Coordinator on port `8110` (stop the Section 5.2 deployment before starting Section 5.3 on the same ports).
 
-    The configuration below enables **three-tier pooling (`HBM + DRAM + SSD`)** by default via UBS IO (make sure the container maps `--device "$SSD_DEVICE_PATH:$SSD_DEVICE_PATH"`). For a two-tier DRAM-only run (`HBM + DRAM`), omit `--device` in `docker run`, comment out `ock.mmc.evict_threshold_*` in `mmc-meta.conf`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-local.conf`, and omit the `ubsio.*` lines.
+    The configuration below enables **three-tier pooling (`HBM + DRAM + SSD`)** by default via UBS IO (make sure the container maps `--device "$SSD_DEVICE_PATH:$SSD_DEVICE_PATH"`). For a two-tier DRAM-only run (`HBM + DRAM`), omit `--device` in `docker run`, set `ock.mmc.local_service.storage.enabled = false` in `mmc-local.conf`, and omit the `ubsio.*` lines.
 
     **`mmc-meta.conf`:**
 
     ```ini
-    ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5017
-    ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6017
-    ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:8017
-    ock.mmc.log_level = info
-    ock.mmc.evict_threshold_high = 70
-    ock.mmc.evict_threshold_low = 60
+    ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5000
+    ock.mmc.meta_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6000
+    ock.mmc.meta_service.metrics_url = http://<LOCAL_SERVICE_IP>:18000
+    ock.mmc.log_level = error
     ```
 
     **`mmc-local.conf` (three-tier `HBM + DRAM + SSD`):**
 
     ```ini
-    ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5017
-    ock.mmc.local_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6017
+    ock.mmc.meta_service_url = tcp://<LOCAL_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<LOCAL_SERVICE_IP>:6000
     ock.mmc.log_level = info
+
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 50GB
-    ock.mmc.local_service.max.dram.size = 2048GB
+    ock.mmc.local_service.dram.size = 80GB
+    ock.mmc.local_service.max.dram.size = 256GB
+
     ock.mmc.local_service.storage.enabled = true
     ubsio.disk.path = <SSD_DEVICE_PATH>
-    ubsio.mem.size_in_gb = 10
+    ubsio.mem.size_in_gb = 50
     ubsio.standalone.device_count = 2
-    ubsio.standalone.force_new_disk = true
-    ubsio.wcache.evict_water_level = 0
-    ubsio.wcache.disk_evict_water_level = 90
     ```
 
-    !!! warning "Dedicated SSD / block device and `force_new_disk`"
+    !!! warning "Dedicated SSD / block device"
 
-        Point `<SSD_DEVICE_PATH>` only to a dedicated blank SSD or loop block device. `ubsio.standalone.force_new_disk = true` re-initializes (wipes) the target device on startup; use `true` only when creating a fresh pool on an empty device (`device_count` matches the host's DRAM-providing `LocalService` workers, `2` for 1P1D TP1×DP1), and preserve existing storage initialization policy on subsequent restarts so cached data is not wiped.
+        Point `<SSD_DEVICE_PATH>` only to a dedicated blank SSD or loop block device (for example `/dev/loop0`). Set `ubsio.standalone.device_count` to match the host's DRAM-providing `LocalService` workers (`2` for 1P1D TP1×DP1).
 
     **Start MetaService (new pool only):**
 
@@ -1331,7 +1337,7 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     python -u -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
-    Confirm ports `5017`, `6017`, and `8017` are listening (`ss -lnt | grep -E ':(5017|6017|8017) '`) before starting Prefill and Decode; once Prefill and Decode finish initializing, confirm both DRAM and SSD capacities (`> 0`) are registered via `curl -fsS --noproxy '*' "http://<LOCAL_SERVICE_IP>:8017/metrics" | grep '^memcache_total_capacity_bytes'`.
+    Confirm ports `5000`, `6000`, and `18000` are listening (`ss -lnt | grep -E ':(5000|6000|18000) '`) before starting Prefill and Decode; once Prefill and Decode finish initializing, confirm both DRAM and SSD capacities (`> 0`) are registered via `curl -fsS --noproxy '*' "http://<LOCAL_SERVICE_IP>:18000/metrics" | grep '^memcache_total_capacity_bytes'`.
 
     **Prefill (950DT W4A8C8, device `2`, TP1 × PP1 × DP1):**
 
@@ -1340,14 +1346,11 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     nic_name="<SERVICE_NETWORK_INTERFACE>"
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
-    export ACL_OP_INIT_MODE=1
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export VLLM_KV_CACHE_LAYOUT=BLHNC
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
@@ -1355,8 +1358,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export GLOO_SOCKET_IFNAME="${nic_name}"
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
-    export no_proxy="localhost,127.0.0.1,${local_ip}"
-    export NO_PROXY="${no_proxy}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export OMP_NUM_THREADS=1
@@ -1384,12 +1385,12 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --max-model-len 143360 \
         --max-num-seqs 128 \
         --max-num-batched-tokens 8192 \
-        --gpu-memory-utilization 0.9 \
+        --gpu-memory-utilization 0.85 \
         --engram-config '{"cpu_offload":true}' \
         --enforce-eager \
         --enable-prefix-caching \
         --speculative-config '{"method":"mtp","num_speculative_tokens":2}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":32000,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_a5_pool_p","use_layerwise":true}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_port":31200,"kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":31200,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_a5_pool_p","use_layerwise":true}}]}}'
     ```
 
     **Decode (950DT W4A8C8, device `3`, TP1 × PP1 × DP1):**
@@ -1399,14 +1400,11 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     nic_name="<SERVICE_NETWORK_INTERFACE>"
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
-    unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
 
     export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
-    export ACL_OP_INIT_MODE=1
-    export ASCEND_ENABLE_USE_FABRIC_MEM=1
     export VLLM_KV_CACHE_LAYOUT=BLHNC
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export VLLM_HOST_IP="${local_ip}"
@@ -1414,8 +1412,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     export GLOO_SOCKET_IFNAME="${nic_name}"
     export TP_SOCKET_IFNAME="${nic_name}"
     export HCCL_SOCKET_IFNAME="${nic_name}"
-    export no_proxy="localhost,127.0.0.1,${local_ip}"
-    export NO_PROXY="${no_proxy}"
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
     export OMP_NUM_THREADS=1
@@ -1449,28 +1445,24 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
         --enable-prefix-caching \
         --speculative-config '{"method":"mtp","num_speculative_tokens":2}' \
-        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":32100,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1},"use_layerwise":true}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_a5_pool_d","use_layerwise":false}}]}}'
+        --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_port":31300,"kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":31300,"kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1}}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"qwen4_a5_pool_d","use_layerwise":false}}]}}'
     ```
 
-    **Layerwise Proxy (port `8110`):**
+    **MindIE Coordinator (port `8110`):**
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
-    python examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
-        --host "${local_ip}" \
-        --port 8110 \
-        --workers 1 \
-        --prefiller-hosts "${local_ip}" \
-        --prefiller-ports 8111 \
-        --decoder-hosts "${local_ip}" \
-        --decoder-ports 8112
+    python -m coord --host "${local_ip}" --port 8110 \
+        --prefill "${local_ip}:8111" \
+        --decode "${local_ip}:8112" \
+        --dispatch-mode cpcd
     ```
 
     **950DT service verification:**
 
-    Query `/health` and `/v1/models` on Prefill (`8111`) and Decode (`8112`) directly, check `/healthcheck` on the layerwise proxy (`8110`), and then send `/v1/chat/completions` through `8110`:
+    Query `/health` and `/v1/models` on Prefill (`8111`) and Decode (`8112`) directly, then send `/v1/chat/completions` through MindIE Coordinator (`8110`):
 
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
@@ -1478,7 +1470,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
         curl -fsS --noproxy '*' "http://${local_ip}:${port}/health" || exit 1
         curl -fsS --noproxy '*' "http://${local_ip}:${port}/v1/models" || exit 1
     done
-    curl -fsS --noproxy '*' "http://${local_ip}:8110/healthcheck" || exit 1
     curl -fsS --noproxy '*' "http://${local_ip}:8110/v1/chat/completions" \
         -H "Content-Type: application/json" \
         -d '{"model":"Qwen4-35B-A3B-W4A8C8-PLE-MXFP8","messages":[{"role":"user","content":"Reply with OK"}],"temperature":0,"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}'
@@ -1486,9 +1477,9 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 **Verify three-tier KV cache pool reuse (`HBM + DRAM + SSD`):**
 
-1. **Service & P-to-D generation:** Check `/health` and `/v1/models` on the Prefill and Decode ports directly, confirm registered capacity in `MetaService` metrics (`memcache_total_capacity_bytes` > 0 for DRAM and, when enabled, SSD), verify the pooling proxy (`18510` on A2/A3, `8110` on 950DT; `/healthcheck` on the layerwise proxy), and send `/v1/chat/completions` through the proxy. If a benchmark client probes `/v1/models` before sending traffic, point its model-list check at the Prefill/Decode backend port while keeping inference requests on the proxy.
+1. **Service & P-to-D generation:** Check `/health` and `/v1/models` on the Prefill and Decode ports directly, confirm registered capacity in `MetaService` metrics (`memcache_total_capacity_bytes` > 0 for DRAM and, when enabled, SSD), verify the pooling proxy (`18510` on A2/A3, `8110` MindIE Coordinator on 950DT; `/healthcheck` on the A3 layerwise proxy), and send `/v1/chat/completions` through the proxy. If a benchmark client probes `/v1/models` before sending traffic, point its model-list check at the Prefill/Decode backend port while keeping inference requests on the proxy.
 2. **Two-tier external DRAM reuse (`HBM + DRAM`):** Warm multiple distinct long prefixes so they are written into Memcache. To isolate external pool hits from local HBM cache hits on a dedicated test service, either exceed local HBM retention or reset only local prefix cache after in-flight requests drain (for builds supporting `/reset_prefix_cache?reset_running_requests=false&reset_external=false`), then re-send those prefixes with distinct suffixes. Measure Prefill-side Prometheus counter deltas (`Δvllm:external_prefix_cache_hits_total / Δvllm:prompt_tokens_total`, tracked separately from local `vllm:prefix_cache_hits_total`; exclude Decode's external token counters, which include P→D KV transfer).
-3. **Three-tier SSD eviction and readback experiment (`storage.enabled = true`, experimental `🟡`):** Third-tier DRAM→SSD eviction/readback remains experimental (with known DRAM→SSD readback limitations under active platform validation, particularly on A2). When experimenting with third-tier UBS IO storage on a dedicated block/loop device:
+3. **Three-tier SSD eviction and readback (`storage.enabled = true`):** When enabling third-tier UBS IO storage on a dedicated block/loop device (validate DRAM→SSD readback on your target runtime image, particularly on A2):
    - Prime one distinct long prefix `P0` into the pool, then send enough other distinct long prefixes (`P1..Pk`) on an isolated host so total KV volume exceeds both HBM and the Memcache DRAM high watermark (`evict_threshold_high`), evicting `P0` to the dedicated SSD / loop device.
    - Re-send `P0` with a new suffix while `MetaService`, standalone provider (on A3), and P/D remain running, and verify **all three** signals in the same measurement window: Prefill external cache hit increment (`vllm:external_prefix_cache_hits_total`), Memcache restore byte/count increments (`memcache_rewarm_bytes_total`, checking `memcache_rewarm_failed_total` == 0), and dedicated block/loop device read sector/byte increments, alongside HTTP 200 completion. HTTP 200 output, SSD write volume, or external hit rate alone cannot prove third-tier SSD readback.
 
@@ -1496,25 +1487,25 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
 - Keep `PYTHONHASHSEED=0` identical across Prefill and Decode workers. Use distinct `lookup_rpc_port` IPC identifiers on Prefill and Decode (`qwen4_35b_pool_p` / `qwen4_35b_pool_d` on A2; `qwen4_pool_p` / `qwen4_pool_d` on A3; `qwen4_a5_pool_p` / `qwen4_a5_pool_d` on 950DT), and add an instance suffix when running multiple instances on the same host.
 - **Enable `--enable-prefix-caching` on both Prefill and Decode (Mamba / hybrid compatibility on vLLM Ascend v0.35.0rc1+):** On `Qwen4-35B-A3B` pooling deployments, **both Prefill and Decode nodes must pass `--enable-prefix-caching`** (do not pass `--no-enable-prefix-caching` on Decode). `vllm_ascend` derives `mamba_cache_mode="align"` from `--enable-prefix-caching` (`vllm_ascend.utils.get_mamba_cache_mode`), and `AscendStore` requires `"align"` mode when validating Mamba/GDN hybrid cache groups (`pool_scheduler.py`). Check the resolved `CacheConfig` log at startup, and verify startup, initial pool write, repeat external hit, and P→D generation on your target image.
-- **Layerwise shared-buffer reuse applicability (`cache_planner.py`):** Parameters such as `layerwise_num_shared_buffers` and `layerwise_independent_layers` take effect only when `hf_text_config.model_type` matches an entry in `CACHE_REUSE_POLICIES` (`vllm_ascend/.../layerwise/cache_planner.py`, which currently registers `qwen4_exp` and `qwen4_exp_text`). Checkpoints whose `text_config.model_type` is `qwen4_moe_text` return an empty shared-buffer reuse layout unless registered (while `layerwise_prefetch_layers` is processed separately by the layerwise pool worker); verify `hf_text_config.model_type` and buffer-reuse initialization logs before relying on shared-buffer parameters.
-- **Sub-connector layerwise configuration (A3 series & 950DT products with Layerwise Proxy):**
+- **Sub-connector layerwise configuration:**
 
-    | Sub-connector | Prefill (`kv_producer`) | Decode (`kv_consumer`) |
-    | --- | --- | --- |
-    | `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
-    | `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
+    | Platform / Proxy | Sub-connector | Prefill (`kv_producer`) | Decode (`kv_consumer`) |
+    | --- | --- | --- | --- |
+    | A3 series (Layerwise Proxy) | `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
+    | 950DT products (MindIE Coordinator) | `MooncakeConnectorV2` (P→D transfer) | standard (no `use_layerwise`) | standard (no `use_layerwise`) |
+    | A3 series & 950DT products | `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
 
 ## 6 Functional Verification {: #6-functional-verification }
 
-The examples below use the colocated service (`http://localhost:8000`, `qwen4-35B`). For PD separation in [Section 5.2](#52-basic-pd-separation-deployment) or KV cache pooling in [Section 5.3](#53-pd-separation-with-kv-cache-pool), replace the endpoint and `model` value with the matching row below. Section 5.2 and Section 5.3 reuse default proxy and backend ports (`18510` and `18511`/`18513` on A2, `18510` and `18347`/`18348` on A3, `8110` and `8111`/`8112` on 950DT) as mutually exclusive deployment modes — stop one mode before starting the other on the same host. On A3 and 950DT Section 5.3 deployments, `load_balance_proxy_layerwise_server_example.py` exposes `/healthcheck` and generation routes rather than `/v1/models`; query `/health` and `/v1/models` on the Prefill and Decode ports directly first, and follow the two-tier external hit verification (plus the optional experimental third-tier SSD check when enabled) in [Section 5.3](#53-pd-separation-with-kv-cache-pool).
+The examples below use the colocated service (`http://localhost:8000`, `qwen4-35B`). For PD separation in [Section 5.2](#52-basic-pd-separation-deployment) or KV cache pooling in [Section 5.3](#53-pd-separation-with-kv-cache-pool), replace the endpoint and `model` value with the matching row below. Section 5.2 and Section 5.3 reuse default proxy and backend ports (`18510` and `18511`/`18513` on A2, `18510` and `18347`/`18348` on A3, `8110` and `8111`/`8112` on 950DT) as mutually exclusive deployment modes — stop one mode before starting the other on the same host. On A3 Section 5.3 deployments, `load_balance_proxy_layerwise_server_example.py` exposes `/healthcheck` and generation routes rather than `/v1/models`; query `/health` and `/v1/models` on the Prefill and Decode ports directly first, and follow the two-tier external hit verification (plus the optional third-tier SSD check when enabled) in [Section 5.3](#53-pd-separation-with-kv-cache-pool).
 
 | Deployment | API address | Model name |
 | --- | --- | --- |
-| A2 series basic PD / pooling PD proxy (Sections 5.2 & 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B` |
-| A3 series W4A8C8 PD proxy (Section 5.2) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
+| A2 series basic PD / pooling MindIE Coordinator (Sections 5.2 & 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B` |
+| A3 series W4A8C8 MindIE Coordinator (Section 5.2) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
 | A3 series W4A8C8 pooling layerwise proxy (Section 5.3) | `http://127.0.0.1:18510` | `Qwen4-35B-A3B-C8` |
 | 950DT products W4A8C8 MindIE Coordinator (Section 5.2) | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |
-| 950DT products W4A8C8 pooling layerwise proxy (Section 5.3) | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |
+| 950DT products W4A8C8 pooling MindIE Coordinator (Section 5.3) | `http://<LOCAL_SERVICE_IP>:8110` | `Qwen4-35B-A3B-W4A8C8-PLE-MXFP8` |
 
 **Chat Completions API:**
 
@@ -1605,7 +1596,7 @@ vllm bench serve \
     --ignore-eos
 ```
 
-Confirm that all requests succeed, then record throughput, TTFT, and TPOT from the benchmark summary. Note that `--dataset-name random` (`1024` input / `128` output, `100` requests, concurrency `8`) only measures uncached baseline throughput; to evaluate two-tier KV cache pool hit rates (or experiment with third-tier SSD eviction/readback when `storage.enabled = true`, experimental `🟡`) for [Section 5.3](#53-pd-separation-with-kv-cache-pool), run a shared-prefix workload (for example long shared prefixes with distinct suffixes) and record the Prefill external hit and Memcache restore counters described in Section 5.3. Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
+Confirm that all requests succeed, then record throughput, TTFT, and TPOT from the benchmark summary. Note that `--dataset-name random` (`1024` input / `128` output, `100` requests, concurrency `8`) only measures uncached baseline throughput; to evaluate two-tier KV cache pool hit rates (or third-tier SSD eviction/readback when `storage.enabled = true`) for [Section 5.3](#53-pd-separation-with-kv-cache-pool), run a shared-prefix workload (for example long shared prefixes with distinct suffixes) and record the Prefill external hit and Memcache restore counters described in Section 5.3. Refer to [vLLM benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more details.
 
 ## 9 Performance Tuning
 
@@ -1618,12 +1609,12 @@ The W4A8C8 PD and pooling examples set `--max-model-len` to 135168 on A3 series 
 | Hardware | Deployment / role | Devices | TP × PP × DP | Max model length | Max sequences | Batch tokens |
 | --- | --- | --- | --- | --- | --- | --- |
 | A2 series | Colocated (W4A8-MTP) | 0–1 | 2 × 1 × 1 | 1048576 | 32 | 4096 |
-| A3 series | Colocated (W4A8C8) | 0–1 | 2 × 1 × 1 | 1048576 | 8 | 8192 |
+| A3 series | Colocated (W4A8C8) | 0–1 | 2 × 1 × 1 | 1048576 | 8 | 4096 |
 | 950DT products | Colocated (W4A8C8-MXFP) | 2 | 1 × 1 × 1 | 131072 | 8 | 8192 |
-| A2 series | Prefill (W4A8-MTP basic PD & pooling) | 0–1 | 1 × 2 × 1 | 1048576 | 64 | 8192 |
-| A2 series | Decode (W4A8-MTP basic PD & pooling) | 2–3 | 1 × 1 × 2 | 1048576 | 32 | 8192 |
-| A3 series | Prefill (W4A8C8 basic PD & pooling) | 0–1 | 1 × 2 × 1 | 135168 | 64 | 8192 |
-| A3 series | Decode (W4A8C8 basic PD & pooling) | 2–3 | 1 × 1 × 2 | 135168 | 64 | 8192 |
+| A2 series | Prefill (W4A8-MTP basic PD & pooling) | 0–1 | 1 × 2 × 1 | 135168 | 64 | 8192 |
+| A2 series | Decode (W4A8-MTP basic PD & pooling) | 2–3 | 1 × 1 × 2 | 135168 | 32 | 8192 |
+| A3 series | Prefill (W4A8C8 basic PD & pooling) | 0–1 | 1 × 2 × 1 | 135168 | 64 | 4096 |
+| A3 series | Decode (W4A8C8 basic PD & pooling) | 2–3 | 1 × 1 × 2 | 135168 | 64 | 4096 |
 | 950DT products | Prefill (W4A8C8-MXFP basic PD & pooling) | 2 | 1 × 1 × 1 | 143360 | 128 | 8192 |
 | 950DT products | Decode (W4A8C8-MXFP basic PD & pooling) | 3 | 1 × 1 × 1 | 143360 | 128 | 8192 |
 

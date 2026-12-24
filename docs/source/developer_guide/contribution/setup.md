@@ -48,7 +48,10 @@ git -C ../vllm checkout --detach FETCH_HEAD
 VLLM_TARGET_DEVICE="empty" python3 -m pip install ../vllm
 
 # Install the development requirements of vLLM Ascend.
-python3 -m pip install -r requirements-dev.txt
+python3 -m pip install -r requirements-dev.txt \
+    --extra-index-url https://download.pytorch.org/whl/cpu/ \
+    --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+    --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
 ```
 
 On a non-Linux system, install the development requirements line by line instead, because some of them are Linux only:

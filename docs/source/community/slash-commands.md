@@ -6,7 +6,7 @@ vLLM Ascend supports slash commands in pull request and issue comments to trigge
 
 ### /ci e2e
 
-Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the test path. Requires one of the `ready-precise`, `ready-a5`, or `main2main` labels on the PR.
+Run specific E2E tests under `tests/e2e/pull_request/`. Tests are automatically routed to the appropriate NPU runner based on the test path. Requires one of the `ready-precise` or `main2main` labels on the PR.
 
 **Examples:**
 
@@ -44,15 +44,15 @@ Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Tes
 | `/ci nightly <test_cases> --aop_enabled` | Enable AOP hooks (bisect / classify) on failure |
 | `/ci nightly <test_cases> --log-path <path>` | Upload a test file or directory as a downloadable artifact |
 | `/ci nightly <test_cases> --profile` | Capture profiling traces during selected YAML-driven AISBench performance benchmarks |
-| `/ci nightly <test_cases> --vllm-ref <ref>` | Install the given vLLM commit / tag / branch instead of the image-baked vllm |
+| `/ci nightly <test_cases> --vllm-ref <ref>` | Install the given vLLM commit / tag / branch instead of the image-baked vLLM |
 
 Use `--branch <name>` to specify a target branch. Without `--branch`, all arguments are treated as test cases (separated by commas or spaces) and the branch defaults to `main`.
 
-Use `--vllm-ref <ref>` to override the upstream vLLM version. `<ref>` is a vllm commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/ci weekly` as well. Not specifying `--vllm-ref` keeps the vllm version baked into the nightly image, exactly as before.
+Use `--vllm-ref <ref>` to override the upstream vLLM version. `<ref>` is a vLLM commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/ci weekly` as well. Not specifying `--vllm-ref` keeps the vLLM version baked into the nightly image, exactly as before.
 
 > **Note**: vLLM derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.
 >
-> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vllm ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vllm to the version expected by each bisected commit.
+> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vLLM ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vLLM to the version expected by each bisected commit.
 
 Use `--aop_enabled` to enable the AOP (Aspect-Oriented Programming) pipeline, which
 automatically captures test results, classifies failures (env vs. code), and triggers
@@ -195,7 +195,7 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 /ci presmoke all --publish
 ```
 
-Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/ci presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
+Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/ci presmoke` dispatches nothing. The build is full-scale (Ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
 
 By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires write+ on top of the triage+ the command itself needs (a write member can already merge code, so publishing the image is not a higher risk).
 
@@ -203,7 +203,7 @@ To run nightly tests on top of the presmoke images, add the nightly-only `--pres
 
 ### /ci weekly
 
-Trigger specific weekly test cases. The syntax for test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options is the same as `/ci nightly`; see the [`/ci nightly`](#nightly) section for that syntax. `--log-path` and `--profile` are not supported by `/ci weekly`. The differences:
+Trigger specific weekly test cases. The syntax for test case names and the `--branch`, `--aop_enabled`, and `--vllm-ref` options is the same as `/ci nightly`; see the [`/ci nightly`](#ci-nightly) section for that syntax. `--log-path` and `--profile` are not supported by `/ci weekly`. The differences:
 
 | `/ci nightly` | `/ci weekly` |
 |---|---|
@@ -298,7 +298,7 @@ Unlike `/ci rerun`, which only retries jobs that already failed inside an existi
 `/ci run` starts a fresh suite run against the current head commit. The suite scope
 follows the labels the PR currently carries: without any of them only the lightweight
 tier (`pre-commit` + `unit-test`, plus advisory `codeql`, skipped when `ci-basic` is already green on this commit)
-runs; `ready-precise` adds the precise NPU E2E; `ready-a5` additionally dispatches the A5 suite;
+runs; `ready-precise` adds the precise NPU E2E;
 `main2main` dispatches the full dual-vLLM suite instead of the precise one. Each mode writes
 its own commit status, and the `ci-gate` bot aggregates them.
 
@@ -309,7 +309,7 @@ and in-flight runs on the head commit:
   pending), `/ci run` is a no-op.
 - If every suite authorized by the PR's **current** labels already **passed**, `/ci run`
   refuses — the commit is verified for that scope, so push a new commit if the code
-  changed, or ask for a wider label (`ready-precise` / `ready-a5` / `main2main`) and
+  changed, or ask for a wider label (`ready-precise` / `main2main`) and
   comment `/ci run` again.
 - If a suite authorized by the current labels **failed** and none is pending, `/ci run`
   refuses as well and points to `/ci rerun`, which retries only the failed jobs on that
@@ -377,10 +377,43 @@ Both actions also write the fixed branch back to the fork's `main2main_baseline`
 ref when the branch's vLLM level is at least the baseline's, so the next daily
 Main2Main run inherits the fixes instead of re-hitting the same conflicts.
 
-The same rebase runs automatically for conflicting `submitter-dev` `main2main`
-PRs: the project's external scheduler fires a `main2main-patrol`
+A two-hourly patrol maintains the newest open `submitter-dev` `main2main` PR:
+the project's external scheduler fires a `main2main-patrol`
 `repository_dispatch` event at the repository every two hours, and the patrol
-jobs of `pr_main2main_command.yml` (which also hosts this command) pick it up.
+job of `pr_main2main_command.yml` (which also hosts this command) inspects the
+PR and comments at most one slash command — it never runs rebase/fix itself.
+Older open PRs are left alone, and a busy PR (pending AI-review/CI statuses,
+active PR CI or main2main command runs, or a head pushed within 15 minutes)
+is skipped until the next round.
+
+Initial PRs are created with the `main2main` + `ai-review` labels and a
+`/review` comment. The patrol then applies this precedence (each command
+carries a hidden marker so the same head + action is not requested twice):
+
+```mermaid
+flowchart TD
+    A["main2main-patrol (every 2 hours)"] --> B["newest open main2main PR"]
+    B --> C{"busy? (pending status / active run / recent push)"}
+    C -- yes --> Z["do nothing"]
+    C -- no --> D{"open AI-review finding?"}
+    D -- yes --> E["comment /pr main2main --resolve-review"]
+    D -- no --> F{"mergeable_state = dirty?"}
+    F -- yes --> G["comment /pr main2main --rebase"]
+    F -- no --> H{"ci-e2e-main2main failed?"}
+    H -- yes --> I{"failed job classification"}
+    I -- "infra only" --> J["comment /ci rerun"]
+    I -- "content/code" --> K["comment /pr main2main --fix"]
+    I -- "rebase/csrc" --> G
+    I -- "unknown" --> Z
+    H -- no --> L{"AI review cleared and CI not started?"}
+    L -- yes --> M["comment /ci run"]
+    L -- no --> Z
+```
+
+`/pr main2main --resolve-review` pushes fixes and requests AI review
+validation but does not request CI; the patrol comments `/ci run` only after
+the review has no open findings. A successful `--rebase` or `--fix`
+write-back requests `/ci run` itself; `/ci rerun` only retries failed jobs.
 PR selection happens server-side, so the scheduler only supplies the event.
 
 The implementation lives in
@@ -563,10 +596,10 @@ use the general dispatcher flow:
 
 | Command | Required Label | PR comments | Issue comments |
 |---|---|---|---|
-| `/ci run` | `ready-precise` / `ready-a5` / `main2main` *(for NPU E2E)* | ✅ | ❌ |
+| `/ci run` | `ready-precise` / `main2main` *(for NPU E2E)* | ✅ | ❌ |
 | `/ci rerun` | — | ✅ | ❌ |
 | `/ci cancel` | — | ✅ | ❌ |
-| `/ci e2e` | `ready-precise` / `ready-a5` / `main2main` | ✅ | ❌ |
+| `/ci e2e` | `ready-precise` / `main2main` | ✅ | ❌ |
 | `/ci nightly` | — | ✅ | ❌ |
 | `/ci weekly` | — | ✅ | ❌ |
 | `/ci presmoke` | — | ✅ | ❌ |
@@ -592,7 +625,7 @@ use the general dispatcher flow:
 | `/ci run` | PR author, or users with triage+ permission on the repository |
 | `/ci rerun` | PR author, or users with triage+ permission on the repository |
 | `/ci cancel` | PR author, or users with triage+ permission on the repository |
-| `/ci e2e` | PR author, or users with triage+ permission (requires `ready-precise` / `ready-a5` / `main2main` label) |
+| `/ci e2e` | PR author, or users with triage+ permission (requires `ready-precise` / `main2main` label) |
 | `/ci nightly` | Users with triage+ permission on the repository only |
 | `/ci weekly` | Users with triage+ permission on the repository only |
 | `/ci presmoke` | Users with triage+ permission on the repository only |

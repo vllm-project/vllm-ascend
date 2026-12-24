@@ -28,8 +28,8 @@ The official release of MiniMax-M3.1-Flash is available on [Hugging Face](https:
 
 | Weight Version | Deployment | Model Path |
 | --- | --- | --- |
-| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation or six-host PD disaggregation (1P1D, Prefill spans two hosts, Decode spans four hosts) <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A8) |
-| MiniMax-M3.1-Flash-W4A4 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/vllm-ascend/MiniMax-M3.1-Flash-W4A4) |
+| MiniMax-M3.1-Flash-W4A8 | Atlas 800I A2, two-node PD colocation or six-host PD disaggregation (1P1D, Prefill spans two hosts, Decode spans four hosts) <br> Atlas 800I A3, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8) |
+| MiniMax-M3.1-Flash-W4A4 | 950DT products, single-node deployment or three-host PD disaggregation (1P1D, Decode spans two hosts) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a4-mxfp4) |
 
 Download the weight variant used by the serving commands to the same model directory on all participating nodes. It is recommended to place the model weight in a shared cache directory.
 
@@ -166,7 +166,7 @@ If you prefer not to use the Docker image, build both packages from source. Mini
 
 When the service spans multiple nodes, install the same vLLM and vLLM Ascend revisions in every container so that the distributed group uses identical code.
 
-When building from source, ensure that `cann_ops_transformer` is available in each container that uses MegaMoE (`enable_fused_mc2=2` or `3`). Without this package, the runtime falls back to `1` and the MiniMax-M3.1-Flash startup check fails.
+When building from source, ensure that `cann_ops_transformer` is available in each container that uses MegaMoE (`enable_fused_mc2=2` or `3`). Without this package, the runtime falls back to `1` and the MiniMax M3 startup check fails.
 
 On 950DT, the MXFP4 Indexer (`indexer_kv_dtype="mxfp4"`) requires `cann_ops_transformer.ops.msa_index_score` on both Prefill and Decode, even when MegaMoE is disabled. For Indexer decode context parallelism (`indexer_decode_cp=true`), `MsaIndexScore` must also support `return_choice=2`.
 
@@ -904,6 +904,22 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     bash proxy_server.sh
     ```
 
+    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+
+    ```bash
+    PREFILL1_IP="<P1_IP>"
+    DECODE1_IP="<D1_IP>"
+    DECODE2_IP="<D2_IP>"
+    DECODE3_IP="<D3_IP>"
+    DECODE4_IP="<D4_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 1999 \
+        --prefill "${PREFILL1_IP}:8000" \
+        --decode "${DECODE1_IP}:8000,8001;${DECODE2_IP}:8000,8001;${DECODE3_IP}:8000,8001;${DECODE4_IP}:8000,8001"
+    ```
+
     Send requests to port `1999` with model name `minimax-m3.1-flash`.
 
 === "A3 series (W4A8)"
@@ -1322,6 +1338,20 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
 
     ```bash
     bash proxy_server.sh
+    ```
+
+    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+
+    ```bash
+    PREFILL_IP="<PREFILL_NODE_IP>"
+    DECODE1_IP="<DECODE1_NODE_IP>"
+    DECODE2_IP="<DECODE2_NODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 19080 \
+        --prefill "${PREFILL_IP}:19100" \
+        --decode "${DECODE1_IP}:19200,19201,19202,19203;${DECODE2_IP}:19300,19301,19302,19303"
     ```
 
     Send requests to port `19080` with model name `minimax-m3.1-flash`.
@@ -2493,7 +2523,7 @@ On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 
                          └─ D2: ranks 2–3 (:31260, :31261)
     ```
 
-    The W4A8 example uses three Atlas 800I A3 hosts, each with 16 visible 64GB NPUs. The two Decode hosts share one global DP4 × TP8 × PP1 group. Use the model image and shared W4A8 checkpoint from Sections 3 and 4 on every host.
+    The W4A8 example uses three Atlas 800I A3 hosts, each with 16 visible 64 GB NPUs. The two Decode hosts share one global DP4 × TP8 × PP1 group. Use the model image and shared W4A8 checkpoint from Sections 3 and 4 on every host.
 
     | Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
     | --- | --- | --- | --- | --- |
@@ -2507,7 +2537,7 @@ On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 
 
 === "950DT products"
 
-    This text-only W4A4 profile uses three 950DT products hosts, each with eight 96GB NPUs (24 NPUs in total). One Prefill service uses DP1 × TP4 × PP2 on the first host. One distributed Decode service uses a global DP4 × TP4 × PP1 / EP16 group across the other two hosts: D1 serves ranks 0–1 and D2 serves ranks 2–3. Each Decode host exposes one HTTP API for its two local ranks; D2 also serves HTTP and must not use `--headless`.
+    This text-only W4A4 profile uses three 950DT products hosts, each with eight 96 GB NPUs (24 NPUs in total). One Prefill service uses DP1 × TP4 × PP2 on the first host. One distributed Decode service uses a global DP4 × TP4 × PP1 / EP16 group across the other two hosts: D1 serves ranks 0–1 and D2 serves ranks 2–3. Each Decode host exposes one HTTP API for its two local ranks; D2 also serves HTTP and must not use `--headless`.
 
     ```text
     Client → Proxy (:19080) → Prefill (DP1 × TP4 × PP2, :31050)
@@ -3204,6 +3234,20 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --workers 1
     ```
 
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    PREFILL_IP="<PREFILL_NODE_IP>"
+    DECODE1_IP="<FIRST_DECODE_NODE_IP>"
+    DECODE2_IP="<SECOND_DECODE_NODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 19080 \
+        --prefill "${PREFILL_IP}:31050" \
+        --decode "${DECODE1_IP}:31260,31261;${DECODE2_IP}:31260,31261"
+    ```
+
 === "950DT products"
 
     Run the following in `/workspace/m31-1m` on each respective host, from separate shells. Start all three roles within a few seconds of each other; both Decode hosts must join the global DP group before initialization can complete.
@@ -3242,6 +3286,20 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --decoder-hosts "$DECODE1_IP" "$DECODE2_IP" \
         --decoder-ports 31060 31060 \
         --max-retries 0 --workers 1
+    ```
+
+    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+
+    ```bash
+    PREFILL_IP="<PREFILL_NODE_IP>"
+    DECODE1_IP="<FIRST_DECODE_NODE_IP>"
+    DECODE2_IP="<SECOND_DECODE_NODE_IP>"
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
+
+    python3 -m coord \
+        --host 0.0.0.0 --port 19080 \
+        --prefill "${PREFILL_IP}:31050" \
+        --decode "${DECODE1_IP}:31060;${DECODE2_IP}:31060"
     ```
 
     The two Decode endpoints front four DP ranks in one distributed service. Register each host once, keeping the API enabled on D2. Send requests to the proxy on port `19080` with model name `minimax-m3.1-flash`.
@@ -3676,6 +3734,6 @@ Allow initialization to continue while the logs show progress. Start the selecte
 
 If logs stop progressing or the process exits, inspect the first error in every affected role log. Check that `MODEL_PATH` points to the matching weight variant mounted in Section 4, confirm the expected devices are visible with `npu-smi info`, and compare the actual startup command with the corresponding platform example. For PD communication failures, also recheck `LOCAL_IP`, `NIC_NAME`, and [inter-node connectivity](#32-verify-multi-node-communication). For memory errors, review the context budget and concurrency described in [Section 5](#5-online-service-deployment) and the [out-of-memory FAQ](../../faqs.md#12-how-to-handle-the-out-of-memory-issue).
 
-### 10.3 Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
+### 10.3 Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

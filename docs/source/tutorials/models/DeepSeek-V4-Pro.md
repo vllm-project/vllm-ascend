@@ -58,7 +58,7 @@ If you want to deploy a multi-node environment, you need to verify multi-node co
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select an image based on your machine type and start the Docker image on your node, refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image-selection).
+Select an image based on your machine type and start the Docker image on your node, refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image-selection).
 
 === "950DT products"
 
@@ -137,6 +137,8 @@ If you want to deploy a multi-node environment, you need to set up the environme
 ### 5.1 Multi-Node Online Deployment
 
 The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3 (128GB × 8) nodes or 4 Atlas 800I A2 (64GB × 8) nodes. The Ascend 950DT mixed-deployment example uses 2 nodes (96GB × 8) with the original Hugging Face weights. Run the following scripts on each node respectively.
+
+All three examples use internal DP load balancing. Send requests to Node0, which distributes them across all DP ranks. Keep `--headless` on all remote nodes. On Node0, omit `--data-parallel-start-rank` even for rank 0. Setting it explicitly can switch to hybrid or external load balancing, which is incompatible with `--headless` on the remote nodes.
 
 === "950DT products with DSpark"
 
@@ -308,7 +310,7 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export ASCEND_CONNECT_TIMEOUT=10000
-    export ASCEND_TRANSFER_TIMEOUT=10000
+    export ASCEND_TRANSFER_TIMEOUT=20000
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -370,7 +372,7 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
     export HCCL_EXEC_TIMEOUT=3600
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export ASCEND_CONNECT_TIMEOUT=10000
-    export ASCEND_TRANSFER_TIMEOUT=10000
+    export ASCEND_TRANSFER_TIMEOUT=20000
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -447,7 +449,7 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
 
     export HCCL_CONNECT_TIMEOUT=7200
     export ASCEND_CONNECT_TIMEOUT=10000
-    export ASCEND_TRANSFER_TIMEOUT=10000
+    export ASCEND_TRANSFER_TIMEOUT=20000
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Pro-w4a8-mtp \
@@ -536,7 +538,7 @@ The quantized model `DeepSeek-V4-Pro-w4a8-mtp` requires at least 2 Atlas 800I A3
 
     export HCCL_CONNECT_TIMEOUT=7200
     export ASCEND_CONNECT_TIMEOUT=10000
-    export ASCEND_TRANSFER_TIMEOUT=10000
+    export ASCEND_TRANSFER_TIMEOUT=20000
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/DeepSeek-V4-Pro-w4a8-mtp \
@@ -616,6 +618,7 @@ Key Parameter Descriptions:
 Common Issues Tip: If you encounter issues, please refer to the [Public FAQs](../../faqs.md) for troubleshooting.
 
 Service Verification:
+Replace `<node0_ip>` with the IP address of the primary node (Node0) that runs the API server, matching `node0_ip` in the launch scripts above.
 
 ```shell
 curl http://<node0_ip>:8000/v1/chat/completions \
@@ -1893,16 +1896,29 @@ Select the tab that matches the deployment hardware.
     Decode nodes:
 
     ```python
+    import sys
     import time
 
     from memcache_hybrid import DistributedObjectStore
 
+    _TAG = "MEMCACHE-STANDALONE"
+    _LINE = "=" * 78
 
+
+    def _banner(msg, *, error=False):
+        stream = sys.stderr if error else sys.stdout
+        print(f"\n{_LINE}\n[{_TAG}] {msg}\n{_LINE}", file=stream, flush=True)
+
+
+    _banner("Initializing Memcache; initialization logs follow ...")
     store = DistributedObjectStore()
     result = store.init(0)
     if result != 0:
-        raise RuntimeError(f"Failed to initialize Memcache: {result}")
-    print("Successfully initialized Memcache")
+        _banner("FAILED: Memcache initialization failed", error=True)
+        print(f"Failed to initialize Memcache: {result}", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+
+    _banner("SUCCESS: Memcache initialized and ready")
 
     while True:
         time.sleep(1)
@@ -1910,8 +1926,8 @@ Select the tab that matches the deployment hardware.
 
     After MetaService logs `Meta Service launched successfully`, start the standalone
     Memcache process on all Prefill and Decode nodes. Wait until each process prints
-    `Successfully initialized Memcache` to confirm successful standalone
-    initialization:
+    `[MEMCACHE-STANDALONE] SUCCESS: Memcache initialized and ready` to confirm
+    successful standalone initialization:
 
     ```shell
     export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"
@@ -2278,7 +2294,7 @@ Select the tab that matches the deployment hardware.
     export HCCL_INTRA_ROCE_ENABLE=1
     export PYTHONHASHSEED=0
     export ASCEND_CONNECT_TIMEOUT=16000
-    export ASCEND_TRANSFER_TIMEOUT=10000
+    export ASCEND_TRANSFER_TIMEOUT=20000
     export HCCL_RDMA_TIMEOUT=17
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -2393,7 +2409,7 @@ Select the tab that matches the deployment hardware.
     export HCCL_INTRA_ROCE_ENABLE=1
     export PYTHONHASHSEED=0
     export ASCEND_CONNECT_TIMEOUT=16000
-    export ASCEND_TRANSFER_TIMEOUT=10000
+    export ASCEND_TRANSFER_TIMEOUT=20000
     export HCCL_RDMA_TIMEOUT=17
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10

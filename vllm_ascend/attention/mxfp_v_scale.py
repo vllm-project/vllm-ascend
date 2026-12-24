@@ -142,7 +142,7 @@ def bound_mxfp_v_scales(layers: Iterable[Any]) -> Iterator[MXFPVScale]:
 
 
 def restore_mxfp_v_scales(layers: Iterable[Any], tags: list[str] | None) -> None:
-    """Restore remapped pools before KV transfer registers the cache again."""
+    """Restore weights and KV scale pages only for the pools being woken."""
     scales = list(bound_mxfp_v_scales(layers))
     if tags is None or "weights" in tags:
         for scale in scales:
