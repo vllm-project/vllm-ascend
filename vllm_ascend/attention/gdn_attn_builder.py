@@ -146,6 +146,7 @@ class GDNChunkedPrefillMetadata:
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
+    direct_cu_seqlens: torch.Tensor | None = None
 
 
 @dataclass

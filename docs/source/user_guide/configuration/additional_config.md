@@ -57,6 +57,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
+| `enable_gdn_leapquant` | bool | `False` | Enable [GDN LeapQuant](#gdn-leapquant) on Ascend 950 with 8 K and 24 V heads per rank. |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
@@ -582,3 +583,22 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## GDN LeapQuant
+
+Enable with `--additional-config '{"enable_gdn_leapquant": true}'` on Ascend 950.
+This experimental option compresses Qwen GDN recurrent state. It changes numerical
+results and is disabled by default. The convolution cache keeps its usual format.
+Each layer reserves a separate FP32 history of 16 updates per request slot.
+Account for this reservation when setting `--max-num-seqs`.
+
+Use model runner V2 with BF16 activations and convolution, FP32 logical state,
+8 key and 24 value heads per rank, and head dimensions of 128. Use eager mode
+or `FULL_DECODE_ONLY` for graph replay. Pipeline and context parallel sizes
+must be one. Speculative decoding, RecoverSSM, stochastic rounding, KV transfer
+and internal prefill checkpoints are unsupported.
+
+Build against the matching FLA chunk32 sources. Set the CMake cache variable
+`GDN_FLA_CHUNK32_DIR` to the directory containing `chunk_gated_delta_rule_fwd_32.h`
+and its companion headers. Without these headers the standard GDN path remains
+available and enabling LeapQuant raises an error during layer initialization.

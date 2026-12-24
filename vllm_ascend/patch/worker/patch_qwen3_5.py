@@ -45,6 +45,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     _uses_gdn_recoverssm,
     gdn_mamba_state_dtype_from_config,
     gdn_mamba_state_shape_from_config,
+    leapquant_layout,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
 
@@ -457,6 +458,26 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
             self.use_replayssm = False
         initialize_packed_conv_weight(self)
         initialize_gdn_checkpoints(self)
+        layout = leapquant_layout(self.vllm_config)
+        if layout is not None:
+            from vllm_ascend.ops.gdn_ascendc import load_append
+
+            load_append()
+            if not hasattr(torch.ops.vllm_ascend, "gdn_ascendc_prefill"):
+                raise RuntimeError("Build libgdn_replay with GDN_FLA_CHUNK32_DIR for LeapQuant")
+            self.leapquant_layout = layout
+            # Allocate before cache sizing. MRV2 tracks slots independently of physical pages.
+            self.register_buffer(
+                "leapquant_ring",
+                torch.empty(
+                    self.vllm_config.scheduler_config.max_num_seqs,
+                    layout.ring_words,
+                    device=self.A_log.device,
+                    dtype=torch.float32,
+                ),
+                persistent=False,
+            )
+            self.register_buffer("leapquant_basis", layout.basis(self.A_log.device), persistent=False)
 
     _GDN_PATCH_TARGET.__init__ = _gdn_init_with_packed_weight
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward

@@ -70,6 +70,13 @@
 #   Future plan: Remove model descriptor patches when the paired upstream provides
 #        compatible helpers; remove the selector patch when GDN recovery hooks are available.
 # --------------------------------
+# * worker/patch_qwen3_5.py (LeapQuant):
+#   Target: Qwen GDN initialization and state descriptors.
+#   Why: each layer owns a request history independent of its packed page pool.
+#   How: initialize nonpersistent buffers before cache sizing and reuse existing descriptor hooks.
+#   Related PR: Ascend 950 GDN LeapQuant, RFC #21097.
+#   Future plan: use upstream state-layout hooks when available.
+# --------------------------------
 # * Platform Patch:
 # ==========#
 # Entries are listed in alphabetical order by file name.
