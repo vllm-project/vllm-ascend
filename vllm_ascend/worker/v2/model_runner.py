@@ -852,7 +852,7 @@ class NPUModelRunner(GPUModelRunner):
             scheduler_output.skip_drafts = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs: dict[str, Any] = {"randomize_inputs": randomize_inputs}
-        if not vllm_version_is("0.35.0"):
+        if num_dummy_reqs is not None and not vllm_version_is("0.35.0"):
             profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
         with dp_coordination_context:
