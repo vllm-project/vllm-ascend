@@ -929,6 +929,7 @@ class AscendConfig:
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
+    enable_gdn_ascendc_prepare: bool = Field(default=False, strict=True)
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
@@ -985,6 +986,8 @@ class AscendConfig:
 
         vc = vllm_config
         validate_expert_offload_config(self.expert_offload_config, vc, self)
+        if self.enable_gdn_ascendc_prepare and (not is_950() or not vc.model_config.enforce_eager):
+            raise ValueError("enable_gdn_ascendc_prepare requires Ascend 950 and eager execution")
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         if isinstance(shared_config, SharedEngramConfig) and shared_config.backend in ("a2", "a5"):

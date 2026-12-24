@@ -250,6 +250,11 @@ else()
   )
 endif()
 
+if(SOC_VERSION MATCHES "ascend950")
+  add_subdirectory(csrc/attention/gdn_prepare)
+  add_dependencies(vllm_ascend_C gdn_prepare)
+endif()
+
 target_link_options(vllm_ascend_C PRIVATE "-Wl,-rpath,$ORIGIN:$ORIGIN/lib:$ORIGIN/_cann_ops_custom/vendors/custom_transformer/op_api/lib")
 
 # A3 shared host Engram uses the optional CANN Fabric-handle API.
