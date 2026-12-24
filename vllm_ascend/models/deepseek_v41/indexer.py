@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""V4.1 index projections, quantized QLI and cross-layer candidate selection."""
+"""V4.1 index projections, MQA and cross-layer candidate selection."""
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import cast
 
 import torch
 import torch_npu
@@ -18,7 +23,8 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
-from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
+from vllm_ascend.ops.triton.fold_indexer_cache import INDEX_KEY_BYTES, INDEX_SCALE_BYTES
+from vllm_ascend.ops.triton.paged_mqa_rows import build_mqa_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
     register_indexer_warmup,
@@ -28,10 +34,16 @@ from vllm_ascend.ops.triton.quantize_indexer_query import (
     quantize_indexer_query,
 )
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, MQA_PAGE_ROWS, supports_mqa_heads
 from vllm_ascend.worker.device_metadata import (
     DeviceMetadataStage,
     wait_for_device_metadata,
 )
+
+_QW_FLASH_SHAPE = (5120, 1280, 32, 128, 64)
+_logger = logging.getLogger(__name__)
+_audited = set()
+_observed = set()
 
 
 class DeepseekV41Indexer(nn.Module):
@@ -50,11 +62,14 @@ class DeepseekV41Indexer(nn.Module):
         compress_ratio,
         quant_config=None,
         is_candidate_source=False,
+        *,
+        main_q_projection,
     ):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         self.compress_ratio = compress_ratio
+        self.mqa_context = vllm_config.model_config.max_model_len
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
         self.rope_width = int(config.qk_rope_head_dim)
@@ -81,6 +96,18 @@ class DeepseekV41Indexer(nn.Module):
             prefix=f"{prefix}.weights_proj",
             return_bias=False,
         )
+        self.fused_prologue_qw = None
+        shape = (config.hidden_size, config.q_lora_rank, self.n_heads, self.width, self.rope_width)
+        # The QW kernel is specialized for this Flash shape. Other shapes use the standard indexer projections.
+        if (
+            self.packed_cache_ops is not None
+            and shape == _QW_FLASH_SHAPE
+            and self.weights_proj.weight.dtype == torch.bfloat16
+            and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
+        ):
+            from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
+
+            self.fused_prologue_qw = indexer_prologue_qw
         if owns_k:
             self.wk = nn.Linear(
                 config.head_dim,
@@ -108,12 +135,25 @@ class DeepseekV41Indexer(nn.Module):
                 else None
             )
 
+    def process_weights_after_loading(self):
+        if self.fused_prologue_qw is None:
+            return
+        weight = self.wq_b.weight
+        scale = self.wq_b.weight_scale
+        # The MXFP8 linear method puts K first. QW needs output channels first
+        # for both tensors, including when finalization runs again after a reload.
+        if scale.shape[0] != self.n_heads * self.width:
+            weight.data = torch_npu.npu_format_cast(weight.data.T, ACL_FORMAT_FRACTAL_NZ)
+            scale.data = scale.data.transpose(0, 1)
+        head_weight = self.weights_proj.weight
+        head_weight.data = torch_npu.npu_format_cast(head_weight.data, ACL_FORMAT_FRACTAL_NZ)
+
     @staticmethod
     def _output(linear, value):
         output = linear(value)
         return output[0] if isinstance(output, tuple) else output
 
-    def update_keys(self, latent, slots, cos, sin):
+    def update_keys(self, latent, slots, cos, sin, *, dense_query=None):
         """Publish source-owned index K before latent is RoPE'd as long KV."""
         if not self.owns_k or latent.shape[0] == 0:
             return
@@ -122,10 +162,18 @@ class DeepseekV41Indexer(nn.Module):
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.packed_cache_ops is not None:
-            self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
+            folded = None
             if self.k_cache_folded is not None:
-                fold_indexer_cache_rows((k_cache, scale_cache), self.k_cache_folded.kv_cache, slots)
-            return
+                folded = self.k_cache_folded.kv_cache
+            if folded is None and dense_query is None:
+                return self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
+            return self.packed_cache_ops.write_index_cache(
+                (k_cache, scale_cache),
+                slots,
+                key,
+                dense_query=dense_query,
+                folded=folded,
+            )
         quantized, scale = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
         scatter_cache_sk(k_cache, slots, quantized)
         scatter_cache_sk(
@@ -176,6 +224,21 @@ class DeepseekV41Indexer(nn.Module):
 
     def project_query(self, qr):
         return self._output(self.wq_b, qr).unflatten(-1, (self.n_heads, self.width))
+
+    def project_fused(self, hidden_states, quantized_qr, qr_scale, cos, sin):
+        """Reuse the main Q projection's MXFP8 inputs, with no second quantize."""
+        prologue = cast(Callable[..., tuple[torch.Tensor, ...]], self.fused_prologue_qw)
+        return prologue(
+            hidden_states,
+            quantized_qr,
+            self.wq_b.weight.data,
+            self.weights_proj.weight.data,
+            qr_scale,
+            self.wq_b.weight_scale.data,
+            sin.view(-1, self.rope_width),
+            cos.view(-1, self.rope_width),
+            softmax_scale=self.weights_scale,
+        )
 
     def apply_query_rope(self, query, cos, sin):
         DeviceOperator.apply_partial_rotary_inplace(query, cos, sin, start=self.width - self.rope_width, end=self.width)
@@ -327,3 +390,502 @@ class DeepseekV41Indexer(nn.Module):
             lengths_output=topk_lengths,
         )
         return selected, candidate_out if is_candidate_source else candidates
+
+
+def page_view(cache, page_rows):
+    if not isinstance(cache, (tuple, list)) or len(cache) != 2:
+        raise ValueError("expected a pair of index K and E8M0 views")
+    key, scale = cache
+    if key.dtype != torch.uint8 or scale.dtype != torch.uint8 or key.device != scale.device:
+        raise ValueError("expected uint8 K and E8M0 on the same device")
+    if key.ndim != 4:
+        raise ValueError(f"unexpected index K shape {key.shape}")
+    pages, rows, heads, width = key.shape
+    if pages == 0 or rows != page_rows or rows not in MQA_PAGE_ROWS or heads != 1 or width != INDEX_KEY_BYTES:
+        raise ValueError(f"unexpected index K shape {key.shape} for {page_rows} physical rows per page")
+    if scale.shape == (pages, rows, 1, 2, 2):
+        if scale.stride()[-2:] != (2, 1):
+            raise ValueError("expected densely packed E8M0 pairs")
+        scale = scale.view(pages, rows, 1, INDEX_SCALE_BYTES)
+    if scale.shape != (pages, rows, 1, INDEX_SCALE_BYTES):
+        raise ValueError(f"unexpected index scale shape {scale.shape}")
+    stride = key.stride(0)
+    row_bytes = INDEX_KEY_BYTES + INDEX_SCALE_BYTES
+    if (
+        stride < rows * row_bytes
+        or stride % INDEX_SCALE_BYTES
+        or key.stride()[1:] != (INDEX_KEY_BYTES, INDEX_KEY_BYTES, 1)
+        or scale.stride() != (stride, INDEX_SCALE_BYTES, INDEX_SCALE_BYTES, 1)
+        or key.untyped_storage().data_ptr() != scale.untyped_storage().data_ptr()
+        or scale.storage_offset() - key.storage_offset() != rows * INDEX_KEY_BYTES
+    ):
+        raise ValueError("index pages must contain dense K followed by dense E8M0 in the same storage")
+    return key.as_strided((pages, rows, 1, row_bytes), (stride, row_bytes, row_bytes, 1), key.storage_offset())
+
+
+def audited_page_view(cache, source, page_rows):
+    try:
+        view = page_view(cache, page_rows)
+    except ValueError as exc:
+        marker = (source, False)
+        if marker not in _audited:
+            _audited.add(marker)
+            _logger.warning("Index KV zero-copy rejected for %s: %s", source, exc)
+        return None
+    marker = (source, True)
+    if marker not in _audited:
+        _audited.add(marker)
+        key, scales = cache
+        _logger.info(
+            "Index KV zero-copy for %s: view=%s stride=%s K/SF gap=%d bytes",
+            source,
+            tuple(view.shape),
+            view.stride(),
+            scales.data_ptr() - key.data_ptr(),
+        )
+    return view
+
+
+def supports_paged_inputs(query, scale, weights, positions, slots, metadata, *, dense=True):
+    tokens, heads, width = query.shape
+    return (
+        width == INDEX_KEY_BYTES
+        and query.is_contiguous()
+        and query.dtype in (torch.int8, torch.uint8)
+        and tokens > 0
+        and positions.numel() == tokens
+        and (slots is None or (slots.numel() >= tokens and slots.is_contiguous()))
+        and (
+            (
+                scale.shape in ((tokens, heads, INDEX_SCALE_BYTES), (tokens, heads, 2, 2))
+                and scale.is_contiguous()
+                and scale.dtype == torch.uint8
+            )
+            or (
+                dense
+                and scale.shape == (tokens * heads, 2)
+                and scale.stride() == (1, tokens * heads)
+                and scale.dtype == torch.int16
+            )
+        )
+        and supports_mqa_heads(heads, dense=dense)
+        and weights.shape == (tokens, heads)
+        and metadata.block_table.dtype == torch.int32
+        and metadata.block_table.stride(1) == 1
+        and metadata.num_reqs > 0
+        and positions.is_contiguous()
+        and all(t is not None and t.is_contiguous() for t in (metadata.query_start_loc, metadata.cache_seq_lens))
+    )
+
+
+@dataclass
+class DenseMQAPlan:
+    group_id: int
+    inputs: tuple | None = None
+    topk_lengths: torch.Tensor | None = None
+
+
+def prepare_mqa_sources(attn_metadata, group_id, heads, topk):
+    # Each capture gets its own holders. The captured producer refreshes the
+    # actual values on every replay, even when all tensor addresses stay fixed.
+    planes = {}
+    for name, index in attn_metadata.items():
+        if not name.endswith(".indexer.k_cache"):
+            continue
+        swa = attn_metadata.get(name.removesuffix(".indexer.k_cache") + ".swa_cache")
+        if swa is None or swa.positions is None:
+            continue
+        if (
+            index.global_metadata is not None
+            or index.cache_seq_lens is None
+            or not index.num_reqs
+            or not index.num_input_tokens
+        ):
+            continue
+        slots = swa.flat_slot_mapping
+        positions = swa.positions[: index.num_input_tokens]
+        if (
+            positions.numel() != index.num_input_tokens
+            or slots is None
+            or slots.numel() < positions.numel()
+            or not positions.is_contiguous()
+            or not slots.is_contiguous()
+        ):
+            continue
+        # The sign of the original SWA slot defines a live query. A real C2
+        # query can have no compressed write slot on this token.
+        row_key = (
+            positions.data_ptr(),
+            positions.numel(),
+            slots.data_ptr(),
+            index.query_start_loc.data_ptr(),
+            index.num_reqs,
+            index.cache_seq_lens.data_ptr(),
+            index.compress_ratio,
+        )
+        table = index.block_table
+        plane_key = row_key, table.data_ptr(), table.shape, table.stride(), index.storage_block_size
+        if plane_key not in planes:
+            planes[plane_key] = (DenseMQAPlan(group_id), positions, slots, index)
+        if swa.flashmla_mqa_plans is None:
+            swa.flashmla_mqa_plans = {}
+        swa.flashmla_mqa_plans[name] = planes[plane_key][0]
+
+    if not planes:
+        return None
+
+    def prepare():
+        from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+        deep_gemm = load_deepgemm()
+        schedules = {}
+        for key, (plan, positions, slots, index) in planes.items():
+            lengths = torch.empty_like(positions, dtype=torch.int32)
+            visible, owners, pages = build_mqa_rows(
+                positions, slots, index, topk, lengths, index.compress_ratio, index.storage_block_size
+            )
+            row_key = key[0]
+            if row_key not in schedules:
+                schedules[row_key] = deep_gemm.get_paged_mqa_logits_metadata(visible.unsqueeze(1), heads, owners)
+            plan.inputs = visible, owners, pages, schedules[row_key]
+            plan.topk_lengths = lengths
+
+    return prepare
+
+
+def _paged_logits(
+    views,
+    query,
+    scale,
+    weights,
+    positions,
+    slots,
+    metadata,
+    max_context,
+    topk,
+    lengths,
+    *,
+    ratio=2,
+    return_rows=False,
+    plan=None,
+    row_offset=0,
+):
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    deep_gemm = load_deepgemm()
+    tokens, heads, _ = query.shape
+    if plan is None:
+        visible, owners, table = build_mqa_rows(
+            positions, slots, metadata, topk, lengths, ratio, views.shape[1], row_offset=row_offset
+        )
+        schedule = deep_gemm.get_paged_mqa_logits_metadata(visible.unsqueeze(1), heads, owners)
+    else:
+        visible, owners, table, schedule = plan.inputs
+        if lengths is not None:
+            lengths.copy_(plan.topk_lengths.view_as(lengths))
+    bounds = visible.unsqueeze(1)
+    packed_scale = (
+        scale if scale.dtype == torch.int16 else scale.view(torch.int16).view(tokens * heads, 2).t().contiguous().t()
+    )
+    scores = deep_gemm.fp8_fp4_paged_mqa_logits(
+        (query.view(torch.int8).unsqueeze(1), packed_scale),
+        views,
+        weights.to(torch.bfloat16).contiguous(),
+        bounds,
+        table,
+        schedule,
+        max_context,
+        owners,
+        False,
+    )
+    return (scores, visible, owners, table) if return_rows else (scores, visible)
+
+
+_MQA_PREFILL_LOGITS_BYTES = 1024 * 1024 * 1024
+_MQA_PREFILL_MAX_ROWS = 4096
+_MQA_LOGITS_ALIGNMENT_BYTES = 1024
+
+
+def _mqa_chunk_size(tokens, max_context):
+    """Limit temporary logits for eager Prefill only."""
+    row_bytes = max_context * torch.bfloat16.itemsize
+    alignment = _MQA_LOGITS_ALIGNMENT_BYTES
+    row_bytes = (row_bytes + alignment - 1) // alignment * alignment
+    # The paged scheduler also needs per-query UB scratch, even for narrow logits.
+    # Align split starts to 32 bytes for int32 metadata. Keep the final tail intact.
+    limit = min(_MQA_PREFILL_MAX_ROWS, _MQA_PREFILL_LOGITS_BYTES // row_bytes)
+    if tokens <= limit:
+        return tokens
+    return max(1, limit // 8 * 8)
+
+
+def _slice_query_scale(scale, chunk, heads):
+    if scale.dtype == torch.int16:
+        return scale[chunk.start * heads : chunk.stop * heads]
+    return scale[chunk]
+
+
+_C2_GATHER_BYTES = 128 * 1024 * 1024
+
+
+def _c2_prefill_pitch(tokens, metadata, max_context):
+    # Amortize the copy over long queries. Bound the padded buffer without reading device lengths.
+    if tokens < 4096 or tokens < metadata.num_reqs * 512:
+        return 0
+    width = metadata.max_cache_seq_len
+    pitch = (width + 511) // 512 * 512
+    if (
+        width <= 0
+        or width > max_context
+        or pitch * metadata.num_reqs * (INDEX_KEY_BYTES + INDEX_SCALE_BYTES) > _C2_GATHER_BYTES
+    ):
+        return 0
+    return pitch
+
+
+def _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths):
+    from vllm_ascend.ops.triton.paged_mqa_rows import gather_c2_prefill
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    gathered = gather_c2_prefill(views, positions, metadata, pitch, output.shape[1], lengths)
+    if gathered is None:
+        return None
+    kv, starts, stops, visible = gathered
+    deep_gemm = load_deepgemm()
+    tokens, heads, _ = query.shape
+    chunk_size = _mqa_chunk_size(tokens, pitch)
+    for first in range(0, tokens, chunk_size):
+        chunk = slice(first, min(first + chunk_size, tokens))
+        sf = _slice_query_scale(scale, chunk, heads)
+        if sf.dtype != torch.int16:
+            sf = sf.view(torch.int16).view(-1, 2)
+        scores = deep_gemm.fp8_fp4_mqa_logits(
+            (query[chunk].view(torch.int8), sf),
+            kv,
+            weights[chunk].to(torch.bfloat16).contiguous(),
+            starts[chunk],
+            stops[chunk],
+            max_seqlen_k=pitch,
+        )
+        # DeepGEMM stores each row relative to its start. DeepSelect returns request-local indices.
+        _topk(scores, visible[chunk], output[chunk])
+        del scores
+    return output
+
+
+def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_context, output, lengths, *, plan=None):
+    import deep_select  # type: ignore[import-not-found]
+
+    topk = output.shape[1]
+    out_alignment = deep_select.get_stride_requirement()[1]
+    if (
+        output.dtype != torch.int32
+        or output.stride(1) != 1
+        or output.stride(0) * output.element_size() % out_alignment
+        or not supports_paged_inputs(query, scale, weights, positions, slots, metadata)
+    ):
+        return None
+    if slots is not None or plan is not None:
+        scores, visible = _paged_logits(
+            views, query, scale, weights, positions, slots, metadata, max_context, topk, lengths, plan=plan
+        )
+        _topk(scores, visible, output)
+        return output
+
+    tokens, heads, _ = query.shape
+    pitch = _c2_prefill_pitch(tokens, metadata, max_context)
+    if (
+        pitch >= topk
+        and views.storage_offset() % 32 == 0
+        and views.stride(0) % 32 == 0
+        and metadata.max_cache_seq_len <= metadata.block_table.shape[1] * views.shape[1]
+    ):
+        selected = _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths)
+        if selected is not None:
+            return selected
+    chunk_size = _mqa_chunk_size(tokens, max_context)
+    for first in range(0, tokens, chunk_size):
+        chunk = slice(first, min(first + chunk_size, tokens))
+        scores, visible = _paged_logits(
+            views,
+            query[chunk],
+            _slice_query_scale(scale, chunk, heads),
+            weights[chunk],
+            positions[chunk],
+            None,
+            metadata,
+            max_context,
+            topk,
+            None if lengths is None else lengths[chunk],
+            row_offset=first,
+        )
+        _topk(scores, visible, output[chunk])
+        del scores
+    return output
+
+
+def _topk(scores, valid, output, *, sorted_index=False):
+    import deep_select  # type: ignore[import-not-found]
+
+    deep_select.topk(
+        scores,
+        output.shape[1],
+        end=valid,
+        sorted_index=sorted_index,
+        indices_type=torch.int32,
+        idx_oob_fill_value=-1,
+        return_value=False,
+        output_idx=output,
+    )
+
+
+def _select_candidates(scores, visible, candidates, block_size):
+    from vllm_ascend.ops.tilelang.candidate_block_max import candidate_block_max
+
+    block_scores, block_counts = candidate_block_max(scores, visible, block_size)
+    _topk(block_scores, block_counts, candidates, sorted_index=True)
+
+
+def _sparse_select(view, query, scale, weights, candidates, plan, block_size, output, lengths):
+    from vllm_ascend.ops.tilelang.restore_candidate_indices import restore_candidate_indices_
+    from vllm_ascend.third_party.deepgemm import load_deepgemm
+
+    deep_gemm = load_deepgemm()
+
+    visible, owners, pages, compact, schedule = plan
+    packed_scale = scale.view(torch.int16).view(-1, 2)
+    if schedule is None:
+        schedule = deep_gemm.get_paged_sparse_mqa_logits_metadata(
+            visible,
+            pages,
+            owners,
+            view.shape[1],
+            candidates,
+            torch.int8,
+            block_size,
+        )
+    logits = deep_gemm.fp8_fp4_paged_sparse_mqa_logits(
+        (query.view(torch.int8).unsqueeze(1), packed_scale),
+        view,
+        weights.to(torch.bfloat16).contiguous(),
+        schedule,
+        candidates.shape[1],
+        block_size,
+    )
+    _topk(logits, compact, output)
+    restore_candidate_indices_(output, candidates, compact, block_size)
+    if lengths is not None:
+        torch.clamp(compact, max=output.shape[1], out=lengths.view_as(compact))
+    return visible, owners, pages, compact, schedule
+
+
+def select_c1_mqa(
+    source_cache,
+    source,
+    layer,
+    produce,
+    block_size,
+    query,
+    scale,
+    weights,
+    positions,
+    slots,
+    metadata,
+    max_context,
+    shared,
+    *,
+    plan=None,
+):
+    import deep_select  # type: ignore[import-not-found]
+
+    from vllm_ascend.ops.tilelang.candidate_compact_lengths import candidate_compact_lengths
+
+    tokens = positions.numel()
+    if produce:
+        shared.flashmla_c1_plan = None
+    view = audited_page_view(source_cache[:2], source, metadata.storage_block_size)
+    if view is None or not supports_paged_inputs(query, scale, weights, positions, slots, metadata, dense=produce):
+        return None
+    candidates = shared.candidates[:tokens, 0, :]
+    output = shared.topk_indices[:tokens]
+    lengths = None if shared.topk_lengths is None else shared.topk_lengths[:tokens]
+    alignment = deep_select.get_stride_requirement()[1]
+    if any(t.stride(0) * t.element_size() % alignment for t in (candidates, output)):
+        return None
+    key = (view.data_ptr(), metadata.block_table.data_ptr(), metadata.cache_seq_lens.data_ptr(), tokens)
+    sparse_plan = None
+    if not produce:
+        state = shared.flashmla_c1_plan
+        if state is None:
+            return None
+        producer_key, sparse_plan = state
+        if producer_key != key:
+            raise RuntimeError("C1 candidate producer and consumers must share the same index K and page table")
+
+    # Decode shares the producer's full row table and the first consumer's
+    # schedule across layers, including eager steps without a graph plan.
+    chunk_size = tokens
+    if slots is None and plan is None and sparse_plan is None:
+        # Sparse consumers only score candidate blocks and may fit in one launch.
+        width = max_context if produce else candidates.shape[1] * block_size
+        chunk_size = _mqa_chunk_size(tokens, width)
+    keep_plan = chunk_size == tokens
+    topk = output.shape[1]
+    for first in range(0, tokens, chunk_size):
+        if keep_plan:
+            q, sf, w, pos = query, scale, weights, positions
+            blocks, out, chunk_lengths = candidates, output, lengths
+        else:
+            chunk = slice(first, min(first + chunk_size, tokens))
+            q, w, pos = query[chunk], weights[chunk], positions[chunk]
+            sf = _slice_query_scale(scale, chunk, query.shape[1])
+            blocks, out = candidates[chunk], output[chunk]
+            chunk_lengths = None if lengths is None else lengths[chunk]
+        if produce:
+            scores, visible, owners, pages = _paged_logits(
+                view,
+                q,
+                sf,
+                w,
+                pos,
+                slots,
+                metadata,
+                max_context,
+                topk,
+                chunk_lengths,
+                ratio=1,
+                return_rows=True,
+                plan=plan,
+                row_offset=first,
+            )
+            _select_candidates(scores, visible, blocks, block_size)
+            _topk(scores, visible, out)
+            del scores
+            if keep_plan:
+                compact = candidate_compact_lengths(blocks, visible, block_size)
+                sparse_plan = visible, owners, pages, compact, None
+        else:
+            # For split batches, retain candidate IDs and regenerate only the
+            # current chunk's row table and sparse schedule in each consumer.
+            chunk_plan = sparse_plan
+            if chunk_plan is None:
+                visible, owners, pages = build_mqa_rows(
+                    pos, slots, metadata, topk, None, 1, view.shape[1], row_offset=first
+                )
+                compact = candidate_compact_lengths(blocks, visible, block_size)
+                chunk_plan = visible, owners, pages, compact, None
+            selected_plan = _sparse_select(view, q, sf, w, blocks, chunk_plan, block_size, out, chunk_lengths)
+            if keep_plan:
+                sparse_plan = selected_plan
+    shared.flashmla_c1_plan = key, sparse_plan
+    if layer not in _observed:
+        _observed.add(layer)
+        _logger.info(
+            "C1 %s MQA + DeepSelect selected for layer %s: %s page=%s candidates=%s",
+            "dense producer" if produce else "sparse consumer",
+            layer,
+            tuple(query.shape),
+            tuple(view.shape),
+            tuple(candidates.shape),
+        )
+    return output

@@ -28,13 +28,14 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,  # noqa: F401
     EplbExpertTensorList,
 )
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
-from vllm_ascend.utils import FP8_METHOD, dispose_tensor
+from vllm_ascend.utils import FP8_METHOD, dispose_tensor, is_deepseek_v41
 
 from ..base import (
     AscendLinearScheme,
@@ -178,6 +179,24 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         vllm_config = get_current_vllm_config()
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
+        text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
+        self.deepgemm_packed_weights = (
+            DeepGemmPackedWeights(num_shared_experts=getattr(text, "n_shared_experts", None) or 0)
+            if self.group_size == 32 and is_deepseek_v41(text)
+            else None
+        )
+
+    def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
+        # With 32-channel MXFP groups, routed GMM2 requires a reduction width
+        # divisible by 64. Both SILU and SiTU feed this down projection.
+        if self.group_size == 32 and intermediate_size_per_partition % 64:
+            raise ValueError(
+                "W4A8-MXFP4 routed expert kernels require the per-rank intermediate size "
+                f"to be divisible by 64 for group size 32, but got {intermediate_size_per_partition}. "
+                "Use expert parallelism (--enable-expert-parallel) or choose a tensor parallel size "
+                "that leaves an aligned routed expert shard."
+            )
 
     @staticmethod
     def get_weight(
@@ -222,7 +241,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 topk_ids=topk_ids,
                 layer=layer,
                 quant_type=self.quant_type,
-                dynamic_eplb=self.use_expert_weight_list,
                 expert_map=layer.ascend_expert_map,
                 global_redundant_expert_num=layer.global_redundant_expert_num,
                 mc2_mask=layer.ascend_mc2_mask,
@@ -238,17 +256,37 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             quant_method=self,
         )
 
+    @staticmethod
+    def _megamoe_views(layer, field, dtype):
+        tensors = getattr(layer, field)
+        if torch.compiler.is_compiling():
+            return [tensor.view(dtype) for tensor in tensors]
+        # Expert slots have fixed layout. EPLB copies into their backing storage.
+        # A weight reload or a replaced slot must rebuild the corresponding views.
+        key = "_ascend_mc2_views_" + field
+        cached = vars(layer).get(key)
+        if cached is not None:
+            sources, views = cached
+            if len(sources) == len(tensors) and all(
+                x is src and x.data_ptr() == view.data_ptr()
+                for x, src, view in zip(tensors, sources, views, strict=True)
+            ):
+                return views
+        views = [tensor.view(dtype) for tensor in tensors]
+        setattr(layer, key, (tuple(tensors), views))
+        return views
+
     def get_fused_mc2_weights(self, layer: torch.nn.Module) -> MoEWeights:
         if self.use_expert_weight_list:
             if _EXTRA_CTX.use_mega_moe:
                 # SiTU keeps semantic FP4 on w13; MegaMoe needs packed bytes.
                 # The views preserve EPLB updates. w2 is already packed uint8.
-                w1 = [weight.view(torch.uint8) for weight in layer.w13_weight_list]
+                w1 = self._megamoe_views(layer, "w13_weight_list", torch.uint8)
                 w2 = layer.w2_weight_list
                 # Reinterpret checkpoint bytes without copying: EPLB updates
                 # the same scale storage that MegaMoe consumes.
-                w1_scale = [scale.view(torch.float8_e8m0fnu) for scale in layer.w13_weight_scale_list]
-                w2_scale = [scale.view(torch.float8_e8m0fnu) for scale in layer.w2_weight_scale_list]
+                w1_scale = self._megamoe_views(layer, "w13_weight_scale_list", torch.float8_e8m0fnu)
+                w2_scale = self._megamoe_views(layer, "w2_weight_scale_list", torch.float8_e8m0fnu)
             else:
                 w1, w1_scale, w2, w2_scale = self._get_mlp_weights(layer)
             shared_fusion = getattr(layer, "ascend_megamoe_shared_fusion", None) if _EXTRA_CTX.use_mega_moe else None
@@ -285,6 +323,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
     @classmethod
     def get_eplb_weight_views(cls, layer: torch.nn.Module) -> list:
+        if getattr(layer, "_deepgemm_mega_moe", None) is not None:
+            return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "w13_weight_list"):
             # The expert weights are cast with parameters, so EPLB cannot
             # rebuild them without the same cast. The scales stay ND.
@@ -309,6 +349,14 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         Expert-list weights are intentionally not reversible for RL reload.
         """
         if getattr(layer, "_mxfp4_transformed", False):
+            return
+        moe_config = getattr(layer, "moe_config", None)
+        if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+            from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
+
+            # The native packer consumes the original checkpoint weights and scales.
+            layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            layer._mxfp4_transformed = True
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
         # Evaluate after distributed initialization, when the EP group exists.
@@ -386,6 +434,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         """
         if not getattr(layer, "_mxfp4_transformed", False):
             return
+        if hasattr(layer, "_deepgemm_mega_moe"):
+            raise RuntimeError("RL weight reload cannot restore packed DeepGEMM MXFP4 weights.")
         if self.use_expert_weight_list:
             raise RuntimeError("RL weight reload is not supported with W4A8-MXFP expert lists (EPLB or MegaMoe).")
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
@@ -474,8 +524,9 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if mlp_compute_input.activation == MoEActivation.SITU:
             # SituAndMul: run the dequantized gmm1 first, then fuse the situ
             # activation with MXFP output quantization (Kimi K3 SITU activation).
+            from cann_ops_nn import situ_mx_quant
 
-            hidden_states, swiglu_out_scale = torch.ops._C_ascend.situ_mx_quant(
+            hidden_states, swiglu_out_scale = situ_mx_quant(
                 x=hidden_states,
                 beta=1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta,
                 linear_beta=mlp_compute_input.activation_situ_linear_beta or 0.0,
@@ -512,7 +563,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w1,
-            scale=w1_scale,
+            scale=None,
+            antiquant_scale=w1_scale,
             per_token_scale=[pertoken_scale],
             bias=None,
             split_item=2,
@@ -520,8 +572,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             group_list=mlp_compute_input.group_list,
             group_list_type=mlp_compute_input.group_list_type,
             output_dtype=torch.bfloat16,
-            scale_dtype=torch_npu.float8_e8m0fnu,
+            scale_dtype=None,
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            x_dtype=torch.float8_e4m3fn,
+            weight_dtype=torch_npu.float4_e2m1fn_x2,
         )[0]
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states

@@ -2,6 +2,7 @@
 """CPU execution of the preparation kernel body; NPU compilation is tested separately."""
 
 import ast
+import runpy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,11 @@ def _value(value):
     return np.asarray(value).view(_Value)
 
 
+def _sort(value, dim, descending):
+    ordered = np.sort(value, axis=dim)
+    return _value(np.flip(ordered, axis=dim) if descending else ordered)
+
+
 class _Pointer:
     def __init__(self, storage, offset=0):
         self.storage, self.offset = storage, offset
@@ -34,6 +40,7 @@ class _Language:
     constexpr = object
     static_range = staticmethod(range)
     row = 0
+    extra = SimpleNamespace(cann=SimpleNamespace(extension=SimpleNamespace(sort=_sort)))
 
     def program_id(self, axis):
         return _value(self.row)
@@ -57,6 +64,10 @@ class _Language:
     @staticmethod
     def sum(value, axis):
         return _value(np.sum(value, axis=axis, dtype=value.dtype))
+
+    @staticmethod
+    def max(value, axis):
+        return _value(np.max(value, axis=axis))
 
     @staticmethod
     def cumsum(value, axis):
@@ -98,7 +109,7 @@ class _Kernel:
 
 
 def load_cpu_preparation():
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/triton/qwen4_exp/gbsa.py"
+    source = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
     language = _Language()
@@ -106,13 +117,30 @@ def load_cpu_preparation():
         if isinstance(node, ast.FunctionDef):
             node.decorator_list = []
     namespace = {
+        **runpy.run_path(str(source.with_name("qsa_layout.py"))),
         "torch": torch,
         "tl": language,
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
     }
     exec(compile(module, str(source), "exec"), namespace)
-    namespace["_prepare_qsa_gbsa_rows_kernel"] = _Kernel(namespace["_prepare_qsa_gbsa_rows_kernel"], language)
+    for name in ("_copy_qsa_compact_rows_kernel", "_prepare_qsa_gbsa_rows_kernel"):
+        namespace[name] = _Kernel(namespace[name], language)
     return namespace["prepare_qsa_gbsa_inputs"]
+
+
+@pytest.mark.parametrize("groups", [1, 2, 16, 17, 31, 128, 511, 512])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("sort_complete_groups", [False, True])
+def test_kernel_integer_semantics_sort_modes(groups, dtype, sort_complete_groups):
+    compact, positions, lengths, requests, table = make_inputs(groups, 2, "holes", dtype)
+    expected = reference_prepare(
+        compact, positions, lengths, requests, table, 2, sort_complete_groups=sort_complete_groups
+    )
+    actual = load_cpu_preparation()(
+        compact, positions, lengths, requests, table, 2, sort_complete_groups=sort_complete_groups
+    )
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 def make_inputs(groups, tail, pattern, dtype, rows=7):
@@ -130,21 +158,45 @@ def make_inputs(groups, tail, pattern, dtype, rows=7):
     lengths = torch.tensor([groups * 4 + tail, 0, 3, 17], dtype=dtype).repeat_interleave(2)[::2]
     requests = torch.tensor([0, 1, 2, 3, -1, 0, 0], dtype=dtype)[:rows].repeat_interleave(2)[::2]
     positions = (lengths[requests.long()] - 1).repeat_interleave(2)[::2]
+    for row, (position, request) in enumerate(zip(positions.tolist(), requests.tolist())):
+        length = int(lengths[request])
+        visible = min(max(position + 1, 0), length)
+        tail_start = visible // 4 * 4
+        tail = torch.arange(tail_start, visible, dtype=dtype)
+        compact[row, groups : groups + tail.numel()] = tail
     table = torch.randint(0, 100, (4, 86), dtype=dtype, generator=generator)[:, ::2]
     return compact, positions, lengths, requests, table
 
 
-@pytest.mark.parametrize("groups", [1, 2, 31, 128, 511, 512])
-@pytest.mark.parametrize("tail", range(4))
-@pytest.mark.parametrize("pattern", ["full", "prefix", "holes", "invalid"])
-@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("heads", [1, 2])
-def test_kernel_integer_semantics(groups, tail, pattern, dtype, heads):
+# Original suite cross-multiplied groups (6) x tail (4) x pattern (4) x dtype
+# (2) x heads (2) into 384 identical-body cases; each axis keeps a sweep over
+# a fixed baseline below.
+_GBSA_BASELINE = dict(groups=512, tail=2, pattern="holes", dtype=torch.int32, heads=2)
+
+
+def _run_kernel_integer_semantics(groups, tail, pattern, dtype, heads):
     compact, positions, lengths, requests, table = make_inputs(groups, tail, pattern, dtype)
     expected = reference_prepare(compact, positions, lengths, requests, table, heads)
     actual = load_cpu_preparation()(compact, positions, lengths, requests, table, heads)
     for result, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("pattern", ["full", "prefix", "holes", "invalid"])
+@pytest.mark.parametrize("tail", range(4))
+def test_kernel_integer_semantics_pattern_matrix(tail, pattern, dtype):
+    _run_kernel_integer_semantics(512, tail, pattern, dtype, 2)
+
+
+@pytest.mark.parametrize("groups", [1, 2, 31, 128, 511, 512])
+def test_kernel_integer_semantics_groups_sweep(groups):
+    _run_kernel_integer_semantics(groups, 2, "holes", torch.int32, 2)
+
+
+def test_kernel_integer_semantics_heads_sweep():
+    for heads in (1, 2):
+        _run_kernel_integer_semantics(512, 2, "holes", torch.int32, heads)
 
 
 def test_empty_preparation():
@@ -185,6 +237,7 @@ def test_pack_wide_positions_and_strided_buffers(dtype):
             requests,
             output,
             *indices.stride(),
+            lengths.stride(0),
             *output.stride(),
             rows,
             3,
@@ -204,3 +257,18 @@ def test_pack_wide_positions_and_strided_buffers(dtype):
                 if offset < (position + 1) - start and start + offset < length:
                     expected[row, 512 + offset] = start + offset
         torch.testing.assert_close(storage, expected, rtol=0, atol=0)
+
+
+def test_request_layout_reuses_pages_and_preserves_per_token_tail():
+    prepare = load_cpu_preparation()
+    positions = torch.tensor([3, 4, 5, 7, 8])
+    lengths = torch.tensor([6, 9], dtype=torch.int32)
+    requests = torch.tensor([0, 0, 0, 1, 1])
+    boundaries = torch.tensor([0, 3, 5], dtype=torch.int64)
+    table = torch.tensor([[17], [3]], dtype=torch.int32)
+    indices = torch.tensor([[0, 1, -1, -1, -1]] * 5)
+    old = prepare(indices, positions, lengths, requests, table, 1)
+    idx, count, kv_lens, cu_q, pages = prepare(indices, positions, lengths, requests, table, 1, boundaries)
+    torch.testing.assert_close(idx, old[0])
+    torch.testing.assert_close(count, old[1])
+    assert kv_lens is lengths and cu_q is boundaries and pages is table

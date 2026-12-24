@@ -1,0 +1,12 @@
+pr: 22892
+entries:
+  - category: feature
+    text: >-
+      Added support for
+      `speculative_config.prefill_context_kv_only` (disabled by default) on
+      DFlash-family speculative decoding in P/D disaggregation. Prefill
+      workers configured with `--kv-transfer-config` (`kv_producer` or
+      `kv_both`) can skip draft ACLGraph capture and free decode-only draft
+      weights on Qwen3-DFlash, DeepSeek-V4 DSpark, and DeepSeek-V4.1 DSpark
+      (3.77 GiB/die freed on Atlas A3 1P1D with DeepSeek-V4.1-Flash) while
+      writing context KV for decode workers.

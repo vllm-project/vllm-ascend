@@ -27,6 +27,28 @@ ASCEND_RT_VISIBLE_DEVICES = os.getenv("ASCEND_RT_VISIBLE_DEVICES")
 TOPO_AFFINITY_MODE = CPUBindingMode.TOPO_AFFINITY.value
 GLOBAL_SLICE_MODE = CPUBindingMode.GLOBAL_SLICE.value
 
+# CPU-offload and encoder-cache backends register pinned host memory in this
+# process. A process-wide NUMA page migration must not revisit those regions:
+# ``migratepages`` walks a shared mapping page by page in
+# ``try_to_unmap()``/``rmap_walk_anon()`` and can block startup for minutes,
+# while HOST_UVA mappings may not be migratable at all.
+_PINNED_HOST_MEMORY_REGISTERED = False
+
+
+def register_pinned_host_memory() -> None:
+    """Mark that this process owns a pinned host offload region.
+
+    Called by CPU-offload and encoder-cache backends after they pin host
+    memory, so ``bind_memory`` can skip process-wide page migration.
+    """
+    global _PINNED_HOST_MEMORY_REGISTERED
+    _PINNED_HOST_MEMORY_REGISTERED = True
+
+
+def pinned_host_memory_registered() -> bool:
+    """Whether a CPU-offload backend registered pinned host memory."""
+    return _PINNED_HOST_MEMORY_REGISTERED
+
 
 def is_arm_cpu() -> bool:
     arch = platform.machine().lower()
@@ -644,6 +666,11 @@ class CpuAlloc:
             anchor_cpu = cpu_pool[0]
             return self.cpu_node.get(anchor_cpu)
 
+        if pinned_host_memory_registered():
+            logger.info(
+                "Skipping process-wide NUMA page migration: a pinned host offload region is registered in this process."
+            )
+            return
         if not shutil.which("migratepages"):
             logger.info("The 'migratepages' command is not available, skipping memory binding.")
             return

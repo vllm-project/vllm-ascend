@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm_ascend.ascend_config import RejectionSamplerConfig
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import rejection_sampler_utils as utils
 
 
@@ -14,7 +15,7 @@ from vllm_ascend.worker.v2.spec_decode import rejection_sampler_utils as utils
 def inputs():
     return dict(
         target_logits=torch.zeros(2, 3),
-        draft_logits=None,
+        draft_logits_cache=None,
         draft_sampled=torch.zeros(2, dtype=torch.int64),
         cu_num_logits=torch.tensor([0, 2], dtype=torch.int32),
         pos=torch.arange(2, dtype=torch.int32),
@@ -104,14 +105,6 @@ def test_unused_entropy_skips_allocations(monkeypatch, inputs, launches, enabled
     assert kwargs["POSTERIOR_ALPHA"] == 0.0
 
 
-def test_entropy_rejects_upstream_block(monkeypatch, inputs, launches):
-    set_config(monkeypatch, enable_entropy_verify=True)
-    with pytest.raises(ValueError, match="cannot be combined"):
-        utils.rejection_sample(**inputs, use_block_verification=True)
-    for mock in launches.values():
-        mock.assert_not_called()
-
-
 @pytest.mark.parametrize(
     "threshold,alpha", [(0, 0.4), (1.01, 0.4), (0.95, -0.1), (float("nan"), 0.4), (0.95, float("nan"))]
 )
@@ -135,10 +128,65 @@ def test_masked_vocab_hint_preserves_npu_resample(monkeypatch, inputs, launches,
     assert args[2] is inputs["target_logits"]
 
 
-def test_disabled_entropy_preserves_upstream_block(monkeypatch, inputs, launches):
-    set_config(monkeypatch)
+@pytest.mark.parametrize("enabled,alpha", [(False, 0.4), (True, 0.0), (True, 0.4)])
+def test_block_verification_with_optional_entropy(monkeypatch, inputs, launches, enabled, alpha):
+    set_config(monkeypatch, enable_entropy_verify=enabled, posterior_alpha=alpha)
     utils.rejection_sample(**inputs, use_block_verification=True)
     launches["_compute_cumulative_log_p_kernel"].assert_called_once()
-    launches["_entropy_partials_kernel"].assert_not_called()
-    assert launches["_probabilistic_rejection_kernel"].call_args.kwargs["USE_BLOCK_VERIFICATION"] is True
+    assert launches["_entropy_partials_kernel"].called is (enabled and alpha > 0)
+    kwargs = launches["_probabilistic_rejection_kernel"].call_args.kwargs
+    assert kwargs["USE_BLOCK_VERIFICATION"] is True
+    assert kwargs["USE_ENTROPY_VERIFY"] is enabled
     assert launches["resample"].call_args.kwargs["use_block_verification"] is True
+
+
+# Upstream's draft slot name must bind keyword calls. The unpacking
+# block and the sharding guard below it split the slot's values into
+# four shapes: None, raw tensor, sharded cache, unsharded cache. The
+# three tests below cover the last three, in code order. None needs no
+# dedicated test: the fixture defaults to it, so every test above
+# already runs it.
+def test_raw_draft_tensor_flows_to_kernels(inputs, launches):
+    draft = torch.zeros(1, 1, 3)
+    inputs["draft_logits_cache"] = draft
+    utils.rejection_sample(**inputs, use_entropy_verify=False)
+    call = launches["_compute_block_stats_kernel"].call_args
+    assert call.args[12] is draft
+    assert call.args[15 if vllm_version_is("0.35.0") else 16] is None
+    assert call.kwargs["HAS_DRAFT_LOGITS"] is True
+
+
+def test_sharded_draft_logits_cache_rejected_before_launch(inputs, launches):
+    inputs["draft_logits_cache"] = SimpleNamespace(values=torch.zeros(1, 1, 3), row_mapping=torch.zeros(1))
+    with pytest.raises(NotImplementedError, match="Batch-sharded"):
+        utils.rejection_sample(**inputs, use_entropy_verify=False)
+    launches["_compute_block_stats_kernel"].assert_not_called()
+
+
+def test_unsharded_draft_logits_cache_values_flow_to_kernels(inputs, launches):
+    draft = torch.zeros(1, 1, 3)
+    inputs["draft_logits_cache"] = SimpleNamespace(values=draft, row_mapping=None)
+    utils.rejection_sample(**inputs, use_entropy_verify=False)
+    call = launches["_compute_block_stats_kernel"].call_args
+    assert call.args[12] is draft
+    assert call.args[15 if vllm_version_is("0.35.0") else 16] is None
+
+
+def test_narrower_draft_vocab_launches_match_upstream_lane(inputs, launches):
+    inputs["draft_logits_cache"] = torch.zeros(1, 1, 2)
+    utils.rejection_sample(**inputs, use_block_verification=True, use_entropy_verify=False)
+
+    for name, draft_width_index in (
+        ("_compute_block_stats_kernel", 15),
+        ("_compute_cumulative_log_p_kernel", 11),
+        ("_compute_local_residual_mass_kernel", 12),
+    ):
+        launches[name].assert_called_once()
+        args = launches[name].call_args.args
+        if vllm_version_is("0.35.0"):
+            assert args[draft_width_index] is None
+        else:
+            assert args[draft_width_index] == 2
+            assert args[draft_width_index + 1] is None
+    stats_args = launches["_compute_block_stats_kernel"].call_args.args
+    assert stats_args[-2] == (2 if vllm_version_is("0.35.0") else 3)

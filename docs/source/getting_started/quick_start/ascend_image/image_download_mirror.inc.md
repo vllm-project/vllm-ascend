@@ -4,7 +4,7 @@
 
     For example, the original image address is:
 
-    ```bash
+    ```text
     quay.io/ascend/vllm-ascend:<TAG>
     ```
 

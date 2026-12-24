@@ -46,6 +46,45 @@ Verify the following before starting the service:
   and port.
 - HCCL and, for a Ray deployment, the Ray resource view are healthy.
 
+For multi-node PP, we recommend a low-latency host network with a link speed
+**greater than 50 Gbit/s** on each node. Slower links can still work, but
+delays in exchanging tensor metadata over Gloo can stall the next pipeline
+stage even when the NPU interconnect is fast.
+
+On each node, set `GLOO_SOCKET_IFNAME` to the local high-speed interface
+before starting vLLM or Ray.
+
+??? tip "Check the network interface and link speed"
+
+    For container deployments, the following steps assume host networking.
+
+    1. In the vLLM runtime environment, find the network interface
+        (`Iface`) for the peer node's IPv4 subnet.
+
+        ```bash
+        route -n
+        ```
+
+    2. For a physical interface, skip to step 3. For a VLAN, run the
+        following command on the host with sufficient privileges.
+        The third column lists the VLAN's parent interface.
+
+        ```bash
+        cat /proc/net/vlan/config
+        ```
+
+    3. On the host, replace `<physical_interface>` with the physical
+        interface name (the parent for a VLAN) and check its link speed and state.
+
+        ```bash
+        cat /sys/class/net/<physical_interface>/{speed,operstate}
+        ```
+
+        An active 200 Gbit/s link shows `200000` (Mbit/s) and `up`.
+
+    Set `GLOO_SOCKET_IFNAME` to the interface identified in step 1,
+    even if it is a VLAN.
+
 ### Single-Node Deployment
 
 The following example demonstrates the minimum PP syntax on two NPUs. Use this
@@ -295,7 +334,7 @@ the model and hardware requirements in the relevant feature guide.
 | Prefix caching | Supported. |
 | Pooling | Supported. |
 | KV Cache Pool | Supported. |
-| Lmhead TP | Supported. |
+| LM head TP | Supported. |
 | MLAPO | Supported. |
 | Multimodal inputs (mm) | Supported. |
 | Multistream MoE | Supported. |
@@ -432,7 +471,7 @@ be balanced.
 | Startup rejects `VLLM_PP_LAYER_PARTITION` | Check that the entry count equals the PP size and that the sum equals the target hidden-layer count. |
 | One PP rank runs out of memory | Check whether it is the last stage or hosts a local drafter. Measure all ranks, then move one target layer at a time. |
 | The first request hangs | Retry with smaller sequence and batch limits. Use `--enforce-eager` to determine whether graph capture is involved, and verify inter-rank communication. |
-| An MP worker cannot join the head node | Verify that both nodes use the same master address, master port, node count, model, and parallel sizes; that each node rank is unique; and that the master port is reachable. The worker command must include `--headless`. |
+| An MP worker cannot join the head node | Verify that both nodes use the same master address, `--master-port`, node count, model, and parallel sizes; that each `--node-rank` is unique; and that the master port is reachable. The worker command must include `--headless`. |
 | A Ray deployment hangs or misses ranks | Verify identical environments, model paths, communication variables, and Ray resources on every node. |
 | A cross-node RoCE MoE deployment fails or hangs after enabling PP and DP | Keep either the PP size or the DP size at `1`; the current `MoeDistributeDispatch` path does not support this combined topology. |
 | P/D handshake times out | Compare the P/D connector topology, `prefill.pp_size`, optional `prefill.pp_layer_partition`, and the available `kv_port` range. |

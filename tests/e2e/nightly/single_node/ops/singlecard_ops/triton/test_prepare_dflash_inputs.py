@@ -3,7 +3,7 @@
 
 import gc
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import Mock
 
 import numpy as np
@@ -16,7 +16,6 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import prepare_dflash_inpu
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as dflash_worker
 
 ACCURACY_CASES = [
@@ -249,6 +248,7 @@ ACCURACY_CASES = [
     },
     {
         "name": "query_position_clamp",
+        # Queries 62 and 63 keep their slots. The three rows past 63 must skip KV writes.
         "req_lens": [2],
         "position_starts": [60],
         "idx_mapping": [1],
@@ -478,6 +478,9 @@ def _build_reference(data, case):
             query_pos = last_valid_pos + 1 + query_off
             ref.input_ids[query_idx] = bonus_token if query_off == 0 else case["parallel_drafting_token_id"]
             ref.query_positions[query_idx] = min(query_pos, max_model_len - 1)
+            if query_pos >= max_model_len:
+                ref.query_slot_mapping[query_idx] = PAD_SLOT_ID
+                continue
             ref.query_slot_mapping[query_idx] = _local_slot(
                 query_pos, block_table[req_idx], block_size, block_stride, cp_rank, cp_size, cp_interleave
             )
@@ -516,14 +519,16 @@ def _assert_exact(actual, expected):
     torch.testing.assert_close(actual, expected_tensor, rtol=0, atol=0, equal_nan=True)
 
 
-def _validate_outputs(data, case, ref):
+def _validate_outputs(data, case, ref, *, query_capacity=None):
     outputs = data.outputs
     num_reqs = case.get("num_reqs_override", data.input_batch.num_reqs)
     total_context = int(data.input_batch.query_start_loc[num_reqs].item())
     total_query = num_reqs * case["num_query_per_req"]
+    if query_capacity is not None:
+        total_query = min(total_query, query_capacity)
 
-    _assert_exact(outputs.input_buffers.input_ids[:total_query], ref.input_ids)
-    _assert_exact(outputs.input_buffers.positions[:total_query], ref.query_positions)
+    _assert_exact(outputs.input_buffers.input_ids[:total_query], ref.input_ids[:total_query])
+    _assert_exact(outputs.input_buffers.positions[:total_query], ref.query_positions[:total_query])
     _assert_exact(outputs.input_buffers.query_start_loc, ref.query_start_loc)
     _assert_exact(outputs.input_buffers.seq_lens, ref.seq_lens)
     # Same contract as upstream's prepare kernel: query rows real, the rest padding.
@@ -531,7 +536,7 @@ def _validate_outputs(data, case, ref):
         outputs.input_buffers.is_padding,
         [False] * total_query + [True] * (case["max_num_tokens"] - total_query),
     )
-    _assert_exact(outputs.query_slot_mapping, ref.query_slot_mapping)
+    _assert_exact(outputs.query_slot_mapping[:query_capacity], ref.query_slot_mapping[:query_capacity])
     _assert_exact(outputs.context_positions[:total_context], ref.context_positions)
     _assert_exact(outputs.context_slot_mapping[:total_context], ref.context_slot_mapping)
     _assert_exact(outputs.sample_indices, ref.sample_indices)
@@ -640,9 +645,8 @@ def test_upstream_prepare_dflash_inputs_with_manager_blocks(case_name, sample_fr
         case["num_speculative_steps"] = case["num_query_per_req"]
     data = _build_inputs(case, "npu")
     args = _impl_args(data, case)
-    if not vllm_version_is("0.34.0"):
-        # vLLM main takes block_stride after block_size. These cache pages are contiguous.
-        args.insert(18, case["block_size"])
+    # vLLM main takes block_stride after block_size. These cache pages are contiguous.
+    args.insert(18, case["block_size"])
     prepare_dflash_inputs(*args)
     _validate_outputs(data, case, _build_reference(data, case))
     _cleanup()
@@ -654,7 +658,7 @@ def test_upstream_prepare_dflash_inputs_with_manager_blocks(case_name, sample_fr
 )
 def test_worker_entry_point_uses_ascend_launcher(monkeypatch):
     case = next(case for case in ACCURACY_CASES if case["name"] == "dcp_manager384_rank5").copy()
-    has_block_stride = not vllm_version_is("0.34.0")
+    has_block_stride = True
     if has_block_stride:
         case["block_stride"] = 768
     data = _build_inputs(case, "npu")
@@ -701,3 +705,41 @@ def test_prepare_dflash_inputs_num_reqs_override() -> None:
     _validate_outputs(data, case, _build_reference(data, case))
     for actual, initial in zip(untouched, initial_values):
         torch.testing.assert_close(actual, initial, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_prepare_dflash_inputs_query_overflow_clamped_to_max_num_tokens() -> None:
+    # Allocate all 16 query rows but allow writes to only 10. The third request
+    # is truncated and the fourth still needs its context KV with no query rows.
+    query_capacity = 10
+    case: dict[str, Any] = {
+        "req_lens": [2, 2, 2, 2],
+        "position_starts": [0, 8, 16, 24],
+        "idx_mapping": [3, 1, 2, 0],
+        "num_sampled": [1, 0, 1, 1],
+        "num_rejected": [0, 0, 1, 0],
+        "max_num_reqs": 4,
+        "max_num_tokens": 16,
+        "max_model_len": 64,
+        "block_size": 4,
+        "num_query_per_req": 4,
+        "num_speculative_steps": 3,
+        "parallel_drafting_token_id": 321,
+    }
+    data = _build_inputs(case, "npu")
+    outputs = data.outputs
+    tails = (
+        outputs.input_buffers.input_ids[query_capacity:],
+        outputs.input_buffers.positions[query_capacity:],
+        outputs.query_slot_mapping[query_capacity:],
+    )
+    initial = [tail.clone() for tail in tails]
+
+    prepare_dflash_inputs_triton(*_impl_args(data, {**case, "max_num_tokens": query_capacity}))
+    _validate_outputs(data, case, _build_reference(data, case), query_capacity=query_capacity)
+    for actual, expected in zip(tails, initial, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    _cleanup()

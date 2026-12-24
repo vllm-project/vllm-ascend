@@ -16,20 +16,25 @@
 # This file is a part of the vllm-ascend project.
 # Adapted from vllm-project/vllm/vllm/worker/gpu_model_runner.py
 #
-"""xlite model runner mixin and the MRV2 subclass for `vllm-ascend`"""
+"""xlite model runner mixin and subclass for `vllm-ascend`"""
 
-from collections.abc import Iterable
+from collections import defaultdict
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any
 
 import torch
 import torch.nn as nn
+from vllm.config import get_layers_from_vllm_config
 from vllm.logger import logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner as NPUModelRunnerV2
-from vllm_ascend.xlite.utils import _TensorRepr
+from vllm_ascend.utils import is_hidden_state_cache_spec
+from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.xlite.xlite import XliteWrapper
 
 
@@ -42,6 +47,9 @@ class XliteModelRunnerMixin:
     """The xlite model forward backend; consistent with :data:`runner_cls`."""
     _runner_enabled: bool = False
     """If :data:`runner_model` is the current model forward backend; otherwise, :data:`fallback_model`."""
+    # Provided by the concrete runner base.
+    kv_caches: list[torch.Tensor]
+    device: torch.device
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         assert get_ascend_config().xlite_graph_config.enabled, "xlite graph must be enabled to use XliteModelRunner"
@@ -86,56 +94,25 @@ class XliteModelRunnerMixin:
         """If the current model forward backend is the xlite runner."""
         return self._runner_enabled
 
-    def _get_flattened_kv_caches(
-        self, kv_caches: list[torch.Tensor] | list[Iterable[torch.Tensor]], /, *, check_is_contiguous: bool = True
-    ) -> list[torch.Tensor]:
-        """Flattens the KV cache list to a single list of tensors.
 
-        Args:
-            kv_caches (list[torch.Tensor] | list[Iterable[torch.Tensor]]): The KV cache list to flatten.
-            check_is_contiguous (bool, optional): If True, checks that each retrieved tensor is contiguous in memory. If
-                any tensor is not contiguous, a ValueError is raised. Default is True.
+class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[misc]
+    """xlite model runner (`vllm_ascend/worker/v2/model_runner.py`).
 
-        Returns:
-            list[torch.Tensor]: The flattened KV cache list.
-        """
-        flattened_kv_caches: list[torch.Tensor] = []
-        for cache in kv_caches:
-            if isinstance(cache, torch.Tensor):
-                flattened_kv_caches.append(cache)
-            elif isinstance(cache, Iterable) and all(isinstance(c, torch.Tensor) for c in cache):  # type: ignore[arg-type]
-                flattened_kv_caches.extend(cache)
-            else:
-                raise TypeError(f"Unexpected kv_cache type: {type(cache)}")
-        if check_is_contiguous and not all(tensor.is_contiguous() for tensor in flattened_kv_caches):
-            raise ValueError("xlite: Found non-contiguous tensor in the KV caches.")
-        return flattened_kv_caches
-
-
-class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: ignore[misc]
-    """xlite model runner for model runner V2 (`vllm_ascend/worker/v2/model_runner.py`).
-
-    Keeps all V2-only adaptations (KV cache regrouping, `decode_query_len` alias, sparse C8 guard,
-    `load_model` signature) here so that the V1 subclass can be removed without touching it.
+    Keeps the runner adaptations (KV cache regrouping, `load_model` signature) in one place.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-
-        enable_sparse_sfa_c8 = self.vllm_config.cache_config.cache_dtype in ["fp8", "int8"]
-        enable_sparse_li_c8 = self.vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"]
-        if enable_sparse_sfa_c8 or enable_sparse_li_c8:
-            logger.error("xlite does not currently support Sparse SFA/LI C8.")
-
-    @property
-    def uniform_decode_query_len(self) -> int:
-        """V1-compatibility alias for the V2 ``decode_query_len`` attribute.
-
-        ``NPUWorker.execute_dummy_batch`` reads the V1 attribute name via ``getattr`` to size DP dummy
-        batches; the attribute was renamed in V2, and without this alias the fallback would silently
-        size them to a single token per rank.
-        """
-        return self.decode_query_len
+        ascend = get_ascend_config()
+        if ascend.enable_sparse_sfa_c8 and self.vllm_config.cache_config.cache_dtype != "int8":
+            raise ValueError("xlite: SFA-C8 supports int8 kv caches only.")
+        if ascend.enable_sparse_li_c8 and self.vllm_config.attention_config.indexer_kv_dtype != "int8":
+            raise ValueError("xlite: LI-C8 supports int8 indexer caches only.")
+        if ascend.enable_sparse_sfa_c8 or ascend.enable_sparse_li_c8:
+            logger.warning_once(
+                "xlite: sparse SFA/LI C8 is pre-release; official support lands in xlite 0.2.0rc8. "
+                "Check that your installed xlite version is >= 0.2.0rc8."
+            )
 
     def get_model(self) -> nn.Module:
         """Returns the unwrapper fallback model. See :meth:`NPUModelRunner.get_model` for details."""
@@ -148,13 +125,17 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
         # NOTE: this will create a circular reference between XliteModelRunner and XliteWrapper instances,
         # but this should be fine since they are both long-lived objects
         self.model = self.runner_model = self.runner_cls(self, self.vllm_config, device=self.device)  # type: ignore[assignment]
+        # model_state.model (EPLB's registered model) == get_mixture_of_experts_model(model).
+        moe_model: Any = get_mixture_of_experts_model(self.fallback_model)
+        if moe_model is not None:
+            moe_model._xlite_eplb_refresh = self.runner_model.adapter_xlite_model._xlite_eplb_refresh
 
     def _dummy_run(self, *args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         """Route dummy/profile runs to the native runnable, bypassing the xlite wrapper.
 
         See :meth:`_bypass_xlite_wrapper` for why dummy runs must not trigger the xlite forward. Delegates every
         argument to the base implementation unchanged. The guards read keyword arguments only; ``uniform_decode``
-        and ``is_profile`` are keyword-only in the V2 base signature, so they cannot arrive positionally here.
+        and ``is_profile`` are keyword-only in the base signature, so they cannot arrive positionally here.
         """
         if not kwargs.get("is_profile", False):
             # DP `execute_dummy_batch` must be routed to xlite forward path to avoid out of sync issues
@@ -171,6 +152,30 @@ class XliteModelRunnerV2(XliteModelRunnerMixin, NPUModelRunnerV2):  # type: igno
         self, kv_cache_config: KVCacheConfig, kv_cache_allocation_context: AbstractContextManager | None = None
     ) -> None:
         super().initialize_kv_cache(kv_cache_config, kv_cache_allocation_context=kv_cache_allocation_context)
-        kv_caches: list[torch.Tensor] = self._get_flattened_kv_caches(self.kv_caches, check_is_contiguous=False)
-        logger.info_once("xlite: registering kv caches to runner model: %s", _TensorRepr(kv_caches, max_it=None))
-        self.runner_model.register_kv_caches(kv_caches)
+        self.runner_model.register_kv_caches(self._xlite_kv_caches(kv_cache_config))
+
+    def _xlite_kv_caches(self, kv_cache_config: KVCacheConfig) -> dict[int, dict[str, Any]]:
+        """Runner caches grouped by owning layer, dropping drafts, kv-sharing aliases and hidden-state-only layers."""
+        drop = {
+            name
+            for name, layer in get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase).items()
+            if layer.is_draft_layer or layer.kv_sharing_target_layer_name is not None
+        } | {
+            name
+            for name, spec in _get_layer_kv_cache_specs(kv_cache_config).items()
+            if is_hidden_state_cache_spec(spec)
+        }
+        by_layer: defaultdict[int, dict[str, Any]] = defaultdict(dict)
+        # One slot mapping/block table serves both cache families; a split allocation desyncs the decode path.
+        if get_ascend_config().enable_sparse_sfa_c8 or get_ascend_config().enable_sparse_li_c8:
+            if not (self.kv_caches_by_layer.keys() - drop).issubset(kv_cache_config.kv_cache_groups[0].layer_names):
+                raise ValueError("xlite: sparse C8 requires a shared block table for MLA and Indexer.")
+        for name, cache in self.kv_caches_by_layer.items():
+            if name in drop:
+                continue
+            try:
+                layer = extract_layer_index(name)
+            except (AssertionError, ValueError) as exc:
+                raise ValueError(f"xlite: cannot resolve the owning layer from KV cache name {name!r}.") from exc
+            by_layer[layer][name] = cache
+        return by_layer

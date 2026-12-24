@@ -1,0 +1,6 @@
+pr: 25503
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a bulk KV pool miss on dedicated Prefill servers after the local prefix cache
+      was cleared, even when the pool held both the hybrid-model prefix and its GDN checkpoint.

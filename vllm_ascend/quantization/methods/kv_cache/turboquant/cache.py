@@ -7,19 +7,24 @@ Block IDs can therefore never alias a different block ID in another group.
 """
 
 import math
+from collections.abc import Sequence
 
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
 
 # Both supported versions expose planning helpers in kv_cache_planning.
-from vllm.v1.core.kv_cache_planning import may_override_num_blocks
 from vllm.v1.kv_cache_interface import (
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
+)
+
+from vllm_ascend.core.kv_cache_compat import (
+    KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.utils import vllm_version_is
 
 from . import SLOT_BYTES, TURBOQUANT_CACHE_DTYPE
 
@@ -28,7 +33,7 @@ from . import SLOT_BYTES, TURBOQUANT_CACHE_DTYPE
 PHYSICAL_STRIDE_ALIGNMENT = 256
 
 
-def uses_turboquant_groups(groups):
+def uses_turboquant_groups(groups: Sequence[KVCacheGroup | KVCacheGroupSpec | None]) -> bool:
     # A pipeline rank may own only C128/SWA layers. Its grouping and physical
     # allocation must still use the same TQ planner as ranks containing C4.
     # Speculator metadata factories may carry ``None`` placeholders for groups
@@ -37,12 +42,8 @@ def uses_turboquant_groups(groups):
     return any(
         getattr(spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE
         for group in groups
-        if group is not None and getattr(group, "kv_cache_spec", None) is not None
-        for spec in (
-            group.kv_cache_spec.kv_cache_specs.values()
-            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-            else (group.kv_cache_spec,)
-        )
+        if group is not None
+        for spec in (group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values())
     )
 
 
@@ -91,7 +92,7 @@ def _alignment(spec):
 
 
 def packed_layout(groups):
-    specs = {name: spec for group in groups for name, spec in group.kv_cache_spec.kv_cache_specs.items()}
+    specs = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     page_alignment = math.lcm(PHYSICAL_STRIDE_ALIGNMENT, *(_alignment(spec) for spec in specs.values()))
     # A block ID belongs to one group at a time. Overlay complete groups
     # with a common stride to avoid fragmentation between small-page bins.
@@ -112,10 +113,9 @@ def pool_bytes_per_block(groups):
     return sum(size for size, _ in packed_layout(groups))
 
 
-def cache_config(vllm_config, groups, available_memory):
+def cache_config(groups, num_blocks):
     layout = packed_layout(groups)
     page_bytes = sum(size for size, _ in layout)
-    num_blocks = may_override_num_blocks(vllm_config, available_memory // page_bytes)
     logger.info(
         "DeepSeek V4 TurboQuant KV: C4 slot=%d bytes, pool bytes/block=%d, groups=%d, blocks=%d",
         SLOT_BYTES,

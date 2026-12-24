@@ -53,7 +53,7 @@ FA3 requires the `flash_attn_npu` package, which provides the `flash_attn_npu_v3
 
 ### Installation
 
-To install the `flash_attn_npu` wheel package, refer to: <https://github.com/MinghuasLab/flash-attention-npu/blob/trainInferConsist/README.md#installation> (trainInferConsist branch).
+To install the `flash_attn_npu` wheel package, refer to: [flash-attention-npu installation instructions](https://github.com/MinghuasLab/flash-attention-npu/blob/trainInferConsist/README.md#installation) (trainInferConsist branch).
 
 ## Enabling Flash Attention 3
 

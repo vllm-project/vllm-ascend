@@ -5,55 +5,41 @@
 from __future__ import annotations
 
 import importlib
-from functools import wraps
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.utils import get_aux_stream, vllm_version_is
+
 if TYPE_CHECKING:
-    from vllm.v1.hisparse.runtime import HiSparseRuntime
+    from vllm.v1.hisparse.runtime import HiSparseIndexGroup, HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+    from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+    from vllm_ascend.hisparse.host_pool import MappedHostTensor
 
-def _install_worker_dma_hooks() -> None:
-    """Adapt Core until it exposes backend hooks for staging and invalidation."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
+def initialize_worker_dma(worker) -> None:
     from vllm_ascend.hisparse.recycled_invalidate import RecycledGroupInvalidator
 
-    original_init = HiSparseConnectorWorker._init_dma
-    if getattr(original_init, "_ascend_row_dma", False):
-        return
+    if worker.is_host_writer:
+        # Core stages int64 slots; the Ascend slot producer uses int32.
+        staging = worker._slot_mapping_staging
+        slots = worker.cache_handles[0].slot_mapping
+        if staging is not None and not staging.num_tokens and slots.device.type == "npu":
+            if slots.dtype == torch.int32:
+                staging.slots = torch.empty(staging.slots.shape, dtype=slots.dtype, device="cpu", pin_memory=True)
+    worker._ascend_recycled_invalidator = RecycledGroupInvalidator.bind(worker)
 
-    @wraps(original_init)
-    def init(worker):
-        original_init(worker)
-        if isinstance(worker.backend, AscendHiSparseBackend):
-            if worker.is_host_writer and worker.shared_host_region is None:
-                # Core allocates int64 staging; the bound Ascend slot producer uses int32.
-                # Cache binding is complete here and precedes graph capture.
-                staging = worker._slot_mapping_staging
-                slots = worker.cache_handles[0].slot_mapping
-                if staging is not None and not staging.num_tokens and slots.device.type == "npu":
-                    if slots.dtype == torch.int32:
-                        staging.slots = torch.empty(
-                            staging.slots.shape, dtype=slots.dtype, device="cpu", pin_memory=True
-                        )
-            worker._ascend_recycled_invalidator = RecycledGroupInvalidator.bind(worker)
 
-    init.__dict__["_ascend_row_dma"] = True
-    HiSparseConnectorWorker._init_dma = init
-    original_invalidate = HiSparseConnectorWorker.invalidate_blocks
-
-    @wraps(original_invalidate)
-    def invalidate(worker, block_ids, request_state_indices):
-        owner = getattr(worker, "_ascend_recycled_invalidator", None)
-        if owner is None or not owner.try_call(worker, block_ids, request_state_indices):
-            return original_invalidate(worker, block_ids, request_state_indices)
-
-    HiSparseConnectorWorker.invalidate_blocks = invalidate
+def packed_cache_row_capacity(cache: torch.Tensor) -> int:
+    """Return the physical row span of a packed cache, including inter-block gaps."""
+    block_stride = cache.stride(0) // cache.stride(1)
+    return (cache.size(0) - 1) * block_stride + cache.size(1)
 
 
 def _allocate_resolver_workspace(runtime: HiSparseRuntime):
@@ -61,11 +47,33 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
 
     return ResolverWorkspace(
         max_rows=runtime.max_swap_rows,
-        hot_size=runtime.region_stride,
+        hot_size=runtime.region_stride if vllm_version_is("0.35.0") else runtime.hot_buffer_stride,
         max_union_rows=runtime.max_union_rows,
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
+        overlap=getattr(runtime, "_ascend_c8_cache", None) is not None,
     )
+
+
+def _bind_overlap_host_cache(runtime: HiSparseRuntime, ops: HiSparseNPUOps) -> None:
+    """Only a fully bound group may publish the leader's refill plan."""
+    group = runtime.index_group
+    leader_ops = ops if runtime is group.leader else group.leader.cache_ops
+    if runtime is not group.leader and leader_ops.overlap_host_cache is None:
+        return
+    cache = getattr(runtime, "_ascend_c8_cache", None)
+    assert ops.workspace is not None
+    if (
+        cache is not None
+        and ops.attention_capacity >= ops.workspace.max_topk
+        and not (group.followers and cache.draft_layer)
+    ):
+        host = runtime.host_cache.unsqueeze(1)
+        address = ops.host_mapping.address_of(host)
+        ops.overlap_host_cache = torch.ops._C_ascend.hisparse_mapped_host_view(host, address)
+        return
+    # Bindings are leader-first. An ineligible follower disables overlap for this binding.
+    leader_ops.overlap_host_cache = None
 
 
 def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -87,6 +95,7 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
     """
     from vllm.v1.worker.workspace import current_workspace_manager
 
+    prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
     for layer in forward_context.values():
         cache = getattr(layer, "hisparse_cache", None)
         if cache is None:
@@ -102,12 +111,41 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
                 key, lambda runtime=runtime: _allocate_resolver_workspace(runtime)
             )
             group._ascend_profiled_resolver = workspace
+            if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
+                prefetch_groups.setdefault(runtime.device, []).append(group)
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
 
+    for device, groups in prefetch_groups.items():
+        stream = get_aux_stream(device, "hisparse_prefetch")
+        for group in groups:
+            group.copy_stream = stream
+
+
+def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
+    """Re-select shared prefetch streams in capture warmup if capture aliases their pool slot."""
+    if torch.npu.is_current_stream_capturing():
+        return
+    prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
+    seen: set[int] = set()
+    for layer in forward_context.values():
+        cache = getattr(layer, "hisparse_cache", None)
+        if cache is None:
+            continue
+        runtime = cache.runtime
+        group = runtime.index_group
+        if id(group) in seen:
+            continue
+        seen.add(id(group))
+        if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
+            prefetch_groups.setdefault(runtime.device, []).append(group)
+    for device, groups in prefetch_groups.items():
+        stream = get_aux_stream(device, "hisparse_prefetch", avoid_current=True)
+        for group in groups:
+            group.copy_stream = stream
+
 
 class AscendHiSparseBackend(HiSparseBackend):
-    # Keep private pools until NPU IPC events interoperate with Core's generic streams.
     stats_dtype = torch.int64
     # Verified for row and page D2H on the installed A5 runtime. Use this
     # conservative bound so the driver never receives an oversized batch.
@@ -115,12 +153,30 @@ class AscendHiSparseBackend(HiSparseBackend):
 
     def __init__(self) -> None:
         self._failed_dma_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._dma_restore: ContextVar[tuple[bool, MappedHostTensor | None]] = ContextVar(
+            "hisparse_dma_restore", default=(False, None)
+        )
+
+    @contextmanager
+    def host_to_device_dma(self, mapping: MappedHostTensor | None = None):
+        # Core's descriptor API shares one entry point for restore and writeback.
+        token = self._dma_restore.set((True, mapping))
+        try:
+            yield
+        finally:
+            self._dma_restore.reset(token)
 
     def check_available(self) -> None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        from vllm_ascend import ascend_config
         from vllm_ascend.hisparse.cache_ops import _load_resolver
-        from vllm_ascend.hisparse.host_pool import install
+        from vllm_ascend.hisparse.host_pool import install, validate_hisparse_pd_order
         from vllm_ascend.utils import bootstrap_custom_op_env
 
+        config = get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG
+        if config is not None:
+            validate_hisparse_pd_order(config)
         install()
         if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
             # A5 disables the global custom-op selection policy. HiSparse still
@@ -134,7 +190,6 @@ class AscendHiSparseBackend(HiSparseBackend):
             if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
                 raise RuntimeError("Ascend HiSparse requires the Ascend swap_blocks_batch operator.")
         _load_resolver()
-        _install_worker_dma_hooks()
 
     def pin_tensor(self, tensor: torch.Tensor) -> None:
         from vllm_ascend.hisparse.host_pool import MappedHostTensor
@@ -162,7 +217,8 @@ class AscendHiSparseBackend(HiSparseBackend):
         attention_capacity = 0
         attention_block_stride = None
         attention_lengths = None
-        if runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn):
+        is_c8 = runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn)
+        if is_c8:
             from vllm_ascend.hisparse.c8 import c8_storage_view
 
             # The resolver consumes virtual page rows. Attention consumes dense
@@ -185,6 +241,18 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_lengths = prepared[1] if prepared is not None else _allocate_attention_lengths(runtime)
             assert attention_lengths is not None
             attention_lengths[1].fill_(attention_view.shape[0])
+        elif getattr(runtime, "_ascend_compact_attention_rows", False):
+            hot = runtime.hot
+            view = hot.attention_cache
+            attention_capacity = packed_cache_row_capacity(view)
+            # Core can expose the gaps between hot blocks as extra attention rows.
+            if (
+                hot.cache.data_ptr() != view.data_ptr()
+                or hot.cache.stride(1) != view.stride(1)
+                or hot.cache.stride(0) != hot.attention_block_stride * view.stride(1)
+                or packed_cache_row_capacity(hot.cache) > attention_capacity
+            ):
+                raise ValueError("HiSparse BF16 resolver and attention views have incompatible row mappings")
         ops = HiSparseNPUOps(
             mapping,
             workspace,
@@ -192,6 +260,8 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
         )
+        if is_c8:
+            _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
         return ops
@@ -215,10 +285,13 @@ class AscendHiSparseBackend(HiSparseBackend):
     def is_current_stream_capturing(self) -> bool:
         return torch.npu.is_current_stream_capturing()
 
-    def gather_resident_rows(self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor) -> None:
+    def gather_device_rows(self, source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor) -> None:
         from .cache_ops import gather_resident_rows
 
         gather_resident_rows(source, destination, row_ids)
+
+    if vllm_version_is("0.35.0"):
+        gather_resident_rows = gather_device_rows
 
     def swap_blocks_batch(self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor) -> None:
         if self._failed_dma_batches:
@@ -226,20 +299,47 @@ class AscendHiSparseBackend(HiSparseBackend):
         limit = self._D2H_BATCH_LIMIT
         count = src.size(0)
         if count > limit and any(t.ndim != 1 or t.size(0) != count or not t.is_contiguous() for t in (src, dst, sizes)):
-            raise ValueError("HiSparse D2H split requires equal-length contiguous descriptor arrays.")
-        submit = torch.ops._C_ascend.swap_blocks_batch
+            raise ValueError("HiSparse DMA split requires equal-length contiguous descriptor arrays.")
+        restoring, mapping = self._dma_restore.get()
+        direction = 0 if restoring else 1
         try:
+            if mapping is not None:
+                self._restore_mapped_pages(src, dst, sizes, mapping)
+                return
+            submit = torch.ops._C_ascend.swap_blocks_batch
             if count <= limit:
-                submit(src, dst, sizes, 1, prefer_small_async=True)
+                submit(src, dst, sizes, direction, prefer_small_async=True)
                 return
             for start in range(0, count, limit):
                 end = min(start + limit, count)
                 # Keep every chunk on Core's current DMA stream and on the batch API.
-                submit(src[start:end], dst[start:end], sizes[start:end], 1, prefer_small_async=False)
-            logger.info_once("[hisparse] Oversized D2H descriptor batch submitted in bounded chunks.", scope="process")
+                submit(src[start:end], dst[start:end], sizes[start:end], direction, prefer_small_async=False)
+            logger.info_once("[hisparse] Oversized DMA descriptor batch submitted in bounded chunks.", scope="process")
         except BaseException:
             # Core publishes its completion only after this method returns. Retain
             # the original storage in the process-cached backend on an uncertain
             # partial submit; Core shutdown drains the stream before freeing payloads.
             self._failed_dma_batches.append((src, dst, sizes))
             raise
+
+    def _restore_mapped_pages(
+        self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, mapping: MappedHostTensor
+    ) -> None:
+        from memfabric_hybrid import offload
+
+        # Followers import a device mapping. Their CPU tensors only describe the owner's offsets.
+        device = mapping.device
+        mapped_src = src.to(device=device, non_blocking=True) + (mapping.device_ptr - mapping.host_address)
+        device_dst = dst.to(device=device, non_blocking=True)
+        lengths = sizes.to(device=device, dtype=torch.int32, non_blocking=True)
+        num_descriptors = src.numel()
+        count = torch.full((1,), num_descriptors, dtype=torch.int32, device=device)
+        result = offload.sparse_copy(mapped_src, device_dst, lengths, count, device)
+        if result not in (None, 0):
+            raise RuntimeError(f"MemFabric HiSparse page restore failed: {result}")
+
+
+class AscendSharedHostHiSparseBackend(AscendHiSparseBackend):
+    """Expose shared Host support during Core cache planning."""
+
+    supports_shared_host_pool = True

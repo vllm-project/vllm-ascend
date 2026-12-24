@@ -102,6 +102,7 @@ def test_worker_requires_shared_expert_tp_on_a_loaded_layer(monkeypatch, has_sha
         SimpleNamespace(finegrained_tp_group=object() if tp_size > 1 else None) if has_shared_experts else None
     )
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.worker_sentinel = None
     worker.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(enable_sleep_mode=False), weight_transfer_config=None
     )
@@ -243,7 +244,7 @@ def test_reused_shared_group_is_destroyed_once(monkeypatch):
     group = MagicMock()
     for name in ["_MLP_TP", "_LMTP", "_EMBED_TP", "_OTP", "_SHARED_EXPERT_TP"]:
         monkeypatch.setattr(parallel_state, name, group)
-    for name in ["_KVPP", "_MC2", "_P_TP", "_DYNAMIC_EPLB"]:
+    for name in ["_KVPP", "_MC2", "_P_TP"]:
         monkeypatch.setattr(parallel_state, name, None)
     parallel_state.destroy_ascend_model_parallel()
     group.destroy.assert_called_once()

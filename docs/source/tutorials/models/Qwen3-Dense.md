@@ -2,6 +2,8 @@
 
 ## 1 Introduction
 
+Qwen3-32B model has been discontinued since vLLM Ascend v0.34.0 and will no longer receive support or fixes in subsequent versions. For deployment, please refer to the [historical version documentation](https://docs.vllm.ai/projects/ascend/en/v0.30.0/tutorials/models/Qwen3-Dense.html).
+
 Qwen3 is the latest generation of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models. Built upon extensive training, Qwen3 delivers groundbreaking advancements in reasoning, instruction-following, agent capabilities, and multilingual support. The Dense variants covered in this document include Qwen3-0.6B, 1.7B, 4B, 8B, 14B, and 32B, along with their quantized versions (W8A8, W4A4, and W8A8SC-310) optimized for Ascend NPU deployment.
 
 This document will demonstrate the main validation steps for Qwen3 Dense models in the vLLM-Ascend environment, including supported features, environment preparation, model quantization, single-node and multi-node deployment, as well as accuracy and performance evaluation. By tailoring service-level configurations to fit different use cases, you can ensure optimal performance across various scenarios.
@@ -60,6 +62,8 @@ These are the recommended numbers of cards, which can be adjusted according to t
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 You can use the official all-in-one Docker image for Qwen3 Dense models.
 
 **Docker Pull:**
@@ -71,7 +75,7 @@ docker pull quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 
 **Docker Run:**
 
-Start the docker image on each node.
+Start the Docker image on each node.
 
 === "Atlas A3 inference products"
 
@@ -91,7 +95,7 @@ Start the docker image on each node.
 
     !!! note
 
-        Atlas A3 inference products have 8 NPUs with a dual-die design, so `ASCEND_VISIBLE_DEVICES=0-15` selects all 16 DIE devices.
+        Atlas A3 inference products have 8 NPUs with a dual-die design, so `ASCEND_VISIBLE_DEVICES=0-15` selects all 16 Die devices.
         If you are on a shared machine, select only the devices you need, for example `ASCEND_VISIBLE_DEVICES=0-7` for NPU 0-3.
 
 === "Atlas A2 inference products"
@@ -119,7 +123,7 @@ Start the docker image on each node.
 
     docker run --rm \
     -e ASCEND_VISIBLE_DEVICES=0-7 \
-    --name vllm-ascend \
+    --name vllm-ascend-env \
     --shm-size=10g \
     -v /root/.cache:/root/.cache \
     -p 8080:8080 \
@@ -132,8 +136,8 @@ Installation Verification:
 After starting the container, run the following command to verify the installation:
 
 ```bash
-# The A2/A3 tabs name the container vllm-ascend-env; the Atlas 300I Duo tab names it vllm-ascend.
-docker ps | grep vllm-ascend
+# The A2/A3 and Atlas 300I Duo tabs name the container vllm-ascend-env.
+docker ps | grep vllm-ascend-env
 ```
 
 Expected result: The container is listed with status Up. You can also verify the vllm-ascend version inside the container:
@@ -187,6 +191,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     # Replace your_model_path with the directory recorded in Section 3.1 Model Weight
     vllm serve your_model_path \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --served-model-name qwen3 \
         --trust-remote-code \
         --quantization ascend \
@@ -206,6 +212,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export ASCEND_RT_VISIBLE_DEVICES=0,1
     # Replace your_model_path with the directory recorded in Section 3.1 Model Weight
     vllm serve your_model_path \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --port 8004 \
         --data-parallel-size 1 \
         --tensor-parallel-size 2 \
@@ -236,6 +244,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export ASCEND_RT_VISIBLE_DEVICES=0
 
     vllm serve Eco-Tech/Qwen3-8B-w8a8sc-310-vllm/TP1/Qwen3-8B-w8a8sc-310-vllm-tp1 \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --host 127.0.0.1 \
         --port 8080 \
         --tensor-parallel-size 1 \
@@ -258,6 +268,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export ASCEND_RT_VISIBLE_DEVICES=0
 
     vllm serve Eco-Tech/Qwen3-14B-w8a8sc-310-vllm/TP1/Qwen3-14B-w8a8sc-310-vllm-tp1 \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --host 127.0.0.1 \
         --port 8080 \
         --tensor-parallel-size 1 \
@@ -280,6 +292,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 
     vllm serve Eco-Tech/Qwen3-32B-w8a8sc-310-vllm/TP4/Qwen3-32B-w8a8sc-310-vllm-tp4 \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --host 127.0.0.1 \
         --port 8080 \
         --tensor-parallel-size 4 \
@@ -305,6 +319,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
 - `--gpu-memory-utilization`: fraction of NPU memory reserved for the KV cache; reduce it when startup or runtime requests report OOM.
 - `--quantization ascend`: required for the W8A8/W4A4/W8A8SC weights listed in Section 3.1; remove it when serving BF16 weights.
 - `--distributed-executor-backend "mp"`: uses multi-process execution for multi-card tensor parallelism.
+- `--enable-auto-tool-choice` and `--tool-call-parser hermes` enable automatic tool selection and parse Qwen3 tool calls into OpenAI-compatible `tool_calls` responses.
 
 !!! note
 
@@ -315,7 +330,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
 
 If the service starts successfully, the following startup log will be displayed:
 
-```text
+```output
 (APIServer pid=<pid>) INFO:     Started server process [<pid>]
 (APIServer pid=<pid>) INFO:     Waiting for application startup.
 (APIServer pid=<pid>) INFO:     Application startup complete.
@@ -399,7 +414,7 @@ models = [
 ais_bench --models vllm_api_general_chat --datasets aime2025_gen_0_shot_chat_prompt --debug
 ```
 
-> The --models parameter value corresponds to the abbr field in the configuration file above. Adjust max_out_len, batch_size, and dataset tasks based on your scenario.
+> The `--models` parameter value corresponds to the config file name (for example, `vllm_api_general_chat` for `vllm_api_general_chat.py`). Adjust `max_out_len`, `batch_size`, and dataset tasks based on your scenario.
 
 ## 8 Performance Evaluation
 
@@ -492,13 +507,13 @@ Please refer to the [vLLM Features](https://docs.vllm.ai/en/stable/features), [v
 
 #### Table 1: Scenario Overview
 
-| Scenario | Deployment Mode | *Total NPUs | Weight Version | Key Considerations |
+| Scenario | Deployment Mode | Total NPUs | Weight Version | Key Considerations |
 |----------|----------------|-------------|----------------|---------------------|
 | High Throughput | Single-Node (TP4) | 4 (Atlas A3 inference products) | W8A8 | 4-card TP maximizes concurrent request processing |
 | Long Context | Single-Node (TP4) | 4 (Atlas A3 inference products) | W8A8 | 4-card TP extends context window for long sequences |
 | Low Latency | Single-Node (TP8) | 8 (Atlas A3 inference products) | W8A8 | 8-card TP reduces per-token latency for interactive responses |
 
-> `*Total NPUs` indicates the total number of NPUs used across all nodes.
+> `Total NPUs` indicates the total number of NPUs used across all nodes.
 
 #### Table 2: Detailed Node Configuration
 
@@ -508,7 +523,7 @@ Please refer to the [vLLM Features](https://docs.vllm.ai/en/stable/features), [v
 | Long Context | Single-Node | 4 | 4 | 1 | Off | Off | On |
 | Low Latency | Single-Node | 8 | 8 | 1 | Off | Off | On |
 
->For detailed parameter descriptions, please refer to the deployment examples in [Section 5.1](#51-single-node-online-deployment).
+> For detailed parameter descriptions, please refer to the deployment examples in [Section 5.1](#51-single-node-online-deployment).
 
 <u>High Throughput Configuration:</u>
 
@@ -518,6 +533,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
+    --enable-auto-tool-choice \
+    --tool-call-parser hermes \
     --served-model-name qwen3 \
     --trust-remote-code \
     --distributed-executor-backend "mp" \
@@ -542,6 +559,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
+    --enable-auto-tool-choice \
+    --tool-call-parser hermes \
     --host <host_ip> \
     --port <port> \
     --served-model-name qwen3 \
@@ -567,6 +586,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
+    --enable-auto-tool-choice \
+    --tool-call-parser hermes \
     --served-model-name qwen3 \
     --trust-remote-code \
     --distributed-executor-backend "mp" \
@@ -591,4 +612,8 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This section only covers issues specific to Qwen3 Dense models.
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This section covers issues specific to Qwen3 Dense models and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
+
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

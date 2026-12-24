@@ -39,7 +39,7 @@ def hook_scope(root, *, composite=True):
         "get_kv_transfer_group": lambda: root,
         "has_kv_transfer_group": Mock(return_value=True),
         "is_v1_kv_transfer_group": Mock(return_value=True),
-        "record_attention_prefetch_start": Mock(),
+        "record_attention_load_kv": Mock(),
     }
     for name in (
         "_kv_layer_transfer_connectors",
@@ -131,6 +131,7 @@ class TestStandardConnectorHooks(unittest.TestCase):
                 _get_layer_metadata=lambda _: layer_metadata,
                 _update_caches=lambda *args: events.append("cache-only-write"),
                 _prepare_inputs_and_caches=prepare_inputs_and_caches,
+                _supply_cache_pages=Mock(),
                 _select_sparse_indices=Mock(),
                 _forward_attention=Mock(),
                 _project_output=lambda *args, **kwargs: events.append("project"),
@@ -149,7 +150,7 @@ class TestStandardConnectorHooks(unittest.TestCase):
         load(ATTENTION, "dsa_v41_write_kv", scope)
         load(ATTENTION, "dsa_v41_forward", scope)
         hidden = torch.ones(1)
-        scope["dsa_v41_write_kv"](hidden, hidden, "cut")
+        scope["dsa_v41_write_kv"](hidden, "cut")
         scope["dsa_v41_forward"](hidden, hidden, "cut")
         self.assertEqual(events, ["wait", "cache-only-write", "wait", "final-write", "project", "save"])
         scope["maybe_save_kv_layer_to_connector"].assert_called_once_with("cut", attn.dsa_attn.swa_cache_layer.kv_cache)
@@ -168,7 +169,7 @@ class TestStandardConnectorHooks(unittest.TestCase):
         self.assertEqual(events, [])
 
     def test_standard_connector_drives_full_sparse_sequence(self):
-        worker, store, _ = make_shared_worker(self, bounded=True, draft=True)
+        worker, store, _ = make_shared_worker(self, bounded=True, draft=True, mark_dspark_draft=False)
         meta = metadata(worker)
         conn = AscendStoreConnector.__new__(AscendStoreConnector)
         conn.use_layerwise = conn.can_put = True
@@ -181,10 +182,10 @@ class TestStandardConnectorHooks(unittest.TestCase):
             name = f"model.layers.{layer}.v41_attn" if layer < 12 else f"model.mtp.layers.{layer - 12}.v41_attn"
             conn.wait_for_layer_load(name)
             conn.save_kv_layer(name, [], None)
-        self.assertTrue(store.published)  # the final layer hook completed the save
         conn.finish_forward()
         conn.wait_for_save()
         conn.get_finished(set())
+        conn.handle_preemptions(meta)
         self.assertTrue(store.published)
         self.assertFalse(store.leases)
 

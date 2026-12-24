@@ -26,3 +26,6 @@ msgstr "本节提供 vLLM Ascend 功能的详细使用指南。"
 
 msgid "- [Shared host Engram over HIXL](shared_engram_rdma.md)"
 msgstr "- [通过 HIXL 共享主机 Engram](shared_engram_rdma.md)"
+
+msgid "- [Share a Qwen PLE table across services](qwen_shared_ple.md)"
+msgstr "- [在多个服务间共享 Qwen PLE 表](qwen_shared_ple.md)"

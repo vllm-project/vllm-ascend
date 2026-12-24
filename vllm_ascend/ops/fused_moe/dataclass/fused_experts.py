@@ -69,8 +69,6 @@ class MoEWeights:
 
     w1: torch.Tensor | list[torch.Tensor]
     w2: torch.Tensor | list[torch.Tensor]
-    w1_bias: torch.Tensor | None = None
-    w2_bias: torch.Tensor | None = None
     w1_scale: torch.Tensor | list[torch.Tensor] | None = None
     w2_scale: torch.Tensor | list[torch.Tensor] | None = None
     w1_scale_bias: torch.Tensor | list[torch.Tensor] | None = None
@@ -104,7 +102,6 @@ class MoEFusedExpertsInput:
     layer: torch.nn.Module | None = None
     activation: MoEActivation | str = MoEActivation.SILU
     need_trans: bool = False
-    dynamic_eplb: bool = False
     # Optional per-layer MoE LoRA state (vllm_ascend.lora MoELoRAContext).
     # ``Any`` avoids coupling the core contracts to the LoRA module; only the
     # unquant MLP path reads it, and only when a LoRA adapter is active.
@@ -118,7 +115,6 @@ def build_fused_experts_input(
     topk_ids: torch.Tensor,
     layer=None,
     quant_type: QuantType,
-    dynamic_eplb: bool,
     w1: torch.Tensor | list[torch.Tensor] | None = None,
     w2: torch.Tensor | list[torch.Tensor] | None = None,
     expert_map: torch.Tensor | None = None,
@@ -128,8 +124,6 @@ def build_fused_experts_input(
     pertoken_scale: torch.Tensor | None = None,
     activation: MoEActivation | str = MoEActivation.SILU,
     need_trans: bool = False,
-    w1_bias: torch.Tensor | None = None,
-    w2_bias: torch.Tensor | None = None,
     comm_quant_mode: int | None = None,
     mxfp_act_quant_type: torch.dtype | None = None,
     mxfp_weight_quant_type: torch.dtype | None = None,
@@ -153,8 +147,6 @@ def build_fused_experts_input(
         weights=MoEWeights(
             w1=w1,
             w2=w2,
-            w1_bias=w1_bias,
-            w2_bias=w2_bias,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             w1_scale_bias=w1_scale_bias,
@@ -171,7 +163,6 @@ def build_fused_experts_input(
         ),
         activation=activation,
         need_trans=need_trans,
-        dynamic_eplb=dynamic_eplb,
         layer=layer,
         quant=build_quant_params(
             quant_type=quant_type,

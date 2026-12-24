@@ -6,18 +6,28 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model
 
 
-@pytest.mark.parametrize(("pcp_size", "prefix_caching"), [(1, True), (2, True), (2, False)])
-@pytest.mark.parametrize("dp_size", [1, 2])
-@pytest.mark.parametrize("pp_size", [1, 2])
-@pytest.mark.parametrize("sequence_parallel", [False, True])
-def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size, pp_size, sequence_parallel):
+def _pool_transfer(role="kv_producer", pool_layerwise=True):
+    connectors = [
+        {
+            "kv_connector": name,
+            "kv_role": role,
+            "kv_connector_extra_config": {"use_layerwise": use_layerwise},
+        }
+        for name, use_layerwise in (("MooncakeConnectorV2", True), ("AscendStoreConnector", pool_layerwise))
+    ]
+    return KVTransferConfig(
+        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": connectors}
+    )
+
+
+def _replay_layout(pcp_size, dcp_size, prefix_caching, dp_size, pp_size, sequence_parallel):
     model = SimpleNamespace(
         config=SimpleNamespace(kv_source_layer_ids=[0], sliding_window=2, engram_layer_ids=[]),
         end_layer=3,
@@ -35,13 +45,27 @@ def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size,
             pipeline_parallel_size=pp_size,
             prefill_context_parallel_size=pcp_size,
             data_parallel_size=dp_size,
-            decode_context_parallel_size=1,
+            tensor_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
             use_ubatching=False,
         ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(enforce_eager=True),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE if dcp_size > 1 else CUDAGraphMode.FULL_DECODE_ONLY
+        ),
         speculative_config=None,
         lora_config=None,
     )
+    return model, config
+
+
+@pytest.mark.parametrize(("pcp_size", "prefix_caching"), [(1, True), (2, True), (2, False)])
+@pytest.mark.parametrize("dp_size", [1, 2])
+@pytest.mark.parametrize("pp_size", [1, 2])
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size, pp_size, sequence_parallel):
+    model, config = _replay_layout(pcp_size, 1, prefix_caching, dp_size, pp_size, sequence_parallel)
     replay = replay_mod.make_decoder_replay(model, config)
     if sequence_parallel:
         assert replay is None
@@ -49,6 +73,49 @@ def test_decoder_replay_with_parallel_layouts(pcp_size, prefix_caching, dp_size,
         return
     assert replay is not None
     assert model.decoder_replay_start == 1
+
+
+@pytest.mark.parametrize(
+    "overrides,reason",
+    [
+        ({}, None),
+        ({"tensor_parallel_size": 2}, "TP=1"),
+        ({"pipeline_parallel_size": 2}, "PP=1"),
+        ({"prefill_context_parallel_size": 4}, "PCP=DCP"),
+        ({"pool_only": True}, "pure P-to-D producer"),
+        ({"role": "kv_consumer"}, "pure P-to-D producer"),
+        ({"role": "kv_both"}, "pure P-to-D producer"),
+        ({"pool_layerwise": False}, "layerwise KV pooling"),
+        ({"eager": False}, "enforce_eager"),
+        ({"sequence_parallel": True}, "sequence parallelism"),
+        ({"use_ubatching": True}, "microbatching"),
+    ],
+)
+def test_decoder_replay_dcp_producer(overrides, reason, monkeypatch):
+    model, config = _replay_layout(2, 2, False, 2, 1, overrides.get("sequence_parallel", False))
+    for key in ("tensor_parallel_size", "pipeline_parallel_size", "prefill_context_parallel_size", "use_ubatching"):
+        if key in overrides:
+            setattr(config.parallel_config, key, overrides[key])
+    config.model_config.enforce_eager = overrides.get("eager", True)
+    config.kv_transfer_config = _pool_transfer(
+        role=overrides.get("role", "kv_producer"), pool_layerwise=overrides.get("pool_layerwise", True)
+    )
+    if overrides.get("pool_only"):
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="AscendStoreConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"use_layerwise": True},
+        )
+    warnings = []
+    monkeypatch.setattr(replay_mod.logger, "warning_once", lambda fmt, msg: warnings.append(msg))
+    replay = replay_mod.make_decoder_replay(model, config)
+    if reason is None:
+        assert replay is not None
+        assert model.decoder_replay_start == 1
+    else:
+        assert replay is None
+        assert model.decoder_replay_start == model.end_layer
+        assert reason in warnings[0]
 
 
 def test_packed_replay_compacts_sparse_lengths_with_indices(monkeypatch):
@@ -234,13 +301,7 @@ def test_untrimmed_replica_enters_decoder_context_without_gathering():
     assert torch.equal(buffer, torch.arange(6))
 
 
-@pytest.mark.parametrize(
-    "num_layers,replay_start,selected",
-    [(3, start, selected) for start in (0, 1, 2) for selected in ((), (0,), (1,), (2,), (0, 2), (1, 2), (0, 1, 2))]
-    + [(40, start, (37, 38, 39)) for start in (37, 38, 39)],
-)
-@pytest.mark.parametrize("compacted", [False, True])
-def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, replay_start, selected, compacted):
+def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacted):
     monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
     seen = []
 
@@ -250,7 +311,7 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
         def __init__(self, index):
             self.layer_idx = index
 
-        def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None):
+        def __call__(self, positions, hidden, mix, unused, input_ids, image_mask=None, **kwargs):
             seen.append((self.layer_idx, positions.tolist()))
             return hidden + 1, mix
 
@@ -275,7 +336,6 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     model.needs_moe_input_ids = False
     model.decoder_replay_start = replay_start
     model.aux_hidden_state_layers = selected
-    model.decoder_replay_layer_name = "decoder_replay"
     replay = replay_mod.AscendDecoderReplayLayers(
         2, model._run_replay_layers, [], write_batch_kv=model.layers[replay_start].write_kv
     )
@@ -284,13 +344,11 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     replay.context_factory = nullcontext
     model.decoder_replay_layers = replay
 
-    context = SimpleNamespace(no_compile_layers={model.decoder_replay_layer_name: replay})
-    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: context)
-    monkeypatch.setattr(
-        torch.ops.vllm, "dsv41_decoder_replay_forward", replay_mod.dsv41_decoder_replay_forward, raising=False
-    )
-    result = DeepseekV41Model.forward(
-        model,
+    return model, seen
+
+
+def _forward_replay_model(model):
+    return model.forward(
         torch.arange(4),
         torch.arange(4),
         None,
@@ -298,6 +356,39 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
         engram_lookups={},
         engram_mask=torch.empty(0, dtype=torch.bool),
     )
+
+
+def test_replay_checks_auxiliary_output_count(monkeypatch):
+    model, _ = _make_replay_model(monkeypatch, 1, 0, (0,), False)
+    model.decoder_replay_layers.run_layers = lambda hidden, mix, positions, input_ids: (hidden, mix)
+    with pytest.raises(RuntimeError, match="returned 0 auxiliary outputs, expected 1"):
+        _forward_replay_model(model)
+
+
+def test_replay_compacts_image_mask_with_input_ids(monkeypatch):
+    model, _ = _make_replay_model(monkeypatch, 1, 0, (), True)
+    model.needs_moe_input_ids = True
+    mask = torch.tensor([False, True, True, False])
+    monkeypatch.setattr(model_mod, "prepare_mega_gate_image_mask", lambda ids, config: mask)
+
+    def run_layers(hidden, mix, positions, input_ids, image_token_mask):
+        assert input_ids.tolist() == [2, 3]
+        assert image_token_mask.tolist() == [True, False]
+        return hidden, mix
+
+    model.decoder_replay_layers.run_layers = run_layers
+    _forward_replay_model(model)
+
+
+@pytest.mark.parametrize(
+    "num_layers,replay_start,selected",
+    [(3, start, selected) for start in (0, 1, 2) for selected in ((), (0,), (1,), (2,), (0, 2), (1, 2), (0, 1, 2))]
+    + [(40, start, (37, 38, 39)) for start in (37, 38, 39)],
+)
+@pytest.mark.parametrize("compacted", [False, True])
+def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, replay_start, selected, compacted):
+    model, seen = _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacted)
+    result = _forward_replay_model(model)
     output, aux = result if selected else (result, [])
     all_rows = [0, 1, 2, 3]
     if compacted:
@@ -318,15 +409,24 @@ def test_model_replays_only_layers_after_kv_sources(monkeypatch, num_layers, rep
     # In particular, an ID equal to replay_start belongs to the replay suffix.
     # Compare its active rows directly with regular forward on the same input.
     model.decoder_replay_layers = None
-    regular = model.forward(
-        torch.arange(4),
-        torch.arange(4),
-        None,
-        inputs_embeds=torch.ones(4, 1),
-        engram_lookups={},
-        engram_mask=torch.empty(0, dtype=torch.bool),
-    )
+    regular = _forward_replay_model(model)
     regular_aux = regular[1] if selected else []
     for actual, reference, index in zip(aux, regular_aux, selected):
         rows = slice(2, None) if compacted and index >= replay_start else slice(None)
         torch.testing.assert_close(actual[rows], reference[rows])
+
+
+@pytest.mark.parametrize("num_late_aux", [0, 3])
+def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux):
+    selected = tuple(range(num_late_aux))
+    model, seen = _make_replay_model(monkeypatch, 3, 0, selected, False)
+    model.decoder_replay_layers.skip_decoder = True
+    monkeypatch.setattr(model_mod, "prepare_mega_gate_image_mask", lambda *_: torch.zeros(4, dtype=torch.bool))
+
+    result = _forward_replay_model(model)
+    output, late_aux = result if selected else (result, [])
+
+    assert seen == [("write_kv_0", [0, 1, 2, 3])]
+    assert output.shape == (4, 1) and output.count_nonzero() == 0
+    assert len(late_aux) == num_late_aux
+    assert all(t.shape == (4, 1) and t.count_nonzero() == 0 for t in late_aux)

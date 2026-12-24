@@ -37,7 +37,9 @@ It is recommended to download the model weight to a local directory such as `/ro
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
-Select an image based on your machine type and start the docker image on your node. Refer to [using docker](../../getting_started/installation.md#installation-prebuilt-image).
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
+Select an image based on your machine type and start the Docker image on your node. Refer to [using Docker](../../getting_started/installation.md#installation-prebuilt-image).
 
 It is **recommended to use the latest release candidate (rc) version or the latest official version** of the `vllm-ascend` image. As a minimum-version requirement, use `vllm-ascend:v0.23.0rc1-310p` (or a later `-310p`) image. For Atlas 200I Pro on openEuler, use the matching `-310p-openeuler` image.
 
@@ -175,6 +177,8 @@ The following examples use FP16 weights from ModelScope. Replace `MODEL_PATH` wi
     export MODEL_PATH=Qwen/Qwen3.5-2B
 
     vllm serve $MODEL_PATH \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen3_coder \
     --host 127.0.0.1 \
     --port 8080 \
     --tensor-parallel-size 1 \
@@ -204,6 +208,8 @@ The following examples use FP16 weights from ModelScope. Replace `MODEL_PATH` wi
     export MODEL_PATH=Qwen/Qwen3.5-4B
 
     vllm serve $MODEL_PATH \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen3_coder \
     --host 127.0.0.1 \
     --port 8080 \
     --tensor-parallel-size 1 \
@@ -233,6 +239,8 @@ The following examples use FP16 weights from ModelScope. Replace `MODEL_PATH` wi
     export MODEL_PATH=Qwen/Qwen3.5-9B
 
     vllm serve $MODEL_PATH \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen3_coder \
     --host 127.0.0.1 \
     --port 8080 \
     --tensor-parallel-size 1 \
@@ -257,6 +265,7 @@ Key Parameter Descriptions:
 - `--dtype float16` must be set on Atlas 300I Duo and Atlas 200I Pro. These devices only support the FP16 data type.
 - `--mamba-ssm-cache-dtype` sets the data type of the Mamba SSM cache. On Atlas 300I Duo and Atlas 200I Pro, only `float16` is supported.
 - `--speculative-config` uses `qwen3_5_mtp` for Qwen3.5 Dense models that include an MTP head. It is recommended to set `num_speculative_tokens` to `1`.
+- `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 - `--compilation-config` contains configurations related to the aclgraph graph mode:
     - `"cudagraph_mode"`: `"FULL_DECODE_ONLY"` is recommended.
     - `"cudagraph_capture_sizes"`: when tensor parallelism (TP) is enabled, hardware event-id constraints allow at most two capture sizes (for example, `[1, 8]`). With MTP, calculate each capture size as `n * (num_speculative_tokens + 1)`, where `n` is a capture size for the deployment without MTP. For example, when `num_speculative_tokens` is `1`, the non-MTP sizes `[1,2,4,8]` become `[2,4,8,16]`.
@@ -377,6 +386,14 @@ Please refer to the [Public Performance Tuning Documentation](../../developer_gu
 
 Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) for detailed feature descriptions.
 
+**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command
+for cold requests that share a long prefix and have different suffixes.
+Check HBM usage, since retaining more checkpoints can increase cache use.
+
 ## 10 FAQ
 
 For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md).
+
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

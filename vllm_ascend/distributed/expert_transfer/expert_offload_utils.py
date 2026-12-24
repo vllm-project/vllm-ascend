@@ -113,8 +113,22 @@ def initialize(runner: NPUModelRunner) -> None:
 def prepare_batch(runner: NPUModelRunner, batch_state) -> None:
     expert_offload_manager = get_manager(getattr(runner, "model", None))
     if expert_offload_manager is not None:
-        # Dummy batches have no request state and use the full expert pool.
-        expert_offload_manager.has_prefill = batch_state is None or batch_state.has_prefill
+        expert_offload_manager.prepare_batch(batch_state)
+        # Dummy/profile forwards must not become routing history.
+        has_prefill = batch_state is None or batch_state.has_prefill
+        is_dummy = runner.model_state.kvpp_is_dummy_run
+        num_tokens = getattr(batch_state, "num_tokens", 0) if not has_prefill and not is_dummy else 0
+        expert_offload_manager.prepare_cache_observation(num_tokens, has_prefill=has_prefill)
+
+
+def prepare_inputs(model: torch.nn.Module | None, input_batch) -> None:
+    if (manager := get_manager(model)) is not None:
+        manager.prepare_inputs(input_batch)
+
+
+def prepare_capture(model: torch.nn.Module | None, input_batch) -> None:
+    if (manager := get_manager(model)) is not None:
+        manager.prepare_capture(input_batch)
 
 
 def prepare_graph_capture(graph_manager: ModelAclGraphManager, needs_capture: Callable[[], bool]) -> None:
@@ -126,5 +140,5 @@ def prepare_graph_capture(graph_manager: ModelAclGraphManager, needs_capture: Ca
 def shutdown(runner: NPUModelRunner) -> None:
     expert_offload_manager = get_manager(getattr(runner, "model", None))
     if expert_offload_manager is not None:
-        expert_offload_manager.unsubscribe_graph_streams()
+        expert_offload_manager.shutdown()
         del runner.model._expert_offload_manager

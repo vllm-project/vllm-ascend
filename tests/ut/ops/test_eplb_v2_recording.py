@@ -11,6 +11,8 @@ from vllm_ascend.distributed.eplb import eplb_state as state_module
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
 
+pytestmark = pytest.mark.usefixtures("mock_npu_histc")
+
 
 def _forward_context():
     """A context like the one every forward enters, with its own extras dict."""

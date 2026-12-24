@@ -1,6 +1,6 @@
 # Prefill-Decode Disaggregation (Qwen2.5-VL)
 
-## Getting Started
+## 1. Introduction
 
 vLLM-Ascend now supports prefill-decode (PD) disaggregation. This guide provides step-by-step instructions to verify this feature in resource-constrained environments.
 
@@ -12,13 +12,11 @@ For disjoint P/D device assignments and the interaction between
 `ASCEND_RT_VISIBLE_DEVICES` and `--device-ids`, see
 [NPU Device Selection](../../user_guide/configuration/device_selection.md#prefill-decode-disaggregation).
 
-## Verify Communication Environment
+## 2. Network Preparation and Verification
 
-### Verification Process
+Execute the following commands in sequence. The results must all be `success` and the status must be `UP`.
 
 1. Single Node Verification:
-
-    Execute the following commands in sequence. The results must all be `success` and the status must be `UP`:
 
     ```bash
     # Check the remote switch ports
@@ -61,11 +59,11 @@ For disjoint P/D device assignments and the interaction between
     for i in {0..7}; do hccn_tool -i $i -tls -g ; done | grep switch
     ```
 
-## Run with Docker
+## 3. Container Environment Preparation
 
 Start a Docker container. The command needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host and selects the NPUs with `ASCEND_VISIBLE_DEVICES`.
 
-```bash
+```shell
 # Update the vllm-ascend image
 export IMAGE=m.daocloud.io/quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
 export NAME=vllm-ascend
@@ -82,7 +80,7 @@ docker run --rm \
 -it $IMAGE bash
 ```
 
-## Install Mooncake
+## 4. Mooncake Component Preparation
 
 Mooncake is the serving platform for Kimi, a leading LLM service provided by Moonshot AI. Installation and Compilation Guide: <https://github.com/kvcache-ai/Mooncake?tab=readme-ov-file#build-and-use-binaries>.
 First, we need to obtain the Mooncake project. Refer to the following command:
@@ -131,7 +129,9 @@ Set environment variables.
 export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LIBRARY_PATH
 ```
 
-## Prefiller/Decoder Deployment
+## 5. Deployment Configuration Reference
+
+### 5.1 Timeouts and KV Leases
 
 !!! note "Timeout for long sequences or high concurrency"
 
@@ -148,6 +148,8 @@ export LD_LIBRARY_PATH=/usr/local/lib64/python3.12/site-packages/mooncake:$LD_LI
     The value is in seconds: `1800` allows 30 minutes before timeout.
 
     Increasing this timeout generally does not affect inference accuracy or performance during normal operation. If a decoder (D) node fails while requests still have KV caches on the prefiller (P) node that the decoder has not received, a longer timeout delays releasing those caches. They continue to occupy HBM, reducing the memory available for other requests on the P node until they are released.
+
+## 6. Start Prefiller and Decoder
 
 We can run the following scripts to launch a server on the prefiller/decoder NPU, respectively.
 
@@ -223,11 +225,25 @@ We can run the following scripts to launch a server on the prefiller/decoder NPU
       }'
     ```
 
-If you want to run "2P1D" (two Prefiller and one Decoder), please set ASCEND_RT_VISIBLE_DEVICES and port to different values for each P process.
+If you want to run "2P1D" (two Prefiller and one Decoder), please set `ASCEND_RT_VISIBLE_DEVICES` and port to different values for each P process.
 
-## Example Proxy for Deployment
+## 7. Example Proxy for Deployment
 
 Run a proxy server on the same node with the prefiller service instance. You can get the proxy program in the repository's examples: [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
+
+!!! warning "Proxy API compatibility"
+
+    The example proxy exposes generation routes for `POST /v1/completions` and
+    `POST /v1/chat/completions` only. It does **not** support the OpenAI Responses
+    API (`POST /v1/responses`) or the Anthropic Messages API (`POST /v1/messages`).
+    These unsupported routes return HTTP 404; the proxy does not forward them
+    to the backend or translate their request and response formats.
+
+    Backend vLLM support for these APIs does not make them available through the
+    proxy. Configure clients to use Completions or Chat Completions; changing
+    only the base URL of a Responses or Messages client is insufficient.
+    The `messages` field in a Chat Completions request is distinct from the
+    unsupported `/v1/messages` endpoint.
 
 ```shell
 python load_balance_proxy_server_example.py \
@@ -245,9 +261,9 @@ python load_balance_proxy_server_example.py \
 | --prefiller-ports | All prefiller ports |
 | --decoder-ports | All decoder ports |
 
-## Verification
+## 8. Verify the Deployment
 
-### Decode health probes without a prefill service
+### 8.1 Decode health probes without a prefill service
 
 With `MooncakeConnectorV2`, send a request directly to D with
 `do_virtual: true` and `do_remote_prefill: true` in `kv_transfer_params` to
@@ -279,7 +295,7 @@ disable prefix caching for this check, and request only a small number of output
 A successful probe confirms request completion on D. Generated text is not an
 accuracy result because historical KV cache was not transferred.
 
-### Normal PD inference
+### 8.2 Normal PD inference
 
 Check service health using the proxy server endpoint.
 

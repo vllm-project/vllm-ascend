@@ -1,28 +1,37 @@
 name: Merge Conflict Labeler
 on:
   push:
+    branches: ['**']
   pull_request_target:
-    types: [synchronize]
+    types: [opened, reopened, synchronize]
+  schedule:
+    # Revisit PRs whose mergeability was still unknown after the last scan.
+    - cron: '37 * * * *'
+  workflow_dispatch:
 
-concurrency:
-  # PR-side debounce: a burst of synchronize events on the same PR (e.g. a
-  # mass rebase) collapses into one run, only the newest checks the label.
-  # The push event keeps its own group per branch on purpose - every main
-  # push must re-check all PRs against the new base and must not cancel
-  # unrelated in-flight checks on other branches.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
   main:
-    runs-on: linux-amd64-cpu-1-hk
+    concurrency:
+      # Only coalesce work in the same scope. A PR update can run during a branch scan.
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || 'full' }}
+      cancel-in-progress: false
+    runs-on: linux-cpu-1
+    timeout-minutes: 15
     steps:
-      - name: check if prs are dirty
-        uses: eps1lon/actions-label-merge-conflict@v3
+      - name: Reconcile merge conflict labels
+        # Labeling is best effort. The hourly scan can pick up missed changes.
         continue-on-error: true
-        with:
-          dirtyLabel: "merge-conflicts"
-          repoToken: "${{ secrets.GITHUB_TOKEN }}"
-          retryAfter: 10
-          retryMax: 3
-          commentOnDirty: "This pull request has conflicts, please resolve those before we can evaluate the pull request."
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Omit ref so the Contents API always serves the default branch, even for fork PRs.
+          curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/merge_conflict_label.py" \
+            -o "$RUNNER_TEMP/merge_conflict_label.py"
+          python3 -u "$RUNNER_TEMP/merge_conflict_label.py"

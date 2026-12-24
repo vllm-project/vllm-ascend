@@ -11,7 +11,7 @@ In the measured DeepSeek-R1-W8A8 deployment below, the four knobs together saved
 All knobs shard weights over a process group built along the DP axis, and every rank of that group joins the exchange on every engine step.
 
 - **embedding / LM head (fixed-capacity exchanges)**: the exchange always runs at a fixed, deployment-wide capacity regardless of the real per-step token count, and the padding tail is trimmed afterwards. For embedding, the op pads token IDs to `max(potential_max_tokens, max_num_batched_tokens)` before an `all_gather`, looks up its vocabulary shard, and `reduce_scatter`s the embeddings back to the original owners — prefill-sized steps included. For the LM head, the runner pads the sampled hidden-state rows to `max_num_reqs * decode_query_len` before `all_gather → vocab-sharded GEMM → all_to_all`, and idle DP ranks join through a dummy `compute_logits` at the same capacity. Because the collective shapes never depend on the step, these knobs work in eager and graph mode, in both prefill and decode.
-- **o_proj / MLP (per-step exchanges that require decode-shaped steps)**: the exchange is sized by the actual step. MLP runs plain `all_gather` (gate_up) / `reduce_scatter` (down) whose shapes follow the real token count, so every rank in the group must forward the same number of tokens on every step. o_proj pads to a static capacity — `potential_max_tokens`, the deployment-wide step bound (the largest cudagraph capture size, and at least the largest decode-shaped step) — and fails explicitly beyond it. These knobs are supported only in graph-dispatched P/D decode deployments, where steps stay decode-shaped and aligned across the DP group — see the [preconditions for o_proj / MLP TP](#preconditions-for-o_proj--mlp-tp) and the runtime guard against eagerly dispatched steps.
+- **o_proj / MLP (per-step exchanges that require decode-shaped steps)**: the exchange is sized by the actual step. MLP runs plain `all_gather` (gate_up) / `reduce_scatter` (down) whose shapes follow the real token count, so every rank in the group must forward the same number of tokens on every step. o_proj pads to a static capacity — `potential_max_tokens`, the deployment-wide step bound (the largest cudagraph capture size, and at least the largest decode-shaped step) — and fails explicitly beyond it. These knobs are supported only in graph-dispatched P/D decode deployments, where steps stay decode-shaped and aligned across the DP group — see the [preconditions](#preconditions-for-o_proj-mlp-tp) and the runtime guard against eagerly dispatched steps.
 - **QKV IProj (per-step exchanges with padding)** shards the GLM-5.3-Flash KDA Q/K/V and beta projection weights by head. Each rank pads its hidden states to a shared capacity from the DP token counts before `all_gather`, including idle ranks. After projection, `all_to_all` restores the full set of heads on each request's DP owner and overlaps with the local forget and gate up-projections. Each owner runs the recurrent core and keeps its convolution and recurrent state. Configure output projection TP independently with `oproj_tensor_parallel_size`.
 
 ### Usage Scenarios
@@ -21,7 +21,7 @@ Fine-grained TP is designed for the **decode instance** of PD separation, where 
 | Scenario | Components that can be enabled | Applicable Conditions |
 |----------|-------------------------------|------------------------|
 | MoE serving with embedding / LM head TP — a standalone instance (optionally stacked with standard TP) or a PD decode node | embedding / LM head | MoE model, sizes evenly divide `data_parallel_size` |
-| P/D-disaggregated decode (D) node | o_proj / MLP / embedding / LM head | The o_proj / MLP knobs require the full [preconditions for o_proj / MLP TP](#preconditions-for-o_proj--mlp-tp) |
+| P/D-disaggregated decode (D) node | o_proj / MLP / embedding / LM head | The o_proj / MLP knobs require the full [preconditions for o_proj / MLP TP](#preconditions-for-o_proj-mlp-tp) |
 | GLM-5.3-Flash P/D-disaggregated decode node | QKV IProj | See [preconditions for QKV IProj TP](#preconditions-for-qkv-iproj-tp) |
 
 #### Component & Execution Mode Support
@@ -30,7 +30,7 @@ Fine-grained TP is designed for the **decode instance** of PD separation, where 
 | ------------- | ----- | ----- | ------- | ------ |
 | **embedding** | ✅     | ✅     | ✅       | ✅      |
 | **o_proj**    | ❌     | ✅     | ❌       | ✅      |
-| **mlp**       | ❌     | ✅     | ❌       | ✅      |
+| **MLP**       | ❌     | ✅     | ❌       | ✅      |
 | **LM head**   | ✅     | ✅     | ✅       | ✅      |
 | **QKV IProj** | ✅     | ✅     | ❌       | ✅      |
 | **G Proj**    | ❌     | ✅     | ❌       | ✅      |
@@ -50,6 +50,7 @@ Fine-grained TP is designed for the **decode instance** of PD separation, where 
 | Deployment Scenario | Embedding and LM head TP support standalone MoE serving or PD decode nodes. o_proj, MLP and QKV IProj TP require a PD decode node. |
 | Standard TP | o_proj, MLP and QKV IProj TP require `tensor_parallel_size == 1`. Embedding and LM head TP can be combined with standard TP. See [Standard Tensor Parallelism Requirement](#standard-tensor-parallelism-requirement). |
 | Feature Mutual Exclusion | Pipeline parallelism (`pipeline_parallel_size > 1`) cannot be combined with fine-grained TP. o_proj, MLP and QKV IProj TP require `prefill_context_parallel_size == 1`. PCP embedding and LM head weight sharding (`enable_pcp_embedding_lmhead_weight_sharding`, on by default when PCP > 1) cannot be combined with embedding or LM head TP. |
+| Weight NZ layout | On 950DT products, for multimodal models with vision input, `mlp_tensor_parallel_size > 1` cannot be combined with `weight_nz_mode=2`. Found on GLM-5.3-Flash; see [Preconditions for o_proj / MLP TP](#preconditions-for-o_proj-mlp-tp). |
 | Hardware | No config-enforced hardware restriction; the performance data in this guide was measured on Atlas A2 (see [Experimental Results](#experimental-results)) |
 
 #### Models
@@ -66,14 +67,16 @@ Within a qualifying MoE model, `mlp_tensor_parallel_size` shards the dense MLP l
 
 `oproj_tensor_parallel_size > 1` and `mlp_tensor_parallel_size > 1` are validated at startup and require all of the following (invalid configurations fail at config load with an explicit error):
 
-- a MoE model with `tensor_parallel_size == 1` (and a `data_parallel_size` that the TP size evenly divides);
-- a P/D-disaggregated deployment, on the decode (D) node only (`kv_role = kv_consumer`);
-- the recompute scheduler: `scheduler_config.recompute_scheduler_enable = true` in `--additional-config` (it keeps decode-node steps decode-shaped);
-- `PreemptOffloadConnector` in the KV connector chain — combine the P/D transfer connector (e.g. `MooncakeConnectorV1`) and `PreemptOffloadConnector` via `MultiConnector` (a preempted request must not return to the prefill node: the recomputed KV loses precision); see the [Preempt Offload Guide](preempt_offload_connector.md);
-- a graph mode: do not start the instance with `--enforce-eager`;
+- a MoE model with `tensor_parallel_size == 1` (and a `data_parallel_size` that the TP size evenly divides).
+- a P/D-disaggregated deployment, on the decode (D) node only (`kv_role = kv_consumer`).
+- the recompute scheduler: `scheduler_config.recompute_scheduler_enable = true` in `--additional-config` (it keeps decode-node steps decode-shaped).
+- `PreemptOffloadConnector` in the KV connector chain — combine the P/D transfer connector (e.g. `MooncakeConnectorV1`) and `PreemptOffloadConnector` via `MultiConnector` (a preempted request must not return to the prefill node: the recomputed KV loses precision); see the [Preempt Offload Guide](preempt_offload_connector.md).
+- a graph mode: do not start the instance with `--enforce-eager`.
 - `prefill_context_parallel_size == 1`.
 
 If the largest cudagraph capture size does not cover the largest decode-shaped step (`min(max_num_batched_tokens, max_num_seqs * (1 + num_speculative_tokens))`), both `oproj_tensor_parallel_size` and `mlp_tensor_parallel_size` are **disabled automatically at startup with a warning**, and the deployment still starts without them; raise `max_cudagraph_capture_size` to re-enable. At runtime, a step dispatched outside the captured graphs fails loudly with an explicit error instead of silently hanging the cross-DP collectives.
+
+**On 950DT products, for multimodal models with vision input, MLP TP cannot be combined with `weight_nz_mode=2`.** When the model takes image input, do not set `mlp_tensor_parallel_size > 1` together with `weight_nz_mode=2` in `--additional-config`. This has been found on GLM-5.3-Flash: with `weight_nz_mode=2`, the Gate/Up and Down projections in the vision encoder are wrapped as 2D NZ operators, and the all-gather of MLP TP changes their row count, so the `view` after the projection can no longer restore the original shape. The two features are mutually exclusive here: keep `mlp_tensor_parallel_size=1` or use `weight_nz_mode=1`.
 
 #### Preconditions for QKV IProj TP
 
@@ -101,7 +104,7 @@ LM head TP works with EAGLE, DFlash, DFlash2, and DSpark draft models. DFlash2 a
 
 A few combinations are not aligned with the group-row padding yet and fail fast at construction with an explicit error stating the reason:
 
-- LiLiCorr draft models;
+- LiLiCorr draft models.
 - `use_local_argmax_reduction`.
 
 Prompt logprobs is also not supported with LM head TP: a request asking for prompt logprobs fails with an explicit error at sampling time.
@@ -192,9 +195,8 @@ vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
     }'
 ```
 
-```{note}
-Scenario 2 must run in graph mode (do not pass `--enforce-eager`), and its prefill node keeps a plain producer configuration (e.g. `MooncakeConnectorV1` with `kv_role = kv_producer`). See the [Preempt Offload Guide](preempt_offload_connector.md) for the `PreemptOffloadConnector` parameters and the P/D disaggregation tutorials for the end-to-end deployment.
-```
+!!!note
+    Scenario 2 must run in graph mode (do not pass `--enforce-eager`), and its prefill node keeps a plain producer configuration (e.g. `MooncakeConnectorV1` with `kv_role = kv_producer`). See the [Preempt Offload Guide](preempt_offload_connector.md) for the `PreemptOffloadConnector` parameters and the P/D disaggregation tutorials for the end-to-end deployment.
 
 #### Scenario 3 — QKV IProj TP on a GLM-5.3-Flash decode node
 
@@ -263,8 +265,8 @@ All knobs live under `finegrained_tp_config` inside `--additional-config`. The d
 
 | Parameter | Type | Default | Required | Value Range | Description |
 |-----------|------|---------|----------|-------------|-------------|
-| `oproj_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the attention output projection (`o_proj`, or the two-stage `wo_a`/`wo_b` in DSA-style models). Values > 1 require the [o_proj / MLP preconditions](#preconditions-for-o_proj--mlp-tp). |
-| `mlp_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the MLP (feed-forward) blocks. Values > 1 require the [preconditions for o_proj / MLP TP](#preconditions-for-o_proj--mlp-tp). |
+| `oproj_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the attention output projection (`o_proj`, or the two-stage `wo_a`/`wo_b` in DSA-style models). Values > 1 require the [o_proj / MLP preconditions](#preconditions-for-o_proj-mlp-tp). |
+| `mlp_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the MLP (feed-forward) blocks. Values > 1 require the [o_proj / MLP preconditions](#preconditions-for-o_proj-mlp-tp). |
 | `lmhead_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the LM head. |
 | `embedding_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | TP size of the token embedding table. |
 | `shared_expert_tensor_parallel_size` | int | 1 | No | a divisor of `data_parallel_size` | Independent shared-expert TP; see [shared-expert requirements](#shared-expert-fine-grained-tp). |
@@ -329,7 +331,7 @@ Requirements:
   decode step, including speculative-token slots. Idle ranks still participate
   with the graph's padded token capacity. Eager runtime dispatch is rejected.
 - Recompute scheduler and `PreemptOffloadConnector` in the connector chain,
-  configured as in the [preempt offload guide](preempt_offload_connector.md).
+  configured as in the [Preempt Offload Guide](preempt_offload_connector.md).
 - `enable_shared_expert_dp=false`; replicated shared weights and this sharding
   mode are mutually exclusive. LoRA is not supported by this mode.
 
@@ -373,6 +375,6 @@ To evaluate the effectiveness of fine-grained TP in large-scale serving, we depl
 
 **Problem Description**: With `oproj_tensor_parallel_size > 1` or `mlp_tensor_parallel_size > 1`, configuration load raises an error about one of the preconditions (graph mode, the PD scenario, the recompute scheduler, `PreemptOffloadConnector`, `tensor_parallel_size`, or PCP).
 
-**Cause Analysis**: One or more of the [preconditions for o_proj / MLP TP](#preconditions-for-o_proj--mlp-tp) are not met.
+**Cause Analysis**: One or more of the [preconditions for o_proj / MLP TP](#preconditions-for-o_proj-mlp-tp) are not met.
 
 **Solution Steps**: Follow the preconditions checklist; the most commonly missed items are `scheduler_config.recompute_scheduler_enable = true` and the `PreemptOffloadConnector` entry in the `MultiConnector` chain (see Scenario 2 above).

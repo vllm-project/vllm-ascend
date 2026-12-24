@@ -4,19 +4,14 @@ from typing import Any, Literal, get_args
 
 import vllm.config.speculative as speculative_config
 from transformers import DeepseekV2Config, PretrainedConfig
-from vllm.config.model import ModelConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
 from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
-from vllm_ascend.utils import is_deepseek_v41
+from vllm_ascend.utils import is_deepseek_v41, vllm_version_is
 
 _orig_post_init = SpeculativeConfig.__post_init__
 _orig_hf_config_override = SpeculativeConfig.hf_config_override
-
-# Standalone MiniMax DSpark draft architecture. The adapter, its checkpoint
-# contract and ``draft_hf_override`` live in
-# ``vllm_ascend.models.minimax_m3.minimax_m3_dspark``.
-_MINIMAX_DRAFT_ARCHITECTURE = "DSparkMiniMaxDraftModel"
 
 
 # Transformers 5.14 inherited a hidden_size % num_heads check from Llama in
@@ -87,12 +82,6 @@ def _normalize_kimi_dflash_rope(hf_config: PretrainedConfig) -> None:
     setattr(hf_config, rope_field, {**rope_params, "attention_factor": legacy_attention_factor})
 
 
-def _is_minimax_dspark_draft_config(hf_config: PretrainedConfig) -> bool:
-    return hf_config.model_type in ("minimax_m3_vl", "minimax_m3_text") and _MINIMAX_DRAFT_ARCHITECTURE in (
-        getattr(hf_config, "architectures", None) or ()
-    )
-
-
 def _normalize_legacy_qwen3_dspark_config(
     hf_config: PretrainedConfig,
     transformers_mtp_overrides: dict[str, Any] | None = None,
@@ -103,16 +92,6 @@ def _normalize_legacy_qwen3_dspark_config(
         return _orig_hf_config_override(  # type: ignore[call-arg]
             hf_config, transformers_mtp_overrides
         )
-    if _is_minimax_dspark_draft_config(hf_config):
-        # The MiniMax-M3 DSpark draft loads from its own ``dspark/``
-        # subfolder checkpoint; normalize it here, before the generic
-        # override, which rewrites every minimax_m3_vl config into an MTP
-        # draft. The lazy import keeps this picklable callable light: riding
-        # on hf_overrides into spawned workers, it must not import the model
-        # package when this patch module itself is imported.
-        from vllm_ascend.models.minimax_m3.minimax_m3_dspark import draft_hf_override
-
-        return draft_hf_override(hf_config)
     # #63205 renames this legacy architecture before returning to our hook.
     legacy_qwen3_dspark = hf_config.model_type == "qwen3" and "DSparkDraftModel" in (hf_config.architectures or ())
     hf_config = _orig_hf_config_override(hf_config)
@@ -234,7 +213,7 @@ def _normalize_glm_mla_dspark(self):
     config = getattr(draft, "hf_config", None)
     if draft is None or not isinstance(config, SpeculatorsConfig):
         return
-    source, _ = SpeculatorsConfig.get_config_dict(draft.model)
+    source, _ = SpeculatorsConfig.get_config_dict(draft.model, revision=getattr(draft, "revision", None))
     if "Glm5DSparkForCausalLM" not in (source.get("architectures") or ()):
         return
     mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
@@ -248,25 +227,51 @@ def _normalize_glm_mla_dspark(self):
 SpeculativeConfig.hf_config_override = staticmethod(_normalize_legacy_qwen3_dspark_config)
 SpeculativeConfig.__post_init__ = _dspark_post_init
 
-# The pinned vLLM revision propagates enable_expert_parallel to the draft
-# parallel config (upstream #55914) but no longer disables it for dense
-# drafts (upstream #56930 is not on this revision). Non-MoE draft models
-# (e.g. Kimi K3 DSpark, VWN eagle3) then fail the
-# _verify_with_expert_parallelism check in
-# ModelConfig.verify_with_parallel_config. Skip the EP check for non-MoE
-# draft model configs; the target EP check and MoE draft models are
-# unaffected.
-
-_orig_verify_with_parallel_config = ModelConfig.verify_with_parallel_config
-
-
-def _ascend_verify_with_parallel_config(self, parallel_config):
-    if parallel_config.enable_expert_parallel and not self.is_moe and getattr(self, "runner_type", None) == "draft":
-        return
-    return _orig_verify_with_parallel_config(self, parallel_config)
-
-
-ModelConfig.verify_with_parallel_config = _ascend_verify_with_parallel_config
-
 if "glm5_next_mtp" not in get_args(speculative_config.MTPModelTypes):
     speculative_config.MTPModelTypes = Literal[(*get_args(speculative_config.MTPModelTypes), "glm5_next_mtp")]
+
+
+_QWEN4_EXP_SPECULATIVE_METHOD_ERROR = (
+    "Qwen4Exp speculative decoding supports only its native MTP checkpoint and linear n-gram proposers"
+)
+_QWEN4_EXP_PATCH_MARK = "_ascend_qwen4_exp_speculative_patch"
+
+
+def _install_qwen4_exp_speculative_patch() -> None:
+    """Relax the Qwen4Exp draft gate exactly once.
+
+    The installed wrapper resolves the upstream callable through its closure
+    instead of a module global, so re-executing this module cannot turn the
+    wrapper into its own upstream (RecursionError). The attribute mark makes
+    repeated installs a no-op.
+    """
+
+    current = Qwen4ExpForConditionalGenerationConfig.verify_and_update_config
+    if getattr(current, _QWEN4_EXP_PATCH_MARK, False):
+        return
+
+    def _ascend_qwen4_exp_verify_and_update_config(vllm_config, _upstream=current) -> None:
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        draft_model_config = getattr(spec_config, "draft_model_config", None)
+        draft_architectures = getattr(draft_model_config, "architectures", None) or ()
+        is_dflash2 = getattr(spec_config, "method", None) == "dflash" and "DFlash2DraftModel" in draft_architectures
+        if not is_dflash2:
+            _upstream(vllm_config)
+            return
+
+        try:
+            _upstream(vllm_config)
+        except NotImplementedError as exc:
+            # This is the final check in the pinned upstream implementation. Match
+            # its full message so newer or unrelated validation failures still fail.
+            if str(exc) != _QWEN4_EXP_SPECULATIVE_METHOD_ERROR:
+                raise
+
+    setattr(_ascend_qwen4_exp_verify_and_update_config, _QWEN4_EXP_PATCH_MARK, True)
+    Qwen4ExpForConditionalGenerationConfig.verify_and_update_config = staticmethod(
+        _ascend_qwen4_exp_verify_and_update_config
+    )
+
+
+if vllm_version_is("0.35.0"):
+    _install_qwen4_exp_speculative_patch()

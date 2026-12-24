@@ -55,12 +55,67 @@ else:
     triton_q_rms = None  # type: ignore
 
 
+# Per-step log positions and per-head SSMax slope and bias.
+SSMaxInputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def _mistral_ssmax(query: torch.Tensor, ssmax: SSMaxInputs) -> torch.Tensor:
+    """Match upstream SSMaxScaling.forward, including rounding in the query dtype."""
+    log_positions, weight, bias = ssmax
+    scale = (
+        log_positions.to(query.dtype)[:, None, None] * weight.to(query.dtype)[:, None] + bias.to(query.dtype)[:, None]
+    )
+    return query * scale
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
         return None
+
+    @staticmethod
+    def mistral_mla_query(
+        query: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        ssmax: SSMaxInputs | None,
+        *,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        use_rope: bool,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
+
+    @staticmethod
+    def mistral_mla_key_rope(
+        kv: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        kv_lora_rank: int,
+        cache_dtype: torch.dtype | int,
+        full_decode: bool,
+    ) -> torch.Tensor:
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
+
+    @staticmethod
+    def mistral_indexer_query(
+        query: torch.Tensor,
+        weights: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        ssmax: SSMaxInputs | None,
+        *,
+        rope_dim: int,
+        allow_fusion: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
 
     @staticmethod
     def get_indexer_metadata_op():
@@ -121,15 +176,16 @@ class BaseDeviceAdaptor:
         cp_interleave: int,
         qli_metadata: torch.Tensor,
         topk: int = 2048,
+        initialize_outputs: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Select owner-local causal candidates with the A3 QLI DCP kernel."""
+        """Return raw A3 candidates for packing with per-row local visible lengths."""
         if (
             not get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
             or q_li.dtype != torch.int8
             or kv_cache.dtype != torch.int8
         ):
             raise NotImplementedError("DCP QLI requires A3 INT8 query and key caches")
-        indices, scores = torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
+        return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
             q_li.contiguous(),
             kv_cache,
             weights.to(torch.float16).contiguous(),
@@ -152,10 +208,8 @@ class BaseDeviceAdaptor:
             cp_kv_cache_interleave_size=cp_interleave,
             causal_seqlens_kv_global=global_seq_lens,
             return_value=1,
+            initialize_outputs=initialize_outputs,
         )
-        from vllm_ascend.ops.triton.sharded_indexer import normalize_dcp_candidates
-
-        return normalize_dcp_candidates(indices, scores, query_start_loc)
 
     @staticmethod
     def indexer_select_local_candidates(
@@ -200,11 +254,9 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def host_register_flags() -> int:
-        """ACL host registration flags for the standard runtime ABI."""
-        # PINNED prevents paging while MAPPED exposes the host allocation to
-        # NPU kernels. Both flags are required by the standard runtime path.
-        # TODO: unify flags when supported CANN runtimes accept the same ABI.
-        return ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED
+        """ACL host registration flags for all Ascend device families."""
+        # PINNED is unnecessary for UVA and can fail on newer HDK versions.
+        return ACL_HOST_REG_MAPPED
 
     @staticmethod
     def rms_norm_cast(x, weight, epsilon):
@@ -782,7 +834,8 @@ class BaseDeviceAdaptor:
             rope_head_dim=rope_head_dim,
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
-        if use_kimi_path or return_lse or rope_head_dim == 0:
+        use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
+        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
             # Kimi requires the LSE path to trim trailing invalid candidates.
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
@@ -1079,8 +1132,20 @@ class BaseDeviceAdaptor:
         return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(
@@ -1161,11 +1226,149 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
 
     @staticmethod
+    def mistral_mla_query(
+        query: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        ssmax: SSMaxInputs | None,
+        *,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        use_rope: bool,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, heads, _ = query.shape
+        # TODO: Benchmark tokens * local heads as a decode limit for larger batches at high TP.
+        if (
+            decode_only
+            and use_rope
+            and ssmax is not None
+            and cos is not None
+            and sin is not None
+            and qk_nope_head_dim == qk_rope_head_dim == 64
+            and 0 < tokens <= 16
+            and 0 < heads <= 64
+            and query.is_contiguous()
+            and query.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] == sin.shape[-1] == qk_rope_head_dim
+            and cos.stride(-1) == sin.stride(-1) == 1
+        ):
+            from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
+
+            return ssmax_split_rope(query, *ssmax, cos, sin)
+        # TODO: Generalize the fused query kernel beyond the 64 + 64 NoPE/RoPE split.
+        # Fall back for prefill, mixed or empty batches, disabled RoPE or SSMax, or other splits.
+        # Fusion requires contiguous BF16 Q with 1 to 16 tokens and 1 to 64 local heads, plus both
+        # BF16 RoPE tables with one 64-wide row per token and unit last stride.
+        else:
+            rotated = False
+            # Rotate or pad before SSMax to preserve the upstream intermediate rounding.
+            if not use_rope:
+                query = F.pad(query, (0, qk_rope_head_dim))
+            elif cos is not None and sin is not None:
+                from vllm_ascend.ops.rotary_embedding import apply_mla_rope
+
+                rope = query[..., qk_nope_head_dim:]
+                query[..., qk_nope_head_dim:] = apply_mla_rope(rope, cos, sin)
+                rotated = True
+
+            if ssmax is not None:
+                query = _mistral_ssmax(query, ssmax)
+
+            q_nope, q_pe = query.split([qk_nope_head_dim, qk_rope_head_dim], dim=-1)
+            return q_nope, q_pe.contiguous() if rotated else q_pe
+
+    @staticmethod
+    def mistral_mla_key_rope(
+        kv: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        kv_lora_rank: int,
+        cache_dtype: torch.dtype | int,
+        full_decode: bool,
+    ) -> torch.Tensor:
+        qk_rope_head_dim = kv.shape[-1] - kv_lora_rank
+        tokens = kv.shape[0]
+        # TODO: Benchmark FULL graph replay above 128 decode tokens before raising the limit.
+        if (
+            full_decode
+            and cache_dtype == torch.float8_e4m3fn
+            and kv_lora_rank == 512
+            and qk_rope_head_dim == 64
+            and 0 < tokens <= 128
+            and kv.is_contiguous()
+            and kv.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
+        ):
+            from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
+
+            return slice_k_rope(kv, cos, sin)
+        # TODO: Generalize fused key RoPE beyond the 512 + 64 KV split.
+        # Fall back for eager or PIECEWISE execution, prefill, mixed or empty batches,
+        # non-E4M3 caches or other KV splits. Fusion requires contiguous BF16 KV with
+        # 1 to 128 tokens and BF16 cos/sin with one row per token.
+        else:
+            rope_in = kv[..., kv_lora_rank:]
+            return torch_npu.npu_interleave_rope(rope_in, cos, sin)
+
+    @staticmethod
+    def mistral_indexer_query(
+        query: torch.Tensor,
+        weights: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        ssmax: SSMaxInputs | None,
+        *,
+        rope_dim: int,
+        allow_fusion: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Preserve absent score weights on the query-only path."""
+        tokens, heads, head_dim = query.shape
+        # TODO: Check JIT costs for more score weight row strides with unit last stride.
+        if (
+            allow_fusion
+            and weights is not None
+            and ssmax is not None
+            and tokens > 0
+            and (heads, head_dim) == (32, 128)
+            and query.is_contiguous()
+            and query.dtype == weights.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and weights.shape == (tokens, heads)
+            and (weights.is_contiguous() or weights.stride() == (head_dim + heads, 1))
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] in (32, 64)
+            and sin.shape[-1] in (32, 64)
+            and cos.stride(-1) == sin.stride(-1) == 1
+        ):
+            from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
+
+            return fused_indexer_query(query, weights, *ssmax, cos, sin)
+        # TODO: Adapt head tiling and score weight packing to other indexer head counts.
+        # Query-only calls fall back. Fusion requires sparse C8, an FP8 E4M3 cache,
+        # 64-wide RoPE, unfused SSMax, PCP = DCP = 1 and a nonempty batch.
+        # Fusion also requires contiguous BF16 Q [T, 32, 128], BF16 weights [T, 32] with
+        # contiguous layout or strides (160, 1), and BF16 cos/sin with T rows, width 32 or 64
+        # and unit last stride.
+        else:
+            from vllm_ascend.ops.rotary_embedding import apply_indexer_rope
+
+            # The indexer scales before RoPE and keeps its interleaved layout.
+            if ssmax is not None:
+                query = _mistral_ssmax(query, ssmax)
+            return apply_indexer_rope(query, cos, sin, rope_dim, is_neox_style=False), weights
+
+    @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
         # indexer imports DeviceOperator; defer the reverse import until runtime.
         from vllm_ascend.attention.indexer import QLIMetadataConfig
 
-        if getattr(cache_spec, "cache_sparse_li_c4", False) or not getattr(cache_spec, "cache_sparse_li_c8", False):
+        if getattr(cache_spec, "cache_sparse_li_c4", False):
+            return QLIMetadataConfig(
+                hf_config.index_n_heads, hf_config.index_head_dim, 5, topk=getattr(hf_config, "index_topk", 2048)
+            )
+        if not getattr(cache_spec, "cache_sparse_li_c8", False):
             return None
         if cache_spec.dtype != torch.float8_e4m3fn:
             return None
@@ -1208,12 +1411,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def _load_cann_quant_lightning_indexer_ops():
         ops = import_module("cann_ops_transformer.ops")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
-
-    @staticmethod
-    def host_register_flags() -> int:
-        # A5 runtime rejects the redundant PINNED hint with error 107000.
-        # MAPPED works for both malloc-host allocations and shared mappings.
-        return ACL_HOST_REG_MAPPED
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
@@ -1358,7 +1555,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=act_quant_type,
-                scale_alg=get_dynamic_mx_quant_scale_alg(),
+                scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=act_quant_type),
             )
 
         return hidden_states, A5DeviceAdaptor.maybe_normalize_mxfp_scale_layout(dynamic_scale)
@@ -1808,6 +2005,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         cp_interleave: int,
         qli_metadata: torch.Tensor,
         topk: int = 2048,
+        initialize_outputs: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A5 computes causal prefixes internally and returns local IDs/BF16 scores."""
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2(
@@ -1833,6 +2031,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             cp_rank=cp_rank,
             cp_kv_cache_interleave_size=cp_interleave,
             causal_seqlens_kv_global=global_seq_lens,
+            # Keep A5's existing output initialization until its write coverage
+            # is independently established.
+            initialize_outputs=True,
         )
 
     @staticmethod
@@ -1908,33 +2109,15 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             # quant_mode=5 requires weights to be float32.
             weights_c4 = weights.to(torch.float32)
 
-            # TND layout requires cu_seqlens_q (b+1,) cumulative.
-            # actual_seq_lengths_query is cum_query_lens = query_start_loc[1:] (b,).
-            # Reconstruct full cu_seqlens_q by prepending 0.
-            cu_seqlens_q = F.pad(actual_seq_lengths_query, (1, 0), value=0)
-            seqused_k = actual_seq_lengths_key
+            from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
 
-            num_heads_q = q_li_shape_ori[1]
-            head_dim = q_li_shape_ori[-1]
-            batch_size = seqused_k.shape[0]
-
-            quant_li_metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
-
-            metadata = quant_li_metadata_op(
-                num_heads_q=num_heads_q,
-                num_heads_k=1,
-                head_dim=head_dim,
-                topk=topk,
-                quant_mode=5,
-                cu_seqlens_q=cu_seqlens_q,
-                seqused_k=seqused_k,
-                batch_size=batch_size,
-                max_seqlen_q=-1,
-                max_seqlen_k=-1,
-                layout_q="TND",
-                layout_k="PA_BBND",
-                mask_mode=3,
-                cmp_ratio=1,
+            metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+            inputs = get_qli_metadata(
+                getattr(attn_metadata, "qli_inputs", None),
+                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 5, topk=topk),
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                metadata_op,
             )
 
             # FP4 (float4_e2m1fn_x2) packs 2 values per byte: npu_dynamic_mx_quant
@@ -1947,12 +2130,12 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 weights_c4,
                 q_li_scale,
                 key_dequant_scale,
-                topk=topk,
+                topk=inputs.config.topk,
                 quant_mode=5,
-                cu_seqlens_q=cu_seqlens_q,
-                seqused_k=seqused_k,
+                cu_seqlens_q=inputs.query_start_loc,
+                seqused_k=inputs.seq_lens,
                 block_table=attn_metadata.block_table,
-                metadata=metadata,
+                metadata=inputs.metadata,
                 max_seqlen_q=-1,
                 layout_q="TND",
                 layout_k="PA_BBND",
@@ -2162,8 +2345,20 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(

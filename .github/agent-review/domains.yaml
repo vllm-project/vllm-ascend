@@ -13,7 +13,38 @@
 #   Until such an entry exists, the /.github owner is the fallback owner.
 #
 # Collect every domain with a matching glob. A file can match multiple domains.
+# Specialized domains (model-tutorial, feature-guide) add their checklist on
+# top of the coarse doc-quality domain; they do not replace it.
 domains:
+  - name: model-tutorial
+    description: model deployment tutorials under docs/source/tutorials/models/
+      that must follow the fixed chapter template
+    paths:
+      - "docs/source/tutorials/models/*.md"
+  - name: feature-guide
+    description: inference feature guides under docs/source/user_guide/feature_guide/
+      that must follow the fixed chapter template
+    paths:
+      - "docs/source/user_guide/feature_guide/*.md"
+  - name: doc-quality
+    description: documentation accuracy, completeness, readability and Chinese translations
+    paths:
+      - "README.md"
+      - "README.zh.md"
+      - "docs/*.md"
+      - "vllm_ascend/ops/triton/docs/*.md"
+      - "vllm_ascend/ops/tilelang/docs/*.md"
+      - "docs/source/locale/zh_CN/LC_MESSAGES/*.po"
+  - name: agent-instructions
+    description: coding agent instructions, module discovery, skills and client compatibility
+    paths:
+      - "AGENTS.md"
+      - "*/AGENTS.md"
+      - "CLAUDE.md"
+      - "GEMINI.md"
+      - ".github/copilot-instructions.md"
+      - ".agents/skills/*/SKILL.md"
+      - "docs/source/developer_guide/contribution/editing_agent_instructions.md"
   - name: ci
     description: CI workflows, bot jobs, runner images, test selection
     paths:
@@ -38,11 +69,26 @@ domains:
       - "vllm_ascend/_310p/**"
       - "vllm_ascend/attention/**"
       - "vllm_ascend/compilation/**"
+  - name: graph-mode
+    description: ACL Graph dispatch, capture and replay, Breakable ACLGraph and static kernel compilation
+    paths:
+      - "vllm_ascend/compilation/**"
+      - "vllm_ascend/platform.py"
+      - "vllm_ascend/models/__init__.py"
+      - "vllm_ascend/worker/worker.py"
+      - "vllm_ascend/*worker/v2/model_runner.py"
+      - "vllm_ascend/*aclgraph*.py"
+      - "vllm_ascend/*acl_graph*.py"
+      - "vllm_ascend/worker/sentinel/graph_recovery.py"
+      - "tests/ut/compilation/**"
+      - "tests/*aclgraph*.py"
+      - "tests/*acl_graph*.py"
+      - "tests/e2e/*/test_graph_mode.py"
   - name: speculative-decoding
     description: draft dispatch, target verification, and speculative state and parallelism
     paths:
       - "vllm_ascend/worker/v2/spec_decode/**"
-      - "vllm_ascend/worker/v2/sample/rejection_greedy.py"
+      - "vllm_ascend/_310p/worker/v2/sample/rejection_greedy.py"
       - "vllm_ascend/worker/spec_decode_utils.py"
       - "vllm_ascend/worker/dspark_utils.py"
       - "vllm_ascend/_310p/worker/v2/spec_decode/**"
@@ -51,3 +97,49 @@ domains:
       - "tests/ut/spec_decode/**"
       - "tests/ut/_310p/spec_decode/**"
       - "tests/e2e/**/spec_decode/**"
+  - name: replay-ssm
+    description: ReplaySSM and RecoverSSM verification, state commit, and operator dispatch
+    paths:
+      - "vllm_ascend/*recoverssm*.py"
+      - "vllm_ascend/*replayssm*.py"
+      - "vllm_ascend/ops/*recoverssm*.md"
+      - "vllm_ascend/ops/triton/mamba/compact_conv_state.py"
+      - "vllm_ascend/ops/triton/mamba/prepare_commit_plan.py"
+      - "tests/*recoverssm*.py"
+      - "tests/*replayssm*.py"
+  - name: triton
+    description: Triton operator contracts, kernel indexing, numerics and specialization
+    paths:
+      - "vllm_ascend/ops/triton/**"
+      - "tests/ut/ops/**"
+      - "tests/e2e/nightly/single_node/ops/singlecard_ops/triton/**"
+  - name: tilelang
+    description: TileLang operator contracts, 950PR&950DT Products kernel design, numerics and specialization
+    paths:
+      - "vllm_ascend/ops/tilelang/**"
+      - "vllm_ascend/model_executor/warmup/kernel_warmup.py"
+      - "tests/ut/ops/tilelang/**"
+      - "tests/ut/model_executor/warmup/*tilelang*.py"
+      - "tests/e2e/pull_request/one_card/test_tilelang_integration.py"
+      - "tests/e2e/nightly/single_node/ops/tilelang/**"
+  # Keep these paths in sync with the speculative-decoding and replay-ssm domains.
+  - name: speculative-decoding-common
+    description: shared implementation and test checks for speculative decoding and ReplaySSM
+    paths:
+      - "vllm_ascend/worker/v2/spec_decode/**"
+      - "vllm_ascend/_310p/worker/v2/sample/rejection_greedy.py"
+      - "vllm_ascend/worker/spec_decode_utils.py"
+      - "vllm_ascend/worker/dspark_utils.py"
+      - "vllm_ascend/_310p/worker/v2/spec_decode/**"
+      - "vllm_ascend/_310p/worker/v2/rejection_sampler.py"
+      - "vllm_ascend/ops/triton/spec_decode/**"
+      - "tests/ut/spec_decode/**"
+      - "tests/ut/_310p/spec_decode/**"
+      - "tests/e2e/**/spec_decode/**"
+      - "vllm_ascend/*recoverssm*.py"
+      - "vllm_ascend/*replayssm*.py"
+      - "vllm_ascend/ops/*recoverssm*.md"
+      - "vllm_ascend/ops/triton/mamba/compact_conv_state.py"
+      - "vllm_ascend/ops/triton/mamba/prepare_commit_plan.py"
+      - "tests/*recoverssm*.py"
+      - "tests/*replayssm*.py"

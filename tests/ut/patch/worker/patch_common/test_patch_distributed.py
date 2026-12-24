@@ -102,13 +102,14 @@ def _load_patch_distributed_module():
     torch_distributed: Any = ModuleType("torch.distributed")
     torch_distributed_c10d: Any = ModuleType("torch.distributed.distributed_c10d")
 
-    def new_group(ranks, backend, pg_options=None):
+    def new_group(ranks, backend, pg_options=None, timeout=None):
         backend_name = str(backend)
         new_group_calls.append(
             {
                 "ranks": tuple(ranks),
                 "backend": backend_name,
                 "pg_options": pg_options,
+                "timeout": timeout,
             }
         )
         if get_rank() not in ranks:
@@ -296,6 +297,18 @@ def test_group_coordinator_preserves_backend_for_inherited_helpers(module_env):
     assert "make_sibling_device_group" not in type(coordinator).__dict__
 
 
+def test_cpu_group_receives_configured_timeout(module_env):
+    # A long weight load synchronizes on the Gloo CPU group. Without the
+    # configured timeout the group falls back to the 30 minute default.
+    timeout = timedelta(seconds=7200)
+    module_env.module.get_cpu_distributed_timeout_or_none = lambda: timeout
+
+    _make_group(module_env)
+
+    [cpu_group_call] = _calls_with_backend(module_env, "gloo")
+    assert cpu_group_call["timeout"] == timeout
+
+
 def test_same_hccl_group_reuses_device_pg_once(module_env):
     first = _make_group(
         module_env,
@@ -348,18 +361,18 @@ def test_mc2_stays_isolated_from_ep_even_when_pg_options_match(module_env):
     assert first.device_group is not second.device_group
 
 
-def test_dynamic_eplb_stays_separate_from_ep_when_pg_options_differ(module_env):
+def test_groups_stay_separate_from_ep_when_pg_options_differ(module_env):
     default_hccl_pg_options = module_env.utils_module.create_hccl_pg_options.return_value
 
     def fake_create_hccl_pg_options(group_name: str):
-        if group_name == "dynamic_eplb":
+        if group_name == "custom_group":
             return {"hccl_config": {"hccl_buffer_size": 512}}
         return default_hccl_pg_options
 
     module_env.utils_module.create_hccl_pg_options.side_effect = fake_create_hccl_pg_options
 
     first = _make_group(module_env, group_name="ep")
-    second = _make_group(module_env, group_name="dynamic_eplb")
+    second = _make_group(module_env, group_name="custom_group")
 
     hccl_calls = _calls_with_backend(module_env, "hccl")
 
@@ -427,10 +440,10 @@ def test_failed_cpu_group_init_rolls_back_acquired_hccl_keys(module_env):
     release_mock = MagicMock(wraps=module_env.module._HCCL_PG_REGISTRY.release)
     module_env.module._HCCL_PG_REGISTRY.release = release_mock
 
-    def failing_new_group(ranks, backend, pg_options=None):
+    def failing_new_group(ranks, backend, pg_options=None, timeout=None):
         if str(backend) == "gloo":
             raise RuntimeError("gloo failed")
-        return original_new_group(ranks, backend, pg_options)
+        return original_new_group(ranks, backend, pg_options, timeout)
 
     module_env.distributed.new_group = failing_new_group
     hccl_key = module_env.registry_module.make_hccl_pg_key(
@@ -628,5 +641,29 @@ def test_non_hccl_destroy_path_destroys_device_group_directly(module_env):
         call(device_group),
         call(cpu_group),
     ]
+    assert not hasattr(group, "cpu_group")
+    assert not hasattr(group, "device_group")
+
+
+def test_destroy_without_backend_attribute_releases_groups_in_order(module_env):
+    """Regression for #21966.
+
+    Upstream builds a coordinator with ``GroupCoordinator.__new__`` so
+    ``backend`` is never assigned. ``destroy()`` must not raise
+    ``AttributeError`` and must still release the communicator before the
+    process groups it depends on.
+    """
+    group = module_env.module.GroupCoordinatorPatch.__new__(module_env.module.GroupCoordinatorPatch)
+    events: list[str] = []
+
+    group.device_communicator = SimpleNamespace(destroy=lambda: events.append("communicator"))
+    group.device_group = object()
+    group.cpu_group = object()
+    group.mq_broadcaster = None
+    module_env.destroy_process_group.side_effect = lambda _group: events.append("process_group")
+
+    group.destroy()
+
+    assert events == ["communicator", "process_group", "process_group"]
     assert not hasattr(group, "cpu_group")
     assert not hasattr(group, "device_group")

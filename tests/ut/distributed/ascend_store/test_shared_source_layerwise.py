@@ -17,10 +17,10 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 # isort: split
 import numpy as np
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
 from tests.ut.distributed.ascend_store import test_pool_worker
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     create_kv_pool_worker,
@@ -73,7 +73,7 @@ class MemoryGVAStore:
     def batch_is_readable(self, keys):
         return [key in self.published for key in keys]
 
-    def batch_alloc(self, keys, sizes, _ttl=0):
+    def batch_alloc(self, keys, sizes, _ttl=0, session_ids=None):
         result = []
         for key, size in zip(keys, sizes, strict=True):
             if key not in self.objects:
@@ -91,6 +91,7 @@ class MemoryGVAStore:
             return -1
         self.copies.append((direction, list(addrs)))
         for gva, addr, size in zip(gvas, addrs, sizes, strict=True):
+            addr, size = int(addr), int(size)
             if direction == 0:
                 self.pool[gva : gva + size] = ctypes.string_at(addr, size)
             else:
@@ -102,7 +103,7 @@ class MemoryGVAStore:
         self.published.update(key for key, result in zip(keys, results, strict=True) if result == 0)
         return [0] * len(keys)
 
-    def batch_get_key_info(self, keys, *, for_load=False):
+    def batch_get_key_info(self, keys):
         return [
             SimpleNamespace(gva_list=lambda k=key: [self.objects[k][0]], size=lambda k=key: self.objects[k][1])
             if key in self.published
@@ -124,6 +125,7 @@ def make_shared_worker(
     *,
     bounded=False,
     draft=False,
+    mark_dspark_draft=True,
     num_layers=12,
     sources=(2, 8),
     backend="memcache",
@@ -153,7 +155,7 @@ def make_shared_worker(
     spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
     cache_config = SimpleNamespace(
         kv_cache_groups=[KVCacheGroupSpec(layer_names=group, kv_cache_spec=spec) for group in groups],
-        dspark_draft_layer_names=set(groups[-1]) if draft else set(),
+        dspark_draft_layer_names=set(groups[-1]) if draft and mark_dspark_draft else set(),
         num_blocks=4,
         prefix_cache_retention_interval=0,
     )
@@ -175,7 +177,6 @@ def make_shared_worker(
         config.parallel_config.use_ubatching = config.parallel_config.use_sequence_parallel_moe = False
         config.cache_config.swa_bounded_replay = bounded
         config.cache_config.enable_prefix_caching = enable_prefix_caching
-        config.use_v2_model_runner = True
         config.speculative_config = None
         return create_kv_pool_worker(config, use_layerwise, kv_cache_config)
 
@@ -254,6 +255,7 @@ def save_prefix(worker):
     worker.start_load_kv(meta)
     for layer in range(worker.num_layers):
         forward_layer(worker, meta)
+    worker.wait_for_previous_save()
     worker.get_finished(set(), meta)
 
 
@@ -268,6 +270,7 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
             self,
             bounded=bounded,
             draft=draft,
+            mark_dspark_draft=False,  # This fixture drives every layer through the ordinary forward hooks.
             num_layers=24,
             sources=(2, 8, 14, 20),
             backend="mooncake",
@@ -299,6 +302,7 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
                 # The cache-only cut and its normal forward share one load.
                 connector.wait_for_layer_load(name)
             connector.save_kv_layer(name, [], None)
+        worker.wait_for_previous_save()
 
     def test_roundtrip_keeps_shared_source_prefetch_order(self):
         for bounded in (False, True):
@@ -348,17 +352,16 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
                     torch.testing.assert_close(cache[1], expected[name])
                     self.assertEqual(int(cache[0].sum()), 0)
 
-    def test_failed_range_load_releases_sessions_before_attention(self):
+    def test_malformed_multi_group_load_drains_invalid_blocks_and_releases_sessions(self):
         connector, worker, store, _ = self.make_connector(bounded=True, draft=False)
         self.bind_step(connector, worker)
         self.forward(connector, worker)
         self.bind_step(connector, worker, load=True)
-        with (
-            patch.object(store, "batch_copy_get", side_effect=lambda keys, *_: [-1] * len(keys)),
-            self.assertRaisesRegex(RuntimeError, "refusing incomplete"),
-        ):
+        with patch.object(store, "batch_copy_get", return_value=[]):
             self.forward(connector, worker)
-        self.assertTrue(worker.get_block_ids_with_load_errors())
+        self.assertEqual(worker._invalid_block_ids, {1})
+        self.assertEqual(connector.get_block_ids_with_load_errors(), set())
+        self.assertFalse(worker.get_block_ids_with_load_errors())
         self.assertFalse(store.open_reads)
 
     def test_shared_read_ahead_waits_for_compute_boundary_on_receive_thread(self):
@@ -518,6 +521,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
         self.assertEqual({size for _, size in store.objects.values()}, {32})
 
     def test_pp_mirror_transfers_follow_local_execution_hooks(self):
+        pcp_store = MemoryGVAStore()
         for partition, mirrors, pcp_size, pcp_rank in [
             ((20, 20), (), 1, 0),
             ((24, 16), (20,), 1, 0),
@@ -539,6 +543,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                     pcp_size=pcp_size,
                     pcp_rank=pcp_rank,
                     mirrors=mirrors,
+                    store=pcp_store if pcp_size > 1 else None,
                 )
                 first, count = partition
                 self.assertEqual(worker.num_layers, count)
@@ -549,6 +554,8 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                 # Assert HBM transfer targets and ordering independently of the backend's
                 # GVA allocation/byte-offset policy.
                 addresses = {name: cache[1].data_ptr() for name, cache in caches.items()}
+                before = store.published.copy()
+                store.copies.clear()
                 meta = metadata(worker)
                 worker.prepare_layerwise_step(meta)
                 worker.start_load_kv(meta)
@@ -559,15 +566,21 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                         forward_layer(worker, meta)
                     fence.assert_not_called()
                     forward_layer(worker, meta)
-                    fence.assert_called_once()
+                    fence.assert_not_called()
+                    self.assertEqual(worker._attention_saved_layers, set(range(count)))
+                    worker.wait_for_previous_save()
+                    fence.assert_called_once_with(count)
                 worker.get_finished(set(), meta)
-                if pcp_rank != 0:
-                    # For DCP1, only PCP rank 0 publishes the replicated KV.
-                    self.assertFalse(store.published)
-                    self.assertFalse(store.copied_addresses(0))
+                groups = worker.kv_cache_config.kv_cache_groups
+                layers_by_key = {
+                    worker._make_layerwise_full_key(group, b"h".hex()): groups[group].layer_names
+                    for group in worker.cacheable_group_ids
+                }
+                expected_addrs = {addresses[name] for key in store.published - before for name in layers_by_key[key]}
+                self.assertEqual(store.copied_addresses(0), expected_addrs)
+                if pcp_rank + 1 < pcp_size:
                     continue
-                self.assertTrue(store.published)
-                self.assertEqual(store.copied_addresses(0), set(addresses.values()))
+                self.assertCountEqual([key for batch, _ in store.finish_calls for key in batch], layers_by_key)
                 meta = metadata(worker, load=True, save=False)
                 worker.prepare_layerwise_step(meta)
                 worker.start_load_kv(meta)
@@ -611,13 +624,13 @@ class TestSharedSourceLayerwise(unittest.TestCase):
                 # Shared sources determine the schedule, not this window setting.
                 worker.num_prefetch_layers = 1
                 expected = (
-                    [(0, 2), (2, 8), (8, 14), (14, 20), (23, 24)]
+                    [(0, 2), (2, 8), (8, 14), (14, 20), (24, 24)]
                     if bounded
                     else [(0, layer) for layer in range(3)]
                     + [(2, layer) for layer in range(3, 9)]
                     + [(8, layer) for layer in range(9, 15)]
                     + [(14, layer) for layer in range(15, 21)]
-                    + [(20, 21), (21, 22), (22, 23), (23, 24)]
+                    + [(20, 21), (21, 22), (22, 23), (24, 24)]
                 )
                 for _ in range(2):
                     submitted: list[tuple[int, int]] = []
@@ -719,6 +732,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
             name = f"model.layers.{layer}.v41_attn"
             conn.wait_for_layer_load(name)
             conn.save_kv_layer(name, [], None)
+        worker.wait_for_previous_save()
         self.assertTrue(store.published)
 
     def test_failed_load_reports_request_and_disables_saves(self):
@@ -798,6 +812,7 @@ class TestSharedSourceLayerwise(unittest.TestCase):
         def save():
             try:
                 forward_layer(worker, meta)
+                worker.wait_for_previous_save()
             except Exception as exc:
                 errors.append(exc)
             finally:
@@ -832,5 +847,6 @@ class TestSharedSourceLayerwise(unittest.TestCase):
             forward_layer(worker, meta)
         store.fail_copy = True
         forward_layer(worker, meta)
+        worker.wait_for_previous_save()
         self.assertTrue(worker._save_disabled.is_set())
         self.assertFalse(store.published)

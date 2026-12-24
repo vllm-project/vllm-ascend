@@ -18,7 +18,7 @@ import torch.nn as nn
 from vllm.config import ParallelConfig
 from vllm.v1.worker import gpu_worker
 
-from vllm_ascend._310p.worker_310p import NPUWorker310
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -36,6 +36,11 @@ def mock_parallel_groups(monkeypatch):
     group = SimpleNamespace(rank_in_group=0)
     for name in ("get_pp_group", "get_pcp_group", "get_tp_group"):
         monkeypatch.setattr(gpu_worker, name, lambda: group)
+    if not vllm_version_is("0.35.0"):
+        from vllm.v1.worker import weight_checker  # type: ignore[import-not-found]
+
+        for name in ("get_pp_group", "get_pcp_group", "get_tp_group"):
+            monkeypatch.setattr(weight_checker, name, lambda: group)
 
 
 def _make_worker(dp_rank: int) -> NPUWorker:
@@ -46,14 +51,13 @@ def _make_worker(dp_rank: int) -> NPUWorker:
     return worker
 
 
-def test_weight_checker_methods_exist():
-    for cls in (NPUWorker, NPUWorker310):
-        for method in ("compute_weight_checksums", "reset_weights", "_weight_checksum_prefix"):
-            assert callable(getattr(cls, method, None)), f"{cls.__name__}.{method}"
-
-
 def test_dense_dp_replicas_get_distinct_key_prefixes(mock_parallel_groups):
-    prefixes = [_make_worker(dp_rank)._weight_checksum_prefix() for dp_rank in (0, 1)]
+    prefixes = []
+    for dp_rank in (0, 1):
+        worker = _make_worker(dp_rank)
+        worker.model_runner = cast(Any, SimpleNamespace(get_model=lambda: _TinyModel()))
+        (key,) = worker.compute_weight_checksums()
+        prefixes.append(key.removesuffix("linear.weight"))
     assert prefixes == ["dp0:pp0:pcp0:tp0:", "dp1:pp0:pcp0:tp0:"]
 
 
@@ -68,10 +72,11 @@ def test_compute_weight_checksums_prefixes_keys(mock_parallel_groups):
     assert all(all(c in "0123456789abcdef" for c in digest) for digest in checksums.values())
 
 
-def test_reset_weights_zeroes_params_not_buffers(mock_parallel_groups):
+def test_reset_weights_zeroes_params_not_buffers(mock_parallel_groups, monkeypatch):
     model = _TinyModel()
     worker = _make_worker(dp_rank=0)
     worker.model_runner = cast(Any, SimpleNamespace(get_model=lambda: model))
+    monkeypatch.setattr(worker, "synchronize_device", lambda: None)
 
     worker.reset_weights()
 

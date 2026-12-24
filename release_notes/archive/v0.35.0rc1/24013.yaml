@@ -1,0 +1,8 @@
+pr: 24013
+entries:
+  - category: bugfix
+    text: >-
+      Fixed quantized Ascend models (including block-wise FP8, W8A8 static,
+      W4A4 FlatQuant, W4A8 compressed-tensors, C8/HIF8/MXFP KV cache, and
+      Ascend 310P MoE) losing weight-loader metadata or reallocating runtime
+      weight and scale buffers during online weight reloads.

@@ -1,65 +1,60 @@
 name: AI Review
 on:
   pull_request_target:
-    types: [labeled, unlabeled, synchronize]
-  issue_comment:
-    types: [created]
+    types: [synchronize]
+  repository_dispatch:
+    types: [review-command]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   authorize:
     if: >-
-      (
-        github.event_name == 'pull_request_target' &&
-        (
-          (github.event.action == 'synchronize' &&
-            contains(github.event.pull_request.labels.*.name, 'ai-review')) ||
-          ((github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
-            github.event.label.name == 'ai-review')
-        )
-      ) ||
-      (
-        github.event_name == 'issue_comment' &&
-        github.event.issue.pull_request != null &&
-        startsWith(github.event.comment.body, '/ai-review')
-      )
-    runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 20
+      github.event_name == 'repository_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'ai-review-passed')
+    runs-on: linux-cpu-1
+    permissions:
+      contents: read
+      issues: write # Update command receipts, summaries and labels.
+      pull-requests: write # Reply to waived findings and clean up review comments.
+      statuses: write # Check the new head on push and update the gate after a waiver.
     container:
-      image: quay.io/ascend-ci/vllm-ascend:ai-review
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
-      authorized: ${{ steps.authorize.outputs.authorized }}
+      request: ${{ steps.authorize.outputs.request }}
+      thread_ids: ${{ steps.authorize.outputs.thread_ids }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-          sparse-checkout: |
-            .github/workflows/scripts
-            .github/agent-review/allowlist.txt
+          sparse-checkout: .github/workflows/scripts/ai_review.py
           sparse-checkout-cone-mode: false
 
-      - name: Authorize the event before it can affect a running review
+      - name: Clear a stale pass label or authorize a review command
         id: authorize
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: python3 .github/workflows/scripts/ai_review.py authorize
 
   review:
     needs: authorize
-    if: needs.authorize.outputs.authorized == 'true'
-    runs-on: linux-amd64-cpu-2-hk
-    timeout-minutes: 20
+    if: needs.authorize.outputs.request != ''
+    runs-on: linux-cpu-2
+    permissions:
+      contents: read
+      issues: write # Update command receipts, summaries and labels.
+      pull-requests: write # Publish reviews and thread replies.
+      statuses: write # Report the review result on the reviewed commit.
     container:
       image: quay.io/ascend-ci/vllm-ascend:ai-review
-    # Push only revokes the pass label in authorize; it never queues this job.
-    # Review requests and state changes run one at a time per PR.
+    outputs:
+      thread_ids: ${{ steps.review.outputs.thread_ids }}
+    # AI review runs execute one at a time per PR.
     # Keep one pending job; a later queued job replaces it without canceling the running job.
     concurrency:
-      group: ai-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      group: ai-review-${{ github.event.client_payload.pull_request.number }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
@@ -68,37 +63,94 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Prepare the review
-        id: prepare
+      - name: Review the PR and publish findings
+        id: review
+        shell: bash
+        timeout-minutes: 60
         env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          python3 .github/workflows/scripts/ai_review.py prepare
-
-      - uses: actions/checkout@v7
-        if: steps.prepare.outputs.review == 'true'
-        with:
-          ref: ${{ steps.prepare.outputs.head }}
-          path: head
-          persist-credentials: false
-          allow-unsafe-pr-checkout: true
-
-      - uses: actions/checkout@v7
-        if: steps.prepare.outputs.review == 'true'
-        with:
-          ref: ${{ steps.prepare.outputs.base }}
-          path: base
-          persist-credentials: false
-
-      - name: Review and publish
-        if: steps.prepare.outputs.review == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-          GH_REPO: ${{ github.repository }}
+          AI_REVIEW_REQUEST: ${{ needs.authorize.outputs.request }}
           AI_REVIEW_KEY: ${{ secrets.AI_REVIEW_KEY }}
           AI_REVIEW_API: ${{ secrets.AI_REVIEW_API }}
           AI_REVIEW_MODEL: deepseek-v4.1-flash
-          AI_REVIEW_DSH_CMD: ${{ vars.AI_REVIEW_DSH_CMD || 'dsh --profile headless' }}
-        run: python3 .github/workflows/scripts/ai_review.py review
+          DOC_QUALITY_USERNAME: ${{ vars.DOC_QUALITY_USERNAME }}
+          DOC_QUALITY_TOKEN: ${{ secrets.DOC_QUALITY_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          output="$RUNNER_TEMP/ai-review/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$output"
+          python3 -u .github/workflows/scripts/ai_review.py review 2>&1 | tee "$output/review.log"
+
+      - name: Mask the gateway key in the review artifact
+        id: redact
+        if: always()
+        env:
+          AI_REVIEW_KEY: ${{ secrets.AI_REVIEW_KEY }}
+        run: python3 .github/workflows/scripts/ai_review.py redact-artifact "$RUNNER_TEMP/ai-review/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+      - name: Upload all review outputs and DSH sessions
+        if: always() && steps.redact.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ai-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ai-review/${{ github.run_id }}-${{ github.run_attempt }}/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Check for open MUST-FIX findings
+        if: steps.review.outputs.open_must_fix_count > 0
+        env:
+          COUNT: ${{ steps.review.outputs.open_must_fix_count }}
+        run: |
+          echo "::error::Open MUST-FIX findings: $COUNT. See the AI Review summary on the PR."
+          exit 1
+
+  resolve-threads:
+    needs: [authorize, review]
+    # Waivers produce thread IDs in authorize and skip the review job.
+    if: >-
+      !cancelled() &&
+      (needs.authorize.outputs.thread_ids != '' || needs.review.outputs.thread_ids != '')
+    continue-on-error: true # Thread cleanup must not fail a published review.
+    runs-on: linux-cpu-1
+    timeout-minutes: 5
+    permissions:
+      contents: write # Resolve threads outside the agent job.
+      pull-requests: read # Limit thread resolution to the current PR.
+    steps:
+      - name: Close newly waived or resolved AI review threads
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          THREAD_IDS: ${{ needs.authorize.outputs.thread_ids || needs.review.outputs.thread_ids }}
+        with:
+          retries: 2
+          script: |
+            const ids = JSON.parse(process.env.THREAD_IDS);
+            const pr = context.payload.client_payload.pull_request.number;
+            const prUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/pull/${pr}`;
+
+            const { nodes } = await github.graphql(`
+              query($ids: [ID!]!) {
+                nodes(ids: $ids) {
+                  ... on PullRequestReviewThread { id pullRequest { url } }
+                }
+              }`, { ids }).catch(error => {
+              core.warning(`Could not check all review threads: ${error.message}`);
+              return error.data ?? { nodes: [] };
+            });
+
+            const resolve = `
+              mutation($id: ID!) {
+                resolveReviewThread(input: {threadId: $id}) { thread { id } }
+              }`;
+            for (const thread of nodes) {
+              if (thread?.pullRequest?.url !== prUrl) continue;
+              try {
+                await github.graphql(resolve, { id: thread.id });
+              } catch (error) {
+                core.warning(`Could not resolve review thread ${thread.id}: ${error.message}`);
+              }
+            }

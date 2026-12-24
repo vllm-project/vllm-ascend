@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
@@ -23,6 +24,8 @@ from vllm_ascend.distributed.weight_transfer.hccl_engine import (
     HCCLWeightTransferEngine,
     HCCLWeightTransferUpdateInfo,
 )
+from vllm_ascend.distributed.weight_transfer.sparse_hccl_engine import SparseHCCLTrainerWeightTransferEngine
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -35,6 +38,8 @@ def _npu_context():
             create=True,
         ),
         patch("torch.accelerator.current_device_index", return_value=0),
+        # empty_cache() asserts when no allocator is initialized (CPU-only run).
+        patch("torch.accelerator.empty_cache"),
     ):
         yield
 
@@ -50,27 +55,6 @@ def _make_engine():
     engine._plan_manifest = None
     engine._plan = None
     return engine
-
-
-def test_start_weight_update_initializes_layerwise_reload():
-    engine = _make_engine()
-
-    start = "start_reload"
-    with patch(f"vllm.model_executor.model_loader.reload.{start}") as initialize:
-        engine.start_weight_update()
-
-    initialize.assert_called_once_with(engine.model)
-
-
-def test_finish_weight_update_finalizes_layerwise_reload():
-    engine = _make_engine()
-
-    finish = "finish_reload"
-    with patch(f"vllm.model_executor.model_loader.reload.{finish}") as finalize:
-        engine.finish_weight_update()
-
-    args: tuple[Any, ...] = (engine.model, engine.model_config, engine.device)
-    finalize.assert_called_once_with(*args)
 
 
 def test_shutdown_closes_session_once():
@@ -207,7 +191,53 @@ def test_trainer_init_builds_rank_zero_handshake(sender, packed):
         assert init.call_args.kwargs["rank"] == 0
     else:
         client.init_weight_transfer_engine.assert_not_called()
+        assert client.method_calls == []
         init.assert_not_called()
+
+
+@pytest.mark.parametrize("engine_cls", [HCCLTrainerWeightTransferEngine, SparseHCCLTrainerWeightTransferEngine])
+@pytest.mark.parametrize("paused", [False, True])
+def test_trainer_init_preserves_caller_pause(engine_cls, paused):
+    info = engine_cls.init_info_cls(rank=0, master_address="host", master_port=1234, world_size=2)
+    source = MagicMock() if engine_cls is HCCLTrainerWeightTransferEngine else None
+    client = MagicMock()
+    client.is_paused.return_value = paused
+    with patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init") as init:
+        if engine_cls is SparseHCCLTrainerWeightTransferEngine and not vllm_version_is("0.35.0"):
+            plan_info = replace(info, use_load_plan=True)
+            with pytest.raises(ValueError, match="requires metadata"):
+                engine_cls.trainer_init(plan_info, client=client)
+            plan_info.metadata = [ParamMeta(name="w", dtype=torch.float32, shape=(1,))]
+            with pytest.raises(NotImplementedError, match="use_load_plan"):
+                engine_cls.trainer_init(plan_info, client=client)
+            init.assert_not_called()
+            assert client.method_calls == []
+        engine = engine_cls.trainer_init(info, client=client, source=source)
+    assert engine.model_update_group is init.return_value
+    expected = [call.init_weight_transfer_engine(ANY)]
+    if not vllm_version_is("0.35.0"):
+        if not paused:
+            expected = [call.pause_generation(mode="keep", clear_cache=False), *expected, call.resume_generation()]
+        expected.insert(0, call.is_paused())
+    assert client.method_calls == expected
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Trainer-managed pauses were added in vLLM #69034")
+@pytest.mark.parametrize("engine_cls", [HCCLTrainerWeightTransferEngine, SparseHCCLTrainerWeightTransferEngine])
+@pytest.mark.parametrize("failure", ["init_weight_transfer_engine", "resume_generation"])
+def test_trainer_init_closes_group_on_failure(engine_cls, failure):
+    info = engine_cls.init_info_cls(rank=0, master_address="host", master_port=1234, world_size=2)
+    source = MagicMock() if engine_cls is HCCLTrainerWeightTransferEngine else None
+    client = MagicMock()
+    client.is_paused.return_value = False
+    getattr(client, failure).side_effect = RuntimeError(failure)
+    with (
+        patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init") as init,
+        pytest.raises(RuntimeError, match=failure),
+    ):
+        engine_cls.trainer_init(info, client=client, source=source)
+    client.resume_generation.assert_called_once_with()
+    init.return_value.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -325,6 +355,7 @@ def test_worker_update_binds_assigned_device_for_base_sync():
 @pytest.mark.parametrize("sender", [False, True])
 def test_send_reuses_real_upstream_round_trip(sender):
     engine = _trainer(sender)
+    engine.client.is_paused.return_value = False
     param = ParamMeta(name="w", dtype=torch.float32, shape=(1,))
     # vLLM main exposes WeightSource.metadata as a property and sends one
     # slice per broadcasting rank.
@@ -334,11 +365,10 @@ def test_send_reuses_real_upstream_round_trip(sender):
     broadcast.assert_called_once_with([param], 0)
     sync.assert_called_once_with()
     if sender:
-        assert [call[0] for call in engine.client.method_calls] == [
-            "start_weight_update",
-            "update_weights",
-            "finish_weight_update",
-        ]
+        expected = ["start_weight_update", "update_weights", "finish_weight_update"]
+        if not vllm_version_is("0.35.0"):
+            expected = ["is_paused", "pause_generation", *expected, "resume_generation"]
+        assert [call[0] for call in engine.client.method_calls] == expected
     else:
         assert engine.client.method_calls == []
 

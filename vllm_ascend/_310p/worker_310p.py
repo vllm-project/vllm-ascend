@@ -34,13 +34,13 @@ from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
 
 class NPUWorker310(NPUWorker):
     def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
-        kv_cache_spec = self.get_kv_cache_spec()
-        layout_resolver = getattr(self.vllm_config.cache_config, "get_resolved_kv_cache_layout", None)
-        if isinstance(kv_cache_spec, dict) and callable(layout_resolver):
-            groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
-            share_slots = get_310p_shared_cache_slots(groups, layout_resolver()) if groups else {}
-        else:
-            share_slots = {}
+        layers = self.get_kv_cache_layer_configs()
+        groups = get_kv_cache_groups(self.vllm_config, layers) if layers else []
+        share_slots = (
+            get_310p_shared_cache_slots(groups, self.vllm_config.cache_config.get_resolved_kv_cache_layout())
+            if groups
+            else {}
+        )
         if share_slots:
             # Both 310P runners alias compatible Mamba groups at each slot,
             # matching the v0.28 shared_by allocation.

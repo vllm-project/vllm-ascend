@@ -1,38 +1,56 @@
-"""QSA hybrid cache storage."""
+"""QSA hybrid cache storage for BF16, MXFP4, MXFP8 and INT8."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Final
+from dataclasses import dataclass, replace
+from itertools import groupby
+from typing import Any, Final
 
 import regex as re
 import torch
-from vllm.config import VllmConfig
+from vllm import envs as envs_vllm
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import get_dtype_size
-
-try:
-    from vllm.v1.core.kv_cache_utils import may_override_num_blocks
-except ImportError:
-    from vllm.v1.core.kv_cache_planning import may_override_num_blocks
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
+)
 from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
+    may_override_num_blocks,
+)
+from vllm_ascend.models.qwen4_exp.c8_formats import (
+    INT8_C8_SCALE_BYTES,
+    QSAInt8C8Spec,
+    QSAMXFP4Spec,
+    QSAMXFP8Spec,
+    QSAMXSpec,
+)
+from vllm_ascend.models.qwen4_exp.qsa_quantization import INDEXER_HEAD_DIM, INDEXER_MXFP4_PACKET_BYTES
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_PAGE_SIZE,
+    INDEXER_MXFP4_KEY_BYTES,
+    INDEXER_MXFP4_SCALE_BYTES,
+    MX_GROUP_SIZE,
+    MX_SCALE_PACK_SIZE,
 )
 
 QSA_MAIN: Final = "qsa_main"
@@ -85,6 +103,184 @@ class Qwen4KVCacheLayout:
     slot_backing_size: int
     alignment: int
     num_blocks: int
+    # Layer-specific QSA banks follow the shared slots in the same allocation
+    # (for example, a BF16 MTP draft beside packed target layers).
+    private_qsa_regions: dict[str, SlabRegion]
+    backing_size: int
+
+    def allocate_backing(self, allocate: Callable[[int], torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Allocate the shared slab and dense private banks using the planner's byte budget."""
+        shared = allocate(self.backing_size)
+        return {
+            owner.layer_name: allocate(self.num_blocks * _private_page_bytes(owner))
+            if owner.role in (PLE, HIDDEN)
+            else shared
+            for owner in self.owners
+        }
+
+    def bind_owner_views(
+        self,
+        layer_name: str,
+        raw_slab: torch.Tensor,
+        kernel_block_size: int,
+        selected_kernel_block_size: int,
+        *,
+        layerwise_reuse: bool,
+        kv_cache_layout: Any = None,
+    ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor | None:
+        """Bind model-owned views. Hidden states use the standard worker layout."""
+        owner = self.owner(layer_name)
+        kv_cache_spec = owner.spec
+        if not isinstance(raw_slab, torch.Tensor):
+            raise ValueError(f"Qwen4 hybrid cache for {layer_name} must use one raw tensor.")
+        if owner.role == QSA_MAIN:
+            return self.bind_qsa_views(
+                raw_slab,
+                owner,
+                kernel_block_size,
+                layerwise_reuse=layerwise_reuse,
+                kv_cache_layout=kv_cache_layout,
+            )
+        if owner.role not in (PLE, HIDDEN):
+            slot_offset, region = self.owner_region(owner)
+            if layerwise_reuse:
+                # The reuse allocation starts at this owner's anchor.
+                slot_offset = -region.offset
+        if owner.role in (QSA_RAW, QSA_COMPRESSED):
+            assert isinstance(kv_cache_spec, AttentionSpec)
+            # The raw ring holds its own request-lifetime capacity. The
+            # compressed cache stores block_size / tokens_per_state rows.
+            storage_block_size = kv_cache_spec.block_size if owner.role == QSA_RAW else kv_cache_spec.num_states
+            expected_page_bytes = (
+                storage_block_size
+                * kv_cache_spec.num_kv_heads
+                * kv_cache_spec.head_size
+                * get_dtype_size(kv_cache_spec.dtype)
+            )
+            if expected_page_bytes > region.page_size_bytes:
+                raise ValueError(
+                    f"{layer_name} Qwen4 hybrid page mismatch: "
+                    f"view={expected_page_bytes}, "
+                    f"region={region.page_size_bytes}."
+                )
+            view_stride = region.block_stride
+            num_view_blocks = self.num_blocks
+            if owner.role == QSA_COMPRESSED:
+                # Match MRV2's virtual block table and builder spec:
+                # each kernel page owns selected_kernel_block_size / ratio keys.
+                kernel_pages = kv_cache_spec.block_size // selected_kernel_block_size
+                view_stride, remainder = divmod(view_stride, kernel_pages)
+                if remainder:
+                    raise ValueError("Indexer region must contain whole kernel pages")
+                num_view_blocks *= kernel_pages
+                storage_block_size = kv_cache_spec.get_num_kernel_states(selected_kernel_block_size)
+            if owner.role == QSA_COMPRESSED and kv_cache_spec.dtype == torch.uint8:
+                return make_qsa_indexer_views(
+                    raw_slab, kv_cache_spec, num_view_blocks, storage_block_size, slot_offset + region.offset
+                )
+            return make_slab_view(
+                raw_slab,
+                dtype=kv_cache_spec.dtype,
+                num_blocks=num_view_blocks,
+                item_shape=(
+                    kv_cache_spec.num_kv_heads,
+                    storage_block_size,
+                    kv_cache_spec.head_size,
+                ),
+                storage_offset=slot_offset + region.offset,
+                block_stride=view_stride,
+            ).transpose(1, 2)
+        if owner.role == PLE:
+            assert isinstance(kv_cache_spec, MambaSpec)
+            return [
+                make_slab_view(
+                    raw_slab,
+                    dtype=kv_cache_spec.dtypes[0],
+                    num_blocks=self.num_blocks,
+                    item_shape=tuple(kv_cache_spec.shapes[0]),
+                    storage_offset=0,
+                )
+            ]
+        if owner.role == GDN:
+            assert isinstance(kv_cache_spec, MambaSpec)
+            region_names = ("r1", "r2", "r3")[: len(kv_cache_spec.shapes)]
+            if len(kv_cache_spec.shapes) not in (2, 3):
+                raise RuntimeError(
+                    f"Invalid Qwen4 hybrid Mamba role/shape for {layer_name}: "
+                    f"role={owner.role}, shapes={kv_cache_spec.shapes}."
+                )
+            return [
+                make_slab_view(
+                    raw_slab,
+                    dtype=dtype,
+                    num_blocks=self.num_blocks,
+                    item_shape=tuple(shape),
+                    storage_offset=slot_offset + self.region(region_name).offset,
+                    block_stride=self.region(region_name).block_stride,
+                )
+                for shape, dtype, region_name in zip(
+                    kv_cache_spec.shapes,
+                    kv_cache_spec.dtypes,
+                    region_names,
+                    strict=True,
+                )
+            ]
+        if owner.role == HIDDEN:
+            return None
+        raise RuntimeError(f"Unsupported Qwen4 hybrid owner {owner}.")
+
+    def bind_qsa_views(
+        self,
+        backing: torch.Tensor,
+        owner: CacheOwner,
+        kernel_block_size: int,
+        *,
+        layerwise_reuse: bool,
+        kv_cache_layout: Any = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Bind format-appropriate QSA K/V and scale views for ``owner``."""
+        spec = owner.spec
+        assert owner.role == QSA_MAIN and isinstance(spec, FullAttentionSpec)
+        base, region = self.owner_region(owner)
+        storage_offset = 0 if layerwise_reuse else base + region.offset
+        if isinstance(spec, QSAInt8C8Spec):
+            return make_qsa_int8_c8_kernel_page_cache(
+                backing,
+                spec=spec,
+                num_blocks=self.num_blocks,
+                storage_offset=storage_offset,
+                block_stride=region.block_stride,
+                kernel_block_size=kernel_block_size,
+                kv_cache_layout=kv_cache_layout,
+            )
+        views = make_qsa_kernel_page_cache(
+            backing,
+            dtype=spec.dtype,
+            num_blocks=self.num_blocks,
+            manager_block_size=spec.block_size,
+            kernel_block_size=kernel_block_size,
+            num_kv_heads=spec.num_kv_heads,
+            head_size=spec.head_size,
+            head_size_v=spec.head_size_v,
+            storage_offset=storage_offset,
+            block_stride=region.block_stride,
+            kv_cache_layout=kv_cache_layout,
+            values_per_byte=spec.values_per_byte if isinstance(spec, QSAMXSpec) else 1,
+        )
+        if isinstance(spec, QSAMXSpec):
+            return (
+                *views,
+                *make_qsa_mxfp_scale_views(
+                    backing,
+                    spec,
+                    self,
+                    base,
+                    self.num_blocks,
+                    kernel_block_size,
+                    is_hnd=views[0].shape[1] != kernel_block_size,
+                ),
+            )
+        return views
 
     def region(self, name: str) -> SlabRegion:
         return next(region for region in self.regions if region.name == name)
@@ -93,7 +289,20 @@ class Qwen4KVCacheLayout:
         return next(owner for owner in self.owners if owner.layer_name == layer_name)
 
     def slot_shared_by(self, slot: int) -> list[str]:
-        return [owner.layer_name for owner in self.owners if owner.role not in (HIDDEN, PLE) and owner.slot == slot]
+        return [
+            owner.layer_name
+            for owner in self.owners
+            if owner.slot == slot
+            and owner.role not in (HIDDEN, PLE)
+            and owner.layer_name not in self.private_qsa_regions
+        ]
+
+    def owner_region(self, owner: CacheOwner) -> tuple[int, SlabRegion]:
+        """Base of the owner's slot and its anchor region relative to that base."""
+        if owner.layer_name in self.private_qsa_regions:
+            return 0, self.private_qsa_regions[owner.layer_name]
+        name = {QSA_MAIN: "r0", QSA_RAW: "r4", QSA_COMPRESSED: "r5", GDN: "r1"}[owner.role]
+        return owner.slot * self.slot_backing_size, self.region(name)
 
     def region_name_for_owner(self, layer_name: str) -> str:
         return {
@@ -104,13 +313,7 @@ class Qwen4KVCacheLayout:
         }[self.owner(layer_name).role]
 
 
-def _group_member_specs(group: KVCacheGroupSpec) -> dict[str, KVCacheSpec]:
-    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
-        return group.kv_cache_spec.kv_cache_specs
-    return {name: group.kv_cache_spec for name in group.layer_names}
-
-
-def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
+def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | None:
     if isinstance(spec, HiddenStateCacheSpec):
         return HIDDEN
     if layer_name.endswith(".raw_key_cache") and isinstance(spec, CircularBufferSpec):
@@ -121,10 +324,14 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec) -> str | None:
         and get_kv_cache_compression_ratio(spec) > 1
     ):
         return QSA_COMPRESSED
+    # DFlash2 draft sliding-window layers own private KV storage; they are
+    # not QSA main/raw/compressed owners.
+    if is_draft and isinstance(spec, SlidingWindowSpec):
+        return HIDDEN
     if layer_name.endswith(".attn") and isinstance(spec, FullAttentionSpec):
         return QSA_MAIN
     if isinstance(spec, MambaSpec):
-        if len(spec.shapes) == 2:
+        if len(spec.shapes) in (2, 3):
             return GDN
         if len(spec.shapes) == 1:
             return PLE
@@ -158,13 +365,13 @@ def _state_bytes(spec: MambaSpec, index: int) -> int:
     return math.prod(spec.shapes[index]) * get_dtype_size(spec.dtypes[index])
 
 
-def _qsa_main_page_bytes(spec: FullAttentionSpec) -> tuple[int, int]:
-    dtype_size = get_dtype_size(spec.dtype)
-    tokens_heads = spec.block_size * spec.num_kv_heads
-    return (
-        tokens_heads * spec.head_size * dtype_size,
-        tokens_heads * spec.head_size_v * dtype_size,
-    )
+def _qsa_kv_bytes(spec: FullAttentionSpec, tokens: int | None = None) -> int:
+    """Combined K/V storage, including inline INT8 scales but excluding separate MX scales."""
+    tokens_heads = (spec.block_size if tokens is None else tokens) * spec.num_kv_heads
+    if isinstance(spec, QSAInt8C8Spec):
+        return 2 * tokens_heads * spec.storage_head_size
+    packing = spec.values_per_byte if isinstance(spec, QSAMXSpec) else 1
+    return tokens_heads * (spec.head_size // packing + spec.head_size_v // packing) * get_dtype_size(spec.dtype)
 
 
 def _real_page_size_bytes(spec: KVCacheSpec) -> int:
@@ -189,12 +396,30 @@ def build_qwen4_kv_cache_layout(
     }
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
+    missing_member_specs: list[str] = []
     for group_id, group in enumerate(kv_cache_groups):
-        member_specs = _group_member_specs(group)
-        for layer_name in group.layer_names:
+        is_draft = getattr(group, "is_eagle_group", False)
+        manager_config = getattr(group, "manager_config", None)
+        is_dflash_window = False
+        if manager_config is not None:
+            # Native groups retain the draft allocation policy, rather than
+            # the legacy group-level EAGLE flag.
+            from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+            is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
+        group_spec = getattr(group, "kv_cache_spec", None)
+        missing = (
+            set(group.layer_names) - group_spec.kv_cache_specs.keys()
+            if isinstance(group_spec, UniformTypeKVCacheSpecs)
+            else set()
+        )
+        missing_member_specs.extend(sorted(missing))
+        for layer_name, spec in get_group_layer_layouts(group, excluded_layers=missing).items():
             owner_group_ids[layer_name] = group_id
-            spec = member_specs[layer_name]
-            role = _classify_spec(layer_name, spec)
+            if is_dflash_window and type(spec) is AttentionSpec:
+                role: str | None = HIDDEN
+            else:
+                role = _classify_spec(layer_name, spec, is_draft or is_dflash_window)
             if role is None:
                 unknown.append((layer_name, spec))
             else:
@@ -202,15 +427,17 @@ def build_qwen4_kv_cache_layout(
 
     if not role_members[QSA_RAW]:
         return None
+    if missing_member_specs:
+        raise ValueError(f"Qwen4 QSA hybrid cache layout has group members without cache specs: {missing_member_specs}")
     # PLE belongs to only the pipeline stage that owns the PLE layer, so it is
     # optional in a per-stage layout.  When present it still receives its
     # private allocation and owner mapping below.
     required = (QSA_MAIN, QSA_RAW, QSA_COMPRESSED, GDN)
     owner_roles = (*required, PLE)
-    missing = [role for role in required if not role_members[role]]
-    if missing or unknown:
+    missing_roles = [role for role in required if not role_members[role]]
+    if missing_roles or unknown:
         details = [(name, type(spec).__name__) for name, spec in unknown]
-        raise ValueError(f"Qwen4 QSA hybrid cache layout is incomplete: missing={missing}, unsupported={details}")
+        raise ValueError(f"Qwen4 QSA hybrid cache layout is incomplete: missing={missing_roles}, unsupported={details}")
 
     qsa_by_role: dict[str, dict[str, tuple[str, KVCacheSpec]]] = {}
     for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED):
@@ -240,14 +467,20 @@ def build_qwen4_kv_cache_layout(
     gdn_specs = [spec for _, spec in role_members[GDN] if isinstance(spec, MambaSpec)]
     max_ssm_bytes = max(_state_bytes(spec, 1) for spec in gdn_specs)
     conv_bytes = max(_state_bytes(spec, 0) for spec in gdn_specs)
+    replay_bytes = max((_state_bytes(spec, 2) if len(spec.shapes) == 3 else 0) for spec in gdn_specs)
     for layer_name, spec in role_members[QSA_MAIN]:
         assert isinstance(spec, FullAttentionSpec)
-        kv_token_bytes = spec.num_kv_heads * (spec.head_size + spec.head_size_v) * get_dtype_size(spec.dtype)
-        minimum_block_size = round_up((max_ssm_bytes + kv_token_bytes - 1) // kv_token_bytes, 128)
-        if spec.block_size < minimum_block_size or spec.block_size % 128:
+        if isinstance(spec, (QSAMXFP4Spec, QSAInt8C8Spec)):
+            # C4 and INT8 C8 views explicitly honor the shared pool stride; they need not
+            # grow their logical block to fit a GDN state in their useful bytes.
+            minimum_block_size = GBSA_PAGE_SIZE
+        else:
+            kv_token_bytes = spec.num_kv_heads * (spec.head_size + spec.head_size_v) * get_dtype_size(spec.dtype)
+            minimum_block_size = round_up((max_ssm_bytes + kv_token_bytes - 1) // kv_token_bytes, GBSA_PAGE_SIZE)
+        if spec.block_size < minimum_block_size or spec.block_size % GBSA_PAGE_SIZE:
             raise ValueError(
                 f"{layer_name} block_size={spec.block_size} violates packed K/V-SSM alignment: "
-                f"minimum={minimum_block_size}, kernel_multiple=128"
+                f"minimum={minimum_block_size}, kernel_multiple={GBSA_PAGE_SIZE}"
             )
     for source in qsa_sources:
         main_name, main_spec = qsa_by_role[QSA_MAIN][source]
@@ -272,63 +505,140 @@ def build_qwen4_kv_cache_layout(
             raise ValueError(
                 f"{raw_name} circular capacity={raw_spec.block_size} is not aligned to ratio={compress_ratio}"
             )
-    main_pages = [
-        _qsa_main_page_bytes(spec) for _, spec in role_members[QSA_MAIN] if isinstance(spec, FullAttentionSpec)
-    ]
+
+    main_specs = {name: spec for name, spec in role_members[QSA_MAIN] if isinstance(spec, FullAttentionSpec)}
+    mx_specs = [spec for spec in main_specs.values() if isinstance(spec, QSAMXSpec)]
+    int8_specs = [spec for spec in main_specs.values() if isinstance(spec, QSAInt8C8Spec)]
+    if mx_specs and int8_specs:
+        raise ValueError("Qwen4 QSA cache layout cannot mix MX and INT8 formats in the same pool")
+    quantized_specs: list[FullAttentionSpec] = [*mx_specs, *int8_specs]
+    # A skipped layer has wider K/V pages. Give it its own bank so a BF16
+    # draft does not increase the shared page stride of every target layer.
+    shared_specs = quantized_specs or list(main_specs.values())
+    max_kv_bytes = max(_qsa_kv_bytes(spec) for spec in shared_specs)
     # Independent scheduler groups own disjoint block IDs. QSA uses the
     # whole page; GDN interprets the same bytes as adjacent conv and SSM.
-    subpage_alignment = math.lcm(
-        *(
-            2 * 128 * spec.num_kv_heads * size * get_dtype_size(spec.dtype)
-            for _, spec in role_members[QSA_MAIN]
-            for size in (spec.head_size, spec.head_size_v)
+    ssm_offset = conv_bytes
+    has_mxfp4 = any(isinstance(spec, QSAMXFP4Spec) for spec in shared_specs)
+    if has_mxfp4:
+        ssm_offset = round_up(conv_bytes, alignment)
+        # C4 can pad each kernel page to a packed token-pair boundary. A
+        # shared C8 owner still requires a whole K/V pair at each page stride.
+        subpage_alignment = math.lcm(
+            *(
+                spec.block_size
+                // GBSA_PAGE_SIZE
+                * _qsa_kv_bytes(spec, 1 if isinstance(spec, QSAMXFP4Spec) else GBSA_PAGE_SIZE)
+                for spec in shared_specs
+            )
         )
-    )
-    state_stride = round_up(max(conv_bytes + max_ssm_bytes, *(k + v for k, v in main_pages)), subpage_alignment)
-    regions = [
-        SlabRegion("r0", 0, state_stride, num_blocks),
-        SlabRegion("r1", 0, conv_bytes, num_blocks, state_stride),
-        SlabRegion("r2", conv_bytes, max_ssm_bytes, num_blocks, state_stride),
-    ]
-    cursor = state_stride * num_blocks
-    for name, page_size in {
-        "r4": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_RAW]),
-        "r5": max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_COMPRESSED]),
-    }.items():
-        cursor = round_up(cursor, alignment)
-        regions.append(SlabRegion(name, cursor, page_size, num_blocks))
-        cursor += page_size * num_blocks
-    slot_backing_size = round_up(cursor, alignment)
-
-    # PP can expose QSA owners from only one stage while one state group
-    # contains owners aggregated across stages.  State groups have disjoint
-    # block IDs and can reuse slots, so only the largest individual group must
-    # fit alongside the globally indexed QSA owners.
-    state_group_sizes: dict[tuple[str, int], int] = {}
-    for role in (GDN, PLE):
-        for layer_name, _ in role_members[role]:
-            key = (role, owner_group_ids[layer_name])
-            state_group_sizes[key] = state_group_sizes.get(key, 0) + 1
-    slot_count = max(
-        len(role_members[QSA_MAIN]),
-        max(state_group_sizes.values(), default=0),
-    )
+    else:
+        subpage_alignment = math.lcm(
+            16,
+            *(
+                2 * GBSA_PAGE_SIZE * spec.num_kv_heads * size * get_dtype_size(spec.dtype)
+                for spec in shared_specs
+                for size in (spec.head_size, spec.head_size_v)
+                if not isinstance(spec, QSAInt8C8Spec)
+            ),
+            *(16 * (spec.block_size // GBSA_PAGE_SIZE) for spec in shared_specs),
+            # GBSA requires the INT8 stride of each 128-token subpage to
+            # be a multiple of the K/V row width, in bytes.
+            *(
+                (spec.block_size // GBSA_PAGE_SIZE) * spec.num_kv_heads * spec.head_size
+                for spec in shared_specs
+                if isinstance(spec, QSAInt8C8Spec)
+            ),
+        )
+    replay_offset = ssm_offset + max_ssm_bytes
+    state_stride = round_up(max(replay_offset + replay_bytes, max_kv_bytes), subpage_alignment)
+    # State groups have disjoint block IDs and can reuse the same slots.
+    # QSA owners use the same global ordinal across all three roles.
     owners: list[CacheOwner] = []
     for role in owner_roles:
         group_slots: dict[int, int] = {}
         for ordinal, (layer_name, spec) in enumerate(role_members[role]):
             group_id = owner_group_ids[layer_name]
             slot = group_slots.get(group_id, 0) if role in (GDN, PLE) else ordinal
-            if slot >= slot_count:
-                raise ValueError(f"Cache group {group_id} exceeds the {slot_count} QSA slots")
             owners.append(CacheOwner(layer_name, spec, role, slot, group_id))
             group_slots[group_id] = slot + 1
+
+    private_qsa_page_bytes: dict[str, int] = {}
+    if quantized_specs:
+        for name, spec in main_specs.items():
+            if not isinstance(spec, (QSAMXSpec, QSAInt8C8Spec)):
+                page_bytes = _qsa_kv_bytes(spec)
+                if state_stride % page_bytes:
+                    private_qsa_page_bytes[name] = page_bytes
+
+    compressed_specs = role_members[QSA_COMPRESSED]
+    if has_mxfp4:
+        # A private BF16 draft should neither reserve a shared slot nor
+        # widen the compressed indexer bank of every target layer.
+        slot_count = 1 + max(
+            owner.slot
+            for owner in owners
+            if owner.role == GDN or (owner.role == QSA_MAIN and owner.layer_name not in private_qsa_page_bytes)
+        )
+        compressed_specs = [
+            qsa_by_role[QSA_COMPRESSED][source]
+            for source in qsa_sources
+            if isinstance(qsa_by_role[QSA_MAIN][source][1], QSAMXSpec)
+        ]
+    else:
+        slot_count = 1 + max(owner.slot for owner in owners)
+    indexer_page_bytes = {
+        QSA_RAW: max(_real_page_size_bytes(spec) for _, spec in role_members[QSA_RAW]),
+        QSA_COMPRESSED: max(_real_page_size_bytes(spec) for _, spec in compressed_specs),
+    }
+    if has_mxfp4:
+        for owner in owners:
+            if owner.role in indexer_page_bytes:
+                page_bytes = _real_page_size_bytes(owner.spec)
+                if owner.slot >= slot_count or page_bytes > indexer_page_bytes[owner.role]:
+                    private_qsa_page_bytes[owner.layer_name] = page_bytes
     owners.extend(
         CacheOwner(layer_name, spec, HIDDEN, slot, owner_group_ids[layer_name])
         for slot, (layer_name, spec) in enumerate(role_members[HIDDEN])
     )
+
+    regions = [
+        SlabRegion("r0", 0, state_stride, num_blocks),
+        SlabRegion("r1", 0, conv_bytes, num_blocks, state_stride),
+        SlabRegion("r2", ssm_offset, max_ssm_bytes, num_blocks, state_stride),
+    ]
+    if replay_bytes:
+        regions.append(SlabRegion("r3", replay_offset, replay_bytes, num_blocks, state_stride))
+    cursor = state_stride * num_blocks
+    for name, role in (("r4", QSA_RAW), ("r5", QSA_COMPRESSED)):
+        cursor = round_up(cursor, alignment)
+        region = SlabRegion(name, cursor, indexer_page_bytes[role], num_blocks)
+        regions.append(region)
+        cursor = region.end
+    if mx_specs:
+        scale_page_bytes = max(
+            spec.block_size * spec.num_kv_heads * spec.head_size // MX_GROUP_SIZE for spec in mx_specs
+        )
+        for name in ("qsa_k_scale", "qsa_v_scale"):
+            cursor = round_up(cursor, alignment)
+            regions.append(SlabRegion(name, cursor, scale_page_bytes, num_blocks))
+            cursor += scale_page_bytes * num_blocks
+    # BF16 Union GBSA reads K/V directly from r0. A 64-byte skew on
+    # alternate slots slows A5 loads. Align the slot tail once, keeping
+    # the page pitches and intra-slot offsets used by KV transfer intact.
+    slot_alignment = alignment if mx_specs else math.lcm(alignment, 128)
+    slot_backing_size = round_up(cursor, slot_alignment)
+    backing_size = slot_count * slot_backing_size
+    private_qsa_regions: dict[str, SlabRegion] = {}
+    for name, page_bytes in private_qsa_page_bytes.items():
+        offset = round_up(backing_size, alignment)
+        region = SlabRegion(name, offset, page_bytes, num_blocks)
+        private_qsa_regions[name] = region
+        backing_size = region.end
     layout = Qwen4KVCacheLayout(
         regions=tuple(regions),
+        backing_size=backing_size,
+        private_qsa_regions=private_qsa_regions,
         owners=tuple(owners),
         slot_count=slot_count,
         slot_backing_size=slot_backing_size,
@@ -337,8 +647,11 @@ def build_qwen4_kv_cache_layout(
     )
 
     assert layout.region("r1").offset + conv_bytes <= layout.region("r2").offset
-    assert layout.region("r2").offset + max_ssm_bytes <= state_stride
+    if replay_bytes:
+        assert layout.region("r2").offset + max_ssm_bytes <= layout.region("r3").offset
+        assert layout.region("r3").offset + replay_bytes <= state_stride
     assert layout.region("r4").offset >= state_stride * num_blocks
+    assert layout.region("r2").offset + max_ssm_bytes <= state_stride
     assert layout.region("r5").offset >= layout.region("r4").end
     for region in layout.regions:
         assert region.offset % alignment == 0
@@ -346,12 +659,13 @@ def build_qwen4_kv_cache_layout(
     for owner in layout.owners:
         if owner.role in (HIDDEN, PLE):
             continue
-        region = layout.region(layout.region_name_for_owner(owner.layer_name))
+        base, region = layout.owner_region(owner)
+        assert base + region.end <= layout.backing_size
         dtypes = owner.spec.dtypes if isinstance(owner.spec, MambaSpec) else (owner.spec.dtype,)
         assert all(region.offset % get_dtype_size(dtype) == 0 for dtype in dtypes)
-    for _, spec in role_members[QSA_MAIN]:
-        assert isinstance(spec, FullAttentionSpec)
-        assert sum(_qsa_main_page_bytes(spec)) <= layout.region("r0").page_size_bytes
+        if owner.role == QSA_MAIN:
+            assert isinstance(owner.spec, FullAttentionSpec)
+            assert _qsa_kv_bytes(owner.spec) <= region.page_size_bytes
     return layout
 
 
@@ -385,6 +699,20 @@ def make_slab_view(
     return result
 
 
+def use_hnd_kv_cache_layout(
+    kv_cache_layout: Any = None,
+    config: VllmConfig | None = None,
+) -> bool:
+    hnd_layouts = ("LBHNC", "HND", "BLHNC")
+    if kv_cache_layout is not None:
+        return getattr(kv_cache_layout, "name", kv_cache_layout) in hnd_layouts
+    if config is None:
+        config = get_current_vllm_config_or_none()
+    if config is not None and getattr(config.cache_config, "kv_cache_layout", None) is not None:
+        return config.cache_config.get_resolved_kv_cache_layout().name in hnd_layouts
+    return envs_vllm.VLLM_KV_CACHE_LAYOUT in hnd_layouts
+
+
 def make_qsa_kernel_page_cache(
     backing: torch.Tensor,
     *,
@@ -397,31 +725,164 @@ def make_qsa_kernel_page_cache(
     head_size_v: int,
     storage_offset: int,
     block_stride: int,
+    kv_cache_layout: Any = None,
+    values_per_byte: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Interleave K/V per kernel page and expose two strided tensor views."""
     dtype_size = get_dtype_size(dtype)
-    page_bytes = kernel_block_size * num_kv_heads * head_size * dtype_size
+    if manager_block_size % kernel_block_size or head_size != head_size_v or head_size % values_per_byte:
+        raise ValueError("QSA kernel-page pools require equal, packable K/V widths and whole kernel pages")
+    width = head_size // values_per_byte
+    page_bytes = kernel_block_size * num_kv_heads * width * dtype_size
     pair_bytes = 2 * page_bytes
-    if manager_block_size % kernel_block_size or block_stride % pair_bytes or head_size != head_size_v:
-        raise ValueError("QSA kernel-page pools require equal K/V widths and whole-page strides")
     kernel_pages = manager_block_size // kernel_block_size
-    # vLLM grows manager blocks to fit the full Mamba page. The resulting
-    # K/V pairs must be contiguous so its block IDs and slots need no remap.
-    if block_stride != kernel_pages * pair_bytes:
-        raise ValueError("QSA manager page must match its aligned kernel K/V pairs")
+    # Preserve the manager-page pitch shared by all owners in the slab.
+    kernel_stride, remainder = divmod(block_stride, kernel_pages)
+    stride_alignment = pair_bytes if values_per_byte == 1 else pair_bytes // kernel_block_size
+    if remainder or kernel_stride < pair_bytes or kernel_stride % stride_alignment:
+        raise ValueError("QSA manager page must contain aligned kernel K/V pairs")
     physical_page_count = num_blocks * kernel_pages
+    use_hnd = use_hnd_kv_cache_layout(kv_cache_layout)
     key, value = (
         make_slab_view(
             backing,
             dtype=dtype,
             num_blocks=physical_page_count,
-            item_shape=(kernel_block_size, num_kv_heads, width),
+            item_shape=(num_kv_heads, kernel_block_size, width)
+            if use_hnd
+            else (kernel_block_size, num_kv_heads, width),
             storage_offset=storage_offset + offset,
-            block_stride=pair_bytes,
+            block_stride=kernel_stride,
         )
-        for width, offset in ((head_size, 0), (head_size_v, page_bytes))
+        for offset in (0, page_bytes)
     )
     return key, value
+
+
+def make_qsa_int8_c8_kernel_page_cache(
+    backing: torch.Tensor,
+    *,
+    spec: QSAInt8C8Spec,
+    num_blocks: int,
+    storage_offset: int,
+    block_stride: int,
+    kernel_block_size: int = GBSA_PAGE_SIZE,
+    kv_cache_layout: Any = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack INT8 K, INT8 V, and 4D HND FP32 K scales into each kernel page (A2/A3)."""
+    if kernel_block_size <= 0:
+        raise ValueError("QSA INT8 C8 kernel_block_size must be positive")
+    kernel_pages = spec.block_size // kernel_block_size
+    if not kernel_pages or spec.block_size % kernel_block_size or block_stride % kernel_pages:
+        raise ValueError(f"QSA INT8 C8 manager pages must split into whole {kernel_block_size}-token pages")
+    page_stride = block_stride // kernel_pages
+    width = spec.head_size
+    row_bytes = spec.num_kv_heads * width
+    key_bytes = kernel_block_size * row_bytes
+    scale_bytes = kernel_block_size * spec.num_kv_heads * INT8_C8_SCALE_BYTES
+    if page_stride < 2 * key_bytes + scale_bytes or page_stride % row_bytes or page_stride % INT8_C8_SCALE_BYTES:
+        raise ValueError("QSA INT8 C8 page stride must fit K, V and FP32 K scales and align to K/V row and FP32 widths")
+    use_hnd = use_hnd_kv_cache_layout(kv_cache_layout)
+    key, value = (
+        make_slab_view(
+            backing,
+            dtype=torch.int8,
+            num_blocks=num_blocks * kernel_pages,
+            item_shape=(spec.num_kv_heads, kernel_block_size, width)
+            if use_hnd
+            else (kernel_block_size, spec.num_kv_heads, width),
+            storage_offset=storage_offset + offset,
+            block_stride=page_stride,
+        )
+        for offset in (0, key_bytes)
+    )
+    # Expose head-major FP32 K scales as a 4D HND view [pages, kv_heads, kernel_block_size, 1]
+    # so Mooncake P2P KV transfer handles K scales natively with zero connector special cases.
+    key_scales = make_slab_view(
+        backing,
+        dtype=torch.float32,
+        num_blocks=num_blocks * kernel_pages,
+        item_shape=(spec.num_kv_heads, kernel_block_size, 1),
+        storage_offset=storage_offset + 2 * key_bytes,
+        block_stride=page_stride,
+    )
+    return key, value, key_scales
+
+
+def make_qsa_mxfp_scale_views(
+    raw_slab: torch.Tensor,
+    kv_cache_spec: FullAttentionSpec,
+    qwen4_cache_layout: Qwen4KVCacheLayout,
+    slot_offset: int,
+    num_blocks: int,
+    kernel_block_size: int,
+    *,
+    is_hnd: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Create contiguous E8M0 K/V scale views for A5 MXFP QSA caches."""
+    pages = num_blocks * kv_cache_spec.block_size // kernel_block_size
+    scale_views = []
+    for name, shape in (
+        (
+            "qsa_k_scale",
+            (kernel_block_size, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size // 32),
+        ),
+        ("qsa_v_scale", (2, kv_cache_spec.num_kv_heads, kv_cache_spec.head_size * 2)),
+    ):
+        scale_region = qwen4_cache_layout.region(name)
+        scale_views.append(
+            make_slab_view(
+                raw_slab,
+                dtype=torch.uint8,
+                num_blocks=pages,
+                item_shape=(shape[1], shape[0], shape[2]) if is_hnd else shape,
+                storage_offset=slot_offset + scale_region.offset,
+            )
+        )
+    return (scale_views[0], scale_views[1])
+
+
+def make_qsa_indexer_views(
+    raw_slab: torch.Tensor,
+    kv_cache_spec: MLAAttentionSpec,
+    num_view_blocks: int,
+    storage_block_size: int,
+    base_offset: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bind separate key and scale planes for either A5 quantized indexer format."""
+    if kv_cache_spec.num_kv_heads != 1:
+        raise ValueError("Quantized QSA indexer requires a single key head")
+    width = kv_cache_spec.head_size
+    scale_shape: tuple[int, ...]
+    if width == INDEXER_MXFP4_PACKET_BYTES:
+        key_width, key_dtype = INDEXER_MXFP4_KEY_BYTES, torch.uint8
+        scale_shape = (INDEXER_MXFP4_SCALE_BYTES // MX_SCALE_PACK_SIZE, MX_SCALE_PACK_SIZE)
+        scale_dtype = torch.float8_e8m0fnu
+    elif width == INDEXER_HEAD_DIM + get_dtype_size(torch.float32):
+        key_width, key_dtype = INDEXER_HEAD_DIM, torch.float8_e4m3fn
+        scale_shape, scale_dtype = (1,), torch.float32
+    else:
+        raise ValueError(f"Unsupported quantized QSA indexer packet width {width}")
+    key_bytes = storage_block_size * key_width
+    scale_bytes = storage_block_size * math.prod(scale_shape) * get_dtype_size(scale_dtype)
+    return (
+        make_slab_view(
+            raw_slab,
+            dtype=key_dtype,
+            num_blocks=num_view_blocks,
+            item_shape=(storage_block_size, 1, key_width),
+            storage_offset=base_offset,
+            block_stride=key_bytes,
+        ),
+        make_slab_view(
+            raw_slab,
+            dtype=scale_dtype,
+            num_blocks=num_view_blocks,
+            item_shape=(storage_block_size, 1, *scale_shape),
+            storage_offset=base_offset + num_view_blocks * key_bytes,
+            block_stride=scale_bytes,
+        ),
+    )
 
 
 def _prepare_qsa_composite_groups(
@@ -464,7 +925,7 @@ def _prepare_qsa_composite_groups(
         )
     main = {source: all_main[source] for source in raw}
     compressed = {source: all_compressed[source] for source in raw}
-    if not any(isinstance(spec, MambaSpec) and len(spec.shapes) == 2 for spec in kv_cache_spec.values()):
+    if not any(isinstance(spec, MambaSpec) and len(spec.shapes) in (2, 3) for spec in kv_cache_spec.values()):
         raise ValueError("Qwen4 QSA cache layout requires GDN state specs")
 
     main_names: set[str] = set()
@@ -567,14 +1028,14 @@ def _merge_mamba_state_groups(
     buckets: dict[tuple, list[tuple[int, str, MambaSpec]]] = {}
     for index, group in enumerate(groups):
         spec = group.kv_cache_spec
-        members = (
+        layer_specs = (
             spec.kv_cache_specs
             if isinstance(spec, UniformTypeKVCacheSpecs)
             else {name: spec for name in group.layer_names}
         )
-        if not all(isinstance(member, MambaSpec) for member in members.values()):
+        if not all(isinstance(member, MambaSpec) for member in layer_specs.values()):
             continue
-        for name, member in members.items():
+        for name, member in layer_specs.items():
             key = (member, group.is_eagle_group)
             buckets.setdefault(key, []).append((index, name, member))
     replacements: dict[int, list[KVCacheGroupSpec]] = {}
@@ -610,6 +1071,14 @@ def _private_page_bytes(owner: CacheOwner) -> int:
     return owner.spec.real_page_size_bytes if owner.role == PLE else owner.spec.page_size_bytes
 
 
+def is_qsa_hisparse_enabled(vllm_config: VllmConfig) -> bool:
+    """Return whether HiSparse is enabled for Qwen4Exp (Qwen3.8-Flash-Next)."""
+    if vllm_config.attention_config.hisparse_config is None:
+        return False
+    model_config = vllm_config.model_config
+    return model_config is not None and model_config.hf_config.model_type == "qwen4_exp"
+
+
 def get_qwen4_exp_pool_bytes_per_block(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int | None:
@@ -618,7 +1087,7 @@ def get_qwen4_exp_pool_bytes_per_block(
     if layout is None:
         return None
     private_bytes = sum(_private_page_bytes(owner) for owner in layout.owners if owner.role in (HIDDEN, PLE))
-    return layout.slot_count * layout.slot_backing_size + private_bytes
+    return layout.backing_size + private_bytes
 
 
 def get_qwen4_exp_kv_cache_groups(
@@ -630,8 +1099,27 @@ def get_qwen4_exp_kv_cache_groups(
     owners = _prepare_qsa_composite_groups(kv_cache_spec)
     if owners is None:
         return None
-    groups = get_default_groups(vllm_config, kv_cache_spec)
-    groups = _merge_qsa_composite_groups(groups, kv_cache_spec, *owners)
+    # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
+    # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
+    # QSACompressedKeyCache's MLAAttentionSpec) remain smaller than
+    # mamba_page_size; pad them here before upstream get_default_groups runs
+    # unify_kv_cache_spec_page_size (which rejects non-divisible MLA padding
+    # with NotImplementedError and would scale a circular buffer's block_size).
+    # No-op when specs are already padded.
+    mamba_page_size = max(
+        (spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, MambaSpec)),
+        default=0,
+    )
+    aligned_specs = {
+        name: (
+            replace(spec, page_size_padded=mamba_page_size)
+            if isinstance(spec, AttentionSpec) and spec.page_size_bytes < mamba_page_size
+            else spec
+        )
+        for name, spec in kv_cache_spec.items()
+    }
+    groups = get_default_groups(vllm_config, aligned_specs)
+    groups = _merge_qsa_composite_groups(groups, aligned_specs, *owners)
     groups = _merge_mamba_state_groups(groups, len(owners[0]))
     logger.info(
         "Using Qwen4 cache grouping: %d main/compressed owners, %d raw circular owners, %d total cache groups",
@@ -646,6 +1134,8 @@ def get_qwen4_exp_kv_cache_config(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
     available_memory: int,
+    *,
+    num_blocks: int | None = None,
 ) -> KVCacheConfig | None:
     """Plan state slabs and block-packed K/V-or-SSM pages per ordinal slot.
 
@@ -666,59 +1156,57 @@ def get_qwen4_exp_kv_cache_config(
     private_owners = [owner for owner in probe.owners if owner.role in (HIDDEN, PLE)]
     private_bytes_per_block = sum(_private_page_bytes(owner) for owner in private_owners)
     slab_bytes_per_block = probe.slot_backing_size
-    bytes_per_block = probe.slot_count * slab_bytes_per_block + private_bytes_per_block
-    candidate = available_memory // bytes_per_block
+    bytes_per_block = probe.backing_size + private_bytes_per_block
+    candidate = available_memory // bytes_per_block if num_blocks is None else 0
     while candidate > 0:
         candidate_layout = build_qwen4_kv_cache_layout(
             kv_cache_groups,
             num_blocks=candidate,
         )
         assert candidate_layout is not None
-        required = (
-            candidate_layout.slot_count * candidate_layout.slot_backing_size + private_bytes_per_block * candidate
-        )
+        required = candidate_layout.backing_size + private_bytes_per_block * candidate
         if required <= available_memory:
             break
         candidate -= 1
-    num_blocks = may_override_num_blocks(vllm_config, candidate)
+    if num_blocks is None:
+        num_blocks = may_override_num_blocks(vllm_config, candidate)
     layout = build_qwen4_kv_cache_layout(
         kv_cache_groups,
         num_blocks=num_blocks,
     )
     assert layout is not None
-    backing_size = layout.slot_count * layout.slot_backing_size
     logger.info_once(
-        "Qwen4 cache pool: %d blocks, shared page %d bytes, pool block %d bytes, available %d bytes",
+        "Qwen4 cache pool: %d blocks, slot bytes per block %d, pool block %d bytes, available %d bytes",
         num_blocks,
-        layout.region("r0").page_size_bytes,
+        slab_bytes_per_block,
         bytes_per_block,
         available_memory,
     )
 
-    region_by_role = {
-        QSA_MAIN: "r0",
-        QSA_RAW: "r4",
-        QSA_COMPRESSED: "r5",
-        GDN: "r1",
-    }
     tensors: list[KVCacheTensor] = []
-    for role, region_name in region_by_role.items():
-        owners_by_group: dict[int, list[CacheOwner]] = {}
+    for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED, GDN):
+        owners_by_group: dict[tuple[int, str], list[CacheOwner]] = {}
         for owner in layout.owners:
             if owner.role == role:
-                owners_by_group.setdefault(owner.group_id, []).append(owner)
-        region = layout.region(region_name)
+                _, region = layout.owner_region(owner)
+                owners_by_group.setdefault((owner.group_id, region.name), []).append(owner)
         for group_owners in owners_by_group.values():
             owners = sorted(group_owners, key=lambda owner: owner.slot)
-            tensors.append(
-                KVCacheTensor(
-                    size=backing_size,
-                    layers=[owner.layer_name for owner in owners],
-                    layer_stride=layout.slot_backing_size,
-                    block_stride=region.block_stride,
-                    offset=region.offset + owners[0].slot * layout.slot_backing_size,
+            for _, members in groupby(
+                enumerate(owners),
+                key=lambda item: item[1].slot - item[0],
+            ):
+                component_owners = [owner for _, owner in members]
+                base, region = layout.owner_region(component_owners[0])
+                tensors.append(
+                    KVCacheTensor(
+                        size=layout.backing_size,
+                        layers=[owner.layer_name for owner in component_owners],
+                        layer_stride=layout.slot_backing_size,
+                        block_stride=region.block_stride,
+                        offset=base + region.offset,
+                    )
                 )
-            )
     tensors.extend(
         KVCacheTensor(
             size=_private_page_bytes(owner) * num_blocks,
@@ -736,3 +1224,26 @@ def get_qwen4_exp_kv_cache_config(
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(vllm_config.cache_config.prefix_cache_retention_interval),
     )
+
+
+__all__ = [
+    "GDN",
+    "HIDDEN",
+    "PLE",
+    "QSAInt8C8Spec",
+    "QSAMXFP4Spec",
+    "QSAMXFP8Spec",
+    "QSA_COMPRESSED",
+    "QSA_MAIN",
+    "QSA_RAW",
+    "Qwen4KVCacheLayout",
+    "build_qwen4_kv_cache_layout",
+    "get_qwen4_exp_kv_cache_config",
+    "get_qwen4_exp_kv_cache_groups",
+    "get_qwen4_exp_pool_bytes_per_block",
+    "make_qsa_indexer_views",
+    "make_qsa_int8_c8_kernel_page_cache",
+    "make_qsa_kernel_page_cache",
+    "make_qsa_mxfp_scale_views",
+    "make_slab_view",
+]

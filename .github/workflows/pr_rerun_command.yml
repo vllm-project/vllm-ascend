@@ -34,21 +34,10 @@ permissions:
 jobs:
   rerun:
     name: Re-run failed CI jobs
-    runs-on: linux-amd64-cpu-2-hk
-    container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/act-environments-ubuntu:act-22.04
+    runs-on: linux-cpu-2
     outputs:
       rerun_count: ${{ steps.rerun.outputs.rerun_count }}
     steps:
-      - name: Install system dependencies
-        run: |
-          sudo mkdir -p -m 755 /etc/apt/keyrings
-          curl -sL https://cli.github.com/packages/githubcli-archive-keyring.gpg | sudo tee /etc/apt/keyrings/githubcli-archive-keyring.gpg > /dev/null
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
-          sudo apt-get update -y
-          sudo apt-get install gh -y
-
       - name: Check user authorization
         id: auth
         env:
@@ -57,22 +46,38 @@ jobs:
           PR_AUTHOR: ${{ github.event.client_payload.pull_request.user.login }}
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
         run: |
-          if [ "$ACTOR" = "$PR_AUTHOR" ]; then
-            echo "User $ACTOR is the PR author, authorized."
-            echo "authorized=true" >> "$GITHUB_OUTPUT"
-          else
-            ROLE_NAME=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
-              "https://api.github.com/repos/$REPO/collaborators/$ACTOR/permission" | jq -r '.role_name // empty')
-            case "$ROLE_NAME" in
-              triage|write|maintain|admin)
-                echo "authorized=true" >> "$GITHUB_OUTPUT"
-                ;;
-              *)
-                echo "::error::User $ACTOR is not the PR author and does not have triage+ permission."
-                echo "authorized=false" >> "$GITHUB_OUTPUT"
-                ;;
-            esac
-          fi
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import sys
+          import urllib.request
+
+          actor = os.environ["ACTOR"]
+          if actor == os.environ["PR_AUTHOR"]:
+              print(f"User {actor} is the PR author, authorized.", file=sys.stderr)
+              print("authorized=true")
+              raise SystemExit(0)
+          repo = os.environ["REPO"]
+          token = os.environ["GITHUB_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/collaborators/{actor}/permission",
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+          except Exception as exc:
+              print(f"::error::Failed to query permission for {actor}: {exc}", file=sys.stderr)
+              print("authorized=false")
+              raise SystemExit(0)
+          role = data.get("role_name") or ""
+          legacy = data.get("permission") or ""
+          if role in ("triage", "write", "maintain", "admin") or legacy in ("write", "admin"):
+              print("authorized=true")
+          else:
+              print(f"::error::User {actor} is not the PR author and does not have triage+ permission.", file=sys.stderr)
+              print("authorized=false")
+          PY
 
       - name: Post unauthorized comment
         if: steps.auth.outputs.authorized == 'false'
@@ -82,12 +87,23 @@ jobs:
           repository: ${{ github.event.client_payload.github.payload.repository.full_name }}
           comment-id: ${{ github.event.client_payload.github.payload.comment.id }}
           body: |
-            [Bot]: rerun command failed: you do not have permission. Only the PR author or users with triage+ permission can trigger /rerun.
+            ***
+            > [!CAUTION]
+            > **🤖 vLLM Ascend Bot** · `/ci rerun` permission denied
+            > Only the PR author or users with triage+ permission can trigger `/ci rerun`.
           reactions: confused
 
       - name: Fail if unauthorized
         if: steps.auth.outputs.authorized == 'false'
         run: exit 1
+
+      - name: Checkout rerun selector script
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows/scripts/pr_rerun_select.py
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
 
       - name: Re-run failed jobs
         id: rerun
@@ -96,28 +112,20 @@ jobs:
           PR_SHA: ${{ github.event.client_payload.pull_request.head.sha }}
           REPO: ${{ github.event.client_payload.github.payload.repository.full_name }}
         run: |
+          CANDIDATE_RUNS=$(python3 .github/workflows/scripts/pr_rerun_select.py)
 
-          # Get all workflow runs for this SHA, sorted by newest first.
-          RUNS=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
-            "https://api.github.com/repos/$REPO/actions/runs?head_sha=$PR_SHA&per_page=100&sort=created&direction=desc" \
-            | tr -d '\000-\010\013\014\016-\037')
-          TOTAL=$(echo "$RUNS" | jq '.total_count // 0')
-          if [ "$TOTAL" = "0" ]; then
+          if [ -z "$CANDIDATE_RUNS" ]; then
             {
               echo "rerun_count=0"
               echo "comment_body<<CMTEOF"
-              echo "[Bot]: rerun completed. No workflow runs found for this commit."
+              echo "***"
+              echo "> [!NOTE]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` completed"
+              echo "> No workflow runs found for this commit."
               echo "CMTEOF"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          # Dedup: keep only the latest run per workflow name (by run ID)
-          CANDIDATE_RUNS=$(echo "$RUNS" | jq -r '
-            [.workflow_runs[] | {id: .id, name: .name, status: .status, conclusion: .conclusion, event: .event}] |
-            group_by(.name) |
-            map(max_by(.id)) |
-            .[] | "\(.id)|\(.name)|\(.status)|\(.conclusion // "null")|\(.event)"')
 
           RERUNNED_FAILED=""
           RERUNNED_FULL=""
@@ -181,28 +189,29 @@ jobs:
           # Build comment body
           {
             echo "comment_body<<CMTEOF"
-            if [ -n "$RERUNNED_FAILED" ] || [ -n "$RERUNNED_FULL" ]; then
-              echo "[Bot]: rerun completed."
-              echo ""
-              if [ -n "$RERUNNED_FAILED" ]; then
-                echo "**Rerun (failed jobs only):**$RERUNNED_FAILED"
-                echo ""
-              fi
-              if [ -n "$RERUNNED_FULL" ]; then
-                echo "**Rerun (full workflow):**$RERUNNED_FULL"
-                echo ""
-              fi
+            echo "***"
+            if [ -n "$FAILED" ]; then
+              echo "> [!CAUTION]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` finished with errors"
+            elif [ -n "$RERUNNED_FAILED" ] || [ -n "$RERUNNED_FULL" ]; then
+              echo "> [!TIP]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` triggered"
+            else
+              echo "> [!NOTE]"
+              echo "> **🤖 vLLM Ascend Bot** · \`/ci rerun\` completed"
+              echo "> No failed jobs found for this commit."
+            fi
+            if [ -n "$RERUNNED_FAILED" ]; then
+              echo "> **Rerun (failed jobs only):**"
+              printf '%s\n' "$RERUNNED_FAILED" | sed '/^$/d; s/^/> /'
+            fi
+            if [ -n "$RERUNNED_FULL" ]; then
+              echo "> **Rerun (full workflow):**"
+              printf '%s\n' "$RERUNNED_FULL" | sed '/^$/d; s/^/> /'
             fi
             if [ -n "$FAILED" ]; then
-              if [ -z "$RERUNNED_FAILED" ] && [ -z "$RERUNNED_FULL" ]; then
-                echo "[Bot]: rerun completed."
-                echo ""
-              fi
-              echo "**Failed:**$FAILED"
-              echo ""
-            fi
-            if [ -z "$RERUNNED_FAILED" ] && [ -z "$RERUNNED_FULL" ] && [ -z "$FAILED" ]; then
-              echo "[Bot]: rerun completed. No failed jobs found."
+              echo "> **Failed:**"
+              printf '%s\n' "$FAILED" | sed '/^$/d; s/^/> /'
             fi
             echo "CMTEOF"
           } >> "$GITHUB_OUTPUT"

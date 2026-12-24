@@ -40,7 +40,7 @@ def test_context_is_reused_only_while_all_layer_buffers_remain_bound(monkeypatch
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config(pcp_size):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, tensor_parallel_size=2),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
     )
@@ -59,12 +59,17 @@ def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config
     assert builder.pcp_rank == (1 if pcp_size > 1 else 0)
     assert builder._pcp_restore_idx.numel() == 16 * pcp_size
     assert builder._pcp_local_idx.numel() == 16
+    assert builder.head_parallel_size == 2 * pcp_size
 
 
 def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
     builder = object.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
     builder.pcp_size = 2
     builder.pcp_rank = 0
+    builder.head_parallel_size = 4
+    builder._pcp_scatter_idx = torch.zeros(8, dtype=torch.long)
+    builder._pcp_scatter_mask = torch.zeros(8, dtype=torch.bool)
+    builder._pcp_logical_idx = torch.arange(8, dtype=torch.long)
     builder._pcp_restore_idx = torch.zeros(8, dtype=torch.long)
     builder._pcp_restore_mask = torch.zeros(8, dtype=torch.bool)
     builder._pcp_local_idx = torch.zeros(4, dtype=torch.long)
@@ -86,6 +91,8 @@ def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
     assert result.pcp_restore_mask.tolist() == [True, True, True, False]
     assert result.pcp_local_idx.tolist() == [0, 2]
     assert result.pcp_local_mask.tolist() == [True, True]
+    assert result.pcp_scatter_idx.tolist() == [0, 2, 1, 0]
+    assert result.pcp_scatter_mask.tolist() == [True, True, True, False]
 
 
 @pytest.mark.parametrize("for_capture", [False, True])
@@ -150,3 +157,36 @@ def test_recoverssm_real_builder_propagates_pcp_context(for_capture):
         assert replay.pcp_restore_mask.tolist() == [True, True, True, False]
         assert replay.pcp_local_idx.tolist() == [0, 0]
         assert replay.pcp_local_mask.tolist() == [True, False]
+
+
+def test_recoverssm_commit_uses_corrected_lengths_across_page_boundary():
+    def make_builder(spec, layers, config, device):
+        config.cache_config.use_kda_recoverssm = True
+        config.compilation_config.static_forward_context = {name: object() for name in layers}
+        return AscendKimiKDARecoverSSMMetadataBuilder(spec, layers, config, device)
+
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=3,
+        builder_cls=make_builder,
+        mamba_cache_mode="align",
+        block_size=16,
+    )
+    builder.recoverssm_context = SimpleNamespace(is_bound_to=lambda layers: True)
+    common = create_common_attn_metadata(BatchSpec(seq_lens=[33, 17], query_lens=[3, 2]), 16, device)
+    # The native Mamba policy reserves draft slots beyond the last live page.
+    draft_slots = builder.vllm_config.speculative_config.num_speculative_tokens
+    common.block_table_tensor = torch.nn.functional.pad(common.block_table_tensor, (0, draft_slots))
+    common.is_prefilling.fill_(False)
+    # The optimistic second row points at page 1; the corrected count
+    # after rejection puts its last token on page 0.
+    common.seq_lens = torch.tensor([33, 16], dtype=torch.int32)
+    meta = builder.build(0, common, torch.tensor([2, 1]), torch.tensor([2, 1]))
+    align = meta.recoverssm_commit.align
+    torch.testing.assert_close(align.num_computed_tokens, torch.tensor([30, 14], dtype=torch.int32))
+    assert meta.recoverssm_commit.state_indices[:, 0].tolist() == [
+        common.block_table_tensor[0, 2].item(),
+        common.block_table_tensor[1, 0].item(),
+    ]

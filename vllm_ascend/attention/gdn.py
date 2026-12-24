@@ -15,7 +15,8 @@
 # limitations under the License.
 #
 
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
+from inspect import signature
 
 import torch
 import torch_npu
@@ -26,7 +27,9 @@ from fla_npu.ops.ascendc import (
     recurrent_gated_delta_rule,
 )
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import get_pcp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
@@ -34,6 +37,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.triton_utils import triton
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -49,16 +53,29 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
+from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare
+from vllm_ascend.ops.triton.fla.fused_gdn_prepare import supports_gdn_prepare
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
+from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
+from vllm_ascend.utils import npu_stream_switch
 
 _PACKED_CONV_WEIGHT_NAME = "ascend_conv1d_weight"
+_GDN_BA_STREAM: torch.npu.Stream | None = None
+
+
+def _gdn_ba_stream() -> torch.npu.Stream:
+    """Share one persistent auxiliary projection stream across GDN layers."""
+    global _GDN_BA_STREAM
+    if _GDN_BA_STREAM is None:
+        _GDN_BA_STREAM = torch_npu.npu.Stream()
+    return _GDN_BA_STREAM
 
 
 @lru_cache(maxsize=1)
@@ -68,6 +85,11 @@ def _get_fla_gdn_prefill_op():
         from fla_npu.ops.ascendc import chunk_gated_delta_rule_fwd  # type: ignore[import-not-found]
     except ImportError:
         return None
+    if (
+        get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+        and "output_beta_eff" in signature(chunk_gated_delta_rule_fwd).parameters
+    ):
+        return partial(chunk_gated_delta_rule_fwd, output_beta_eff=False)
     return chunk_gated_delta_rule_fwd
 
 
@@ -104,6 +126,29 @@ def _pack_conv_weights(conv1d: nn.Module) -> None:
     )
 
 
+@torch.no_grad()
+def _refresh_recurrent_gate_bias(layer: nn.Module) -> None:
+    """Refresh the FP32 gate constant after loading, never during decode."""
+    bias = getattr(layer, "_recurrent_dt_bias_fp32", None)
+    if bias is not None and not layer.dt_bias.is_meta:
+        if bias.device != layer.dt_bias.device or bias.shape != layer.dt_bias.shape:
+            # Initial loading may materialize meta weights or replace them with PCP shards.
+            # Same-device, same-shape reloads keep graph-captured buffer addresses.
+            bias = torch.empty_like(layer.dt_bias, dtype=torch.float32)
+            layer._recurrent_dt_bias_fp32 = bias
+        bias.copy_(layer.dt_bias)
+
+
+def refresh_recurrent_gate_biases(model: nn.Module) -> None:
+    """Refresh derived gate constants after a completed weight update.
+
+    Copy into the existing buffers to preserve addresses captured by NPU graphs.
+    Kernel-format reloads bypass the per-layer postprocessing hook.
+    """
+    for layer in model.modules():
+        _refresh_recurrent_gate_bias(layer)
+
+
 def initialize_packed_conv_weight(layer: nn.Module) -> None:
     """Register the packed weight and repack it after every source load."""
     conv1d = _get_base_conv1d(layer)
@@ -122,6 +167,21 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
             ),
         )
 
+    if (
+        isinstance(layer, nn.Module)
+        and getattr(layer, "head_k_dim", None) == 128
+        and getattr(layer, "head_v_dim", None) == 128
+        and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION)
+        and not hasattr(layer, "_recurrent_dt_bias_fp32")
+    ):
+        # TODO: Add recurrentGDN API support for BF16 self.dt_bias so the original
+        # parameter can be passed directly without this derived FP32 buffer.
+        layer.register_buffer(
+            "_recurrent_dt_bias_fp32",
+            torch.empty_like(layer.dt_bias, dtype=torch.float32),
+            persistent=False,
+        )
+
     quant_method = getattr(conv1d, "quant_method", None)
     if quant_method is None:
         return
@@ -133,6 +193,7 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
     def process_weights_and_pack(*args, **kwargs):
         result = process_weights_after_loading(*args, **kwargs)
         _pack_conv_weights(conv1d)
+        _refresh_recurrent_gate_bias(layer)
         return result
 
     quant_method.process_weights_after_loading = process_weights_and_pack
@@ -143,7 +204,9 @@ def _get_packed_conv_weights(layer: nn.Module) -> torch.Tensor:
     return _get_base_conv1d(layer).get_parameter(_PACKED_CONV_WEIGHT_NAME)
 
 
-def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
+def shard_gdn_heads_over_pcp(
+    layer: nn.Module, parallel_config, *, head_parallel_group: GroupCoordinator | None = None
+) -> None:
     """Configure the Qwen4Exp GDN layer before checkpoint weights are loaded."""
     from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
 
@@ -195,6 +258,7 @@ def shard_gdn_heads_over_pcp(layer: nn.Module, parallel_config) -> None:
         reduce_results=layer.out_proj.reduce_results,
         quant_config=layer.quant_config,
         prefix=f"{prefix}.out_proj",
+        head_parallel_group=head_parallel_group,
     )
 
 
@@ -205,6 +269,25 @@ def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor
     if cache_indices.dim() == 2:
         return cache_indices[:, 0].contiguous()
     raise ValueError(f"GDN causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")
+
+
+@lru_cache(maxsize=1)
+def _supports_fused_recurrent_gdn() -> bool:
+    """Probe the installed FLA API once, without reading NPU tensor values."""
+    if not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_RECURRENT_FUSION):
+        return False
+    required = {"use_qk_l2norm_in_kernel", "use_gate_in_kernel", "use_beta_sigmoid_in_kernel", "A_log", "dt_bias"}
+    # Hybrid wheels retain the old public wrapper signature while dispatching
+    # to the new stable backend. Inspect that selected backend once.
+    try:
+        from fla_npu.ops import ascendc
+
+        resolver = getattr(ascendc, "_get_direct_op", None)
+        op = resolver("npu_recurrent_gated_delta_rule") if resolver is not None else recurrent_gated_delta_rule
+        return callable(op) and required.issubset(signature(op).parameters)
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+        # An unavailable or uninspectable optional API must not enable fusion.
+        return False
 
 
 def _flatten_recurrent_state_indices(
@@ -247,10 +330,7 @@ def _flatten_recurrent_state_indices(
     return state_indices[seq_ids, slot_ids].contiguous()
 
 
-# The fla_npu AscendC recurrent GDN kernel silently returns without writing
-# output when a sequence exceeds this many tokens. Wider speculative windows
-# must use the uncapped FLA Triton recurrent kernel instead.
-_MAX_RECURRENT_GDN_TOKENS = 8
+_MAX_RECURRENT_GDN_DMA_GAP_BYTES = (1 << 32) - 1
 
 
 def _split_head_first_conv_output(
@@ -261,8 +341,28 @@ def _split_head_first_conv_output(
     Keep the common attention interface [1, T, H, D] for mixed batches,
     the A5 BSND kernel, and fallback backends. These are views, not copies.
     """
-    q, k, v = output.split((num_k_heads, num_k_heads, num_v_heads), dim=0)
-    return tuple(part.transpose(0, 1).unsqueeze(0) for part in (q, k, v))
+    total_heads = 2 * num_k_heads + num_v_heads
+    if output.ndim != 3 or output.shape[0] != total_heads:
+        raise ValueError(f"Expected convolution output [{total_heads}, T, D], got {tuple(output.shape)}")
+
+    # ``torch.split`` lowers to three Slice kernels on NPU.  These outputs
+    # only alias contiguous head ranges, so expose them as storage views.
+    stride = output.stride()
+    base_offset = output.storage_offset()
+
+    def head_view(start: int, count: int) -> torch.Tensor:
+        part = output.as_strided(
+            (count, output.shape[1], output.shape[2]),
+            stride,
+            base_offset + start * stride[0],
+        )
+        return part.transpose(0, 1).unsqueeze(0)
+
+    return (
+        head_view(0, num_k_heads),
+        head_view(num_k_heads, num_k_heads),
+        head_view(2 * num_k_heads, num_v_heads),
+    )
 
 
 def _rearrange_decode_qkv(
@@ -271,14 +371,35 @@ def _rearrange_decode_qkv(
     value_dim: int,
     head_k_dim: int,
     head_v_dim: int,
+    *,
+    allow_strided: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Expose contiguous token-major Q/K/V without an intermediate concat.
+    """Split decode QKV, preserving views for fused recurrent and RecoverSSM kernels.
 
-    Multi-token split views can have gaps between rows, so each component
-    still needs its own contiguous buffer. Single-token views need no copy.
+    Packed rows may have padding and a storage offset. The native API accepts
+    those views when each head is contiguous and the DMA row gap fits uint32.
+    Other backends and unsupported layouts retain the contiguous contract.
     """
     num_tokens = mixed_qkv.shape[0]
     query, key, value = mixed_qkv.split((key_dim, key_dim, value_dim), dim=-1)
+    if (
+        allow_strided
+        and num_tokens > 0
+        and mixed_qkv.dtype == torch.bfloat16
+        and head_k_dim == head_v_dim == 128
+        and key_dim > 0
+        and key_dim % head_k_dim == 0
+        and value_dim % key_dim == 0
+        and 1 <= value_dim // key_dim <= 16
+        and mixed_qkv.stride(-1) == 1
+        and mixed_qkv.stride(0) >= 2 * key_dim + value_dim
+        and (mixed_qkv.stride(0) - head_k_dim) * mixed_qkv.element_size() <= _MAX_RECURRENT_GDN_DMA_GAP_BYTES
+    ):
+        return (
+            query.view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
+            key.view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
+            value.view(1, num_tokens, value_dim // head_v_dim, head_v_dim),
+        )
     return (
         query.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
         key.contiguous().view(1, num_tokens, key_dim // head_k_dim, head_k_dim),
@@ -291,6 +412,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _pack_conv_weights(self) -> None:
         """Refresh the kernel-layout convolution parameter in place."""
         _pack_conv_weights(_get_base_conv1d(self))
+        _refresh_recurrent_gate_bias(self)
 
     # Cached fused-op availability probe result, shared across all layers so the
     # smoke call runs at most once per process.
@@ -462,9 +584,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
+        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
+        # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
+        use_combined_scatter = (
+            pcp_group is not None
+            and metadata is not None
+            and not self.out_proj.reduce_results
+            and metadata.pcp_local_idx.numel() % self.out_proj.tp_group.world_size == 0
+            and self.out_proj.can_reduce_scatter_rows(metadata.pcp_scatter_idx.numel())
+        )
         if pcp_group is not None:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, pcp_group.world_size, self.prefix)
         num_tokens = hidden_states.size(0)
+        core_attn_out = None
+        input_is_scatter_ordered = False
+        packed_qkvz = None
+        packed_ba = None
         if hasattr(self, "in_proj_qkv"):
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
@@ -474,18 +609,47 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             b = b.contiguous()
             a = a.contiguous()
         else:
-            if not self.gqa_interleaved_layout:
+            if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
+                if torch.compiler.is_compiling():
+                    # Stream/event lifetime operations are eager-only and cannot
+                    # be represented in the FX graph used for ACLGraph capture.
+                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                    packed_ba, _ = self.in_proj_ba(hidden_states)
+                else:
+                    main_stream = torch.npu.current_stream()
+                    ba_stream = _gdn_ba_stream()
+                    hidden_ready = main_stream.record_event()
+                    hidden_states.record_stream(ba_stream)
+                    with npu_stream_switch(ba_stream):
+                        ba_stream.wait_event(hidden_ready)
+                        packed_ba, _ = self.in_proj_ba(hidden_states)
+                        ba_ready = ba_stream.record_event()
+                    packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                    packed_ba.record_stream(main_stream)
+                    main_stream.wait_event(ba_ready)
+                num_tokens = packed_qkvz.size(0)
+            elif not self.gqa_interleaved_layout:
                 mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 num_tokens = mixed_qkvz.size(0)
                 qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
                 z_size = self.value_dim // self.tp_size
-                mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
-                z = z.reshape(z.size(0), -1, self.head_v_dim)
                 ba, _ = self.in_proj_ba(hidden_states)
-                b, a = self._split_ba_for_tp(ba)
-
-                b = b.contiguous()
-                a = a.contiguous()
+                local_v_heads = self.num_v_heads // self.tp_size
+                # A single token already provides contiguous QKV/B/A views.
+                if (
+                    num_tokens > 1
+                    and mixed_qkvz.dtype == hidden_states.dtype
+                    and supports_gdn_prepare(mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim)
+                ):
+                    mixed_qkv, z, b, a, core_attn_out = fla_fused_gdn_prepare(
+                        mixed_qkvz, ba, qkv_size, local_v_heads, self.head_v_dim
+                    )
+                else:
+                    mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+                    z = z.reshape(num_tokens, -1, self.head_v_dim)
+                    b, a = self._split_ba_for_tp(ba)
+                    b = b.contiguous()
+                    a = a.contiguous()
             else:
                 projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
                 projected_states_ba, _ = self.in_proj_ba(hidden_states)
@@ -503,36 +667,86 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # ============================================================
         # Part 2: Core Attention (Custom Op)
         # ============================================================
-        # Note: we should not use torch.empty here like other attention backends,
-        # see discussions in https://github.com/vllm-project/vllm/pull/28182
-        core_attn_out = torch.zeros(
-            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
-        )
-
-        torch.ops.vllm.qwen_gdn_attention_core(
-            mixed_qkv,
-            b,
-            a,
-            core_attn_out,
-            self.prefix,
-            False,
-        )
+        if packed_qkvz is not None:
+            assert packed_ba is not None
+            # The packed custom op initializes every row in this buffer before
+            # recurrent GDN writes the live rows, so graph padding remains
+            # deterministic without a separate zero-fill launch.
+            core_attn_out = torch.empty(
+                (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            if use_combined_scatter:
+                assert metadata is not None
+                scattered_core_attn_out = torch.empty(
+                    (
+                        metadata.pcp_scatter_idx.numel(),
+                        self.num_v_heads // self.tp_size,
+                        self.head_v_dim,
+                    ),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+                torch.ops.vllm.qwen_gdn_packed_attention_core_norm_scatter_with_output(
+                    packed_qkvz,
+                    packed_ba,
+                    core_attn_out,
+                    scattered_core_attn_out,
+                    metadata.pcp_scatter_idx,
+                    metadata.pcp_scatter_mask,
+                    self.prefix,
+                    False,
+                )
+                core_attn_out = scattered_core_attn_out
+                input_is_scatter_ordered = True
+            else:
+                torch.ops.vllm.qwen_gdn_packed_attention_core_norm_with_output(
+                    packed_qkvz,
+                    packed_ba,
+                    core_attn_out,
+                    self.prefix,
+                    False,
+                )
+        else:
+            if core_attn_out is None:
+                core_attn_out = torch.zeros(
+                    (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),
+                    dtype=hidden_states.dtype,
+                    device=hidden_states.device,
+                )
+            torch.ops.vllm.qwen_gdn_attention_core_norm_with_output(
+                mixed_qkv,
+                b,
+                a,
+                z,
+                core_attn_out,
+                self.prefix,
+                False,
+            )
 
         # ============================================================
         # Part 3: Output Projection
         # ============================================================
-        z_shape_og = z.shape
-        # Reshape input data into 2D tensor
-        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
-        core_attn_out = self.norm(core_attn_out, z)
-        core_attn_out = core_attn_out.reshape(z_shape_og)
+        core_attn_out = core_attn_out.reshape(
+            core_attn_out.shape[0],
+            self.num_v_heads // self.tp_size,
+            self.head_v_dim,
+        )
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
-        out, _ = self.out_proj(core_attn_out)
-        if pcp_group is not None:
-            out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
+        if input_is_scatter_ordered:
+            out, _ = self.out_proj(core_attn_out, input_is_scatter_ordered=True)
+        elif use_combined_scatter:
+            assert metadata is not None
+            out, _ = self.out_proj(
+                core_attn_out,
+                scatter_idx=metadata.pcp_scatter_idx,
+                scatter_mask=metadata.pcp_scatter_mask,
+            )
+        else:
+            out, _ = self.out_proj(core_attn_out)
+            if pcp_group is not None:
+                out = torch.ops.vllm.pcp_scatter_tokens(out, pcp_group.world_size, self.prefix)
         if output is not None:
             output[: out.shape[0]] = out
         return out
@@ -543,9 +757,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         b: torch.Tensor,
         a: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ):
+        z: torch.Tensor | None = None,
+        norm_scatter_out: torch.Tensor | None = None,
+        norm_scatter_idx: torch.Tensor | None = None,
+        norm_scatter_mask: torch.Tensor | None = None,
+        *,
+        skip_spec: bool = False,
+    ) -> None:
         """
         Core attention computation (called by custom op).
+
+        ``skip_spec`` matches the upstream signature; the CUDA fused-MTP
+        caller that sets it is never selected on Ascend.
         """
         forward_context = get_forward_context()
         attn_metadata: AttentionMetadata = forward_context.attn_metadata
@@ -567,7 +790,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # graph. Waiting here still orders the deferred mamba state copy and
         # the layer load before conv/attention kernels touch mamba state.
         wait_for_kv_layer_from_connector(self.prefix)
-        record_attention_compute_start()
 
         assert isinstance(attn_metadata, dict)
         attn_metadata = attn_metadata[self.prefix]
@@ -584,6 +806,25 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         b = b[:num_actual_tokens]
         a = a[:num_actual_tokens]
+
+        # Select the input layout before splitting QKV. The original Triton
+        # path keeps contiguous heads and a separate output buffer.
+        use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
+        use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
+        use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
+        recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
+        fuse_recurrent = (
+            # The upstream fallback consumes preprocessed gate/beta and Q/K.
+            not use_upstream_recurrent
+            and not use_recoverssm
+            and mixed_qkv.dtype == torch.bfloat16
+            and self.head_k_dim == 128
+            and self.head_v_dim == 128
+            and self.A_log.dtype == torch.float32
+            and recurrent_dt_bias is not None
+            and recurrent_dt_bias.dtype == torch.float32
+            and _supports_fused_recurrent_gdn()
+        )
 
         # 1. Convolution sequence transformation
         conv_weights_T = _get_packed_conv_weights(self)
@@ -716,6 +957,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                             self.value_dim // self.tp_size,
                             self.head_k_dim,
                             self.head_v_dim,
+                            allow_strided=fuse_recurrent,
                         )
                         mixed_qkv_non_spec = mixed_qkv_non_spec[num_decode_tokens:]
                         prefill_starts = attn_metadata.prefill_query_start_loc
@@ -768,6 +1010,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
+                allow_strided=fuse_recurrent or use_tilelang,
             )
         else:
             query_spec, key_spec, value_spec = None, None, None
@@ -784,14 +1027,33 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self.value_dim // self.tp_size,
                 self.head_k_dim,
                 self.head_v_dim,
+                allow_strided=fuse_recurrent,
             )
         else:
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
-        # 2. Recurrent attention
-        use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
+        # 2. Recurrent attention. RecoverSSM keeps its own preprocessing;
+        # native recurrent fusion consumes raw projections for decode.
+        recurrent_fusion_kwargs = {}
+        if fuse_recurrent:
+            recurrent_fusion_kwargs = {
+                "use_qk_l2norm_in_kernel": True,
+                "use_gate_in_kernel": True,
+                "use_beta_sigmoid_in_kernel": True,
+                "A_log": self.A_log,
+                "dt_bias": recurrent_dt_bias,
+            }
         has_non_spec_tokens = attn_metadata.num_prefills > 0 or attn_metadata.num_decodes > 0
         is_mixed_batch = has_spec_decode and has_non_spec_tokens
+
+        if has_spec_decode:
+            if is_mixed_batch:
+                a_non_spec = a.index_select(0, non_spec_token_indx)
+                b_non_spec = b.index_select(0, non_spec_token_indx)
+            else:
+                a_non_spec = b_non_spec = None
+        else:
+            a_non_spec, b_non_spec = a, b
 
         a_spec = b_spec = None
         g_spec = beta_spec = None
@@ -809,8 +1071,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     b.index_select(0, non_spec_token_indx),
                     self.dt_bias,
                 )
-        else:
-            g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
+        elif has_spec_decode or attn_metadata.num_decodes > 0:
+            if fuse_recurrent:
+                g, beta = a.unsqueeze(0), b.unsqueeze(0)
+            else:
+                g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
             if is_mixed_batch:
                 g_spec = g.index_select(1, spec_token_indx)
                 beta_spec = beta.index_select(1, spec_token_indx)
@@ -825,13 +1090,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         num_decode_tokens = attn_metadata.num_decode_tokens
 
         # 2.1: Process the multi-query part
+        verify_out: torch.Tensor | None = None
         if has_spec_decode:
-            use_upstream_recurrent = attn_metadata.spec_decode_metadata.use_upstream_recurrent or (
-                spec_state_indices_tensor.ndim == 2 and spec_state_indices_tensor.shape[1] > _MAX_RECURRENT_GDN_TOKENS
-            )
             if use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
+                assert value_spec is not None
+                # With gated normalization, the final buffer must not alias its input.
+                if use_tilelang and not is_mixed_batch and z is None:
+                    verify_out = core_attn_out[:num_actual_tokens].unsqueeze(0)
                 core_attn_out_spec = gdn_recoverssm_verify(
                     self.A_log,
                     a_spec,
@@ -845,12 +1112,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     query_start_loc=spec_causal_conv1d_meta.query_start_loc,
                     state_indices=spec_state_indices_tensor[:, 0],
                     spec_query_len=self.num_spec + 1,
+                    use_tilelang=use_tilelang,
+                    out=verify_out,
                 )
             else:
                 assert g_spec is not None
                 assert beta_spec is not None
-                query_spec = l2norm_fwd(query_spec)
-                key_spec = l2norm_fwd(key_spec)
+                if not fuse_recurrent:
+                    query_spec = l2norm_fwd(query_spec)
+                    key_spec = l2norm_fwd(key_spec)
                 if use_upstream_recurrent:
                     # The native packed-index API bounds accepted_prev by the
                     # current query length. Reuse vLLM's strided state-table API
@@ -879,12 +1149,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         beta=beta_spec.squeeze(0),
                         scale=key_spec.shape[-1] ** -0.5,
                         actual_seq_lengths=actual_seq_lengths,
-                        ssm_state_indices=_flatten_recurrent_state_indices(
-                            spec_state_indices_tensor,
-                            query_spec.shape[1],
-                            spec_causal_conv1d_meta.query_start_loc,
+                        ssm_state_indices=(
+                            spec_state_indices_tensor
+                            if attn_metadata.spec_decode_metadata.use_native_2d_state_indices
+                            else _flatten_recurrent_state_indices(
+                                spec_state_indices_tensor,
+                                query_spec.shape[1],
+                                spec_causal_conv1d_meta.query_start_loc,
+                            )
                         ),
                         num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
+                        **recurrent_fusion_kwargs,
                     ).unsqueeze(0)
         else:
             core_attn_out_spec, last_recurrent_state = None, None
@@ -901,8 +1176,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 key_decode = key_non_spec[:, :num_decode_tokens]
                 value_decode = value_non_spec[:, :num_decode_tokens]
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            query_decode = l2norm_fwd(query_decode.contiguous())
-            key_decode = l2norm_fwd(key_decode.contiguous())
+            if not fuse_recurrent:
+                query_decode = l2norm_fwd(query_decode.contiguous())
+                key_decode = l2norm_fwd(key_decode.contiguous())
             core_attn_out_decode = recurrent_gated_delta_rule(
                 query_decode.squeeze(0),
                 key_decode.squeeze(0),
@@ -916,6 +1192,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     non_spec_state_indices_tensor,
                     num_decode_tokens,
                 ),
+                **recurrent_fusion_kwargs,
             ).unsqueeze(0)
         else:
             core_attn_out_decode = None
@@ -928,15 +1205,15 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert prefill_query_start_loc is not None
             assert prefill_state_indices is not None
             assert prefill_has_initial_state is not None
-            assert g_non_spec is not None
-            assert beta_non_spec is not None
+            assert a_non_spec is not None
+            assert b_non_spec is not None
             if split_non_spec:
                 if not split_conv:
                     query_non_spec = query_non_spec[:, num_decode_tokens:]
                     key_non_spec = key_non_spec[:, num_decode_tokens:]
                     value_non_spec = value_non_spec[:, num_decode_tokens:]
-                g_non_spec = g_non_spec[:, num_decode_tokens:]
-                beta_non_spec = beta_non_spec[:, num_decode_tokens:]
+                a_non_spec = a_non_spec[num_decode_tokens:]
+                b_non_spec = b_non_spec[num_decode_tokens:]
 
             # Both fused prefill kernels (torch_npu.npu_chunk_gated_delta_rule and
             # fla_npu's chunk_gated_delta_rule_fwd) only support bfloat16 inputs.
@@ -954,6 +1231,25 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 HardwareCapability.FLA_GDN_PREFILL
             )
             fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
+            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
+                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
+            )
+            if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
+                # RecoverSSM already prepared the non-spec gates. Without spec
+                # decode, prefill reuses the suffix of the ordinary gates.
+                assert g_non_spec is not None and beta_non_spec is not None
+                if split_non_spec:
+                    g_non_spec = g_non_spec[:, num_decode_tokens:]
+                    beta_non_spec = beta_non_spec[:, num_decode_tokens:]
+            else:
+                g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
+                    self.A_log,
+                    a_non_spec.contiguous(),
+                    b_non_spec.contiguous(),
+                    self.dt_bias,
+                    # Chunk32 applies sigmoid internally.
+                    output_raw_beta=use_chunk32,
+                )
             # The built-in fused operator is NPU-only. Keep CPU/unit-test
             # dispatch on the Triton-compatible path even when its availability
             # probe was cached globally.
@@ -985,23 +1281,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     prefill_state_indices,
                     prefill_has_initial_state,
                 )
-                # The A5 chunk32 kernel applies sigmoid internally: pass raw b,
-                # while decode and other prefill routes keep the processed beta.
-                # beta = sigmoid(b); dt_bias belongs only to the decay gate
-                # g = -exp(A_log) * softplus(a + dt_bias), computed above.
-                beta_fla = beta_non_spec
-                if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
-                    beta_fla = b.unsqueeze(0)
-                    if has_spec_decode:
-                        beta_fla = beta_fla.index_select(1, non_spec_token_indx)
-                    if split_non_spec:
-                        beta_fla = beta_fla[:, num_decode_tokens:]
                 (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
                     q=query_non_spec,
                     k=key_non_spec,
                     v=value_non_spec,
                     g=g_non_spec,
-                    beta=beta_fla,
+                    beta=beta_non_spec,
                     initial_state=initial_state,
                     scale=key_non_spec.shape[-1] ** -0.5,
                     prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
@@ -1079,8 +1364,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
         elif attn_metadata.num_decodes > 0:
             actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            query_non_spec = l2norm_fwd(query_non_spec)
-            key_non_spec = l2norm_fwd(key_non_spec)
+            if not fuse_recurrent:
+                query_non_spec = l2norm_fwd(query_non_spec)
+                key_non_spec = l2norm_fwd(key_non_spec)
             core_attn_out_non_spec = recurrent_gated_delta_rule(
                 query_non_spec.squeeze(0),
                 key_non_spec.squeeze(0),
@@ -1094,6 +1380,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     non_spec_state_indices_tensor,
                     num_decode_tokens,
                 ),
+                **recurrent_fusion_kwargs,
             ).unsqueeze(0)
         else:
             core_attn_out_non_spec, last_recurrent_state = None, None
@@ -1107,9 +1394,162 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
             merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
-            core_attn_out[:num_actual_tokens] = merged_out.squeeze(0)
+            recurrent_out = merged_out.squeeze(0)
         elif has_spec_decode:
-            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
+            recurrent_out = core_attn_out_spec.squeeze(0)
         else:
-            core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+            recurrent_out = core_attn_out_non_spec.squeeze(0)
+        if z is None:
+            if verify_out is None or core_attn_out_spec is not verify_out:
+                core_attn_out[:num_actual_tokens] = recurrent_out
+        elif norm_scatter_out is not None:
+            if norm_scatter_idx is None or norm_scatter_mask is None:
+                raise ValueError("GDN norm-scatter output requires scatter indices and validity")
+            gdn_layer_norm_scatter_npu(
+                recurrent_out,
+                z[:num_actual_tokens],
+                self.norm.weight.contiguous(),
+                self.norm.eps,
+                norm_scatter_idx,
+                norm_scatter_mask,
+                activation=self.norm.activation,
+                out=norm_scatter_out,
+            )
+        else:
+            # Write the final gated RMSNorm result directly into the stable
+            # graph output. This removes the recurrent-output materialization
+            # while retaining the zero-filled padded tail.
+            self.norm.forward_oot(
+                recurrent_out,
+                z[:num_actual_tokens],
+                out=core_attn_out[:num_actual_tokens],
+            )
         maybe_save_kv_layer_to_connector(self.prefix, [])
+
+
+@eager_break_during_capture
+def qwen_gdn_attention_core_norm_with_output(
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    z: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
+
+
+def qwen_gdn_attention_core_norm_with_output_fake(
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    z: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    return None
+
+
+@eager_break_during_capture
+def qwen_gdn_packed_attention_core_norm_scatter_with_output(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    norm_scatter_out: torch.Tensor,
+    scatter_idx: torch.Tensor,
+    scatter_mask: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    mixed_qkv, z, b, a, _ = fused_gdn_prepare(
+        mixed_qkvz,
+        mixed_ba,
+        qkv_width,
+        layer.num_v_heads // layer.tp_size,
+        layer.head_v_dim,
+        core_attn_out=core_attn_out,
+    )
+    layer._forward_core(
+        mixed_qkv,
+        b,
+        a,
+        core_attn_out,
+        z=z,
+        norm_scatter_out=norm_scatter_out,
+        norm_scatter_idx=scatter_idx,
+        norm_scatter_mask=scatter_mask,
+    )
+
+
+def qwen_gdn_packed_attention_core_norm_scatter_with_output_fake(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    norm_scatter_out: torch.Tensor,
+    scatter_idx: torch.Tensor,
+    scatter_mask: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    return None
+
+
+@eager_break_during_capture
+def qwen_gdn_packed_attention_core_norm_with_output(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    layer = get_forward_context().no_compile_layers[layer_name]
+    qkv_width = (layer.key_dim * 2 + layer.value_dim) // layer.tp_size
+    mixed_qkv, z, b, a, _ = fused_gdn_prepare(
+        mixed_qkvz,
+        mixed_ba,
+        qkv_width,
+        layer.num_v_heads // layer.tp_size,
+        layer.head_v_dim,
+        core_attn_out=core_attn_out,
+    )
+    layer._forward_core(mixed_qkv, b, a, core_attn_out, z=z)
+
+
+def qwen_gdn_packed_attention_core_norm_with_output_fake(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    layer_name: str,
+    is_prefill: bool,
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="qwen_gdn_attention_core_norm_with_output",
+    op_func=qwen_gdn_attention_core_norm_with_output,
+    fake_impl=qwen_gdn_attention_core_norm_with_output_fake,
+    mutates_args=["core_attn_out"],
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="qwen_gdn_packed_attention_core_norm_scatter_with_output",
+    op_func=qwen_gdn_packed_attention_core_norm_scatter_with_output,
+    fake_impl=qwen_gdn_packed_attention_core_norm_scatter_with_output_fake,
+    mutates_args=["core_attn_out", "norm_scatter_out"],
+    dispatch_key="PrivateUse1",
+)
+
+direct_register_custom_op(
+    op_name="qwen_gdn_packed_attention_core_norm_with_output",
+    op_func=qwen_gdn_packed_attention_core_norm_with_output,
+    fake_impl=qwen_gdn_packed_attention_core_norm_with_output_fake,
+    mutates_args=["core_attn_out"],
+    dispatch_key="PrivateUse1",
+)

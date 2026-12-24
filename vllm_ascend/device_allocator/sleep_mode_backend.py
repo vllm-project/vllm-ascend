@@ -20,35 +20,20 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from vllm.device_allocator.sleep_mode_backend import SleepModeBackend, SleepModeBackendFactory
+from vllm.device_allocator.sleep_mode_backend import CuMemBackend, SleepModeBackendFactory
 
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 
 
-class CaMemBackend(SleepModeBackend):
-    """Default Ascend backend.
-
-    Wraps the platform sleep-mode allocator, `CaMemAllocator` on Ascend.
-    Suspend offloads per-allocation between NPU and host.
-    """
+class CaMemBackend(CuMemBackend):
+    """Ascend sleep-mode backend using CaMemAllocator through the upstream hooks."""
 
     def __init__(self, allocator: Callable[[], CaMemAllocator] | None = None) -> None:
         super().__init__()
         self._allocator = allocator or CaMemAllocator.get_instance
 
-    def suspend(self, level: int = 1) -> None:
-        self._state = "SUSPENDED"
-        offload_tags = ("weights",) if level == 1 else ()
-        self._allocator().sleep(offload_tags)
-
-    def resume(self, tags: list[str] | None = None) -> None:
-        self._state = "RESUMING"
-        self._allocator().wake_up(tags)
-        self._state = "RUNNING"
-
-    def discard(self, tags: tuple[str, ...]) -> None:
-        self._allocator().discard(tags)
-        self._state = "SUSPENDED"
+    def _get_allocator(self) -> CaMemAllocator:
+        return self._allocator()
 
 
 # Register at import time, mirroring the upstream built-in backend.

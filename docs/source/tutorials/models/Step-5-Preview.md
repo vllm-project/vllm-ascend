@@ -26,7 +26,7 @@ This guide covers two deployment scenarios on 950DT products:
 - **Prefill-Decode (PD) separation deployment**: six nodes (2 Prefill + 4
   Decode), with an optional KV cache pool for prefix reuse.
 
-Step-5-Preview is supported in **vLLM Ascend v0.34.0rc1 and later**.
+Step-5-Preview is supported starting from **vLLM Ascend v0.34.0**. This document is written based on **vLLM Ascend v0.34.0**. To use the latest features, it is recommended to use the latest release candidate or official version.
 
 ## 2 Supported Features {: #2-supported-features }
 
@@ -78,10 +78,12 @@ For multi-node deployment, verify the communication environment by following [Ve
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
+{% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
+
 #### Download Docker Image {: #download-docker-image }
 
 ```bash
-docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0rc1-a5
+docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
 ```
 
 #### Create Docker Container {: #create-docker-container }
@@ -90,7 +92,7 @@ Use the following command to create the container.
 
 ```bash
 # Set the vLLM Ascend image name.
-export IMAGE=quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0rc1-a5
+export IMAGE=quay.io/ascend/vllm-ascend:nightly-releases-v0.34.0-a5
 export CONTAINER_NAME=step5
 
 # Host directory that holds the KV cache pool configuration files from
@@ -118,8 +120,7 @@ Inside the container, run `npu-smi info` and confirm that all eight NPUs are vis
 
 The container runs without `--privileged`: Ascend Docker Runtime injects the eight Davinci devices selected by `-e ASCEND_VISIBLE_DEVICES=0-7`, so no `--device` entry is needed for them. Add `--device` only if you start the container without that runtime.
 
-The `-v` option maps directories. **You should map the weight directory into the container** so that the weights can be accessed inside the container. The local weight path is `/mnt/weight`; modify it according to the actual situation.
-
+The `-v` option maps directories. **You should map the weight directory into the container** so that the weights can be accessed inside the container. The local weight path is `/root/.cache`; modify it according to the actual situation.
 The `docker run` command above opens an interactive container shell. Use that shell for the following steps. To open an additional shell, run this command from another terminal on the host:
 
 ```bash
@@ -142,7 +143,7 @@ pip show vllm vllm-ascend
 
 Expected result: the version information for both packages is displayed; `vllm-ascend` is the preview build shipped in this image.
 
-Use the same image and absolute checkpoint path on every participating node. Reserve enough host memory and shared memory for Engram CPU offload and local DP sharing.
+Use the same image and absolute checkpoint path on every participating node. Reserve enough host memory and shared memory for local DP sharing.
 
 The KV cache pool in [Section 5.3](#53-pd-separation-with-kv-cache-pool) uses the MemCache backend over the `device_urma` transport on 950DT products. That transport needs the `/dev/uburma` node inside the container; check it with `ls /dev | grep uburma` after the container starts. The pool reads its configuration files from `MEMCACHE_CONFIG_DIR`, which the container mounts at the same path, so create that directory on every node before starting Docker. Remove the mount if you do not use the KV cache pool.
 
@@ -300,8 +301,8 @@ Key multi-node co-located deployment parameters:
 | `--additional-config` | Enables FlashComm1, shared-expert data parallelism, and shared-expert overlap. |
 | `--speculative-config` | Native MTP decoding with three speculative tokens. |
 | `--enable-auto-tool-choice`, `--tool-call-parser step5` | Enables tool calling and parses Step-5's native tool-call format into standard `tool_calls`; without them `tools` requests are ignored. |
-| `--reasoning-parser step5` | Splits the output at Step-5's thinking markers, returning the chain of thought in `reasoning_content` instead of mixing it into `content`. |
-| `VLLM_USE_FASTOKENS=1` | Replaces the default Hugging Face tokenizer backend with the [fastokens](https://github.com/crusoecloud/fastokens) Rust implementation, which is faster on long prompts. Install `fastokens` (version 0.2.0 or later) in the same Python environment and check `python -c "import fastokens"`; with the variable set and the package missing, the engine stops at startup. Only the API server process on Node 0 builds a tokenizer, so the variable has no effect on the headless worker. |
+| `--reasoning-parser step5` | Splits the output at Step-5's thinking markers, returning the chain of thought in `reasoning` instead of mixing it into `content`. |
+| `VLLM_USE_FASTOKENS=1` | Replaces the default Hugging Face tokenizer backend with the [fastokens](https://github.com/crusoecloud/fastokens) Rust implementation, which is faster on long prompts. Install `fastokens` (version 0.3.6 or later) in the same Python environment and check `python -c "import fastokens"`; with the variable set and the package missing, the engine stops at startup. Only the API server process on Node 0 builds a tokenizer, so the variable has no effect on the headless worker. |
 
 Because the weights are large, the load time is related to the disk read speed, and the first load usually takes about 10 minutes. After both nodes have joined and node 0 reports `Application startup complete`, the service is ready; see [Section 6](#6-functional-verification) for verification.
 
@@ -367,8 +368,8 @@ Select the tab for the role:
     pipeline master and exposes the HTTP API; P1 joins as a headless worker.
     `kv_port` is a base address: each engine rank listens on `kv_port + rank`, so
     the 16 Prefill ranks need 16 consecutive ports and the 32 Decode ranks need
-    32. Keep both base ports outside the Mooncake-reserved `20000–27999` range;
-    the examples use `48100` and `48200`, which keeps the two ranges disjoint.
+    32. Keep both base ports outside the Mooncake-reserved `20000–27999` range.
+    The examples use `48100` and `48200`, which keeps the two ranges disjoint.
 
     ```bash
     export MODEL_PATH=<MODEL_PATH>
@@ -549,6 +550,20 @@ python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balanc
     --decoder-ports 7778
 ```
 
+Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+
+```bash
+P_IP="<P0_IP>"
+D_IP="<D0_IP>"
+PROXY_PORT="<PROXY_PORT>"
+
+python3 -m coord \
+    --host 0.0.0.0 \
+    --port "${PROXY_PORT}" \
+    --prefill "${P_IP}:7778" \
+    --decode "${D_IP}:7778"
+```
+
 Register only P0 as the Prefill backend and only D0 as the Decode backend; P1 and D1–D3 are headless and expose no HTTP API. Send client requests to the Proxy; it forwards Prefill work to P0 and generation work to the Decode group. The Proxy must forward `kv_transfer_params` unchanged, because the Decode role validates the KV lease duration from that field.
 
 #### 5.2.4 Key PD Settings {: #524-key-pd-settings }
@@ -579,9 +594,9 @@ Both roles declare `kv_connector_extra_config` with the **global** Prefill and D
 
 Prefill prioritizes TTFT, so it uses a larger batch-token budget and no graph capture; Decode prioritizes TPOT, so it captures the decode graph and uses a smaller batch-token budget. Keep `HCCL_BUFFSIZE` and `HCCL_OP_EXPANSION_MODE` identical on every node of the group; a different expansion mode changes the communication path and fails the process group setup.
 
-`VLLM_USE_FASTOKENS=1` switches the tokenizer to the `fastokens` Rust backend. It requires `pip install fastokens` (version 0.2.0 or later) in the Python environment of every node where it is exported, and `python -c "import fastokens"` must succeed in that environment; when the variable is set without the package, the engine stops at startup. The setting is process-scoped: it applies to the process that builds the tokenizer, which is the API server on P0 and D0, and it has no effect on the headless nodes. Decode also tokenizes the prompt — the Proxy forwards the original chat request, and the KV transfer carries block ids only, not token ids — so keep the setting identical on both roles.
+`VLLM_USE_FASTOKENS=1` switches the tokenizer to the `fastokens` Rust backend. It requires `pip install fastokens` (version 0.3.6 or later) in the Python environment of every node where it is exported, and `python -c "import fastokens"` must succeed in that environment; when the variable is set without the package, the engine stops at startup. The setting is process-scoped: it applies to the process that builds the tokenizer, which is the API server on P0 and D0, and it has no effect on the headless nodes. Decode also tokenizes the prompt — the Proxy forwards the original chat request, and the KV transfer carries block ids only, not token ids — so keep the setting identical on both roles.
 
-Tool calling and reasoning output are parsed inside the API server that returns the response (D0 here; P0 for symmetry). Add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5` to those two commands as in [Section 5.1](#51-multi-node-co-located-deployment) when clients send `tools` or expect a separate `reasoning_content`.
+Tool calling and reasoning output are parsed inside the API server that returns the response (D0 here; P0 for symmetry). Add `--enable-auto-tool-choice --tool-call-parser step5 --reasoning-parser step5` to those two commands as in [Section 5.1](#51-multi-node-co-located-deployment) when clients send `tools` or expect a separate `reasoning`.
 
 ### 5.3 PD Separation with KV Cache Pool {: #53-pd-separation-with-kv-cache-pool }
 
@@ -592,7 +607,8 @@ Every pool-connected engine rank registers its own DRAM slice with the pool, so 
 Before starting the service:
 
 - Start MetaService first, on the Prefill master node (P0 in the reference deployment). Every pool-connected engine needs it reachable.
-- Give Prefill `"lookup_rpc_port": "0"` and Decode `"1"`, and point every node at its own `MMC_LOCAL_CONFIG_PATH`.
+- Give Prefill `"lookup_rpc_port": "0"` and Decode `"1"`, and point every node at the shared `mmc-local.conf` through `MMC_LOCAL_CONFIG_PATH`.
+- Export `PYTHONHASHSEED=0` in every engine shell so all nodes compute identical prefix hashes and match the same pool keys.
 - Keep both roles on the parallelism and scheduler limits from [Section 5.2](#52-multi-node-pd-separation-deployment-2p4d); the pool adds the DRAM tier and changes the KV configuration, not the engine shape.
 
 | Element | Configuration in this deployment |
@@ -622,14 +638,14 @@ export LD_LIBRARY_PATH=${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/li
 
 Expected result: the import command exits with status `0`.
 
-#### 5.3.2 Configure the Metadata Service {: #532-configure-the-metadata-service }
+#### 5.3.2 Configure the MetaService {: #532-configure-the-metaservice }
 
 The pool uses two kinds of configuration files, read by different processes:
 
 | File | Read by | Copies | Content |
 | --- | --- | --- | --- |
 | `mmc-meta.conf` | the MetaService process (`MMC_META_CONFIG_PATH`) | one per deployment | where the metadata, config-store, and metrics endpoints are |
-| `mmc-local-<node>.conf` | each engine (`MMC_LOCAL_CONFIG_PATH`) | one per engine node: P0, P1, D0–D3 | the same endpoints plus the client-side pool parameters (`world_size`, `protocol`, `dram.size`, `hcom_url`) |
+| `mmc-local.conf` | each engine (`MMC_LOCAL_CONFIG_PATH`) | one shared copy for all engine nodes: P0, P1, D0–D3 | the same endpoints plus the client-side pool parameters (`world_size`, `protocol`, `dram.size`) |
 
 The standalone-provider topology described in the [KV Cache Pool Deployment Guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md) adds a third file, `mmc-local-standalone.conf`, for the separate MemCache processes. This deployment starts the pool client inside each engine, so it needs only the two files above.
 
@@ -644,7 +660,7 @@ ock.mmc.log_level = info
 
 #### 5.3.3 Configure the Pool Client on Every Engine Host {: #533-configure-the-pool-client-on-every-engine-host }
 
-Create one `mmc-local-<node>.conf` per engine node — six files for this topology: `mmc-local-p0.conf`, `mmc-local-p1.conf`, `mmc-local-d0.conf`, `mmc-local-d1.conf`, `mmc-local-d2.conf`, `mmc-local-d3.conf`. Keep them next to `mmc-meta.conf` in the same `MEMCACHE_CONFIG_DIR` directory. The meta-service and config-store endpoints are the same as in `mmc-meta.conf` (the client does not set `metrics_url`), and the extra lines make the node a pool client; only `<HCCL_IF_IP>` differs between nodes:
+Create one `mmc-local.conf` and use the same file on every engine node. Keep it next to `mmc-meta.conf` in the same `MEMCACHE_CONFIG_DIR` directory. The MetaService and config-store endpoints are the same as in `mmc-meta.conf` (the client does not set `metrics_url`), and the extra lines make the node a pool client:
 
 ```bash
 ock.mmc.meta_service_url = tcp://<POOL_META_HOST>:5000
@@ -653,22 +669,18 @@ ock.mmc.log_level = info
 ock.mmc.local_service.world_size = 256
 ock.mmc.local_service.protocol = device_urma
 ock.mmc.local_service.dram.size = 64GB
-ock.mmc.local_service.hcom_url = tcp://<HCCL_IF_IP>:27000
 ```
-
-!!! note
-
-    `hcom_url` must use the real IP of the node. The default `tcp://127.0.0.1:7000` makes cross-host ranks unreachable and fails with `hybm_transport_connect failed: -6`. The port base plus the local rank selects the port, so eight ranks on one host use `27000–27007`. A single generic file without `hcom_url`, or with one shared `127.0.0.1`, only works for a one-node pool — do not reuse it for a multi-node deployment.
 
 Both roles start the pool client inside the engine through `MMC_LOCAL_CONFIG_PATH`; no separate pool worker process is started.
 
 #### 5.3.4 Extend the Engine Commands {: #534-extend-the-engine-commands }
 
-Starting from the engine templates in [Section 5.2.1](#521-create-the-engine-templates), the pool makes four changes:
+Starting from the engine templates in [Section 5.2.1](#521-create-the-engine-templates), the pool makes five changes:
 
 - `--kv-transfer-config` becomes a `MultiConnector` with two children: `MooncakeConnectorV2` for direct Prefill-to-Decode transfer and `AscendStoreConnector` for the pool.
-- `MMC_LOCAL_CONFIG_PATH` points at that node's pool-client file from [Section 5.3.3](#533-configure-the-pool-client-on-every-engine-host).
-- `--enable-prefix-caching` stays on in both roles: each engine serves prefix hits from its local HBM cache first and only queries the pool for the blocks that miss in HBM, so HBM and the DRAM pool form a two-tier cache. `enable_lookup: true` on both `AscendStoreConnector` children turns that pool fallback on.
+- `MMC_LOCAL_CONFIG_PATH` points at the shared `mmc-local.conf` from [Section 5.3.3](#533-configure-the-pool-client-on-every-engine-host).
+- `PYTHONHASHSEED=0` is exported in every engine shell; every engine must use the same value so those engines compute identical prefix hashes.
+- `--enable-prefix-caching` stays on in both roles: each engine serves prefix hits from its local HBM cache first and only queries the pool for the blocks that miss in HBM, so HBM and the DRAM pool form a two-tier cache.
 - The `LD_LIBRARY_PATH` from [Section 5.3.1](#531-prepare-the-pool-components) must be exported in the same shell that starts the engine, otherwise `AscendStoreConnector` cannot load the bundled MemCache libraries and pool initialization fails.
 
 The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from [Section 5.2.4](#524-key-pd-settings), because it is a separate connector with its own extra configuration. The commands below are complete; copy one per node and change only the per-node values called out after each tab.
@@ -685,7 +697,7 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
     export VLLM_USE_FASTOKENS=1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
-    # Each Prefill node exports its own IP, NIC, and pool-client file; do not copy one node's values to the other.
+    # Each Prefill node exports its own IP and NIC; do not copy one node's values to the other.
     unset http_proxy https_proxy ftp_proxy all_proxy
     unset HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
 
@@ -699,7 +711,8 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
     PYLIB=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
     export LD_LIBRARY_PATH=${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/lib:${LD_LIBRARY_PATH}
     export GLOO_SOCKET_IFNAME="${NIC_NAME}"
-    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local-p0.conf"
+    export PYTHONHASHSEED=0
+    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve "${MODEL_PATH}" \
@@ -754,7 +767,6 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
                 "kv_connector_extra_config": {
                   "backend": "memcache",
                   "lookup_rpc_port": "0",
-                  "enable_lookup": true,
                   "use_layerwise": true
                 }
               }
@@ -763,11 +775,10 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
         }'
     ```
 
-    On P1, set `LOCAL_IP`, `HCCL_IF_IP`, and `NIC_NAME` to that node, point
-    `MMC_LOCAL_CONFIG_PATH` at `${MEMCACHE_CONFIG_DIR}/mmc-local-p1.conf`,
+    On P1, set `LOCAL_IP`, `HCCL_IF_IP`, and `NIC_NAME` to that node,
     change `--node-rank` to `1`, and add `--headless`. Keep `MASTER_ADDR`
-    pointing at P0. Every other value, including `VLLM_PP_LAYER_PARTITION`, must
-    stay identical.
+    pointing at P0. Every other value, including `MMC_LOCAL_CONFIG_PATH` and
+    `VLLM_PP_LAYER_PARTITION`, must stay identical.
 
 === "Decode"
 
@@ -781,7 +792,7 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
     export VLLM_USE_FASTOKENS=1
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
-    # Each Decode node exports its own IP, NIC, and pool-client file; only the DP address is shared.
+    # Each Decode node exports its own IP and NIC; only the DP address and pool-client file are shared.
     unset http_proxy https_proxy ftp_proxy all_proxy
     unset HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
 
@@ -793,7 +804,8 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
     PYLIB=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
     export LD_LIBRARY_PATH=${PYLIB}/memfabric_hybrid/lib:${PYLIB}/memcache_hybrid/lib:${LD_LIBRARY_PATH}
     export GLOO_SOCKET_IFNAME="${NIC_NAME}"
-    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local-d0.conf"
+    export PYTHONHASHSEED=0
+    export MMC_LOCAL_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     vllm serve "${MODEL_PATH}" \
@@ -847,7 +859,6 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
                 "kv_connector_extra_config": {
                   "backend": "memcache",
                   "lookup_rpc_port": "1",
-                  "enable_lookup": true,
                   "use_layerwise": false
                 }
               }
@@ -856,12 +867,10 @@ The `MooncakeConnectorV2` child keeps the `prefill`/`decode` topology block from
         }'
     ```
 
-    On D1–D3, set `LOCAL_IP`, `HCCL_IF_IP`, and `NIC_NAME` to that node, point
-    `MMC_LOCAL_CONFIG_PATH` at the matching
-    `${MEMCACHE_CONFIG_DIR}/mmc-local-d1.conf`…`mmc-local-d3.conf`,
+    On D1–D3, set `LOCAL_IP`, `HCCL_IF_IP`, and `NIC_NAME` to that node,
     add `--data-parallel-start-rank` `2`, `4`, or `6`, and add `--headless`. Keep
-    `DP_ADDRESS`, the DP RPC port, `kv_port`, and `lookup_rpc_port` identical on
-    every Decode node. If a Decode node reports
+    `DP_ADDRESS`, the DP RPC port, `kv_port`, `lookup_rpc_port`, and
+    `MMC_LOCAL_CONFIG_PATH` identical on every Decode node. If a Decode node reports
     `No available memory for the cache blocks` with `--data-parallel-size-local 2`,
     keep the four-node DP8 × TP4 group and lower `--max-model-len` first, then
     `--max-num-batched-tokens`, until the KV cache allocation succeeds.
@@ -907,7 +916,7 @@ Expected: lines of the form below, where the hit count is close to the total for
 Total tokens 131087, kvpool hit tokens: 117888
 ```
 
-The ratio of the two numbers is the pool hit rate for that request (`117888 / 131087` ≈ 90% here). A hit rate of `0.00%` means the requests never reach the pool: check the `lookup_rpc_port` values (`"0"` on Prefill, `"1"` on Decode), the shared MetaService address, and each node's `MMC_LOCAL_CONFIG_PATH`.
+The ratio of the two numbers is the pool hit rate for that request (`117888 / 131087` ≈ 90% here). A hit rate of `0.00%` means the requests never reach the pool: check the `lookup_rpc_port` values (`"0"` on Prefill, `"1"` on Decode), the shared MetaService address, and the shared `MMC_LOCAL_CONFIG_PATH`.
 
 !!! note
 
@@ -934,7 +943,7 @@ interchangeable between Prefill and Decode.
 | `--kv-transfer-config` | PD KV transfer. [Section 5.2](#52-multi-node-pd-separation-deployment-2p4d) uses `MooncakeConnectorV2`; [Section 5.3](#53-pd-separation-with-kv-cache-pool) wraps it with `AscendStoreConnector` in `MultiConnector`. |
 | `VLLM_PP_LAYER_PARTITION` | Number of model layers per pipeline stage on Prefill (`24,25,25,18`). Set it on every Prefill node and leave it unset on Decode. |
 | `HCCL_BUFFSIZE`, `HCCL_OP_EXPANSION_MODE` | CANN/HCCL communication buffer size in MB and the collective expansion mode. Both change the communication path and device-memory footprint; keep the same values on every node of a group. |
-| `VLLM_USE_FASTOKENS` | `1` selects the [fastokens](https://github.com/crusoecloud/fastokens) Rust backend for Hugging Face fast tokenizers, which is substantially faster on long prompts. Requires `pip install fastokens` (version 0.2.0 or later) in the same Python environment as vLLM; with the variable set and the package missing, the engine stops at startup. Only the process that builds a tokenizer is affected — the API server on P0 and D0, not the headless workers. Decode tokenizes the prompt as well, because the Proxy forwards the raw chat request and the KV transfer carries block ids only. |
+| `VLLM_USE_FASTOKENS` | `1` selects the [fastokens](https://github.com/crusoecloud/fastokens) Rust backend for Hugging Face fast tokenizers, which is substantially faster on long prompts. Requires `pip install fastokens` (version 0.3.6 or later) in the same Python environment as vLLM; with the variable set and the package missing, the engine stops at startup. Only the process that builds a tokenizer is affected — the API server on P0 and D0, not the headless workers. Decode tokenizes the prompt as well, because the Proxy forwards the raw chat request and the KV transfer carries block ids only. |
 
 ## 6 Functional Verification {: #6-functional-verification }
 
@@ -962,7 +971,7 @@ INFO:     [IP]:[PORT] - "POST /v1/chat/completions HTTP/1.1" 200 OK
 Expected result: HTTP 200 and a JSON body containing a non-empty `choices` field with generated text. If the request fails, read the service logs and follow [Section 10](#10-faq). The response below is an example; identifiers, generated text, and token counts vary between requests:
 
 ```json
-{"id":"chatcmpl-a58ee35377273703","object":"chat.completion","created":1795570544,"model":"step","choices":[{"index":0,"message":{"role":"assistant","content":"Hmm, the user is asking a straightforward question about my identity. This is a common first interaction, so I should provide a clear and concise introduction. \n\nI need to state my name, my developer, and my primary function. It’s also good to mention my capabilities briefly to give the user a sense of what I can do. \n\nI’ll keep it friendly and open-ended by inviting further questions. No need for extra details unless the user asks follow-ups.</think>Hello! I’m Step, a large language model developed by **StepFun** (also known as 阶跃星辰). I’m designed to understand and generate natural language, perform logical and visual reasoning, and assist with a wide range of tasks—from answering questions and writing to analyzing images and solving problems.  \n\nIf you’d like, you can think of me as your helpful, knowledgeable assistant, here to make your tasks easier and more efficient. How can I help you today? 😊","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":null},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null,"weight_versions":null}],"service_tier":null,"system_fingerprint":"vllm-0.34.0-tp4-dp4-ep-05b203f1","usage":{"prompt_tokens":15,"total_tokens":215,"completion_tokens":200,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}
+{"id":"chatcmpl-a58ee35377273703","object":"chat.completion","created":1795570544,"model":"step","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! I’m Step, a large language model developed by **StepFun** (also known as 阶跃星辰). I’m designed to understand and generate natural language, perform logical and visual reasoning, and assist with a wide range of tasks—from answering questions and writing to analyzing images and solving problems.  \n\nIf you’d like, you can think of me as your helpful, knowledgeable assistant, here to make your tasks easier and more efficient. How can I help you today? 😊","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":"Hmm, the user is asking a straightforward question about my identity. This is a common first interaction, so I should provide a clear and concise introduction. \n\nI need to state my name, my developer, and my primary function. It’s also good to mention my capabilities briefly to give the user a sense of what I can do. \n\nI’ll keep it friendly and open-ended by inviting further questions. No need for extra details unless the user asks follow-ups."},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null,"weight_versions":null}],"service_tier":null,"system_fingerprint":"vllm-0.34.0-tp4-dp4-ep-05b203f1","usage":{"prompt_tokens":15,"total_tokens":215,"completion_tokens":200,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}
 ```
 
 ### 6.2 Image Requests {: #62-image-requests }
@@ -995,7 +1004,7 @@ EOF
 Expected result: HTTP 200 and a non-empty `choices` field describing the image. With the sample tiger image, the response is similar to:
 
 ```json
-{"id":"chatcmpl-89a5494e809e836d","object":"chat.completion","created":1795581431,"model":"step","choices":[{"index":0,"message":{"role":"assistant","content":"The user wants me to describe the image. Let me look at what I can see in the image.\n\nThe image shows a tiger lying down on green grass. The tiger has orange fur with black stripes, a white/cream colored face with markings around the eyes and cheeks, and appears to be resting with its front paws extended forward. The tiger is looking directly at the camera. The background is green grass, suggesting an outdoor setting like a field or enclosure. The tiger appears relaxed but alert.\n\nI should provide a clear, detailed description of the image.</think>The image shows a **tiger** lying down on a bed of **green grass**. The tiger has the characteristic **orange and black striped** coat, with a lighter, cream-colored underside and facial markings. It is resting in a relaxed pose with its **front paws stretched forward** and its body facing the camera, while its head is turned to look directly at the viewer. The tiger's eyes appear calm and focused. The background consists entirely of lush green grass, suggesting an outdoor setting such as a meadow, field, or wildlife enclosure. The overall mood of the image is serene, capturing the majestic animal in a moment of rest.","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":null},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null,"weight_versions":null}],"service_tier":null,"system_fingerprint":"vllm-0.34.0-tp4-dp4-ep-05b203f1","usage":{"prompt_tokens":352,"total_tokens":593,"completion_tokens":241,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}
+{"id":"chatcmpl-89a5494e809e836d","object":"chat.completion","created":1795581431,"model":"step","choices":[{"index":0,"message":{"role":"assistant","content":"The image shows a **tiger** lying down on a bed of **green grass**. The tiger has the characteristic **orange and black striped** coat, with a lighter, cream-colored underside and facial markings. It is resting in a relaxed pose with its **front paws stretched forward** and its body facing the camera, while its head is turned to look directly at the viewer. The tiger's eyes appear calm and focused. The background consists entirely of lush green grass, suggesting an outdoor setting such as a meadow, field, or wildlife enclosure. The overall mood of the image is serene, capturing the majestic animal in a moment of rest.","refusal":null,"annotations":null,"audio":null,"function_call":null,"reasoning":"The user wants me to describe the image. Let me look at what I can see in the image.\n\nThe image shows a tiger lying down on green grass. The tiger has orange fur with black stripes, a white/cream colored face with markings around the eyes and cheeks, and appears to be resting with its front paws extended forward. The tiger is looking directly at the camera. The background is green grass, suggesting an outdoor setting like a field or enclosure. The tiger appears relaxed but alert.\n\nI should provide a clear, detailed description of the image."},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null,"routed_experts":null,"weight_versions":null}],"service_tier":null,"system_fingerprint":"vllm-0.34.0-tp4-dp4-ep-05b203f1","usage":{"prompt_tokens":352,"total_tokens":593,"completion_tokens":241,"prompt_tokens_details":null,"completion_tokens_details":null},"prompt_logprobs":null,"prompt_token_ids":null,"prompt_text":null,"kv_transfer_params":null,"ec_transfer_params":null,"metrics":null}
 ```
 
 ## 7 Accuracy Evaluation {: #7-accuracy-evaluation }
@@ -1068,7 +1077,9 @@ For common environment, installation, and general parameter issues, please refer
 A: The scheduler limits, context length, or graph capture do not fit device memory. Lower `--max-num-seqs` or `--max-num-batched-tokens` first, then `--max-model-len` or `--gpu-memory-utilization`. On Decode, DP8 × TP4 can report `No available memory for the cache blocks`; keep the four-node group and cut the context or batch-token budget first, or fall back to TP8.
 - **Q: The pool hit rate is low or TTFT does not improve.**
 A: Shared prefixes must be block-aligned (the reference runs use multiples of 4096 tokens); a prefix that ends mid-block is never stored. Restart the engines between two identical measurements and read per-request metrics, not the cumulative counter. A 16k-token prefix occupies about 3.75 GiB per rank, so size `dram.size` per rank.
-- **Q: With the pool enabled, are prefix hits still served from local HBM?**
-A: Yes. `--enable-prefix-caching` stays on and `enable_lookup: true` makes each engine query the pool only for the blocks that miss in local HBM, so HBM is the first tier and the DRAM pool the second.
 - **Q: The Proxy hangs or stops forwarding.**
 A: A single-worker Proxy is blocked by one unfinished streaming handler. Restart the Proxy after any engine restart, and use non-streaming requests for load tests. A `JSONDecodeError` in the Proxy log means a backend returned an empty body or an HTML error page.
+
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
+
+{% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

@@ -17,6 +17,11 @@ NC="\033[0m" # No Color
 MULTI_NODE_TEST_PATH="${MULTI_NODE_TEST_PATH:-tests/e2e/common/multi_node/test_multi_node.py}"
 
 # Configuration
+# Never read or write the pip HTTP cache. It lives on the shared /root/.cache
+# volume, where a stale index page cached by another lane hides newly published
+# nightly pins. Pod-wide for the whole script, including build-isolation
+# subprocesses, and pip will not create /root/.cache/pip.
+export PIP_NO_CACHE_DIR=1
 export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages:$LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
 # cann and atb environment setup
@@ -217,7 +222,8 @@ check_and_config() {
     pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple/
     pip config set global.trusted-host mirrors.huaweicloud.com
     export PIP_EXTRA_INDEX_URL="https://repo.huaweicloud.com/ascend/repos/pypi \
-        https://repo.huaweicloud.com/ascend/repos/pypi/nightly"
+        https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
+        https://download.pytorch.org/whl/cpu/"
     pip config set global.timeout 120
 }
 
@@ -299,6 +305,10 @@ checkout_src() {
         if [ -n "$PR_REF" ]; then
             git fetch --depth 1 origin "$PR_REF"
             git checkout FETCH_HEAD
+        elif [[ "$VLLM_ASCEND_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            # A historical commit may be absent from the shallow clone.
+            git fetch --depth 1 origin "$VLLM_ASCEND_REF"
+            git checkout --detach "$VLLM_ASCEND_REF"
         else
             git fetch origin '+refs/pull/*/head:refs/remotes/pull/*' 2>/dev/null || true
             git checkout "$VLLM_ASCEND_REF"
@@ -332,8 +342,6 @@ install_aisbench() {
     pip install -e . \
         -r requirements/api.txt \
         -r requirements/extra.txt
-
-    python3 -m pip cache purge || echo "WARNING: pip cache purge failed, but proceeding..."
 
 }
 
@@ -725,6 +733,14 @@ main() {
     show_vllm_info
     show_triton_ascend_info
     cd "$WORKSPACE/vllm-ascend"
+    if [[ "${CONFIG_BASE_PATH:-}" == "${LOG_PREFIX}/recipe" ]]; then
+        # Use the same Recipe launcher revision in both Pods, including reused images.
+        echo "Multi-node launch path: Recipe (hardware=$BISECT_SOC, node=${LWS_WORKER_INDEX:-?}, config=${CONFIG_YAML_PATH:-})"
+        cp "$CONFIG_BASE_PATH"/external_dp/{external_dp_config,runtime}.py \
+            tests/e2e/common/multi_node/external_dp/
+    else
+        echo "Multi-node launch path: SIT (hardware=$BISECT_SOC, node=${LWS_WORKER_INDEX:-?}, config=${CONFIG_YAML_PATH:-})"
+    fi
     run_tests_with_log
 }
 

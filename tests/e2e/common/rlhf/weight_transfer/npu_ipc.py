@@ -4,13 +4,17 @@
 """TP2 IPC transactions with one trainer and rollout worker per NPU.
 
 Each trainer generates the full checkpoint locally; Gloo merges both devices'
-IPC handles. Before each update the server sleeps at level 2, wakes its weights,
-receives the update, and wakes its KV cache. The shared server lifecycle supplies
-an independent startup-load reference and the dummy pre-update signature.
+IPC handles. Full-target updates use level-2 sleep to free producer memory.
+Draft updates retain both models and pause scheduling during transfer, then
+compare D1 with a cold load and restored D0 with the initial startup state.
 """
 
 import os
+from contextlib import contextmanager
+from copy import copy
 from datetime import timedelta
+from functools import partial
+from typing import TypedDict
 
 import pytest
 import torch
@@ -26,13 +30,16 @@ from tests.e2e.common.rlhf.common import (
     server_visible_devices,
 )
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
+from tests.e2e.common.rlhf.weight_transfer.draft import WeightUpdateClient, run_draft_weight_transfer
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
     assert_weight_update_matches_reference,
     generation_signature,
+    reference_signature,
     weight_transfer_servers,
 )
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
+    FixedRandomWeightSource,
     make_weight_source,
     packed_buffer_size_for,
 )
@@ -52,7 +59,21 @@ GPU_MEMORY_UTILIZATION = float(os.environ.get("VLLM_RL_TEST_GPU_MEM_UTIL", "0.45
 INFERENCE_DEVICE_INDEX = int(os.environ.get("VLLM_RL_TEST_DEVICE_INDEX", "0"))
 
 
-def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool, server_url: str, rendezvous: str):
+class _IPCServerSettings(TypedDict):
+    tensor_parallel_size: int
+    device_index: int
+    gpu_memory_utilization: float
+    env_dict: dict[str, str]
+
+
+def _ipc_trainer_peer(
+    local_rank: int,
+    case: WeightUpdateModelCase,
+    packed: bool,
+    server_url: str,
+    rendezvous: str,
+    seeds: tuple[int, ...],
+):
     from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
     from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
 
@@ -81,7 +102,8 @@ def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool
             source=source,
         )
         try:
-            for _ in range(UPDATE_ROUNDS):
+            for seed in seeds:
+                source.seed = seed
                 # Rank 0 releases this barrier after both rollout workers wake.
                 dist.barrier()
                 engine.send_weights()
@@ -98,7 +120,9 @@ def _ipc_trainer_peer(local_rank: int, case: WeightUpdateModelCase, packed: bool
         dist.destroy_process_group()
 
 
-def run_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool):
+def run_npu_ipc_weight_transfer_transaction(
+    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None = None, distinct_updates: bool = False
+):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
         pytest.skip("NPU IPC weight transfer e2e test requires 2 consecutive NPUs for TP=2.")
 
@@ -110,16 +134,27 @@ def run_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed:
         "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
+    if reload_mode is not None:
+        env_dict.update(VLLM_RELOAD_MODE=reload_mode, VLLM_USE_V2_MODEL_RUNNER="1")
 
-    with weight_transfer_servers(
-        source,
-        case,
-        backend="npu_ipc",
+    settings = _IPCServerSettings(
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         env_dict=env_dict,
-    ) as (server, reference, dummy_signature):
+    )
+    seeds = (source.seed,) * UPDATE_ROUNDS
+    second_reference = None
+    if distinct_updates:
+        # Load B first. The shared context loads A and then starts the live server.
+        source_b = copy(source)
+        source_b.seed += 1
+        seeds = (source.seed, source_b.seed)
+        second_reference = reference_signature(
+            source_b, case, payload_seed=source_b.seed, port=get_open_port(), **settings
+        )
+
+    with weight_transfer_servers(source, case, backend="npu_ipc", **settings) as (server, reference, dummy_signature):
         client = server.get_client()
 
         from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
@@ -130,7 +165,7 @@ def run_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed:
         rendezvous = f"tcp://127.0.0.1:{get_open_port()}"
         peer = mp.spawn(
             _ipc_trainer_peer,
-            args=(case, packed, server.url_root, rendezvous),
+            args=(case, packed, server.url_root, rendezvous, seeds),
             nprocs=TRAINER_WORLD_SIZE - 1,
             join=False,
         )
@@ -155,15 +190,16 @@ def run_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed:
             )
 
             signatures = []
-            for _ in range(UPDATE_ROUNDS):
+            for seed in seeds:
+                source.seed = seed
                 post_control(server, "pause")
                 # Same-chip RL: hand the engine's HBM to the co-located trainer
                 # before generating the payload. Level 2 discards the weights and the
                 # KV cache outright; `/sleep` reads its level from the query string,
                 # a JSON body is ignored.
                 post_control(server, "sleep", params={"level": 2})
-                # Level 2 unmapped the weights pool and `send_weights`' layerwise
-                # reload copies the payload back into exactly those buffers, so the
+                # Level 2 unmapped the weights pool and `send_weights`
+                # reloads the payload into those buffers, so the
                 # weights allocation has to be mapped again before the transaction.
                 # The KV cache stays asleep until the update is finished.
                 post_control(server, "wake_up", params={"tags": ["weights"]})
@@ -199,8 +235,125 @@ def run_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed:
                 dist.destroy_process_group()
 
     assert_weight_update_matches_reference(
-        dummy_signature,
-        reference,
-        signatures,
-        case,
+        dummy_signature, reference, signatures, case, second_reference=second_reference
+    )
+
+
+def _create_draft_ipc_trainer(client, source, *, rank: int):
+    from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
+
+    from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import NPUIPCTrainerInitInfo
+
+    register_engines_once()
+    return WeightTransferTrainerFactory.trainer_init(
+        NPUIPCTrainerInitInfo(rank=rank, packed=False), client=client, source=source
+    )
+
+
+def _send_draft_ipc_update(client, engine, role, source):
+    client.is_draft = role == "draft"
+    engine.source = source
+    # Both producers export from their local NPU before generation resumes.
+    dist.barrier()
+    engine.send_weights()
+    torch.npu.empty_cache()
+    dist.barrier()
+
+
+def _draft_ipc_trainer_peer(local_rank, speculative_case, update_plan, server_url, rendezvous):
+    """Export matching payloads from the second rollout worker's physical NPU."""
+    rank = local_rank + 1
+    device_index = INFERENCE_DEVICE_INDEX + rank
+    torch.npu.set_device(device_index)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=TRAINER_WORLD_SIZE,
+        timeout=timedelta(seconds=UPDATE_TIMEOUT),
+    )
+    engine = None
+    try:
+        sources = [
+            (
+                role,
+                FixedRandomWeightSource(
+                    speculative_case.draft if role == "draft" else speculative_case.target,
+                    torch.device("npu", device_index),
+                    seed=seed,
+                ),
+            )
+            for role, seed in update_plan
+        ]
+        client = WeightUpdateClient(server_url)
+        engine = _create_draft_ipc_trainer(client, sources[0][1], rank=rank)
+        for role, source in sources:
+            _send_draft_ipc_update(client, engine, role, source)
+    finally:
+        try:
+            if engine is not None:
+                engine.shutdown()
+        finally:
+            dist.destroy_process_group()
+
+
+@contextmanager
+def _draft_ipc_transfer_context(server, updates, *, speculative_case):
+    """Keep both producer ranks alive through all complete IPC transactions."""
+    rendezvous = f"tcp://127.0.0.1:{get_open_port()}"
+    update_plan = tuple((role, source.seed) for role, source, _ in updates)
+    peer = mp.spawn(
+        _draft_ipc_trainer_peer,
+        args=(speculative_case, update_plan, server.url_root, rendezvous),
+        nprocs=TRAINER_WORLD_SIZE - 1,
+        join=False,
+    )
+    engine = None
+    try:
+        dist.init_process_group(
+            "gloo",
+            init_method=rendezvous,
+            rank=0,
+            world_size=TRAINER_WORLD_SIZE,
+            timeout=timedelta(seconds=UPDATE_TIMEOUT),
+        )
+        client = WeightUpdateClient(server.url_root)
+        engine = _create_draft_ipc_trainer(client, updates[0][1], rank=0)
+
+        yield partial(_send_draft_ipc_update, client, engine)
+        if not peer.join(timeout=CONTROL_TIMEOUT):
+            raise TimeoutError("Draft IPC trainer peer did not exit after weight updates")
+    finally:
+        try:
+            if engine is not None:
+                engine.shutdown()
+        finally:
+            for process in peer.processes:
+                if process.is_alive():
+                    process.terminate()
+                process.join(timeout=CONTROL_TIMEOUT)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=CONTROL_TIMEOUT)
+            if dist.is_initialized():
+                dist.destroy_process_group()
+
+
+def run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, speculative_case):
+    if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
+        pytest.skip("Draft NPU IPC weight transfer requires 2 consecutive NPUs for TP=2.")
+    # The HTTP client pickles IPC handles; the server inherits this opt-in.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # Unlike full-target IPC reload, a draft-only transaction must retain the
+    # target (and vice versa). Keep both models mapped and use pause/resume;
+    # the reduced cases and bounded KV budget leave room for same-chip exports.
+    run_draft_weight_transfer(
+        tmp_path,
+        monkeypatch,
+        speculative_case=speculative_case,
+        backend="npu_ipc",
+        tensor_parallel_size=INFERENCE_WORLD_SIZE,
+        inference_device_index=INFERENCE_DEVICE_INDEX,
+        trainer_device_index=INFERENCE_DEVICE_INDEX,
+        transfer_context=partial(_draft_ipc_transfer_context, speculative_case=speculative_case),
     )

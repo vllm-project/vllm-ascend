@@ -1,0 +1,9 @@
+pr: 27255
+entries:
+  - category: breaking
+    text: >-
+      AscendStoreConnector workers now default to transfer priority 4 for
+      Mooncake and Memcache when neither the connector nor the backend
+      environment sets a priority. Previously, the backend chose its own
+      default. To keep a different priority, set
+      `kv_connector_extra_config.qos_priority` explicitly.

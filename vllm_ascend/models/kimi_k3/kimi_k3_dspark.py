@@ -42,6 +42,7 @@ from vllm.models.kimi_k3.nvidia.dspark_mla import (
 
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiMLAAttention,
+    store_mla_draft_context_kv,
 )
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
@@ -53,19 +54,6 @@ def _uses_causal_draft_attention(config) -> bool:
     if isinstance(dflash_config, dict) and "causal" in dflash_config:
         return bool(dflash_config["causal"])
     return bool(getattr(config, "full_attention_causal", False))
-
-
-def _normalize_dspark_mla_cache(
-    kv_cache: object,
-    kv_lora_rank: int,
-) -> tuple[torch.Tensor, ...] | object:
-    """Expose the NoPE/RoPE logical views consumed by MLA writers."""
-    if isinstance(kv_cache, torch.Tensor):
-        return (
-            kv_cache[..., :kv_lora_rank],
-            kv_cache[..., kv_lora_rank:],
-        )
-    return kv_cache
 
 
 class AscendK3DSparkDecoderLayer(UpstreamK3DSparkDecoderLayer):
@@ -241,44 +229,7 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
         if context_states.numel() == 0:
             return
         cos, sin = get_cos_and_sin_mla(context_positions)
-        for layer_idx, layer in enumerate(self.layers):
-            attn = layer.self_attn
-            slots = (
-                context_slot_mapping[layer_idx]
-                if isinstance(context_slot_mapping, (list, tuple))
-                else context_slot_mapping
-            )
-            if slots is None and context_slot_mapping is not None:
-                continue
-            assert attn.impl.kv_lora_rank is not None
-            if slots is not None:
-                normalized_cache = _normalize_dspark_mla_cache(attn.kv_cache, attn.impl.kv_lora_rank)
-                if attn.impl._cache_requires_prolog_v3_writer(normalized_cache):
-                    attn.impl.exec_context_kv_prolog_v3(
-                        context_states,
-                        cos,
-                        sin,
-                        normalized_cache,
-                        slots,
-                    )
-                    continue
-
-            assert attn.fused_qkv_a_proj is not None
-            assert attn.q_lora_rank is not None
-            qkv_lora = attn.fused_qkv_a_proj(context_states)[0]
-            kv_no_split = qkv_lora[..., attn.q_lora_rank :].contiguous()
-            # Startup profiling measures the projection before caches exist.
-            if slots is None:
-                continue
-            # Context writes bypass MLA forward's fused-cache view split.
-            attn.impl.exec_kv_prefill(
-                kv_no_split,
-                cos,
-                sin,
-                normalized_cache,
-                slots,
-                return_bf16_kv=False,
-            )
+        store_mla_draft_context_kv(self.layers, context_states, cos, sin, context_slot_mapping)
 
     def forward(
         self,
@@ -329,22 +280,21 @@ class AscendK3DSparkForCausalLM(UpstreamK3DSparkForCausalLM):
         align_draft_weights(self, self.model.context_proj, vllm_config)
 
     def configure_target_aux_hidden_capture(self, target_model: nn.Module) -> None:
-        """Select the raw-prefix-sum inputs required by this MLA checkpoint."""
+        """Validate the MLA draft inputs without changing the target capture mode."""
         target = target_model.get_language_model() if hasattr(target_model, "get_language_model") else target_model
-        setter = getattr(target, "set_dspark_aux_capture_materialized", None)
-        if setter is None:
-            raise ValueError("K3 MLA DSpark requires a target supporting raw-prefix-sum auxiliary capture.")
+        backbone = getattr(target, "model", target)
+        if not hasattr(backbone, "dspark_aux_capture_materialized"):
+            raise ValueError("K3 MLA DSpark requires a target supporting DSpark auxiliary capture.")
         config = self.config
         target_layers = getattr(config, "dspark_target_layer_ids", None) or getattr(config, "target_layer_ids", None)
         boundaries = tuple(int(layer) + 1 for layer in (target_layers or ()))
-        aux_layers = getattr(target.model, "aux_hidden_state_layers", None)
+        aux_layers = getattr(backbone, "aux_hidden_state_layers", None)
         if (
             aux_layers is None
             or tuple(aux_layers) != boundaries
-            or target.model.config.hidden_size != config.target_hidden_size
+            or backbone.config.hidden_size != config.target_hidden_size
         ):
             raise ValueError("K3 MLA draft and target auxiliary states are incompatible.")
-        setter(False)
 
     def get_draft_attn_causal(self) -> list[bool]:
         causal = _uses_causal_draft_attention(self.config)

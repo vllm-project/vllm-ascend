@@ -12,6 +12,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform import patch_fused_moe
+from vllm_ascend.utils import vllm_version_is
 
 
 class _Router:
@@ -35,26 +36,21 @@ def test_factory_adapts_only_the_returned_router():
     untouched_router = _Router()
     runner = SimpleNamespace(router=router)
     original_factory = MagicMock(return_value=runner)
-    ascend_config = SimpleNamespace(
-        eplb_config=SimpleNamespace(
-            dynamic_eplb=False,
-            expert_map_path=None,
-            num_redundant_experts=0,
-        )
-    )
 
     with (
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
-        patch.object(patch_fused_moe, "get_ascend_config", return_value=ascend_config),
     ):
         result = patch_fused_moe._ascend_FusedMoE(
             num_experts=8,
             top_k=2,
             router=router,
             enable_eplb=True,
+            num_redundant_experts=2,
         )
 
     assert result is runner
+    assert original_factory.call_args.kwargs["enable_eplb"] is True
+    assert original_factory.call_args.kwargs["num_redundant_experts"] == 2
     assert isinstance(router.eplb_state, AscendEplbLayerState)
     assert getattr(router._apply_eplb_mapping, "__func__", None) is patch_fused_moe._ascend_apply_eplb_mapping
     assert getattr(untouched_router._apply_eplb_mapping, "__func__", None) is _Router._apply_eplb_mapping
@@ -90,17 +86,9 @@ def test_factory_passes_hash_table_only_through_upstream_path():
     router = _Router()
     runner = SimpleNamespace(router=router)
     original_factory = MagicMock(return_value=runner)
-    ascend_config = SimpleNamespace(
-        eplb_config=SimpleNamespace(
-            dynamic_eplb=False,
-            expert_map_path=None,
-            num_redundant_experts=0,
-        )
-    )
 
     with (
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
-        patch.object(patch_fused_moe, "get_ascend_config", return_value=ascend_config),
     ):
         patch_fused_moe._ascend_FusedMoE(
             num_experts=8,
@@ -120,18 +108,10 @@ def test_factory_keeps_vision_bias_in_ascend_router_only():
     runner = SimpleNamespace(router=router)
     original_factory = MagicMock(return_value=runner)
     router_factory = MagicMock(return_value=router)
-    ascend_config = SimpleNamespace(
-        eplb_config=SimpleNamespace(
-            dynamic_eplb=False,
-            expert_map_path=None,
-            num_redundant_experts=0,
-        )
-    )
 
     with (
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
         patch.object(patch_fused_moe, "create_ascend_fused_moe_router", router_factory),
-        patch.object(patch_fused_moe, "get_ascend_config", return_value=ascend_config),
     ):
         patch_fused_moe._ascend_FusedMoE(
             num_experts=8,
@@ -152,17 +132,9 @@ def test_factory_composes_custom_routed_experts_with_ascend_contract():
     router = _Router()
     runner = SimpleNamespace(router=router)
     original_factory = MagicMock(return_value=runner)
-    ascend_config = SimpleNamespace(
-        eplb_config=SimpleNamespace(
-            dynamic_eplb=False,
-            expert_map_path=None,
-            num_redundant_experts=0,
-        )
-    )
 
     with (
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
-        patch.object(patch_fused_moe, "get_ascend_config", return_value=ascend_config),
     ):
         result = patch_fused_moe._ascend_FusedMoE(
             num_experts=8,
@@ -194,12 +166,8 @@ def test_factory_maps_legacy_scaling_to_the_active_native_contract(scale_output,
     router = _Router()
     router_factory = MagicMock(return_value=router)
     original_factory = MagicMock(return_value=SimpleNamespace(router=router))
-    config = SimpleNamespace(
-        eplb_config=SimpleNamespace(dynamic_eplb=False, expert_map_path=None, num_redundant_experts=0)
-    )
     with (
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
-        patch.object(patch_fused_moe, "get_ascend_config", return_value=config),
         patch.object(patch_fused_moe, "create_ascend_fused_moe_router", router_factory),
     ):
         patch_fused_moe._ascend_FusedMoE(
@@ -210,19 +178,13 @@ def test_factory_maps_legacy_scaling_to_the_active_native_contract(scale_output,
             divide_shared_output_in_fp16=guard_shared,
         )
     kwargs = original_factory.call_args.kwargs
-    if patch_fused_moe.vllm_version_is("0.34.0"):
-        assert kwargs["apply_routed_scale_to_output"] is scale_output
-        assert "routed_scale_mode" not in kwargs
-        assert "divide_shared_output_in_fp16" not in kwargs
-        scales_output = scale_output
-    else:
-        mode = kwargs["routed_scale_mode"]
-        assert mode.value == (
-            "output_fp16_guard" if scale_output and guard_shared else "output" if scale_output else "router"
-        )
-        assert "apply_routed_scale_to_output" not in kwargs
-        assert "divide_shared_output_in_fp16" not in kwargs
-        scales_output = mode.scales_output
+    mode = kwargs["routed_scale_mode"]
+    assert mode.value == (
+        "output_fp16_guard" if scale_output and guard_shared else "output" if scale_output else "router"
+    )
+    assert "apply_routed_scale_to_output" not in kwargs
+    assert "divide_shared_output_in_fp16" not in kwargs
+    scales_output = mode.scales_output
     assert router_factory.call_args.kwargs["routed_scaling_factor"] == (1.0 if scales_output else 2.0)
 
 
@@ -231,30 +193,18 @@ def test_factory_preserves_native_scaling_modes(mode_name):
     router = _Router()
     router_factory = MagicMock(return_value=router)
     original_factory = MagicMock(return_value=SimpleNamespace(router=router))
-    config = SimpleNamespace(
-        eplb_config=SimpleNamespace(dynamic_eplb=False, expert_map_path=None, num_redundant_experts=0)
-    )
-    main = not patch_fused_moe.vllm_version_is("0.34.0")
     scaling: dict[str, Any] = {}
-    if main:
-        from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
+    from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 
-        scaling["routed_scale_mode"] = RoutedScaleMode[mode_name]
-    else:
-        scaling["apply_routed_scale_to_output"] = mode_name != "ROUTER"
+    scaling["routed_scale_mode"] = RoutedScaleMode[mode_name]
     with (
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
-        patch.object(patch_fused_moe, "get_ascend_config", return_value=config),
         patch.object(patch_fused_moe, "create_ascend_fused_moe_router", router_factory),
     ):
         patch_fused_moe._ascend_FusedMoE(num_experts=8, top_k=2, routed_scaling_factor=2.0, **scaling)
     kwargs = original_factory.call_args.kwargs
-    if main:
-        assert kwargs["routed_scale_mode"] is scaling["routed_scale_mode"]
-        assert "apply_routed_scale_to_output" not in kwargs
-    else:
-        assert kwargs["apply_routed_scale_to_output"] is scaling["apply_routed_scale_to_output"]
-        assert "routed_scale_mode" not in kwargs
+    assert kwargs["routed_scale_mode"] is scaling["routed_scale_mode"]
+    assert "apply_routed_scale_to_output" not in kwargs
     assert router_factory.call_args.kwargs["routed_scaling_factor"] == (2.0 if mode_name == "ROUTER" else 1.0)
 
 
@@ -262,7 +212,10 @@ def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():
     # Build the real Ling MoE block. vLLM 0.33.0 passes activation="silu" and the
     # Ascend factory moves a layer with a limit to swiglustep (vllm#65088); later
     # vLLM chooses it in the model. Any other caller keeps the activation it asked for.
-    from vllm.model_executor.models import bailing_moe_v3 as ling
+    if vllm_version_is("0.35.0"):
+        from vllm.model_executor.models import bailing_moe_v3 as ling  # type: ignore[import-not-found]
+    else:
+        from vllm.models.bailing_v3.common import model as ling  # type: ignore[import-not-found]
 
     config = SimpleNamespace(
         num_experts=8,
@@ -275,16 +228,12 @@ def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():
         topk_group=1,
         expert_swiglu_limit_list=[0, 4.0],
     )
-    ascend_config = SimpleNamespace(
-        eplb_config=SimpleNamespace(dynamic_eplb=False, expert_map_path=None, num_redundant_experts=0)
-    )
     original_factory = MagicMock(return_value=SimpleNamespace(router=_Router()))
 
     with (
         patch.object(ling, "GateLinear"),
         patch.object(ling, "BailingMoeV3MLP"),
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
-        patch.object(patch_fused_moe, "get_ascend_config", return_value=ascend_config),
         patch.object(patch_fused_moe, "create_ascend_fused_moe_router", return_value=_Router()),
     ):
         activations = []

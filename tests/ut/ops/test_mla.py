@@ -39,9 +39,10 @@ class TestAscendSFAIndexerBackend(TestBase):
         mock_indexer.k_cache = MagicMock()
         mock_indexer.k_cache.prefix = "model.layers.0.indexer"
         mock_indexer.k_cache.head_dim = 132
-        mock_indexer.k_cache.get_kv_cache_spec.return_value = MLAAttentionSpec(
-            block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8
-        )
+        spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8)
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        mock_indexer.k_cache.get_kv_cache_config.return_value = FullAttentionManager.layer_config(spec)
         return mock_indexer
 
     @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
@@ -145,7 +146,7 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer._local_topk = False
         indexer.wk_weights_proj = MagicMock(return_value=(torch.zeros(2, 128 + 4), None))
         indexer.wq_b = MagicMock(return_value=(torch.zeros(2, 2 * 128), None))
-        indexer.use_pcp = False
+        indexer.pcp_size = 1
         indexer._is_pcp_decode_sharded = False
         indexer_k_cache = MagicMock(name="indexer_k_cache")
         indexer.k_cache = SimpleNamespace(kv_cache=(indexer_k_cache,))
@@ -159,7 +160,7 @@ class TestAscendSFAIndexerBackend(TestBase):
             cum_query_lens=torch.tensor([2], dtype=torch.int32),
             block_table=torch.tensor([[0]], dtype=torch.int32),
             cache_scatter_indices=MagicMock(name="cache_scatter_indices"),
-            uses_pcp_sharded_layout=False,
+            pcp_partitioned=False,
             num_decode_tokens=0,
             actual_seq_lengths_query=MagicMock(),
             actual_seq_lengths_key=MagicMock(),
@@ -193,9 +194,8 @@ class TestAscendSFAIndexerBackend(TestBase):
         q_c = torch.zeros(2, 16)
         k_hidden_states = torch.zeros(2, 32)
         with (
-            patch("vllm_ascend.attention.indexer.HAS_TRITON", True),
             patch(
-                "vllm_ascend.attention.indexer.rope_forward_triton_siso",
+                "vllm_ascend.attention.indexer.apply_indexer_rope",
                 side_effect=lambda x, *args, **kwargs: x,
             ),
             patch(
@@ -255,7 +255,7 @@ class TestAscendSFAIndexerBackend(TestBase):
 
     def test_gather_cache_inputs_pcp_gathers_prefill_region(self):
         indexer = self._make_forward_indexer()
-        indexer.use_pcp = True
+        indexer.pcp_size = 2
         k_li = torch.arange(8, dtype=torch.float32).view(2, 4)
         k_li_scale = torch.ones(2, 1, dtype=torch.float32)
         # The PCP slot mapping covers every rank's padded tokens.
@@ -264,7 +264,7 @@ class TestAscendSFAIndexerBackend(TestBase):
         gathered_scale = torch.full((4, 1), 2.0)
         gathered_slots = torch.tensor([1, 2, 7, 8], dtype=torch.int64)
         indexer_metadata = self._make_indexer_metadata()
-        indexer_metadata.uses_pcp_sharded_layout = True
+        indexer_metadata.pcp_partitioned = True
         indexer_metadata.slot_mapping = slots
         indexer_metadata.num_decode_tokens = 1
 
@@ -281,7 +281,7 @@ class TestAscendSFAIndexerBackend(TestBase):
 
     def test_gather_cache_inputs_pcp_replicated_draft_decode_writes_locally(self):
         indexer = self._make_forward_indexer()
-        indexer.use_pcp = True
+        indexer.pcp_size = 2
         indexer._is_pcp_decode_sharded = True
         k_li = torch.arange(8, dtype=torch.float32).view(2, 4)
         slots = torch.tensor([7, -1], dtype=torch.int64)
@@ -291,14 +291,10 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer_metadata.num_decode_tokens = 0
         indexer_metadata.num_actual_tokens = 1
 
-        with patch(
-            "vllm_ascend.attention.indexer._gather_prefill_cache_inputs",
-            return_value=((k_li[:1],), slots[:1]),
-        ) as gather:
+        with patch("vllm_ascend.attention.indexer._gather_prefill_cache_inputs") as gather:
             out_k, out_scale, out_slots = indexer._gather_cache_inputs(k_li, None, indexer_metadata)
 
-        # Every token is replicated, so the upstream helper keeps them local.
-        gather.assert_called_once_with((k_li,), slots, 1)
+        gather.assert_not_called()
         torch.testing.assert_close(out_k, k_li[:1])
         self.assertIsNone(out_scale)
         torch.testing.assert_close(out_slots, slots[:1])
@@ -450,7 +446,7 @@ class TestAscendMultiHeadLatentAttention(TestBase):
     def test_marks_layers_only_when_fused_preprocess_type_resolved(
         self, mock_tp_size, mock_get_vllm_config, mock_indexer_cls
     ):
-        for resolved_type, should_mark in ((PreprocessType.MLAPO, True), (None, False)):
+        for resolved_type, should_mark in ((PreprocessType.PROLOG_V3, True), (None, False)):
             with self.subTest(resolved_type=resolved_type):
                 fused_qkv_a_proj = SimpleNamespace()
                 q_proj = SimpleNamespace()

@@ -1,6 +1,6 @@
 # Performance Benchmark
 
-This document details the benchmark methodology for vllm-ascend, aimed at evaluating the performance under a variety of workloads. To maintain alignment with vLLM, we use the [benchmark](https://github.com/vllm-project/vllm/tree/main/benchmarks) script provided by the vLLM project.
+This document details the benchmark methodology for vLLM Ascend, aimed at evaluating the performance under a variety of workloads. To maintain alignment with vLLM, we use the [benchmark](https://github.com/vllm-project/vllm/tree/main/benchmarks) script provided by the vLLM project.
 
 **Benchmark Coverage**: We measure offline E2E latency and throughput, and fixed-QPS online serving benchmarks. For more details, see [vllm-ascend benchmark scripts](https://github.com/vllm-project/vllm-ascend/tree/main/benchmarks).
 
@@ -177,6 +177,12 @@ P99 ITL (ms):                            28.85
 
 #### 3.2.2 Offline Throughput Benchmark
 
+Then run the following command in the same container. It runs an offline
+throughput test with the random dataset, where both the input and output lengths
+are 128, to measure the model throughput when no online serving is started. The
+expected output reports request throughput (requests/s), total token throughput,
+and output token throughput.
+
 ```bash
 export VLLM_USE_MODELSCOPE=True
 vllm bench throughput \
@@ -188,7 +194,7 @@ vllm bench throughput \
 
 If successful, you will see the following output:
 
-```shell
+```output
 Processed prompts: 100%|█| 10/10 [00:03<00:00, 2.74it/s, est. speed input: 351.02 tokens/s, output: 351.02 tokens/s]
 Throughput: 2.73 requests/s, 699.93 total tokens/s, 349.97 output tokens/s
 Total num prompt tokens:  1280
