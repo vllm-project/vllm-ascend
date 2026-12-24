@@ -121,7 +121,7 @@ Once this is done, you can start to set up `vllm` and `vllm-ascend`.
 
 ## Set up using Python
 
-First, install system dependencies and configure the pip mirror:
+First, install the system dependencies:
 
 ```bash
 # Using apt-get with mirror
@@ -129,8 +129,6 @@ sed -i 's|ports.ubuntu.com|mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list
 apt-get update -y && apt-get install -y gcc g++ cmake libnuma-dev wget git curl jq
 # Or using yum
 # yum update -y && yum install -y gcc g++ cmake numactl-devel wget git curl jq
-# Config pip mirror,only versions 0.11.0 and earlier are supported, if using a version later than 0.11.0, do not execute this command
-pip config set global.index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
 ```
 
 **[Optional]** Then configure the extra-index of `pip` if you are working on an x86 machine or using torch-npu dev version:
@@ -199,8 +197,8 @@ Supported images as following.
 | vllm-ascend:{{ vllm_ascend_version }}-openeuler | Atlas A2 | openEuler |
 | vllm-ascend:{{ vllm_ascend_version }}-a3 | Atlas A3 | Ubuntu |
 | vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler | Atlas A3 | openEuler |
-| vllm-ascend:{{ vllm_ascend_version }}-310p | Atlas 300I | Ubuntu |
-| vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler | Atlas 300I | openEuler |
+| <code>vllm-ascend:{{ vllm_ascend_version }}-310p</code> | Atlas 300I | Ubuntu |
+| <code>vllm-ascend:{{ vllm_ascend_version }}-310p-openeuler</code> | Atlas 300I | openEuler |
 
 :::{dropdown} Click here to see "Build from Dockerfile"
 or build IMAGE from **source code**:
