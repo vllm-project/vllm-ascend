@@ -22,7 +22,7 @@ from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_
 def _make_batch(device):
     # Persistent state order differs from batch order on both sides of the cut.
     mapping = np.array([2, 0, 3, 1], np.int32)
-    cu = np.arange(0, 17, 4, dtype=np.int32)
+    cu: np.ndarray = np.arange(0, 17, 4, dtype=np.int32)
     batch = SimpleNamespace(
         num_reqs=4,
         cu_num_logits_np=cu,
