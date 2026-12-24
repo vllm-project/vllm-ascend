@@ -3024,9 +3024,12 @@ For common installation issues, see the [public FAQs](../../faqs.md).
 
 ### Q: Which BIOS version does HiSparse require on A3?
 
-The [A3 1M HiSparse configuration](#glm54-1m-a3) requires a BIOS version
-later than 32.85. On BIOS 32.85 or earlier, use Decode Context Parallelism
-(DCP) without HiSparse to support a 1M context.
+The [A3 1M HiSparse configuration](#glm54-1m-a3) requires BIOS 32.85 or later
+only on systems with less than 3 TB of host memory per node. On these systems,
+if the BIOS version is earlier than 32.85, use Decode Context Parallelism (DCP)
+without HiSparse to support a 1M context.
+
+Systems with 3 TB or more of host memory per node are exempt from this BIOS requirement.
 
 ### Q: How do I enable function calling for GLM-5.4?
 

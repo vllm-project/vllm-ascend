@@ -252,13 +252,13 @@ class TestHYV4Flash(unittest.TestCase):
         validate_runtime(config)
         with patch.object(config, "speculative_config", SimpleNamespace(method="dfly")):
             validate_runtime(config)
-        for feature in ("speculative_config", "kv_transfer_config"):
-            with (
-                self.subTest(feature=feature),
-                patch.object(config, feature, SimpleNamespace(kv_connector="Other")),
-                self.assertRaises(ValueError),
-            ):
-                validate_runtime(config)
+        with patch.object(config, "kv_transfer_config", SimpleNamespace(kv_connector="AscendStoreConnector")):
+            validate_runtime(config)
+        with (
+            patch.object(config, "speculative_config", SimpleNamespace(method="eagle")),
+            self.assertRaisesRegex(ValueError, "requires DFly"),
+        ):
+            validate_runtime(config)
         for recipe, group in (("W4A8_MXFP", 32), ("W4A4_MXFP4", 32), ("W4A8_MXFP", 16), ("W8A8_DYNAMIC", 32)):
             quant = SimpleNamespace(quant_description={"model_quant_type": recipe, "group_size": group})
             with (
