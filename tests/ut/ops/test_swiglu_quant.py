@@ -53,8 +53,9 @@ def test_swiglu_quant_1pass_dispatch(monkeypatch, s, half_cols, expect_mb):
     assert len(fake_1p.launches) == 1
     assert len(fake_2p.launches) == 0
 
-    grid, _args, kwargs = fake_1p.launches[0]
+    grid, args, kwargs = fake_1p.launches[0]
     assert grid == (min(40, s),)
+    assert args[4] == gl.stride(0)
     assert kwargs["NUM_CORES"] == min(40, s)
     assert kwargs["COL_ALIGNED"] >= half_cols
     assert kwargs["COL_ALIGNED"] % 16 == 0
@@ -79,10 +80,27 @@ def test_swiglu_quant_2pass_large_k_dispatch(monkeypatch, half_cols):
     assert scale.shape == (64,)
     assert len(fake_1p.launches) == 0
     assert len(fake_2p.launches) == 1
-    grid, _args, kwargs = fake_2p.launches[0]
+    grid, args, kwargs = fake_2p.launches[0]
     assert grid == (40,)
+    assert args[4] == gl.stride(0)
     assert kwargs["SCALE"] is False
     assert _is_power_of_2(kwargs["COL_BLOCK_SIZE"])
+
+
+def test_swiglu_quant_forwards_strided_group_list_stride(monkeypatch):
+    fake_1p = _FakeKernel()
+    monkeypatch.setattr(swiglu_mod, "_swiglu_quant_1pass_kernel", fake_1p)
+    monkeypatch.setattr(swiglu_mod, "get_vectorcore_num", lambda: 40)
+
+    x = torch.zeros((4, 32), dtype=torch.float16)
+    gl_strided = torch.tensor([2, 0, 2, 0], dtype=torch.int32)[::2]
+    assert gl_strided.stride(0) == 2
+
+    swiglu_mod.swiglu_quant(x, gl_strided, group_list_type=1, need_quant=True)
+    assert len(fake_1p.launches) == 1
+    _grid, args, kwargs = fake_1p.launches[0]
+    assert args[4] == 2
+    assert kwargs["NUM_EXPERTS"] == 2
 
 
 def test_swiglu_quant_empty_rows_skips_launch(monkeypatch):

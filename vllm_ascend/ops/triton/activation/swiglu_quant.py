@@ -27,6 +27,7 @@ def _swiglu_quant_1pass_kernel(
     group_list_ptr,
     out_ptr,
     scale_ptr,
+    group_list_stride,
     TOTAL_COLS: tl.constexpr,
     HALF_COLS: tl.constexpr,
     COL_ALIGNED: tl.constexpr,
@@ -38,11 +39,11 @@ def _swiglu_quant_1pass_kernel(
     SCALE: tl.constexpr,
 ):
     if GROUP_LIST_TYPE == 0:  # cumsum
-        total_rows = tl.load(group_list_ptr + NUM_EXPERTS - 1).to(tl.int32)
+        total_rows = tl.load(group_list_ptr + (NUM_EXPERTS - 1) * group_list_stride).to(tl.int32)
     else:
         gl_offsets = tl.arange(0, NUM_EXPERTS_ALIGN)
         gl_mask = gl_offsets < NUM_EXPERTS
-        group_list = tl.load(group_list_ptr + gl_offsets, gl_mask, other=0).to(tl.int32)
+        group_list = tl.load(group_list_ptr + gl_offsets * group_list_stride, gl_mask, other=0).to(tl.int32)
         total_rows = tl.sum(group_list)
 
     if total_rows <= 0:
@@ -85,6 +86,7 @@ def _swiglu_quant_2pass_kernel(
     group_list_ptr,
     out_ptr,
     scale_ptr,
+    group_list_stride,
     TOTAL_COLS: tl.constexpr,
     HALF_COLS: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
@@ -96,11 +98,11 @@ def _swiglu_quant_2pass_kernel(
     SCALE: tl.constexpr,
 ):
     if GROUP_LIST_TYPE == 0:  # cumsum
-        total_rows = tl.load(group_list_ptr + NUM_EXPERTS - 1).to(tl.int32)
+        total_rows = tl.load(group_list_ptr + (NUM_EXPERTS - 1) * group_list_stride).to(tl.int32)
     else:
         gl_offsets = tl.arange(0, NUM_EXPERTS_ALIGN)
         gl_mask = gl_offsets < NUM_EXPERTS
-        group_list = tl.load(group_list_ptr + gl_offsets, gl_mask, other=0).to(tl.int32)
+        group_list = tl.load(group_list_ptr + gl_offsets * group_list_stride, gl_mask, other=0).to(tl.int32)
         total_rows = tl.sum(group_list)
 
     if total_rows <= 0:
@@ -169,6 +171,7 @@ def swiglu_quant(x, group_list, group_list_type, need_quant=True):
         return out, scale
 
     num_experts = group_list.shape[0]
+    group_list_stride = group_list.stride(0)
     num_experts_align = _next_power_of_2(max(16, num_experts))
     num_vectorcore = get_vectorcore_num()
     grid_size = min(num_vectorcore, s)
@@ -180,6 +183,7 @@ def swiglu_quant(x, group_list, group_list_type, need_quant=True):
             group_list,
             out,
             scale,
+            group_list_stride,
             TOTAL_COLS=h,
             HALF_COLS=half_cols,
             COL_ALIGNED=col_aligned,
@@ -197,6 +201,7 @@ def swiglu_quant(x, group_list, group_list_type, need_quant=True):
             group_list,
             out,
             scale,
+            group_list_stride,
             TOTAL_COLS=h,
             HALF_COLS=half_cols,
             COL_BLOCK_SIZE=_TWO_PASS_COL_BLOCK,

@@ -33,7 +33,7 @@
 
 - All input tensors must be on the same NPU. The kernel uses flat row-major indexing; the wrapper does not make non-contiguous inputs contiguous.
 - `x` must be two-dimensional with an even last dimension. The validated floating-point input types are FP16 and BF16; INT8 is the quantized output type, not a validated input type for this operator.
-- `group_list` must be one-dimensional and non-empty. Individual expert counts must be non-negative; cumulative counts must be non-negative and non-decreasing. Zero-token experts are allowed.
+- `group_list` must be one-dimensional and non-empty (strided 1D views such as `group_list[::2]` are supported via `group_list.stride(0)`). Individual expert counts must be non-negative; cumulative counts must be non-negative and non-decreasing. Zero-token experts are allowed.
 - For all allocated output rows to be valid, the last cumulative count or the sum of individual counts must equal `S`. The wrapper validates the metadata dtype and `group_list_type`, but does not validate these count values or initialize unused output rows.
 - All-zero activation rows are explicitly guarded (`inv_scale = tl.where(scale > 0.0, 1.0 / scale, 0.0)`) so quantization writes exact `0` outputs and `0.0` scale without relying on `0.0 / 0.0` NaN saturation.
 - When `need_quant=False`, the returned `scale` tensor is allocated but not written and must not be used.

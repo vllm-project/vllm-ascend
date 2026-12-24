@@ -14,5 +14,6 @@ entries:
   - category: bugfix
     hardware: [A2, A3]
     text: >-
-      Fixed `swiglu_quant` zero-row `0/0` NaN division and Ascend UB overflow
-      crashes on wide hidden dimensions (`K > 8192`, e.g. `12288`).
+      Fixed `swiglu_quant` strided 1D `group_list` indexing (RFC #27461 §2),
+      zero-row `0/0` NaN division, and Ascend UB overflow crashes on wide
+      hidden dimensions (`K > 8192`, e.g. `12288`).
