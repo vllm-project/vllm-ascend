@@ -976,8 +976,9 @@ class NPUModelRunner(GPUModelRunner):
                         **profile_kwargs,
                     )
             self.max_num_tokens = profile_tokens
-            startup_dump_started = self._start_dump_data(startup=True)
+            startup_dump_started = False
             try:
+                startup_dump_started = self._start_dump_data(startup=True)
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
@@ -1799,10 +1800,11 @@ class NPUModelRunner(GPUModelRunner):
     def _start_dump_data(self, *, startup: bool = False, **kwargs) -> bool:
         if startup and not self.ascend_config.dump_startup:
             return False
-        if self.debugger is None or self._debugger_started:
+        if self.debugger is None:
             return False
-        self.debugger.start(self.model, **kwargs)
-        self._debugger_started = True
+        if not self._debugger_started:
+            self.debugger.start(self.model, **kwargs)
+            self._debugger_started = True
         return True
 
     def _finalize_dump_data(self, *, startup_started: bool | None = None, **kwargs) -> None:
