@@ -656,16 +656,15 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
-            # Explicit whitelist of baseline and DeepSeek-V4 Flash
-            # delivered-operator capabilities (E2E hardware validation tracked in
-            # #27926). Other model-specific or unverified capabilities (graph
-            # fusion, LoRA, TileLang, MegaMoE, Engram, Kimi/MiniMax/Qwen4Exp,
-            # etc.) remain omitted until validated in their respective PRs.
+            # Explicit minimal whitelist of capabilities verified on Ascend 960
+            # (DT) or required by its baseline runtime paths. Model-specific and
+            # unverified capabilities (graph fusion, LoRA, TileLang, MegaMoE,
+            # Engram, Kimi/MiniMax/Qwen4Exp, etc.) are intentionally omitted
+            # until validated in their respective follow-up PRs.
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
                     HardwareCapability.CLUSTER_CPU_TOPOLOGY,
-                    HardwareCapability.COMPRESSOR_DELIVERED,
                     HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
                     HardwareCapability.DSV4_COMPRESSED_CACHE,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
@@ -673,10 +672,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.INDEXER_QUANT_CACHE,
-                    HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED,
-                    HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED,
-                    HardwareCapability.MHC_DELIVERED,
-                    HardwareCapability.MOE_GATING_TOP_K_HASH_PTA,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,

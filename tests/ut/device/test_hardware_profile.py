@@ -174,7 +174,6 @@ _EXPECTED_CAPABILITIES = {
         {
             HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
             HardwareCapability.CLUSTER_CPU_TOPOLOGY,
-            HardwareCapability.COMPRESSOR_DELIVERED,
             HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
             HardwareCapability.DSV4_COMPRESSED_CACHE,
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
@@ -182,10 +181,6 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.INDEXER_QUANT_CACHE,
-            HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED,
-            HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED,
-            HardwareCapability.MHC_DELIVERED,
-            HardwareCapability.MOE_GATING_TOP_K_HASH_PTA,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,
@@ -425,6 +420,13 @@ def test_flash_attn_npu_3_supported_models(device_type, models) -> None:
     assert profile.supports(HardwareCapability.FLASH_ATTN_NPU_3) == bool(models)
 
 
+def _profile_with_capabilities(*caps: HardwareCapability):
+    from dataclasses import replace
+
+    base = get_hardware_profile(AscendDeviceType.A5)
+    return replace(base, capabilities=base.capabilities | frozenset(caps))
+
+
 def test_delivered_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import MagicMock
 
@@ -453,7 +455,8 @@ def test_delivered_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_pre_v2", custom_pre, raising=False)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post", custom_post, raising=False)
 
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    mhc_profile = _profile_with_capabilities(HardwareCapability.MHC_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: mhc_profile)
     hin, h_post, comb = device_op.BaseDeviceAdaptor.mhc_pre(residual, fn, scale, base, 4, 20, 1e-5, 1e-6)
     assert pre_calls[0][4:] == (4, 20, 1e-6, 1e-5, False, None)
     assert (hin.shape, h_post.shape, comb.shape) == ((3, 8), (3, 4), (3, 4, 4))
@@ -480,7 +483,8 @@ def test_delivered_dsa_compressor_null_block_masking(monkeypatch: pytest.MonkeyP
         device_op.BaseDeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda _: delivered_comp)
     )
     monkeypatch.setattr(torch_npu, "npu_rms_norm", lambda x, w, eps: (x, None), raising=False)
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    comp_profile = _profile_with_capabilities(HardwareCapability.COMPRESSOR_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: comp_profile)
 
     common_kwargs = dict(
         state_block_table=torch.zeros((1, 2), dtype=torch.int32),
@@ -534,7 +538,8 @@ def test_pta_moe_gating_top_k_hash_dispatch(monkeypatch: pytest.MonkeyPatch) -> 
     custom_op = MagicMock(return_value=("cw", "ci", None))
     monkeypatch.setattr(torch_npu, "npu_moe_gating_top_k", pta_op, raising=False)
     monkeypatch.setattr(torch.ops._C_ascend, "moe_gating_top_k_hash", custom_op, raising=False)
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    pta_profile = _profile_with_capabilities(HardwareCapability.MOE_GATING_TOP_K_HASH_PTA)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: pta_profile)
 
     # Text-only routes to PTA when MOE_GATING_TOP_K_HASH_PTA is enabled.
     device_op.BaseDeviceAdaptor.moe_gating_top_k_hash(
@@ -573,7 +578,8 @@ def test_delivered_apply_partial_rotary_inplace_and_fallback(monkeypatch: pytest
         device_op.BaseDeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda *_args, **_kwargs: cann_op)
     )
     monkeypatch.setattr(torch_npu, "npu_rotary_mul", fallback_op, raising=False)
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    rope_profile = _profile_with_capabilities(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: rope_profile)
 
     # Empty tensor returns immediately without calling any op.
     empty = torch.empty(0, 1, 8)
@@ -603,7 +609,8 @@ def test_delivered_qli_metadata_buffer_size(monkeypatch: pytest.MonkeyPatch) -> 
     assert device_op.A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 1024
 
     # Delivered QLI sizes the buffer from (cube_core_num + vector_core_num) * 8, rounded up to 1024.
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    qli_profile = _profile_with_capabilities(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: qli_profile)
     monkeypatch.setattr(
         torch.npu,
         "get_device_properties",
