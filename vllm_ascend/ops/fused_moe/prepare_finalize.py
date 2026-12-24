@@ -157,21 +157,17 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         self.replace_allreduce = replace_allreduce
 
         padded_hidden_states_shape = hidden_states.shape
-        rows = hidden_states.shape[0]
-        pad_size = 0 if self.replace_allreduce else max(0, self.tp_size - rows)
-        if self.lora_context is not None:
-            # With sequence parallelism the hidden rows are already sharded,
-            # while Punica still describes the batch before the TP split.
-            mapping_rows = rows * self.tp_size if self.replace_allreduce else rows
-            prepare_lora_indices(
-                self.lora_context,
-                num_tokens=mapping_rows,
-                pad_size=pad_size,
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
-            )
         if not self.replace_allreduce:
-            self.num_tokens = rows
+            self.num_tokens, _ = hidden_states.shape
+            pad_size = self.tp_size - self.num_tokens  # Pad to TP size (cyclic)
+            if self.lora_context is not None:
+                prepare_lora_indices(
+                    self.lora_context,
+                    num_tokens=self.num_tokens,
+                    pad_size=pad_size,
+                    tp_size=self.tp_size,
+                    tp_rank=self.tp_rank,
+                )
 
             if pad_size > 0:
                 hidden_states = _pad_tokens_with_cat(hidden_states, self.num_tokens + pad_size)
@@ -518,26 +514,16 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         Returns:
             MoEPrepareOutput with global tensors.
         """
-        cross_dp_lora = self.lora_context if self.lora_context is not None and self.moe_config.dp_size > 1 else None
-        # Slot zero must hold the same resident adapter on every expert owner.
-        # Multiple slots require translating rank-local indices before exchange.
-        if cross_dp_lora is not None and cross_dp_lora.punica_wrapper.lora_config.max_loras != 1:
-            raise ValueError("Cross-DP AllGather MoE LoRA requires --max-loras 1 and a shared resident adapter.")
+        if self._use_ep_sequence_parallel():
+            return self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
 
-        sequence_parallel = self._use_ep_sequence_parallel()
-        if sequence_parallel:
-            output = self._prepare_with_ep_group(hidden_states, router_logits, quant_type)
-        else:
-            output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
-
-        if cross_dp_lora is not None:
-            rows = hidden_states.shape[0]
-            if sequence_parallel:
-                slots = local_token_slots(cross_dp_lora, rows * get_tensor_model_parallel_world_size())
-                slots = sequence_parallel_chunk(slots.reshape(-1, 1)).reshape(-1)
-            else:
-                slots = local_token_slots(cross_dp_lora, rows)
-            cross_dp_lora.gathered_lora_indices = self._all_gather_token_metadata(slots, padding_value=-1)
+        output = self._prepare_with_dp_group(hidden_states, router_logits, replace_allreduce, quant_type)
+        ctx = self.lora_context
+        if ctx is not None and ctx.use_ep and self.moe_config.dp_size > 1:
+            # The fixed adapter occupies slot 0 on every expert owner. Match
+            # hidden-state padding and DP rank order, including base-only peers.
+            slots = local_token_slots(ctx, hidden_states.shape[0])
+            ctx.gathered_lora_indices = self._all_gather_token_metadata(slots, padding_value=-1)
         return output
 
     def _prepare_with_ep_group(

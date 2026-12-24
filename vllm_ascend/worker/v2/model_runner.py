@@ -109,7 +109,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
-from vllm_ascend.lora.fused_moe import validate_moe_lora_slot
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -179,9 +178,6 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
 
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
-
-    _check_moe_lora_slots = False
-    _moe_lora_check_pending = False
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
@@ -347,33 +343,7 @@ class NPUModelRunner(GPUModelRunner):
 
         model = super().load_lora_model(model, vllm_config, device)
         finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None)
-        self._check_moe_lora_slots = (
-            vllm_config.parallel_config.data_parallel_size > 1
-            and vllm_config.lora_config is not None
-            and vllm_config.lora_config.max_loras == 1
-            and any(getattr(layer, "_ascend_moe_lora_context", None) is not None for layer in model.modules())
-        )
         return model
-
-    def _set_active_loras(self, prompt_lora_mapping, token_lora_mapping, lora_requests, *args, **kwargs):
-        check = self._moe_lora_check_pending
-        self._moe_lora_check_pending = False
-        try:
-            super()._set_active_loras(prompt_lora_mapping, token_lora_mapping, lora_requests, *args, **kwargs)
-        except Exception:
-            if check:
-                validate_moe_lora_slot(self.lora_manager, failed=True)
-            raise
-        if check:
-            validate_moe_lora_slot(self.lora_manager, lora_requests)
-
-    def prepare_dummy_attn(self, *args, **kwargs):
-        result = super().prepare_dummy_attn(*args, **kwargs)
-        # Idle ranks select dummy mappings before DP dispatch. Join busy peers
-        # only after dispatch, at the same point before eager or graph execution.
-        if self._check_moe_lora_slots and getattr(self.model_state, "is_runtime_idle_dp_run", False):
-            validate_moe_lora_slot(self.lora_manager)
-        return result
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)
@@ -912,7 +882,6 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
-                self._moe_lora_check_pending = False
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)
@@ -1023,8 +992,6 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
-        # Warmup and graph capture also activate adapters outside serving steps.
-        self._moe_lora_check_pending = self._check_moe_lora_slots and not dummy_run
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
 

@@ -30,13 +30,12 @@ the MoE wrapper is mapped.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from importlib import import_module
 
 import torch
-import torch.distributed as dist
 from torch import nn
 from vllm import envs
-from vllm.config import get_current_vllm_config_or_none
-from vllm.distributed.parallel_state import get_ep_group
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
@@ -46,6 +45,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
 _MOE_LORA_INDEX_FIELDS = (
@@ -56,48 +56,9 @@ _MOE_LORA_INDEX_FIELDS = (
 )
 
 
-def validate_moe_lora_slot(lora_manager, requests=(), *, failed: bool = False) -> None:
-    """Check the native single-slot ID once per forward, including idle expert owners."""
-    # Zero denotes an empty slot. Negative status propagates local errors before
-    # any peer enters device collectives. Base-only batches can have different caches.
-    slot_id = 0
-    status = 0
-    if not failed:
-        slots = lora_manager._adapter_manager.lora_index_to_id
-        if len(slots) != 1:
-            failed = True
-        else:
-            slot_id = slots[0] or 0
-            for request in requests:
-                status = 1
-                if slot_id <= 0 or request.lora_int_id != slot_id:
-                    failed = True
-                    break
-
-    group = get_ep_group().cpu_group
-    with torch.inference_mode(False):
-        local = torch.tensor([slot_id, -1 if failed else status], dtype=torch.int64, device="cpu")
-        states = [torch.empty_like(local) for _ in range(dist.get_world_size(group))]
-        dist.all_gather(states, local, group=group)
-
-    ids, statuses = zip(*(state.tolist() for state in states))
-    if -1 in statuses:
-        raise ValueError("Cross-DP MoE LoRA activation failed or the active slot does not match the request.")
-    if 1 in statuses and (0 in ids or len(set(ids)) != 1):
-        raise ValueError("Cross-DP MoE LoRA requires the same active adapter ID in slot 0 on every expert owner.")
-
-
 def has_lora(lora_context) -> bool:
     """Return whether the current batch contains at least one LoRA token."""
     return lora_context is not None and not lora_context.punica_wrapper.no_lora
-
-
-def local_token_slots(lora_context, num_tokens: int) -> torch.Tensor:
-    """Fill missing rows with the inactive slot before sharding or gathering."""
-    indices = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
-    if indices.numel() < num_tokens:
-        return torch.nn.functional.pad(indices, (0, num_tokens - indices.numel()), value=-1)
-    return indices
 
 
 def reset_lora_indices(lora_context) -> None:
@@ -119,7 +80,8 @@ def prepare_lora_indices(
 
     Caller must ensure ``lora_context`` is not ``None``.
     """
-    token_indices = local_token_slots(lora_context, num_tokens)
+    token_indices = lora_context.punica_wrapper.token_lora_indices
+    token_indices = token_indices[:num_tokens]
     if pad_size > 0:
         token_indices = torch.nn.functional.pad(token_indices, (0, pad_size), value=-1)
     if tp_size > 1:
@@ -215,11 +177,51 @@ def sync_lora_context(quant_method, lora_context):
         quant_method.set_lora_context(lora_context)
 
 
+def _check_cross_dp_ep_lora(config: VllmConfig | None, quant_type: QuantType = QuantType.NONE) -> None:
+    """Reject unsafe quantized dispatch in all modes, then check full graph replay."""
+    if config is None or config.lora_config is None:
+        raise ValueError("Cross-DP EP LoRA requires a LoRA configuration.")
+
+    model = config.model_config
+    # A base-only peer may receive LoRA tokens. Local activation flags can
+    # disagree on scale exchange in AllToAllV and on LoRA deltas in the MLP.
+    if model.quantization is not None or quant_type != QuantType.NONE:
+        raise ValueError("Cross-DP EP LoRA does not support quantized models or quantized experts.")
+
+    mode = config.compilation_config.cudagraph_mode
+    if model.enforce_eager or not mode.has_full_cudagraphs():
+        return
+    if mode != CUDAGraphMode.FULL_DECODE_ONLY:
+        raise ValueError("Cross-DP EP LoRA graph replay requires FULL_DECODE_ONLY.")
+
+    lora, parallel = config.lora_config, config.parallel_config
+    if model.dtype != torch.bfloat16:
+        raise ValueError("Cross-DP EP LoRA AllGather requires an unquantized BF16 model.")
+    if lora.max_loras != 1:
+        raise ValueError("Cross-DP EP LoRA AllGather requires --max-loras 1.")
+
+    if vllm_version_is("0.35.0"):
+        # Only the frontend sees --lora-modules. It must preload the same
+        # fixed adapter on all internal DP engines before accepting traffic.
+        if parallel.local_engines_only or envs.VLLM_ALLOW_RUNTIME_LORA_UPDATING or lora.default_mm_loras:
+            raise ValueError("Cross-DP EP LoRA requires internal DP balancing and one fixed adapter with updates off.")
+        return
+
+    # AsyncLLM coordinates loading on main. Fail closed on versions without that API.
+    try:
+        resolve = import_module("vllm.lora.dp_manager").resolve_dp_lora_mode
+    except (ImportError, AttributeError) as exc:
+        raise ValueError("This vLLM version lacks static DP LoRA coordination.") from exc
+    if resolve(lora, parallel) != "static":
+        raise ValueError("Cross-DP EP LoRA requires upstream static DP coordination.")
+
+
 def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
     vllm_config = get_current_vllm_config_or_none()
+    moe_config = getattr(base_layer, "moe_config", None)
     enable_eplb = bool(
         (vllm_config is not None and vllm_config.parallel_config.enable_eplb)
-        or getattr(getattr(base_layer, "moe_config", None), "enable_eplb", False)
+        or getattr(moe_config, "enable_eplb", False)
     )
     if enable_eplb:
         raise AssertionError(
@@ -233,6 +235,12 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
             "(dispatch_ffn_combine/mega_moe is a single fused C++ op). "
             "Set additional_config.enable_fused_mc2 to 0."
         )
+    parallel = getattr(moe_config, "moe_parallel_config", None)
+    if parallel is not None and parallel.dp_size > 1:
+        # Flattened TP gathers remote activations but only has a local token-to-slot mapping.
+        if not parallel.use_ep:
+            raise ValueError("Cross-DP MoE expert LoRA requires --enable-expert-parallel or --data-parallel-size 1.")
+        _check_cross_dp_ep_lora(vllm_config, getattr(base_layer, "quant_type", QuantType.NONE))
     if getattr(base_layer, "_shared_experts", None) is not None:
         logger.warning_once(
             "Ascend MoE LoRA: shared_experts detected. Routed-expert LoRA "
@@ -241,27 +249,30 @@ def _assert_ascend_moe_lora_supported(base_layer: nn.Module) -> None:
         )
 
 
-def _allgather_token_slots(lora_context, num_tokens: int) -> torch.Tensor:
-    slots = getattr(lora_context, "gathered_lora_indices", None)
-    if slots is None:
-        if getattr(lora_context, "dp_size", 1) > 1:
-            raise ValueError("Missing cross-DP LoRA slots for gathered tokens.")
-        return local_token_slots(lora_context, num_tokens)
-    if slots.numel() != num_tokens:
-        raise ValueError("AllGather MoE LoRA requires one adapter slot per gathered token.")
+def local_token_slots(lora_context, num_tokens: int) -> torch.Tensor:
+    """Keep padding inactive even when the graph bucket exceeds the live mapping."""
+    slots = lora_context.punica_wrapper.token_lora_indices[:num_tokens]
+    if slots.numel() < num_tokens:
+        slots = torch.nn.functional.pad(slots, (0, num_tokens - slots.numel()), value=-1)
+
+    # Replay can overwrite only the live prefix of a fixed-size bucket.
+    # Apply the rank-local mask before AllGather changes the row layout.
+    if is_forward_context_available():
+        padding = get_forward_context().is_padding
+        if padding is not None and padding.shape == slots.shape:
+            slots = slots.masked_fill(padding, -1)
     return slots
 
 
 def _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids):
     """Align rank-local expert IDs and adapter slots with the fixed-size dispatch buffer."""
-    slots = _allgather_token_slots(lora_context, topk_ids.shape[0])
-
-    # A shorter replay only overwrites the live prefix of the captured slot
-    # buffer. The runner's mask is local; cross-DP slots are padded before gather.
-    if lora_context.dp_size == 1 and is_forward_context_available():
-        padding = get_forward_context().is_padding
-        if padding is not None and padding.shape == slots.shape:
-            slots = slots.masked_fill(padding, -1)
+    num_tokens = topk_ids.shape[0]
+    if lora_context.dp_size > 1:
+        slots = getattr(lora_context, "gathered_lora_indices", None)
+        if slots is None or slots.numel() != num_tokens:
+            raise ValueError("AllGather EP LoRA requires one cross-DP adapter slot per gathered token.")
+    else:
+        slots = local_token_slots(lora_context, num_tokens)
 
     # Match the contiguous active_expert_range used by AllGather dispatch.
     count = lora_context.local_num_experts
@@ -292,12 +303,16 @@ def _recover_moe_lora_routing_allgather(lora_context, expanded_row_idx, topk_ids
         return _recover_ep_allgather_rows(lora_context, expanded_row_idx, topk_ids)
 
     top_k = lora_context.top_k
-    expanded = expanded_row_idx.reshape(-1).abs().to(torch.float32)
+    expanded = torch.abs(expanded_row_idx).to(torch.float32)
     inv_perm = torch.argsort(expanded)
     expert_per_row = topk_ids.reshape(-1)[inv_perm].to(torch.long)
 
+    # token_lora_indices is a 1D LongTensor sized to max_num_batched_tokens
+    # (host-known constant). Clamping defensively to the last index is a no-op
+    # in normal operation but keeps the gather graph-safe.
     orig_token = inv_perm // top_k
-    token_lora_indices = _allgather_token_slots(lora_context, topk_ids.shape[0])
+    token_lora_indices = lora_context.punica_wrapper.token_lora_indices
+    orig_token = orig_token.clamp_(max=token_lora_indices.numel() - 1)
     lora_per_row = token_lora_indices[orig_token]
     return expert_per_row, lora_per_row
 
@@ -354,7 +369,6 @@ def moe_lora_apply_w13(lora_context, *, gate_up_out, hidden_states, lora_routing
     # experts on other ranks. Skip LoRA to avoid passing empty tensors
     # to add_lora_fused_moe (which can trigger NPU kernel crashes).
     if expert_per_row.numel() == 0:
-        reset_lora_indices(lora_context)
         return
     lora_context.punica_wrapper.add_lora_fused_moe(
         y=gate_up_out,
