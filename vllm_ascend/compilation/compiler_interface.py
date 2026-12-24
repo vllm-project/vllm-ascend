@@ -32,6 +32,7 @@ from torch.fx import GraphModule
 from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
@@ -122,6 +123,10 @@ def _configure_backend(
         }
         if ascend_compilation_config.enable_static_kernel:
             options["static_kernel_compile"] = True
+            if vllm_config.parallel_config.data_parallel_size > 1:
+                # DP replicas enter lazy static compilation at different times,
+                # so restrict the compile collective to the TP subgroup.
+                options["static_kernel_compile_group"] = get_tp_group().cpu_group.group_name
             # Set sym_range to limit static kernel compilation to specified batch sizes.
             # PIECEWISE graphs capture and replay exactly at the cudagraph capture
             # sizes, so compile those shapes; other routes use decode batch sizes.
