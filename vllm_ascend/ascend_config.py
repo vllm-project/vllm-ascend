@@ -2176,6 +2176,12 @@ class SparseKVOffloadConfig:
         if not self.enabled:
             return
 
+        logger.warning_once(
+            "Sparse KV offload (additional_config.sparse_kv_offload_config) is deprecated and "
+            "will be removed in the next vLLM Ascend release. Please migrate to HiSparse "
+            "(hisparse_config in --attention-config with the HiSparseConnector)."
+        )
+
         if is_950():
             raise ValueError("Sparse KV offload is not supported on 950PR&950DT Products")
 
