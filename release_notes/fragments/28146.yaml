@@ -1,0 +1,8 @@
+pr: 28146
+entries:
+  - category: performance
+    text: >-
+      With a DRAM-only Mooncake pool, AscendStore can now evict older sliding windows sooner
+      to preserve reusable prefixes for multi-turn requests. On eight Ascend 950DT NPUs with
+      DeepSeek-V4.1-Flash-1214 dummy weights, a 1 GiB pool and 12 sessions of 20 turns,
+      this reduced p95 latency for single-token follow-up requests by 31.7%.
