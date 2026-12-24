@@ -475,7 +475,7 @@ INFO:     Waiting for application startup.
 INFO:     Application startup complete.
 ```
 
-#### Experimental MegaGDN on A3 with TP2
+#### Automatic MegaGDN selection on A3 with TP2
 
 For a single TP2 replica with flat QKVZ projections, BF16 activations and
 dynamic INT8 weights, install a compatible A3 FlashInfer wheel that exports
@@ -484,20 +484,24 @@ With INT8 KV cache, the wheel must also include the two QFA operators.
 The A3 build from [FlashInfer Ascend PR 124](https://gitcode.com/Ascend/flashinfer-ascend/pull/124)
 includes both Qwen source implementations. Build for the installed TorchNPU ABI.
 
-Both switches default to false. Keep PP, PCP and DCP at one. For Prefill
-alone, set `enable_mega_gdn_prefill` to `true` in `--additional-config` and use
-FP32 SSM state. This works with native GDN state and keeps native Decode.
+vLLM-Ascend selects each available kernel automatically. Keep PP, PCP and DCP
+at one. No MegaGDN settings are needed in `--additional-config`. If the wheel
+lacks one of the two entry points, that phase uses native GDN.
 
-For fused MTP verification, enable RecoverSSM. To run Decode alone, omit
-`enable_mega_gdn_prefill`. To enable both paths, merge the following options
-into the A3 single-node command.
+Pure Prefill requires FP32 SSM state. The Qwen3.8-27B checkpoint specifies this
+dtype by default. With native state, speculative verification stays on native
+GDN. For fused verification, use the existing RecoverSSM option with MTP.
+MegaGDN leaves your state cache configuration unchanged.
 
 ```bash
 --tensor-parallel-size 2 \
---use-replayssm --mamba-ssm-cache-dtype float32 \
---speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
---additional-config '{"enable_cpu_binding":true,"enable_mega_gdn_prefill":true,"enable_mega_gdn_decode":true}'
+--use-replayssm \
+--speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}'
 ```
+
+A dedicated KV consumer skips Prefill weight preparation. A dedicated KV
+producer skips Decode weight preparation. LoRA, weight transfer, sleep mode
+and unsupported projection layouts use native GDN.
 
 The kernels consume eight local K heads and 24 local V heads per rank.
 Native GDN and MegaGDN Prefill use 48 logical BA columns (24 B and 24 A).
@@ -519,8 +523,8 @@ writes the replay cache and leaves accepted-token commit to RecoverSSM.
 Mixed batches and internal prefill checkpoints follow native GDN.
 For `FULL_DECODE_ONLY`, check the worker logs for `MegaGDN Decode captured`
 and confirm `MegaGdnPrefill` and `MegaGdnDecode` in a serving trace.
-Check KV capacity at startup.
-Disable the two switches independently to isolate the execution paths.
+Check the selected paths in the `MegaGDN A3 TP2 enabled` startup log and
+check KV capacity after profiling.
 
 ### 5.2 Prefill-Decode Disaggregation (Atlas 800I A3) {: #52-prefill-decode-disaggregation-atlas-800i-a3 }
 

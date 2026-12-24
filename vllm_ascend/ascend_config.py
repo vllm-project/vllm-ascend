@@ -824,10 +824,6 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
-    enable_mega_gdn_prefill: bool = False
-    """Use FlashInfer Qwen MegaGDN on eligible A3 TP2 pure prefill batches."""
-    enable_mega_gdn_decode: bool = False
-    """Use FlashInfer Qwen MegaGDN for A3 TP2 RecoverSSM verification."""
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;

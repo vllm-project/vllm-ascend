@@ -2,10 +2,9 @@ pr: 27953
 entries:
   - category: performance
     text: >-
-      Users serving Qwen3.8-27B on Ascend A3 with TP2 can enable FlashInfer
-      MegaGDN with `enable_mega_gdn_prefill` or `enable_mega_gdn_decode` in
-      `--additional-config`. Prefill supports native FP32 GDN state, while
-      speculative Decode requires RecoverSSM and automatically shares
-      compatible static INT8 NZ weights. Both switches default to false.
+      Qwen3.8-27B on Ascend A3 with TP2 automatically uses compatible
+      FlashInfer MegaGDN kernels for FP32-state prefill and RecoverSSM
+      speculative verification. Decode shares compatible INT8 NZ weights.
+      Each phase falls back to native GDN when its kernel is unavailable.
     model: Qwen3.8-27B
     hardware: [A3]

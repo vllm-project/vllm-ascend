@@ -10,7 +10,6 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -22,38 +21,76 @@ _NZ_K = 16
 _NZ_N = 32
 
 
+def _supported_projection(proj, shape):
+    # At construction time weights are [out, in]. Dynamic INT8 transposes
+    # them after loading. Static INT8 has a different activation contract.
+    weight = getattr(proj, "weight", None)
+    if weight is None or tuple(weight.shape) != shape or getattr(proj, "bias", None) is not None:
+        return False
+    if weight.dtype == torch.bfloat16:
+        return True
+    if weight.dtype != torch.int8:
+        return False
+    from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
+
+    scheme = getattr(getattr(proj, "quant_method", None), "quant_method", None)
+    scale = getattr(proj, "weight_scale", None)
+    return isinstance(scheme, AscendW8A8DynamicLinearMethod) and scale is not None and scale.numel() == shape[0]
+
+
 def configure_mega_gdn(layer):
-    # A standalone native GDN layer can be constructed before the plugin
-    # configuration exists. Only consult the typed flags for opted-in layers.
-    options = getattr(layer.vllm_config, "additional_config", None) or {}
-    if "enable_mega_gdn_prefill" not in options and "enable_mega_gdn_decode" not in options:
+    """Select each available kernel without changing the configured GDN state layout."""
+    if getattr(layer, "tp_size", None) != 2 or getattr(layer, "hidden_size", None) != 5120:
         return
-    cfg = get_ascend_config()
-    decode = cfg.enable_mega_gdn_decode and layer.use_gdn_recoverssm
-    if not (cfg.enable_mega_gdn_prefill or decode):
-        return
-    parallel = layer.vllm_config.parallel_config
-    cache = layer.vllm_config.cache_config
+    config = layer.vllm_config
+    parallel = config.parallel_config
     if not (
-        parallel.pipeline_parallel_size
+        get_ascend_device_type() is AscendDeviceType.A3
+        and parallel.pipeline_parallel_size
         == parallel.prefill_context_parallel_size
         == parallel.decode_context_parallel_size
         == 1
-        and (layer.use_gdn_recoverssm or not cache.use_replayssm)
-        and get_ascend_device_type() is AscendDeviceType.A3
-        and (layer.hidden_size, layer.num_k_heads, layer.num_v_heads, layer.tp_size) == (5120, 16, 48, 2)
+        and (layer.use_gdn_recoverssm or not config.cache_config.use_replayssm)
+        and config.model_config.dtype == torch.bfloat16
+        and config.model_config.hf_text_config.model_type == "qwen3_5_text"
+        and (layer.num_k_heads, layer.num_v_heads) == (16, 48)
         and (layer.head_k_dim, layer.head_v_dim, layer.conv_kernel_size) == (128, 128, 4)
         and not layer.gqa_interleaved_layout
         and not hasattr(layer, "in_proj_qkv")
         and not getattr(layer, "disable_tp_for_ba_proj", False)
         and getattr(layer.out_proj, "pcp_group", None) is None
-        and layer.vllm_config.lora_config is None
+        and config.lora_config is None
+        and config.weight_transfer_config is None
+        and not config.model_config.enable_sleep_mode
+        and _supported_projection(layer.in_proj_qkvz, (8192, 5120))
+        and _supported_projection(layer.in_proj_ba, (48, 5120))
+        and _supported_projection(layer.out_proj, (5120, 3072))
     ):
         return
+
+    conv, ssm = layer.get_state_dtype()[:2]
+    if conv != torch.bfloat16 or ssm not in (torch.float32, torch.bfloat16):
+        return
+    # Pure KV consumers do not need dense Prefill weights. A colocated
+    # server or a bidirectional connector can use both paths.
+    transfer = config.kv_transfer_config
+    prefill = ssm == torch.float32 and (transfer is None or transfer.is_kv_producer)
+    decode = layer.use_gdn_recoverssm and (transfer is None or transfer.is_kv_consumer)
+    if not (prefill or decode):
+        return
+    try:
+        from flashinfer import qwen
+    except (ImportError, OSError):
+        return
+
+    prefill = prefill and callable(getattr(qwen, "mega_gdn_prefill", None))
+    decode = decode and callable(getattr(qwen, "mega_gdn_decode", None))
+    if not (prefill or decode):
+        return
     layer._use_mega_gdn = True
-    layer._mega_prefill = cfg.enable_mega_gdn_prefill
+    layer._mega_prefill = prefill
     layer._mega_decode = decode
-    logger.info_once("MegaGDN A3 TP2 enabled: prefill=%s decode=%s", layer._mega_prefill, layer._mega_decode)
+    logger.info_once("MegaGDN A3 TP2 enabled: prefill=%s decode=%s", prefill, decode)
 
 
 def _nd(x):
@@ -198,7 +235,6 @@ def _mega_gdn(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
         if pages is None:
             return layer.forward(hidden_states, _native_only=True)
 
-    # Import only for opted-in models. Other wheels may not ship the Qwen kernels.
     from flashinfer import qwen
 
     q, ba, o, params = _weights(layer)

@@ -78,6 +78,11 @@ def layer(monkeypatch):
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
     parallel = NS(pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1)
     cache = NS(use_replayssm=False, mamba_ssm_cache_dtype="float32")
+    model = NS(dtype=torch.bfloat16, hf_text_config=NS(model_type="qwen3_5_text"), enable_sleep_mode=False)
+
+    def projection(o, i):
+        return NS(weight=torch.empty((o, i), dtype=torch.bfloat16, device="meta"), reduce_results=True)
+
     return NS(
         _mega_prefill=True,
         _mega_decode=False,
@@ -90,9 +95,19 @@ def layer(monkeypatch):
         conv_kernel_size=4,
         gqa_interleaved_layout=False,
         use_gdn_recoverssm=False,
-        out_proj=NS(reduce_results=True),
+        in_proj_qkvz=projection(8192, 5120),
+        in_proj_ba=projection(48, 5120),
+        out_proj=projection(5120, 3072),
+        get_state_dtype=lambda: (torch.bfloat16, torch.float32),
         layer_norm_epsilon=1e-6,
-        vllm_config=NS(lora_config=None, parallel_config=parallel, cache_config=cache),
+        vllm_config=NS(
+            lora_config=None,
+            model_config=model,
+            parallel_config=parallel,
+            cache_config=cache,
+            kv_transfer_config=None,
+            weight_transfer_config=None,
+        ),
         kv_cache=(torch.zeros((4, 6, 8), dtype=torch.bfloat16), torch.zeros((4, 2, 4, 4))),
         forward=Mock(return_value=torch.zeros((4, 2))),
     )
@@ -112,40 +127,96 @@ def meta():
     )
 
 
-def test_native_layer_needs_no_plugin_config(monkeypatch, layer):
-    layer.vllm_config.additional_config = {"enable_cpu_binding": True}
-    monkeypatch.setattr(mg, "get_ascend_config", lambda: pytest.fail("native GDN must not depend on plugin state"))
-    mg.configure_mega_gdn(layer)
-    assert not getattr(layer, "_use_mega_gdn", False)
-
-
 @pytest.mark.parametrize(
-    "tp,recover,prefill,decode,expected",
+    "recover,prefill_op,decode_op,expected",
     [
-        (1, True, True, True, None),
-        (4, True, True, True, None),
-        (2, False, False, False, None),
-        (2, False, False, True, None),
-        (2, False, True, True, (True, False)),
-        (2, True, False, True, (False, True)),
-        (2, True, True, True, (True, True)),
+        (False, True, True, (True, False)),
+        (True, True, True, (True, True)),
+        (True, True, False, (True, False)),
+        (True, False, True, (False, True)),
+        (False, False, True, None),
+        (True, False, False, None),
     ],
 )
-def test_layer_gate(monkeypatch, layer, tp, recover, prefill, decode, expected):
-    monkeypatch.setattr(
-        mg, "get_ascend_config", lambda: NS(enable_mega_gdn_prefill=prefill, enable_mega_gdn_decode=decode)
-    )
-    layer.vllm_config.additional_config = {
-        "enable_mega_gdn_prefill": prefill,
-        "enable_mega_gdn_decode": decode,
-    }
-    layer.tp_size = tp
+def test_automatic_dispatch(monkeypatch, layer, recover, prefill_op, decode_op, expected):
+    qwen = NS()
+    if prefill_op:
+        qwen.mega_gdn_prefill = Mock()
+    if decode_op:
+        qwen.mega_gdn_decode = Mock()
+    monkeypatch.setitem(sys.modules, "flashinfer", NS(qwen=qwen))
     layer.use_gdn_recoverssm = recover
     layer.vllm_config.cache_config.use_replayssm = recover
     mg.configure_mega_gdn(layer)
     assert getattr(layer, "_use_mega_gdn", False) is (expected is not None)
     if expected:
         assert (layer._mega_prefill, layer._mega_decode) == expected
+    assert layer.vllm_config.cache_config.use_replayssm is recover
+
+
+@pytest.mark.parametrize("wheel", [None, NS()])
+def test_missing_flashinfer_or_qwen_keeps_native(monkeypatch, layer, wheel):
+    monkeypatch.setitem(sys.modules, "flashinfer", wheel)
+    mg.configure_mega_gdn(layer)
+    assert not getattr(layer, "_use_mega_gdn", False)
+
+
+@pytest.mark.parametrize(
+    "role,ssm,expected",
+    [
+        ("producer", torch.float32, (True, False)),
+        ("consumer", torch.float32, (False, True)),
+        ("both", torch.float32, (True, True)),
+        ("both", torch.bfloat16, (False, True)),
+    ],
+)
+def test_select_by_cache_and_kv_role(monkeypatch, layer, role, ssm, expected):
+    monkeypatch.setitem(sys.modules, "flashinfer", NS(qwen=NS(mega_gdn_prefill=Mock(), mega_gdn_decode=Mock())))
+    layer.use_gdn_recoverssm = layer.vllm_config.cache_config.use_replayssm = True
+    layer.get_state_dtype = lambda: (torch.bfloat16, ssm, torch.float32)
+    layer.vllm_config.kv_transfer_config = NS(is_kv_producer=role != "consumer", is_kv_consumer=role != "producer")
+    mg.configure_mega_gdn(layer)
+    assert layer._use_mega_gdn
+    assert (layer._mega_prefill, layer._mega_decode) == expected
+
+
+@pytest.mark.parametrize("case", ["tp", "device", "lora", "state", "reload", "layout", "quantization", "shape"])
+def test_unsupported_layer_stays_native(monkeypatch, layer, case):
+    monkeypatch.setitem(sys.modules, "flashinfer", NS(qwen=NS(mega_gdn_prefill=Mock(), mega_gdn_decode=Mock())))
+    if case == "tp":
+        layer.tp_size = 1
+    elif case == "device":
+        monkeypatch.setattr(mg, "get_ascend_device_type", lambda: mg.AscendDeviceType.A2)
+    elif case == "lora":
+        layer.vllm_config.lora_config = object()
+    elif case == "state":
+        layer.get_state_dtype = lambda: (torch.bfloat16, torch.bfloat16)
+    elif case == "reload":
+        layer.vllm_config.weight_transfer_config = object()
+    elif case == "layout":
+        layer.gqa_interleaved_layout = True
+    elif case == "quantization":
+        layer.in_proj_ba.weight = layer.in_proj_ba.weight.to(torch.int8)
+        layer.in_proj_ba.weight_scale = torch.ones(48)
+    elif case == "shape":
+        layer.in_proj_ba.weight = layer.in_proj_ba.weight[:32]
+    mg.configure_mega_gdn(layer)
+    assert not getattr(layer, "_use_mega_gdn", False)
+
+
+def test_dynamic_int8_scale_count(monkeypatch, layer):
+    from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
+
+    monkeypatch.setitem(sys.modules, "flashinfer", NS(qwen=NS(mega_gdn_prefill=Mock())))
+    proj = layer.in_proj_ba
+    proj.weight = proj.weight.to(torch.int8)
+    proj.quant_method = NS(quant_method=AscendW8A8DynamicLinearMethod())
+    proj.weight_scale = torch.ones(64)
+    mg.configure_mega_gdn(layer)
+    assert not getattr(layer, "_use_mega_gdn", False)
+    proj.weight_scale = torch.ones(48, 1)
+    mg.configure_mega_gdn(layer)
+    assert layer._use_mega_gdn and layer._mega_prefill
 
 
 @pytest.mark.parametrize(
