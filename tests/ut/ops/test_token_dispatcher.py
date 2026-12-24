@@ -1075,6 +1075,7 @@ class TestTokenDispatcherWithAllGatherGroupListType(TestBase):
             max_num_tokens=16,
             ep_size=1,
             num_experts=8,
+            num_local_experts=8,
             with_quant=with_quant,
         )
         hidden_states = torch.randn(4, 16, dtype=torch.bfloat16)
