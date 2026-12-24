@@ -30,7 +30,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 
 from .attention import AscendHYV4FlashAttention
 from .attention_backend import FlashAttentionBackend
-from .config import group_hy4_packed_cache, validate_kv_transfer
+from .config import group_hy4_packed_cache
 from .engram import FlashEngram, FlashModelState, FlashNgramHashState
 
 
@@ -39,7 +39,6 @@ def validate_runtime(config):
     parallel = config.parallel_config
     if config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         raise ValueError("HY4 Flash supports eager or FULL_DECODE_ONLY ACLGraph execution")
-    validate_kv_transfer(config.kv_transfer_config)
     if config.speculative_config is not None and getattr(config.speculative_config, "method", None) != "dfly":
         raise ValueError("HY4 Flash speculative decoding requires DFly")
     if get_ascend_config().enable_fused_mc2:

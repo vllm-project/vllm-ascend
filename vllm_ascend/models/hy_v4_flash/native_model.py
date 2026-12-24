@@ -33,7 +33,6 @@ from .config import (
     uses_decode_fusions,
     uses_eager_prefill_fusions,
     uses_prefill_ops,
-    validate_kv_transfer,
 )
 from .engram import FlashEngram, FlashNgramHashState
 from .ihc import FlashHCHeadLayer, FlashHCLayer
@@ -121,7 +120,6 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
         raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
-    validate_kv_transfer(vllm_config.kv_transfer_config)
     if vllm_config.lora_config is not None:
         raise ValueError("HYV4 Flash Ascend does not support LoRA")
     if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:

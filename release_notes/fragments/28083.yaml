@@ -4,4 +4,3 @@ entries:
     text: >-
       HY4 Flash can now reuse cached prefixes layer by layer with
       AscendStoreConnector. Set use_layerwise to true on the store connector.
-      For disaggregated serving, keep MooncakeConnectorV2 in pull mode.
