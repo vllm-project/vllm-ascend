@@ -1127,6 +1127,12 @@ class AscendConfig:
 
         # enable_fused_mc2 enum + MiniMax mutex + multistream auto-disable
         assert self.enable_fused_mc2 in (0, 1), f"enable_fused_mc2 must be 0 or 1, got {self.enable_fused_mc2}"
+        target_model_config = getattr(vc, "model_config", None)
+        if self.enable_fused_mc2 and getattr(target_model_config, "is_moe", None) is False:
+            logger.warning_once(
+                "additional_config.enable_fused_mc2 is only supported for MoE models; "
+                "it will be ignored for the current dense model."
+            )
         model_architectures = getattr(vc.model_config, "architectures", None) or []
         is_minimax_m3 = any(architecture.startswith("MiniMaxM3") for architecture in model_architectures)
         # dispatch_ffn_combine (enable_fused_mc2=1 after MegaMoe rollback) does not
