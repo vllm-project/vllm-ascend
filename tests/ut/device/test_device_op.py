@@ -21,7 +21,11 @@ def test_megamhc_custom_op_availability(registered):
     op = mock.Mock(return_value=(x, None, residual, None, None, None))
     if registered:
         ops.npu_hc_post_pre_norm = op
-    with mock.patch.object(torch.ops, "_C_ascend", ops):
+    hc_post = mock.Mock(return_value=residual)
+    with (
+        mock.patch.object(torch.ops, "_C_ascend", ops),
+        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=True),
+    ):
         result = BaseDeviceAdaptor.megamhc(
             x,
             residual,
@@ -33,8 +37,11 @@ def test_megamhc_custom_op_availability(registered):
             1e-6,
             1e-6,
             3,
+            hc_post=hc_post,
         )
-    assert (result is not None) == registered
+    assert result.residual is residual
+    assert (result.hidden is x) == registered
+    assert hc_post.call_count == int(not registered)
     assert op.call_count == int(registered)
 
 
