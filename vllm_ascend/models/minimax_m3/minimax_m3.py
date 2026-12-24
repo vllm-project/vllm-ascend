@@ -963,8 +963,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             if reuse_output:
                 attn_out = self._run_fused_sparse_attention(qkv, positions, None, index_qk)
             else:
-                attn_out = attention_input.new_empty((attention_input.shape[0], self.q_size))
-                torch.ops.vllm.minimax_m3_fused_sparse_forward(qkv, positions, attn_out, self.layer_name, index_qk)
+                attn_out = torch.ops.vllm.minimax_m3_fused_sparse_forward(
+                    qkv, positions, self.q_size, self.layer_name, index_qk
+                )
         else:
             q, k, v, index_q, index_k = self._sparse_prepare(positions, qkv, index_qk)
             # Fused preparation already requires BF16. Here the original

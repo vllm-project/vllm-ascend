@@ -1059,9 +1059,10 @@ class TestAGMMIntegration(unittest.TestCase):
             patch.object(torch.ops.vllm, "minimax_m3_fused_sparse_forward") as fused,
             patch.object(torch.ops.vllm, "minimax_m3_sparse_forward") as separate,
         ):
+            fused.return_value = qkv.new_empty((len(positions), attn.q_size))
             output = attn(positions, local, precomputed_qkv=qkv)
             guard.assert_called_once_with(positions, qkv)
-            fused.assert_called_once_with(qkv, positions, output, "attn", None)
+            fused.assert_called_once_with(qkv, positions, attn.q_size, "attn", None)
             self.assertEqual(output.shape, (7, 4))
             separate.assert_not_called()
 

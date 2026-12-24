@@ -977,7 +977,7 @@ def test_union_prefill_keeps_native_decode(monkeypatch, mock_union_ops, kv_dtype
     )
     metadata_calls_before_forward = metadata_op.call_count
     union = MagicMock(wraps=union_module.minimax_m3_sparse_attn_union)
-    native_decode = MagicMock()
+    native_decode = MagicMock(side_effect=lambda q, *args, **kwargs: q)
     monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", union)
     monkeypatch.setattr(
         msa_m3_module, "minimax_m3_sparse_attn", MagicMock(side_effect=AssertionError("native prefill must not run"))
@@ -997,7 +997,7 @@ def test_union_prefill_keeps_native_decode(monkeypatch, mock_union_ops, kv_dtype
     dec_args, dec_kwargs = native_decode.call_args
     assert dec_args[0].shape == (md.num_decode_tokens, 16, 128)
     assert dec_args[2] is selections[0]
-    assert dec_args[8] == query_lens[0]
+    assert dec_args[7] == query_lens[0]
     assert dec_kwargs["select_num_idx"] is selections[2]
     assert dec_kwargs["cu_seqlens_q"] is md.decode.cu_seqlens_q
     assert dec_kwargs["gbsa_metadata_cache"] is md.decode.gbsa_metadata_cache
@@ -1142,7 +1142,7 @@ def test_union_counts_prepared_once_per_batch_and_reused(monkeypatch, mock_union
     monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
     union = MagicMock()
     monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_union", union)
-    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_decode", MagicMock())
+    monkeypatch.setattr(msa_m3_module, "minimax_m3_sparse_attn_decode", lambda q, *args, **kwargs: q)
     query = torch.empty(sum(batch.query_lens), 16 * 128)
     selection = (torch.zeros((1, 1, 16), dtype=torch.int32), indices, torch.ones((1, 1), dtype=torch.int32))
     kv = (torch.empty(1, 128, 1, 128), torch.empty(1, 128, 1, 128))
@@ -3434,6 +3434,7 @@ def test_sparse_impl_forward_dispatches_decode_and_prefill_paths(
     decode_topk = torch.tensor([[0, 1]], dtype=torch.int32)
     prefill_topk = torch.tensor([[2, 3]], dtype=torch.int32)
     decode_select_num_idx = torch.tensor([[2]], dtype=torch.int32)
+    mock_sparse_attn_decode.return_value = torch.ones(1, 2, 4)
 
     result = impl.forward(
         layer,
@@ -3444,6 +3445,7 @@ def test_sparse_impl_forward_dispatches_decode_and_prefill_paths(
     )
 
     assert result is output
+    assert torch.equal(output[:1], mock_sparse_attn_decode.return_value.flatten(1))
     mock_sparse_attn_decode.assert_called_once()
     mock_sparse_attn_prefill.assert_called_once()
     assert mock_sparse_attn_decode.call_args.args[0].shape == (1, 2, 4)
@@ -3483,11 +3485,10 @@ def test_sparse_attn_decode_npu_forwards_runtime_metadata(
     )
     block_table = torch.arange(8, dtype=torch.int32).view(2, 4)
     seq_lens = torch.tensor([129, 385], dtype=torch.int32)
-    output = torch.empty_like(q)
     metadata = torch.empty(1024, dtype=torch.int32)
     gbsa_metadata_op, gbsa_attention_op = mock_gbsa_ops
     gbsa_metadata_op.return_value = metadata
-    gbsa_attention_op.return_value = (torch.ones_like(output), torch.empty(0))
+    gbsa_attention_op.return_value = (torch.ones_like(q), torch.empty(0))
 
     prefix = torch.tensor([0, 2, 4], dtype=torch.int64) if reuse_prefix else None
     if reuse_prefix:
@@ -3497,7 +3498,7 @@ def test_sparse_attn_decode_npu_forwards_runtime_metadata(
             MagicMock(side_effect=AssertionError("The per-layer prefix must not be rebuilt")),
         )
 
-    minimax_m3_sparse_attn_decode_npu(
+    output = minimax_m3_sparse_attn_decode_npu(
         q,
         kv_cache,
         topk_idx,
@@ -3505,7 +3506,6 @@ def test_sparse_attn_decode_npu_forwards_runtime_metadata(
         seq_lens,
         num_kv_heads=2,
         sm_scale=0.5,
-        output=output,
         decode_query_len=2,
         block_size=128,
         cu_seqlens_q=prefix,
@@ -3553,7 +3553,7 @@ def test_sparse_attn_decode_npu_forwards_runtime_metadata(
     assert kwargs["softmax_precision"] == metadata_kwargs["softmax_precision"]
     assert kwargs["return_softmax_lse"] is False
     assert "is_packed_gqa" not in kwargs
-    assert torch.equal(output, torch.ones_like(output))
+    assert output is gbsa_attention_op.return_value[0]
 
 
 @pytest.mark.parametrize("shape,dtype", [((2,), torch.int64), ((2, 1), torch.int64), ((3,), torch.int32)])
@@ -3568,7 +3568,6 @@ def test_sparse_attn_decode_rejects_invalid_reused_prefix(shape: tuple[int, ...]
             torch.tensor([129, 385], dtype=torch.int32),
             num_kv_heads=2,
             sm_scale=0.5,
-            output=torch.empty_like(q),
             decode_query_len=2,
             cu_seqlens_q=torch.zeros(shape, dtype=dtype),
         )
@@ -3591,8 +3590,7 @@ def test_sparse_decode_reuses_schedule_but_keeps_layer_inputs(
         kv = torch.full((2, 4, 128, 2, 4), layer, dtype=torch.bfloat16)
         indices = torch.full((2, query_len, 1), layer, dtype=torch.int32)
         attention_op.return_value = (torch.full_like(q, layer + 1), torch.empty(0))
-        output = torch.empty_like(q)
-        minimax_m3_sparse_attn_decode_npu(
+        output = minimax_m3_sparse_attn_decode_npu(
             q,
             kv,
             indices,
@@ -3600,7 +3598,6 @@ def test_sparse_decode_reuses_schedule_but_keeps_layer_inputs(
             seq_lens,
             2,
             0.5,
-            output,
             query_len,
             select_num_idx=counts,
             cu_seqlens_q=prefix,
@@ -3638,7 +3635,6 @@ def test_sparse_decode_new_forward_rebuilds_schedule_for_changed_counts(
                 torch.tensor([128 * count], dtype=torch.int32),
                 2,
                 0.5,
-                torch.empty_like(q),
                 4,
                 select_num_idx=torch.full((2, 4), count, dtype=torch.int32),
                 cu_seqlens_q=torch.tensor([0, 4], dtype=torch.int64),
@@ -3667,7 +3663,6 @@ def test_sparse_decode_cache_separates_bf16_and_fp8_schedules(mock_gbsa_ops, mon
             torch.tensor([128], dtype=torch.int32),
             1,
             0.5,
-            torch.empty_like(q),
             1,
             select_num_idx=torch.ones((1, 1), dtype=torch.int32),
             gbsa_metadata_cache=cache,
@@ -3701,7 +3696,6 @@ def test_sparse_decode_cache_separates_scheduling_configurations(
             torch.tensor([512], dtype=torch.int32),
             2,
             0.5,
-            torch.empty_like(q),
             qlen,
             cu_seqlens_q=torch.tensor([0, qlen], dtype=torch.int64),
             gbsa_metadata_cache=cache,
@@ -3736,7 +3730,6 @@ def test_sparse_decode_unverified_paths_do_not_reuse_metadata(
             torch.tensor([128], dtype=torch.int32),
             2,
             0.5,
-            torch.empty_like(q),
             query_len,
             block_size=block_size,
             cu_seqlens_q=torch.tensor([0, query_len], dtype=torch.int64),
@@ -4026,7 +4019,8 @@ def test_sparse_builder_keeps_unverified_gbsa_paths_in_layers(dtype, block_size,
     mock_gbsa_ops[0].assert_not_called()
 
 
-def test_sparse_impl_resets_reused_metadata_before_warmup_or_capture() -> None:
+@pytest.fixture
+def sparse_decode_metadata() -> AscendMiniMaxM3SparseMetadata:
     decode = AscendMiniMaxM3SparseDecodeMetadata(
         seq_lens=torch.tensor([512], dtype=torch.int32),
         block_table=torch.zeros((1, 4), dtype=torch.int32),
@@ -4035,7 +4029,7 @@ def test_sparse_impl_resets_reused_metadata_before_warmup_or_capture() -> None:
         cu_seqlens_q=torch.tensor([0, 4], dtype=torch.int64),
         gbsa_metadata_cache={},
     )
-    md = AscendMiniMaxM3SparseMetadata(
+    return AscendMiniMaxM3SparseMetadata(
         seq_lens=decode.seq_lens,
         max_seq_len=512,
         slot_mapping=torch.arange(4),
@@ -4046,6 +4040,31 @@ def test_sparse_impl_resets_reused_metadata_before_warmup_or_capture() -> None:
         num_prefill_tokens=0,
         decode=decode,
     )
+
+
+def test_sparse_decode_output_storage(mock_gbsa_ops, sparse_decode_metadata, monkeypatch):
+    ctx = SimpleNamespace(attn_metadata={"attn": sparse_decode_metadata})
+    monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: ctx)
+    gbsa = torch.arange(32, dtype=torch.bfloat16).view(4, 2, 4)
+    mock_gbsa_ops[1].return_value = (gbsa, torch.empty(0))
+    impl = AscendMiniMaxM3SparseImpl(2, 4, 0.5, 2, topk_blocks=16, sparse_block_size=128)
+    layer = SimpleNamespace(layer_name="attn")
+    query = torch.zeros(6, 8, dtype=gbsa.dtype)
+    kv = torch.empty(2, 4, 128, 2, 4, dtype=gbsa.dtype)
+    topk = (torch.zeros(2, 4, 16, dtype=torch.int32), None, None)
+
+    result = impl.forward(layer, query[:4], kv, topk, output=None)
+    assert result.data_ptr() == gbsa.data_ptr()
+    assert torch.equal(result, gbsa.flatten(1))
+
+    padded = torch.full_like(query, -1)
+    assert impl.forward(layer, query, kv, topk, padded) is padded
+    assert torch.equal(padded[:4], result)
+    assert (padded[4:] == -1).all()
+
+
+def test_sparse_impl_resets_reused_metadata_before_warmup_or_capture(sparse_decode_metadata) -> None:
+    md = sparse_decode_metadata
     impl = AscendMiniMaxM3SparseImpl(2, 4, 0.5, 2, topk_blocks=16, sparse_block_size=128)
     cache_sizes = []
 
@@ -4053,6 +4072,7 @@ def test_sparse_impl_resets_reused_metadata_before_warmup_or_capture() -> None:
         cache = kwargs["gbsa_metadata_cache"]
         cache_sizes.append(len(cache))
         cache[("schedule",)] = torch.zeros(1024, dtype=torch.int32)
+        return args[0]
 
     with (
         patch.object(
@@ -4093,13 +4113,12 @@ def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
     block_table = torch.zeros(1, 1, dtype=torch.int32)
     seq_lens = torch.ones(1, dtype=torch.int32)
     dequant_scale = torch.ones((1, 1, 1, 1), dtype=torch.float32)
-    output = torch.empty(q.shape, dtype=torch.bfloat16)
     metadata = torch.empty(1024, dtype=torch.int32)
     gbsa_metadata_op, gbsa_attention_op = mock_gbsa_ops
     gbsa_metadata_op.return_value = metadata
-    gbsa_attention_op.return_value = (torch.ones_like(output), torch.empty(0))
+    gbsa_attention_op.return_value = (torch.ones_like(q, dtype=torch.bfloat16), torch.empty(0))
 
-    minimax_m3_sparse_attn_decode_npu(
+    output = minimax_m3_sparse_attn_decode_npu(
         q,
         kv_cache,
         topk_idx,
@@ -4107,7 +4126,6 @@ def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
         seq_lens,
         num_kv_heads=1,
         sm_scale=0.5,
-        output=output,
         decode_query_len=1,
         select_num_idx=select_num_idx,
         dequant_scale=dequant_scale,
@@ -4136,7 +4154,7 @@ def test_sparse_attn_decode_npu_uses_fp8_inputs_without_unsupported_scales(
     assert "k_dequant_scale" not in kwargs
     assert "v_dequant_scale" not in kwargs
     assert kwargs["attention_out_dtype"] == torch.bfloat16
-    assert torch.equal(output, torch.ones_like(output))
+    assert output is gbsa_attention_op.return_value[0]
 
 
 def test_prequantized_fp8_query_bypasses_clamp_and_preserves_storage():
@@ -4518,7 +4536,6 @@ def test_sparse_decode_presorted_indices_bypass_normalization(mock_gbsa_ops, mon
         torch.full((4,), 256, dtype=torch.int32),
         2,
         0.1,
-        torch.empty_like(q),
         1,
         select_num_idx=counts,
         indices_are_sorted=True,
@@ -4635,7 +4652,6 @@ def test_gbsa_schedule_lengths_follow_speculative_config(spec_tokens, mock_gbsa_
                 common.seq_lens,
                 2,
                 0.5,
-                torch.empty_like(query),
                 width,
                 select_num_idx=torch.ones((2, 2 * width), dtype=torch.int32),
                 cu_seqlens_q=md.decode.cu_seqlens_q,
