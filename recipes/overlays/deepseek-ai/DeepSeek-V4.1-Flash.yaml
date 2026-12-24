@@ -2585,7 +2585,7 @@ guide_sections:
     #### DSpark benchmarking on A3
 
     For A3 W4A8 performance tests with direct PD or a Memcache pool, you can
-    use a fixed DSpark acceptance rate to reduce run-to-run variation.
+    use a fixed DSpark acceptance rate to reduce performance fluctuations.
     To do so, replace `--speculative-config` only on the Decode node as shown below.
 
     ```bash
