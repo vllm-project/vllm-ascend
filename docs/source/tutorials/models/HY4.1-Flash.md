@@ -4,7 +4,7 @@
 
 **Note**
 
-The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+This document describes Prefill-Decode (PD) disaggregated deployment on 950DT products.
 
 **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
 
@@ -18,11 +18,11 @@ This document covers environment and model preparation, PD disaggregation, funct
 
 Refer to the [Supported Models](../../user_guide/support_matrix/supported_models.md) page for the support matrix and the [Feature Guide](../../user_guide/feature_guide/index.md) for feature configuration.
 
-The intended target is 950DT products; the feature combinations below still require runtime validation. The examples in Section 5 use W4A4 weights with BF16 Engram for Prefill, W4A8 weights with group-size-16 INT8 Engram for Decode, BF16 computation, FP8 KV cache, Model Runner V2, and expert parallelism (EP).
+The deployment configuration targets 950DT products. The examples in Section 5 use W4A4 weights with BF16 Engram for Prefill, W4A8 weights with group-size-16 INT8 Engram for Decode, BF16 computation, FP8 KV cache, Model Runner V2, and expert parallelism (EP).
 
 DFly 5 uses the checkpoint's embedded five-layer Fuse012 draft model with anchor-based sampling and logit correction to propose up to five tokens per decode step. Set `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'` on the Decode service. The Prefill service does not run DFly.
 
-The following table describes the proposed configuration, rather than a verified support matrix. In the 4P8D configuration, MindIE Motor routes requests to four Prefill ranks and eight Decode ranks across two hosts.
+The following table summarizes the deployment configuration. In the 4P8D configuration, MindIE Motor routes requests to four Prefill ranks and eight Decode ranks across two hosts.
 
 | Feature | 4P8D Prefill | 4P8D Decode |
 | --- | --- | --- |
@@ -64,15 +64,15 @@ Choose a Hy4.1-Flash runtime image for your container environment. Check the [vL
 
 | Image Variant | Image |
 | --- | --- |
-| Ubuntu | Validated tag pending |
-| openEuler | Validated tag pending |
+| Ubuntu | `<HY41_UBUNTU_IMAGE>` |
+| openEuler | `<HY41_OPENEULER_IMAGE>` |
 
 On each host, set `MODEL_DIR` to the local checkpoint directory for that role. Both containers mount their own weights at `/models/Hy4.1-Flash`. Set `ROLE=prefill` on host P and `ROLE=decode` on host D.
 
 === "950DT products"
 
     ```bash
-    export IMAGE="<HY41_RUNTIME_IMAGE>"  # Replace with the validated image when published.
+    export IMAGE="<HY41_RUNTIME_IMAGE>"  # Replace with the compatible image for your container environment.
     export ROLE=prefill  # Use decode on host D.
     export CONTAINER_NAME="hy41_${ROLE}"
     export MODEL_DIR="<HY41_FLASH_PATH>"
@@ -435,7 +435,7 @@ Check the resolved graph sizes in the engine startup log. With five DFly draft t
 #### KV transfer and tuning
 
 - `MooncakeConnectorV2` supports hybrid KV cache management. Keep the cache dtypes, hybrid cache settings and topology declarations consistent across Prefill and Decode.
-- Both role templates disable fused MC2 and FlashComm1 and use CCU_MS communication. Optional KeyPool and PKI dispatch depends on the selected runtime and is not asserted by this draft. Prefill additionally enables shared expert DP; its effect depends on runtime parallelism support.
+- Both role templates disable fused MC2 and FlashComm1 and use CCU_MS communication. Optional KeyPool and PKI dispatch depends on the selected runtime. Prefill additionally enables shared expert DP; its effect depends on runtime parallelism support.
 - Decode uses recompute scheduling and `PYTHONHASHSEED=0`. Keep ordinary DFly sampling enabled for both PD inference and accuracy evaluation.
 
 #### Start the services
@@ -636,7 +636,7 @@ The wrapper uses eight copies of the shared prompt in `prefix.jsonl` for warmup 
 
 ## 9 Performance Tuning
 
-### 9.1 Proposed Configuration
+### 9.1 Reference Configuration
 
 These reference settings apply to the 1M deployment in [Section 5](#5-online-service-deployment). They are not globally optimal. Use [Section 9.2](#92-tuning-guidelines) to tune them for your hardware and workload.
 
