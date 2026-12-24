@@ -152,6 +152,11 @@ list alone does not establish that a container has released its devices.
     -itd $IMAGE bash
     ```
 
+    For [three-tier pooling](#glm53-flash-5-4-950dt), add
+    `--device=<DEDICATED_SSD_DEVICE>` before the image name in `docker run`
+    on both nodes. Use the absolute path of a dedicated, empty, unmounted
+    block device on each host. Two-tier pooling needs no disk device.
+
 === "A3 series"
 
     Start the Docker container on each node.
@@ -1455,19 +1460,91 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     Reuse the Prefill TP1/PCP8/DP1 and Decode TP1/PCP1/DP8 topology,
     launcher and proxy from [Section 5.3](#glm53-flash-5-3-950dt).
     Both roles use EP8, FP8 main KV cache and an FP8 indexer.
-    Keep the ordinary PD serving parameters on both roles, including the
-    context length, multimodal limits, scheduling limits, HCCL buffer sizes,
-    memory utilization, MTP and role-specific tuning options. Apply only the
-    pooling changes below.
-    Add `PYTHONHASHSEED=0` and `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`
-    on both roles for the Memcache backend.
+    Keep the serving parameters from Section 5.3, including `--use-replayssm`
+    and `--enable-prefix-caching` on both roles.
 
-    Follow [Scenario 2: Memcache Backend](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
-    for the Memcache backend configuration.
+    ##### Prepare Memcache
 
-    Keep `--use-replayssm` and `--enable-prefix-caching` on both roles,
-    as in ordinary PD. Set `use_layerwise=true` for the Prefill
-    `AscendStoreConnector` and `use_layerwise=false` for Decode.
+    Follow the [Memcache backend setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
+    to install Memcache and check device-side UB connectivity for `device_urma`.
+    This example uses one MetaService and an embedded LocalService in each
+    vLLM worker. Replace `<META_SERVICE_IP>` with the same reachable address
+    in both files. Use `<MEMCACHE_CONFIG_DIR>` for the directory containing
+    the configuration files inside each container.
+
+    **Two tiers (HBM and DRAM)**
+
+    Update `mmc-local.conf` on both Prefill and Decode nodes. Each node has
+    eight workers contributing 60 GB of DRAM each (480 GB per node).
+    vLLM keeps its local KV cache in HBM. Memcache reserves no additional HBM.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_urma
+    ock.mmc.local_service.dram.size = 60GB
+    ock.mmc.local_service.max.dram.size = 2048GB
+    ock.mmc.local_service.hbm.size = 0GB
+    ock.mmc.local_service.max.hbm.size = 0GB
+    ock.mmc.local_service.storage.enabled = false
+    ock.mmc.log_level = error
+    ```
+
+    Update `mmc-meta.conf` on the metadata host for both two-tier and
+    three-tier pooling.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:18000
+    ock.mmc.log_level = error
+    ```
+
+    **Optional third tier (SSD)**
+
+    On both nodes, replace the `storage.enabled = false` line in
+    `mmc-local.conf` with the settings below. Use the device passed to
+    the container in Section 4. For functional tests,
+    you can use a dedicated loop device as described in the
+    [Memcache setup guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+
+    **`force_new_disk = true` reinitializes the cache on every startup and
+    can erase data.** Check that the device has no mount points or filesystem
+    signatures. The eight LocalServices on each host share the device.
+    Reserve another 5 GB of DRAM per worker for UBS I/O (40 GB per node),
+    in addition to the 480 GB pool and memory for vLLM and the OS.
+
+    ```ini
+    ock.mmc.local_service.storage.enabled = true
+    ubsio.disk.path = <DEDICATED_SSD_DEVICE>
+    ubsio.mem.size_in_gb = 5
+    ubsio.standalone.device_count = 8
+    ubsio.standalone.force_new_disk = true
+    ```
+
+    ##### Start MetaService and configure the workers
+
+    Start one MetaService on the metadata host in a separate terminal.
+
+    ```shell
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
+
+    Add these exports before `vllm serve` in both `run_dp_template.sh` files.
+    The workers start their embedded LocalServices automatically.
+
+    ```shell
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    export PYTHONHASHSEED=0
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    ```
+
+    ##### Configure KV transfer
+
+    Use the same connectors for both storage options. Set `use_layerwise=true`
+    for Prefill and `use_layerwise=false` for Decode.
 
     For cold traffic with a long shared prefix and different suffixes, try adding
     [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the Prefill command.
@@ -1484,12 +1561,13 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
             "kv_connector": "MultiConnector",
             "kv_role": "kv_producer",
             "engine_id": "0",
+            "kv_load_failure_policy": "fail",
             "kv_connector_extra_config": {
               "connectors": [
                 {
                   "kv_connector": "MooncakeConnectorV2",
                   "kv_role": "kv_producer",
-                  "kv_port": "30100",
+                  "kv_port": 26010,
                   "kv_connector_extra_config": {
                     "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8},
                     "decode": {"dp_size": 8, "tp_size": 1, "pcp_size": 1}
@@ -1501,7 +1579,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
                   "kv_connector_extra_config": {
                     "backend": "memcache",
                     "use_layerwise": true,
-                    "lookup_rpc_port": '"$((37000 + $4))"'
+                    "lookup_rpc_port": "0"
                   }
                 }
               ]
@@ -1520,12 +1598,13 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
             "kv_connector": "MultiConnector",
             "kv_role": "kv_consumer",
             "engine_id": "1",
+            "kv_load_failure_policy": "fail",
             "kv_connector_extra_config": {
               "connectors": [
                 {
                   "kv_connector": "MooncakeConnectorV2",
                   "kv_role": "kv_consumer",
-                  "kv_port": "30800",
+                  "kv_port": 27010,
                   "kv_connector_extra_config": {
                     "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8},
                     "decode": {"dp_size": 8, "tp_size": 1, "pcp_size": 1}
@@ -1538,7 +1617,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
                     "backend": "memcache",
                     "use_layerwise": false,
                     "enable_lookup": false,
-                    "lookup_rpc_port": '"$((37100 + $4))"'
+                    "lookup_rpc_port": "0"
                   }
                 }
               ]
@@ -1546,11 +1625,22 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
           }'
         ```
 
-    `$4` is the DP rank passed by the launcher. The Prefill lookup value
-    is `37000`; the Decode values are `37100-37107`. `lookup_rpc_port`
-    identifies the local IPC endpoint between the pooling scheduler and
-    worker. Prefill loads and saves pooled prefixes; Decode receives KV
-    cache through `MooncakeConnectorV2` and contributes DRAM pool memory.
+    `lookup_rpc_port` identifies a local IPC endpoint. AscendStore appends
+    the DP index, so the eight Decode ranks can use the same value.
+    Prefill loads and saves pooled prefixes. Decode receives KV cache
+    through `MooncakeConnectorV2` and contributes capacity to the pool.
+
+    ##### Start and verify the pool
+
+    After MetaService is ready, start both engines and the proxy using
+    [Section 5.3](#glm53-flash-5-3-950dt). Check that all LocalServices
+    register with the same MetaService.
+
+    To verify the third tier, send requests with distinct long prefixes
+    until the pool evicts an earlier prefix from DRAM to disk. Repeat that
+    prefix after it has left the local HBM cache. Check for a disk write
+    followed by a read from the cache device and a corresponding Prefill
+    cache hit. A hit in HBM or DRAM alone does not verify the SSD tier.
 
 === "A3 series"
 
