@@ -50,6 +50,10 @@ def register_model():
         "vllm_ascend.models.inkling2.loop:AscendInkling2LoopForConditionalGeneration",
     )
     ModelRegistry.register_model(
+        "BailingMoeV3VLForConditionalGeneration",
+        "vllm_ascend.models.bailing_moe_v3:AscendBailingMoeV3VLForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
     )

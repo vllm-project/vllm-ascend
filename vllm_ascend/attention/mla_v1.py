@@ -89,7 +89,7 @@ from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_context_rows,
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     uses_sfa_dspark_kv_transfer,
 )
-from vllm_ascend.ops.rotary_embedding import gather_mla_rope, get_cos_and_sin_mla
+from vllm_ascend.ops.rotary_embedding import gather_mla_rope, get_cos_and_sin_mla, get_mla_rotary_buffers
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
@@ -520,6 +520,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     """
 
     decode_metadata_cls: type[AscendMLADecodeMetadata] = AscendMLADecodeMetadata
+    model_writes_cos_sin: bool = False
 
     def __init__(
         self,
@@ -571,6 +572,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         # MLA layers are grouped by RoPE mode before metadata builders are created.
         impl = static_forward_context[layer_names[0]].impl if layer_names else None
         self.use_mla_rope = impl.use_mla_rope if impl is not None else True
+        self.model_writes_cos_sin = impl.model_writes_cos_sin if impl is not None else False
         self.rope_metadata_source = getattr(impl, "rope_metadata_source", None)
         self.rope_buffer_capacity = scheduler_config.max_num_batched_tokens
         self.rope_buffers: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -889,6 +891,13 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     def _get_metadata_rope(
         self, positions: torch.Tensor, *, kind: str, use_cache: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.model_writes_cos_sin:
+            # The model fills these views in prepare_inputs, after attention metadata is built.
+            cos, sin = get_mla_rotary_buffers()
+            start = self.num_decode_tokens if kind == "prefill" else 0
+            end = start + positions.size(0)
+            return cos[start:end], sin[start:end]
+
         if self.rope_metadata_source is None:
             return get_cos_and_sin_mla(positions, use_cache=use_cache)
 
@@ -1238,6 +1247,7 @@ class AscendMLAImpl(MLAAttentionImpl):
     W_UV: torch.Tensor
     W_UK_T: torch.Tensor
     _dcp_current_kv_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    model_writes_cos_sin: bool = False
 
     def __init__(
         self,

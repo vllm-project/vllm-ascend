@@ -14,16 +14,38 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-# AscendMTPSpeculator layers the shared Ascend draft loop
-# (AscendTargetDependentARSpeculator) on upstream MTPSpeculator. All MLA-specific
-# handling lives in the base, gated by is_mla.
+from typing import Any
+
+import torch
+from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
 
 
 class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
-    """Ascend MTP speculator (MLA draft). All MLA handling is in the base
-    (AscendTargetDependentARSpeculator)"""
-
-    pass
+    def _decode(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        num_speculative_steps: int | None = None,
+    ) -> None:
+        # The first pass reuses target rows. Capture the refresh inside each
+        # subsequent step, since all those steps can replay as a single graph.
+        if attn_metadata is not None:
+            prepare = getattr(self.model_state, "prepare_mtp_rotary", None)
+            if prepare is not None:
+                prepare(self.input_buffers.positions[:num_reqs], self.idx_mapping[:num_reqs], num_tokens_padded)
+        super()._decode(
+            num_reqs,
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+            num_speculative_steps,
+        )
