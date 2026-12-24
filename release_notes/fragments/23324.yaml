@@ -4,9 +4,9 @@ entries:
     text: >-
       Added MegaTree speculative decoding for BF16 Qwen3.x hybrid targets
       with DFlash2 drafts on Ascend A3 and A5.
-      Set `method="dflash"` and `num_speculative_tokens=15` in the speculative
-      configuration and choose a `tree_spec_config.budget` of 1 to 128 in
-      `additional_config`.
-      With synchronous scheduling, enable RecoverSSM with `--use-replayssm`
-      on the CLI or `use_replayssm=True` offline.
+      Disable prefix caching with `--no-enable-prefix-caching`, set
+      `method="dflash"` and `num_speculative_tokens=15`, and choose a
+      `tree_spec_config.budget` of 1 to 128 in `additional_config`.
+      To enable RecoverSSM, use `--use-replayssm --no-async-scheduling`
+      on the CLI or `use_replayssm=True, async_scheduling=False` offline.
     hardware: [A3, A5]

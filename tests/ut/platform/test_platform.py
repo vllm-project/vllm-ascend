@@ -13,7 +13,11 @@ import vllm.envs as envs_vllm
 from vllm.config import CacheConfig, CompilationConfig, KVTransferConfig, VllmConfig, set_current_vllm_config
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import tokens_input
 from vllm.platforms.interface import Platform
+from vllm.pooling_params import PoolingParams
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
@@ -28,6 +32,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     adjust_dcp_kv_cache_interleave_size,
     validate_dcp_kv_interleave,
 )
+from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import (
@@ -65,6 +70,24 @@ from vllm_ascend.utils import (
     model_supports_dcp,
     vllm_version_is,
 )
+
+
+def test_tree_request_validation_is_scoped_to_sampling_and_active_config():
+    config = SimpleNamespace(tree_spec_config=TreeSpecConfig(budget=32))
+    prompt = tokens_input([1])
+    filtered = SamplingParams(temperature=1, top_p=0.9)
+    valid = SamplingParams(temperature=0)
+    with patch("vllm_ascend.ascend_config.get_ascend_config", return_value=config):
+        NPUPlatform.validate_request(prompt, valid)
+        with pytest.raises(VLLMValidationError, match="top_p"):
+            NPUPlatform.validate_request(prompt, filtered)
+        with pytest.raises(VLLMValidationError, match="logprobs"):
+            NPUPlatform.validate_request(prompt, SamplingParams(logprobs=0))
+        NPUPlatform.validate_request(prompt, valid)
+        NPUPlatform.validate_request(prompt, SamplingParams(temperature=1))
+        NPUPlatform.validate_request(prompt, PoolingParams())
+        config.tree_spec_config = None
+        NPUPlatform.validate_request(prompt, filtered)
 
 
 def _dcp_kv_transfer_config(

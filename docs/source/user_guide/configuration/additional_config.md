@@ -593,6 +593,10 @@ pipeline and context parallel sizes at 1. Install a build of
 `flash_attn_npu_3` that provides `fa3_custom_mask`. MegaTree checks for this
 at startup because each node must attend only to the prefix and its ancestors.
 
+Disable prefix caching with `--no-enable-prefix-caching` on the CLI or
+`enable_prefix_caching=False` in `LLM`. MegaTree cannot restore a branched
+convolution history from an aligned prefix cache.
+
 Set `method` to `"dflash"` and `num_speculative_tokens` to 15 in the
 speculative configuration. The following example sets the per-request
 budget in `additional_config`.

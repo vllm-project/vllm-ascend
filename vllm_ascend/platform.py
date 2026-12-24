@@ -41,6 +41,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
 from vllm_ascend.attention.tree_attention.common_tree import (
     enforce_tree_scheduler,
     ensure_tree_capture_sizes,
+    get_tree_spec_config,
     widen_decode_query_len_for_tree,
 )
 from vllm_ascend.device.hardware_profile import (
@@ -81,6 +82,9 @@ from vllm_ascend.utils import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+    from vllm.inputs import EngineInput
+    from vllm.pooling_params import PoolingParams
+    from vllm.sampling_params import SamplingParams
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
@@ -337,6 +341,17 @@ class NPUPlatform(Platform):
             raise NotImplementedError("NPU total memory is unavailable before torch_npu initialization")
         _, total_memory = torch.npu.mem_get_info(device_id)
         return total_memory
+
+    @classmethod
+    def validate_request(cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams) -> None:
+        super().validate_request(processed_inputs, params)
+        tree = get_tree_spec_config()
+        if tree is not None:
+            # SamplingParams imports vllm.config, which resolves the platform during startup.
+            from vllm.sampling_params import SamplingParams
+
+            if isinstance(params, SamplingParams):
+                tree.validate_sampling_params(params)
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):

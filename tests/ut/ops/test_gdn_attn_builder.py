@@ -4,6 +4,7 @@ from dataclasses import dataclass, is_dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, sentinel
 
+import numpy as np
 import pytest
 import torch
 from vllm.config import ParallelConfig, set_current_vllm_config
@@ -55,6 +56,7 @@ from vllm_ascend.ops.triton.fla.utils import (
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import TreeCommitAddressCache, TreeRecoverPool
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import _tree_decode_rows
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
 
 
@@ -113,6 +115,49 @@ def test_tree_snapshot_preallocation_uses_local_checkpoint_geometry(tp_size):
     assert workspace.replays["b"].data_ptr() != replay.data_ptr()
     builder.bind_tree_recover_workspace(TreeRecoverPool(), ["a"])
     assert builder.tree_recover_workspace.snapshots.data_ptr() != workspace.snapshots.data_ptr()
+
+
+@pytest.mark.parametrize("drafts", [None, [0], [0, 0, 2]])
+def test_tree_root_only_resumes_accepted_branch(drafts):
+    # A one-token prompt extension may be dispatched as a decode before the root.
+    mixed = drafts is not None and len(drafts) > 1
+    widths = np.array([1, 1, 3] if mixed else [1], dtype=np.int32)
+    batch = SimpleNamespace(
+        num_reqs=len(widths),
+        num_scheduled_tokens=widths,
+        num_draft_tokens_per_req=None if drafts is None else np.array(drafts, dtype=np.int32),
+        prefill_runs_as_decode_np=np.array([True, False, False]) if mixed else None,
+    )
+    prefill = np.zeros(len(widths), dtype=bool)
+    counts, verify = _tree_decode_rows(batch, prefill, len(widths), tree_slots=3)
+    assert counts.tolist() == ([-1, 0, 2] if mixed else [0])
+    assert verify.tolist() == ([False, False, True] if mixed else [False])
+    starts = torch.tensor([0, *widths.cumsum()], dtype=torch.int32)
+    split = gdn_tree._get_shared_spec_setup(starts, counts, len(widths))
+    rows = torch.from_numpy(split["spec_indices_np"])
+    assert rows.tolist() == ([1, 2] if mixed else [0])
+
+    builder = object.__new__(AscendGdnTreeHostMetadataBuilder)
+    builder.spec_tree_slots = 3
+    builder.spec_conv_width = 4
+    builder.spec_conv_window_rows = torch.empty(0)
+    parents = torch.zeros((len(widths), 2), dtype=torch.int32)
+    nodes = torch.full((len(widths),), 2, dtype=torch.int32)
+    pages = torch.arange(10, 10 + 3 * len(rows)).view(-1, 3)
+    cursor = torch.full((len(rows),), 3, dtype=torch.int32)  # accepted sibling 2
+    mask = torch.from_numpy(split["mask_np"])
+    init = builder._build_tree_init_state_indices(pages, cursor, starts.diff(), mask, parents, nodes, rows)
+    assert init.flatten()[0] == pages[0, 2]
+
+    path = torch.tensor([[2, -1]], dtype=torch.int32).expand(len(widths), -1)
+    sampled = torch.full((len(widths),), 2, dtype=torch.int32)
+    windows, prefix = builder._build_tree_conv_rows(
+        cursor, parents, nodes, rows, path, sampled, row_widths=starts.diff()[mask]
+    )
+    # Linear continuation is the last old tap, previous root, sibling 2, new root.
+    history = torch.tensor([7, 8, 9, 10, 99, 11])
+    activations = torch.cat((history[prefix.flatten().long()], torch.tensor([12])))
+    assert activations[windows[0].long()].tolist() == [9, 10, 11, 12]
 
 
 def test_tree_step_shares_only_current_batch(monkeypatch):

@@ -3,6 +3,7 @@
 
 import sys
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,14 +17,8 @@ selection = fa3_helpers.selection
 
 
 @pytest.mark.parametrize(("input_tokens", "expected_input_tokens"), [(8, 8), (0, 3)])
-def test_tree_draft_fa3_metadata_retains_input_token_count(fa3, input_tokens, expected_input_tokens):
-    namespace = fa3.AscendFlashAttentionMetadataBuilder.build.__globals__
-    fa3_helpers.execute_nodes(
-        fa3_helpers.ROOT / "vllm_ascend/attention/tree_attention/fa3_tree.py",
-        {"AscendTreeDraftFA3AttentionMetadata", "AscendTreeDraftFA3AttentionMetadataBuilder"},
-        namespace,
-    )
-    builder = object.__new__(namespace["AscendTreeDraftFA3AttentionMetadataBuilder"])
+def test_tree_draft_fa3_metadata_retains_input_token_count(tree_fa3, input_tokens, expected_input_tokens):
+    builder = object.__new__(tree_fa3.AscendTreeDraftFA3AttentionMetadataBuilder)
     builder.use_graph_buffers = False
     builder.scheduler_specs = ()
     offsets = torch.tensor([0, 3, 8], dtype=torch.int32)
@@ -121,6 +116,7 @@ def tree_fa3(fa3):
             "_is_draft_loader",
             "AscendTreeDraftFA3AttentionBackend",
             "AscendTreeDraftFA3AttentionImpl",
+            "AscendTreeDraftFA3AttentionMetadata",
             "AscendTreeDraftFA3AttentionMetadataBuilder",
             "AscendTreeVerifyFA3AttentionImpl",
             "AscendTreeVerifyFA3AttentionMetadataBuilder",
@@ -129,6 +125,38 @@ def tree_fa3(fa3):
     )
     fa3.get_scheduler_metadata.side_effect = lambda **kwargs: torch.arange(8, dtype=torch.int32)
     return fa3
+
+
+def test_tree_draft_replay_refreshes_only_active_tiling(tree_fa3):
+    namespace = fa3_helpers.execute_nodes(
+        fa3_helpers.ROOT / "vllm_ascend/worker/v2/spec_decode/tree/speculator.py",
+        {"AscendDFlash2TreeSpeculator"},
+        {"AscendDFlashSpeculator": object, "CUDAGraphMode": NS(NONE=None)},
+    )
+    builder = object.__new__(tree_fa3.AscendTreeDraftFA3AttentionMetadataBuilder)
+    builder.use_graph_buffers = True
+    builder.max_num_reqs = 4
+    builder.scheduler_specs = [0]
+    builder.scheduler_buffers = {}
+    builder._compute_tiling = Mock(side_effect=lambda spec, size, offsets, lengths, *args: lengths.clone())
+    group = NS(supports_draft_decode_metadata_update=True, get_metadata_builder=lambda: builder)
+    draft = object.__new__(namespace["AscendDFlash2TreeSpeculator"])
+    draft.attn_groups = [[group]]
+    draft._store_hidden_states = draft.prepare_context_anchor = draft._precompute_context_kv = Mock()
+    inputs = {size: _common([16] * size) for size in (1, 4)}
+    captured = {size: builder.build(0, batch).scheduler_metadata[0] for size, batch in inputs.items()}
+    addresses = {size: buf.data_ptr() for size, buf in captured.items()}
+    for size in (4, 1, 4):
+        batch = inputs[size]
+        batch.num_tokens = batch.num_actual_tokens
+        batch.seq_lens.add_(1)
+        builder._compute_tiling.reset_mock()
+        draft._prepare_graph_replay(batch, size, None, None, None, False)
+        # DFlash.propose builds the active batch immediately before replay.
+        active = builder.build(0, batch).scheduler_metadata[0]
+        assert builder._compute_tiling.call_count == 1
+        assert active.data_ptr() == addresses[size]
+        torch.testing.assert_close(captured[size], batch.seq_lens)
 
 
 @pytest.mark.parametrize("draft", [False, True])

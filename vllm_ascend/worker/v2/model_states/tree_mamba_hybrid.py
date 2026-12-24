@@ -59,6 +59,35 @@ def _pad_batch_rows(table: torch.Tensor, num_reqs: int) -> torch.Tensor:
     return torch.cat((table, filler), dim=0)
 
 
+def _tree_decode_rows(
+    input_batch: AscendInputBatch, is_prefilling: np.ndarray, num_reqs: int, tree_slots: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return GDN draft counts for the padded batch and FA3 verification flags for real rows."""
+    real = input_batch.num_reqs
+    counts = np.full(num_reqs, -1, dtype=np.int32)
+    scheduled = input_batch.num_scheduled_tokens[:real]
+    drafts = input_batch.num_draft_tokens_per_req
+    if drafts is None:
+        # The scheduler omits the draft array when the entire batch has no drafts.
+        drafts = np.zeros(real, dtype=np.int32)
+    else:
+        drafts = drafts[:real]
+    # A root-only decode still resumes the accepted GDN page and convolution
+    # history. Only rows with actual children need a tree attention mask.
+    decode = ~is_prefilling & (scheduled == drafts + 1) & (scheduled <= tree_slots)
+    verify = decode & (drafts > 0)
+    if input_batch.prefill_runs_as_decode_np is not None:
+        # A one-token prompt extension can be dispatched as a decode. It has
+        # no accepted branch to restore when it carries no placeholder drafts.
+        decode &= verify | ~input_batch.prefill_runs_as_decode_np[:real]
+    counts[:real] = np.where(decode, drafts, -1)
+    if num_reqs > real > 0 and verify.all():
+        padding_widths = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[real:]
+        if np.all(padding_widths == tree_slots):
+            counts[real:] = tree_slots - 1
+    return torch.from_numpy(counts), torch.from_numpy(verify)
+
+
 @dataclass
 class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
     """Mamba metadata that also carries the draft-tree layout.
@@ -269,18 +298,10 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if not for_capture:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[:real_reqs] = self.num_accepted_tokens_gpu[input_batch.idx_mapping[:real_reqs]]
-            draft_counts = np.full(num_reqs, -1, dtype=np.int32)
-            if input_batch.num_draft_tokens_per_req is not None:
-                drafts = input_batch.num_draft_tokens_per_req[:real_reqs]
-                scheduled = input_batch.num_scheduled_tokens[:real_reqs]
-                is_verify = ~is_prefilling_np & (drafts > 0) & (scheduled == drafts + 1) & (scheduled <= tree_slots)
-                tree_verify_mask_cpu = torch.from_numpy(is_verify)
-                draft_counts[:real_reqs] = np.where(is_verify, drafts, -1)
-                if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > real_reqs and is_verify.all():
-                    padding_widths = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[real_reqs:]
-                    if np.all(padding_widths == tree_slots):
-                        draft_counts[real_reqs:] = padding_widths - 1
-            num_decode_draft_tokens_cpu = torch.from_numpy(draft_counts)
+            if input_batch.tree_layout is not None:
+                num_decode_draft_tokens_cpu, tree_verify_mask_cpu = _tree_decode_rows(
+                    input_batch, is_prefilling_np, num_reqs, tree_slots
+                )
 
         # A padded or path-less request keeps 0, which leaves committed conv history untouched.
         path_buffer, num_sampled_buffer = self._tree_buffers(self.num_accepted_tokens_gpu.device)
@@ -381,39 +402,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         return metadata
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
-        """Validate sampling parameters and reset the request's tree state."""
-        params = new_req_data.sampling_params
-        # The v2 kernel warmup injects internal requests (req_id prefix
-        # ``_warmup_``) whose sampling parameters deliberately enable every
-        # sampler feature to JIT the sampler.  They never produce output, so
-        # skip the tree validation for them instead of failing engine startup.
-        if new_req_data.req_id.startswith("_warmup_"):
-            super().add_request(req_index, new_req_data)
-            if self._tree_prev_num_sampled is not None:
-                self._tree_prev_num_sampled[req_index] = 0
-            if self._tree_prev_path is not None:
-                self._tree_prev_path[req_index] = 0
-            return
-        if params is not None and (
-            params.logprobs is not None
-            or params.logprob_token_ids
-            or params.structured_outputs is not None
-            or params.logit_bias
-            or params.allowed_token_ids
-            or params.bad_words
-            or params.min_tokens
-            or params.thinking_token_budget is not None
-            or params.presence_penalty != 0
-            or params.frequency_penalty != 0
-            or params.repetition_penalty != 1
-        ):
-            raise ValueError("MegaTree requires sampling without logit processors or output logprobs")
-        if (
-            params is not None
-            and params.temperature > 0
-            and (params.top_k > 0 or params.top_p != 1.0 or params.min_p != 0.0)
-        ):
-            raise ValueError("MegaTree temperature sampling requires top_k=0 or -1, top_p=1, and min_p=0")
+        """Clear the previous occupant's tree state, including for internal warmup requests."""
         super().add_request(req_index, new_req_data)
         # The path stored here belongs to the request that occupied this slot
         # before. A new request prefills its own conv state, so its first tree

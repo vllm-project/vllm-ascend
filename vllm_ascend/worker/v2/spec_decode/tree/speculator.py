@@ -140,6 +140,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             target_attn_groups,
             kernel_block_sizes=kernel_block_sizes,
         )
+        # DFlash.propose builds the active graph's FA3 tiling once after context preparation.
         self.supports_decode_metadata_update = False
 
     def propose(
@@ -214,12 +215,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self._store_hidden_states(input_batch.num_tokens, last_hidden_states, aux_hidden_states)
         self.prepare_context_anchor(input_batch.num_reqs, input_batch.query_start_loc, num_rejected)
         self._precompute_context_kv(0, input_batch.num_tokens, dummy_run)
-        # FA3 reprovisions the graph's scheduler tiling from the lengths
-        # that prepare_dflash_inputs wrote into the persistent draft buffers.
-        for groups in self.attn_groups:
-            for group in groups:
-                if group.supports_draft_decode_metadata_update:
-                    group.get_metadata_builder().update_draft_decode_metadata()
 
     def capture(self) -> None:
         logger.info("Capturing model for %s speculator...", self._speculator_name)

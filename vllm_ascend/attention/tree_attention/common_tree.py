@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 from pydantic import ConfigDict, Field, TypeAdapter
+from vllm.exceptions import VLLMValidationError
 
 from vllm_ascend.config_utils import config
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.sampling_params import SamplingParams
 
 
 def align_up(value: int, alignment: int = 128) -> int:
@@ -67,6 +69,25 @@ class TreeSpecConfig:
             # attention metadata after the forward pass; async scheduling may
             # already have swapped in the next step's tables by then.
             raise ValueError("MegaTree with use_replayssm requires synchronous scheduling")
+
+    def validate_sampling_params(self, params: SamplingParams) -> None:
+        """Reject unsupported tree sampling before the request reaches EngineCore."""
+        if (
+            params.logprobs is not None
+            or params.logprob_token_ids
+            or params.structured_outputs is not None
+            or params.logit_bias
+            or params.allowed_token_ids
+            or params.bad_words
+            or params.min_tokens
+            or params.thinking_token_budget is not None
+            or params.presence_penalty != 0
+            or params.frequency_penalty != 0
+            or params.repetition_penalty != 1
+        ):
+            raise VLLMValidationError("MegaTree requires sampling without logit processors or output logprobs")
+        if params.temperature > 0 and (params.top_k > 0 or params.top_p != 1.0 or params.min_p != 0.0):
+            raise VLLMValidationError("MegaTree temperature sampling requires top_k=0 or -1, top_p=1, and min_p=0")
 
 
 _TREE_SPEC_CONFIG_ADAPTER = TypeAdapter(TreeSpecConfig)
