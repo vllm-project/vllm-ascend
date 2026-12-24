@@ -828,7 +828,10 @@ def test_sfa_submit_passes_metadata_snapshot_and_invalidates_on_read_failure():
     thread = MooncakeSFAPullRecvingThread.__new__(MooncakeSFAPullRecvingThread)
     thread.remote_metadata_lock = threading.Lock()
     peer = SimpleNamespace(local_ip="peer", te_rpc_port=9)
-    pp_meta = SimpleNamespace(metadata_by_pcp_rank={0: SimpleNamespace(metadata_by_tp_rank={0: peer})})
+    pp_meta = SimpleNamespace(
+        layer_dcp_sizes={0: 1},
+        metadata_by_pcp_rank={0: SimpleNamespace(metadata_by_tp_rank={0: peer})},
+    )
     stale_meta = SimpleNamespace(
         engine_id="p0",
         pcp_size=1,
@@ -856,7 +859,14 @@ def test_sfa_submit_passes_metadata_snapshot_and_invalidates_on_read_failure():
     assert submitted_fn.keywords["metadata_snapshot"] is stale_meta
 
     # Negative status from _read_transfer_bucket invalidates matching stale snapshot.
-    thread._collect_bucket_transfer_addresses = lambda *a, **k: a[5].append(1) or a[6].append(2) or a[7].append(16)
+    def _append_addrs(*, src_list, dst_list, length_list, **_kwargs):
+        src_list.append(1)
+        dst_list.append(2)
+        length_list.append(16)
+
+    thread._create_transfer_targets = MagicMock(return_value=None)
+    thread._append_sfa_spec_transfer_addresses = _append_addrs
+    thread._append_additional_reads = MagicMock(return_value=None)
     thread._read_transfer_bucket = MagicMock(return_value=-1)
     pp_meta = stale_meta.metadata_by_pp_rank[0]
     with pytest.raises(RuntimeError, match="KV transfer failed"):
