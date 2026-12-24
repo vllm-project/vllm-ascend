@@ -3686,3 +3686,100 @@ def test_pull_keeps_unequal_tp_packed_components_separate() -> None:
     assert src == [10000 + off for off in local_offsets]
     assert dst == [20000 + off + length for off, length in zip(remote_offsets, local_lens)]
     assert lengths == local_lens
+
+
+def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
+    # 4 total KV heads: P TP4 (1 head/rank) -> D TP2 rank 0 (2 heads/rank).
+    # P rank 0 has local_head_offset == remote_head_offset == 0, yet transfers only
+    # 1 of D's 2 heads, so all 4 packed components must remain separate and P ranks 0
+    # and 1 must populate disjoint, exact head slices on D rank 0.
+    p_lens = [256, 256, 16, 16]
+    d_lens = [512, 512, 32, 32]
+    p_stride = sum(p_lens)
+    d_stride = sum(d_lens)
+    p_offsets = [0, 256, 512, 528]
+    d_offsets = [0, 512, 1024, 1056]
+    p_shapes: list[tuple[int, ...]] = [(1, 16, 16), (1, 16, 16), (1, 16, 1), (1, 2, 8)]
+    d_shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+
+    d_raw = torch.full((3 * d_stride,), 255, dtype=torch.uint8)
+    p0_raw = torch.arange(2 * p_stride, dtype=torch.int64).remainder(251).to(torch.uint8)
+    p1_raw = (torch.arange(2 * p_stride, dtype=torch.int64) + 73).remainder(251).to(torch.uint8)
+    d_base = d_raw.data_ptr()
+    p0_base = p0_raw.data_ptr()
+    p1_base = p1_raw.data_ptr()
+
+    spec = make_full_spec(block_size=16, num_kv_heads=2)
+    thread = make_thread(
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[[d_base + off for off in d_offsets]],
+        block_strides=[[d_stride] * 4],
+        block_lens=[d_lens],
+        block_shapes=[d_shapes],
+        tp_size=2,
+        tp_rank=0,
+    )
+    assert thread._get_attention_remote_tp_rank_groups(4, 1, 1, 1, 4) == [[0], [1]]
+
+    remote = make_pp_metadata(
+        block_strides=[[p_stride] * 4],
+        block_lens=[p_lens],
+        block_shapes=[p_shapes],
+        tp_base_addrs={
+            0: [[p0_base + off for off in p_offsets]],
+            1: [[p1_base + off for off in p_offsets]],
+        },
+    )
+
+    written_intervals: list[tuple[int, int]] = []
+    for remote_tp_rank, p_raw, p_base in ((0, p0_raw, p0_base), (1, p1_raw, p1_base)):
+        src_chunks: list[npt.NDArray[np.uint64]] = []
+        dst_chunks: list[npt.NDArray[np.uint64]] = []
+        length_chunks: list[npt.NDArray[np.uint64]] = []
+        thread._append_spec_transfer_addresses(
+            0,
+            0,
+            remote_tp_rank,
+            1,
+            4,
+            1,
+            {(0, 0): [("req", [1, 2], [0, 1])]},
+            remote,
+            src_chunks,
+            dst_chunks,
+            length_chunks,
+        )
+        src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
+        assert lengths == [256, 256, 256, 256, 16, 16, 16, 16]
+        expected_src = [
+            d_base + d_blk * d_stride + d_off + remote_tp_rank * p_len
+            for d_off, p_len in zip(d_offsets, p_lens)
+            for d_blk in (1, 2)
+        ]
+        expected_dst = [p_base + p_blk * p_stride + p_off for p_off in p_offsets for p_blk in (0, 1)]
+        assert src == expected_src
+        assert dst == expected_dst
+        for local_addr, remote_addr, length in zip(src, dst, lengths):
+            l_off = local_addr - d_base
+            r_off = remote_addr - p_base
+            written_intervals.append((l_off, l_off + length))
+            d_raw[l_off : l_off + length].copy_(p_raw[r_off : r_off + length])
+
+    written_intervals.sort()
+    assert len(written_intervals) == 16
+    assert written_intervals[0][0] == d_stride
+    assert written_intervals[-1][1] == 3 * d_stride
+    assert all(
+        prev_end == next_start for (_, prev_end), (next_start, _) in zip(written_intervals, written_intervals[1:])
+    )
+
+    expected = torch.full((3 * d_stride,), 255, dtype=torch.uint8)
+    for d_blk, p_blk in ((1, 0), (2, 1)):
+        for d_off, p_off, p_len in zip(d_offsets, p_offsets, p_lens):
+            expected[d_blk * d_stride + d_off : d_blk * d_stride + d_off + p_len].copy_(
+                p0_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
+            )
+            expected[d_blk * d_stride + d_off + p_len : d_blk * d_stride + d_off + 2 * p_len].copy_(
+                p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
+            )
+    torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)
