@@ -333,9 +333,9 @@ def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "Quanti
 _GMM_SWIGLU_OAI_NK_ALIGNMENT = 128
 
 
-def can_use_gmm_swiglu_oai_mx_quant(vllm_config, *, n: int, k: int) -> bool:
+def can_use_gmm_swiglu_oai_mx_quant(vllm_config, *, n: int, k: int, mxfp8_expert_list: bool = False) -> bool:
     return (
-        not vllm_config.parallel_config.enable_eplb
+        (not vllm_config.parallel_config.enable_eplb or mxfp8_expert_list)
         and vllm_config.lora_config is None
         and get_dynamic_mx_quant_scale_alg(vllm_config) == DynamicMXQuantScaleAlg.CEIL
         and enable_custom_op()

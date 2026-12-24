@@ -1659,7 +1659,8 @@ std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
     TORCH_CHECK(!weight.empty(), "weight must not be empty");
     bool fp4 = x.scalar_type() == at::ScalarType::Float4_e2m1fn_x2 || x.scalar_type() == at::kByte;
     auto m = x.sym_size(0);
-    auto n = weight[0].sym_size(fp4 ? 1 : 2);
+    // MXFP8 uses [E, K, N] or a list of [K, N]. Packed MXFP4 uses [E, N, K/2].
+    auto n = weight[0].sym_size(fp4 ? -2 : -1);
     c10::SymDimVector output_shape = {m, n / (fp4 ? 4 : 2)};
     c10::SymDimVector scale_shape = {m, n / 128, 2};
     auto output = at::empty_symint(output_shape, x.options().dtype(fp4 ? at::kByte : at::ScalarType::Float8_e4m3fn));

@@ -1108,12 +1108,18 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         )
 
     def test_swiglu_oai_fusion_prepares_ready_flag_and_routes_above_threshold(self):
-        self.scheme.use_expert_weight_list = False
+        for eplb in (False, True):
+            with self.subTest(eplb=eplb):
+                self._check_swiglu_oai_fusion(eplb)
+
+    def _check_swiglu_oai_fusion(self, eplb):
+        self.scheme.use_expert_weight_list = eplb
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
         config = create_mock_vllm_config()
-        config.parallel_config.enable_eplb = False
+        config.parallel_config.enable_eplb = eplb
         config.lora_config = None
         layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=64)
+        layer.activation = MoEActivation.SWIGLUOAI_UNINTERLEAVE
         with (
             patch(
                 "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config",
@@ -1152,8 +1158,8 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertIs(out_scale, expected_scale)
         fused_op.assert_called_once_with(
             quant_hidden,
-            [layer.w13_weight],
-            [layer.w13_weight_scale],
+            layer.w13_weight_list if eplb else [layer.w13_weight],
+            layer.w13_weight_scale_list if eplb else [layer.w13_weight_scale],
             pertoken_scale,
             mlp_compute_input.group_list,
             1,

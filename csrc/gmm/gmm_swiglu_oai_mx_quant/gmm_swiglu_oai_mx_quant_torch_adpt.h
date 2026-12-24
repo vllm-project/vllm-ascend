@@ -20,6 +20,7 @@
 #include <ATen/ATen.h>
 #include <algorithm>
 #include <array>
+#include <c10/util/SmallVector.h>
 #include <cmath>
 #include <torch_npu/csrc/core/npu/NPUGuard.h>
 
@@ -83,34 +84,46 @@ inline bool ValidateInputs(
     const auto dtype = x.scalar_type();
     const bool fp4 = dtype == kFP4 || dtype == at::kByte;
     TORCH_CHECK(fp4 || dtype == kFP8, "x must be packed MXFP4 or MXFP8 E4M3FN");
-    TORCH_CHECK(weights.size() == 1 && scales.size() == 1, "weight and weight_scale must each contain one tensor");
+    TORCH_CHECK(!weights.empty() && weights.size() == scales.size(), "weight and weight_scale lists must match");
 
     const auto& w = weights[0];
     const auto& ws = scales[0];
+    // A single local expert can be supplied either as a batch or as a list.
+    const bool perExpert = !fp4 && w.dim() == 2;
     TORCH_CHECK(
         fp4 ? (w.scalar_type() == kFP4 || w.scalar_type() == at::kByte || w.scalar_type() == at::kChar)
             : w.scalar_type() == kFP8,
         "weight format must match x");
     TORCH_CHECK(IsScale(xScale.scalar_type()) && IsScale(ws.scalar_type()), "MX scales must use E8M0 storage");
     TORCH_CHECK(
-        x.dim() == 2 && w.dim() == 3 && ws.dim() == 4 && xScale.dim() == 3 && groups.dim() == 1 &&
-            groups.scalar_type() == at::kLong,
-        "expected rank-2 x, rank-3 weight, rank-4 weight_scale, rank-3 x_scale and a rank-1 int64 group_list");
+        x.dim() == 2 && (perExpert || w.dim() == 3) && ws.dim() == w.dim() + 1 && xScale.dim() == 3 &&
+            groups.dim() == 1 && groups.scalar_type() == at::kLong,
+        "expected rank-2 x, rank-3 x_scale, rank-1 int64 group_list and batched or per-expert MX weights and scales");
 
     const auto m = x.size(0);
     const auto k = x.size(1) * (fp4 ? 2 : 1);
     const auto e = groups.size(0);
-    const auto n = w.size(fp4 ? 1 : 2);
+    const auto n = w.size(fp4 ? -2 : -1);
     const auto scaleK = k / kScalePairGroup;
     TORCH_CHECK(
+        perExpert ? weights.size() == static_cast<size_t>(e)
+                  : weights.size() == 1 && w.size(0) == e && ws.size(0) == e,
+        "weight and weight_scale must contain one batch or one MXFP8 tensor per expert");
+    TORCH_CHECK(
         e > 0 && e <= 1024 && n > 0 && k > 0 && n % kInputAlignment == 0 && k % kInputAlignment == 0 &&
-            w.size(0) == e && w.size(fp4 ? 2 : 1) == x.size(1),
+            w.size(fp4 ? -1 : -2) == x.size(1),
         "unsupported MX grouped matmul dimensions");
     TORCH_CHECK(fp4 || m / e >= kFp8TokensPerExpert, "MXFP8 fusion requires at least 513 tokens per expert on average");
     TORCH_CHECK(
-        xScale.size(0) == m && xScale.size(1) == scaleK && xScale.size(2) == 2 && ws.size(0) == e &&
-            ws.size(fp4 ? 1 : 2) == n && ws.size(fp4 ? 2 : 1) == scaleK && ws.size(3) == 2,
+        xScale.size(0) == m && xScale.size(1) == scaleK && xScale.size(2) == 2 &&
+            ws.size(fp4 ? -3 : -2) == n && ws.size(fp4 ? -2 : -3) == scaleK && ws.size(-1) == 2,
         "invalid paired E8M0 scale dimensions");
+    for (size_t i = 1; i < weights.size(); ++i) {
+        TORCH_CHECK(
+            weights[i].scalar_type() == kFP8 && weights[i].sizes() == w.sizes() &&
+                IsScale(scales[i].scalar_type()) && scales[i].sizes() == ws.sizes(),
+            "each expert must have matching MXFP8 weights and paired E8M0 scales");
+    }
     return fp4;
 }
 
@@ -124,17 +137,18 @@ inline void CheckWeightStorage(const at::Tensor& weight)
 {
     const auto& desc = NPUBridge::GetNpuStorageImplDesc(weight);
     const auto format = desc.npu_format_;
-    const std::array<int64_t, 5> packed{weight.size(0), weight.size(2) / 32, weight.size(1) / 16, 16, 32};
+    const std::array<int64_t, 5> packed{weight.size(0), weight.size(-1) / 32, weight.size(-2) / 16, 16, 32};
+    const auto first = packed.begin() + (weight.dim() == 2 ? 1 : 0);
     TORCH_CHECK(
         (format == ACL_FORMAT_FRACTAL_NZ || format == ACL_FORMAT_FRACTAL_NZ_C0_32) &&
-            weight.storage_offset() == 0 && desc.storage_sizes_.size() == packed.size() &&
-            std::equal(desc.storage_sizes_.begin(), desc.storage_sizes_.end(), packed.begin()),
-        "weight must be batched FRACTAL_NZ with 32-byte C0");
+            weight.storage_offset() == 0 &&
+            std::equal(desc.storage_sizes_.begin(), desc.storage_sizes_.end(), first, packed.end()),
+        "weight must be FRACTAL_NZ with 32-byte C0");
 }
 
 // Keep descriptor conversion local to this ACLNN op. It expects logical FP4
 // shape and strides, raw scale bytes interpreted as E8M0, and explicit ND or
-// batched NZ storage dimensions instead of the default Torch metadata.
+// NZ storage dimensions instead of the default Torch metadata.
 inline aclTensor* ConvertType(const TensorDesc& desc)
 {
     static const auto createTensor = GET_OP_API_FUNC(aclCreateTensor);
@@ -156,7 +170,11 @@ inline aclTensor* ConvertType(const TensorDesc& desc)
     auto storage = shape;
     if (desc.nz) {
         const int64_t c0 = fp4 ? 64 : 32;
-        storage = {shape[0], shape[2] / c0, shape[1] / 16, 16, c0};
+        if (shape.size() == 2) {
+            storage = {shape[1] / c0, shape[0] / 16, 16, c0};
+        } else {
+            storage = {shape[0], shape[2] / c0, shape[1] / 16, 16, c0};
+        }
     }
 
     auto* acl = createTensor(
@@ -173,22 +191,33 @@ inline aclTensor* ConvertType(const TensorDesc& desc)
     return acl;
 }
 
-struct SingleTensorList {
-    TensorDesc desc;
+struct TensorListDesc {
+    at::TensorList tensors;
+    aclDataType dtype;
+    bool nz = false;
 };
 
-inline aclTensorList* ConvertType(const SingleTensorList& list)
+inline aclTensorList* ConvertType(const TensorListDesc& list)
 {
     static const auto createList = GET_OP_API_FUNC(aclCreateTensorList);
     TORCH_CHECK(createList, "aclCreateTensorList is unavailable");
 
-    const aclTensor* tensor = ConvertType(list.desc);
-    auto* result = createList(&tensor, 1);
-    if (result == nullptr) {
-        Release(const_cast<aclTensor*>(tensor));
+    c10::SmallVector<const aclTensor*, 1> tensors;
+    tensors.reserve(list.tensors.size());
+    try {
+        for (const auto& tensor : list.tensors) {
+            tensors.push_back(ConvertType(TensorDesc{tensor, list.dtype, list.nz}));
+        }
+        auto* result = createList(tensors.data(), tensors.size());
+        TORCH_CHECK(result, "could not create the grouped matmul tensor list");
+        return result;
+    } catch (...) {
+        // The list takes ownership of its descriptors only on success.
+        for (const auto* tensor : tensors) {
+            Release(const_cast<aclTensor*>(tensor));
+        }
+        throw;
     }
-    TORCH_CHECK(result, "could not create the grouped matmul tensor list");
-    return result;
 }
 
 }  // namespace vllm_ascend::gmm_swiglu_oai
@@ -210,20 +239,26 @@ inline std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant(
     const bool fp4 = gmm_swiglu_oai::ValidateInputs(x, weight, weightScale, xScale, groups);
     auto args = gmm_swiglu_oai::ValidateAttrs(fp4, groupListType, clampLimit, gluAlpha, gluBias, dstTypeMax);
 
-    for (const auto& tensor : {x, xScale, groups, weight[0], weightScale[0]}) {
+    TORCH_CHECK(x.is_privateuseone(), "x must be on an NPU");
+    const auto checkInput = [&x](const at::Tensor& tensor) {
         TORCH_CHECK(
             tensor.device() == x.device() && tensor.is_contiguous(),
             "all inputs must be contiguous and on the same NPU");
-    }
-    TORCH_CHECK(x.is_privateuseone(), "x must be on an NPU");
-    gmm_swiglu_oai::CheckWeightStorage(weight[0]);
-    for (const auto& tensor : {x, xScale, groups, weightScale[0]}) {
+    };
+    for (const auto& tensor : {x, xScale, groups}) {
+        checkInput(tensor);
         TORCH_CHECK(IsOpInputBaseFormat(tensor), "x, scales and group_list must have dense storage");
+    }
+    for (size_t i = 0; i < weight.size(); ++i) {
+        checkInput(weight[i]);
+        checkInput(weightScale[i]);
+        gmm_swiglu_oai::CheckWeightStorage(weight[i]);
+        TORCH_CHECK(IsOpInputBaseFormat(weightScale[i]), "weight scales must have dense storage");
     }
 
     const c10_npu::OptionalNPUGuard deviceGuard(x.device());
     const int64_t m = x.size(0);
-    const int64_t n = weight[0].size(fp4 ? 1 : 2);
+    const int64_t n = weight[0].size(fp4 ? -2 : -1);
     auto y = at::empty({m, n / (fp4 ? 4 : 2)}, x.options().dtype(fp4 ? at::kByte : gmm_swiglu_oai::kFP8));
     if (fp4) {
         y = y.view(gmm_swiglu_oai::kFP4);
@@ -238,8 +273,8 @@ inline std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant(
     const gmm_swiglu_oai::TensorDesc activation{x, dtype};
     const gmm_swiglu_oai::TensorDesc activationScale{xScale, ACL_FLOAT8_E8M0};
     const gmm_swiglu_oai::TensorDesc groupList{groups, ACL_INT64};
-    const gmm_swiglu_oai::SingleTensorList weights{{weight[0], dtype, true}};
-    const gmm_swiglu_oai::SingleTensorList scales{{weightScale[0], ACL_FLOAT8_E8M0}};
+    const gmm_swiglu_oai::TensorListDesc weights{weight, dtype, true};
+    const gmm_swiglu_oai::TensorListDesc scales{weightScale, ACL_FLOAT8_E8M0};
     const gmm_swiglu_oai::TensorDesc output{y, dtype};
     const gmm_swiglu_oai::TensorDesc outputScale{yScale, ACL_FLOAT8_E8M0};
 

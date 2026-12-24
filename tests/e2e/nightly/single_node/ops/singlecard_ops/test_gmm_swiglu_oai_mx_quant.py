@@ -14,7 +14,11 @@ bootstrap_custom_op_env()
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
 
-@pytest.mark.parametrize("fp4", [True, False], ids=["mxfp4_alg2", "mxfp8_alg1"])
+@pytest.mark.parametrize(
+    ("fp4", "expert_list"),
+    [(True, False), (False, False), (False, True)],
+    ids=["mxfp4_alg2", "mxfp8_alg1", "mxfp8_expert_list"],
+)
 @pytest.mark.parametrize("group_list_type", [0, 1], ids=["prefix", "count"])
 @pytest.mark.parametrize(
     ("n", "padding", "has_tokens"),
@@ -22,7 +26,7 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
     ids=["unpadded", "unaligned_tail", "multi_tile_tail", "all_padding"],
 )
 @torch.inference_mode()
-def test_gmm_swiglu_oai_mx_quant(fp4, group_list_type, n, padding, has_tokens):
+def test_gmm_swiglu_oai_mx_quant(fp4, expert_list, group_list_type, n, padding, has_tokens):
     torch.npu.set_device(0)
     assert enable_custom_op()
     e, k = 3, 128
@@ -55,21 +59,33 @@ def test_gmm_swiglu_oai_mx_quant(fp4, group_list_type, n, padding, has_tokens):
         w = w.float()
         w[:, 33] = columns
         x = x.float().to(torch.float8_e4m3fn).npu()
-        w = mxfp8_nz().cast(w.to(torch.float8_e4m3fn).npu())
+        w = w.to(torch.float8_e4m3fn).npu()
         ws = torch.full((e, k // 64, n, 2), 127, dtype=torch.uint8, device="npu")
         ws[0, 0, :, 1] = 126
         ws[2, 0, :, 1] = 128
+    if expert_list:
+        # Reverse independently allocated experts, keeping the empty slot in the middle.
+        weights = [expert.clone() for expert in w.unbind()]
+        for weight in weights:
+            mxfp8_nz().cast_(weight)
+        scales = [scale.clone().view(torch.float8_e8m0fnu) for scale in ws.unbind()]
+        weights.reverse()
+        scales.reverse()
+    else:
+        weights, scales = [w if fp4 else mxfp8_nz().cast(w)], [ws]
     xs = torch.full((input_rows, k // 64, 2), 127, dtype=torch.uint8, device="npu")
     xs[:, 0, 1] = 128
     groups = (counts.cumsum(0) if group_list_type == 0 else counts).npu()
     op = torch.ops._C_ascend.gmm_swiglu_oai_mx_quant
-    output, scale = op(x, [w], [ws], xs, groups, group_list_type=group_list_type)
+    output, scale = op(x, weights, scales, xs, groups, group_list_type=group_list_type)
 
     # BF16 is the rounding boundary before MX encoding in the original PR.
     dequant = torch.tensor([[1.0], [2.0], [4.0]])
     gate = (gate * dequant).clamp(max=7.0)
     up = (up * dequant).clamp(-7.0, 7.0)
     act = (gate * torch.sigmoid(1.702 * gate) * (up + 1)).to(torch.bfloat16).float()
+    if expert_list:
+        act = act.flip(0)
     exponent = torch.ceil(torch.log2(act.abs() / (6 if fp4 else 448)))
     want_scale = ((exponent + 127).to(torch.uint8).repeat_interleave(counts, dim=0)).view(m, n // 128, 2)
     scaled = act * torch.exp2(-exponent)
@@ -97,7 +113,7 @@ def test_gmm_swiglu_oai_mx_quant(fp4, group_list_type, n, padding, has_tokens):
         # Reuse the same output buffer as valid rows become padding, then live again.
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
-            graph_output, graph_scale = op(x, [w], [ws], xs, groups, group_list_type=group_list_type)
+            graph_output, graph_scale = op(x, weights, scales, xs, groups, group_list_type=group_list_type)
         graph.replay()
         torch.testing.assert_close(graph_scale.view(torch.uint8).cpu(), scale.view(torch.uint8).cpu(), rtol=0, atol=0)
         saved_groups = groups.clone()
@@ -108,9 +124,22 @@ def test_gmm_swiglu_oai_mx_quant(fp4, group_list_type, n, padding, has_tokens):
         graph.replay()
         torch.testing.assert_close(graph_output.view(torch.uint8).cpu()[:m], want_output, rtol=0, atol=0)
         torch.testing.assert_close(graph_scale.view(torch.uint8).cpu(), scale.view(torch.uint8).cpu(), rtol=0, atol=0)
+        if expert_list:
+            # EPLB can replace a slot's contents without recapturing the graph.
+            weights[-1].copy_(weights[0])
+            scales[-1].copy_(scales[0])
+            graph.replay()
+            assert torch.equal(graph_output.view(torch.uint8).cpu()[:m], want_output[:1].expand_as(want_output))
+            assert torch.equal(graph_scale.view(torch.uint8).cpu()[:m], want_scale[:1].expand_as(want_scale))
+
+            with pytest.raises(RuntimeError, match="weight_scale"):
+                op(x, weights, scales[:-1], xs, groups, group_list_type=group_list_type)
+            with pytest.raises(RuntimeError, match="NZ"):
+                op(x, [*weights[:-1], w[-1].clone()], scales, xs, groups, group_list_type=group_list_type)
 
 
-def test_gmm_swiglu_oai_mx_quant_meta():
+@pytest.mark.parametrize("expert_list", [False, True], ids=["batched", "mxfp8_expert_list"])
+def test_gmm_swiglu_oai_mx_quant_meta(expert_list):
     assert enable_custom_op()
     op = torch.ops._C_ascend.gmm_swiglu_oai_mx_quant
     e, k, n = 2, 128, 256
@@ -121,6 +150,7 @@ def test_gmm_swiglu_oai_mx_quant_meta():
     xs = torch.empty((m, k // 64, 2), dtype=torch.uint8, device="meta")
     groups = torch.empty(e, dtype=torch.int64, device="meta")
 
-    y, scale = op(x, [w], [ws], xs, groups, group_list_type=None)
+    weights, scales = (list(w.unbind()), list(ws.unbind())) if expert_list else ([w], [ws])
+    y, scale = op(x, weights, scales, xs, groups, group_list_type=None)
     assert y.shape == (m, n // 2) and y.dtype == torch.float8_e4m3fn
     assert scale.shape == (m, n // 128, 2) and scale.dtype == torch.float8_e8m0fnu

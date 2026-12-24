@@ -51,7 +51,7 @@ The following table summarizes the code paths supported by EPLB. W8A8 is covered
 | W8A8 / W8A8 Dynamic | Enabled | Uses persistent per-expert weight and scale tensors. |
 | W4A8 | Enabled | Uses persistent per-expert weight, scale, and scale-bias tensors. |
 | W4A4 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
-| W8A8 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
+| W8A8 MXFP | Enabled | On 950PR and 950DT, EPLB keeps each MXFP8 expert weight in NZ format and its scale in ND format. |
 | W4A8 MXFP | Enabled | 950PR&950DT Products; moves per-expert MXFP4 weight lists in NZ layout (scales stay ND). |
 | FP8 (block-wise) | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 | W4A16 | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
@@ -60,6 +60,10 @@ The following table summarizes the code paths supported by EPLB. W8A8 is covered
 "Rejected" means startup fails before serving: the quantization method does not
 declare EPLB support (`supports_eplb = False`). This rejection is independent
 of hardware generation.
+
+On Ascend 950DT, models such as MiniMax-M3.1-Flash with W8A8 MXFP8 weights can use fused grouped matrix multiplication, OpenAI SwiGLU and MX quantization with `--enable-eplb`.
+The fusion runs automatically for eligible layers when the input averages at least 513 rows per local expert. Smaller inputs keep the two-step path.
+If you build from source, rebuild the PyTorch extension and the CANN custom operators together so both accept per-expert weights.
 
 #### When enabling EPLB prevents startup
 
