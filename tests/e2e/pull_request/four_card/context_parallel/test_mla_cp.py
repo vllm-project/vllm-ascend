@@ -152,36 +152,39 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
 @patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_mla_dcp(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify MLA DCP with Q replication and prefix reuse on one engine."""
+    """Compare graph-mode MLA DCP with Q replication off and on, including prefix reuse."""
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
-    with VllmRunner(
-        MLA_MODEL,
-        dtype="bfloat16",
-        tensor_parallel_size=2,
-        prefill_context_parallel_size=1,
-        decode_context_parallel_size=DCP_ONLY_SIZE,
-        dcp_q_replicate=True,
-        worker_extension_cls=f"{__name__}.MLACPProbe",
-        max_model_len=2048,
-        max_num_seqs=4,
-        max_num_batched_tokens=128,
-        block_size=MLA_BLOCK_SIZE,
-        disable_log_stats=False,
-        enable_chunked_prefill=True,
-        enable_prefix_caching=True,
-        cp_kv_cache_interleave_size=1,
-        additional_config={"enable_mlapo": False},
-        seed=0,
-        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
-    ) as runner:
-        runner.model.collective_rpc("check_q_replicate", kwargs={"enabled": True})
-        check_cp_prefix_cache(
-            runner,
-            prompts=MLA_PROMPTS,
-            max_tokens=16,
-            expected=(MLA_GOLDENS,),
-            virtual_block_size=MLA_BLOCK_SIZE * DCP_ONLY_SIZE,
-        )
+    # Check OFF against the golden, then use its verified batch as the reference for ON.
+    reference = tuple(MLA_GOLDENS)
+    for enabled in (False, True):
+        with VllmRunner(
+            MLA_MODEL,
+            dtype="bfloat16",
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=DCP_ONLY_SIZE,
+            dcp_q_replicate=enabled,
+            worker_extension_cls=f"{__name__}.MLACPProbe",
+            max_model_len=2048,
+            max_num_seqs=4,
+            max_num_batched_tokens=128,
+            block_size=MLA_BLOCK_SIZE,
+            disable_log_stats=False,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=True,
+            cp_kv_cache_interleave_size=1,
+            additional_config={"enable_mlapo": False},
+            seed=0,
+            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
+        ) as runner:
+            runner.model.collective_rpc("check_q_replicate", kwargs={"enabled": enabled})
+            reference = check_cp_prefix_cache(
+                runner,
+                prompts=MLA_PROMPTS,
+                max_tokens=16,
+                expected=(reference,),
+                virtual_block_size=MLA_BLOCK_SIZE * DCP_ONLY_SIZE,
+            )
 
 
 @pytest.mark.e2e_model("deepseek-ai/DeepSeek-V2-Lite")
