@@ -203,19 +203,6 @@ def test_main_allocator_attention_layout(
         **extra_args,
     )
     num_blocks = 3
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=2 * num_blocks * spec.page_size_bytes,
-                layers=[layer_name, second_layer_name],
-                layer_stride=num_blocks * spec.page_size_bytes,
-                block_stride=spec.page_size_bytes,
-                offset=0,
-            )
-        ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name, second_layer_name], kv_cache_spec=spec)],
-    )
     impl_cls = {
         "c8": AscendC8AttentionBackendImpl,
     }.get(cache_kind, AscendAttentionBackendImpl)
@@ -252,6 +239,25 @@ def test_main_allocator_attention_layout(
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args, **_kwargs: False)
     _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled)
 
+    if type(spec) is FullAttentionSpec:
+        for owner in (layer, second_layer):
+            owner.is_draft_layer = False
+            owner.get_kv_cache_config = _mock_full_cache(spec)["get_kv_cache_config"]
+        spec = attn_utils.get_kv_cache_layer_configs(vllm_config)[layer_name].spec
+        assert spec.contiguous_cache_components == (pa_enabled and cache_kind != "c8")
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=2 * num_blocks * spec.page_size_bytes,
+                layers=[layer_name, second_layer_name],
+                layer_stride=num_blocks * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+                offset=0,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name, second_layer_name], kv_cache_spec=spec)],
+    )
     kv_caches = allocate_cache(
         kv_cache_config,
         device=torch.device("cpu"),
@@ -294,7 +300,13 @@ def test_main_allocator_attention_layout(
     else:
         assert key_cache.is_contiguous()
         assert value_cache.is_contiguous()
-        assert key_cache.untyped_storage().data_ptr() != value_cache.untyped_storage().data_ptr()
+        if not kv_transfer and cache_kind in ("full", "sliding_window"):
+            assert key_cache.untyped_storage().data_ptr() == value_cache.untyped_storage().data_ptr()
+            assert value_cache.data_ptr() == key_cache.data_ptr() + key_cache.nbytes
+            assert second_key.data_ptr() == value_cache.data_ptr() + value_cache.nbytes
+            assert second_value.data_ptr() == second_key.data_ptr() + second_key.nbytes
+        else:
+            assert key_cache.untyped_storage().data_ptr() != value_cache.untyped_storage().data_ptr()
     if cache_kind == "mixed":
         assert second_key.is_contiguous()
         assert second_value.is_contiguous()
@@ -3543,6 +3555,8 @@ def test_qfa_int8_preserves_dense_draft_cache(monkeypatch, model_type, layout, d
         for name, spec in (("target", target), ("draft", draft))
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    # The packed target and dense draft can share Core storage on all three models.
+    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_: True)
     with set_current_vllm_config(config):
         planned = attn_utils.get_kv_cache_layer_configs(config)
         assert isinstance(planned["target"].spec, AscendQFAInt8CacheSpec)
@@ -3560,8 +3574,8 @@ def test_qfa_int8_preserves_dense_draft_cache(monkeypatch, model_type, layout, d
     draft_k, draft_v = caches["draft"]
     assert draft_k.dtype == draft_v.dtype == draft_dtype
     assert draft_k.numel() == draft_v.numel() == 2 * draft.block_size * draft.num_kv_heads * draft.head_size
-    pool = key.untyped_storage().data_ptr()
-    assert all(t.untyped_storage().data_ptr() == pool for t in (descale, value, draft_k, draft_v))
+    assert draft_k.untyped_storage().data_ptr() == draft_v.untyped_storage().data_ptr()
+    assert draft_k.untyped_storage().data_ptr() == key.untyped_storage().data_ptr()
     assert draft_k.storage_offset() > 0
     draft_k.fill_(1)
     draft_v.fill_(2)

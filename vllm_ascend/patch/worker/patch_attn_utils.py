@@ -93,6 +93,9 @@ DeepseekV32IndexerCache.get_attn_backend = _get_ascend_sfa_indexer_backend
 vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes = prepare_ascend_kernel_block_sizes
 
 
+_core_bind_kv_caches = core_attn.bind_kv_caches
+
+
 def bind_kv_caches(
     kv_caches: dict[str, Any],
     forward_context: dict[str, Any],
@@ -101,7 +104,6 @@ def bind_kv_caches(
     attn_groups: Iterable[v1_worker_utils.AttentionGroup] = (),
 ) -> dict[str, Any]:
     """Expose the same component views to Ascend layers and KV connectors."""
-    shared = core_attn.get_shared_kv_cache_layers(vllm_config)
     hisparse = vllm_config.attention_config.hisparse_config is not None
     if not hisparse:
         layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
@@ -111,20 +113,24 @@ def bind_kv_caches(
         for group, kernel_size in _runtime_cache_groups(attn_groups, sizes):
             specs = kv_cache_config.kv_cache_groups[group.kv_cache_group_id].kv_cache_specs
             for name in group.layer_names:
-                if name not in shared:
-                    kv_caches[name] = _ascend_cache_view(
-                        kv_caches[name], specs[name], group.backend, layout, kv_cache_config.num_blocks, kernel_size
-                    )
-    for name, target in shared.items():
-        kv_caches[name] = kv_caches[target]
-    views = {name: cache for name, cache in kv_caches.items() if name in forward_context}
-    if hisparse:
-        # The HiSparse backend has already prepared Indexer tuples.
-        views = v1_worker_utils.map_kv_caches_to_kernel_blocks(views, attn_groups)
-    bind_kv_cache_to_layers(views, forward_context)
-    return kv_caches
+                if name not in kv_caches:
+                    continue
+                kv_caches[name] = _ascend_cache_view(
+                    kv_caches[name],
+                    specs[name],
+                    group.backend,
+                    layout,
+                    kv_cache_config.num_blocks,
+                    kernel_size,
+                    single_group=len(kv_cache_config.kv_cache_groups) == 1,
+                )
+        # The component views already use kernel blocks. HiSparse still
+        # supplies manager views and needs Core's normal group mapping.
+        attn_groups = ()
+    return _core_bind_kv_caches(kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups)
 
 
+core_attn.bind_kv_cache_to_layers = bind_kv_cache_to_layers
 core_attn.bind_kv_caches = bind_kv_caches
 vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs = get_kv_cache_layer_configs
 

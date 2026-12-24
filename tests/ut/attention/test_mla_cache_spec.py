@@ -154,7 +154,7 @@ def _get_owner_spec(monkeypatch, layer, *, model_type="glm_moe_dsa", is_draft=Fa
     )
     _mock_parent_cache_spec(monkeypatch, source)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, hf_text_config=SimpleNamespace(model_type=model_type)),
     )
     return layer.get_kv_cache_spec(config)
 
@@ -186,6 +186,7 @@ def test_sfa_spec_uses_owner_decisions_and_backend_packing(monkeypatch, format_n
 def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.fa_quant_layer = quantized
+    impl.use_flashmla = False
     impl.head_size = 576
     impl.dtype = torch.int8
     layer = _make_owner(impl, AscendMLABackend)
@@ -195,6 +196,39 @@ def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
     assert spec.page_size_bytes == 128 * (640 if quantized else 1152)
     if quantized:
         assert spec.cache_dtype_str is None
+    assert spec.has_dense_component_planes
+    assert spec.component_bytes == (512 if quantized else 1024, 128)
+    assert spec.rope_dtype == (torch.bfloat16 if quantized else None)
+
+
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_mla_mixed_dtype_split_preserves_page_and_plane_offsets(contiguous):
+    spec = AscendMLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=640,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        dtype=torch.int8,
+        rope_dtype=torch.bfloat16,
+        mla_cache_layout="component_major",
+        contiguous_cache_components=contiguous,
+    )
+    backing = torch.full((16 + 2 * spec.page_size_bytes + 16,), -1, dtype=torch.int8)
+    raw = backing[16:-16]
+    latent, rope = spec.split(raw, 128)
+    assert latent.shape == (4, 128, 1, 512) and latent.dtype == torch.int8
+    assert rope.shape == (4, 128, 1, 64) and rope.dtype == torch.bfloat16
+    assert latent.data_ptr() == raw.data_ptr()
+    assert rope.data_ptr() - raw.data_ptr() == (4 if contiguous else 1) * 128 * 512
+    assert latent.stride(0) == 128 * (512 if contiguous else 640)
+    assert rope.stride(0) * rope.element_size() == 128 * (128 if contiguous else 640)
+    latent.fill_(1)
+    rope.zero_()
+    assert torch.all(backing[:16] == -1) and torch.all(backing[-16:] == -1)
+    assert torch.count_nonzero(raw) == latent.numel()
+    separate = spec.split((torch.empty_like(latent), torch.empty(rope.nbytes, dtype=torch.int8)), 128)
+    assert [(x.shape, x.dtype) for x in separate] == [(latent.shape, latent.dtype), (rope.shape, rope.dtype)]
 
 
 @pytest.mark.parametrize(
