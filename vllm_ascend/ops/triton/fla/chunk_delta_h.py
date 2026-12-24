@@ -137,18 +137,18 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         p_k = tl.make_block_ptr(k_base, (K, T), (1, stride_k), (0, i_t * BT), (128, BT), (0, 1))
         b_k = tl.load(p_k, boundary_check=(0, 1))
 
-        v_new_base = v_new + bos.to(tl.int64) * H * V + i_h * V
+        if USE_G:
+            last_idx = min((i_t + 1) * BT, T) - 1
+            g_base = (bos.to(tl.int64) + i_h.to(tl.int64) * T_max) if IS_VARLEN else (i_nh.to(tl.int64) * T_max)
+            b_g_last = tl.load(g + g_base + last_idx)
 
-        last_idx = min((i_t + 1) * BT, T) - 1
-        b_g_last = tl.load(g + bos + i_h * T_max + last_idx)
+            offs_t = i_t * BT + tl.arange(0, BT)
+            mask_t = offs_t < T
+            g_ptr = g + g_base
+            b_g = tl.load(g_ptr + offs_t, mask=mask_t, other=0.0)
 
-        offs_t = i_t * BT + tl.arange(0, BT)
-        mask_t = offs_t < T
-        g_ptr = g + bos + i_h * T_max
-        b_g = tl.load(g_ptr + offs_t, mask=mask_t, other=0.0)
-
-        b_g = safe_exp(b_g_last - b_g)
-        b_g_last = tl.exp(b_g_last)
+            b_g = safe_exp(b_g_last - b_g)
+            b_g_last = tl.exp(b_g_last)
 
         offs_t_v = (i_t * BT + tl.arange(0, BT)).to(tl.int64)[:, None]
         mask_v1 = (offs_t_v < T) & (offs_v1 < V)
@@ -160,6 +160,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_v_new1 -= tl.dot(b_w, b_h1_bv1.to(b_w.dtype))
 
         if SAVE_NEW_VALUE:
+            v_new_base = v_new + bos.to(tl.int64) * H * V + i_h * V
             p_v_new1 = tl.make_block_ptr(v_new_base, (T, V), (stride_v, 1), (i_t * BT, v_start1), (BT, 64), (1, 0))
             tl.store(p_v_new1, b_v_new1.to(p_v_new1.dtype.element_ty), boundary_check=(0, 1))
 
@@ -177,6 +178,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_v_new2 -= tl.dot(b_w, b_h1_bv2.to(b_w.dtype))
 
         if SAVE_NEW_VALUE:
+            v_new_base = v_new + bos.to(tl.int64) * H * V + i_h * V
             p_v_new2 = tl.make_block_ptr(v_new_base, (T, V), (stride_v, 1), (i_t * BT, v_start2), (BT, 64), (1, 0))
             tl.store(p_v_new2, b_v_new2.to(p_v_new2.dtype.element_ty), boundary_check=(0, 1))
 
