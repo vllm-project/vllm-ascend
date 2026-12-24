@@ -8,8 +8,10 @@ from inspect import signature
 from typing import Any, cast
 
 import torch
+import torch.distributed
 import torch_npu
 from vllm.distributed import get_tp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import mxfp4_index_score
@@ -29,6 +31,9 @@ _GBSA_Q_FP8_KV_FP4 = 8
 _GBSA_SOFTMAX_PRECISION = 0
 _GBSA_FP8_SOFTMAX_PRECISION = 1
 _MSA_SCORE_BLOCK_ALIGNMENT = 16
+# At TP4 a 96 KiB pack saves 288 KiB of receive storage per rank. Below
+# this crossover, AllGather is competitive on the small decode graphs.
+_MIN_INDEX_EXCHANGE_SAVINGS = 288 * 1024
 _FP8_E4M3_MAX = 448.0
 
 # CANN restricts ``topk`` to this range.
@@ -750,7 +755,7 @@ def minimax_m3_index_decode_sharded(
         page_limits=local_page_limits,
         init_blocks=init_blocks,
     )
-    gathered = group.all_gather(packed, dim=0)
+    gathered, local_only = _exchange_index_pages(packed, tokens, group)
     return merge_index_pages(
         gathered,
         seq_lens,
@@ -760,7 +765,22 @@ def minimax_m3_index_decode_sharded(
         group.world_size,
         init_blocks,
         local_blocks,
+        local_only=local_only,
     )
+
+
+def _exchange_index_pages(packed: torch.Tensor, tokens: int, group: GroupCoordinator) -> tuple[torch.Tensor, bool]:
+    # Head-major packs already group rows by destination. Equal splits
+    # preserve source-rank order and the global merge still sees every peer.
+    if (
+        packed.nbytes * (group.world_size - 1) >= _MIN_INDEX_EXCHANGE_SAVINGS
+        and packed.is_contiguous()
+        and packed.shape[0] % (group.world_size * tokens) == 0
+    ):
+        received = torch.empty_like(packed)
+        torch.distributed.all_to_all_single(received, packed, group=group.device_group)
+        return received, True
+    return group.all_gather(packed, dim=0), False
 
 
 @torch.no_grad()

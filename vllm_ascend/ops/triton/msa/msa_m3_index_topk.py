@@ -484,19 +484,23 @@ def merge_index_pages(
     world_size: int,
     init_blocks: int,
     local_blocks: int,
+    *,
+    local_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge MiniMax M3 TopK16 candidates for the heads owned by this TP2/TP4 rank.
 
     Both inputs are read-only, contiguous INT32 tensors. The gathered pairs
     [world_size * heads * tokens, 16, 2] store global page IDs and FP32 score
-    bits in peer, head, token order. seq_lens [batch] holds final sequence
+    bits in peer, head, token order. With local_only, heads already exclude
+    the slices for other peers. seq_lens [batch] holds final sequence
     lengths, with tokens = batch * query_len > 0.
 
     Return new INT32 tensors of ascending page IDs [local_heads, tokens, 16]
     padded with -1 and valid counts [local_heads, tokens].
     """
     heads = gathered.shape[0] // (world_size * tokens)
-    local_heads = heads // world_size
+    local_heads = heads if local_only else heads // world_size
+    first_head = 0 if local_only else rank * local_heads
     topk = gathered.shape[1]
     indices = gathered.new_empty((local_heads, tokens, topk))
     counts = gathered.new_empty((local_heads, tokens))
@@ -506,7 +510,7 @@ def merge_index_pages(
         indices,
         counts,
         tokens,
-        rank * local_heads,
+        first_head,
         query_len,
         NUM_HEADS=heads,
         TOPK=topk,
