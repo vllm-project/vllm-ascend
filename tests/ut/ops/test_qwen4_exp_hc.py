@@ -248,7 +248,12 @@ def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided,
 @pytest.mark.parametrize(
     "rows,hidden,channels,case,expected",
     [
-        (4094, 2048, 4, "default", "pair"),
+        (1024, 2048, 4, "default", "pair"),
+        (2046, 2048, 4, "default", "pair"),
+        (2048, 2048, 4, "default", "dense"),
+        (2049, 2048, 4, "default", "pair"),
+        (2050, 2048, 4, "no_injection", "dense"),
+        (4094, 2048, 4, "default", "dense"),
         (4096, 2048, 4, "default", "dense"),
         (4097, 2048, 4, "default", "pair"),
         (4098, 2048, 4, "no_injection", "dense"),

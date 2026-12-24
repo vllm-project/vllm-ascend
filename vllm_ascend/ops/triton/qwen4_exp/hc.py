@@ -627,7 +627,7 @@ def _hc_combine_final_rowpair_kernel(
                 )
 
 
-_HC_COMBINE_DENSE_MIN_ROWS = 4096
+_HC_COMBINE_DENSE_MIN_ROWS = 2048
 
 
 def _hc_combine_final_rowpair(
