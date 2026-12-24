@@ -1221,7 +1221,14 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         ock.mmc.local_service.max.dram.size = 2048GB
         ```
 
-        Use `device_urma` for 950DT products Device UB. For UBOE, replace it with `device_uboe`. Both roles must connect to the same MetaService and ConfigStore. `world_size` is the maximum number of LocalServices supported by the pool; it is not the number of NPUs used by this example.
+        Use `device_urma` for Device UB. For UBoE, check the
+        [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5)
+        for your server model. On supported UBoE systems, use `device_uboe` with
+        MemFabric 1.3.x starting at 1.3.1. With MemFabric 1.5.0 or later, keep
+        `device_urma` and run `export MF_DEVICE_URMA_ENABLE_UBOE=1` before
+        starting vLLM on both Prefill and Decode nodes.
+
+        Both roles must connect to the same MetaService and ConfigStore. `world_size` is the maximum number of LocalServices supported by the pool; it is not the number of NPUs used by this example.
 
         This example uses the embedded LocalService mode. Each vLLM process initializes a LocalService by loading `mmc-local.conf` from `MMC_LOCAL_CONFIG_PATH`. Therefore, `ock.mmc.local_service.dram.size` must be greater than `0GB`. Do not start a separate standalone LocalService when using this configuration.
 
