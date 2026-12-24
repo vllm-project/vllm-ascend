@@ -54,6 +54,17 @@ test_cases:
       - --safetensors-load-strategy
       - prefetch
     benchmarks:
+      acc_math500:
+        case_type: accuracy
+        dataset_path: vllm-ascend/math
+        request_conf: vllm_api_stream_chat
+        dataset_conf: math500_gen_0_shot_cot_chat_prompt
+        max_out_len: 20480
+        batch_size: 1024
+        baseline: 93.4
+        threshold: 1
+        temperature: 0
+        seed: 1234
       perf_gsm8k_2k:
         case_type: performance
         dataset_path: vllm-ascend/gsm8k
