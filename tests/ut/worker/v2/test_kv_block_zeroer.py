@@ -12,7 +12,7 @@ import torch
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2 import utils as v2_utils
-from vllm_ascend.worker.v2.attn_utils import _reshape_combined_mla_kv_cache
+from vllm_ascend.worker.v2.attn_utils import _reshape_combined_kv_cache
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def test_empty_rope_component_does_not_create_zeroer(zeroer_factory, container, 
     num_blocks, latent_width = 4, 8
     dtype = torch.float32
     page_bytes = latent_width * torch.empty((), dtype=dtype).element_size()
-    full, empty = _reshape_combined_mla_kv_cache(
+    full, empty = _reshape_combined_kv_cache(
         torch.zeros(num_blocks * page_bytes, dtype=torch.uint8),
         (num_blocks, 1, 1, latent_width),
         (num_blocks, 1, 1, 0),
