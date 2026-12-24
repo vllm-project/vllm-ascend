@@ -43,7 +43,7 @@ class CPTopologyProbe:
     """Read live parallel groups and attention implementations on each worker."""
 
     model_runner: Any
-    _dcp_impl_attr = "dcp_group"
+    _dcp_impl_attr: str | None = "dcp_group"
 
     def get_attention_impls(self, *, required_attr: str | None = None) -> list[Any]:
         layers = self.model_runner.vllm_config.compilation_config.static_forward_context.values()
@@ -58,13 +58,10 @@ class CPTopologyProbe:
         from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 
         dcp_ranks = get_dcp_group().ranks
-        if len(dcp_ranks) > 1:
+        if len(dcp_ranks) > 1 and self._dcp_impl_attr is not None:
             # A backend can identify its DCP layers even if one failed to bind its group.
-            impls = [
-                impl
-                for impl in self.get_attention_impls()
-                if hasattr(impl, "dcp_group") or hasattr(impl, self._dcp_impl_attr)
-            ]
+            attr = self._dcp_impl_attr
+            impls = [impl for impl in self.get_attention_impls() if hasattr(impl, "dcp_group") or hasattr(impl, attr)]
             assert impls, "No DCP attention implementation registered in static_forward_context"
             for impl in impls:
                 group = getattr(impl, "dcp_group", None)
@@ -322,8 +319,16 @@ class _CPWorkload:
             "can reveal a planet passing in front of the star.",
             len(self.long),
         )
-        assert self.long[:virtual_block_size] != self.unrelated[:virtual_block_size]
-        self.short, self.medium = self.long[:23], self.unrelated[:64]
+        self.short = self._prompt(
+            "Early morning trains cross the stone bridge while fishing boats leave the harbor.",
+            23,
+        )
+        self.medium = self._prompt(
+            "Inside the workshop, potters shape wet clay on spinning wheels before stacking bowls near the kiln.",
+            64,
+        )
+        prefix_len = min(virtual_block_size, len(self.short))
+        assert len({tuple(p[:prefix_len]) for p in (self.long, self.unrelated, self.short, self.medium)}) == 4
 
     def _prompt(self, passage: str, length: int) -> list[int]:
         ids = self.model.get_tokenizer().encode(passage + "\n\n", add_special_tokens=False)
@@ -386,7 +391,7 @@ class _CPWorkload:
         aligned = len(self.long) // block * block
         assert 0 < aligned <= len(self.long) - 2, f"Need a cached prefix and two tail tokens for {block=}"
         changed = self.long[:aligned] + self.unrelated[aligned:]
-        changed_reference = self._generate(changed, salt="single")
+        changed_reference = self._generate(changed, salt="changed-cold")
         # Each reference shares the same complete prefix and needs its own cold cache.
         tails = [self.long[: aligned + n] for n in (1, 2)]
         cold_tails = [self._generate(p, salt=f"cold-{len(p)}") for p in tails]
