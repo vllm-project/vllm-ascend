@@ -646,12 +646,11 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_FP8_WEIGHT_FORMATS,
-            # Explicit whitelist of baseline plus Qwen3.5 (GDN) and GLM-5.3
-            # (delivered SwiGLU, SFA/QSFA, BF16 lightning indexer) capabilities
-            # (hardware E2E validation tracked in #27924). Other model-specific
-            # or unverified capabilities (graph fusion, LoRA, TileLang,
-            # MegaMoE, Engram, Kimi/MiniMax/Qwen4Exp, etc.) remain omitted
-            # until validated in follow-up PRs.
+            # Explicit minimal whitelist of capabilities verified on Ascend 960
+            # (DT) or required by its baseline runtime paths. Model-specific and
+            # unverified capabilities (graph fusion, LoRA, TileLang, MegaMoE,
+            # Engram, Kimi/MiniMax/Qwen4Exp, etc.) are intentionally omitted
+            # until validated in their respective follow-up PRs.
             capabilities=frozenset(
                 {
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
@@ -660,18 +659,12 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DSV4_COMPRESSED_CACHE,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
-                    HardwareCapability.FLA_GDN_PREFILL,
-                    HardwareCapability.FLA_GDN_RECURRENT_FUSION,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.INDEXER_QUANT_CACHE,
-                    HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED,
-                    HardwareCapability.LIGHTNING_INDEXER_DELIVERED,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
-                    HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED,
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,
-                    HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED,
                 }
             ),
         ),

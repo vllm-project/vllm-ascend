@@ -697,8 +697,16 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
 
 
+def _profile_with_capabilities(*caps):
+    from dataclasses import replace
+
+    base = get_hardware_profile(AscendDeviceType.A5)
+    return replace(base, capabilities=base.capabilities | frozenset(caps))
+
+
 def test_delivered_sparse_flash_attention_op_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_ascend.device import device_op
+    from vllm_ascend.device.hardware_profile import HardwareCapability
 
     delivered_sfa = mock.MagicMock()
     delivered_qsfa = mock.MagicMock(return_value="delivered_qsfa_out")
@@ -722,7 +730,11 @@ def test_delivered_sparse_flash_attention_op_dispatch(monkeypatch: pytest.Monkey
     )
     monkeypatch.setattr(torch_npu, "npu_kv_quant_sparse_flash_attention", pta_qsfa, raising=False)
 
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    delivered_profile = _profile_with_capabilities(
+        HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED,
+        HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED,
+    )
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: delivered_profile)
     assert device_op.get_sparse_flash_attention_op() is delivered_sfa
     assert device_op.get_kv_quant_sparse_flash_attention_op() is delivered_qsfa
 
@@ -752,13 +764,15 @@ def test_delivered_sparse_flash_attention_op_dispatch(monkeypatch: pytest.Monkey
 @pytest.mark.parametrize("prepared_in_builder", [False, True])
 def test_delivered_bf16_lightning_indexer_dispatch(monkeypatch: pytest.MonkeyPatch, prepared_in_builder: bool) -> None:
     from vllm_ascend.device import device_op
+    from vllm_ascend.device.hardware_profile import HardwareCapability
 
     metadata_tensor = torch.zeros(1024, dtype=torch.int32)
     expected_indices = torch.zeros((2, 1, 16), dtype=torch.int32)
     li_meta_op = mock.MagicMock(return_value=metadata_tensor)
     li_op = mock.MagicMock(return_value=(expected_indices, None))
 
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    delivered_profile = _profile_with_capabilities(HardwareCapability.LIGHTNING_INDEXER_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: delivered_profile)
     monkeypatch.setattr(
         device_op,
         "cann_transformer_ops",
@@ -819,6 +833,7 @@ def test_delivered_swiglu_group_quant_device_operator_dispatch(monkeypatch: pyte
     from types import ModuleType
 
     from vllm_ascend.device import device_op
+    from vllm_ascend.device.hardware_profile import HardwareCapability
 
     delivered_op = mock.MagicMock(return_value=("q", "s", None))
     custom_op = mock.MagicMock(return_value=("cq", "cs", None))
@@ -829,7 +844,8 @@ def test_delivered_swiglu_group_quant_device_operator_dispatch(monkeypatch: pyte
     monkeypatch.setitem(sys.modules, "cann_ops_nn", fake_mod)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_swiglu_group_quant", custom_op, raising=False)
 
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
+    delivered_profile = _profile_with_capabilities(HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: delivered_profile)
     assert BaseDeviceAdaptor.has_swiglu_group_quant() is True
     assert BaseDeviceAdaptor.swiglu_group_quant(x, clamp_value=0.0) == ("q", "s", None)
     delivered_op.assert_called_once_with(

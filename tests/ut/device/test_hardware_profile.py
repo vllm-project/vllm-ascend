@@ -176,18 +176,12 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.DSV4_COMPRESSED_CACHE,
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
             HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
-            HardwareCapability.FLA_GDN_PREFILL,
-            HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.FP8_ATTENTION,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.INDEXER_QUANT_CACHE,
-            HardwareCapability.KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED,
-            HardwareCapability.LIGHTNING_INDEXER_DELIVERED,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
-            HardwareCapability.SPARSE_FLASH_ATTENTION_DELIVERED,
             HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,
-            HardwareCapability.SWIGLU_GROUP_QUANT_DELIVERED,
         }
     ),
 }
