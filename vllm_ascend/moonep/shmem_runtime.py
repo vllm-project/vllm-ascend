@@ -22,13 +22,18 @@ from .buffer_c import (
 
 def default_shmem_ip_port(master_addr: str, master_port: int) -> str:
     """Use the port after the torchrun rendezvous port for the separate SHMEM config store."""
-    return f"tcp://{master_addr}:{int(master_port) + 1}"
+    port = int(master_port) + 1
+    if not 1 <= port <= 65535:
+        raise ValueError(f"SHMEM config-store port must be in [1, 65535], got {port}")
+    if ":" in master_addr and not master_addr.startswith("["):
+        return f"tcp6://[{master_addr}]:{port}"
+    return f"tcp://{master_addr}:{port}"
 
 
 def _multi_node_launch() -> bool:
     world = os.environ.get("WORLD_SIZE")
     local = os.environ.get("LOCAL_WORLD_SIZE")
-    if world is None or local is None:
+    if not world or not local:
         return False
     return int(world) > int(local)
 
@@ -47,6 +52,8 @@ class ShmemRuntime:
 
     _initialized = False
     _poisoned = False
+    _rank: int | None = None
+    _world_size: int | None = None
 
     @classmethod
     def _check_init_preconditions(cls, enable_udma: bool, qp_count: int, prefetch_overlap: bool) -> bool:
@@ -80,6 +87,8 @@ class ShmemRuntime:
         Pass ip_port to use a shared config store instead. Construct every
         Buffer before this call so the registry includes all allocations.
         """
+        if uid_bytes is not None and ip_port is not None:
+            raise ValueError("Specify only one of uid_bytes and ip_port")
         if cls._check_init_preconditions(enable_udma, qp_count, prefetch_overlap):
             return
         if enable_udma and not qp_count:
@@ -138,6 +147,8 @@ class ShmemRuntime:
             qp_count=qp_count,
             prefetch_overlap=prefetch_overlap,
         )
+        cls._rank = int(rank)
+        cls._world_size = int(world_size)
         cls._initialized = True
 
     @classmethod
@@ -198,6 +209,8 @@ class ShmemRuntime:
             qp_count=qp_count,
             prefetch_overlap=prefetch_overlap,
         )
+        cls._rank = int(rank)
+        cls._world_size = int(world_size)
         cls._initialized = True
 
     @staticmethod
@@ -247,6 +260,8 @@ class ShmemRuntime:
                 )
             cls._initialized = False
             cls._poisoned = False
+            cls._rank = None
+            cls._world_size = None
             return rc
         return 0
 
@@ -256,10 +271,18 @@ class ShmemRuntime:
 
     @staticmethod
     def rank() -> int:
+        if not ShmemRuntime._initialized:
+            raise RuntimeError("ShmemRuntime is not initialized")
+        if hasattr(ShmemRuntime, "_rank"):
+            return int(ShmemRuntime._rank)
         return int(dist.get_rank())
 
     @staticmethod
     def world_size() -> int:
+        if not ShmemRuntime._initialized:
+            raise RuntimeError("ShmemRuntime is not initialized")
+        if hasattr(ShmemRuntime, "_world_size"):
+            return int(ShmemRuntime._world_size)
         return int(dist.get_world_size())
 
     @staticmethod

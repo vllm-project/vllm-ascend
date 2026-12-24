@@ -29,7 +29,7 @@ def create_sym_tensor_from_ptr(
     """
     import torch_npu
 
-    if not isinstance(ptr, int):
+    if isinstance(ptr, bool) or not isinstance(ptr, int):
         raise TypeError(f"ptr must be an int address, got {type(ptr).__name__}")
     if ptr <= 0:
         raise ValueError(f"ptr must be positive, got {ptr}")
@@ -38,20 +38,35 @@ def create_sym_tensor_from_ptr(
         raise ValueError(f"shape dims must be non-negative, got {shape}")
     if stride is None:
         stride = _contiguous_strides(shape)
+    stride = tuple(int(s) for s in stride)
+    if len(stride) != len(shape):
+        raise ValueError(f"stride rank {len(stride)} does not match shape rank {len(shape)}")
+    if any(s < 0 for s in stride):
+        raise ValueError(f"stride values must be non-negative, got {stride}")
     if storage_offset is None:
         storage_offset = 0
+    storage_offset = int(storage_offset)
+    if storage_offset < 0:
+        raise ValueError(f"storage_offset must be non-negative, got {storage_offset}")
     if nbytes is None:
-        nbytes = math.prod(shape) * dtype.itemsize
+        if any(d == 0 for d in shape):
+            nbytes = 0
+        else:
+            last_element = storage_offset + sum((d - 1) * s for d, s in zip(shape, stride))
+            nbytes = (last_element + 1) * dtype.itemsize
+    nbytes = int(nbytes)
+    if nbytes < 0:
+        raise ValueError(f"nbytes must be non-negative, got {nbytes}")
     if not isinstance(device, torch.device):
         device = torch.device(device)
     metadata = {
         "data_ptr": int(ptr),
         "device": device,
-        "nbytes": int(nbytes),
+        "nbytes": nbytes,
         "dtype": dtype,
         "size": list(shape),
-        "stride": [int(s) for s in stride],
-        "storage_offset": int(storage_offset),
+        "stride": list(stride),
+        "storage_offset": storage_offset,
     }
     if npu_format is not None:
         metadata["npu_format"] = int(npu_format)

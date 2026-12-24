@@ -21,14 +21,7 @@ from ._C import (
     acl_vmm_set_access,
     acl_vmm_unmap,
 )
-from ._common import ACLSHMEM_DATA_OP_MTE, create_sym_tensor_from_ptr
-
-_ELEM_SIZE = {
-    torch.float32: 4,
-    torch.bfloat16: 2,
-    torch.int32: 4,
-    torch.uint8: 1,
-}
+from ._common import ACLSHMEM_DATA_OP_MTE, ACLSHMEM_DATA_OP_UDMA, create_sym_tensor_from_ptr
 
 # Caller-owned descriptor backing is pinned from successful buffer-backed init
 # until successful collective finalize.  A failed finalize keeps this latch set
@@ -42,8 +35,9 @@ def _align_up(value: int, alignment: int) -> int:
 
 
 def _chunk_nbytes(chunk_shape, dtype: torch.dtype) -> int:
-    nbytes = math.prod(chunk_shape) * _ELEM_SIZE[dtype]
-    assert nbytes > 0, "chunk must have at least one element"
+    nbytes = math.prod(chunk_shape) * dtype.itemsize
+    if nbytes <= 0:
+        raise ValueError("chunk must have at least one element")
     return nbytes
 
 
@@ -83,7 +77,16 @@ class VmmAllocation:
             return
         if self._registered and _SHMEM_BACKING_LOCKED:
             raise RuntimeError("cannot release VMM descriptor backing before a successful collective shmem finalize")
-        acl_vmm_free_source(self.source_va, self.mem_handle)
+        try:
+            acl_vmm_free_source(self.source_va, self.mem_handle)
+        except Exception:
+            # The native helper attempts every release step before raising.
+            # Retrying could double-free a partially released handle, so make
+            # this allocation terminal and remove it from future descriptors.
+            self._destroyed = True
+            if self in _VMM_REGISTRY:
+                _VMM_REGISTRY.remove(self)
+            raise
         self._destroyed = True
         if self in _VMM_REGISTRY:
             _VMM_REGISTRY.remove(self)
@@ -102,6 +105,10 @@ def register_symmetric_descriptor(allocation: VmmAllocation) -> None:
             "cannot register a symmetric descriptor after buffer-backed "
             "shmem initialization; it would not belong to the active heap"
         )
+    if allocation._destroyed:
+        raise RuntimeError("cannot register a destroyed VMM allocation")
+    if allocation in _VMM_REGISTRY:
+        raise RuntimeError("VMM allocation is already registered")
     _VMM_REGISTRY.append(allocation)
     allocation._registered = True
 
@@ -117,6 +124,8 @@ def symmetric_descriptors():
 
 def create_vmm_physical(shape, dtype: torch.dtype, device: int) -> torch.Tensor:
     """Register a granularity-aligned VMM allocation and view its requested shape."""
+    if _SHMEM_BACKING_LOCKED:
+        raise RuntimeError("cannot allocate a VMM descriptor after shmem initialization")
     nbytes = _chunk_nbytes(shape, dtype)
     device_id = int(device)
     gran = int(acl_vmm_granularity(device_id))
@@ -205,12 +214,21 @@ class VmmProjection:
     def destroy(self) -> None:
         if self._destroyed:
             return
+        errors = []
         for va, _, _ in self._segments:
-            acl_vmm_unmap(va)
+            try:
+                acl_vmm_unmap(va)
+            except Exception as exc:
+                errors.append(exc)
         if self.base:
-            acl_vmm_release(self.base)
+            try:
+                acl_vmm_release(self.base)
+            except Exception as exc:
+                errors.append(exc)
             self.base = 0
         self._destroyed = True
+        if errors:
+            raise RuntimeError(f"VMM projection cleanup failed for {len(errors)} operation(s)") from errors[0]
 
 
 def create_full_projection_tensor(home, slot, E, B, rank, device):
@@ -220,6 +238,15 @@ def create_full_projection_tensor(home, slot, E, B, rank, device):
     the physical memory and are registered with SHMEM. The projection owns
     only its virtual mappings and cannot be translated by map_to_sym_ptr.
     """
+    if home.ndim != 3 or slot.ndim != 3:
+        raise ValueError("home and slot must be rank-3 tensors")
+    if tuple(home.shape[1:]) != tuple(slot.shape[1:]):
+        raise ValueError("home and slot row shapes must match")
+    if home.dtype != slot.dtype:
+        raise ValueError("home and slot dtypes must match")
+    E, B, rank = int(E), int(B), int(rank)
+    if E <= 0 or B <= 0 or rank < 0:
+        raise ValueError(f"invalid projection dimensions E={E}, B={B}, rank={rank}")
     H, Hp = int(home.shape[1]), int(home.shape[2])
     row = H * Hp * int(home.element_size())
     gran = int(acl_vmm_granularity(int(device)))
@@ -228,13 +255,15 @@ def create_full_projection_tensor(home, slot, E, B, rank, device):
     slot_alloc = getattr(slot, "_vmm_allocation", None)
     if home_alloc is None or slot_alloc is None:
         raise ValueError("home/slot must be VMM chunks (create_vmm_physical)")
+    if getattr(home_alloc, "_destroyed", False) or getattr(slot_alloc, "_destroyed", False):
+        raise RuntimeError("home/slot VMM allocation has already been destroyed")
     home_size = int(home_alloc.size)
     slot_size = int(slot_alloc.size)
     step = math.lcm(gran, row)
     if (epn * row) % gran == 0:
         # Aligned partitions can use their global expert indices directly.
         home_off = int(rank) * epn * row
-        slot_off = _align_up(E * row, gran)
+        slot_off = _align_up(E * row, step)
     else:
         # Place Home at zero and align Slot to both a mapping boundary and
         # an expert row so slot_start names the exact start of the alias.
@@ -248,8 +277,12 @@ def create_full_projection_tensor(home, slot, E, B, rank, device):
             f"lcm(gran,row)/row = {step // row} forces slot_start={slot_start} "
             f"> E={E}; choose H*Hp so that lcm(2MiB, H*Hp*elemsize) <= E*row"
         )
+    if slot_start + int(slot.shape[0]) > E + B:
+        raise ValueError("slot range exceeds the [E + B, H, Hp] projection")
+    if home_off + home_size > slot_off:
+        raise ValueError("home and slot VMM mappings overlap")
     # Account for independent padding on the two physical allocations.
-    total = _align_up(max(home_off + home_size, slot_off + slot_size), gran)
+    total = _align_up(max((E + B) * row, home_off + home_size, slot_off + slot_size), gran)
     base = int(acl_vmm_reserve(total))
     segments = []
     try:
@@ -293,6 +326,11 @@ def shmem_init_with_buffer(
     global _SHMEM_BACKING_LOCKED
     if (uid_bytes is None) == (ip_port is None):
         raise ValueError("Specify exactly one of uid_bytes and ip_port")
+    requested_udma = bool(data_op_engine_type & ACLSHMEM_DATA_OP_UDMA)
+    if enable_udma is None:
+        enable_udma = requested_udma
+    elif bool(enable_udma) != requested_udma:
+        raise ValueError("enable_udma must match the UDMA data-op engine flag")
     init = acl_shmem_init_with_buffers if ip_port is None else acl_shmem_init_with_buffers_ip_port
     if device_id is None:
         device_id = int(torch.npu.current_device())

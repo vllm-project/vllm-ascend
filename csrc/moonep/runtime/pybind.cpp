@@ -13,7 +13,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     using py::arg;
 
     m.def("acl_shmem_finalize", &ascend_moonep::acl_shmem_finalize,
-          "Finalize ACLSHMEM");
+          py::call_guard<py::gil_scoped_release>(), "Finalize ACLSHMEM");
 
     // Rank 0 generates a UID for the buffer-backed bootstrap.
     // A UID is arbitrary binary data. Converting std::string to str would decode it as UTF-8.
@@ -22,6 +22,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Generate a UID on rank 0 (raw bytes for dist broadcast)");
 
     m.def("acl_shmem_barrier_all", &ascend_moonep::acl_shmem_barrier_all,
+          py::call_guard<py::gil_scoped_release>(),
           "Global shmem barrier (waits for all ranks + pending RMA)");
 
     m.def("acl_vmm_granularity", &ascend_moonep::acl_vmm_granularity,
@@ -55,6 +56,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Translate a registered local VA to its local symmetric address (0 if unregistered)");
     m.def("acl_shmem_init_with_buffers",
           &ascend_moonep::acl_shmem_init_with_buffers,
+          py::call_guard<py::gil_scoped_release>(),
           arg("my_pe"), arg("n_pes"), arg("tail_bytes"),
           arg("data_op_engine_type"), arg("uid_bytes"), arg("descriptors"),
           arg("device_id") = -1,
@@ -64,6 +66,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "(UID bootstrap)");
     m.def("acl_shmem_init_with_buffers_ip_port",
           &ascend_moonep::acl_shmem_init_with_buffers_ip_port,
+          py::call_guard<py::gil_scoped_release>(),
           arg("my_pe"), arg("n_pes"), arg("tail_bytes"),
           arg("data_op_engine_type"), arg("ip_port"), arg("descriptors"),
           arg("device_id") = -1,

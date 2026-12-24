@@ -1,6 +1,7 @@
 #include "acl_shared_buffer.h"
 
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -26,6 +27,7 @@ InitPath g_init_path = InitPath::NONE;
 int g_finalize_failure_rc = 0;
 // Published only after successful collective init; immutable until finalize.
 UdmaQpLayout g_udma_qp_layout;
+std::mutex g_state_mutex;
 
 static_assert(sizeof(aclshmemx_buffer_optional_attr_t) == 64,
               "unexpected aclshmemx_buffer_optional_attr_t ABI size");
@@ -86,9 +88,15 @@ void ensure_acl_ready(int device_id) {
 }
 
 int acl_shmem_finalize() {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    TORCH_CHECK(g_finalize_failure_rc == 0,
+                "shmem process is poisoned by a prior aclshmem_finalize failure (rc=",
+                g_finalize_failure_rc, ")");
     if (aclshmemx_init_status() != ACLSHMEM_STATUS_IS_INITIALIZED) {
-        return g_finalize_failure_rc;
+        return 0;
     }
+    TORCH_CHECK(g_init_path != InitPath::NONE,
+                "refusing to finalize SHMEM initialized outside MoonEP");
     const int rc = aclshmem_finalize();
     if (rc == 0) {
         g_init_path = InitPath::NONE;
@@ -147,6 +155,7 @@ int64_t acl_vmm_malloc_physical(int64_t size, int64_t device_id) {
 }
 
 void acl_vmm_free_physical(int64_t handle) {
+    TORCH_CHECK(handle > 0, "vmm physical handle must be positive, got ", handle);
     const aclError rc =
         aclrtFreePhysical(reinterpret_cast<aclrtDrvMemHandle>(handle));
     TORCH_CHECK(rc == ACL_SUCCESS,
@@ -164,6 +173,7 @@ int64_t acl_vmm_reserve(int64_t size) {
 }
 
 void acl_vmm_release(int64_t va) {
+    TORCH_CHECK(va > 0, "vmm virtual address must be positive, got ", va);
     const aclError rc =
         aclrtReleaseMemAddress(reinterpret_cast<void*>(va));
     TORCH_CHECK(rc == ACL_SUCCESS,
@@ -171,6 +181,9 @@ void acl_vmm_release(int64_t va) {
 }
 
 void acl_vmm_map(int64_t va, int64_t size, int64_t handle, int64_t offset) {
+    TORCH_CHECK(va > 0 && size > 0 && handle > 0 && offset >= 0,
+                "invalid vmm map args: va=", va, " size=", size,
+                " handle=", handle, " offset=", offset);
     const aclError rc = aclrtMapMem(
         reinterpret_cast<void*>(va), static_cast<size_t>(size),
         static_cast<size_t>(offset),
@@ -181,6 +194,7 @@ void acl_vmm_map(int64_t va, int64_t size, int64_t handle, int64_t offset) {
 }
 
 void acl_vmm_unmap(int64_t va) {
+    TORCH_CHECK(va > 0, "vmm virtual address must be positive, got ", va);
     const aclError rc = aclrtUnmapMem(reinterpret_cast<void*>(va));
     TORCH_CHECK(rc == ACL_SUCCESS,
                 "aclrtUnmapMem(va=", va, ") failed with ", rc);
@@ -299,6 +313,7 @@ static int init_with_buffers_impl(
     uint32_t qp_count,
     bool prefetch_overlap) {
     const auto layout = MakeUdmaQpLayout(enable_udma, qp_count, prefetch_overlap);
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     if (!acquire_init_path(path)) {
         TORCH_CHECK(SameUdmaQpLayout(layout, g_udma_qp_layout),
                     "SHMEM already initialized with a different UDMA QP layout; restart required");
@@ -306,6 +321,13 @@ static int init_with_buffers_impl(
     }
     TORCH_CHECK(n_pes > 0 && my_pe >= 0 && my_pe < n_pes,
                 "invalid shmem init args: my_pe=", my_pe, " n_pes=", n_pes);
+    TORCH_CHECK(tail_bytes >= 0,
+                "tail_bytes must be non-negative, got ", tail_bytes);
+    TORCH_CHECK(enable_udma ==
+                    ((data_op_engine_type & ACLSHMEM_DATA_OP_UDMA) != 0),
+                "enable_udma must match the UDMA data-op engine flag");
+    TORCH_CHECK(!prefetch_overlap || enable_udma,
+                "prefetch_overlap requires enable_udma=True");
     TORCH_CHECK(!descriptors.empty(),
                 "buffer-backed shmem init requires at least one descriptor");
     if (bootstrap_flags == ACLSHMEMX_INIT_WITH_DEFAULT) {
@@ -342,18 +364,6 @@ static int init_with_buffers_impl(
     }
     attr.option_attr.data_op_engine_type =
         static_cast<data_op_engine_type_t>(data_op_engine_type);
-
-    // UDMA: set QP count before init and ensure comm_args is non-null.
-    if (enable_udma && layout.qp_count > 0) {
-        int qp_rc = aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, layout.qp_count);
-        TORCH_CHECK(qp_rc == 0,
-                    "aclshmemx_set_qp_num failed with ", qp_rc,
-                    " (qp_count=", layout.qp_count, ")");
-        // UDMA requires comm_args to be a valid pointer (even for DEFAULT bootstrap).
-        if (attr.comm_args == nullptr) {
-            attr.comm_args = &default_uid;
-        }
-    }
 
     std::vector<aclshmemx_buffer_optional_attr_t> optional_attrs(descriptors.size());
     std::vector<aclshmemx_buffer_desc_t> native_buffers(descriptors.size());
@@ -393,12 +403,33 @@ static int init_with_buffers_impl(
         }
     }
 
-    const int init_rc = aclshmemx_init_attr_with_buffers(
-        bootstrap_flags, &attr, native_buffers.data(), native_buffers.size());
-    TORCH_CHECK(init_rc == 0,
-                "aclshmemx_init_attr_with_buffers failed with ", init_rc,
-                " (my_pe=", my_pe, ", n_pes=", n_pes, ", buffers=",
-                native_buffers.size(), ")");
+    bool qp_configured = false;
+    if (enable_udma && layout.qp_count > 0) {
+        int qp_rc = aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, layout.qp_count);
+        TORCH_CHECK(qp_rc == 0,
+                    "aclshmemx_set_qp_num failed with ", qp_rc,
+                    " (qp_count=", layout.qp_count, ")");
+        qp_configured = true;
+        // UDMA requires comm_args to be a valid pointer (even for DEFAULT bootstrap).
+        if (attr.comm_args == nullptr) {
+            attr.comm_args = &default_uid;
+        }
+    }
+
+    int init_rc = 0;
+    try {
+        init_rc = aclshmemx_init_attr_with_buffers(
+            bootstrap_flags, &attr, native_buffers.data(), native_buffers.size());
+        TORCH_CHECK(init_rc == 0,
+                    "aclshmemx_init_attr_with_buffers failed with ", init_rc,
+                    " (my_pe=", my_pe, ", n_pes=", n_pes, ", buffers=",
+                    native_buffers.size(), ")");
+    } catch (...) {
+        if (qp_configured) {
+            (void)aclshmemx_set_qp_num(ACLSHMEM_DATA_OP_UDMA, 1);
+        }
+        throw;
+    }
     g_udma_qp_layout = layout;
     g_init_path = path;
     return init_rc;
@@ -428,7 +459,9 @@ int acl_shmem_init_with_buffers_ip_port(
 
 TORCH_LIBRARY_FRAGMENT(_moonep_runtime, library) {
     library.def("communication_state() -> (int, int, int, int)", []() {
-        TORCH_CHECK(aclshmemx_init_status() == ACLSHMEM_STATUS_IS_INITIALIZED,
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        TORCH_CHECK(aclshmemx_init_status() == ACLSHMEM_STATUS_IS_INITIALIZED &&
+                        g_finalize_failure_rc == 0,
                     "Initialize MoonEP SHMEM before using a communication operator");
         return std::make_tuple(int64_t{aclshmem_my_pe()}, int64_t{aclshmem_n_pes()},
                                int64_t{g_udma_qp_layout.dispatch_qp_count}, int64_t{g_udma_qp_layout.prefetch_qp});
@@ -442,6 +475,7 @@ std::vector<int64_t> acl_shmem_plan_udma_qp_layout(
 }
 
 std::vector<int64_t> acl_shmem_udma_qp_layout() {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     TORCH_CHECK(g_init_path == InitPath::BUFFERED || g_init_path == InitPath::BUFFERED_IPP,
                 "Buffer-backed SHMEM is not initialized");
     return {g_udma_qp_layout.qp_count, g_udma_qp_layout.dispatch_qp_count,
