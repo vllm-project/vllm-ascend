@@ -274,7 +274,7 @@ class GDNRecoverSSMCommitContext:
         )
         # Commit updates the entire group in one launch.
         context.commit_layout = gdn_ops.prepare_gdn_commit(
-            context, use_tilelang=all(gdn_ops.uses_tilelang_gdn_recovery(layer) for layer in layers)
+            context, use_tilelang=all(getattr(layer, "use_tilelang_gdn_recoverssm", False) for layer in layers)
         )
         return context
 
@@ -354,13 +354,11 @@ def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
         layers = [
             layer
             for name in group.layer_names
-            if (layer := forward_ctx.get(name)) is not None
-            and getattr(layer, "use_gdn_recoverssm", False)
-            and gdn_ops.uses_tilelang_gdn_recovery(layer)
+            if (layer := forward_ctx.get(name)) is not None and getattr(layer, "use_tilelang_gdn_recoverssm", False)
         ]
         if not layers or not getattr(layers[0], "kv_cache", None):
             continue
-        window = int(vllm_config.speculative_config.num_speculative_tokens) + 1
+        window = layers[0].num_spec + 1
         caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
         gdn_ops.register_gdn_warmup(
             vllm_config,
