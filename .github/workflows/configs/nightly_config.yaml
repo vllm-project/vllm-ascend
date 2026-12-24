@@ -279,6 +279,10 @@ a5:
 #        size: 2
   single_node:
     test_config:
+      - name: Qwen4_35B_A3B_BF16_A5
+        os: linux-aarch64-a5-fed-2
+        config_file_path: Qwen4_35B_A3B_BF16_A5.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
       - name: Kimi-K3-W4A8-E256-A5-GSM8K-First100
         os: linux-a5-8
         config_file_path: Kimi-K3-W4A8-E256-A5.yaml
