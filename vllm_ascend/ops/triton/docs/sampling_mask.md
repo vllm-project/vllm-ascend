@@ -61,11 +61,11 @@ The bit weights are compile-time constants, so the packing lowers to vector
 transpose, multiply, and reduction operations instead of a tensor-wide loop of
 variable shifts.
 
-For compact IDs, the wrapper allocates a float32 `ids_or_keys` buffer of shape
+For compact IDs, the wrapper allocates a float32 `token_id_keys` buffer of shape
 `[num_output_rows, vocab_size]` when `compact_width > 0`. The kernel writes
 `-token_id` for finite entries and `-inf` otherwise to every vocabulary lane of
 the row. Because smaller token IDs produce larger keys, a single
-`torch.topk(ids_or_keys, compact_width, dim=1, largest=True, sorted=True)`
+`torch.topk(token_id_keys, compact_width, dim=1, largest=True, sorted=True)`
 returns the first `compact_width` finite token IDs as ascending indices.
 Finite keys are unique; `-inf` ties only affect padding beyond
 `counts[output_row]`, which upstream `tolists()` does not read. Real
@@ -149,10 +149,14 @@ inputs are passed through without a copy.
   legacy three-/four-field interface adapters are not provided.
 - Empty batches skip the kernel launch. Device-side offsets/counts can change
   during graph replay while the captured layouts and `rows_per_request` stay fixed.
-- The TopK path allocates a temporary float32 `ids_or_keys` buffer of
+- The TopK path allocates a temporary float32 `token_id_keys` buffer of
   `num_output_rows * vocab_size` elements (18.55 MiB for 32 rows at vocabulary
   151936) and returns `token_ids` of `num_output_rows * compact_width` int32
-  elements.
+  elements. `torch.topk` also allocates internal temporaries: measured peak
+  device allocation during one wrapper call is about 3.1x the key buffer
+  (58.13 MiB at 32 rows / vocabulary 151936, 3.72 GiB at 2048 rows / vocabulary
+  151936, and 5.83 GiB at 2048 rows / vocabulary 248320), excluding caller
+  logits. Large-batch / MTP memory capping is a possible follow-up.
 - Upstream `tolists()` reads compact `token_ids` only when
   `counts[row] <= compact_width`; wider rows decode exactly from `packed_mask`.
 
@@ -178,13 +182,14 @@ inputs are passed through without a copy.
 ## Test cases
 
 The NPU regression test covers empty, single-token, compact-width boundary,
-over-2048, full-vocabulary, randomly sparse, and inactive rows with a vocabulary
-size not divisible by eight. It also mirrors vLLM v0.29.0's processed top-k and
-top-p support test, retains the large stride-2 UB-overflow regression, adds NaN
-and positive infinity exclusions, checks the bounded compact shape and stored
-compact ID prefixes for both compact and overflow rows, and verifies exact
-counts, packed masks, and full decoded token IDs. It also checks that the caller's
-non-contiguous `logits` view is unchanged.
+zero-width non-empty batches, over-2048, full-vocabulary, randomly sparse, and
+inactive rows with a vocabulary size not divisible by eight. It also mirrors
+vLLM v0.29.0's processed top-k and top-p support test, retains the large
+stride-2 UB-overflow regression, adds NaN and positive infinity exclusions,
+checks the bounded compact shape and stored compact ID prefixes for both
+compact and overflow rows, and verifies exact counts, packed masks, and full
+decoded token IDs. It also checks that the caller's non-contiguous `logits`
+view is unchanged and verifies its compact ID prefix.
 Request-major cases also cover ragged offsets, inactive slots, empty batches,
 concatenation/slicing and graph replay with updated device metadata.
 

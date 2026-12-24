@@ -19,8 +19,8 @@ def _pack_sampling_mask_kernel_ascend(
     logits_col_stride,
     cu_num_logits_ptr,
     num_sampled_tokens_ptr,
-    ids_or_keys_ptr,
-    ids_or_keys_stride,
+    token_id_keys_ptr,
+    token_id_keys_stride,
     packed_mask_ptr,
     packed_mask_row_stride,
     counts_ptr,
@@ -55,7 +55,7 @@ def _pack_sampling_mask_kernel_ascend(
             # inactive slots. Only the first min(count, width) IDs are valid.
             key = tl.where(keep, -offsets.to(tl.float32), -float("inf"))
             tl.store(
-                ids_or_keys_ptr + output_row * ids_or_keys_stride + offsets,
+                token_id_keys_ptr + output_row * token_id_keys_stride + offsets,
                 key,
                 mask=offsets < vocab_size,
             )
@@ -96,11 +96,11 @@ def sampling_mask_from_logits_npu(
         logits = logits.contiguous()
 
     vocab_size = logits.shape[1]
-    max_num_kept = min(max_num_kept, vocab_size, MAX_COMPACT_SUPPORT)
+    compact_width = min(max_num_kept, vocab_size, MAX_COMPACT_SUPPORT)
     num_output_rows = num_reqs * rows_per_request
     # Static shapes only: no device-to-host reads of counts during capture.
-    write_keys = num_output_rows > 0 and max_num_kept > 0
-    ids_or_keys = torch.empty(
+    write_keys = num_output_rows > 0 and compact_width > 0
+    token_id_keys = torch.empty(
         (num_output_rows, vocab_size if write_keys else 1),
         dtype=torch.float32,
         device=logits.device,
@@ -119,8 +119,8 @@ def sampling_mask_from_logits_npu(
             logits.stride(1),
             cu_num_logits,
             num_sampled_tokens,
-            ids_or_keys,
-            ids_or_keys.stride(0),
+            token_id_keys,
+            token_id_keys.stride(0),
             packed_mask,
             packed_mask.stride(0),
             counts,
@@ -132,7 +132,17 @@ def sampling_mask_from_logits_npu(
 
     if write_keys:
         # Finite keys are unique. Ties at -inf affect only the unused tail.
-        token_ids = torch.topk(ids_or_keys, max_num_kept, dim=1, largest=True, sorted=True).indices.to(torch.int32)
+        token_ids = torch.topk(
+            token_id_keys,
+            compact_width,
+            dim=1,
+            largest=True,
+            sorted=True,
+        ).indices.to(torch.int32)
     else:
-        token_ids = torch.empty((num_output_rows, max_num_kept), dtype=torch.int32, device=logits.device)
+        token_ids = torch.empty(
+            (num_output_rows, compact_width),
+            dtype=torch.int32,
+            device=logits.device,
+        )
     return SamplingMaskTensors(token_ids, packed_mask, counts, vocab_size, rows_per_request)
