@@ -216,13 +216,16 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         the per-layer zero-pad cat disappears. Only the plain BF16 matmul is
         redirected; quantized methods keep the existing path.
         """
+        assert self.quant_method is not None
         rows = input_parallel.shape[0]
         pad = (-rows) % self.tp_size
         weight = self.layer.weight
         # A BF16 weight has nothing to dequantize, so every quant adapter
         # degrades to the plain linear; only then is it safe to redirect the
-        # GEMM output. Quantized methods keep the existing path.
-        if pad == 0 or weight.dtype != torch.bfloat16 or input_parallel.dtype != weight.dtype:
+        # GEMM output. Quantized methods keep the existing path. Reuse the
+        # fused-kernel weight gate: an NZ-format weight would make torch.mm
+        # pay a per-call NPU format conversion.
+        if pad == 0 or input_parallel.dtype != weight.dtype or not self._weight_supported(input_parallel):
             return self.quant_method.apply(self.layer, input_parallel, bias)
         buf = torch.empty((rows + pad, weight.shape[0]), dtype=weight.dtype, device=weight.device)
         buf[rows:].zero_()

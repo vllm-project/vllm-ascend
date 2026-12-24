@@ -170,13 +170,18 @@ def test_missing_or_unrelated_metadata_falls_back(harness, metadata):
 
 def test_nz_weight_falls_back_without_fusion(harness):
     # Only ND weights fuse (weight_nz_mode=1); an NZ weight keeps the MM + RS
-    # fallback instead of paying a per-layer format conversion.
+    # fallback instead of paying a per-layer format conversion. This also
+    # covers the aligned-GEMM redirect: torch.mm on an NZ weight would pay a
+    # per-call NPU format conversion, so both aligned and unaligned inputs
+    # keep the quant-method path with unpadded reduce-scatter inputs.
     h = harness
     h.weight_format.return_value = ACL_FORMAT_FRACTAL_NZ
-    x = torch.ones(2, 256, dtype=torch.bfloat16)
-    torch.testing.assert_close(h.op.run(x), h.scatter(h.projection(h.layer, x, None)))
+    for tokens in (2, 3):
+        x = torch.ones(tokens, 256, dtype=torch.bfloat16)
+        torch.testing.assert_close(h.op.run(x), h.scatter(h.projection(h.layer, x, None)))
+        h.layer.quant_method.apply.assert_called_with(h.layer, x, None)
+        assert h.reduce_scatter.call_args.args[0].shape == (tokens, 32)
     h.fused.assert_not_called()
-    h.reduce_scatter.assert_called_once()
 
 
 def test_non_bf16_input_falls_back(harness):
