@@ -132,7 +132,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import ExitStack, aclosing, asynccontextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields
 from enum import Enum, IntEnum
 from multiprocessing.managers import BaseManager
 from pathlib import Path
@@ -617,13 +617,14 @@ class MetricsCollector:
             if snapshot:
                 lines.append("# HELP pd_proxy_worker_health 1 if node passed /health probe, else 0")
                 lines.append("# TYPE pd_proxy_worker_health gauge")
-                lines.append("# HELP pd_proxy_cb_state Circuit breaker state: 0=closed,1=open,2=half_open")
+                lines.append("# HELP pd_proxy_cb_state Circuit breaker state: -1=none,0=closed,1=open,2=half_open")
                 lines.append("# TYPE pd_proxy_cb_state gauge")
                 lines.append("# HELP pd_proxy_worker_available 1 if node is selectable, else 0")
                 lines.append("# TYPE pd_proxy_worker_available gauge")
                 for role, inst, healthy, cb_state, available in snapshot:
                     lines.append(f'pd_proxy_worker_health{{role="{role}",instance="{inst}"}} {1 if healthy else 0}')
-                    lines.append(f'pd_proxy_cb_state{{role="{role}",instance="{inst}"}} {int(cb_state)}')
+                    cb_value = int(cb_state) if cb_state is not None else -1
+                    lines.append(f'pd_proxy_cb_state{{role="{role}",instance="{inst}"}} {cb_value}')
                     lines.append(
                         f'pd_proxy_worker_available{{role="{role}",instance="{inst}"}} {1 if available else 0}'
                     )
@@ -1856,7 +1857,7 @@ async def open_decode_stream(
     req_data: dict,
     info: InstanceInfo,
     request_length: int,
-) -> tuple[InstanceInfo, AsyncGenerator[bytes, None], bytes]:
+) -> tuple[AsyncGenerator[bytes, None], bytes]:
     """Open the decode stream and read its first chunk, failing over on early errors.
 
     ``handle_completions_impl`` pre-reads the first chunk so an initial decode
@@ -1870,9 +1871,13 @@ async def open_decode_stream(
     request itself was rejected (4xx) or when no decoder is left to try, so the
     caller forwards it unchanged.
 
+    ``info`` is updated in place whenever the request moves to another
+    prefiller/decoder pair, so the caller's cleanup releases the pair that
+    holds the request's reservations even if this function then fails.
+
     Returns:
-        The possibly reassigned instance info, the opened stream, and its first
-        chunk (empty when the decoder ended the response without any data).
+        The opened stream and its first chunk (empty when the decoder ended
+        the response without any data).
     """
     runtime = get_runtime()
     args = get_global_args()
@@ -1909,9 +1914,9 @@ async def open_decode_stream(
                 f"http{status_code}" if status_code else "network",
             )
         except StopAsyncIteration:
-            return info, stream, b""
+            return stream, b""
         else:
-            return info, stream, first_chunk
+            return stream, first_chunk
 
         if await runtime.schedule("is_node_available", ServerRole.PREFILL, info.prefiller_key):
             try:
@@ -1919,21 +1924,20 @@ async def open_decode_stream(
             except RuntimeError:
                 # Every other decoder is excluded, unhealthy or circuit-open.
                 raise error from None
-            info = replace(
-                info,
-                decoder_key=decoder["key"],
-                decoder_host=decoder["host"],
-                decoder_port=decoder["port"],
-                decoder_released=False,
-            )
+            info.decoder_key = decoder["key"]
+            info.decoder_host = decoder["host"]
+            info.decoder_port = decoder["port"]
+            info.decoder_released = False
         else:
             # The KV is lost with the prefiller, so prefill again on a fresh
             # pair. The previous prefiller's KV is released only after the new
             # pair is reserved: if the assignment fails, the caller's regular
             # cleanup still releases it exactly once.
             new_info = await assign_instances(api, req_data, request_length, is_initial_request=False)
-            await runtime.schedule("release_prefill_kv", info.prefiller_key, info.prefiller_score)
-            info = new_info
+            previous_prefiller = (info.prefiller_key, info.prefiller_score)
+            for attribute in fields(InstanceInfo):
+                setattr(info, attribute.name, getattr(new_info, attribute.name))
+            await runtime.schedule("release_prefill_kv", *previous_prefiller)
 
 
 async def handle_completions_impl(api: str, request: Request):
@@ -1973,12 +1977,7 @@ async def handle_completions_impl(api: str, request: Request):
         preopened_gen = None
         preopened_first = b""
         try:
-            instance_info, preopened_gen, preopened_first = await open_decode_stream(
-                api,
-                req_data,
-                instance_info,
-                request_length,
-            )
+            preopened_gen, preopened_first = await open_decode_stream(api, req_data, instance_info, request_length)
         except asyncio.CancelledError:
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
