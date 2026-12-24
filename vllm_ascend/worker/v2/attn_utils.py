@@ -1344,38 +1344,10 @@ def _uses_static_c8_int8_kv_cache(vllm_config: VllmConfig) -> bool:
 
 
 def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec) -> bool:
-    hook = getattr(backend, "get_runtime_shapes_and_dtypes", None)
-    if hook is not None and not (
-        isinstance(backend, type)
-        and issubclass(backend, AscendAttentionBackend)
-        and backend is not AscendAttentionBackend
-        and getattr(hook, "__func__", None) is AscendAttentionBackend.get_runtime_shapes_and_dtypes.__func__
-    ):
-        return True
     return (
-        isinstance(layer_spec, (MambaSpec, CircularBufferSpec))
+        hasattr(backend, "get_runtime_shapes_and_dtypes")
+        or isinstance(layer_spec, (MambaSpec, CircularBufferSpec))
         or is_hidden_state_cache_spec(layer_spec)
-        or getattr(backend, "uses_upstream_cache_view", False)
-    )
-
-
-def _supports_unified_kv_cache_layer(
-    vllm_config: VllmConfig,
-    backend: Any,
-    layer_spec: KVCacheSpec,
-    layer: AttentionLayerBase | None = None,
-) -> bool:
-    if not _supports_kv_cache_runtime_views(backend, layer_spec):
-        return False
-    if layer is not None and isinstance(getattr(layer, "impl", None), AscendC8AttentionBackendImpl):
-        return False
-    if backend is AscendAttentionBackend and _uses_static_c8_int8_kv_cache(vllm_config):
-        return False
-    return not (
-        layer is not None
-        and backend is AscendAttentionBackend
-        and isinstance(layer_spec, AttentionSpec)
-        and requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
     )
 
 
@@ -1613,13 +1585,12 @@ def unified_allocate_kv_cache(
     return KVCacheViews(caches, memory, group_sizes)
 
 
+_GEMMA4_MODEL_TYPES = ("gemma4", "gemma4_mtp", "gemma4_text")
 _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "deepseek_v4",
     "deepseek_v41",
     "deepseek_v41_text",
-    "gemma4",
-    "gemma4_mtp",
-    "gemma4_text",
+    *_GEMMA4_MODEL_TYPES,
     "glm5_next",
     "glm5_next_mtp",
     "glm5_next_text",
@@ -1643,6 +1614,38 @@ def _has_compatible_unified_cache_layout(
     )
 
 
+def _can_use_gemma4_unified_kv_cache(
+    vllm_config: VllmConfig,
+    kv_cache_groups: Sequence["KVCacheGroup"],
+    attn_layers: Mapping[str, AttentionLayerBase],
+) -> bool:
+    """Check the same physical cache owners for budgeting and allocation."""
+    shared_layers = get_shared_kv_cache_layers(vllm_config)
+    has_owner = False
+    for group in kv_cache_groups:
+        for name, spec in get_group_layer_layouts(group, excluded_layers=shared_layers).items():
+            layer = attn_layers.get(name)
+            if layer is None or isinstance(getattr(layer, "impl", None), AscendC8AttentionBackendImpl):
+                return False
+            has_owner = True
+            backend = layer.get_attn_backend()
+            if backend is AscendAttentionBackend:
+                if _uses_static_c8_int8_kv_cache(vllm_config):
+                    return False
+                if isinstance(spec, AttentionSpec) and requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+                    return False
+                continue
+            # The dense hook rejects subclasses (e.g. 310P) unless they override it.
+            hook = getattr(backend, "get_runtime_shapes_and_dtypes", None)
+            if getattr(hook, "__func__", None) is AscendAttentionBackend.get_runtime_shapes_and_dtypes.__func__:
+                return False
+            if not _supports_kv_cache_runtime_views(backend, spec) and not getattr(
+                backend, "uses_upstream_cache_view", False
+            ):
+                return False
+    return has_owner
+
+
 def can_use_unified_kv_cache(
     vllm_config: VllmConfig,
     kv_cache_groups: Sequence["KVCacheGroup"],
@@ -1657,6 +1660,12 @@ def can_use_unified_kv_cache(
     resolved_layout = layout if layout is not None else vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not _has_compatible_unified_cache_layout(kv_cache_groups, resolved_layout):
         return False
+    model_config = getattr(vllm_config, "model_config", None)
+    if getattr(getattr(model_config, "hf_text_config", None), "model_type", None) in _GEMMA4_MODEL_TYPES:
+        if getattr(getattr(vllm_config, "compilation_config", None), "static_forward_context", None) is None:
+            return False
+        attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
+        return _can_use_gemma4_unified_kv_cache(vllm_config, kv_cache_groups, attn_layers)
     if attn_groups is not None:
         return bool(attn_groups) and all(
             getattr(group.backend, "supports_unified_kv_cache", False) is True for group in attn_groups
@@ -1670,37 +1679,6 @@ def can_use_unified_kv_cache(
         and getattr(layer.get_attn_backend(), "supports_unified_kv_cache", False) is True
         for name in names
     )
-
-
-def uses_unified_kv_cache(
-    vllm_config: VllmConfig,
-    kv_cache_groups: Sequence["KVCacheGroup"],
-    *,
-    layout: KVCacheLayout | None = None,
-) -> bool:
-    """Return whether an allowlisted model can share one unified KV pool."""
-    model_config = getattr(vllm_config, "model_config", None)
-    model_type = getattr(getattr(model_config, "hf_text_config", None), "model_type", None)
-    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES or not kv_cache_groups:
-        return False
-    resolved_layout = layout if layout is not None else vllm_config.cache_config.get_resolved_kv_cache_layout()
-    if not _has_compatible_unified_cache_layout(kv_cache_groups, resolved_layout):
-        return False
-    compilation_config = getattr(vllm_config, "compilation_config", None)
-    if getattr(compilation_config, "static_forward_context", None) is None:
-        return False
-    attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-    shared_layers = get_shared_kv_cache_layers(vllm_config)
-    has_owner = False
-    for group in kv_cache_groups:
-        for name, layer_spec in get_group_layer_layouts(group, excluded_layers=shared_layers).items():
-            layer = attn_layers.get(name)
-            if layer is None or not _supports_unified_kv_cache_layer(
-                vllm_config, layer.get_attn_backend(), layer_spec, layer=layer
-            ):
-                return False
-            has_owner = True
-    return has_owner
 
 
 def _can_use_unified_kv_cache(
@@ -1723,13 +1701,13 @@ def _can_use_unified_kv_cache(
         )
     if not _has_compatible_unified_cache_layout(kv_cache_config.kv_cache_groups, layout):
         return False
-    if not all(
-        _supports_unified_kv_cache_layer(
-            vllm_config,
-            group.backend,
-            _get_layer_kv_cache_spec(group.kv_cache_spec, name),
-            layer=attn_layers.get(name) if attn_layers is not None else None,
-        )
+    if model_type in _GEMMA4_MODEL_TYPES:
+        if not attn_groups or not attn_layers:
+            return False
+        if not _can_use_gemma4_unified_kv_cache(vllm_config, kv_cache_config.kv_cache_groups, attn_layers):
+            return False
+    elif not all(
+        _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
         for group in attn_groups
         for name in group.layer_names
     ):
