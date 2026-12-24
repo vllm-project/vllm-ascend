@@ -665,7 +665,7 @@ No accuracy evaluation has been run for this guide. Results must include the exa
 | --- | --- | --- | --- |--- |--- |--- |--- |
 | GPQA-Diamond | 950DT | 90.91 | 1048576 | 128 | 131072 |16|temperature=0.9,top_p=1.0|
 | MMMU_Pro_V| 950DT | 76.06| 1048576 | 128 | 100000 |16|temperature=0.9,top_p=1.0|
-| mini DeepSWE | 950DT | 72.73 | 1048576 | 128 | 65536 |16|temperature=0.9,top_p=1.0|
+| mini DeepSWE | 950DT | 72.73 | 1048576 | 128 | 65536 |22|temperature=0.9,top_p=1.0|
 
 ## 8 Performance Evaluation
 
@@ -721,8 +721,6 @@ The 32 GiB DRAM pool runs on host P. The MindIE Motor coordinator on host D list
 ### 9.2 Tuning Guidelines
 
 Keep the Prefill and Decode topology declarations consistent in both roles' `--kv-transfer-config` (DP4 and DP8 respectively). Keep the FP8 cache formats and hybrid cache configuration compatible across roles. Check resolved Decode graph capture sizes and the actual running batch size when tuning concurrency and TPOT. The five-token DFly draft can require six target verification rows per request.
-
-If evaluating optional FlashInfer-Ascend operators, first verify that the selected runtime includes the matching adapter, package APIs, and required custom operators. See the proposed [KeyPool/PKI integration](https://github.com/vllm-project/vllm-ascend/pull/27484) for its scope and current status. Do not assume that installing a package alone enables this integration. Operator dispatch and Decode FP8 IndexPool graph replay remain validation items for this guide.
 
 For general tuning methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md).
 
