@@ -508,18 +508,24 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             num_tensor_blocks // self.num_blocks,
         )
 
-    @staticmethod
+    @classmethod
     def _get_transfer_block_shape(
-        spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: str | None = None, *, tp_size: int | None = None
+        cls, spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: str | None = None, *, tp_size: int | None = None
     ) -> tuple[int, ...]:
-        """Preserve physical TP1 NHD pages; normalize only byte-equivalent single-head views."""
+        return cls._get_transfer_block_layout(spec, cache, kv_cache_layout, tp_size=tp_size)[0]
+
+    @staticmethod
+    def _get_transfer_block_layout(
+        spec: KVCacheSpec, cache: torch.Tensor, kv_cache_layout: str | None = None, *, tp_size: int | None = None
+    ) -> tuple[tuple[int, ...], bool]:
+        """Resolve each physical component's shape and multi-head NHD flag together."""
         shape = tuple(cache.shape[1:])
         if (
             not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
             or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec))
             or is_circular_kv_cache_spec(spec)
         ):
-            return shape
+            return shape, False
 
         heads = spec.num_kv_heads
         if len(shape) > 3:
@@ -534,34 +540,43 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 )
             if not cache[0].is_contiguous():
                 raise ValueError("MooncakeConnector packed HND requires contiguous bytes within each KV block.")
-            return shape
+            return shape, False
         if len(shape) != 3:
             raise ValueError(f"MooncakeConnector expects a three-dimensional GQA KV block, got {shape}.")
-        # A scale page can have as many groups as heads. Use the layout to disambiguate,
-        # but keep the byte-equivalent single-head NHD views handled below.
-        if heads > 1 and kv_cache_layout in ("BLNHC", "LBNHC", "NHD"):
+        # Data and auxiliary scales can have different physical layouts. Use the
+        # actual head axis first; the configured layout only disambiguates equal axes.
+        # INT8 pages expose their FP32 scales/descale in fixed HND, even when
+        # the data pages use NHD and the head/token extents happen to be equal.
+        if spec.dtype == torch.int8 and cache.dtype == torch.float32:
+            kv_cache_layout = "HND"
+        nhd = shape[1] == heads and (shape[0] != heads or kv_cache_layout in ("BLNHC", "LBNHC", "NHD"))
+        if heads > 1 and nhd:
+            if kv_cache_layout is None and tp_size is None:
+                raise ValueError("MooncakeConnector NHD requires exactly one KV head per TP rank.")
             if shape[1] != heads or tp_size != 1:
                 raise ValueError("MooncakeConnector multi-head NHD requires TP=1 and a matching head axis")
             if not cache[0].is_contiguous() or cache.stride(0) < math.prod(shape):
                 raise ValueError("MooncakeConnector requires contiguous, non-overlapping NHD pages")
-            return shape
-        if heads > 1 and kv_cache_layout in ("LBHNC", "HND", "BLHNC"):
+            return shape, True
+        if heads > 1 and (shape[0] == heads or kv_cache_layout in ("LBHNC", "HND", "BLHNC")):
             if shape[0] != heads:
                 raise ValueError(f"MooncakeConnector HND block shape {shape} does not match {heads} KV heads.")
             if not cache[0].is_contiguous() or cache.stride(0) < math.prod(shape):
                 raise ValueError("MooncakeConnector requires contiguous, non-overlapping HND pages.")
-            return shape
-        if shape[0] == shape[1] == heads and heads > 1:
-            raise ValueError(f"MooncakeConnector cannot distinguish HND from NHD for {shape} with {heads} KV heads.")
+            if shape[1] == heads and kv_cache_layout is None:
+                raise ValueError(
+                    f"MooncakeConnector cannot distinguish HND from NHD for {shape} with {heads} KV heads."
+                )
+            return shape, False
         if shape[0] == heads:
-            return shape  # HND
+            return shape, False  # HND
         if shape[1] != heads:
             raise ValueError(f"MooncakeConnector KV block shape {shape} does not match the spec's {heads} KV heads.")
         if heads != 1:
             raise ValueError("MooncakeConnector NHD requires exactly one KV head per TP rank.")
         if not cache[0].is_contiguous():
             raise ValueError("MooncakeConnector single-head NHD requires contiguous bytes within each KV block.")
-        return (1, shape[0], shape[2])  # [tokens, 1, dim] has the same bytes as [1, tokens, dim].
+        return (1, shape[0], shape[2]), False  # Single-head NHD and HND have the same bytes.
 
     def _validate_kv_sharing_layers(
         self,
@@ -717,10 +732,14 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     block_shapes.append(block_shape)
                     block_size_scales.append(block_size_scale)
                 else:
+                    component_layouts = []
                     for cache in caches:
                         tensor_num_blocks = cache.shape[0]
                         element_size = cache.element_size()
-                        block_shape = self._get_transfer_block_shape(spec, cache, layout_name, tp_size=self.tp_size)
+                        block_shape, is_nhd = self._get_transfer_block_layout(
+                            spec, cache, layout_name, tp_size=self.tp_size
+                        )
+                        component_layouts.append(is_nhd)
                         base_addrs.append(cache.data_ptr())
                         block_strides.append(cache.stride(0) * element_size)
                         block_lens.append(math.prod(block_shape) * element_size)
@@ -728,15 +747,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         block_size_scales.append(tensor_num_blocks // self.num_blocks)
 
                 layer_names.append(layer_name)
-                if (
-                    isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
-                    and not isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec))
-                    and not is_circular_kv_cache_spec(spec)
-                    and spec.num_kv_heads > 1
-                    and layout_name in ("BLNHC", "LBNHC", "NHD")
-                    and block_shapes[0] == (caches[0].shape[1], spec.num_kv_heads, caches[0].shape[-1])
-                    and all(cache[0].is_contiguous() for cache in caches)
-                ):
+                # The first component is K. TP grouping uses its head axis;
+                # equal-TP1 NHD transfers preserve every component as a whole page.
+                if shared_page_metadata is None and component_layouts[0]:
                     nhd_layers.append(layer_name)
                 layer_block_size = spec.block_size
                 if isinstance(spec, AscendSFAIndexerCacheSpec):

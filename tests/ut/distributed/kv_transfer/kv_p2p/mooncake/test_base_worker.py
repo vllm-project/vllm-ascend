@@ -14,6 +14,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
@@ -22,7 +23,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
+from vllm_ascend.models.qwen4_exp.cache_config import make_qsa_int8_c8_kernel_page_cache
 from vllm_ascend.worker.v2 import attn_utils
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
@@ -230,6 +232,69 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
     assert metadata.block_lens == [[256, 256]]
     assert tuple(k_cache.shape) == shape
     transfer_engine.register_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize("qsa", [False, True])
+@pytest.mark.parametrize("layout", ["BLNHC", "BLHNC"])
+@pytest.mark.parametrize("heads", [2, 128])
+def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
+    # Use allocator-produced pages, including the ambiguous heads == tokens case.
+    spec = replace(make_full_spec(block_size=128, num_kv_heads=heads), head_size=64, head_size_v=64)
+    spec = (
+        QSAInt8C8Spec(
+            block_size=spec.block_size,
+            num_kv_heads=heads,
+            head_size=spec.head_size,
+            head_size_v=spec.head_size_v,
+            dtype=torch.int8,
+        )
+        if qsa
+        else qfa_int8_cache_spec(spec)
+    )
+    num_blocks = 2
+    raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
+    if qsa:
+        caches = make_qsa_int8_c8_kernel_page_cache(
+            raw,
+            spec=spec,
+            num_blocks=num_blocks,
+            storage_offset=0,
+            block_stride=spec.page_size_bytes,
+            kv_cache_layout=layout,
+        )
+    else:
+        caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank = worker.tp_rank = 0
+    worker.tp_size = worker.dcp_size = 1
+    worker.engine_id, worker.te_rpc_port = "int8-components", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = spec.block_size, "127.0.0.1", 5000
+    worker.kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_layout=layout,
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                size=raw.nbytes,
+                layers=["attention"],
+                layer_stride=raw.nbytes,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(["attention"], spec)],
+    )
+    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+    worker.register_kv_caches({"attention": caches})
+    metadata = worker.xfer_handshake_metadata
+    assert metadata.block_shapes == [[tuple(cache.shape[1:]) for cache in caches]]
+    assert metadata.block_lens == [[cache[0].numel() * cache.element_size() for cache in caches]]
+    assert metadata.nhd_layers == (("attention",) if qsa and layout == "BLNHC" else ())
+    scale = next(cache for cache in caches if cache.dtype == torch.float32)
+    assert MooncakeBaseConnectorWorker._get_transfer_block_layout(spec, scale, layout, tp_size=1) == (
+        (heads, spec.block_size, 1),
+        False,
+    )
 
 
 def test_register_qsa_mxfp8_two_head_hnd_v_scale(monkeypatch) -> None:

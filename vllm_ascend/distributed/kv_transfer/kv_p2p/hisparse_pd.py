@@ -706,7 +706,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     _qsa: bool
 
     @staticmethod
-    def _get_transfer_block_shape(spec, cache, kv_cache_layout=None, *, tp_size=None):
+    def _get_transfer_block_layout(spec, cache, kv_cache_layout=None, *, tp_size=None):
         shape = tuple(cache.shape[1:])
         if (
             isinstance(spec, FullAttentionSpec)
@@ -721,8 +721,8 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         ):
             if cache.stride(0) < cache[0].numel():
                 raise ValueError("HiSparse attention pages must not overlap")
-            return shape
-        return MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, cache, kv_cache_layout, tp_size=tp_size)
+            return shape, False
+        return MooncakeBaseConnectorWorker._get_transfer_block_layout(spec, cache, kv_cache_layout, tp_size=tp_size)
 
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.

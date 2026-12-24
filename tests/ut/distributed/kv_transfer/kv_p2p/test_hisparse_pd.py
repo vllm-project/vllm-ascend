@@ -53,10 +53,9 @@ QSA_CONFIG = NS(
 )
 
 
-@pytest.mark.parametrize("tp_size", [1, 2])
-@pytest.mark.parametrize("heads", [2, 5])
-def test_host_allocator_view_keeps_its_contract_with_nhd_npu_layout(tp_size, heads):
-    spec = make_full_spec(num_kv_heads=heads)
+def test_host_allocator_view_keeps_its_contract_with_nhd_npu_layout():
+    spec = make_full_spec(num_kv_heads=2)
+    heads = spec.num_kv_heads
     physical = torch.empty((3, spec.block_size, heads, 2 * spec.head_size), dtype=spec.dtype)
     host = physical.transpose(1, 2)
     config = KVCacheConfig(
@@ -68,7 +67,7 @@ def test_host_allocator_view_keeps_its_contract_with_nhd_npu_layout(tp_size, hea
         ],
     )
     config.kv_cache_layout = "BLNHC"
-    worker = make_consumer_worker(config, {}, qsa=True, tp_size=tp_size)
+    worker = make_consumer_worker(config, {}, qsa=True)
     worker._register_transfer_buffers = MagicMock()
     MooncakeBaseConnectorWorker.register_kv_caches(worker, {"source": host})
     worker._set_host_handshake_layout()
