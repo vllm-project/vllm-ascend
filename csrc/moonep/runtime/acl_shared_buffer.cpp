@@ -321,9 +321,12 @@ static int init_with_buffers_impl(
     }
     ensure_acl_ready(device_id);
 
-    aclshmemx_init_attr_t attr; // Keep the versioned option defaults.
+    // Keep UID storage alive until ACLSHMEM has copied the attributes.  The
+    // SHMEM setter stores the pointer in attr.comm_args instead of copying it.
+    aclshmemx_uniqueid_t uid{};
+    aclshmemx_uniqueid_t default_uid{};
+    aclshmemx_init_attr_t attr{}; // Keep the versioned option defaults.
     if (bootstrap_flags == ACLSHMEMX_INIT_WITH_UNIQUEID) {
-        aclshmemx_uniqueid_t uid;
         std::memcpy(&uid, uid_bytes.data(), sizeof(uid));
         int rc = aclshmemx_set_attr_uniqueid_args(
             my_pe, n_pes, tail_bytes, &uid, &attr);
@@ -348,7 +351,6 @@ static int init_with_buffers_impl(
                     " (qp_count=", layout.qp_count, ")");
         // UDMA requires comm_args to be a valid pointer (even for DEFAULT bootstrap).
         if (attr.comm_args == nullptr) {
-            aclshmemx_uniqueid_t default_uid{};
             attr.comm_args = &default_uid;
         }
     }

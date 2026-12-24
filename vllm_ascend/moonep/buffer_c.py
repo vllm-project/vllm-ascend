@@ -59,6 +59,11 @@ def shmem_finalize() -> int:
     rc = int(acl_shmem_finalize())
     if rc == 0:
         _SHMEM_BACKING_LOCKED = False
+        # Symmetric views are tied to the finalized communication domain.
+        # Keep caller-owned physical allocations alive for their owners, but
+        # drop views and stale destroyed registry entries before reinitializing.
+        _SYM_TENSOR_CACHE.clear()
+        _VMM_REGISTRY[:] = [item for item in _VMM_REGISTRY if not getattr(item, "_destroyed", False)]
     return rc
 
 
@@ -80,6 +85,8 @@ class VmmAllocation:
             raise RuntimeError("cannot release VMM descriptor backing before a successful collective shmem finalize")
         acl_vmm_free_source(self.source_va, self.mem_handle)
         self._destroyed = True
+        if self in _VMM_REGISTRY:
+            _VMM_REGISTRY.remove(self)
 
 
 _VMM_REGISTRY: list[VmmAllocation] = []
@@ -249,8 +256,16 @@ def create_full_projection_tensor(home, slot, E, B, rank, device):
         for alloc, off in ((home_alloc, home_off), (slot_alloc, slot_off)):
             va = base + off
             acl_vmm_map(va, int(alloc.size), alloc.mem_handle, 0)
-            acl_vmm_set_access(va, int(alloc.size), int(device))
+            # Record the mapping before setting access.  The access call can
+            # fail after the mapping succeeded and must then be rolled back.
             segments.append((va, int(alloc.size), alloc.mem_handle))
+            acl_vmm_set_access(va, int(alloc.size), int(device))
+        tensor = create_sym_tensor_from_ptr(base, [E + B, H, Hp], home.dtype, torch.device(f"npu:{int(device)}"))
+        proj = VmmProjection(base, segments)
+        proj.home_start = home_start
+        proj.slot_start = slot_start
+        tensor._projection = proj
+        return tensor
     except Exception:
         for va, _, _ in segments:
             with suppress(Exception):
@@ -258,12 +273,6 @@ def create_full_projection_tensor(home, slot, E, B, rank, device):
         with suppress(Exception):
             acl_vmm_release(base)
         raise
-    tensor = create_sym_tensor_from_ptr(base, [E + B, H, Hp], home.dtype, torch.device(f"npu:{int(device)}"))
-    proj = VmmProjection(base, segments)
-    proj.home_start = home_start
-    proj.slot_start = slot_start
-    tensor._projection = proj
-    return tensor
 
 
 def shmem_init_with_buffer(
