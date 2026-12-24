@@ -1186,6 +1186,7 @@ class TestShortRequestFirstConfig(TestBase):
     def test_default_is_disabled(self):
         cfg = ShortRequestFirstConfig()
         self.assertFalse(cfg.enabled)
+        self.assertEqual(cfg.short_queue_policy, "fcfs")
         self.assertEqual(cfg.threshold, 256)
         self.assertEqual(cfg.long_max_wait_ms, 0.0)
 
@@ -1195,9 +1196,11 @@ class TestShortRequestFirstConfig(TestBase):
                 "enabled": True,
                 "threshold": 512,
                 "long_max_wait_ms": 2000,
+                "short_queue_policy": "sjf",
             }
         )
         self.assertTrue(cfg.enabled)
+        self.assertEqual(cfg.short_queue_policy, "sjf")
         self.assertEqual(cfg.threshold, 512)
         self.assertEqual(cfg.long_max_wait_ms, 2000.0)
 
@@ -1206,6 +1209,8 @@ class TestShortRequestFirstConfig(TestBase):
             ShortRequestFirstConfig(**{"foo": 1})
 
     def test_validation_rejects_out_of_range(self):
+        with self.assertRaisesRegex(ValueError, "short_queue_policy"):
+            ShortRequestFirstConfig(**{"short_queue_policy": "priority"})
         with self.assertRaises(ValueError):
             ShortRequestFirstConfig(**{"long_token_reservation": 1.5})
         with self.assertRaises(ValueError):

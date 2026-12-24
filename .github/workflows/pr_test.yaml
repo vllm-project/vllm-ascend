@@ -88,7 +88,7 @@ permissions:
 jobs:
   prepare:
     name: Prepare CI context
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 10
     # Only prepare (which never executes PR code on repository_dispatch) gets
     # checks: write to reset the ci-gate Check Run to in_progress; all test
@@ -150,6 +150,7 @@ jobs:
           PAYLOAD_PR: ${{ github.event.client_payload.pull_request.number }}
           PAYLOAD_COMMENT: ${{ github.event.client_payload.github.payload.comment.id }}
           PAYLOAD_ACTOR: ${{ github.event.client_payload.github.payload.comment.user.login }}
+          CI_IMAGE_REGISTRY: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}
         run: python3 .github/workflows/scripts/pr_ci_prepare.py resolve
 
       - name: Post unauthorized comment
@@ -249,6 +250,7 @@ jobs:
           BASE_REF: ${{ steps.resolve.outputs.base_ref }}
           HAS_MAIN2MAIN: ${{ steps.resolve.outputs.mode == 'main2main' }}
           PR_TITLE: ${{ steps.resolve.outputs.pr_title }}
+          CI_IMAGE_REGISTRY: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}
         run: python3 .github/workflows/scripts/pr_ci_prepare.py context
 
   pre-commit:
@@ -265,7 +267,7 @@ jobs:
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
-    runs-on: linux-amd64-cpu-8-hk
+    runs-on: linux-cpu-8
     container:
       image: ${{ needs.prepare.outputs.lint_image }}
     steps:
@@ -385,7 +387,7 @@ jobs:
         (needs.prepare.outputs.mode == 'basic' ||
          (needs.prepare.outputs.mode == 'e2e' && needs.prepare.outputs.basic_missing == 'true'))
       }}
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -467,9 +469,9 @@ jobs:
           needs.prepare.outputs.mode == 'main2main'
         )
       }}
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.scope-rec.outputs.has_tests || steps.scope-all.outputs.has_tests || steps.scope-smoke.outputs.has_tests || steps.noop.outputs.has_tests }}
       test_groups: ${{ steps.scope-rec.outputs.test_groups || steps.scope-all.outputs.test_groups || steps.scope-smoke.outputs.test_groups || steps.noop.outputs.test_groups }}
@@ -824,7 +826,7 @@ jobs:
     permissions:
       contents: read
       statuses: write
-    runs-on: linux-amd64-cpu-1-hk
+    runs-on: linux-cpu-1
     timeout-minutes: 15
     steps:
       - name: Compute suite verdict

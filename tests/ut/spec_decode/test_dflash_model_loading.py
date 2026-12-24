@@ -5,21 +5,26 @@ import sys
 from copy import copy
 from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import torch
 from torch import nn
 from transformers import Qwen3MoeConfig
 from vllm.config import DeviceConfig, ModelConfig, SpeculativeConfig, VllmConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.model_executor import model_loader
+from vllm.model_executor.models.utils import process_eagle_weight
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode import utils as spec_utils
 from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
 from vllm_ascend import ascend_config, ascend_forward_context, utils
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models import quarot_utils, qwen3_dflash
 from vllm_ascend.patch.worker import patch_dspark
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
@@ -144,10 +149,12 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
 
     def post_process(config):
         assert config is draft_config
+        if speculator_cls is AscendDFlashSpeculator:
+            assert config.model_config is target_config.model_config
         assert_target_active()
         calls.append("post_process")
 
-    has_post_process = speculator_cls is AscendDFlash2Speculator
+    has_post_process = speculator_cls in (AscendDFlashSpeculator, AscendDFlash2Speculator)
     if has_post_process:
         draft.post_process = post_process
 
@@ -179,3 +186,42 @@ def test_draft_loading_preserves_target_megamoe(monkeypatch, megamoe_target, met
     assert calls == (["get_model", "post_process"] if has_post_process else ["get_model"])
     assert not ascend_config.is_draft_config_context()
     assert_target_active()
+
+
+@pytest.mark.parametrize("dtype", [pytest.param(None, id="torch-linear"), torch.float16, torch.bfloat16, torch.float32])
+def test_dflash_repeated_load_aligns_fc_once(monkeypatch, dtype):
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    cls = qwen3_dflash.AscendDFlashQwen3ForCausalLM
+    draft = cls.__new__(cls)
+    nn.Module.__init__(draft)
+    draft.model = nn.Module()
+    if dtype is None:
+        fc = nn.Linear(10, 3, bias=False)
+    else:
+        # A vLLM projection can be excluded from model-level quantization.
+        fc = nn.Module()
+        fc.input_size, fc.output_size = 10, 3
+        fc.weight = nn.Parameter(torch.arange(30, dtype=dtype).view(3, 10))
+        fc.quant_config = Mock()
+        fc.quant_method = UnquantizedLinearMethod()
+    draft.model.fc = fc
+    token_map = draft.draft_id_to_target_id = torch.tensor([0, 2, 5])
+    process_eagle_weight(draft, "model.embed_tokens.weight")
+    process_eagle_weight(draft, "lm_head.weight")
+    monkeypatch.setattr(DFlashSpeculator, "load_draft_model", lambda *args: draft)
+    runner = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
+    runner.vllm_config = SimpleNamespace(model_config=SimpleNamespace(model="target", hf_text_config=SimpleNamespace()))
+    for module in (quarot_utils, qwen3_dflash):
+        monkeypatch.setattr(module, "get_rotation_path", lambda _: "rotation.safetensors")
+    rotation = Mock(return_value=torch.tensor([[0.0, 1.0], [-1.0, 0.0]]))
+    monkeypatch.setattr(quarot_utils, "get_rotation_matrix", rotation)
+    expected = (fc.weight.detach().float().view(-1, 2) @ rotation.return_value).view_as(fc.weight).to(fc.weight)
+    target = nn.Module()
+    for _ in range(2):
+        assert runner.load_draft_model(target, set()) is draft
+        torch.testing.assert_close(fc.weight, expected, rtol=0, atol=0)
+    rotation.assert_called_once()
+    assert fc._quarot_aligned
+    assert draft.draft_id_to_target_id is token_map
+    torch.testing.assert_close(token_map, torch.tensor([0, 2, 5]))

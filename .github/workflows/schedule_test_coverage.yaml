@@ -58,9 +58,9 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
-    runs-on: linux-amd64-cpu-4-hk
+    runs-on: linux-cpu-4
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       has_tests: ${{ steps.plan.outputs.has_tests }}
       targets: ${{ steps.plan.outputs.targets }}
