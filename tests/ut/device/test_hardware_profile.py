@@ -407,23 +407,6 @@ def test_every_device_type_has_a_profile() -> None:
 
 
 @pytest.mark.parametrize(
-    ("device_type", "adaptor_name"),
-    [
-        (AscendDeviceType.A2, "BaseDeviceAdaptor"),
-        (AscendDeviceType.A3, "BaseDeviceAdaptor"),
-        (AscendDeviceType.A5, "A5DeviceAdaptor"),
-        (AscendDeviceType.A6, "A6DeviceAdaptor"),
-        (AscendDeviceType._310P, "Ascend310PDeviceAdaptor"),
-    ],
-)
-def test_device_adaptor_selection(monkeypatch: pytest.MonkeyPatch, device_type, adaptor_name) -> None:
-    from vllm_ascend.device import device_op
-
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
-    assert device_op.get_device_adaptor() is getattr(device_op, adaptor_name)
-
-
-@pytest.mark.parametrize(
     ("device_type", "models"),
     [
         (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
@@ -463,7 +446,7 @@ def test_a6_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     custom_post = MagicMock(return_value=residual.unsqueeze(0))
 
     monkeypatch.setattr(
-        device_op.A6DeviceAdaptor,
+        device_op.BaseDeviceAdaptor,
         "_load_cann_transformer_op",
         staticmethod(lambda name: fake_delivered_pre if name == "mhc_pre_sinkhorn" else delivered_post),
     )
@@ -471,15 +454,15 @@ def test_a6_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post", custom_post, raising=False)
 
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
-    hin, h_post, comb = device_op.A6DeviceAdaptor.mhc_pre(residual, fn, scale, base, 4, 20, 1e-5, 1e-6)
+    hin, h_post, comb = device_op.BaseDeviceAdaptor.mhc_pre(residual, fn, scale, base, 4, 20, 1e-5, 1e-6)
     assert pre_calls[0][4:] == (4, 20, 1e-6, 1e-5, False, None)
     assert (hin.shape, h_post.shape, comb.shape) == ((3, 8), (3, 4), (3, 4, 4))
-    assert device_op.A6DeviceAdaptor.mhc_post(hin, residual, h_post, comb) is residual
+    assert device_op.BaseDeviceAdaptor.mhc_post(hin, residual, h_post, comb) is residual
     delivered_post.assert_called_once_with(residual, comb, hin, h_post)
 
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
-    device_op.A5DeviceAdaptor.mhc_pre(residual, fn, scale, base, 4, 20, 1e-5, 1e-6)
-    device_op.A5DeviceAdaptor.mhc_post(hin, residual, h_post, comb)
+    device_op.BaseDeviceAdaptor.mhc_pre(residual, fn, scale, base, 4, 20, 1e-5, 1e-6)
+    device_op.BaseDeviceAdaptor.mhc_post(hin, residual, h_post, comb)
     custom_pre.assert_called_once()
     custom_post.assert_called_once()
 
@@ -493,7 +476,9 @@ def test_a6_dsa_compressor_null_block_masking(monkeypatch: pytest.MonkeyPatch) -
 
     out = torch.ones(2, 8)
     delivered_comp = MagicMock(return_value=out)
-    monkeypatch.setattr(device_op.A6DeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda _: delivered_comp))
+    monkeypatch.setattr(
+        device_op.BaseDeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda _: delivered_comp)
+    )
     monkeypatch.setattr(torch_npu, "npu_rms_norm", lambda x, w, eps: (x, None), raising=False)
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
 
@@ -508,7 +493,7 @@ def test_a6_dsa_compressor_null_block_masking(monkeypatch: pytest.MonkeyPatch) -
         storage_block_size=128,
     )
     # 1D slot_mapping: block 0 slots [0, 128) are masked to -1, block 1 preserved.
-    _, masked_1d = device_op.A6DeviceAdaptor.dsa_compressor(
+    _, masked_1d = device_op.BaseDeviceAdaptor.dsa_compressor(
         out,
         out,
         out,
@@ -523,7 +508,7 @@ def test_a6_dsa_compressor_null_block_masking(monkeypatch: pytest.MonkeyPatch) -
     assert masked_1d.tolist() == [-1, 130]
 
     # 2D [block, offset] slot_mapping: rows with block == 0 mask both columns to -1.
-    _, masked_2d = device_op.A6DeviceAdaptor.dsa_compressor(
+    _, masked_2d = device_op.BaseDeviceAdaptor.dsa_compressor(
         out,
         out,
         out,
@@ -552,7 +537,7 @@ def test_a6_moe_gating_top_k_hash_dispatch(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
 
     # Text-only on A6 routes to PTA.
-    device_op.A6DeviceAdaptor.moe_gating_top_k_hash(
+    device_op.BaseDeviceAdaptor.moe_gating_top_k_hash(
         x=torch.zeros(2, 4),
         k=2,
         bias_vl=None,
@@ -564,7 +549,7 @@ def test_a6_moe_gating_top_k_hash_dispatch(monkeypatch: pytest.MonkeyPatch) -> N
     custom_op.assert_not_called()
 
     # VL bias falls back to custom op even on A6.
-    device_op.A6DeviceAdaptor.moe_gating_top_k_hash(
+    device_op.BaseDeviceAdaptor.moe_gating_top_k_hash(
         x=torch.zeros(2, 4),
         k=2,
         bias_vl=torch.zeros(4),
@@ -585,26 +570,26 @@ def test_a6_apply_partial_rotary_inplace_and_fallback(monkeypatch: pytest.Monkey
     cann_op = MagicMock()
     fallback_op = MagicMock(side_effect=lambda v, c, s, rotary_mode: v + 1)
     monkeypatch.setattr(
-        device_op.A6DeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda *_args, **_kwargs: cann_op)
+        device_op.BaseDeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda *_args, **_kwargs: cann_op)
     )
     monkeypatch.setattr(torch_npu, "npu_rotary_mul", fallback_op, raising=False)
     monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
 
     # Empty tensor returns immediately without calling any op.
     empty = torch.empty(0, 1, 8)
-    assert device_op.A6DeviceAdaptor.apply_partial_rotary_inplace(empty, empty, empty, start=4, end=8) is empty
+    assert device_op.BaseDeviceAdaptor.apply_partial_rotary_inplace(empty, empty, empty, start=4, end=8) is empty
     cann_op.assert_not_called()
 
     # Contiguous same-dtype hits CANN delivered op.
     x = torch.zeros(2, 1, 8)
     cos = torch.ones(2, 1, 1, 4)
     sin = torch.ones(2, 1, 1, 4)
-    device_op.A6DeviceAdaptor.apply_partial_rotary_inplace(x, cos, sin, start=4, end=8)
+    device_op.BaseDeviceAdaptor.apply_partial_rotary_inplace(x, cos, sin, start=4, end=8)
     cann_op.assert_called_once()
 
     # Mixed dtype falls back to npu_rotary_mul.
     x_bf16 = torch.zeros(2, 1, 8, dtype=torch.bfloat16)
-    device_op.A6DeviceAdaptor.apply_partial_rotary_inplace(x_bf16, cos, sin, start=4, end=8)
+    device_op.BaseDeviceAdaptor.apply_partial_rotary_inplace(x_bf16, cos, sin, start=4, end=8)
     fallback_op.assert_called_once()
 
 
@@ -625,23 +610,4 @@ def test_a6_qli_metadata_buffer_size(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda _dev: SimpleNamespace(cube_core_num=48, vector_core_num=96),
         raising=False,
     )
-    assert device_op.A6DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 2048
-
-
-def test_a6_qli_delivered_op_selection(monkeypatch: pytest.MonkeyPatch) -> None:
-    from unittest.mock import MagicMock
-
-    from vllm_ascend.device import device_op
-
-    metadata_op = MagicMock(return_value="metadata")
-    quant_li_op = MagicMock()
-    monkeypatch.setattr(
-        device_op.A5DeviceAdaptor,
-        "_load_cann_quant_lightning_indexer_ops",
-        staticmethod(lambda: (metadata_op, quant_li_op)),
-    )
-    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A6))
-
-    assert device_op.A6DeviceAdaptor.get_dsa_lightning_indexer_op() is quant_li_op
-    assert device_op.A6DeviceAdaptor.get_dsa_lightning_indexer_metadata_op(device="npu", topk=8) == "metadata"
-    metadata_op.assert_called_once_with(topk=8)
+    assert device_op.A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 2048

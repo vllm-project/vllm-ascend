@@ -26,7 +26,6 @@ import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device import utils as device_utils
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -286,6 +285,22 @@ class BaseDeviceAdaptor:
         return 1024
 
     @staticmethod
+    @cache
+    def _load_cann_transformer_op(op_name: str, *, required: bool = True):
+        try:
+            import_module("cann_ops_transformer")
+        except ImportError as exc:
+            if required:
+                raise RuntimeError(
+                    f"cann_ops_transformer.{op_name} is required when enabled on this hardware profile."
+                ) from exc
+            return None
+        op = getattr(torch.ops.cann_ops_transformer, op_name, None)
+        if op is None and required:
+            raise RuntimeError(f"cann_ops_transformer.{op_name} is required when enabled on this hardware profile.")
+        return op
+
+    @staticmethod
     def mhc_pre(
         x: torch.Tensor,
         hc_fn: torch.Tensor,
@@ -296,7 +311,27 @@ class BaseDeviceAdaptor:
         norm_eps: float,
         hc_eps: float,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run the in-tree mHC pre-layer Sinkhorn custom op."""
+        """Dispatch mHC pre-layer Sinkhorn to CANN delivered op or in-tree custom op."""
+        if get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
+            op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_pre_sinkhorn")
+            # CANN mhc_pre_sinkhorn schema (aligned with #24409):
+            #   (x, phi, alpha, bias, hcMult, numIters, hcEps, normEps, outFlag, pre_mix)
+            # Note: hcEps precedes normEps (reversed vs in-tree npu_hc_pre_v2),
+            # outFlag=False returns 8 tensors whose first 3 are (hin, h_post, h_res),
+            # and h_res has flattened trailing dim (hc_mult * hc_mult).
+            hin, h_post, h_res = op(
+                x,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                hc_mult,
+                sinkhorn_iters,
+                hc_eps,
+                norm_eps,
+                False,
+                None,
+            )[:3]
+            return hin, h_post, h_res.unflatten(-1, (hc_mult, hc_mult))
         return torch.ops._C_ascend.npu_hc_pre_v2(x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, norm_eps, hc_eps)
 
     @staticmethod
@@ -306,7 +341,11 @@ class BaseDeviceAdaptor:
         post: torch.Tensor,
         comb: torch.Tensor,
     ) -> torch.Tensor:
-        """Run the in-tree mHC post-layer residual update custom op."""
+        """Dispatch mHC post-layer residual update to CANN delivered op or in-tree custom op."""
+        if get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
+            op = BaseDeviceAdaptor._load_cann_transformer_op("mhc_post")
+            # CANN mhc_post schema (aligned with #24409): (x=residual, h_res=comb, h_out=x, h_post=post).
+            return op(residual, comb, x, post)
         y = torch.ops._C_ascend.npu_hc_post(
             x.unsqueeze(dim=0),
             residual.unsqueeze(dim=0),
@@ -336,7 +375,49 @@ class BaseDeviceAdaptor:
         norm_eps: float,
         storage_block_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run the in-tree DeepSeek-V4 compressor custom op."""
+        """Dispatch DeepSeek-V4 compressor to CANN delivered op or in-tree custom op."""
+        if get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
+            op = BaseDeviceAdaptor._load_cann_transformer_op("compressor")
+            compressed_kv = op(
+                hidden_states,
+                wkv_weight,
+                wgate_weight,
+                state_cache,
+                ape,
+                compress_ratio,
+                state_block_table=state_block_table,
+                cu_seqlens=cu_seqlens,
+                seqused=None,
+                start_pos=start_pos,
+                coff=coff,
+                cache_mode=1,
+            )
+            if compressed_kv.numel() > 0:
+                # npu_rms_norm accepts weight in fp32 or matching the activation dtype.
+                if norm_weight.dtype not in (torch.float32, compressed_kv.dtype):
+                    norm_weight = norm_weight.to(compressed_kv.dtype)
+                compressed_kv, _ = torch_npu.npu_rms_norm(compressed_kv, norm_weight, norm_eps)
+                if rope_head_dim > 0:
+                    rows = compressed_kv.shape[0]
+                    head_dim = compressed_kv.shape[-1]
+                    BaseDeviceAdaptor.apply_partial_rotary_inplace(
+                        compressed_kv,
+                        rope_cos.reshape(rows, 1, 1, rope_head_dim),
+                        rope_sin.reshape(rows, 1, 1, rope_head_dim),
+                        start=head_dim - rope_head_dim,
+                        end=head_dim,
+                    )
+            # Block 0 is reserved as the null/padding block in vLLM Ascend KV cache
+            # (valid allocations start at block 1). Mask dummy decode positions
+            # targeting block 0 to -1 across the entire slot row (1D or 2D [block, offset]).
+            if slot_mapping.ndim == 1:
+                if storage_block_size > 0:
+                    in_null_block = (slot_mapping >= 0) & (slot_mapping < storage_block_size)
+                    slot_mapping = slot_mapping.masked_fill(in_null_block, -1)
+            else:
+                slot_mapping = torch.where(slot_mapping[:, :1] == 0, -1, slot_mapping)
+            return compressed_kv, slot_mapping
+
         compressed_kv = torch.ops._C_ascend.compressor(
             hidden_states,
             wkv_weight,
@@ -368,7 +449,15 @@ class BaseDeviceAdaptor:
         expert_replica_routing_table: torch.Tensor | None,
         **hash_kwargs,
     ):
-        """Run the in-tree DeepSeek-V4 hash gating custom op."""
+        """Dispatch DeepSeek-V4 hash gating to PTA (text-only) or in-tree custom op."""
+        # PTA npu_moe_gating_top_k does not support bias_vl or expert_replica_routing_table;
+        # route only text-only, non-EPLB hash gating through PTA and keep VL/EPLB on the custom op.
+        if (
+            get_current_hardware_profile().supports(HardwareCapability.MOE_GATING_TOP_K_HASH_PTA)
+            and bias_vl is None
+            and expert_replica_routing_table is None
+        ):
+            return torch_npu.npu_moe_gating_top_k(**hash_kwargs)
         return torch.ops._C_ascend.moe_gating_top_k_hash(
             **hash_kwargs,
             bias_vl=bias_vl,
@@ -385,6 +474,18 @@ class BaseDeviceAdaptor:
         work = x.unsqueeze(-2) if x.ndim == 2 else x
         work = work.unsqueeze(1) if work.ndim == 3 else work
         profile = get_current_hardware_profile()
+        if profile.supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED):
+            sin = -sin if inverse else sin
+            same_dtype = work.dtype == cos.dtype == sin.dtype
+            if same_dtype and work.is_contiguous() and cos.is_contiguous() and sin.is_contiguous():
+                op = BaseDeviceAdaptor._load_cann_transformer_op("inplace_partial_rotary_mul", required=False)
+                if op is not None:
+                    op(work, cos, sin, rotary_mode="interleave", partial_slice=[start, end])
+                    return x
+            rotary = work[..., start:end]
+            values, cos, sin = (rotary, cos, sin) if same_dtype else (rotary.float(), cos.float(), sin.float())
+            rotary.copy_(torch_npu.npu_rotary_mul(values, cos, sin, rotary_mode="interleave"))
+            return x
         supports_negate_sin = profile.supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN)
         torch.ops._C_ascend.inplace_partial_rotary_mul(
             work,
@@ -1522,6 +1623,32 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
+    def get_dsa_lightning_indexer_op():
+        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            return BaseDeviceAdaptor.get_dsa_lightning_indexer_op()
+        _, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        return quant_li_op
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_op(**kwargs):
+        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            return BaseDeviceAdaptor.get_dsa_lightning_indexer_metadata_op(**kwargs)
+        metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+        kwargs.pop("device", None)
+        return metadata_op(**kwargs)
+
+    @staticmethod
+    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
+        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            return 1024
+        # Matches CANN quant_lightning_indexer_metadata._calculate_metadata_size:
+        # 8 int32 records per (AIC + AIV) core, rounded up to a 1024-int32 boundary.
+        properties = torch.npu.get_device_properties(device)
+        core_size = 8 * (properties.cube_core_num + properties.vector_core_num)
+        alignment = 1024
+        return max(alignment, ((core_size + alignment - 1) // alignment) * alignment)
+
+    @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
         from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
 
@@ -1913,6 +2040,18 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         Returns (kv, None) to signal Part3 is a no-op."""
         if kv is None:
             return None, None
+        if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            from cann_ops_transformer.ops import indexer_quant_cache
+
+            indexer_quant_cache(
+                indexer_k_cache,
+                indexer_scale_cache,
+                kv.reshape(-1, kv.shape[-1]),
+                slot_mapping.reshape(-1),
+                quant_mode="fp8",
+                round_scale=False,
+            )
+            return kv, None
         torch.ops._C_ascend.indexer_compress_epilog_v2(
             indexer_compress_cache=indexer_full_cache.view(torch.uint8),
             x=kv,
@@ -1930,6 +2069,17 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
         """Warmup profiling for indexer quant+scatter."""
+        if get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
+            key = hidden_states.new_zeros((1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn)
+            scale = hidden_states.new_zeros((1, 1, 1, 1), dtype=torch.float32)
+            A5DeviceAdaptor.indexer_quant_scatter_part1(
+                hidden_states,
+                key,
+                None,
+                torch.full_like(slot_mapping, -1),
+                indexer_scale_cache=scale,
+            )
+            return
         dummy_cache_shape = (1, 1, 1, hidden_states.shape[-1])
         indexer_full_cache_dummy = torch.zeros(dummy_cache_shape, dtype=torch.uint8, device=hidden_states.device)
         torch.ops._C_ascend.indexer_compress_epilog_v2(
@@ -2496,284 +2646,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         )
 
 
-class A6DeviceAdaptor(A5DeviceAdaptor):
-    """Ascend 960 (A6) adaptor for CANN delivered DeepSeek-V4 Flash operators.
-
-    A6 keeps the ``FP8_OPTIMIZED`` semantic family so platform and model code
-    continue to select the FP8 paths. Its delivered-operator routing lives here
-    instead of adding hardware-specific branches to the shared adaptors.
-    """
-
-    @staticmethod
-    @cache
-    def _load_cann_transformer_op(op_name: str, *, required: bool = True):
-        try:
-            import_module("cann_ops_transformer")
-        except ImportError as exc:
-            if required:
-                raise RuntimeError(
-                    f"cann_ops_transformer.{op_name} is required when enabled on this hardware profile."
-                ) from exc
-            return None
-        op = getattr(torch.ops.cann_ops_transformer, op_name, None)
-        if op is None and required:
-            raise RuntimeError(f"cann_ops_transformer.{op_name} is required when enabled on this hardware profile.")
-        return op
-
-    @staticmethod
-    def get_dsa_lightning_indexer_op():
-        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-            return A5DeviceAdaptor.get_dsa_lightning_indexer_op()
-        _, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
-        return quant_li_op
-
-    @staticmethod
-    def get_dsa_lightning_indexer_metadata_op(**kwargs):
-        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-            return A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_op(**kwargs)
-        metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
-        kwargs.pop("device", None)
-        return metadata_op(**kwargs)
-
-    @staticmethod
-    def get_dsa_lightning_indexer_metadata_buffer_size(device: torch.device) -> int:
-        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-            return 1024
-        # Matches CANN quant_lightning_indexer_metadata._calculate_metadata_size:
-        # 8 int32 records per (AIC + AIV) core, rounded up to a 1024-int32 boundary.
-        properties = torch.npu.get_device_properties(device)
-        core_size = 8 * (properties.cube_core_num + properties.vector_core_num)
-        alignment = 1024
-        return max(alignment, ((core_size + alignment - 1) // alignment) * alignment)
-
-    @staticmethod
-    def mhc_pre(
-        x: torch.Tensor,
-        hc_fn: torch.Tensor,
-        hc_scale: torch.Tensor,
-        hc_base: torch.Tensor,
-        hc_mult: int,
-        sinkhorn_iters: int,
-        norm_eps: float,
-        hc_eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if not get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
-            return A5DeviceAdaptor.mhc_pre(x, hc_fn, hc_scale, hc_base, hc_mult, sinkhorn_iters, norm_eps, hc_eps)
-        op = A6DeviceAdaptor._load_cann_transformer_op("mhc_pre_sinkhorn")
-        # CANN mhc_pre_sinkhorn schema (aligned with #24409):
-        #   (x, phi, alpha, bias, hcMult, numIters, hcEps, normEps, outFlag, pre_mix)
-        # Note: hcEps precedes normEps (reversed vs in-tree npu_hc_pre_v2),
-        # outFlag=False returns 8 tensors whose first 3 are (hin, h_post, h_res),
-        # and h_res has flattened trailing dim (hc_mult * hc_mult).
-        hin, h_post, h_res = op(
-            x,
-            hc_fn,
-            hc_scale,
-            hc_base,
-            hc_mult,
-            sinkhorn_iters,
-            hc_eps,
-            norm_eps,
-            False,
-            None,
-        )[:3]
-        return hin, h_post, h_res.unflatten(-1, (hc_mult, hc_mult))
-
-    @staticmethod
-    def mhc_post(
-        x: torch.Tensor,
-        residual: torch.Tensor,
-        post: torch.Tensor,
-        comb: torch.Tensor,
-    ) -> torch.Tensor:
-        if not get_current_hardware_profile().supports(HardwareCapability.MHC_DELIVERED):
-            return A5DeviceAdaptor.mhc_post(x, residual, post, comb)
-        op = A6DeviceAdaptor._load_cann_transformer_op("mhc_post")
-        # CANN mhc_post schema (aligned with #24409): (x=residual, h_res=comb, h_out=x, h_post=post).
-        return op(residual, comb, x, post)
-
-    @staticmethod
-    def dsa_compressor(
-        hidden_states: torch.Tensor,
-        wkv_weight: torch.Tensor,
-        wgate_weight: torch.Tensor,
-        state_cache: torch.Tensor,
-        ape: torch.Tensor,
-        norm_weight: torch.Tensor,
-        rope_sin: torch.Tensor,
-        rope_cos: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        *,
-        state_block_table: torch.Tensor,
-        cu_seqlens: torch.Tensor,
-        start_pos: torch.Tensor,
-        rope_head_dim: int,
-        compress_ratio: int,
-        coff: int,
-        norm_eps: float,
-        storage_block_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if not get_current_hardware_profile().supports(HardwareCapability.COMPRESSOR_DELIVERED):
-            return A5DeviceAdaptor.dsa_compressor(
-                hidden_states,
-                wkv_weight,
-                wgate_weight,
-                state_cache,
-                ape,
-                norm_weight,
-                rope_sin,
-                rope_cos,
-                slot_mapping,
-                state_block_table=state_block_table,
-                cu_seqlens=cu_seqlens,
-                start_pos=start_pos,
-                rope_head_dim=rope_head_dim,
-                compress_ratio=compress_ratio,
-                coff=coff,
-                norm_eps=norm_eps,
-                storage_block_size=storage_block_size,
-            )
-        op = A6DeviceAdaptor._load_cann_transformer_op("compressor")
-        compressed_kv = op(
-            hidden_states,
-            wkv_weight,
-            wgate_weight,
-            state_cache,
-            ape,
-            compress_ratio,
-            state_block_table=state_block_table,
-            cu_seqlens=cu_seqlens,
-            seqused=None,
-            start_pos=start_pos,
-            coff=coff,
-            cache_mode=1,
-        )
-        if compressed_kv.numel() > 0:
-            # npu_rms_norm accepts weight in fp32 or matching the activation dtype.
-            if norm_weight.dtype not in (torch.float32, compressed_kv.dtype):
-                norm_weight = norm_weight.to(compressed_kv.dtype)
-            compressed_kv, _ = torch_npu.npu_rms_norm(compressed_kv, norm_weight, norm_eps)
-            if rope_head_dim > 0:
-                rows = compressed_kv.shape[0]
-                head_dim = compressed_kv.shape[-1]
-                A6DeviceAdaptor.apply_partial_rotary_inplace(
-                    compressed_kv,
-                    rope_cos.reshape(rows, 1, 1, rope_head_dim),
-                    rope_sin.reshape(rows, 1, 1, rope_head_dim),
-                    start=head_dim - rope_head_dim,
-                    end=head_dim,
-                )
-        # Block 0 is reserved as the null/padding block in vLLM Ascend KV cache
-        # (valid allocations start at block 1). Mask dummy decode positions
-        # targeting block 0 to -1 across the entire slot row (1D or 2D [block, offset]).
-        if slot_mapping.ndim == 1:
-            if storage_block_size > 0:
-                in_null_block = (slot_mapping >= 0) & (slot_mapping < storage_block_size)
-                slot_mapping = slot_mapping.masked_fill(in_null_block, -1)
-        else:
-            slot_mapping = torch.where(slot_mapping[:, :1] == 0, -1, slot_mapping)
-        return compressed_kv, slot_mapping
-
-    @staticmethod
-    def moe_gating_top_k_hash(
-        *,
-        bias_vl: torch.Tensor | None,
-        image_sentinel_lo: int,
-        image_sentinel_count: int,
-        expert_replica_routing_table: torch.Tensor | None,
-        **hash_kwargs,
-    ):
-        # PTA npu_moe_gating_top_k does not support bias_vl or expert_replica_routing_table;
-        # route only text-only, non-EPLB hash gating through PTA and keep VL/EPLB on the custom op.
-        if (
-            get_current_hardware_profile().supports(HardwareCapability.MOE_GATING_TOP_K_HASH_PTA)
-            and bias_vl is None
-            and expert_replica_routing_table is None
-        ):
-            return torch_npu.npu_moe_gating_top_k(**hash_kwargs)
-        return A5DeviceAdaptor.moe_gating_top_k_hash(
-            bias_vl=bias_vl,
-            image_sentinel_lo=image_sentinel_lo,
-            image_sentinel_count=image_sentinel_count,
-            expert_replica_routing_table=expert_replica_routing_table,
-            **hash_kwargs,
-        )
-
-    @staticmethod
-    def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):
-        if not get_current_hardware_profile().supports(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED):
-            return A5DeviceAdaptor.apply_partial_rotary_inplace(x, cos, sin, start=start, end=end, inverse=inverse)
-        if x.numel() == 0:
-            return x
-        work = x.unsqueeze(-2) if x.ndim == 2 else x
-        work = work.unsqueeze(1) if work.ndim == 3 else work
-        sin = -sin if inverse else sin
-        same_dtype = work.dtype == cos.dtype == sin.dtype
-        if same_dtype and work.is_contiguous() and cos.is_contiguous() and sin.is_contiguous():
-            op = A6DeviceAdaptor._load_cann_transformer_op("inplace_partial_rotary_mul", required=False)
-            if op is not None:
-                op(work, cos, sin, rotary_mode="interleave", partial_slice=[start, end])
-                return x
-        rotary = work[..., start:end]
-        values, cos, sin = (rotary, cos, sin) if same_dtype else (rotary.float(), cos.float(), sin.float())
-        rotary.copy_(torch_npu.npu_rotary_mul(values, cos, sin, rotary_mode="interleave"))
-        return x
-
-    @staticmethod
-    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
-        """Quantize q (fp8) and scatter kv into indexer cache."""
-        q, q_scale = A5DeviceAdaptor.indexer_quantize_query(q)
-        A6DeviceAdaptor.indexer_quant_scatter_part1(
-            kv,
-            indexer_k_cache,
-            indexer_full_cache,
-            slot_mapping,
-            indexer_scale_cache=indexer_scale_cache,
-        )
-        return q, q_scale, kv, None
-
-    @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping, indexer_scale_cache=None):
-        """Part1 of multi-stream indexer scatter.
-        Returns (kv, None) to signal Part3 is a no-op."""
-        if kv is None:
-            return None, None
-        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-            return A5DeviceAdaptor.indexer_quant_scatter_part1(
-                kv,
-                indexer_k_cache,
-                indexer_full_cache,
-                slot_mapping,
-                indexer_scale_cache=indexer_scale_cache,
-            )
-        from cann_ops_transformer.ops import indexer_quant_cache
-
-        indexer_quant_cache(
-            indexer_k_cache,
-            indexer_scale_cache,
-            kv.reshape(-1, kv.shape[-1]),
-            slot_mapping.reshape(-1),
-            quant_mode="fp8",
-            round_scale=False,
-        )
-        return kv, None
-
-    @staticmethod
-    def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
-        """Warmup profiling for indexer quant+scatter."""
-        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED):
-            return A5DeviceAdaptor.warmup_indexer_quant_scatter(hidden_states, slot_mapping)
-        key = hidden_states.new_zeros((1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn)
-        scale = hidden_states.new_zeros((1, 1, 1, 1), dtype=torch.float32)
-        A6DeviceAdaptor.indexer_quant_scatter_part1(
-            hidden_states,
-            key,
-            None,
-            torch.full_like(slot_mapping, -1),
-            indexer_scale_cache=scale,
-        )
-
-
 class Ascend310PDeviceAdaptor(BaseDeviceAdaptor):
     @classmethod
     def reshape_and_cache(
@@ -2837,21 +2709,12 @@ class Ascend310PDeviceAdaptor(BaseDeviceAdaptor):
 
 
 def get_device_adaptor() -> type["BaseDeviceAdaptor"]:
-    profile = get_current_hardware_profile()
-    # A6 shares the FP8_OPTIMIZED family with A5, but keeps its delivered-op
-    # routing in a dedicated adaptor. Select it by the profile's registered
-    # device identity so profile-driven dispatch and tests stay consistent.
-    if (
-        profile.device_adaptor_family is DeviceAdaptorFamily.FP8_OPTIMIZED
-        and getattr(profile, "_device_type", None) is AscendDeviceType.A6
-    ):
-        return A6DeviceAdaptor
     adaptor_by_family = {
         DeviceAdaptorFamily.STANDARD: BaseDeviceAdaptor,
         DeviceAdaptorFamily.FP8_OPTIMIZED: A5DeviceAdaptor,
         DeviceAdaptorFamily.COMPATIBILITY: Ascend310PDeviceAdaptor,
     }
-    return adaptor_by_family[profile.device_adaptor_family]
+    return adaptor_by_family[get_current_hardware_profile().device_adaptor_family]
 
 
 DeviceOperator: type["BaseDeviceAdaptor"] = get_device_adaptor()
