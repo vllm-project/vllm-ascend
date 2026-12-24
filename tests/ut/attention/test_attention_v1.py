@@ -778,15 +778,18 @@ class TestAscendAttentionBackendImpl(TestBase):
         metadata.attn_mask = None
         mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
 
-        with (
-            patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor),
-            patch(LARGE_HEAD_PREFILL_PATH, return_value=(torch.ones_like(query), None)) as mock_forward,
-        ):
-            result = self.impl_large_head.forward_impl(query, key, value, (), metadata, output)
+        for layout_name, expected_bnsd in (("LBNHC", False), ("LBHNC", True)):
+            self.mock_vllm_config.cache_config.kv_cache_layout = layout_name
+            with (
+                patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor),
+                patch(LARGE_HEAD_PREFILL_PATH, return_value=(torch.ones_like(query), None)) as mock_forward,
+            ):
+                result = self.impl_large_head.forward_impl(query, key, value, (), metadata, output)
 
-        mock_forward.assert_called_once()
-        self.assertIs(result, output)
-        self.assertTrue(torch.equal(result, torch.ones_like(query)))
+            mock_forward.assert_called_once()
+            self.assertIs(mock_forward.call_args.kwargs["use_bnsd"], expected_bnsd)
+            self.assertIs(result, output)
+            self.assertTrue(torch.equal(result, torch.ones_like(query)))
 
     def test_supported_head_prefill_uses_fia(self):
         query = torch.randn(2, 8, 64)

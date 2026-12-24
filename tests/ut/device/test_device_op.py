@@ -695,3 +695,65 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+
+
+@pytest.mark.parametrize("use_bnsd", [False, True])
+@pytest.mark.parametrize("num_kv_heads,block_size", [(2, 4), (4, 4)])
+def test_gather_paged_kv_to_dense_supports_strided_nhd_and_hnd_layouts(use_bnsd, num_kv_heads, block_size):
+    from vllm_ascend.device import utils as device_utils
+
+    num_blocks = 5
+    head_size = 8
+    dtype = torch.float32
+    shape = (
+        (num_blocks, num_kv_heads, block_size, head_size)
+        if use_bnsd
+        else (num_blocks, block_size, num_kv_heads, head_size)
+    )
+    itemsize = 4
+    comp_bytes = math.prod(shape[1:]) * itemsize
+    # Interleave K and V with extra block padding so both views are dim-0 strided.
+    page_stride = 2 * comp_bytes + 64
+    raw = torch.zeros(num_blocks * page_stride, dtype=torch.int8)
+    dense_strides = tuple(math.prod(shape[dim + 1 :]) for dim in range(len(shape)))
+    key_cache = torch.as_strided(
+        raw.view(dtype), shape, (page_stride // itemsize, *dense_strides[1:]), storage_offset=0
+    )
+    value_cache = torch.as_strided(
+        raw.view(dtype), shape, (page_stride // itemsize, *dense_strides[1:]), storage_offset=comp_bytes // itemsize
+    )
+    assert not key_cache.is_contiguous() and not value_cache.is_contiguous()
+
+    # Fill logical [block, token_in_block, head, dim] values identically regardless of layout.
+    logical = torch.arange(num_blocks * block_size * num_kv_heads * head_size, dtype=dtype).reshape(
+        num_blocks, block_size, num_kv_heads, head_size
+    )
+    if use_bnsd:
+        key_cache.copy_(logical.transpose(1, 2))
+        value_cache.copy_(-logical.transpose(1, 2))
+    else:
+        key_cache.copy_(logical)
+        value_cache.copy_(-logical)
+
+    block_table = torch.tensor([[3, 1, 0], [4, 2, 0]], dtype=torch.int32)
+    seq_lens = [6, 3]
+    dense_k, dense_v = device_utils._gather_paged_kv_to_dense(
+        key_cache,
+        value_cache,
+        block_table,
+        seq_lens,
+        num_kv_heads,
+        head_size,
+        use_bnsd=use_bnsd,
+    )
+
+    expected_k = torch.cat(
+        [
+            torch.cat([logical[3], logical[1][:2]], dim=0),
+            logical[4][:3],
+        ],
+        dim=0,
+    )
+    assert dense_k.is_contiguous() and dense_v.is_contiguous()
+    assert torch.equal(dense_k, expected_k)
+    assert torch.equal(dense_v, -expected_k)

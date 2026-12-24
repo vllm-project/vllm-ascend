@@ -982,9 +982,15 @@ class NPUWorker(GPUWorker):
         layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
         shares_attention_pool = False
         # V2 is the only model runner; its KV-cache helpers apply unconditionally.
-        from vllm_ascend.worker.v2.attn_utils import can_share_full_and_sliding_kv_cache, can_use_unified_kv_cache
+        from vllm_ascend.worker.v2.attn_utils import (
+            can_share_full_and_sliding_kv_cache,
+            can_use_unified_kv_cache,
+            uses_unified_kv_cache,
+        )
 
-        shares_attention_pool = can_share_full_and_sliding_kv_cache(self.vllm_config, per_layer_specs)
+        shares_attention_pool = can_share_full_and_sliding_kv_cache(
+            self.vllm_config, per_layer_specs
+        ) or uses_unified_kv_cache(self.vllm_config, kv_cache_groups, layout=layout)
         # Use the allocator's backend declaration for overlaid group storage;
         # model names alone do not establish that a shared pool is supported.
         declared_shared_pool = can_use_unified_kv_cache(self.vllm_config, kv_cache_groups)

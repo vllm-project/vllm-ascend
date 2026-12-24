@@ -1156,6 +1156,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     current_value=passed_value,
                     attn_metadata=attn_metadata,
                     is_prefill_no_cache=prefill_no_cache and not reads_shared_kv,
+                    use_bnsd=self.use_bnsd_kv_cache,
                     sparse_mode=0 if is_decode else 3,
                 )
 
@@ -1214,6 +1215,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 current_value=value,
                 attn_metadata=attn_metadata,
                 is_prefill_no_cache=False,
+                use_bnsd=self.use_bnsd_kv_cache,
                 sparse_mode=0 if decode_skips_mask else 3,
             )
             output[:num_decode_tokens] = decode_out.view(num_decode_tokens, self.num_heads, self.head_size)
@@ -1244,6 +1246,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 current_value=value,
                 attn_metadata=attn_metadata,
                 is_prefill_no_cache=False,
+                use_bnsd=self.use_bnsd_kv_cache,
                 sparse_mode=3,
             )
             n_prefill = num_tokens - num_decode_tokens
