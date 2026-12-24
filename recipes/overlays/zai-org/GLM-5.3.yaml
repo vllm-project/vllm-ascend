@@ -284,30 +284,6 @@ variants:
     hardware_overrides:
       ascend_950dt: *a5
 presets:
-  ascend_910b_core_python:
-    label: A2 core checkpoints (Python)
-    hardware: ascend_910b
-    variants: [default, bf16]
-    default: true
-    select: { frontend: python }
-  ascend_910c_core_python:
-    label: A3 core checkpoints (Python)
-    hardware: ascend_910c
-    variants: [default, bf16]
-    default: true
-    select: { frontend: python }
-  ascend_950dt_core_python:
-    label: 950DT core checkpoints (Python)
-    hardware: ascend_950dt
-    variants: [default, bf16]
-    default: true
-    select: { frontend: python }
-  ascend_950pr_8x_core_python:
-    label: 950PR core checkpoints (Python)
-    hardware: ascend_950pr_8x
-    variants: [bf16]
-    default: true
-    select: { frontend: python }
   ascend_950pr_fp8:
     label: Native FP8 on 950PR
     hardware: ascend_950pr_8x
@@ -652,7 +628,7 @@ presets:
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '30000'
       HCCL_EXEC_TIMEOUT: '1800'
       HCCL_CONNECT_TIMEOUT: '1800'
-      ASCEND_TRANSFER_TIMEOUT: '10000'
+      ASCEND_TRANSFER_TIMEOUT: '20000'
       MC_TRANSFER_TIMEOUT: '120'
       GLOO_SOCKET_IFNAME: $IFACE_NAME
       TP_SOCKET_IFNAME: $IFACE_NAME

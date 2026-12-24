@@ -10,6 +10,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.context_parallel.common_cp import DCPMetadataBuilderMixin
+from vllm_ascend.attention.context_parallel.generic_dcp import _validate_initial_dcp_kv_interleave
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     build_sfa_dcp_replicated_block_table,
@@ -17,7 +18,6 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.platform import _validate_initial_dcp_kv_interleave
 from vllm_ascend.utils import enable_sfa_dcp_sharded_indexer
 
 

@@ -349,6 +349,7 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+    from vllm_ascend.utils import vllm_version_is
 
     torch.manual_seed(71)
     device, block, width = "npu", 128, 656
@@ -399,8 +400,14 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
         block_table=torch.empty(0, dtype=torch.int32, device=device),
         slot_mapping=slots,
     )
-    cache.dummy_batch = True  # This component test has no Host-mirror connector.
-    cache.num_actual_tokens = rows
+    # This component test has no Host-mirror connector.
+    if vllm_version_is("0.35.0"):
+        cache.dummy_batch = True
+        cache.num_actual_tokens = rows
+    else:
+        from vllm.v1.hisparse.runtime import HiSparseForwardState
+
+        cache._forwards[None] = HiSparseForwardState(dummy_batch=True, num_actual_tokens=rows)
     impl.hisparse_cache = cache
     metadata = SimpleNamespace(
         pcp_partitioned=False,
@@ -447,7 +454,10 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
                 )
             )
             if not capture:
-                cache.num_actual_tokens = valid
+                if vllm_version_is("0.35.0"):
+                    cache.num_actual_tokens = valid
+                else:
+                    cache._forwards[None] = HiSparseForwardState(dummy_batch=True, num_actual_tokens=valid)
             raw.fill_(90)
             if graph is None:
                 actual = forward()

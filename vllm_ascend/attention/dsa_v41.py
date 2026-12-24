@@ -759,8 +759,7 @@ class AscendDSAV41Impl:
             return False
         swa = metadata.swa
         return self._mqa_decode_batch(swa) or (
-            swa.num_prefills == swa.num_actual_reqs > 0
-            and swa.num_decodes == 0
+            swa.num_prefills > 0
             and swa.causal is True
             and prepared_indexer.quantized_query.shape[0] == swa.num_actual_tokens
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
@@ -780,8 +779,9 @@ class AscendDSAV41Impl:
         if prepared_indexer.quantize_done is not None:
             torch.npu.current_stream().wait_event(prepared_indexer.quantize_done)
         if self._can_use_mqa(prepared_indexer, metadata):
-            # All eager prefill queries are live, including those without a
-            # retained SWA slot. Decode still uses slots to mask graph padding.
+            # Eager prefill and mixed batches use per-query causal bounds,
+            # since live queries can lack retained SWA slots. Decode-only
+            # batches still use slots to mask graph padding.
             slots = None if metadata.swa.num_prefills else metadata.swa.flat_slot_mapping
             plans = metadata.swa.flashmla_mqa_plans
             plan = plans.get(self.index_k_source_prefix) if plans else None
