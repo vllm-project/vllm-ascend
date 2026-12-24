@@ -118,7 +118,7 @@ TileKernels device caches and the Engram Triton kernel cache used by the framewo
 
 The hash layout, mask polarity and dispatch are covered by
 `tests/ut/models/test_engram_v2_model_state.py`. Run
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_gate.py`
+`tests/e2e/pull_request/ops/singlecard_ops/triton/test_engram_gate.py`
 on Ascend 950 for numerical comparisons with the unfused gate and exact
 comparisons for staging and replay padding.
 
@@ -177,7 +177,7 @@ and INT8 results exactly against a PyTorch reference. It does not validate
 host registration or MemFabric. Run it on a supported Ascend device with:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_host_lookup.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_engram_host_lookup.py
 ```
 
 Output has shape `[tokens * pad_heads, width]`. Only `local_heads` rows per token
@@ -206,7 +206,7 @@ Run the mapped-kernel accuracy and graph-replay tests on an NPU:
 
 ```bash
 python -m pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mapped_engram_lookup.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_mapped_engram_lookup.py
 ```
 
 The NPU tests compare against PyTorch gather/dequantization with exact BF16
@@ -220,7 +220,7 @@ Run the native encode/decode accuracy test on an NPU:
 
 ```bash
 python -m pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_offload_lookup.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_engram_offload_lookup.py
 ```
 
 It executes the production native lookup with synthetic owner slots, checks
@@ -365,7 +365,7 @@ remain distinct formats. Wrapper guards retain safe tensor lookup for
 unsupported layouts. Model Runner graph capture is outside this PR's scope.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_*.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_engram_*.py
 ```
 
 ### Grouped RMSNorm adapter

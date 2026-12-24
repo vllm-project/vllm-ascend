@@ -71,7 +71,7 @@ These arithmetic cases apply both BF16 criteria: at least 99% of elements within
 Graph replay cases update query, key and log-position inputs between replays.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mistral_mla_q.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_mistral_mla_q.py
 ```
 
 Target query ordering, NoPE behavior, SSMax enabled and disabled, and

@@ -53,10 +53,10 @@ There is no new standalone warmup registration in this file. Use the same public
 
 The paged scoring wrapper requires exactly six queries, dense matching layouts and supported dtypes before launch. The A5 test compares Q6 scoring with an independent CPU reference for both group-major R4/B511 and query-major R8/B255, including causal masks; Q5 and strided query inputs are rejected.
 
-[NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_indexpool_scores.py):
+[NPU test](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_indexpool_scores.py):
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_indexpool_scores.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_indexpool_scores.py
 ```
 
 Host/model regression entry:

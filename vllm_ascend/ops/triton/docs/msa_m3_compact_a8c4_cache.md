@@ -112,7 +112,7 @@ Run the MiniMax sparse attention and fused preparation integration tests.
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_msa_m3.py \
     tests/ut/models/minimax_m3/test_fused_sparse_prepare.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_union_prefill.py
 ```
 
 Check both FP8 Union accuracy and Decode compatibility before deployment.

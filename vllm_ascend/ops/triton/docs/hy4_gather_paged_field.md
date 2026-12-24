@@ -61,10 +61,10 @@ There is no new standalone warmup registration in this file. Use the same public
 
 The raw-byte checks pin the current implementation for empty and mixed tiles. Callers must rely on the selection mask even if the implementation changes its padding values.
 
-The [A5 tests](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_gather_paged_field.py) check raw bytes for 32 and 64 positions per request across empty, mixed and empty replays. A separate graph test compares the BF16 attention context with eager attention on independently gathered rows, using logical row 0 for every negative position in the reference. It covers interior holes, fully padded queries and a return to valid inputs. Each replay requires finite outputs, at least 99% of elements within `abs(actual - reference) <= (1 + abs(reference)) / 64`, and maximum absolute error at most 1.
+The [A5 tests](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_gather_paged_field.py) check raw bytes for 32 and 64 positions per request across empty, mixed and empty replays. A separate graph test compares the BF16 attention context with eager attention on independently gathered rows, using logical row 0 for every negative position in the reference. It covers interior holes, fully padded queries and a return to valid inputs. Each replay requires finite outputs, at least 99% of elements within `abs(actual - reference) <= (1 + abs(reference)) / 64`, and maximum absolute error at most 1.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_gather_paged_field.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_gather_paged_field.py
 ```
 
 Host/model regression entry:

@@ -71,7 +71,7 @@ Commit against an independent CPU FP64 recurrence and check recurrent fallback
 at the dispatch and workspace boundaries.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_kda_recoverssm_chunked_verify_npu.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_kda_recoverssm_chunked_verify_npu.py
 ```
 
 ## Example

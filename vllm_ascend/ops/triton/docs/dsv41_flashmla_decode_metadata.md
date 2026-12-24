@@ -28,5 +28,5 @@ The single-card test checks exact outputs at both page sizes with multiple
 requests, padding, and invalid slots.
 
 ```bash
-pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dsv41_flashmla_decode_metadata.py
+pytest tests/e2e/pull_request/ops/singlecard_ops/triton/test_dsv41_flashmla_decode_metadata.py
 ```

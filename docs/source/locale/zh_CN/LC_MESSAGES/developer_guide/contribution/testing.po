@@ -194,9 +194,9 @@ msgstr ""
 "ascend/blob/main/tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py)。"
 
 msgid ""
-"The nightly operator tests under `tests/e2e/nightly/single_node/ops/` run "
-"the same way:"
-msgstr "`tests/e2e/nightly/single_node/ops/` 下的夜间算子测试也以相同方式运行："
+"PR CI does not schedule the operator tests under `tests/e2e/pull_request/ops/`. "
+"Run them manually on the required hardware."
+msgstr "PR CI 不会调度 `tests/e2e/pull_request/ops/` 下的算子测试。请在对应硬件上手动运行。"
 
 msgid ""
 "A nightly model test is driven by a YAML case file. Set the two variables "

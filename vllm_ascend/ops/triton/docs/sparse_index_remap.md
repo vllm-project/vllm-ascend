@@ -50,6 +50,6 @@
 The tests cover top-k2048, DCP8/16 with interleave768/1536, non-power-of-two DCP/interleave configurations, INT32/INT64 boundaries up to the dtype maximum, negative sentinels, partial-product carry boundaries and all-invalid rows. Graph replay alternates large, small, mixed-width tiles and invalid indices to exercise both arithmetic widths. Sort/chunk boundaries, partial tiles, strided tensors and arbitrary leading dimensions are checked against an independent CPU integer oracle. Direct remap calls exercise the operator even when Kimi's owner-local candidate output would skip it. As an index-only operator, the precision requirement is bit-exact (`rtol=0, atol=0`). Historical FP32-reference timing is not evidence for the corrected large-index implementation.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_sfa_dcp.py -k remap
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dcp_pre_post.py -k remap
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_sfa_dcp.py -k remap
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_pre_post.py -k remap
 ```

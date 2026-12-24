@@ -58,7 +58,7 @@ The production wrapper uses a fixed vocabulary tile and chooses a power-of-two g
 
 ## Test Cases
 
-Accuracy tests live under `tests/e2e/nightly/single_node/ops/singlecard_ops/triton`:
+Accuracy tests live under `tests/e2e/pull_request/ops/singlecard_ops/triton`:
 
 - `test_compute_token_logprobs.py` — the public entry `compute_token_logprobs` at its production tile size. Vocabulary sizes are the real ones of mainstream models (LLaMA/LLaMA2/Mistral 32000, GPT-2 50257, ChatGLM 65024, LLaMA3 128256, Qwen2 151936) crossed with the `topk` values the sampler asks for (1, 2, 5, 10, 32, 64) and a batch size from the 1..64 request range. It also covers the `(1, 1)` edge case, extreme logits, determinism, row strides, and a fully masked first tile followed by a single finite token. The last case checks the exact logprobs `[-inf, 0]`.
 - `test_log_softmax.py` — the kernel invoked directly with `BLOCK_SIZE = 1024`, guarding the small-tile configuration.
@@ -67,7 +67,7 @@ Accuracy tests live under `tests/e2e/nightly/single_node/ops/singlecard_ops/trit
 The reference is `torch.nn.functional.log_softmax` in fp32 followed by `torch.gather`. As a reduction-type operator over the vocabulary, the tolerance is `atol=1e-4, rtol=1e-5` for fp32 input and `atol=1e-3, rtol=1e-4` for fp16 input.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_token_logprobs.py \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_log_softmax.py \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_topk_scores.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_compute_token_logprobs.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_log_softmax.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_compute_topk_scores.py
 ```

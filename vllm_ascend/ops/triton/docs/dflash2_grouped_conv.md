@@ -50,5 +50,5 @@ A previously compiled `dflash_head` can still reference the upstream operator. W
 Run the single-card tests from the repository root. They compare both projection sides against an independent FP32 reference and check dispatch, strided inputs, partial requests, graph replay and request boundaries.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dflash2_grouped_conv.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_dflash2_grouped_conv.py
 ```

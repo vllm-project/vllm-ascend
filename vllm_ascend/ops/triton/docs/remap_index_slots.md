@@ -22,6 +22,6 @@ Only shard count, page size and tile are constexpr; rank and slot count are
 runtime arguments. Warmup and graph capture use the same public wrapper.
 
 `test_indexer_dcp_group_slots_on_graph_replay` in
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py`
+`tests/e2e/pull_request/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py`
 checks TP2/TP4, shared/split tables, cross-page writes, padding and replay
 addresses against an independent PyTorch oracle.

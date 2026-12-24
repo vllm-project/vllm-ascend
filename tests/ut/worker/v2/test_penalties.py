@@ -10,7 +10,7 @@ mirrors and the specialization policy of the kernel signature.
 
 Device numerics (bit-exactness, dtypes, vocabulary tails, speculative decoding)
 are covered by
-``tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_penality.py``,
+``tests/e2e/pull_request/ops/singlecard_ops/triton/test_penality.py``,
 which needs an NPU and so cannot live here.
 """
 

@@ -57,9 +57,9 @@ compilation and replay if adding another cache layout.
 ## Test Cases
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py -k compressed_indexer_fp8_packet
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py -k compressed_indexer_fp8_packet
 pytest -sv tests/ut/ops/test_qsa_compressed_cache.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py -k 'segmented or compressed_indexer_fp8_packet'
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_compress_groups_with_ratio.py -k 'segmented or compressed_indexer_fp8_packet'
 ```
 
 The A5 packet test compares every byte, including unused slots, with the

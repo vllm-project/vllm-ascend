@@ -98,6 +98,6 @@ rows, extreme gate logits, independent row strides, graph replay and the real
 registered custom op under fullgraph Dynamo tracing.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/ops/triton/qwen4_exp/test_gate.py
 ```

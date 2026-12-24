@@ -89,7 +89,7 @@ within that model contract. Existing helper boundary fixtures are supplementary;
 they do not establish support for other models or arbitrary TopK configurations.
 
 Accuracy and interface cases are in
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py`.
+`tests/e2e/pull_request/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py`.
 
 | Category | Cases |
 | --- | --- |
@@ -111,7 +111,7 @@ counts instead of requiring a particular ordering of equally ranked block IDs.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=8 python -m pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py
 ```
 
 ## Ordered output and shared sentinel

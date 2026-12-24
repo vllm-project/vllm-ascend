@@ -34,7 +34,7 @@ The launch grid uses `idx_mapping_ptr.shape[0]`, rather than buffer capacity.
 Packed integer scores must exactly match the CPU reference, including empty histories, block boundaries and rightmost ties.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_local_scan.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_suffix_local_scan.py
 ```
 
 ## Example

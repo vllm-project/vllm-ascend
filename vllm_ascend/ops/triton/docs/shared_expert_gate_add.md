@@ -59,7 +59,7 @@ The independent reference is `torch.sigmoid(gate) * shared + routed`, with expli
 General accuracy follows the contribution quality bar: at least 99% of elements meet the dtype-specific mixed tolerance, with its maximum absolute error limit. Historical BF16 rounding regressions require exact agreement, including changed-input graph replay.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_shared_expert_gate_add.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_shared_expert_gate_add.py
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/test_shared_gate_add_compile.py tests/ut/ops/test_fused_moe.py -k "shared_gate_add or local_shared_expert_dp"
 ```
 

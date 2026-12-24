@@ -38,8 +38,8 @@ The caller copies ingestion cursor outputs back and owns request lifecycle.
 Corpus/index state and draft tokens require exact equality against CPU references and deterministic expected continuations. Cases include wraparound, overwrite, voting and document boundaries.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_corpus.py
-pytest -sv 'tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_finalize.py::test_kernel_feature_combinations[8-24-2048-True-True]'
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_suffix_corpus.py
+pytest -sv 'tests/e2e/pull_request/ops/singlecard_ops/triton/test_suffix_finalize.py::test_kernel_feature_combinations[8-24-2048-True-True]'
 ```
 
 ## Example

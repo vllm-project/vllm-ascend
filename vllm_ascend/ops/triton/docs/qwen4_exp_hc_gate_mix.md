@@ -160,7 +160,7 @@ directory:
 
 ```bash
 pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc.py
 ```
 
 Production binding and shared-wrapper coverage is provided by the supplemental
@@ -168,7 +168,7 @@ suite:
 
 ```bash
 pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_core.py
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_core.py
 ```
 
 It checks registration and full-graph capture for grouped Gemma RMSNorm, SiLU,

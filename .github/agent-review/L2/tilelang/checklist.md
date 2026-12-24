@@ -79,7 +79,7 @@ finding to a changed line and a concrete input or execution path.
   operator document following `vllm_ascend/ops/tilelang/docs/tilelang_description_specification.md`,
   update the inventory in `vllm_ascend/ops/tilelang/README.md`, and place
   new single-card accuracy tests under
-  `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`. Extend existing
+  `tests/e2e/pull_request/ops/tilelang/test_<operator>.py`. Extend existing
   operator tests in place. Check module-level `HAS_TILELANG` and `is_950()`
   skip guards and lazy `tilelang` imports. For CPU coverage, check eligibility,
   specialization and input validation under `tests/ut/ops/tilelang/`, shared

@@ -33,5 +33,5 @@
 Nightly NPU tests cover split views, feature stride two, non-power-of-two widths, zero-width fragments, empty inputs and changed graph inputs.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dcp_pre_post.py -k query_prep
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_pre_post.py -k query_prep
 ```
