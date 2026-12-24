@@ -1,9 +1,0 @@
-pr: 27520
-entries:
-  - category: performance
-    text: >-
-      GLM-5.3-Flash on Ascend 950 now fuses mHC Post and Pre for eligible
-      batches with TileLang and JIT warmup enabled. The next projection
-      reuses the updated residual to reduce memory traffic.
-    model: GLM-5.3-Flash
-    hardware: [A5]
