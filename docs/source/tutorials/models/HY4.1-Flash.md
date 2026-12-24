@@ -628,11 +628,13 @@ The evaluation settings and results are listed in Section 7.2. For DeepSWE-mini,
 
 The accuracy results are shown in the table below.
 
-| Dataset | Target Hardware | Result (%) |
-| --- | --- | ---: |
-| GPQA-Diamond | 950DT | 90.91 |
-| MMMU-Pro (Vision Only) | 950DT | 76.06 |
-| DeepSWE-mini | 950DT | 72.73 |
+| Dataset | Hardware | Score (%) | max-model-len | max-num-seqs | max_out_len | batch_size | generation_kwargs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| GPQA-Diamond | 950DT | 90.91 | 1048576 | 128 | 131072 | 16 | temperature=0.9, top_p=1.0 |
+| MMMU-Pro (Vision Only) | 950DT | 76.06 | 1048576 | 128 | 100000 | 16 | temperature=0.9, top_p=1.0 |
+| DeepSWE-mini | 950DT | 72.73 | 1048576 | 128 | 65536 | 22 | temperature=0.9, top_p=1.0 |
+
+For DeepSWE-mini, `batch_size` denotes the number of concurrent agent trials, and `max_out_len` applies to each model call.
 
 ## 8 Performance Evaluation
 
