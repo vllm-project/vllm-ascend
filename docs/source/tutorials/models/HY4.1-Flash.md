@@ -125,8 +125,8 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
 
     | Role | Host / NPUs | TP / DP | API Ports | DP RPC Port | KV Port |
     | --- | --- | --- | --- | ---: | ---: |
-    | Prefill | P / 0–3 | 1 / 4 | 19100–19103 | 25644 | 32000 |
-    | Decode | D / 0–7 | 1 / 8 | 19200–19207 | 25645 | 32100 |
+    | Prefill | P / 0–3 | 1 / 4 | 19100–19103 | 25644 | 32000–32003 |
+    | Decode | D / 0–7 | 1 / 8 | 19200–19207 | 25645 | 32100–32107 |
     | Coordinator | D | — | 18085 | — | — |
 
     On both hosts, use the container and role-specific checkpoint mount from [Section 4.1](#41-docker-image-installation). The runtime must include vLLM Ascend, `memcache_hybrid`, MemFabric, and device URMA support. Set `PREFILL_HOST_IP` and `DECODE_HOST_IP` to reachable data-network addresses in each terminal. Allow the ports above, MemCache ports `50381`–`50383`, and the MemFabric configuration store range `42000`–`43000` between hosts.
@@ -137,6 +137,8 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
 
     On host P, save these files in the launcher directory. Replace `<PREFILL_HOST_IP>` with the data IP of host P.
 
+    The KV port ranges above include the handshake port for each DP rank. Keep the base ports in the launch scripts. For this DRAM-only pool, the eviction thresholds use the MemCache defaults of 90% and 80%.
+
     **`mmc-meta.conf`**
 
     ```ini
@@ -145,9 +147,11 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
     ock.mmc.meta_service.metrics_url = http://<PREFILL_HOST_IP>:50383
     ock.mmc.log_level = info
     ock.mmc.log_output_target = screen
-    ock.mmc.evict_threshold_high = 40
-    ock.mmc.evict_threshold_low = 25
+    ock.mmc.evict_threshold_high = 90
+    ock.mmc.evict_threshold_low = 80
     ```
+
+    Use `device_urma` for device-side UB on 950DT. For a UBoE parameter network, use `device_uboe` instead. Use the same protocol for the provider and all workers.
 
     **`mmc-provider.conf`**
 
@@ -156,7 +160,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
     ock.mmc.local_service.config_store_url = tcp://<PREFILL_HOST_IP>:50382
     ock.mmc.log_level = info
     ock.mmc.log_output_target = screen
-    ock.mmc.local_service.protocol = device_sdma
+    ock.mmc.local_service.protocol = device_urma
     ock.mmc.local_service.world_size = 64
     ock.mmc.local_service.max.dram.size = 512GB
     ock.mmc.local_service.hbm.size = 0GB
@@ -371,8 +375,8 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
         --compilation-config '{
             "mode": 0,
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "decode_cudagraph_capture_request_sizes": [1,2,3,4,5,6,7,8,16,32,64,128],
-            "max_decode_cudagraph_capture_tokens": 512
+            "decode_cudagraph_capture_request_sizes": [1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,32,40,48,56,64,80,96,112,128],
+            "max_decode_cudagraph_capture_tokens": 768
         }' \
         --speculative-config '{
             "method": "dfly",
@@ -423,6 +427,8 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
             }
         }'
     ```
+
+    With five draft tokens, a full verification batch of 128 requests per Decode rank requires 128 × 6 = 768 tokens. Intermediate graph sizes reduce padding but increase capture time and HBM use. Check the captured shapes and available KV capacity at startup. For smaller batches, lower the largest request size and token cap together.
 
     #### Start the Engines
 
@@ -524,6 +530,8 @@ Each worker should return HTTP 200. The model list should include `hy4.1-flash`.
 ```bash
 curl -fsS "http://${PREFILL_HOST_IP}:50383/metrics" | grep '^memcache_segment_capacity_bytes'
 ```
+
+To verify pool reuse, send a fresh prefix spanning several complete KV blocks to one Prefill rank. After the write completes, repeat the prefix on a different Prefill rank with a cold local cache. Check routing in the worker logs. Compare the second rank’s `vllm:external_prefix_cache_hits_total` and the metadata service’s successful GET counters before and after the second request. Capacity and lookup hits alone do not confirm a KV read.
 
 ### 6.1 Text
 
