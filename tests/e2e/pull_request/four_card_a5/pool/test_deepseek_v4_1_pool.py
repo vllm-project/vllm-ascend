@@ -323,6 +323,10 @@ def test_deepseek_v4_1_flash_dp8_tp1_dspark_pool_watch() -> None:
         prompt_ids=prompt_ids,
         perf_prompt_tokens=POOL_PERF_PROMPT_TOKENS,
         token_identity=False,
+        # One warm-up request per DP rank in each round: the engine spreads a
+        # batch over the eight ranks, so every rank stores and then loads the
+        # prefix before the first timed wave.
+        perf_warmup_requests=DATA_PARALLEL_SIZE,
         # Build the pool leg first so a pool-side pod kill surfaces without
         # paying for the control leg.
         pool_first=True,

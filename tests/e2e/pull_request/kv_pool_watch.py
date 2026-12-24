@@ -701,11 +701,13 @@ def _collect_perf(
     probe_hits: dict[str, int] | None = None,
     pool_leg: bool = False,
     trim_waves: bool = True,
+    warmup_requests: int = AB_WARMUP_REQUESTS,
 ) -> float:
     """Return input throughput of the timed waves.
 
-    The default sampling is two warmup rounds of two requests, eight waves of
-    sixteen requests, the first wave discarded, and the mean of waves 2-8 after
+    The default sampling is two warmup rounds of ``warmup_requests`` requests
+    (two by default), eight waves of sixteen requests, the first wave
+    discarded, and the mean of waves 2-8 after
     dropping the two lowest and the highest per-wave throughput. A single wave
     can stall for a process-wide reason that has nothing to do with the pool
     (graph capture, a lazily built collective path, a store poll), and a plain
@@ -753,7 +755,7 @@ def _collect_perf(
         # not measure an under-populated block.
         runner.generate_greedy([warmup_prompt] * AB_CONCURRENCY, 1)
     for _ in range(AB_WARMUP_ROUNDS):
-        runner.generate_greedy([warmup_prompt] * AB_WARMUP_REQUESTS, 1)
+        runner.generate_greedy([warmup_prompt] * warmup_requests, 1)
     time.sleep(AB_PERF_SETTLE_SECONDS)
 
     if probe_hits is not None:
@@ -975,6 +977,7 @@ def run_pool_ab(
     acceptance_ratio: float | None = None,
     trim_perf_waves: bool = True,
     after_perf: Callable[[Any], None] | None = None,
+    perf_warmup_requests: int = AB_WARMUP_REQUESTS,
 ) -> PoolABReport:
     """Compare pool/control legs, requiring A/B throughput >= ``throughput_ratio``.
 
@@ -1026,6 +1029,7 @@ def run_pool_ab(
                     probe_hits=probe if perf_assert_equal_hits else None,
                     pool_leg=use_pool,
                     trim_waves=trim_perf_waves,
+                    warmup_requests=perf_warmup_requests,
                 )
                 perf_probe[leg] = probe
                 if perf_assert_equal_hits:
