@@ -215,6 +215,239 @@ presets:
       for per-rank HCCL port isolation and the MindIE Motor Coordinator for
       request routing. Keep KV Offload set to Off for direct PD transfer.
 
+  ascend_950dt_p4d8_memcache:
+    label: 950DT P4D8 with MemCache (32 GiB DRAM)
+    hardware: ascend_950dt
+    strategy: pd_cluster
+    variants: [ascend_w4a4_w4a8_950dt]
+    description: W4A4 Prefill DP4 reuses a shared KV pool on host P. W4A8 Decode DP8 receives KV over MemFabric.
+    select:
+      frontend: python
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      kv_offload: ascend_store_memcache
+      features: {tool_calling: true, reasoning: true, spec_decoding: true}
+    router_port: 18085
+    pd_launch:
+      hosts: [p, d]
+      proxy: {host: d}
+      setup_url: https://github.com/vllm-project/vllm-ascend/pull/28216
+      memcache_storage: dram
+      memcache_client_only: true
+      model_path: ${MODEL_PATH}
+      container:
+        ipc: host
+        note: Use an image with memcache_hybrid, MemFabric and device URMA support on both hosts.
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}" || exit 1
+        volumes:
+          - ${MODEL_PATH}:${MODEL_PATH}:ro
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+        passthrough_env: [MODEL_PATH, MEMCACHE_CONFIG_DIR, IFACE_NAME]
+      pool_config:
+        - id: meta
+          label: mmc-meta.conf
+          roles: [prefill]
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:50381
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P}:50382
+            ock.mmc.meta_service.metrics_url = http://${HOST_P}:50383
+            ock.mmc.log_level = info
+            ock.mmc.log_output_target = screen
+            ock.mmc.evict_threshold_high = 40
+            ock.mmc.evict_threshold_low = 25
+        - id: provider
+          label: mmc-provider.conf
+          roles: [prefill]
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-provider.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:50381
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P}:50382
+            ock.mmc.log_level = info
+            ock.mmc.log_output_target = screen
+            ock.mmc.local_service.protocol = device_sdma
+            ock.mmc.local_service.world_size = 64
+            ock.mmc.local_service.max.dram.size = 512GB
+            ock.mmc.local_service.hbm.size = 0GB
+            ock.mmc.local_service.dram.size = 32GB
+            ock.mmc.local_service.storage.enabled = false
+        - id: worker
+          label: mmc-worker.conf
+          roles: [prefill, decode]
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-worker.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P}:50381
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P}:50382
+            ock.mmc.log_level = info
+            ock.mmc.log_output_target = screen
+            ock.mmc.local_service.protocol = device_sdma
+            ock.mmc.local_service.world_size = 64
+            ock.mmc.local_service.max.dram.size = 512GB
+            ock.mmc.local_service.hbm.size = 0GB
+            ock.mmc.local_service.dram.size = 0GB
+            ock.mmc.local_service.storage.enabled = false
+      pool_service:
+        - id: metaservice
+          label: MemCache MetaService
+          host: p
+          ready_when: Wait for ports 50381 and 50382 to accept connections on host P.
+          command: |-
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+        - id: provider-p
+          label: 32 GiB DRAM provider
+          host: p
+          memcache_config: provider
+          memcache_storage: dram
+          ready_when: Wait for MemCache LocalService READY and keep both services running.
+          command: |-
+            export ASCEND_RT_VISIBLE_DEVICES=0
+            export ASCEND_ENABLE_USE_FABRIC_MEM=1 ACL_OP_INIT_MODE=2
+            export MF_CONFIG_STORE_PORT_START=42000 MF_CONFIG_STORE_PORT_END=43000
+            export MF_DEVICE_URMA_ENABLE_UBOE=1
+            python3 -u - <<'PY'
+            import signal
+            from memcache_hybrid import DistributedObjectStore
+
+            store = DistributedObjectStore()
+            result = store.init(0)
+            if result != 0:
+                raise RuntimeError(f"MemCache LocalService init failed: {result}")
+            print("MemCache LocalService READY", flush=True)
+            while True:
+                signal.pause()
+            PY
+    env:
+      MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-worker.conf
+      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+      MF_CONFIG_STORE_PORT_START: '42000'
+      MF_CONFIG_STORE_PORT_END: '43000'
+      MF_DEVICE_URMA_ENABLE_UBOE: '1'
+      ACL_OP_INIT_MODE: '2'
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_OP_EXPANSION_MODE: CCU_MS
+      HCCL_USE_NET_LAYER: '0'
+      PYTHONHASHSEED: '0'
+    roles:
+      prefill:
+        parallelism: dep
+        tp: 1
+        dp: 4
+        rank_arg: start_rank
+        processes:
+          - id: p0
+            host: p
+            devices: [0, 1, 2, 3]
+            dp_start: 0
+            local_dp: 4
+            http_port: 19100
+            http_ports: [19100, 19101, 19102, 19103]
+        args: [--data-parallel-address, $HOST_IP, --data-parallel-rpc-port, '29500', --enforce-eager]
+        remove_args: [--speculative-config]
+        json_args:
+          --compilation-config:
+            mode: 0
+            cudagraph_mode: NONE
+          --additional-config:
+            enable_mlapo: false
+            enable_fused_mc2: 0
+            multistream_overlap_shared_expert: true
+            ascend_compilation_config:
+              enable_npugraph_ex: false
+            enable_flashcomm1: false
+            enable_shared_expert_dp: true
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_producer
+            kv_port: 32000
+            engine_id: hy41-prefill
+            kv_load_failure_policy: fail
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_producer
+                  kv_port: 32000
+                  kv_buffer_device: npu
+                  kv_connector_extra_config:
+                    prefill: {dp_size: 4, tp_size: 1, pp_size: 1, pcp_size: 1, dcp_size: 1}
+                    decode: {dp_size: 8, tp_size: 1, pp_size: 1, pcp_size: 1, dcp_size: 1}
+                    transfer_backend: memfabric
+                    memfabric_transfer_protocol: device_urma
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_producer
+                  kv_connector_extra_config:
+                    backend: memcache
+                    use_layerwise: true
+                    enable_lookup: true
+                    save_decode_cache: false
+      decode:
+        parallelism: dep
+        tp: 1
+        dp: 8
+        rank_arg: start_rank
+        processes:
+          - id: d0
+            host: d
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 19200
+            http_ports: [19200, 19201, 19202, 19203, 19204, 19205, 19206, 19207]
+        args: [--data-parallel-address, $HOST_IP, --data-parallel-rpc-port, '29501', --cudagraph-metrics]
+        json_args:
+          --compilation-config:
+            mode: 0
+            cudagraph_mode: FULL_DECODE_ONLY
+          --additional-config:
+            enable_mlapo: false
+            enable_fused_mc2: 0
+            multistream_overlap_shared_expert: true
+            enable_flashcomm1: false
+            ascend_compilation_config:
+              enable_npugraph_ex: false
+            scheduler_config:
+              recompute_scheduler_enable: true
+          --kv-transfer-config:
+            kv_connector: MultiConnector
+            kv_role: kv_consumer
+            kv_port: 32100
+            engine_id: hy41-decode
+            kv_load_failure_policy: fail
+            kv_connector_extra_config:
+              prefill: null
+              decode: null
+              connectors:
+                - kv_connector: MooncakeConnectorV2
+                  kv_role: kv_consumer
+                  kv_port: 32100
+                  kv_buffer_device: npu
+                  kv_connector_extra_config:
+                    prefill: {dp_size: 4, tp_size: 1, pp_size: 1, pcp_size: 1, dcp_size: 1}
+                    decode: {dp_size: 8, tp_size: 1, pp_size: 1, pcp_size: 1, dcp_size: 1}
+                    transfer_backend: memfabric
+                    memfabric_transfer_protocol: device_urma
+                - kv_connector: AscendStoreConnector
+                  kv_role: kv_consumer
+                  kv_connector_extra_config:
+                    backend: memcache
+                    use_layerwise: false
+                    enable_lookup: false
+                    save_decode_cache: false
+    runbook: >-
+      Set IFACE_NAME to the local data interface. Use the W4A4 checkpoint on P
+      and W4A8 on D. Reserve 32 GiB of DRAM on P in addition to Engram memory.
+      Start MetaService and the provider before the workers. Check Prefill logs
+      for puts and hits on repeated prompts. Decode reads KV directly from P.
+
 hardware_notes:
   ascend_950dt:
     title: HY4.1 Flash colocated and PD serving on Ascend 950DT
@@ -222,8 +455,9 @@ hardware_notes:
       For colocated serving, use W4A8 on eight NPUs with DP8 and expert
       parallelism. For PD, use four NPUs for W4A4 Prefill and eight NPUs for W4A8 Decode on separate
       hosts. Prepare the matching quantized checkpoints, Engram tables and
-      embedded Decode DFly weights. Set KV Offload to Off; live Mooncake V2
-      transfer and host-resident Engram tables remain enabled.
+      embedded Decode DFly weights. Choose the MemCache preset to reuse
+      Prefill KV blocks across requests, or the direct preset for transfer
+      without a pool. Both keep Engram tables in host memory.
       Replace the source model ID in each generated command with the
       corresponding local checkpoint path and mount the weights in their
       worker containers. PD uses HIXL automatic endpoint discovery. Use the
@@ -234,7 +468,29 @@ hardware_notes:
 
 guide_sections:
   ascend: |-
-    ## Two-host P4D8 on Ascend 950DT
+    ## P4D8 with a MemCache pool on Ascend 950DT
+
+    Select the MemCache preset and choose the new pool option to generate
+    the configuration files, pool services and worker commands. To reuse a
+    running pool, keep the existing pool option and supply the matching
+    configuration files. Set `HOST_P` and `HOST_D` to the two data
+    network addresses. Set `MODEL_PATH` to the local W4A4 checkpoint on P
+    and W4A8 checkpoint on D. Use an absolute `MEMCACHE_CONFIG_DIR` on each
+    host. Allow ports 50381–50383 and 42000–43000 between the hosts.
+
+    Start MetaService and the 32 GiB provider on P before launching either
+    worker group. Both groups use zero-capacity clients. Check the capacity
+    on P with the following command.
+
+    ```bash
+    curl -fsS "http://${HOST_P}:50383/metrics" | grep '^memcache_segment_capacity_bytes'
+    ```
+
+    Prefill looks up and stores blocks layer by layer. Decode receives KV
+    through MooncakeConnectorV2 over MemFabric device URMA. It neither
+    looks up nor writes back blocks. Use the proxy generated by this preset.
+
+    ## Direct P4D8 without a pool on Ascend 950DT
 
     Run W4A4 Prefill with DP4 on NPUs 0–3 of the Prefill host and W4A8 Decode
     with DP8 on NPUs 0–7 of the Decode host. Each process has one local rank.

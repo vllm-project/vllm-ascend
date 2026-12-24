@@ -4,4 +4,5 @@ entries:
     text: >-
       The HY4.1-Flash recipe for Ascend 950DT covers single-host W4A8 DP8
       serving and two-host deployment with W4A4 Prefill DP4 and W4A8 Decode
-      DP8. It includes per-rank launch commands and MindIE Motor routing.
+      DP8. The P4D8 presets support direct KV transfer or a shared 32 GiB
+      MemCache pool for Prefill.
