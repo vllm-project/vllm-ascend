@@ -31,6 +31,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 from .attention import AscendHYV4FlashAttention
 from .attention_backend import FlashAttentionBackend
 from .config import group_hy4_packed_cache
+from .dfly_config import extra_target_ignored_prefixes
 from .engram import FlashEngram, FlashModelState, FlashNgramHashState
 
 
@@ -247,6 +248,20 @@ class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
             lookback_token_ids,
             prepared_engram,
         )
+
+    def _target_weights(self, weights):
+        ignored = extra_target_ignored_prefixes(self.config)
+
+        def filtered():
+            for name, value in weights:
+                if not name.startswith(ignored):
+                    yield name, value
+                    continue
+                if name in self._seen_weights:
+                    raise ValueError(f"Duplicate Flash checkpoint weight: {name}")
+                self._seen_weights.add(name)
+
+        return super()._target_weights(filtered() if ignored else weights)
 
     def load_weights(self, weights):
         return super().load_weights(remap_block_fp8_scale(name, value, self.quant_config) for name, value in weights)
