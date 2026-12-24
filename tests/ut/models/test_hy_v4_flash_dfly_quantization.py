@@ -305,7 +305,7 @@ def test_fuse012_reload_updates_packed_gates_in_place(monkeypatch):
     monkeypatch.setattr("vllm.models.hy_v4.nvidia.dfly.ReplicatedLinear", lambda *args, **kwargs: torch.nn.Identity())
     draft = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
     torch.nn.Module.__init__(draft)
-    draft.config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-6, attn_post_proj_norm=False)
+    draft.config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-6, attn_post_proj_norm=False, mtp_fusion="fuse012")
     draft.layers = torch.nn.ModuleList()
     draft.ffn_width = 4
     with set_current_vllm_config(VllmConfig()):
