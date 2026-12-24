@@ -1638,7 +1638,7 @@ After completing the [Remote H2D checks](#remote-h2d-requirements-and-verificati
 | `get_sub_timeout_ms` | int | 0 | No | 0 or positive integer (ms) | Timeout for `mget_h2d_from_multi_buffers` to wait for objects to become ready (ms); `0` means no waiting. It may be greater than `request_timeout_ms`; the Yuanrong Get path expands that call's RPC timeout to accommodate the configured object-ready wait. |
 | `enable_remote_h2d` | bool | false | No | true / false | Passed to Yuanrong `HeteroClient.enable_remote_h2d`. Use `true` only after the Remote H2D requirements are met. |
 | `remote_h2d_transport_backend` | str | HIXL | No | HIXL / P2P_TRANSFER | Set to `HIXL` for Worker `--remote_h2d_link_type HCCS` or `P2P_TRANSFER` for `ROCE`. |
-| `enable_dev_mem_pregister` | bool | false | No | true / false | Set to `true` for HCCS Buffer Pool to pre-register device memory on the client. RoCE (`P2P_TRANSFER`) skips pre-registration. |
+| `enable_dev_mem_pregister` | bool | false | No | true / false | For HCCS Buffer Pool, set this flag to `true` to pre-register device memory on the client. It takes effect only when `enable_remote_h2d=true` and `remote_h2d_transport_backend="HIXL"`. RoCE (`P2P_TRANSFER`) always skips pre-registration. |
 | `use_layerwise` | bool | false | No | true / false | Must match `kv_connector_extra_config.use_layerwise`. When `false`, the scheduler-side Yuanrong store skips initialization because non-layerwise lookup is delegated to the TP0 worker. When `true`, the scheduler initializes a metadata-only Yuanrong client with Remote H2D disabled, so it does not create a HIXL engine. |
 
 </details>
@@ -1680,7 +1680,10 @@ hccn_tool -i <local_npu_id> -ip -g
 hccn_tool -i <local_npu_id> -ping -g address <remote_npu_ip>
 ```
 
-If these checks fail, set `enable_remote_h2d` to `false` in `yuanrong.json` to use the default Datasystem transfer path.
+If the Remote H2D checks fail, disable Remote H2D on both sides to use the default Datasystem transfer path:
+
+1. **Worker:** A non-empty `--remote_h2d_device_ids` enables Remote H2D on the Worker. Start or restart the Worker with the Step 3 command ending at `--sc_stream_socket_num 0` (no trailing backslash). This omits `--remote_h2d_device_ids`, `--remote_h2d_link_type`, and `--remote_h2d_hccs_buffer_pool`.
+2. **Client:** Set `enable_remote_h2d` to `false` in `yuanrong.json` and unset `DS_RH2D_LINK_TYPE` and `DS_RH2D_HCCS_BUFFER_POOL` before starting or restarting vLLM Ascend.
 
 #### Step 5: Run AscendStoreConnector (Yuanrong Backend)
 
