@@ -370,18 +370,17 @@
 #
 #   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
 #    Why:
-#       Upstream rejects every Qwen4Exp speculative method except native MTP
+#       vLLM 0.35.0 rejects every Qwen4Exp speculative method except native MTP
 #       and n-gram, before the Ascend DFlash2 drafter can be initialized.
 #    How:
 #       Suppress only that exact rejection for a DFlash2DraftModel draft using
 #       the dflash method. Other drafts and all other validation errors retain
 #       upstream behavior.
 #    Related PR (if no, explain why):
-#       No upstream PR currently exposes a backend-specific speculative-method
-#       extension point for Qwen4Exp.
+#       https://github.com/vllm-project/vllm/pull/72364
 #    Future Plan:
-#       Remove this guard once upstream permits backend-registered DFlash2
-#       drafts for Qwen4Exp.
+#       Remove this wrapper when support for vLLM 0.35.0 ends. Upstream main
+#       already accepts DFlash on out-of-tree platforms.
 #
 # ** 22. File: platform/patch_torch_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1012,19 +1011,19 @@
 #       `weight_scale`/`scale_bias` params the checkpoint ships), failing with
 #       a KeyError.
 #    How：
-#       For same-checkpoint drafts (`draft_model_config.model ==
-#       model_config.model`), temporarily redirect `get_draft_quant_config` to
-#       the target quant config during `load_dspark_model`, then restore it.
-#       Self-contained drafts (e.g. Qwen3 DSpark speculators) keep their own
-#       quant config.
+#       For drafts that use the target's quantization scheme, temporarily
+#       redirect `get_draft_quant_config` to the target quant config during
+#       `load_dspark_model`, then restore it. Self-contained drafts (e.g. Qwen3
+#       DSpark speculators) and Mistral Large 4's same-checkpoint BF16 draft
+#       keep their own quant config.
 #       Mark draft reconstruction for platform validation (PR #20570).
 #       Disabled drafts may inherit the target collection phase; additional_config
 #       and the existing Ascend config initialization behavior remain unchanged.
 #    Related PR:
 #       https://github.com/vllm-project/vllm-ascend/pull/20570
 #    Future Plan:
-#       Remove this patch once upstream `load_dspark_model` inherits the target
-#       quant config for same-checkpoint drafts.
+#       Remove this patch once upstream `load_dspark_model` supports
+#       same-checkpoint drafts that require the target's quant config.
 #       Remove the draft scope when upstream exposes draft construction context
 #       to the platform validation hook.
 #

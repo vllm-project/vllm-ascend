@@ -157,7 +157,8 @@ def test_native_target_exposes_fp32_projection_to_the_shared_draft_head(monkeypa
     monkeypatch.setattr(model, "is_decode_consumer", lambda config: True)
     monkeypatch.setattr(model.HYV4ForCausalLM, "__init__", init_target)
     monkeypatch.setattr(model.AscendHYV4FlashForCausalLM, "init_weight_loading", lambda self, config: None)
-    target = model.AscendHYV4FlashForCausalLM(vllm_config=SimpleNamespace())
+    config = SimpleNamespace(parallel_config=SimpleNamespace(enable_eplb=False))
+    target = model.AscendHYV4FlashForCausalLM(vllm_config=config)
     assert target.lm_head is head
     assert head.projection_hook is (project_fp32_head if existing_hook is None else existing_hook)
 

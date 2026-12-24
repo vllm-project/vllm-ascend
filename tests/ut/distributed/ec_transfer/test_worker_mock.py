@@ -271,9 +271,9 @@ def test_submit_failure_propagates_without_releasing_descriptors(monkeypatch):
     assert worker._buf_pool._pool == []
 
 
-def test_upstream_completion_recycles_npu_transfer_resources():
-    worker = make_worker()
-    worker._stream_pool = []
+def test_upstream_completion_recycles_npu_transfer_resources(monkeypatch):
+    patch_init_dependencies(monkeypatch)
+    worker = AscendECCPUWorker(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)))
     bufs = worker._buf_pool.acquire(1)
     stream = FakeStream()
     start_event = FakeEvent()
@@ -291,9 +291,12 @@ def test_upstream_completion_recycles_npu_transfer_resources():
         ]
     )
 
-    completed = worker._collect_finished(inflight, "save")
+    worker._inflight_saves = inflight
+    metadata = worker.build_connector_worker_meta()
 
-    assert completed == ["hash"]
+    assert metadata is not None
+    assert metadata.completed_saves == ["hash"]
+    assert metadata.completed_loads == []
     assert inflight == deque()
     assert worker._buf_pool._pool == [bufs]
     assert worker._stream_pool == [stream]

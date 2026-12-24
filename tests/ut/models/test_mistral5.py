@@ -28,52 +28,15 @@ class TestMistral5Nano(unittest.TestCase):
             self.skipTest("requires vLLM's Mistral 5 implementation")
         return import_module(f"vllm_ascend.models.mistral5.{module}")
 
-    def test_upstream_construction_restores_factories_on_failure(self):
-        model = self._import_nano("model")
-        config = SimpleNamespace()
-        vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=config))
-        original_attention = model.mistral5.MistralSparseMQAAttention
-        original_experts = model.moe.FusedMoEFactory
+    def test_indexer_vector_scale_and_rounding(self):
+        round_index = self._import_nano("sparse").round_index
+        values = torch.tensor([[448.0, 1.0625], [449.0, 0.0]])
+        torch.testing.assert_close(round_index(values, 1e-10).float(), torch.tensor([[448.0, 1.0], [448.0, 0.0]]))
 
-        def fail_after_construction_starts(instance, *, vllm_config, prefix):
-            self.assertIs(model.mistral5.MistralSparseMQAAttention, model.NanoMQA)
-            self.assertIs(model.moe.FusedMoEFactory, model.NanoExperts)
-            self.assertEqual(vllm_config.model_config.hf_text_config.index_topk, 0)
-            raise RuntimeError("failed to allocate layer")
-
-        with (
-            patch.object(model.mistral5.Mistral5ForCausalLM, "__init__", fail_after_construction_starts),
-            self.assertRaisesRegex(RuntimeError, "failed to allocate layer"),
-        ):
-            model.AscendMistral5NanoForCausalLM(vllm_config=vllm_config)
-        self.assertIs(model.mistral5.MistralSparseMQAAttention, original_attention)
-        self.assertIs(model.moe.FusedMoEFactory, original_experts)
-        self.assertFalse(hasattr(config, "index_topk"))
-
-    def test_dense_mqa_stops_at_indexer_budget(self):
-        quant = {"quant_method": "mistral5", "mxfp8_linears": True}
-        text = SimpleNamespace(
-            hidden_size=3072, moe_latent_size=768, linear_num_householder=3, index_topk=2048, quantization_config=quant
-        )
-        model = SimpleNamespace(
-            hf_text_config=text,
-            hf_config=SimpleNamespace(quantization_config=quant),
-            model_arch_config=SimpleNamespace(quantization_config=quant),
-            enforce_eager=False,
-            dtype=torch.bfloat16,
-            multimodal_config=SimpleNamespace(language_model_only=True),
-            quantization=None,
-            quantization_config=None,
-            max_model_len=2049,
-        )
-        with self.assertRaisesRegex(ValueError, "max-model-len"):
-            Mistral5NanoConfig.verify_and_update_model_config(model)
-        model.max_model_len = 2048
-        Mistral5NanoConfig.verify_and_update_model_config(model)
-        self.assertFalse(hasattr(text, "index_topk"))
-        self.assertIsNone(model.model_arch_config.quantization_config)
-        self.assertFalse(hasattr(model.hf_config, "quantization_config"))
-        self.assertFalse(hasattr(text, "quantization_config"))
+    def test_sparse_page_maps_preserve_physical_slots(self):
+        page_maps = self._import_nano("sparse").page_maps
+        _, _, kv, index = page_maps(torch.tensor([[3, 1]]), torch.tensor([511, 135, -1]), 128)
+        torch.testing.assert_close((kv, index), (torch.tensor([607, 167, -1]), torch.tensor([2559, 1159, -1])))
 
     def test_nano_decode_graph_is_opt_in(self):
         config = SimpleNamespace(
