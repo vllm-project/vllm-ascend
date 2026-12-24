@@ -115,7 +115,7 @@ For standard arguments, see [Serving Arguments](https://docs.vllm.ai/en/latest/c
 
 ### 5.1 Prefill-Decode Disaggregation with KV Cache Pool (4P8D)
 
-Select the hardware tab and follow the steps in order. Run the commands inside the containers prepared in Section 4.1.
+Select the hardware tab and follow the steps in order. Run the commands inside the containers prepared in Section 4.1. Both roles accept text and up to one image per request. Video input is disabled. Use checkpoints that include the vision encoder and processor configuration.
 
 === "950DT products"
 
@@ -264,7 +264,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
         --max-num-batched-tokens 4096 \
         --enable-expert-parallel \
         --trust-remote-code \
-        --limit-mm-per-prompt '{"image":0,"video":0}' \
+        --limit-mm-per-prompt '{"image":1,"video":0}' \
         --quantization ascend \
         --dtype bfloat16 \
         --kv-cache-dtype fp8 \
@@ -358,7 +358,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
         --max-num-batched-tokens 4096 \
         --enable-expert-parallel \
         --trust-remote-code \
-        --limit-mm-per-prompt '{"image":0,"video":0}' \
+        --limit-mm-per-prompt '{"image":1,"video":0}' \
         --quantization ascend \
         --dtype bfloat16 \
         --kv-cache-dtype fp8 \
@@ -563,36 +563,51 @@ Use the request ID in the full response to locate the KV transfer from host P in
 
 ### 6.2 Single Image
 
-The default text-only service allows zero images. For a vision-capable checkpoint pair, set `--limit-mm-per-prompt '{"image":1,"video":0}'` in both role templates before starting the services.
+Use the 4P8D coordinator from Section 5.1. Set `IMAGE_PATH` to a local PNG or JPEG of a single color. The client encodes the image as a data URL, so the model workers do not need access to the file.
 
 ```bash
 export BASE_URL="http://${DECODE_HOST_IP}:18085"
+export MODEL=hy4.1-flash
 export IMAGE_PATH=/path/to/image.png
-python - <<'PY'
+
+test -r "$IMAGE_PATH" || exit 1
+python3 - <<'PY' | curl -fsS "$BASE_URL/v1/chat/completions" \
+    -H 'Content-Type: application/json' --data-binary @-
 import base64
+import json
 import os
 from pathlib import Path
-
-from openai import OpenAI
 
 path = Path(os.environ["IMAGE_PATH"])
 mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}[path.suffix.lower()]
 encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-client = OpenAI(base_url=os.environ["BASE_URL"] + "/v1", api_key="EMPTY")
-response = client.chat.completions.create(
-    model="hy4.1-flash",
-    messages=[{
+print(json.dumps({
+    "model": os.environ["MODEL"],
+    "messages": [{
         "role": "user",
         "content": [
-            {"type": "text", "text": "Describe the main objects in this image."},
+            {"type": "text", "text": "Which single color fills the image? Reply with just the English color name."},
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
         ],
     }],
-    temperature=0,
-    max_tokens=1024,
-)
-print(response.choices[0].message.content)
+    "temperature": 0,
+    "max_tokens": 1024,
+    "stream": False,
+}))
 PY
+```
+
+With a solid red PNG, the coordinator returned the following response excerpt. A solid blue PNG with the same prompt returned `Blue`.
+
+```json
+{
+  "choices": [
+    {
+      "message": {"role": "assistant", "content": "Red"},
+      "finish_reason": "stop"
+    }
+  ]
+}
 ```
 
 ## 7 Accuracy Evaluation
@@ -623,18 +638,19 @@ The accuracy results are shown in the table below.
 
 ### 8.1 Using vLLM Bench
 
-Run the following benchmark against the 4P8D coordinator on the Decode host's data-network address and port `18085`. Replace `<DECODE_HOST_IP>` with the address used in Section 5. Set `MODEL_PATH` to the local checkpoint directory containing the tokenizer; the example uses the container mount from Section 4.1.
+Send requests to the coordinator on host D. Set `COORDINATOR_IP` to its data-network address and `SERVED_MODEL_NAME` to the ID returned by `/v1/models`. The client reads the tokenizer from the local checkpoint mounted in Section 4.1.
 
 ```bash
-export DECODE_HOST_IP="<DECODE_HOST_IP>"
+export COORDINATOR_IP="<COORDINATOR_IP>"
+export SERVED_MODEL_NAME=hy4.1-flash
 export MODEL_PATH="/models/Hy4.1-Flash"
 mkdir -p /workspace/hy41flash-benchmarks
 vllm bench serve \
     --backend openai \
-    --base-url "http://${DECODE_HOST_IP}:18085" \
+    --base-url "http://${COORDINATOR_IP}:18085" \
     --endpoint /v1/completions \
     --model "$MODEL_PATH" \
-    --served-model-name hy4.1-flash \
+    --served-model-name "$SERVED_MODEL_NAME" \
     --trust-remote-code \
     --dataset-name random \
     --random-input-len 4096 \
