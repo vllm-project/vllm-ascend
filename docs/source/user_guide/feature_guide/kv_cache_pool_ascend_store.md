@@ -50,7 +50,7 @@ KV Cache supports the following three external storage backends, choose the stor
     | Category | Constraints |
     | :--- | :--- |
     | Software Dependencies | Requires `openyuanrong-datasystem==0.10.0` |
-    | Feature Mutex | • Worker cannot configure both Coordinator and etcd discovery backends simultaneously.<br>• Under `P2P_TRANSFER` or FabricMem mode, client-side device memory pre-registration is always skipped regardless of `enable_dev_mem_pregister` value. |
+    | Feature Mutex | • Worker cannot configure both Coordinator and etcd discovery backends simultaneously.<br>• `P2P_TRANSFER` skips client-side device memory pre-registration regardless of `enable_dev_mem_pregister`. |
 
 ### Upgrading Pools with Strided MLA Caches
 
@@ -1419,14 +1419,7 @@ If the prebuilt package does not match the CANN or driver version, build Yuanron
 
     Expected output: `Start coordinator service ... success`.
 
-    Single-node quick start (Coordinator + Worker in one step):
-
-    ```bash
-    dscli start -a \
-      --coordinator_address "127.0.0.1:31511" \
-      --worker_address "127.0.0.1:31501" \
-      --shared_memory_size_mb 4096
-    ```
+    For a single-node deployment, start the Worker on the same node in [Step 3](#step-3-start-datasystem-worker).
 
 === "Option 2: Start etcd"
 
@@ -1462,42 +1455,7 @@ If the prebuilt package does not match the CANN or driver version, build Yuanron
 
 ##### Multi-node deployment
 
-Install Yuanrong Datasystem on every node. Each node runs one Datasystem Worker with a unique, reachable `worker_address`. All Workers must use the same service discovery backend and backend address.
-
-Multi-node deployment with Coordinator (example with Coordinator node address `192.168.1.10`):
-
-```bash
-# Run once on the Coordinator node.
-dscli start -c \
-  --coordinator_address "192.168.1.10:31511"
-```
-
-```bash
-# Run on every Worker node. Set WORKER_IP to that node's own IP;
-# keep COORDINATOR_ADDRESS identical on all nodes.
-WORKER_IP="<this_node_ip>"
-COORDINATOR_ADDRESS="192.168.1.10:31511"
-
-dscli start -w \
-  --worker_address "${WORKER_IP}:31501" \
-  --coordinator_address "${COORDINATOR_ADDRESS}" \
-  --shared_memory_size_mb 4096
-```
-
-Multi-node deployment with etcd: start an etcd service or cluster that every Worker can reach, then start one Worker on every node. Set `WORKER_IP` to that node's own IP and keep `ETCD_ADDRESS` identical on all nodes:
-
-```bash
-# Run on every Worker node.
-WORKER_IP="<this_node_ip>"
-ETCD_ADDRESS="192.168.1.10:2379"
-
-dscli start -w \
-  --worker_address "${WORKER_IP}:31501" \
-  --etcd_address "${ETCD_ADDRESS}" \
-  --shared_memory_size_mb 4096
-```
-
-For both backends:
+Install Yuanrong Datasystem on every node. In [Step 3](#step-3-start-datasystem-worker), start one Worker per node with `WORKER_IP` set to that node's own IP. Use the same reachable service discovery address on every node, for example `COORDINATOR_ADDRESS="192.168.1.10:31511"` for Coordinator or `ETCD_ADDRESS="192.168.1.10:2379"` for etcd.
 
 - Do not use `127.0.0.1` or `0.0.0.0` as a Worker address in a multi-node deployment. Other Workers must be able to connect to the advertised IP.
 - Allow network access to the Coordinator port (`31511`) or etcd client port (`2379`), and to every Worker port (`31501` in these examples).
@@ -1507,25 +1465,60 @@ For production control-plane high availability, deploy multiple Coordinators wit
 
 #### Step 3: Start Datasystem Worker
 
+On each Worker node, set the addresses and prepare the log directory. The examples use Coordinator. If you chose etcd in Step 2, set `ETCD_ADDRESS` instead of `COORDINATOR_ADDRESS` and replace `--coordinator_address "${COORDINATOR_ADDRESS}"` with `--etcd_address "${ETCD_ADDRESS}"` in the command you choose.
+
 ```bash
 COORDINATOR_ADDRESS="<coordinator_ip>:31511"
 WORKER_IP="<worker_ip>"
 WORKER_LOG_DIR="/var/log/yuanrong/worker"
 sudo mkdir -p "${WORKER_LOG_DIR}"
 sudo chown "$(id -u):$(id -g)" "${WORKER_LOG_DIR}"
-
-dscli start -w \
-  --worker_address "${WORKER_IP}:31501" \
-  --coordinator_address "${COORDINATOR_ADDRESS}" \
-  --log_dir "${WORKER_LOG_DIR}" \
-  --shared_memory_size_mb 40960 \
-  --arena_per_tenant 1 \
-  --enable_huge_tlb true \
-  --enable_fallocate false \
-  --oc_thread_num 64 \
-  --sc_regular_socket_num 0 \
-  --sc_stream_socket_num 0
 ```
+
+Before starting the Worker, check the [Remote H2D requirements](#remote-h2d-requirements-and-verification). Both examples use 40 GiB of shared memory, so reserve at least 20,480 2 MiB HugeTLB pages. Adjust `--remote_h2d_device_ids` to match the available NPUs. Use multiple devices when available.
+
+Choose **one** transport and use the matching client configuration in Step 4.
+
+=== "Option 1: RoCE"
+
+    ```bash
+    dscli start -w \
+      --worker_address "${WORKER_IP}:31501" \
+      --coordinator_address "${COORDINATOR_ADDRESS}" \
+      --log_dir "${WORKER_LOG_DIR}" \
+      --shared_memory_size_mb 40960 \
+      --arena_per_tenant 1 \
+      --enable_huge_tlb true \
+      --enable_fallocate false \
+      --oc_thread_num 64 \
+      --sc_regular_socket_num 0 \
+      --sc_stream_socket_num 0 \
+      --remote_h2d_device_ids "0,1,2,3,4,5,6,7" \
+      --remote_h2d_link_type "ROCE"
+    ```
+
+=== "Option 2: HCCS Buffer Pool"
+
+    For Atlas A3 with HCCS connectivity, use a reachable IP in `--worker_address` because HIXL also uses it as the endpoint IP. Do not use `127.0.0.1` or `0.0.0.0`.
+
+    ```bash
+    dscli start -w \
+      --worker_address "${WORKER_IP}:31501" \
+      --coordinator_address "${COORDINATOR_ADDRESS}" \
+      --log_dir "${WORKER_LOG_DIR}" \
+      --shared_memory_size_mb 40960 \
+      --arena_per_tenant 1 \
+      --enable_huge_tlb true \
+      --enable_fallocate false \
+      --oc_thread_num 64 \
+      --sc_regular_socket_num 0 \
+      --sc_stream_socket_num 0 \
+      --remote_h2d_device_ids "0,1,2,3,4,5,6,7" \
+      --remote_h2d_link_type "HCCS" \
+      --remote_h2d_hccs_buffer_pool "4:8"
+    ```
+
+To spread large Worker memory allocations across NUMA nodes, you can specify `--interleave <nodes>` before `-w`. This optional flag uses `numactl` to allocate pages in round-robin order across the selected NUMA nodes. Omit it if the host or container does not support or permit NUMA memory policies.
 
 Expected output: Worker starts successfully with no errors. Worker logs, including files whose base name is normally `datasystem_worker`, are written under the `--log_dir` directory. Use an absolute path so the log location does not depend on the worker process's current directory.
 
@@ -1545,8 +1538,8 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `worker_address` | str | No default | Yes | `<host>:<port>` | Worker address, must match `yuanrong.json` `worker_addr`. |
-| `coordinator_address` | str | No default | Option 1 | `<ip>:31511` | Coordinator address. |
-| `etcd_address` | str | No default | Option 2 | `<ip>:2379` | etcd address. |
+| `coordinator_address` | str | No default | For Coordinator | `<ip>:31511` | Coordinator address. |
+| `etcd_address` | str | No default | For etcd | `<ip>:2379` | etcd address. |
 | `log_dir` | str | No default | No | Absolute path | Worker log directory, use absolute path. Create the directory and grant the worker process write permission before startup. |
 | `shared_memory_size_mb` | int | No default | Yes | Positive integer (MB) | Shared memory size (MB). Example: 40960 (40GB). |
 | `arena_per_tenant` | int | No default | No | Positive integer | Shared memory arena count per tenant. Conservative starting point: 1. |
@@ -1556,7 +1549,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 | `sc_regular_socket_num` | int | 0 | No | >= 0 | Stream Cache regular socket count. Keep at 0 when KV Pool does not use Stream Cache. |
 | `sc_stream_socket_num` | int | 0 | No | >= 0 | Stream Cache stream socket count. Keep at 0 when KV Pool does not use Stream Cache. |
 | `remote_h2d_device_ids` | str | empty | No | Comma-separated device IDs, e.g., `"0,1,2,3,4,5,6,7"` | Non-empty enables worker-side Remote H2D. Using multiple available NPU device IDs is recommended. |
-| `remote_h2d_link_type` | str | ROCE | No | ROCE / HCCS (case-sensitive) | Link type. `ROCE` maps to client `P2P_TRANSFER`; `HCCS` maps to client `HIXL` (covers buffer-pool, HIXL RoCE direct, and FabricMem sub-modes). For `HCCS`, the client process must also export `DS_RH2D_LINK_TYPE=HCCS` before starting vLLM (the backend does not export it automatically); `ROCE` is the datasystem default and needs no env var. |
+| `remote_h2d_link_type` | str | ROCE | No | ROCE / HCCS (case-sensitive) | Match the client's `DS_RH2D_LINK_TYPE`. Use `ROCE` with `P2P_TRANSFER` or `HCCS` with `HIXL`. |
 | `remote_h2d_hccs_buffer_pool` | str | `0:0` | No | `<count>:<size>` | HIXL buffer pool for `remote_h2d_link_type=HCCS`. Use two positive integers to enable it or `0:0` to disable it. The client setting `DS_RH2D_HCCS_BUFFER_POOL` must match this value. |
 
 </details>
@@ -1581,16 +1574,23 @@ sudo chown "$(id -u):$(id -g)" "${DATASYSTEM_CLIENT_LOG_DIR}"
 | `PYTHONHASHSEED` | int | 0 | Yes | Integer (consistent across all nodes) | Must be consistent across all nodes to guarantee uniform hash generation. |
 | `DS_WORKER_ADDR` | str | N/A | Yes | `<host>:<port>` | Datasystem Worker address, must match local `dscli start --worker_address` value. |
 | `DATASYSTEM_CLIENT_LOG_DIR` | str | ~/.datasystem/logs | No | Directory path | Directory for Yuanrong client SDK logs (base name normally `ds_client`). Must be set before starting vLLM; use a directory separate from the worker logs. |
-| `DS_RH2D_LINK_TYPE` | str | ROCE | For HCCS | ROCE / HCCS | Must match the Worker's `--remote_h2d_link_type`. |
-| `DS_RH2D_HCCS_BUFFER_POOL` | str | `0:0` | When the Worker sets the buffer pool | `<count>:<size>` | Set this to the Worker's `--remote_h2d_hccs_buffer_pool` value before starting vLLM Ascend. |
+| `DS_RH2D_LINK_TYPE` | str | ROCE | For HCCS | ROCE / HCCS | Match the Worker's `--remote_h2d_link_type`: `ROCE` for RoCE or `HCCS` for HCCS Buffer Pool. |
+| `DS_RH2D_HCCS_BUFFER_POOL` | str | `0:0` | For HCCS Buffer Pool | `<count>:<size>` | Leave unset for RoCE. For HCCS Buffer Pool, match the Worker's `--remote_h2d_hccs_buffer_pool`. |
 
 </details>
 
 Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM because the Yuanrong client reads it during logging initialization. Client SDK logs, whose base name is normally `ds_client`, are written to this directory. Use a directory separate from the worker logs.
 
-Choose one `yuanrong.json` example and point `YR_CONFIG_PATH` to the file's full path. Set `worker_addr` to the local Worker's `--worker_address`. Before using either HCCS example, complete the [Remote H2D checks](#remote-h2d-requirements-and-verification) below.
+After completing the [Remote H2D checks](#remote-h2d-requirements-and-verification), select the same option as in [Step 3](#step-3-start-datasystem-worker). Run the commands in the shell that launches vLLM Ascend. Save the matching JSON to the file specified by `YR_CONFIG_PATH` and set `worker_addr` to the local Worker's `--worker_address`.
 
-=== "Remote H2D disabled (default)"
+=== "Option 1: RoCE"
+
+    RoCE uses `P2P_TRANSFER` and does not use an HCCS buffer pool.
+
+    ```bash
+    export DS_RH2D_LINK_TYPE=ROCE
+    unset DS_RH2D_HCCS_BUFFER_POOL
+    ```
 
     ```json
     {
@@ -1598,17 +1598,21 @@ Choose one `yuanrong.json` example and point `YR_CONFIG_PATH` to the file's full
         "connect_timeout_ms": 9000,
         "request_timeout_ms": 0,
         "get_sub_timeout_ms": 0,
-        "enable_remote_h2d": false,
-        "remote_h2d_transport_backend": "HIXL",
-        "enable_fabric_mem": false,
+        "enable_remote_h2d": true,
+        "remote_h2d_transport_backend": "P2P_TRANSFER",
         "enable_dev_mem_pregister": false,
         "use_layerwise": false
     }
     ```
 
-=== "HCCS Buffer Pool"
+=== "Option 2: HCCS Buffer Pool"
 
-    This example enables client-side device memory pre-registration. Set `DS_RH2D_HCCS_BUFFER_POOL` to match the Worker's `--remote_h2d_hccs_buffer_pool` (for example, `4:8`).
+    Set `DS_RH2D_HCCS_BUFFER_POOL` to the exact value of the Worker's `--remote_h2d_hccs_buffer_pool` (`4:8` in Step 3).
+
+    ```bash
+    export DS_RH2D_LINK_TYPE=HCCS
+    export DS_RH2D_HCCS_BUFFER_POOL="4:8"
+    ```
 
     ```json
     {
@@ -1618,26 +1622,7 @@ Choose one `yuanrong.json` example and point `YR_CONFIG_PATH` to the file's full
         "get_sub_timeout_ms": 0,
         "enable_remote_h2d": true,
         "remote_h2d_transport_backend": "HIXL",
-        "enable_fabric_mem": false,
         "enable_dev_mem_pregister": true,
-        "use_layerwise": false
-    }
-    ```
-
-=== "HCCS FabricMem"
-
-    Use this example only if your Datasystem deployment already supports and enables HIXL FabricMem. Setting `enable_fabric_mem` to `true` tells vLLM Ascend to skip device memory pre-registration. It does not enable FabricMem in Datasystem.
-
-    ```json
-    {
-        "worker_addr": "<worker_ip>:31501",
-        "connect_timeout_ms": 9000,
-        "request_timeout_ms": 0,
-        "get_sub_timeout_ms": 0,
-        "enable_remote_h2d": true,
-        "remote_h2d_transport_backend": "HIXL",
-        "enable_fabric_mem": true,
-        "enable_dev_mem_pregister": false,
         "use_layerwise": false
     }
     ```
@@ -1653,63 +1638,17 @@ Choose one `yuanrong.json` example and point `YR_CONFIG_PATH` to the file's full
 | `get_sub_timeout_ms` | int | 0 | No | 0 or positive integer (ms) | Timeout for `mget_h2d_from_multi_buffers` to wait for objects to become ready (ms); `0` means no waiting. It may be greater than `request_timeout_ms`; the Yuanrong Get path expands that call's RPC timeout to accommodate the configured object-ready wait. |
 | `enable_remote_h2d` | bool | false | No | true / false | Passed to Yuanrong `HeteroClient.enable_remote_h2d`. Use `true` only after the Remote H2D requirements are met. |
 | `remote_h2d_transport_backend` | str | HIXL | No | HIXL / P2P_TRANSFER | Set to `HIXL` for Worker `--remote_h2d_link_type HCCS` or `P2P_TRANSFER` for `ROCE`. |
-| `enable_fabric_mem` | bool | false | No | true / false | Set to `true` when Datasystem uses HIXL FabricMem so the backend skips client-side device memory pre-registration. |
-| `enable_dev_mem_pregister` | bool | false | No | true / false | Master toggle for client-side device memory pre-registration (`pre_register_device_memory`). To actually pre-register, this flag must be `true` and the automatic conditions must hold: `enable_remote_h2d=true`, `remote_h2d_transport_backend="HIXL"`, and `enable_fabric_mem=false`. Under `P2P_TRANSFER` or FabricMem mode pre-registration is always skipped regardless of this toggle. Set this to `true` for HIXL HCCS Remote H2D deployments that require client-side device memory registration. |
+| `enable_dev_mem_pregister` | bool | false | No | true / false | Set to `true` for HCCS Buffer Pool to pre-register device memory on the client. RoCE (`P2P_TRANSFER`) skips pre-registration. |
 | `use_layerwise` | bool | false | No | true / false | Must match `kv_connector_extra_config.use_layerwise`. When `false`, the scheduler-side Yuanrong store skips initialization because non-layerwise lookup is delegated to the TP0 worker. When `true`, the scheduler initializes a metadata-only Yuanrong client with Remote H2D disabled, so it does not create a HIXL engine. |
 
 </details>
 
 ##### Remote H2D Requirements and Verification
 
-Set `enable_remote_h2d` to `true` in `yuanrong.json` only after you enable and verify Remote Host-to-Device transfer in Yuanrong Datasystem.
+Set `enable_remote_h2d` to `true` in `yuanrong.json` only after you verify the Remote H2D requirements below. Confirm that the Worker command in [Step 3](#step-3-start-datasystem-worker) includes `--remote_h2d_device_ids`, `--enable_huge_tlb true`, `--arena_per_tenant 1`, and `--enable_fallocate false`.
 
-- Reserve enough 2 MiB HugeTLB pages before starting the worker. For 40 GiB shared memory, reserve at least 20480 2 MiB huge pages.
-- Start each Datasystem worker with Remote H2D enabled. The worker start command must include `--remote_h2d_device_ids`, `--enable_huge_tlb true`, `--arena_per_tenant 1`, and `--enable_fallocate false`. Using multiple available NPU device IDs is recommended, for example `"0,1,2,3,4,5,6,7"` on an 8-NPU node.
-
-```bash
-dscli start -w \
-  --worker_address "${WORKER_IP}:31501" \
-  --coordinator_address "${COORDINATOR_ADDRESS}" \
-  --log_dir "/var/log/yuanrong/worker" \
-  --shared_memory_size_mb 40960 \
-  --arena_per_tenant 1 \
-  --enable_huge_tlb true \
-  --enable_fallocate false \
-  --oc_thread_num 64 \
-  --sc_regular_socket_num 0 \
-  --sc_stream_socket_num 0 \
-  --remote_h2d_device_ids "0,1,2,3,4,5,6,7"
-```
-
-For HIXL HCCS links (Atlas A3 with HCCS reachability), set `--remote_h2d_link_type "HCCS"`. The IP in `--worker_address` is also used as the HIXL endpoint IP, so use a reachable address rather than `127.0.0.1` or `0.0.0.0`. HIXL RoCE direct mode is a sub-mode of HCCS selected by `HCCL_INTRA_ROCE_ENABLE=1` on both sides and additionally requires a reachable RoCE link. The following Worker command is for the **HCCS Buffer Pool** example:
-
-```bash
-dscli start -w \
-  --worker_address "${WORKER_IP}:31501" \
-  --coordinator_address "${COORDINATOR_ADDRESS}" \
-  --log_dir "/var/log/yuanrong/worker" \
-  --shared_memory_size_mb 40960 \
-  --arena_per_tenant 1 \
-  --enable_huge_tlb true \
-  --enable_fallocate false \
-  --oc_thread_num 64 \
-  --sc_regular_socket_num 0 \
-  --sc_stream_socket_num 0 \
-  --remote_h2d_device_ids "0,1,2,3,4,5,6,7" \
-  --remote_h2d_link_type "HCCS" \
-  --remote_h2d_hccs_buffer_pool "4:8"
-```
-
-On each node, set `DS_RH2D_HCCS_BUFFER_POOL` to the exact value of the Worker's `--remote_h2d_hccs_buffer_pool`, even when `HCCL_INTRA_ROCE_ENABLE=1`. For the Worker example above, run these commands in the same shell before starting vLLM Ascend.
-
-```bash
-export DS_RH2D_LINK_TYPE=HCCS
-export DS_RH2D_HCCS_BUFFER_POOL="4:8"
-```
-
-- To spread large Worker memory allocations across NUMA nodes, you can specify `--interleave <nodes>` before `-w`. This optional flag uses `numactl` to allocate pages in round-robin order across the selected NUMA nodes. Omit it if the host or container does not support or permit NUMA memory policies.
 - Make sure the NPU driver, firmware, and CANN toolkit required by Yuanrong Remote H2D are installed and visible to the worker process. In containers, mount the Ascend driver path, `npu-smi`, `hccn_tool`, `/etc/hccn.conf`, `/etc/ascend_install.info`, and the required `/dev/davinci*` devices.
-- Verify the NPU and RoCE environment before enabling the client flag:
+- Check the huge pages and NPU topology for both options.
 
 ```bash
 # Check the current 2 MiB HugeTLB page size, total count, and free count.
@@ -1725,7 +1664,11 @@ npu-smi info
 
 # Check that the NPU topology is visible.
 npu-smi info -t topo
+```
 
+For **RoCE only**, verify the network links and NPU IP addresses:
+
+```bash
 # Check optical module detection on the selected local NPU.
 hccn_tool -i <local_npu_id> -optical -g
 
