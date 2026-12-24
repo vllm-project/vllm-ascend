@@ -556,6 +556,57 @@ def test_process_weights_after_loading_uses_version_specific_layout(
     assert layer.w2_weight.weight_loader is w2_loader
 
 
+@pytest.mark.parametrize("role", ["target", "draft", "v2_draft", "dfc", "fp16", "biased", "input_routing", "gelu"])
+def test_a5_unquantized_megamoe_weight_layout(monkeypatch, role):
+    method = _build_unquantized_method()
+    method.moe.has_bias = role == "biased"
+    method.moe.activation = "gelu" if role == "gelu" else "silu"
+    layer = nn.Module()
+    layer.apply_router_weight_on_input = role == "input_routing"
+    dtype = torch.float16 if role == "fp16" else torch.bfloat16
+    layer.w13_weight = nn.Parameter(torch.randn(2, 6, 4, dtype=dtype), requires_grad=False)
+    layer.w2_weight = nn.Parameter(torch.randn(2, 4, 3, dtype=dtype), requires_grad=False)
+    originals = method.get_mlp_weights(layer)
+    checkpoint = [weight.detach() for weight in originals]
+    config = SimpleNamespace(model_config=SimpleNamespace(runner_type="draft" if role == "draft" else "generate"))
+    monkeypatch.setattr(routed_experts_module, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(routed_experts_module, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
+    monkeypatch.setattr(routed_experts_module, "use_cann_megamoe", lambda _: role != "dfc")
+    format_cast = MagicMock(side_effect=lambda weight, fmt: weight)
+    monkeypatch.setattr(routed_experts_module.torch_npu, "npu_format_cast", format_cast)
+    monkeypatch.setattr(
+        routed_experts_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    monkeypatch.setattr(routed_experts_module, "maybe_trans_nz", lambda weight: weight)
+    monkeypatch.setattr(
+        AscendUnquantizedFusedMoEMethod.__mro__[2], "process_weights_after_loading", lambda self, layer: None
+    )
+
+    if role in ("fp16", "biased", "input_routing", "gelu"):
+        with pytest.raises(ValueError, match="enable_fused_mc2=0"):
+            method.process_weights_after_loading(layer)
+        return
+
+    expected = [w.clone() for w in checkpoint]
+    with afc.mrv2_draft_routing_context(config) if role == "v2_draft" else nullcontext():
+        method.process_weights_after_loading(layer)
+
+    assert format_cast.call_count == (2 if role == "dfc" else 0)
+    if role != "target":
+        for actual, source in zip(method.get_mlp_weights(layer), checkpoint):
+            assert actual.data_ptr() != source.data_ptr()
+            torch.testing.assert_close(actual, source.transpose(1, 2))
+        return
+
+    monkeypatch.setattr(routed_experts_module, "_EXTRA_CTX", SimpleNamespace(use_mega_moe=True))
+    payload = method.get_fused_mc2_weights(layer)
+    for (stacked,), original, weight in zip((payload.w1, payload.w2), originals, expected):
+        assert stacked is original
+        torch.testing.assert_close(stacked, weight)
+    assert payload.w1_scale is payload.w2_scale is None
+    assert payload.w1_scale_bias is payload.w2_scale_bias is None
+
+
 def test_process_weights_after_loading_keeps_nd_storage_for_captured_graphs(
     monkeypatch,
 ):
@@ -580,6 +631,7 @@ def test_process_weights_after_loading_keeps_nd_storage_for_captured_graphs(
 
     w13_ptr = layer.w13_weight.data_ptr()
     w2_ptr = layer.w2_weight.data_ptr()
+    monkeypatch.setattr(routed_experts_module, "use_cann_megamoe", lambda _: pytest.fail("Fused MC2 is disabled"))
 
     method.process_weights_after_loading(layer)
 

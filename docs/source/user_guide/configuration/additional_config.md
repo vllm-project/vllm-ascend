@@ -82,6 +82,18 @@ The following table lists additional configuration options available in vLLM Asc
 
 The details of each configuration option are as follows:
 
+<span id="enable_fused_mc2"></span>**enable_fused_mc2**
+
+On Ascend 950PR and 950DT, use `--enable-expert-parallel` and
+`--additional-config '{"enable_fused_mc2": 2}'` to run bias-free BF16 routed
+experts with CANN MegaMoE. This requires an MTE topology and a matching CANN
+and `cann_ops_transformer` build with A16W16 support for Ascend 950.
+Use a supported SwiGLU or SiTU activation and apply routing weights to
+the expert outputs. Shared experts run separately. Unquantized draft
+experts use ordinary MoE. Set `enable_fused_mc2` to `0` for unquantized
+FP16 targets, older builds, layered topologies or mixed BF16 and MXFP
+routed experts that would share a communication buffer.
+
 <span id="expert_offload_config"></span>**expert_offload_config**
 
 Single-device expert offload stores routed expert weights in CPU memory
