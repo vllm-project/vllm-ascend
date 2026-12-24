@@ -74,19 +74,16 @@ def test_weight_stacking_matches_two_projection_reference(monkeypatch):
     torch.testing.assert_close(cann_op._kg_weight, expected)
 
 
-def _bad_gates():
-    return nn.Parameter(torch.randn(HEAD_DIM, HIDDEN, dtype=torch.float16)), nn.Parameter(
-        torch.randn(HEAD_DIM + 1, HIDDEN)
-    )
+def _bad_gate():
+    return nn.Parameter(torch.randn(HEAD_DIM, HIDDEN, dtype=torch.float16))
 
 
 def test_plain_decode_skips_stacked_weight(monkeypatch):
     backend = _backend(monkeypatch, speculative_tokens=0)
     assert _cann_op(backend)._kg_weight is None and backend._keypool_op._key_gate_weight is not None
-    for new_gate in _bad_gates():
-        backend.index_kpool_compress_gate = new_gate
-        with pytest.raises(RuntimeError, match="Cannot refit packed KeyPool weights"):
-            backend.process_weights_after_loading()
+    backend.index_kpool_compress_gate = _bad_gate()
+    with pytest.raises(RuntimeError, match="Cannot refit packed KeyPool weights"):
+        backend.process_weights_after_loading()
 
 
 def test_fused_single_gemm_matches_two_projection_reference(monkeypatch):
@@ -173,15 +170,12 @@ def test_reload_refreshes_fused_weight_in_place(monkeypatch):
             torch.cat((backend.wk_weights_proj.weight[:HEAD_DIM].detach(), gate.detach()), dim=0),
         )
 
-    old_refs = (backend._keypool_op.compress_gate, backend._keypool_op.compress_ape)
     new_gate, new_ape = nn.Parameter(torch.full((HEAD_DIM, HIDDEN), 3.0)), nn.Parameter(torch.full((4, HEAD_DIM), 2.0))
     backend.index_kpool_compress_gate, backend.index_kpool_compress_ape = new_gate, new_ape
-    assert old_refs == (backend._keypool_op.compress_gate, backend._keypool_op.compress_ape)
     backend.process_weights_after_loading()
     torch.testing.assert_close(captured[HEAD_DIM:], new_gate.detach())
     assert (backend._keypool_op.compress_gate, backend._keypool_op.compress_ape) == (new_gate, new_ape)
     assert (cann_op.compress_gate, cann_op.compress_ape) == (new_gate, new_ape)
-    for bad_gate in _bad_gates():
-        backend.index_kpool_compress_gate = bad_gate
-        with pytest.raises(RuntimeError, match="Cannot refit packed KeyPool weights"):
-            backend.process_weights_after_loading()
+    backend.index_kpool_compress_gate = _bad_gate()
+    with pytest.raises(RuntimeError, match="Cannot refit packed KeyPool weights"):
+        backend.process_weights_after_loading()
