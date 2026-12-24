@@ -1,0 +1,10 @@
+pr: 28226
+entries:
+  - category: bugfix
+    hardware: [A2, A3, A5]
+    text: >-
+      Fixed strided destination/cache memory overwrites across Qwen C8 KV cache
+      store (`store_qsa_c8_kv_rows.py`), MXFP4 indexer cache writer
+      (`quantize_mxfp4_indexer.py`), and BF16 PLE host lookup (`ple_lookup.py`)
+      by forwarding full inner/row strides while preserving unit-stride vector
+      DMA specialization (RFC #27461 §2, verified on Ascend 910B4).
