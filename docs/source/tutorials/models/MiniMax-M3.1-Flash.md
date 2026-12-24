@@ -104,7 +104,14 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
 
 === "950DT products"
 
-    Run the following on each 950DT products host. Set the model path to the W4A4 checkpoint.
+    With `--ipc host`, the container uses the host's `/dev/shm`. The `--shm-size` option has no effect in this mode.
+    Before starting the container, run the following command on each 950DT host. Check the `Avail` column to ensure there is enough shared memory for the workload.
+
+    ```bash
+    df -h /dev/shm
+    ```
+
+    Set the model path to the W4A4 checkpoint and start the container.
 
     ```bash
     export IMAGE="quay.io/ascend/vllm-ascend:minimax-m3.1-flash-a5-openeuler"
@@ -115,7 +122,7 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
 
     docker run -it --name "$CONTAINER_NAME" \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
-        --network host --ipc host --shm-size=100g \
+        --network host --ipc host \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
         -v /usr/local/sbin:/usr/local/sbin:ro \
