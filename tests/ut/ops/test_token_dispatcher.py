@@ -1062,3 +1062,57 @@ class TestTokenDispatcherWithAll2AllV(TestBase):
         np.testing.assert_array_equal(input_splits, [4])
         np.testing.assert_array_equal(output_splits, [4])
         self.mock_repeat_interleave.assert_not_called()
+
+
+class TestTokenDispatcherWithAllGatherGroupListType(TestBase):
+    """Verify AllGather MoE dispatch selects cumsum group_list_type only for W8A8."""
+
+    @staticmethod
+    def _run_dispatch(with_quant: bool, quant_type: QuantType):
+        dispatcher = TokenDispatcherWithAllGather(
+            apply_router_weight_on_input=False,
+            top_k=2,
+            max_num_tokens=16,
+            ep_size=1,
+            num_experts=8,
+            with_quant=with_quant,
+        )
+        hidden_states = torch.randn(4, 16, dtype=torch.bfloat16)
+        topk_weights = torch.tensor([[0.6, 0.4]] * 4, dtype=torch.float32)
+        topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 4]], dtype=torch.int32)
+        dispatch_input = build_token_dispatch_input_fixture(
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            quant_type=quant_type,
+        )
+        fake_ret = (
+            torch.zeros((8, 16), dtype=torch.int8 if with_quant else torch.bfloat16),
+            torch.arange(8, dtype=torch.int32),
+            torch.arange(1, 9, dtype=torch.int32),
+            torch.ones(8, dtype=torch.float32) if with_quant else None,
+        )
+        with patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=fake_ret,
+        ) as mock_init:
+            result = dispatcher.token_dispatch(token_dispatch_input=dispatch_input)
+        return result, mock_init
+
+    def test_w8a8_uses_cumsum_group_list_type(self):
+        result, mock_init = self._run_dispatch(with_quant=True, quant_type=QuantType.W8A8)
+        mock_init.assert_called_once()
+        self.assertEqual(mock_init.call_args.kwargs["expert_tokens_num_type"], EXPERT_TOKEN_NUMS_TYPE_CUMSUM)
+        self.assertEqual(result.group_list_type, EXPERT_TOKEN_NUMS_TYPE_CUMSUM)
+
+    def test_non_w8a8_keeps_count_group_list_type(self):
+        for with_quant, qtype in (
+            (False, QuantType.NONE),
+            (True, QuantType.NONE),
+            (True, QuantType.W4A8),
+        ):
+            with self.subTest(with_quant=with_quant, quant_type=qtype):
+                result, mock_init = self._run_dispatch(with_quant=with_quant, quant_type=qtype)
+                mock_init.assert_called_once()
+                self.assertEqual(mock_init.call_args.kwargs["expert_tokens_num_type"], EXPERT_TOKEN_NUMS_TYPE_COUNT)
+                self.assertEqual(result.group_list_type, EXPERT_TOKEN_NUMS_TYPE_COUNT)
