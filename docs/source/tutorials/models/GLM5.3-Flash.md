@@ -587,9 +587,9 @@ For DP>1, the launcher executes the role script without filtering.
     Both nodes use the same GLM-5.3-Flash W8A8-MXFP8 checkpoint and software build.
     Set the local IP, network interface and checkpoint path in each script.
 
-    The Prefill script enables `fastokens` for both ordinary PD and KV cache pooling.
-    Install the version required by your vLLM build in the Prefill container
-    and verify it with `python3 -c "import fastokens"`.
+    The Prefill and Decode scripts enable `fastokens` for ordinary PD and KV cache pooling.
+    In both containers, install the version required by your vLLM build and
+    verify it with `python3 -c "import fastokens"`.
 
     ##### Prepare the Scripts
 
@@ -673,6 +673,7 @@ For DP>1, the launcher executes the role script without filtering.
             MODEL_PATH="<YOUR_MODEL_PATH>"
 
             export HCCL_IF_IP=$local_ip
+            export VLLM_USE_FASTOKENS=1
             export GLOO_SOCKET_IFNAME=$nic_name
             export TP_SOCKET_IFNAME=$nic_name
             export HCCL_SOCKET_IFNAME=$nic_name
