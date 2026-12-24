@@ -37,7 +37,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.metadata import (
     MooncakeSFAReqMeta,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.staging import MooncakeSFAStagingReader
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    global_te,
+    invalidate_cached_metadata,
+)
 from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, validate_register_region_count
 
 _STAGING_DRAIN_RETRY_INTERVAL_SECONDS = 10
@@ -86,7 +89,11 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         try:
             # A queued task can outlive this queue item. Retain its own request
             # mapping instead of borrowing mutable state from the receive loop.
-            run_bucket = partial(self._execute_tp_transfer_bucket, requests=dict(requests))
+            run_bucket = partial(
+                self._execute_tp_transfer_bucket,
+                metadata_snapshot=remote_metadata,
+                requests=dict(requests),
+            )
             if remote_tp_rank_groups is not None and remote_layer_index_pairs is not None:
                 tp_rank_groups_by_pp_rank = remote_tp_rank_groups
                 layer_pairs_by_pp_rank = remote_layer_index_pairs
@@ -522,6 +529,16 @@ class MooncakeSFAPullRecvingThread(MooncakePullRecvingThread):
         transfer_start_time = time.perf_counter()
         ret = self._read_transfer_bucket(session_id, src_list, dst_list, length_list, request_ids, transfer_targets)
         if ret < 0:
+            if metadata_snapshot is not None:
+                invalidate_cached_metadata(
+                    self.remote_metadata,
+                    metadata_snapshot.engine_id,
+                    metadata_snapshot,
+                    self.remote_metadata_lock,
+                    getattr(self, "remote_endpoints", None),
+                    getattr(self, "remote_tp_rank_groups", None),
+                    getattr(self, "remote_layer_index_pairs", None),
+                )
             raise RuntimeError(
                 "Mooncake KV transfer failed for remote "
                 f"PP/PCP/TP rank {remote_pp_rank}/{remote_pcp_rank}/{remote_tp_rank}, ret={ret}"

@@ -435,6 +435,38 @@ def test_qsa_pull_requires_all_uncached_pages(host, cached, local, expected, ind
     thread.executor.submit.assert_called_once()
 
 
+def test_qsa_pull_submit_transfer_group_uses_captured_snapshots():
+    thread = make_thread(thread_cls=_QSAHiSparsePullThread)
+    group = thread.kv_cache_config.kv_cache_groups[0]
+    group.host_resident = True
+    group.role = "hisparse_source"
+    page_size = 16
+    req = replace(
+        make_req_meta(local=([5, 6],)),
+        local_num_prompt_tokens=2 * page_size,
+        remote_num_prompt_tokens=2 * page_size,
+        num_computed_tokens=16,
+        num_external_tokens=16,
+    )
+    meta = make_metadata_groups(pp_metadata=make_pp_metadata(layer_block_sizes=[page_size]))
+    captured_layer_pairs = {0: [(0, 0)]}
+    captured_tp_groups = {0: {(0, 0): [[0]]}}
+    # Simulate concurrent invalidation clearing live caches after snapshot capture.
+    thread.remote_layer_index_pairs = {}
+    thread.remote_tp_rank_groups = {}
+    thread.executor = MagicMock()
+    futures, error = thread._submit_transfer_group(
+        meta.engine_id,
+        meta,
+        {"req": req},
+        remote_tp_rank_groups=captured_tp_groups,
+        remote_layer_index_pairs=captured_layer_pairs,
+    )
+    assert error is None
+    assert len(futures) == 1
+    thread.executor.submit.assert_called_once()
+
+
 def test_pull_rejects_block_count_mismatch_before_split_reads():
     thread, remote = pull_layout()
     entries = {(0, 0): [("req", [1], [2, 3])]}

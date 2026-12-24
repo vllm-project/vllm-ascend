@@ -569,12 +569,26 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
 
 class _QSAHiSparsePullThread(_HiSparsePullThread):
     @override
-    def _submit_transfer_group(self, remote_engine_id, remote_metadata, requests, selection_index_offset=0):
+    def _submit_transfer_group(
+        self,
+        remote_engine_id,
+        remote_metadata,
+        requests,
+        selection_index_offset=0,
+        *,
+        remote_tp_rank_groups=None,
+        remote_layer_index_pairs=None,
+    ):
         # Check all PP stages before Mooncake truncates the two page lists
         # to their common length. One Indexer block can span several READ pages.
         try:
+            if remote_layer_index_pairs is not None:
+                layer_pairs_by_pp_rank = remote_layer_index_pairs
+            else:
+                with self.remote_metadata_lock:
+                    layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
             layouts = set()
-            for rank, pairs in self.remote_layer_index_pairs[remote_engine_id].items():
+            for rank, pairs in layer_pairs_by_pp_rank.items():
                 peer = remote_metadata.metadata_by_pp_rank[rank]
                 for local, remote in pairs:
                     group_id = self.group_indices[local]
@@ -594,7 +608,14 @@ class _QSAHiSparsePullThread(_HiSparsePullThread):
                         raise ValueError(f"HiSparse block tables do not cover request {request_id!r}, group {local}")
         except Exception as exc:
             return {}, exc
-        return super()._submit_transfer_group(remote_engine_id, remote_metadata, requests, selection_index_offset)
+        return super()._submit_transfer_group(
+            remote_engine_id,
+            remote_metadata,
+            requests,
+            selection_index_offset,
+            remote_tp_rank_groups=remote_tp_rank_groups,
+            remote_layer_index_pairs=remote_layer_index_pairs,
+        )
 
     @override
     def _build_remote_transfer_layout(self, remote_metadata: MooncakeTransferMetadataGroups):

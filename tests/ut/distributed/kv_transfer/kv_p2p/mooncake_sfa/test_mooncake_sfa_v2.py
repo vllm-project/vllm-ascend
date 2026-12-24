@@ -820,3 +820,61 @@ def test_handoff_commit_retains_pending_on_missing_tail_and_rejects_failed_recei
     state.record_received({"r"}, set())
     assert state.pending == state.received == {"next"}
     assert not state.remote_prefill_tokens
+
+
+def test_sfa_submit_passes_metadata_snapshot_and_invalidates_on_read_failure():
+    import threading
+
+    thread = MooncakeSFAPullRecvingThread.__new__(MooncakeSFAPullRecvingThread)
+    thread.remote_metadata_lock = threading.Lock()
+    peer = SimpleNamespace(local_ip="peer", te_rpc_port=9)
+    pp_meta = SimpleNamespace(metadata_by_pcp_rank={0: SimpleNamespace(metadata_by_tp_rank={0: peer})})
+    stale_meta = SimpleNamespace(
+        engine_id="p0",
+        pcp_size=1,
+        tp_size=1,
+        dcp_size=1,
+        metadata_by_pp_rank={0: pp_meta},
+    )
+    thread.remote_metadata = {"p0": stale_meta}
+    thread.remote_endpoints = {"p0": ("127.0.0.1", 10001)}
+    thread.remote_tp_rank_groups = {"p0": {0: {(0, 0): [[0]]}}}
+    thread.remote_layer_index_pairs = {"p0": {0: [(0, 0)]}}
+    thread._build_transfer_block_buckets = MagicMock(
+        return_value=({(0, 0): {0: {(0, 0): [("r1", [0], [0])]}}}, {(0, 0): {"r1"}})
+    )
+    thread.executor = MagicMock()
+    futures, err = thread._submit_transfer_group(
+        "p0",
+        stale_meta,
+        {"r1": SimpleNamespace()},
+        remote_tp_rank_groups=thread.remote_tp_rank_groups["p0"],
+        remote_layer_index_pairs=thread.remote_layer_index_pairs["p0"],
+    )
+    assert err is None and len(futures) == 1
+    submitted_fn = thread.executor.submit.call_args.args[0]
+    assert submitted_fn.keywords["metadata_snapshot"] is stale_meta
+
+    # Negative status from _read_transfer_bucket invalidates matching stale snapshot.
+    thread._collect_bucket_transfer_addresses = lambda *a, **k: a[5].append(1) or a[6].append(2) or a[7].append(16)
+    thread._read_transfer_bucket = MagicMock(return_value=-1)
+    pp_meta = stale_meta.metadata_by_pp_rank[0]
+    with pytest.raises(RuntimeError, match="KV transfer failed"):
+        thread._execute_tp_transfer_bucket(
+            0, 0, 0, 1, 1, 1, pp_meta, {0: {(0, 0): [("r1", [0], [0])]}}, metadata_snapshot=stale_meta
+        )
+    assert "p0" not in thread.remote_metadata
+    assert "p0" not in thread.remote_endpoints
+    assert "p0" not in thread.remote_tp_rank_groups
+    assert "p0" not in thread.remote_layer_index_pairs
+
+    # Identity-checked invalidation preserves a newer replacement snapshot.
+    fresh_meta = SimpleNamespace(engine_id="p0")
+    thread.remote_metadata["p0"] = fresh_meta
+    thread.remote_endpoints["p0"] = ("127.0.0.1", 10002)
+    with pytest.raises(RuntimeError, match="KV transfer failed"):
+        thread._execute_tp_transfer_bucket(
+            0, 0, 0, 1, 1, 1, pp_meta, {0: {(0, 0): [("r1", [0], [0])]}}, metadata_snapshot=stale_meta
+        )
+    assert thread.remote_metadata["p0"] is fresh_meta
+    assert thread.remote_endpoints["p0"] == ("127.0.0.1", 10002)
