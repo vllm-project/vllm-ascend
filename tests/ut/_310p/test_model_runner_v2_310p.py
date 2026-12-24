@@ -962,3 +962,48 @@ def test_adjust_kernel_block_sizes_respects_physical_blocks(block_sizes, head_si
 def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
     with pytest.raises(NotImplementedError, match="divides every attention cache block size"):
         _adjust_kernel_block_sizes([96], [128])
+
+
+def test_sample_num_sampled_independent_across_steps() -> None:
+    """Regression for #28241: under async scheduling, step N+1 must not
+    overwrite the num_sampled tensor handed to AsyncOutput for step N.
+
+    A non-final prefill chunk yields num_sampled=0; if its tensor is later read
+    as 1 (because a persistent staging buffer was reused), the partial-context
+    argmax of the first chunk is wrongly emitted as the first token.
+    """
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.device = torch.device("cpu")
+    runner.speculator = None
+    runner.rejection_sampler = None
+    runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
+    tokens = torch.tensor([[11]], dtype=torch.int32)
+    runner.sampler = MagicMock(return_value=SimpleNamespace(sampled_token_ids=tokens))
+    runner.sampler.needs_cpu_token_history.return_value = False
+    # Present on the unfixed runner; kept so the test also exercises the
+    # unfixed path where the persistent-buffer aliasing bug manifests.
+    for name in ("_num_sampled_staging", "_num_rejected_staging"):
+        setattr(
+            runner,
+            name,
+            model_runner_module.CpuGpuBuffer(1, dtype=torch.int32, device=runner.device, pin_memory=False),
+        )
+
+    def make_batch(seq_len: int, prefill_len: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            num_reqs=1,
+            num_draft_tokens=0,
+            logits_indices=torch.tensor([0]),
+            seq_lens_np=np.array([seq_len]),
+            prefill_len_np=np.array([prefill_len]),
+            idx_mapping_np=np.array([0], dtype=np.int32),
+        )
+
+    # Step 1: non-final prefill chunk -> must not sample.
+    _, num_sampled_step1, _ = runner.sample(torch.zeros(1, 3), make_batch(16384, 32752), grammar_output=None)
+    assert num_sampled_step1.tolist() == [0]
+    # Step 2: final chunk -> samples; this overwrites any reused staging buffer.
+    _, num_sampled_step2, _ = runner.sample(torch.zeros(1, 3), make_batch(32752, 32752), grammar_output=None)
+    assert num_sampled_step2.tolist() == [1]
+    # Step 1's tensor must be unchanged: AsyncOutput reads it asynchronously.
+    assert num_sampled_step1.tolist() == [0], "step-1 num_sampled overwritten by step 2 (#28241)"

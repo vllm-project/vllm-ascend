@@ -163,8 +163,6 @@ class NPUModelRunner310V2(NPUModelRunner):
             device="cpu",
             pin_memory=pin_memory,
         )
-        self._num_sampled_staging = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
-        self._num_rejected_staging = make_buffer(self.max_num_reqs, torch.int32, pin_memory)
         # Keep prefill and prefix-cache hits out of FULL mixed graphs.
         self._force_eager_pc_batch = False
         self._force_eager_spec_batch = False
@@ -1369,16 +1367,23 @@ class NPUModelRunner310V2(NPUModelRunner):
             if self.speculator is not None or self.sampler.needs_cpu_token_history(input_batch.idx_mapping_np):
                 self._sampled_tokens_cpu = sampler_output.sampled_token_ids.detach().to("cpu")
             num_reqs = input_batch.num_reqs
-            np.copyto(
-                self._num_sampled_staging.np[:num_reqs],
-                can_sample_np,
-                casting="unsafe",
-            )
-            self._num_sampled_cpu = self._num_sampled_staging.cpu[:num_reqs]
-            self._num_rejected_cpu = self._num_rejected_staging.cpu[:num_reqs]
-            num_sampled = self._num_sampled_staging.gpu[:num_reqs]
-            self._num_sampled_staging.copy_to_gpu(num_reqs)
-            num_rejected = self._num_rejected_staging.gpu[:num_reqs]
+            # AsyncOutput copies num_sampled / num_rejected to the host on a
+            # side stream while the next step is already running. A persistent
+            # staging buffer is unsafe here: the next step overwrites both its
+            # pinned H2D source (before this step's queued copy_to_gpu reads it)
+            # and its GPU destination (before AsyncOutput's async D2H reads it),
+            # so a non-final prefill chunk's num_sampled=0 is replaced by the
+            # next step's 1 and its partial-context token is wrongly emitted
+            # (async scheduling + chunked prefill). Use per-step tensors so each
+            # step's counts stay stable until its async copy completes.
+            pin_memory = is_pin_memory_available()
+            num_sampled_cpu = torch.empty(num_reqs, dtype=torch.int32, pin_memory=pin_memory)
+            np.copyto(num_sampled_cpu.numpy(), can_sample_np, casting="unsafe")
+            num_rejected_cpu = torch.zeros(num_reqs, dtype=torch.int32, pin_memory=pin_memory)
+            num_sampled = num_sampled_cpu.to(self.device, non_blocking=True)
+            num_rejected = num_rejected_cpu.to(self.device, non_blocking=True)
+            self._num_sampled_cpu = num_sampled_cpu
+            self._num_rejected_cpu = num_rejected_cpu
             sampler_output.num_sampled = num_sampled
             sampler_output.num_rejected = num_rejected
             return sampler_output, num_sampled, num_rejected
