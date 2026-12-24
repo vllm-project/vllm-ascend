@@ -129,6 +129,7 @@ from .gbsa import (
 from .lightning_indexer import (
     INDEXER_MXFP4_PACKET_BYTES,
     QSAIndexerMetadataProtocol,
+    indexer_cache_views,
     qsa_select_paged_tokens_lightning_v2,
     store_quantized_indexer_rows,
 )
@@ -914,6 +915,12 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compressed_slots = compressed_metadata.slot_mapping
         packed = isinstance(compressed_cache, tuple) or compressed_cache.dtype == torch.uint8
         quantized = packed or compressed_cache.dtype == torch.int8
+        fuse_fp8 = (
+            packed
+            and getattr(self, "qsa_indexer_format", None) is QSAIndexerFormat.FP8_E4M3
+            and packed_rows is None
+            and source_row_map is None
+        )
         compression_args = (
             raw_rows,
             position_rows,
@@ -930,7 +937,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         compression_kwargs = {} if source_row_map is None else {"source_row_map": source_row_map}
         if (
             use_qsa_hotpath()
-            and not quantized
+            and (not quantized or fuse_fp8)
             and self.compress_ratio == 4
             and (packed_rows is not None or self._fused_norm_rope_eligible(raw_rows, positions))
             # Packed PCP rows already carry canonical MRoPE positions.
@@ -938,12 +945,14 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         ):
             norm = self.k_layernorm
             rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(raw_rows)  # noqa: SLF001
+            keys, scales = indexer_cache_views(compressed_cache) if fuse_fp8 else (compressed_cache, None)
             fused = try_qsa_compress_groups_norm_rope_store(
                 *compression_args,
                 norm.weight,
                 rotary_cache,
-                compressed_cache,
+                keys,
                 norm.variance_epsilon,
+                **({"compressed_scale_cache": scales} if scales is not None else {}),
                 **({"packed_payload": packed_rows} if packed_rows is not None else {}),
                 **compression_kwargs,
             )

@@ -177,6 +177,8 @@ The following examples use FP16 weights from ModelScope. Replace `MODEL_PATH` wi
     export MODEL_PATH=Qwen/Qwen3.5-2B
 
     vllm serve $MODEL_PATH \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen3_coder \
     --host 127.0.0.1 \
     --port 8080 \
     --tensor-parallel-size 1 \
@@ -206,6 +208,8 @@ The following examples use FP16 weights from ModelScope. Replace `MODEL_PATH` wi
     export MODEL_PATH=Qwen/Qwen3.5-4B
 
     vllm serve $MODEL_PATH \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen3_coder \
     --host 127.0.0.1 \
     --port 8080 \
     --tensor-parallel-size 1 \
@@ -235,6 +239,8 @@ The following examples use FP16 weights from ModelScope. Replace `MODEL_PATH` wi
     export MODEL_PATH=Qwen/Qwen3.5-9B
 
     vllm serve $MODEL_PATH \
+    --enable-auto-tool-choice \
+    --tool-call-parser qwen3_coder \
     --host 127.0.0.1 \
     --port 8080 \
     --tensor-parallel-size 1 \
@@ -259,6 +265,7 @@ Key Parameter Descriptions:
 - `--dtype float16` must be set on Atlas 300I Duo and Atlas 200I Pro. These devices only support the FP16 data type.
 - `--mamba-ssm-cache-dtype` sets the data type of the Mamba SSM cache. On Atlas 300I Duo and Atlas 200I Pro, only `float16` is supported.
 - `--speculative-config` uses `qwen3_5_mtp` for Qwen3.5 Dense models that include an MTP head. It is recommended to set `num_speculative_tokens` to `1`.
+- `--enable-auto-tool-choice` and `--tool-call-parser qwen3_coder` enable automatic tool selection and parse Qwen tool calls into OpenAI-compatible `tool_calls` responses.
 - `--compilation-config` contains configurations related to the aclgraph graph mode:
     - `"cudagraph_mode"`: `"FULL_DECODE_ONLY"` is recommended.
     - `"cudagraph_capture_sizes"`: when tensor parallelism (TP) is enabled, hardware event-id constraints allow at most two capture sizes (for example, `[1, 8]`). With MTP, calculate each capture size as `n * (num_speculative_tokens + 1)`, where `n` is a capture size for the deployment without MTP. For example, when `num_speculative_tokens` is `1`, the non-MTP sizes `[1,2,4,8]` become `[2,4,8,16]`.

@@ -14,7 +14,7 @@ from vllm_ascend.ops.layernorm import (
     LayerNormFn,
 )
 from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
 enable_custom_op()
 
@@ -78,6 +78,14 @@ def test_ascend_rms_norm_keeps_learned_weight_as_parameter(default_vllm_config):
     assert dict(layer.named_parameters())["weight"] is layer.weight
     assert "weight" not in dict(layer.named_buffers())
     assert "weight" in layer.state_dict()
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="enforce_enable is only supported on vLLM main")
+def test_ascend_rms_norm_forwards_enforce_enable(default_vllm_config):
+    default_vllm_config.quant_config = None
+    layer = AscendRMSNorm(hidden_size=8, enforce_enable=True)
+
+    assert layer._enforce_enable is True
 
 
 def test_RMSNorm_creates_bias_from_quant_description(default_vllm_config):

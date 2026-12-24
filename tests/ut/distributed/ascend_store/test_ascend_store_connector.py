@@ -562,21 +562,31 @@ class TestAscendStoreConnector(unittest.TestCase):
         mock_scheduler_cls.return_value.get_stats.assert_not_called()
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.LookupKeyServer")
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.LayerwiseKVPoolWorker")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.KVPoolWorker")
-    def test_init_worker_role(self, mock_worker_cls, mock_lookup_cls):
-        config = self._make_vllm_config()
-        from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-
-        connector = AscendStoreConnector(
-            vllm_config=config,
-            role=KVConnectorRole.WORKER,
-            kv_cache_config=None,
-        )
-        stats = MagicMock()
-        mock_worker_cls.return_value.get_stats.return_value = stats
-        mock_worker_cls.assert_called_once()
-        mock_lookup_cls.assert_called_once()
-        self.assertIs(connector.get_kv_connector_stats(), stats)
+    def test_init_worker_role(self, mock_worker_cls, mock_layerwise_cls, mock_lookup_cls):
+        for role, hybrid, layerwise, capacity_only in (
+            ("kv_producer", True, False, False),
+            ("kv_consumer", False, False, True),
+            ("kv_consumer", False, True, True),
+            ("kv_consumer", True, False, True),
+            ("kv_consumer", True, True, True),
+        ):
+            with self.subTest(role=role, hybrid=hybrid, layerwise=layerwise):
+                mock_worker_cls.reset_mock()
+                mock_layerwise_cls.reset_mock()
+                mock_lookup_cls.reset_mock()
+                config = self._make_vllm_config(role, {"use_layerwise": layerwise})
+                config.model_config.is_hybrid = hybrid
+                config.cache_config.enable_prefix_caching = False
+                connector = AscendStoreConnector(config, KVConnectorRole.WORKER)
+                worker_cls = mock_layerwise_cls if layerwise else mock_worker_cls
+                worker_cls.assert_called_once_with(config, layerwise, None)
+                self.assertEqual(connector.use_layerwise, layerwise)
+                self.assertFalse(connector.requires_mamba_state_copy_after_layer_load)
+                self.assertEqual(connector.requires_mamba_state_copy_after_load, not capacity_only)
+                self.assertEqual(mock_lookup_cls.call_count, int(not layerwise))
+                self.assertIs(connector.get_kv_connector_stats(), worker_cls.return_value.get_stats.return_value)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector.KVPoolScheduler")
     def test_scheduler_methods_delegate(self, mock_scheduler_cls):
