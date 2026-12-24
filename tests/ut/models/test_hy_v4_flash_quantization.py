@@ -50,6 +50,38 @@ def runtime(monkeypatch):
     )
 
 
+def test_flash_eplb_target_only(runtime, monkeypatch):
+    parallel = runtime.parallel_config
+    parallel.enable_eplb = True
+    # Guard older vLLM builds even when DFly is off.
+    monkeypatch.setattr(model, "TargetForCausalLM", SimpleNamespace())
+    with pytest.raises(ValueError, match="76153"):
+        model.validate_runtime(runtime)
+    monkeypatch.setattr(model, "TargetForCausalLM", SimpleNamespace(set_eplb_state=lambda: None))
+    parallel.enable_elastic_ep = False
+    parallel.enable_expert_parallel = True
+    parallel.expert_placement_strategy = "linear"
+    parallel.eplb_config = SimpleNamespace(num_redundant_experts=0, initial_placement=None)
+    runtime.speculative_config = SimpleNamespace(method="dfly", draft_enable_eplb=False)
+    model.validate_runtime(runtime)
+
+    runtime.speculative_config.draft_enable_eplb = True
+    with pytest.raises(ValueError, match="draft_enable_eplb"):
+        model.validate_runtime(runtime)
+    runtime.speculative_config = None
+    parallel.enable_elastic_ep = True
+    with pytest.raises(ValueError, match="fixed ranks"):
+        model.validate_runtime(runtime)
+    parallel.enable_elastic_ep = False
+    parallel.eplb_config.num_redundant_experts = 1
+    with pytest.raises(ValueError, match="redundant"):
+        model.validate_runtime(runtime)
+    parallel.eplb_config.num_redundant_experts = 0
+    monkeypatch.setattr(model, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=1))
+    with pytest.raises(ValueError, match="enable_fused_mc2"):
+        model.validate_runtime(runtime)
+
+
 @pytest.mark.parametrize(
     "tp,pp,dp,connector,layerwise",
     [
