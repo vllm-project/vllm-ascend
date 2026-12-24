@@ -15,11 +15,7 @@ from vllm_ascend.ops.tilelang import glm5_hc_boundary as hc
     ("rows", "fused"),
     [
         (0, False),
-        (1, True),
-        (5, True),
-        (6, True),
-        (360, True),
-        (512, True),
+        *((rows, True) for rows in (1, 5, 6, 360, 512)),
         (513, False),
         (4097, False),
     ],
@@ -28,30 +24,30 @@ def test_mhc_tilelang_row_selection(rows, fused):
     assert hc.prefers_tilelang_boundary(rows) is fused
 
 
+def _hc_inputs(rows, device="meta"):
+    with torch.device(device):
+        x = torch.empty(rows, 4096, dtype=torch.bfloat16)
+        residual = torch.empty(rows, 4, 4096, dtype=x.dtype)
+        post = torch.empty(rows, 4, 1)
+        comb = torch.empty(rows, 4, 4)
+    return x, residual, post, comb
+
+
 @pytest.mark.parametrize(
     ("rows", "parts", "square_chunk"),
     [
-        (1, 32, 512),
-        (5, 32, 512),
-        (6, 32, 512),
-        (32, 32, 512),
+        *((rows, 32, 512) for rows in (1, 5, 6, 32)),
         (33, 32, 320),
         (49, 32, 256),
-        (65, 32, 192),
-        (80, 32, 192),
-        (81, 32, 128),
-        (113, 32, 128),
-        (128, 32, 128),
-        (129, 32, 64),
-        (256, 32, 64),
-        (257, 16, 64),
-        (360, 16, 64),
-        (385, 16, 64),
-        (512, 16, 64),
+        *((rows, 32, 192) for rows in (65, 80)),
+        *((rows, 32, 128) for rows in (81, 113, 128)),
+        *((rows, 32, 64) for rows in (129, 256)),
+        *((rows, 16, 64) for rows in (257, 360, 385, 512)),
     ],
 )
 def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, square_chunk):
-    kernel = Mock(wraps=hc._BoundaryKernel())
+    project, finish = Mock(), Mock()
+    kernel = Mock(wraps=hc._BoundaryKernel(), side_effect=[project, finish])
     monkeypatch.setattr(hc, "_device_kernel", lambda device: kernel)
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
     hc.register_boundary_warmup(20, 1e-5, 1e-6, 1e-5, keep_norm_for_quant=True)
@@ -59,18 +55,13 @@ def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, squar
 
     monkeypatch.setattr(torch.npu, "current_device", lambda: None)
     monkeypatch.setattr(hc, "supports_boundary", lambda *args: True)
-    project, finish = Mock(), Mock()
-    kernel.side_effect = [project, finish]
+    inputs = _hc_inputs(rows)
     with torch.device("meta"):
-        x = torch.empty(rows, 4096, dtype=torch.bfloat16)
-        residual = torch.empty(rows, 4, 4096, dtype=torch.bfloat16)
-        post = torch.empty(rows, 4, 1)
-        comb = torch.empty(rows, 4, 4)
         weight = torch.empty(24, 16384)
         scale = torch.empty(3)
         base = torch.empty(24)
         gamma = torch.empty(4096, dtype=torch.bfloat16)
-    hc._hc_boundary(x, residual, post, comb, weight, scale, base, gamma, 20, 1e-5, 1e-6, 1e-5, apply_norm=False)
+    hc._hc_boundary(*inputs, weight, scale, base, gamma, 20, 1e-5, 1e-6, 1e-5, apply_norm=False)
 
     partial = project.call_args.args[-1]
     assert partial is finish.call_args.args[1]
@@ -85,10 +76,7 @@ def test_mhc_projection_workspace_matches_warmup(monkeypatch, rows, parts, squar
 
 @pytest.mark.parametrize("rows", [513, 4097])
 def test_mhc_quantized_boundary_preserves_native_input(monkeypatch, rows):
-    x = torch.empty(rows, 4096, dtype=torch.bfloat16, device="meta")
-    residual = torch.empty(rows, 4, 4096, dtype=x.dtype, device=x.device)
-    post = torch.empty(rows, 4, 1, device=x.device)
-    comb = torch.empty(rows, 4, 4, device=x.device)
+    x, residual, post, comb = _hc_inputs(rows)
     monkeypatch.setattr(hc, "supports_boundary", lambda *args: True)
     native_post = Mock(return_value=residual.unsqueeze(0))
     native_pre = Mock(return_value=(x, post.squeeze(-1), comb))
@@ -107,13 +95,9 @@ def test_mhc_quantized_boundary_preserves_native_input(monkeypatch, rows):
 
 
 def test_mhc_empty_shard_skips_both_backends():
-    x = torch.empty(0, 4096, dtype=torch.bfloat16)
-    residual = torch.empty(0, 4, 4096, dtype=torch.bfloat16)
-    post = torch.empty(0, 4, 1)
-    comb = torch.empty(0, 4, 4)
+    x, residual, post, comb = _hc_inputs(0, device="cpu")
     outputs = hc._hc_boundary(x, residual, post, comb, None, None, None, None, 20, 1e-5, 1e-6, 1e-5)
-    for actual, expected in zip(outputs, (residual, post, comb, x), strict=True):
-        assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    torch.testing.assert_close(outputs, (residual, post, comb, x))
 
 
 @pytest.fixture
@@ -121,15 +105,13 @@ def hc_runtime(monkeypatch):
     monkeypatch.setattr(tilelang, "HAS_TILELANG", True)
     monkeypatch.setattr(tilelang, "find_spec", lambda name: object())
     monkeypatch.setattr(hc.envs, "VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(tilelang, "get_current_hardware_profile", lambda: Mock(supports=Mock(return_value=True)))
+    profile = SimpleNamespace(supports=lambda capability: True)
+    monkeypatch.setattr(tilelang, "get_current_hardware_profile", lambda: profile)
     return SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_sequence_parallel_moe=False),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
         kernel_config=SimpleNamespace(enable_jit_warmup=True),
         kv_transfer_config=None,
-        lora_config=None,
-        cache_config=None,
-        quant_config=object(),
     )
 
 
@@ -152,7 +134,7 @@ def test_mhc_tilelang_requirements(monkeypatch, hc_runtime):
         (hc.envs, "VLLM_BATCH_INVARIANT", True),
         (hc_runtime.model_config, "dtype", torch.float16),
         (hc_runtime.kernel_config, "enable_jit_warmup", False),
-        (tilelang, "get_current_hardware_profile", lambda: Mock(supports=Mock(return_value=False))),
+        (tilelang.get_current_hardware_profile(), "supports", lambda capability: False),
     ):
         with monkeypatch.context() as patch:
             patch.setattr(target, name, value)

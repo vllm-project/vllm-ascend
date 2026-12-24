@@ -22,6 +22,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.gpu.pp_utils import PPHandler
 from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
+from tests.ut.models.test_glm5next_mhc import _mhc_layers
 from vllm_ascend.models.glm5next import model as glm5next_model
 from vllm_ascend.models.glm5next.model import Glm5NextModel
 from vllm_ascend.utils import vllm_version_is
@@ -55,6 +56,7 @@ def _pp_group(*, is_first_rank: bool, is_last_rank: bool):
 @pytest.mark.parametrize("stage_sizes", [(2,), (1, 1), (0, 1, 0, 1, 0)])
 def test_tilelang_mhc_across_pipeline_stages(monkeypatch, stage_sizes):
     steps = []
+    stages = {}
     inputs = torch.arange(3 * HIDDEN_SIZE, dtype=torch.float32).view(3, HIDDEN_SIZE)
     scale = torch.ones(len(inputs), N_STREAMS, 1)
     comb = torch.eye(N_STREAMS).expand(len(inputs), -1, -1)
@@ -68,28 +70,17 @@ def test_tilelang_mhc_across_pipeline_stages(monkeypatch, stage_sizes):
         return mixing.transpose(1, 2) @ residual + post_scale * x.unsqueeze(1)
 
     def boundary(x, residual, post_scale, mixing, weight, *args):
-        streams = post(x, residual, post_scale, mixing, weight)
+        streams = post(x, residual, post_scale, mixing, stages[weight])
         return streams, scale, comb, streams.mean(1)
 
     monkeypatch.setattr(torch.ops.vllm, "glm5_tilelang_hc_boundary", boundary)
-    norm = SimpleNamespace(weight=torch.ones(HIDDEN_SIZE), variance_epsilon=1e-5)
-    layers = []
-    for index in range(2):
-        layer = glm5next_model.Glm5NextDecoderLayer.__new__(glm5next_model.Glm5NextDecoderLayer)
-        nn.Module.__init__(layer)
-        layer.layer_idx, layer.num_hidden_layers, layer.n = index, 2, N_STREAMS
-        layer.mhc = layer._use_tilelang_hc = True
-        layer.is_mtp_layer = layer.is_sequence_parallel = False
-        layer._mlp_is_moe = layer._fuse_mhc_dense_norm_quant = False
-        layer.mhc_post_mult_value, layer.mhc_sinkhorn_iterations = 2.0, 20
-        layer.rms_norm_eps, layer.hc_eps = 1e-5, 1e-6
-        layer.input_layernorm = layer.post_attention_layernorm = norm
-        layer.hc_attn_fn, layer.hc_ffn_fn = "attention", "ffn"
-        layer.hc_attn_scale = layer.hc_attn_base = layer.hc_ffn_scale = layer.hc_ffn_base = None
-        layer.self_attn = lambda hidden_states, positions: hidden_states
-        layer.mlp = nn.Identity()
+    layers = _mhc_layers(monkeypatch, count=2, hidden_size=HIDDEN_SIZE)
+    for layer in layers:
+        stages[layer.hc_attn_fn] = "attention"
+        stages[layer.hc_ffn_fn] = "ffn"
+        layer.self_attn.forward = lambda hidden_states, positions: hidden_states
+        layer.mlp.gate_up_proj = None
         layer.hc_pre, layer.hc_post = pre, post
-        layers.append(layer)
 
     output = None
     start = 0

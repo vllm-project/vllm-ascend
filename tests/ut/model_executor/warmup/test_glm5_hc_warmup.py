@@ -19,17 +19,17 @@ def test_hc_warmup_survives_pruning_and_covers_graph_capture(monkeypatch, dense_
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
     kernel = hc._BoundaryKernel()
     monkeypatch.setattr(hc, "_device_kernel", lambda device: kernel)
-    jit = MagicMock()
-    jit._kernel_cache = {}
+    jit = MagicMock(_kernel_cache={})
     jit.func.parse_args.side_effect = lambda *args: (args, {})
     jit.compile.side_effect = lambda *args: object()
     jit.side_effect = lambda *args: jit._kernel_cache[args]
     monkeypatch.setattr(kernel, "kernel", lambda key: jit)
 
+    params = (20, 1e-5, 1e-6, 1e-4)
     registry = make_registry()
     with registry.activate():
         for _ in range(2):
-            hc.register_boundary_warmup(20, 1e-5, 1e-6, 1e-4, dense_quant)
+            hc.register_boundary_warmup(*params, dense_quant)
     assert kernel_warmup._prune_unlaunchable_registrations(registry) == 0
     registry.warmup()
     assert jit.compile.call_count == num_keys
@@ -37,14 +37,15 @@ def test_hc_warmup_survives_pruning_and_covers_graph_capture(monkeypatch, dense_
 
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
     for tiling in hc._TILINGS:
+        project = kernel.dispatch("project", tiling, *params)
         for apply_norm in (True, False) if dense_quant else (True,):
-            project = kernel.dispatch("project", tiling, 20, 1e-5, 1e-6, 1e-4)
-            finish = kernel.dispatch("finish", tiling, 20, 1e-5, 1e-6, 1e-4, apply_norm)
-            assert finish.args[3:] == (20, 1e-5, 1e-6, 1e-4, tiling.group, apply_norm)
+            finish = kernel.dispatch("finish", tiling, *params, apply_norm)
+            assert finish.args[3:] == (*params, tiling.group, apply_norm)
             for key in (project, finish):
                 handle = kernel(key)
                 assert handle is jit._kernel_cache[key.args]
                 assert kernel(key) is handle
+
     monkeypatch.setattr(torch.npu, "current_device", lambda: 1)
     with pytest.raises(RuntimeError, match="each NPU worker device"):
         kernel(key)

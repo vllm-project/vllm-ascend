@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
 import torch_npu
 from torch import nn
+from torch._dynamo.testing import CompileCounter
 from vllm.model_executor.kernels.mhc.torch import mhc_post_torch, mhc_pre_torch
 
 from vllm_ascend.models.glm5next import model
@@ -73,20 +74,20 @@ def test_mhc_native_ops_preserve_deferred_mixing_and_input_norm(monkeypatch, pos
     torch.testing.assert_close(residual, original)
 
 
-@pytest.mark.parametrize(
-    ("quantized", "lora", "keep_norm"), [(True, False, True), (False, False, False), (True, True, False)]
-)
-def test_mhc_tilelang_layer_default(monkeypatch, quantized, lora, keep_norm):
+def _mhc_layers(monkeypatch, *, count=1, hidden_size=4096, quantized=False, lora=False):
+    def norm(width, eps):
+        return SimpleNamespace(weight=torch.ones(width, dtype=torch.bfloat16), variance_epsilon=eps)
+
     config = SimpleNamespace(
         n_routed_experts=None,
-        num_hidden_layers=1,
+        num_hidden_layers=count,
         mhc=True,
         rms_norm_eps=1e-5,
         hc_eps=1e-6,
         hc_sinkhorn_iters=20,
-        hidden_size=4096,
-        layer_types=["linear_attention"],
-        mlp_layer_types=["dense"],
+        hidden_size=hidden_size,
+        layer_types=["linear_attention"] * count,
+        mlp_layer_types=["dense"] * count,
         hc_mult=4,
         intermediate_size=8192,
         hidden_act="silu",
@@ -99,57 +100,45 @@ def test_mhc_tilelang_layer_default(monkeypatch, quantized, lora, keep_norm):
         lora_config=object() if lora else None,
     )
     monkeypatch.setattr(model, "can_use_tilelang_hc", lambda *args: True)
-    for name in ("Glm5NextLinearAttention", "Glm5NextMLP", "RMSNorm"):
-        monkeypatch.setattr(model, name, Mock(return_value=nn.Identity()))
-    warmup = Mock()
-    monkeypatch.setattr(model, "register_boundary_warmup", warmup)
+    monkeypatch.setattr(model, "register_boundary_warmup", Mock())
+    monkeypatch.setattr(model, "Glm5NextLinearAttention", nn.Identity)
+    monkeypatch.setattr(model, "Glm5NextMLP", nn.Identity)
+    monkeypatch.setattr(model, "RMSNorm", norm)
     with torch.device("meta"):
-        layer = Glm5NextDecoderLayer(hc_runtime, config, 0)
-        x = torch.empty(6, 4096, dtype=torch.bfloat16)
-        gamma = torch.empty(4096, dtype=torch.bfloat16)
-    warmup.assert_called_once_with(20, 1e-5, 1e-6, 1e-5, keep_norm)
+        return [Glm5NextDecoderLayer(hc_runtime, config, index) for index in range(count)]
+
+
+@pytest.mark.parametrize(
+    ("quantized", "lora", "keep_norm"), [(True, False, True), (False, False, False), (True, True, False)]
+)
+def test_mhc_tilelang_layer_default(monkeypatch, quantized, lora, keep_norm):
+    (layer,) = _mhc_layers(monkeypatch, quantized=quantized, lora=lora)
+    model.register_boundary_warmup.assert_called_once_with(20, 1e-5, 1e-6, 1e-5, keep_norm)
     boundary = Mock(return_value=("updated", "post", "comb", "collapsed"))
     norm_quant = Mock(return_value="quantized")
     monkeypatch.setattr(torch.ops.vllm, "glm5_tilelang_hc_boundary", boundary)
     monkeypatch.setattr(model, "maybe_fused_rms_norm_quant", norm_quant)
     linear = None if lora else object()
-    result = layer.hc_post_pre(x, None, None, None, None, None, None, gamma, 1e-5, linear)
-    boundary.assert_called_once_with(x, None, None, None, None, None, None, gamma, 20, 1e-5, 1e-6, 1e-5, not keep_norm)
+    x = torch.empty(6, 4096, dtype=torch.bfloat16, device="meta")
+    gamma = layer.post_attention_layernorm.weight
+    inputs = (x, None, None, None, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, gamma)
+    result = layer.hc_post_pre(*inputs, 1e-5, linear)
+    boundary.assert_called_once_with(*inputs, 20, 1e-5, 1e-6, 1e-5, not keep_norm)
     assert result == ("updated", "post", "comb", "quantized" if keep_norm else "collapsed")
-    if keep_norm:
-        norm_quant.assert_called_once_with("collapsed", gamma, 1e-5, linear)
-    else:
-        norm_quant.assert_not_called()
+    assert norm_quant.call_args_list == ([call("collapsed", gamma, 1e-5, linear)] if keep_norm else [])
 
 
-def test_mhc_tilelang_single_graph_across_dispatch_boundaries():
-    layer = Glm5NextDecoderLayer.__new__(Glm5NextDecoderLayer)
-    nn.Module.__init__(layer)
-    layer._use_tilelang_hc = True
-    layer.mhc_post_mult_value = 2.0
-    layer.mhc_sinkhorn_iterations = 20
-    layer.rms_norm_eps = 1e-5
-    layer.hc_eps = 1e-6
-    graphs = []
-
-    def record_graph(graph, inputs):
-        graphs.append(graph)
-        return graph.forward
-
-    op = torch.compile(layer.hc_post_pre, backend=record_graph, dynamic=True, fullgraph=True)
-    with torch.device("meta"):
-        weight = torch.empty(24, 16384)
-        scale = torch.empty(3)
-        base = torch.empty(24)
-        gamma = torch.empty(4096, dtype=torch.bfloat16)
+def test_mhc_tilelang_single_graph_across_dispatch_boundaries(monkeypatch):
+    (layer,) = _mhc_layers(monkeypatch)
+    counter = CompileCounter()
+    op = torch.compile(layer.hc_post_pre, backend=counter, dynamic=True, fullgraph=True)
+    with torch.device("meta"), torch.no_grad():
+        projection = (layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, layer.input_layernorm.weight)
         for rows in (6, 65, 512, 513, 4097):
             x = torch.empty(rows, 4096, dtype=torch.bfloat16)
             residual = torch.empty(rows, 4, 4096, dtype=torch.bfloat16)
             post = torch.empty(rows, 4, 1)
             comb = torch.empty(rows, 4, 4)
-            outputs = op(x, residual, post, comb, weight, scale, base, gamma, 1e-5)
-            for actual, expected in zip(outputs, (residual, post, comb, x), strict=True):
-                assert actual.shape == expected.shape
-                assert actual.dtype == expected.dtype
-                assert actual.device == expected.device
-    assert len(graphs) == 1
+            outputs = op(x, residual, post, comb, *projection, 1e-5)
+            torch.testing.assert_close(outputs, (residual, post, comb, x))
+    assert counter.frame_count == 1
