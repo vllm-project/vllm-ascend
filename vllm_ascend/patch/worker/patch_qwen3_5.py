@@ -151,10 +151,11 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
             # here can erase a trained offset before it scales Q or K.
             qw, kw = self.q_norm.weight, self.k_norm.weight
             fp32_unit_offset = qw.dtype == kw.dtype == torch.bfloat16
+            # Triton reads both norm weights with unit stride.
             q, k, v, gate = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
                 qkv=qkv,
-                q_weight=qw if fp32_unit_offset else 1.0 + qw,
-                k_weight=kw if fp32_unit_offset else 1.0 + kw,
+                q_weight=qw.contiguous() if fp32_unit_offset else 1.0 + qw,
+                k_weight=kw.contiguous() if fp32_unit_offset else 1.0 + kw,
                 fp32_unit_offset=fp32_unit_offset,
                 cos_sin=cos_sin,
                 num_q_heads=self.num_heads,

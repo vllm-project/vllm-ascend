@@ -153,9 +153,14 @@ def test_qwen3_5_mtp_forward_returns_intermediate_tensors_on_non_last_pp_rank():
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_qwen3_5_mrope_preserves_small_norm_offsets(dtype):
+@pytest.mark.parametrize("strided", [False, True])
+def test_qwen3_5_mrope_preserves_small_norm_offsets(dtype, strided):
     """A BF16 half-ulp offset disappears if it is added before the fused norm."""
     delta = torch.full((256,), 2**-8, dtype=dtype)
+    qw, kw = delta, -delta
+    if strided:
+        # Interleaved parameters have distinct values at adjacent storage locations.
+        qw, kw = torch.stack((qw, kw), dim=1).unbind(1)
     qkv = torch.tensor([1, 2], dtype=dtype).repeat(1, 3 * 256)
     layer = SimpleNamespace(
         config=SimpleNamespace(model_type="qwen3_5_moe_text", rms_norm_eps=1e-6),
@@ -166,8 +171,8 @@ def test_qwen3_5_mrope_preserves_small_norm_offsets(dtype):
             rotary_dim=64,
         ),
         qkv_proj=lambda x: (x, None),
-        q_norm=SimpleNamespace(weight=delta),
-        k_norm=SimpleNamespace(weight=-delta),
+        q_norm=SimpleNamespace(weight=qw),
+        k_norm=SimpleNamespace(weight=kw),
         num_heads=2,
         num_kv_heads=1,
         head_dim=256,
@@ -180,9 +185,13 @@ def test_qwen3_5_mrope_preserves_small_norm_offsets(dtype):
         patch_qwen3_5.AscendQwen3NextAttention.forward(layer, torch.tensor([0]), qkv)
     kwargs = op.call_args.kwargs
     if dtype == torch.bfloat16:
-        assert kwargs["q_weight"] is layer.q_norm.weight
-        assert kwargs["k_weight"] is layer.k_norm.weight
         assert kwargs["fp32_unit_offset"] is True
+        for name, weight in (("q_weight", qw), ("k_weight", kw)):
+            if strided:
+                assert kwargs[name].is_contiguous()
+                torch.testing.assert_close(kwargs[name], weight, rtol=0, atol=0)
+            else:
+                assert kwargs[name] is weight
     else:
         assert torch.equal(kwargs["q_weight"], 1 + delta)
         assert torch.equal(kwargs["k_weight"], 1 - delta)
