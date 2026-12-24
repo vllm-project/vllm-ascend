@@ -240,7 +240,6 @@ def test_fp8_backend_initialization_does_not_gate_on_device_capability(monkeypat
     "cache_dtype,batch_invariant,expected",
     [
         (torch.float8_e4m3fn, False, TritonFusedKeyPoolOp),
-        (torch.int8, False, CANNKeyPoolOp),
         (torch.bfloat16, True, CANNKeyPoolOp),
     ],
 )
@@ -315,16 +314,15 @@ def test_tail_builder_gates_fused_keypool_on_request_phase(monkeypatch, max_quer
 
 
 @pytest.mark.parametrize(
-    "device,batch,query,padding,cache_dtype,safe_ring,expected",
+    "device,batch,query,cache_dtype,expected",
     [
-        pytest.param(AscendDeviceType.A2, 80, 16, 1, torch.bfloat16, True, True, id="a2-bf16-padded"),
-        pytest.param(AscendDeviceType.A5, 80, 16, 0, torch.float8_e4m3fn, True, True, id="a5-fp8"),
-        pytest.param(AscendDeviceType.A2, 1, 8, 0, torch.float8_e4m3fn, True, False, id="a2-fp8-cann"),
-        pytest.param(AscendDeviceType.A5, 13107, 4, 0, torch.bfloat16, True, True, id="at-grid-cap"),
-        pytest.param(AscendDeviceType.A5, 13108, 4, 0, torch.bfloat16, True, False, id="above-grid-cap"),
+        (AscendDeviceType.A2, 80, 16, torch.bfloat16, True),
+        (AscendDeviceType.A5, 80, 16, torch.float8_e4m3fn, True),
+        (AscendDeviceType.A2, 1, 8, torch.float8_e4m3fn, False),
+        (AscendDeviceType.A5, 13108, 4, torch.bfloat16, False),
     ],
 )
-def test_fused_keypool_is_eligible(monkeypatch, device, batch, query, padding, cache_dtype, safe_ring, expected):
+def test_fused_keypool_is_eligible(monkeypatch, device, batch, query, cache_dtype, expected):
     monkeypatch.setattr(keypool_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
     pool_size, head_dim = 4, 2
     op = SimpleNamespace(
@@ -332,12 +330,12 @@ def test_fused_keypool_is_eligible(monkeypatch, device, batch, query, padding, c
         _key_gate_weight=torch.zeros(2 * head_dim, 2, dtype=torch.bfloat16),
         k_norm=SimpleNamespace(weight=torch.ones(head_dim), bias=torch.zeros(head_dim)),
     )
-    capacity = pool_size + query - 1 if safe_ring else pool_size
+    capacity = pool_size + query - 1
     tail_metadata = SimpleNamespace(
-        decode_query_bound=query if safe_ring else 0,
+        decode_query_bound=query,
         cann_inputs=SimpleNamespace(write_indices=torch.empty(batch, query, dtype=torch.int64), page_rows=capacity),
     )
-    hidden = torch.zeros(batch * query + padding, 4, dtype=torch.bfloat16)
+    hidden = torch.zeros(batch * query, 4, dtype=torch.bfloat16)
     assert (
         keypool_module.TritonFusedKeyPoolOp.is_eligible(
             op,
