@@ -1445,6 +1445,7 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             model_state.is_runtime_idle_dp_run = previous
 
+    @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,

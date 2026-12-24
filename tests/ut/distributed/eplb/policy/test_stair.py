@@ -7,16 +7,31 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
-from vllm.distributed.eplb.policy import AbstractEplbPolicy
+from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
 from vllm_ascend.ascend_config import StairConfig
-from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy import PreparedLoadShard, PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.stair import (
     PlacementImbalance,
     PlacementPlan,
     StairEplbPolicy,
     StairPlan,
 )
+
+
+def _pack_plan_fields(plan: StairPlan) -> np.ndarray:
+    integer_fields = np.stack(
+        (plan.rank_expert_ids, plan.source_rank_ids, plan.source_slot_ids),
+        axis=1,
+    )
+    float_fields = np.column_stack((plan.predicted_mean_ratios, plan.imbalance_ratios))
+    return np.concatenate(
+        (
+            integer_fields.reshape(integer_fields.shape[0], -1),
+            np.ascontiguousarray(float_fields).view(np.int64),
+        ),
+        axis=1,
+    )
 
 
 class TestStairLoadStatistics(unittest.TestCase):
@@ -28,6 +43,7 @@ class TestStairLoadStatistics(unittest.TestCase):
     def test_upstream_contract_flattens_complete_plan(self, get_eplb_group):
         policy = StairEplbPolicy(StairConfig())
         get_eplb_group.return_value.cpu_group.size.return_value = 2
+        get_eplb_group.return_value.cpu_group.rank.return_value = 0
         plan = StairPlan(
             rank_expert_ids=np.array([[[0, 3], [2, 1]]]),
             source_rank_ids=np.array([[[0, 1], [1, 0]]]),
@@ -56,6 +72,7 @@ class TestStairLoadStatistics(unittest.TestCase):
     def test_rebalance_forwards_prepared_stats(self, get_eplb_group):
         policy = StairEplbPolicy(StairConfig())
         get_eplb_group.return_value.cpu_group.size.return_value = 2
+        get_eplb_group.return_value.cpu_group.rank.return_value = 0
         current = np.array([[[0], [1]]])
         plan = StairPlan(
             rank_expert_ids=current.copy(),
@@ -68,7 +85,74 @@ class TestStairLoadStatistics(unittest.TestCase):
         with patch.object(policy, "plan_sharded_rebalance", return_value=plan) as planner:
             policy.rebalance_experts(prepared, 2, 1, 1, 2, torch.tensor([[0, 1]]))
 
-        np.testing.assert_array_equal(planner.call_args.kwargs["sample_counts"], prepared.sample_counts)
+        load_shard = planner.call_args.kwargs["load_shard"]
+        torch.testing.assert_close(load_shard.values, prepared.values)
+        np.testing.assert_array_equal(load_shard.layer_indices, [0])
+        np.testing.assert_array_equal(load_shard.sample_counts, prepared.sample_counts)
+
+    @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
+    def test_full_windows_are_sliced_to_owned_layers(self, get_eplb_group):
+        policy = StairEplbPolicy(StairConfig())
+        get_eplb_group.return_value.cpu_group.size.return_value = 2
+        get_eplb_group.return_value.cpu_group.rank.return_value = 1
+        current = np.array([[[0], [1]]] * 3)
+        plan = StairPlan(
+            rank_expert_ids=current.copy(),
+            source_rank_ids=current.copy(),
+            source_slot_ids=np.zeros_like(current),
+            predicted_mean_ratios=np.full(3, np.nan),
+            imbalance_ratios=np.ones((3, 4)),
+        )
+        window = torch.arange(18, dtype=torch.int32).reshape(2, 3, 3)
+
+        for stats in (window, PreparedLoadStats(window, np.array([1, 1]))):
+            with self.subTest(stats=type(stats).__name__):
+                with patch.object(policy, "plan_sharded_rebalance", return_value=plan) as planner:
+                    policy.rebalance_experts(stats, 2, 1, 1, 2, torch.tensor([[0, 1]] * 3))
+
+                load_shard = planner.call_args.kwargs["load_shard"]
+                torch.testing.assert_close(load_shard.values, window[:, 1:2])
+                np.testing.assert_array_equal(load_shard.layer_indices, [1])
+
+    @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
+    def test_prepared_shards_accept_an_owned_layer_shard(self, get_eplb_group):
+        policy = StairEplbPolicy(StairConfig())
+        get_eplb_group.return_value.cpu_group.size.return_value = 2
+        get_eplb_group.return_value.cpu_group.rank.return_value = 1
+        current = np.array([[[0], [1]]] * 3)
+        plan = StairPlan(
+            rank_expert_ids=current.copy(),
+            source_rank_ids=current.copy(),
+            source_slot_ids=np.zeros_like(current),
+            predicted_mean_ratios=np.full(3, np.nan),
+            imbalance_ratios=np.ones((3, 4)),
+        )
+        values = torch.arange(6, dtype=torch.float64).reshape(2, 1, 3)
+        stats = PreparedLoadShard(values, np.array([1]), 3, np.array([1, 1]), generation=7)
+
+        with patch.object(policy, "plan_sharded_rebalance", return_value=plan) as planner:
+            policy.rebalance_experts(stats, 2, 1, 1, 2, torch.tensor([[0, 1]] * 3))
+
+        load_shard = planner.call_args.kwargs["load_shard"]
+        self.assertEqual(load_shard.generation, 7)
+        torch.testing.assert_close(load_shard.values, values)
+        np.testing.assert_array_equal(load_shard.layer_indices, [1])
+
+    @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
+    def test_upstream_stats_must_cover_every_layer(self, get_eplb_group):
+        policy = StairEplbPolicy(StairConfig())
+        get_eplb_group.return_value.cpu_group.size.return_value = 2
+        get_eplb_group.return_value.cpu_group.rank.return_value = 1
+        stats = EplbStats(
+            global_expert_load_window=torch.arange(3, dtype=torch.float64).reshape(1, 1, 3),
+            num_replicas=2,
+            num_groups=1,
+            num_nodes=1,
+            num_gpus=2,
+        )
+
+        with self.assertRaisesRegex(ValueError, "covering every layer"):
+            policy.rebalance_experts(stats, old_global_expert_indices=torch.tensor([[0, 1]] * 3))
 
     def test_compression_preserves_all_steps_as_weighted_bins(self):
         samples = np.arange(20).reshape(5, 2, 2)
@@ -96,7 +180,7 @@ class TestStairLoadStatistics(unittest.TestCase):
     @patch.object(StairEplbPolicy, "gated_layer_imbalance", return_value=None)
     def test_prepared_bin_sums_are_converted_to_weighted_means(self, gated_layer_imbalance):
         StairEplbPolicy.plan_rebalance(
-            np.array([[[2.0, 4.0]], [[9.0, 3.0]]]),
+            np.array([[[2, 4]], [[9, 3]]], dtype=np.int32),
             np.array([[[0], [1]]]),
             np.array([np.nan]),
             np.array([0, 0]),
@@ -851,45 +935,31 @@ class TestStairLoadStatistics(unittest.TestCase):
     @patch.object(StairEplbPolicy, "_gather_layer_shard")
     def test_plan_sharded_rebalance_gathers_complete_plan(self, gather_shard, planner, all_reduce):
         current = np.array([[[0], [1]]] * 3)
-        source_ranks = np.array([[[1], [0]]] * 3)
+        source_ranks = np.array([[[1], [0]], [[0], [1]], [[1], [0]]])
         source_slots = np.zeros_like(current)
         complete_plan = StairPlan(
-            rank_expert_ids=np.array([[[1], [0]]] * 3),
+            rank_expert_ids=np.array([[[1], [0]], [[0], [1]], [[1], [0]]]),
             source_rank_ids=source_ranks,
             source_slot_ids=source_slots,
-            predicted_mean_ratios=np.ones(3),
+            predicted_mean_ratios=np.array([1.0, np.nan, 1.0]),
             imbalance_ratios=np.ones((3, 4)),
         )
         local_plan = StairPlan(
-            rank_expert_ids=np.array([[[1], [0]]]),
-            source_rank_ids=np.array([[[1], [0]]]),
+            rank_expert_ids=np.array([[[0], [1]]]),
+            source_rank_ids=np.array([[[0], [1]]]),
             source_slot_ids=np.zeros((1, 2, 1), dtype=np.int64),
-            predicted_mean_ratios=np.ones(1),
+            predicted_mean_ratios=np.array([np.nan]),
             imbalance_ratios=np.ones((1, 4)),
         )
         planner.return_value = local_plan
-        local_integer_fields = np.stack(
-            (local_plan.rank_expert_ids, local_plan.source_rank_ids, local_plan.source_slot_ids),
-            axis=1,
-        )
-        complete_integer_fields = np.stack(
-            (complete_plan.rank_expert_ids, complete_plan.source_rank_ids, complete_plan.source_slot_ids),
-            axis=1,
-        )
-        pending_field_gathers = [
-            (local_integer_fields, complete_integer_fields),
-            (
-                np.column_stack((local_plan.predicted_mean_ratios, local_plan.imbalance_ratios)),
-                np.column_stack((complete_plan.predicted_mean_ratios, complete_plan.imbalance_ratios)),
-            ),
-        ]
+        expected_local = _pack_plan_fields(local_plan)
+        complete_fields = _pack_plan_fields(complete_plan)
 
         def gather(local_values, num_layers, cpu_group):
-            expected_local, complete = pending_field_gathers.pop(0)
             self.assertEqual(num_layers, 3)
             self.assertIs(cpu_group, group)
-            torch.testing.assert_close(local_values, torch.from_numpy(expected_local), equal_nan=True)
-            return torch.from_numpy(complete.copy())
+            torch.testing.assert_close(local_values, torch.from_numpy(expected_local))
+            return torch.from_numpy(complete_fields.copy())
 
         group = Mock()
         group.rank.return_value = 1
@@ -897,7 +967,7 @@ class TestStairLoadStatistics(unittest.TestCase):
         gather_shard.side_effect = gather
 
         plan = StairEplbPolicy(StairConfig()).plan_sharded_rebalance(
-            np.ones((1, 3, 2)),
+            PreparedLoadShard(torch.ones((1, 1, 2), dtype=torch.int32), np.array([1]), 3),
             current,
             np.full(3, np.nan),
             np.array([0, 1]),
@@ -905,16 +975,87 @@ class TestStairLoadStatistics(unittest.TestCase):
             group,
         )
 
-        self.assertFalse(pending_field_gathers)
+        gather_shard.assert_called_once()
         self.assertEqual(all_reduce.call_args.args[0].item(), 1)
-        np.testing.assert_array_equal(planner.call_args.args[0], np.ones((1, 1, 2)))
+        self.assertEqual(planner.call_args.args[0].dtype, np.dtype(np.int32))
+        np.testing.assert_array_equal(planner.call_args.args[0], np.ones((1, 1, 2), dtype=np.int32))
         np.testing.assert_array_equal(planner.call_args.args[1], current[1:2])
         np.testing.assert_array_equal(planner.call_args.args[2], [np.nan])
         np.testing.assert_array_equal(plan.rank_expert_ids, complete_plan.rank_expert_ids)
         np.testing.assert_array_equal(plan.source_rank_ids, complete_plan.source_rank_ids)
         np.testing.assert_array_equal(plan.source_slot_ids, complete_plan.source_slot_ids)
-        np.testing.assert_array_equal(plan.predicted_mean_ratios, complete_plan.predicted_mean_ratios)
-        np.testing.assert_array_equal(plan.imbalance_ratios, complete_plan.imbalance_ratios)
+        np.testing.assert_allclose(plan.predicted_mean_ratios, complete_plan.predicted_mean_ratios)
+        np.testing.assert_allclose(plan.imbalance_ratios, complete_plan.imbalance_ratios)
+
+    @patch("vllm_ascend.distributed.eplb.policy.stair.torch.distributed.all_reduce")
+    @patch.object(StairEplbPolicy, "_plan_in_subprocess")
+    @patch.object(StairEplbPolicy, "_gather_layer_shard")
+    def test_plan_sharded_rebalance_packs_an_empty_owned_shard(self, gather_shard, planner, all_reduce):
+        current = np.array([[[0], [1]]])
+        complete_plan = StairPlan(
+            rank_expert_ids=current.copy(),
+            source_rank_ids=current.copy(),
+            source_slot_ids=np.zeros_like(current),
+            predicted_mean_ratios=np.array([np.nan]),
+            imbalance_ratios=np.ones((1, 4)),
+        )
+        complete_fields = _pack_plan_fields(complete_plan)
+        group = Mock()
+        group.rank.return_value = 3
+        group.size.return_value = 4
+
+        def gather(local_values, num_layers, cpu_group):
+            self.assertEqual(local_values.shape, (0, 11))
+            self.assertEqual(num_layers, 1)
+            self.assertIs(cpu_group, group)
+            return torch.from_numpy(complete_fields.copy())
+
+        gather_shard.side_effect = gather
+
+        plan = StairEplbPolicy(StairConfig()).plan_sharded_rebalance(
+            PreparedLoadShard(torch.empty((1, 0, 2), dtype=torch.int32), np.array([], dtype=np.int64), 1),
+            current,
+            np.array([np.nan]),
+            np.array([0, 1]),
+            StairConfig(),
+            group,
+        )
+
+        planner.assert_not_called()
+        gather_shard.assert_called_once()
+        self.assertEqual(all_reduce.call_args.args[0].item(), 1)
+        np.testing.assert_array_equal(plan.rank_expert_ids, complete_plan.rank_expert_ids)
+        np.testing.assert_array_equal(plan.source_rank_ids, complete_plan.source_rank_ids)
+        np.testing.assert_array_equal(plan.source_slot_ids, complete_plan.source_slot_ids)
+        np.testing.assert_allclose(plan.predicted_mean_ratios, complete_plan.predicted_mean_ratios)
+        np.testing.assert_allclose(plan.imbalance_ratios, complete_plan.imbalance_ratios)
+
+    @patch.object(StairEplbPolicy, "_plan_in_subprocess")
+    def test_plan_sharded_rebalance_supports_numpy_unsupported_dtype(self, planner):
+        current = np.array([[[0], [1]]])
+        planner.return_value = StairPlan(
+            rank_expert_ids=current.copy(),
+            source_rank_ids=current.copy(),
+            source_slot_ids=np.zeros_like(current),
+            predicted_mean_ratios=np.array([np.nan]),
+            imbalance_ratios=np.ones((1, 4)),
+        )
+        group = Mock()
+        group.rank.return_value = 0
+        group.size.return_value = 1
+
+        plan = StairEplbPolicy(StairConfig()).plan_sharded_rebalance(
+            PreparedLoadShard(torch.ones((1, 1, 2), dtype=torch.bfloat16), np.array([0]), 1),
+            current,
+            np.array([np.nan]),
+            np.array([0, 1]),
+            StairConfig(),
+            group,
+        )
+
+        self.assertEqual(planner.call_args.args[0].dtype, np.dtype(np.float64))
+        np.testing.assert_array_equal(planner.call_args.args[0], np.ones((1, 1, 2)))
+        np.testing.assert_array_equal(plan.rank_expert_ids, current)
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.torch.distributed.all_reduce")
     @patch.object(StairEplbPolicy, "_plan_in_subprocess", side_effect=ValueError("invalid local shard"))
@@ -926,7 +1067,7 @@ class TestStairLoadStatistics(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "invalid local shard"):
             StairEplbPolicy(StairConfig()).plan_sharded_rebalance(
-                np.ones((1, 2, 2)),
+                PreparedLoadShard(torch.from_numpy(np.ones((1, 1, 2))), np.array([0]), 2),
                 np.array([[[0], [1]]] * 2),
                 np.full(2, np.nan),
                 np.array([0, 1]),
@@ -956,7 +1097,7 @@ class TestStairLoadStatistics(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "another EPLB rank"):
             StairEplbPolicy(StairConfig()).plan_sharded_rebalance(
-                np.ones((1, 2, 2)),
+                PreparedLoadShard(torch.from_numpy(np.ones((1, 1, 2))), np.array([0]), 2),
                 current,
                 np.full(2, np.nan),
                 np.array([0, 1]),
@@ -964,6 +1105,35 @@ class TestStairLoadStatistics(unittest.TestCase):
                 group,
             )
 
+        gather.assert_not_called()
+
+    @patch("vllm_ascend.distributed.eplb.policy.stair.torch.distributed.all_reduce")
+    @patch.object(StairEplbPolicy, "_plan_in_subprocess")
+    @patch.object(StairEplbPolicy, "_gather_layer_shard")
+    def test_plan_sharded_rebalance_rejects_invalid_shards(self, gather, planner, all_reduce):
+        group = Mock()
+        group.rank.return_value = 0
+        group.size.return_value = 2
+
+        values = torch.ones((1, 1, 2), dtype=torch.int32)
+        for shard, message in (
+            (PreparedLoadShard(values, np.array([1]), 2), "owned by this rank"),
+            (PreparedLoadShard(values, np.array([0.0]), 2), "owned by this rank"),
+            (PreparedLoadShard(values, np.array([0]), 3), "layer count"),
+            (PreparedLoadShard(values, np.array([0]), 2, generation=1), "sample counts"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                StairEplbPolicy(StairConfig()).plan_sharded_rebalance(
+                    shard,
+                    np.array([[[0], [1]]] * 2),
+                    np.full(2, np.nan),
+                    np.array([0, 1]),
+                    StairConfig(),
+                    group,
+                )
+            self.assertEqual(all_reduce.call_args.args[0].item(), 0)
+
+        planner.assert_not_called()
         gather.assert_not_called()
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.torch.distributed.all_gather")
@@ -1247,6 +1417,42 @@ class TestStairLoadStatistics(unittest.TestCase):
             np.testing.assert_array_equal(batched.placement.source_rank_ids, scalar.placement.source_rank_ids)
             np.testing.assert_array_equal(batched.placement.source_slot_ids, scalar.placement.source_slot_ids)
             self.assertEqual(batched.predicted_imbalance, scalar.predicted_imbalance)
+
+    def test_fused_binning_matches_slice_sums_for_uniform_and_non_uniform_bins(self):
+        for num_steps, max_bins, dtype in (
+            (4, 4, torch.int32),
+            (6, 3, torch.int32),
+            (7, 3, torch.int32),
+            (100, 64, torch.int32),
+            (1000, 64, torch.int32),
+            (7, 3, torch.float32),
+        ):
+            with self.subTest(num_steps=num_steps, max_bins=max_bins, dtype=dtype):
+                policy = SimpleNamespace(
+                    config=StairConfig(load_window_bins=max_bins),
+                    _load_bin_boundaries=StairEplbPolicy._load_bin_boundaries,
+                )
+                if dtype == torch.int32 and num_steps >= 100:
+                    # Large per-step counts whose prefix sum exceeds int32 max (~2.14e9)
+                    # while each individual bin sum stays within int32 range.
+                    samples = torch.full((num_steps, 2, 3), 10_000_000, dtype=torch.int32)
+                    samples[:, 1, 2] = 5_000_000
+                else:
+                    samples = torch.arange(num_steps * 2 * 3, dtype=dtype).reshape(num_steps, 2, 3)
+                boundaries, expected_counts = StairEplbPolicy._load_bin_boundaries(num_steps, max_bins)
+                expected_sums = torch.stack(
+                    [
+                        samples[start:end].sum(dim=0, dtype=samples.dtype)
+                        for start, end in zip(boundaries[:-1], boundaries[1:])
+                    ]
+                )
+
+                with torch.inference_mode():
+                    prepared = StairEplbPolicy.prepare_local_load_stats(policy, samples)
+
+                np.testing.assert_array_equal(prepared.sample_counts, expected_counts)
+                torch.testing.assert_close(prepared.values, expected_sums)
+                self.assertIsNot(prepared.values, samples)
 
 
 # --- validate_plan vectorization: equivalence + regression tests ---

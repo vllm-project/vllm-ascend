@@ -766,6 +766,7 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
         _placement_export_map=torch.tensor([[0, 1, 0, 2]]),
     )
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state._suspended, state.is_async, state.policy = False, False, None
     state.expert_load_window_size = 2
     state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
@@ -846,6 +847,7 @@ def _dummy_batch_state(*, recording: bool | None):
         _observed_load_mapping_generation=0,
     )
     state.model_states = {"model": model_state}
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state._should_record_value = recording
     state._has_fresh_recorded_load = False
     state._initialize_load_stats_state(model_state)

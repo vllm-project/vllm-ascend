@@ -249,7 +249,13 @@ def test_dummy_lmhead_collective_precedes_eplb(lmhead_enabled, is_profile, skip_
     hidden_states = torch.randn(10, 6)
     runner.eplb = MagicMock()
     events = []
-    runner.eplb.step.side_effect = lambda **kwargs: events.append("eplb")
+    eplb_inference_modes: list[bool] = []
+
+    def record_step(**kwargs):
+        events.append("eplb")
+        eplb_inference_modes.append(torch.is_inference_mode_enabled())
+
+    runner.eplb.step.side_effect = record_step
 
     def compute_logits(inputs):
         events.append("lmhead")
@@ -280,8 +286,10 @@ def test_dummy_lmhead_collective_precedes_eplb(lmhead_enabled, is_profile, skip_
     if not skip_eplb:
         expected_events.append("eplb")
         runner.eplb.step.assert_called_once_with(is_dummy=True, is_profile=is_profile)
+        assert eplb_inference_modes == [True]
     else:
         runner.eplb.step.assert_not_called()
+        assert eplb_inference_modes == []
     assert events == expected_events
 
 

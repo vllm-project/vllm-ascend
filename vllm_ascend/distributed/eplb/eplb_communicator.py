@@ -304,7 +304,8 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
         buffer_index = buffer_indices.get(key, 0)
         buffers = self._pinned_staging_buffers.setdefault(key, [])
         if buffer_index == len(buffers):
-            buffers.append(torch.empty_like(tensor, device="cpu", pin_memory=True))
+            with torch.inference_mode(False):
+                buffers.append(torch.empty_like(tensor, device="cpu", pin_memory=True))
         buffer_indices[key] = buffer_index + 1
         return buffers[buffer_index]
 
@@ -719,6 +720,10 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         self._expert_buffer = tuple(view for group in group_buffers for view in group)
         self._stream: torch.Stream | None = None
         self._consumed_event: torch.Event | None = None
+        # Only the worker records and synchronizes these two events. The
+        # foreground owns the separate consumption acknowledgement above.
+        self._ready_event: torch.Event | None = None
+        self._copies_done_event: torch.Event | None = None
         self._session: _HixlSession | None = None
         self._remote_send_meta: dict[int, _ExpertMetadata] = {}
         self._expert_to_src_row: list[dict[int, int]] | None = None
@@ -806,6 +811,13 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         self._require_session()._set_hixl_context()
         self._stream = stream
 
+    def wait_for_local_copies(self, stream: torch.Stream | None) -> None:
+        """Fence local copies before publishing this layer to the foreground."""
+        if self._copies_done_event is None:
+            self._copies_done_event = torch.Event()
+        self._copies_done_event.record(stream)
+        self._copies_done_event.synchronize()
+
     def set_consumed_event(self, event: torch.Event | None) -> None:
         """Set the recorded buffer-consumption dependency for one layer."""
         self._consumed_event = event
@@ -875,9 +887,13 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
                 if self._consumed_event is not None:
                     self._consumed_event.synchronize()
                 else:
-                    # First layer and callers without a consumption event.
+                    # A stream sync can wait for the shared NPU task queue to
+                    # drain while inference keeps submitting unrelated work.
                     stream = self._stream if self._stream is not None else torch.accelerator.current_stream()
-                    stream.synchronize()
+                    if self._ready_event is None:
+                        self._ready_event = torch.Event()
+                    self._ready_event.record(stream)
+                    self._ready_event.synchronize()
             session._start_transfers(self._pending_reads)
         except Exception as error:
             local_error = error
