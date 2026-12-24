@@ -3104,3 +3104,62 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "query_lens", "draft_tokens", "expect_spec_slice", "expect_non_spec_slice"),
+    [
+        # Contiguous spec prefix followed by prefill
+        ([24, 48, 8], [4, 7, 1], [3, -1, -1], (0, 4), (4, 12)),
+        # Contiguous non-spec prefix followed by spec decode
+        ([48, 24], [7, 4], [-1, 3], (7, 11), (0, 7)),
+        # Interleaved spec/non-spec falls back to general index_select (slices are None)
+        ([24, 48, 32], [4, 7, 4], [3, -1, 3], None, None),
+    ],
+)
+def test_mixed_batch_contiguous_slices_and_interleaved_fallback(
+    seq_lens, query_lens, draft_tokens, expect_spec_slice, expect_non_spec_slice
+):
+    device = torch.device("cpu")
+    common = create_common_attn_metadata(BatchSpec(seq_lens, query_lens), 16, device)
+    common.block_table_tensor = torch.arange(len(seq_lens) * 16, dtype=torch.int32).view(-1, 16)
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=3,
+        builder_cls=AscendGDNAttentionMetadataBuilder,
+        mamba_cache_mode="none",
+        cudagraph_mode=CUDAGraphMode.NONE,
+    )
+    meta = builder.build(
+        0,
+        common,
+        num_decode_draft_tokens_cpu=torch.tensor(draft_tokens, dtype=torch.int32),
+        num_accepted_tokens=torch.ones(len(seq_lens), dtype=torch.int32),
+    )
+    assert meta.spec_token_slice == expect_spec_slice
+    assert meta.non_spec_token_slice == expect_non_spec_slice
+    if expect_spec_slice is not None:
+        assert meta.spec_token_indx.tolist() == list(range(*expect_spec_slice))
+        assert meta.non_spec_token_indx.tolist() == list(range(*expect_non_spec_slice))
+
+
+def test_copy_sequence_indices_allocates_distinct_tensors_per_step():
+    """Regression test: consecutive steps must not overwrite prior async H2D index buffers."""
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        builder_cls=AscendGDNAttentionMetadataBuilder,
+        mamba_cache_mode="none",
+        cudagraph_mode=CUDAGraphMode.NONE,
+    )
+    s1, ns1 = builder._copy_sequence_indices_to_device(torch.tensor([True, False, True]), 2)
+    s1_snap, ns1_snap = s1.tolist(), ns1.tolist()
+    s2, ns2 = builder._copy_sequence_indices_to_device(torch.tensor([False, True, False]), 1)
+    assert s1.data_ptr() != s2.data_ptr()
+    assert ns1.data_ptr() != ns2.data_ptr()
+    assert s1.tolist() == s1_snap == [0, 2]
+    assert ns1.tolist() == ns1_snap == [1]
+    assert s2.tolist() == [1]
+    assert ns2.tolist() == [0, 2]

@@ -589,23 +589,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_sequence_masks_cpu: torch.Tensor,
         num_spec_decodes: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        num_reqs = spec_sequence_masks_cpu.numel()
-        num_non_spec_decodes = num_reqs - num_spec_decodes
-
-        spec_indices_cpu = self.spec_sequence_indices_cpu[:num_spec_decodes]
-        spec_indices_cpu.copy_(
-            torch.nonzero(spec_sequence_masks_cpu, as_tuple=True)[0],
+        device = self.spec_sequence_indices.device
+        spec_indices = torch.nonzero(spec_sequence_masks_cpu, as_tuple=True)[0].to(
+            device=device, dtype=torch.int64
         )
-        spec_indices = self.spec_sequence_indices[:num_spec_decodes]
-        spec_indices.copy_(spec_indices_cpu, non_blocking=True)
-
-        non_spec_indices_cpu = self.non_spec_sequence_indices_cpu[:num_non_spec_decodes]
-        non_spec_indices_cpu.copy_(
-            torch.nonzero(~spec_sequence_masks_cpu, as_tuple=True)[0],
+        non_spec_indices = torch.nonzero(~spec_sequence_masks_cpu, as_tuple=True)[0].to(
+            device=device, dtype=torch.int64
         )
-        non_spec_indices = self.non_spec_sequence_indices[:num_non_spec_decodes]
-        non_spec_indices.copy_(non_spec_indices_cpu, non_blocking=True)
-
         return spec_indices, non_spec_indices
 
     def _reset_spec_decode_graph_inputs(self, graph_batch_size: int) -> None:
@@ -1133,6 +1123,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             block_table_tensor = self._get_mamba_block_table(mamba_block_table, m.seq_lens, mamba_cache_mode)
 
         non_spec_conv1d_cache_indices: torch.Tensor | None = None
+        spec_token_slice: tuple[int, int] | None = None
+        non_spec_token_slice: tuple[int, int] | None = None
+        spec_req_slice: tuple[int, int] | None = None
+        non_spec_req_slice: tuple[int, int] | None = None
         if spec_sequence_masks is not None:
             assert spec_sequence_masks_cpu is not None
             spec_sequence_masks.copy_(spec_sequence_masks_cpu, non_blocking=True)
@@ -1173,66 +1167,112 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 non_spec_query_start_loc = None
                 non_spec_query_start_loc_cpu = None
             else:
-                spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
-                    spec_sequence_masks_cpu,
-                    num_spec_decodes,
+                masks_list = spec_sequence_masks_cpu.tolist()
+                n_reqs_m = len(masks_list)
+                n_non_spec_reqs = n_reqs_m - num_spec_decodes
+                total_toks_m = int(query_start_loc_cpu[-1].item())
+                is_spec_prefix = (
+                    num_spec_decodes > 0
+                    and n_non_spec_reqs > 0
+                    and all(masks_list[:num_spec_decodes])
+                    and not any(masks_list[num_spec_decodes:])
                 )
-                spec_token_masks = torch.repeat_interleave(
-                    spec_sequence_masks,
-                    query_lens,
-                    output_size=query_start_loc_cpu[-1].item(),
+                is_non_spec_prefix = (
+                    not is_spec_prefix
+                    and num_spec_decodes > 0
+                    and n_non_spec_reqs > 0
+                    and not any(masks_list[:n_non_spec_reqs])
+                    and all(masks_list[n_non_spec_reqs:])
                 )
-                index = _stable_argsort_for_npu(spec_token_masks)
-                num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
-                non_spec_token_indx = index[:num_non_spec_tokens]
-                spec_token_indx = index[num_non_spec_tokens:]
+                if is_spec_prefix:
+                    split_tok = int(query_start_loc_cpu[num_spec_decodes].item())
+                    spec_req_slice = (0, num_spec_decodes)
+                    non_spec_req_slice = (num_spec_decodes, n_reqs_m)
+                    spec_token_slice = (0, split_tok)
+                    non_spec_token_slice = (split_tok, total_toks_m)
+                    spec_token_indx = torch.arange(0, split_tok, dtype=torch.int64, device=query_start_loc.device)
+                    non_spec_token_indx = torch.arange(split_tok, total_toks_m, dtype=torch.int64, device=query_start_loc.device)
+                    spec_state_indices_tensor = block_table_tensor[:num_spec_decodes, : self.num_spec + 1]
+                    non_spec_state_indices_tensor = block_table_tensor[num_spec_decodes:, 0]
+                    non_spec_conv1d_cache_indices = non_spec_state_indices_tensor
+                    spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
+                    non_spec_query_start_loc = query_start_loc[num_spec_decodes:] - split_tok
+                elif is_non_spec_prefix:
+                    split_tok = int(query_start_loc_cpu[n_non_spec_reqs].item())
+                    non_spec_req_slice = (0, n_non_spec_reqs)
+                    spec_req_slice = (n_non_spec_reqs, n_reqs_m)
+                    non_spec_token_slice = (0, split_tok)
+                    spec_token_slice = (split_tok, total_toks_m)
+                    non_spec_token_indx = torch.arange(0, split_tok, dtype=torch.int64, device=query_start_loc.device)
+                    spec_token_indx = torch.arange(split_tok, total_toks_m, dtype=torch.int64, device=query_start_loc.device)
+                    non_spec_state_indices_tensor = block_table_tensor[:n_non_spec_reqs, 0]
+                    non_spec_conv1d_cache_indices = non_spec_state_indices_tensor
+                    spec_state_indices_tensor = block_table_tensor[n_non_spec_reqs:, : self.num_spec + 1]
+                    non_spec_query_start_loc = query_start_loc[: n_non_spec_reqs + 1]
+                    spec_query_start_loc = query_start_loc[n_non_spec_reqs:] - split_tok
+                else:
+                    spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
+                        spec_sequence_masks_cpu,
+                        num_spec_decodes,
+                    )
+                    spec_token_masks = torch.repeat_interleave(
+                        spec_sequence_masks,
+                        query_lens,
+                        output_size=total_toks_m,
+                    )
+                    index = _stable_argsort_for_npu(spec_token_masks)
+                    num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
+                    non_spec_token_indx = index[:num_non_spec_tokens]
+                    spec_token_indx = index[num_non_spec_tokens:]
 
-                spec_state_indices_tensor = torch.index_select(
-                    block_table_tensor[:, : self.num_spec + 1],
-                    0,
-                    spec_sequence_indices,
-                )
-                non_spec_state_indices_tensor = torch.index_select(
-                    block_table_tensor[:, 0],
-                    0,
-                    non_spec_sequence_indices,
-                )
-                non_spec_conv1d_cache_indices = non_spec_state_indices_tensor
-                spec_query_lens = torch.index_select(
-                    query_lens,
-                    0,
-                    spec_sequence_indices,
-                )
-                non_spec_query_lens = torch.index_select(
-                    query_lens,
-                    0,
-                    non_spec_sequence_indices,
-                )
+                    spec_state_indices_tensor = torch.index_select(
+                        block_table_tensor[:, : self.num_spec + 1],
+                        0,
+                        spec_sequence_indices,
+                    )
+                    non_spec_state_indices_tensor = torch.index_select(
+                        block_table_tensor[:, 0],
+                        0,
+                        non_spec_sequence_indices,
+                    )
+                    non_spec_conv1d_cache_indices = non_spec_state_indices_tensor
+                    spec_query_lens = torch.index_select(
+                        query_lens,
+                        0,
+                        spec_sequence_indices,
+                    )
+                    non_spec_query_lens = torch.index_select(
+                        query_lens,
+                        0,
+                        non_spec_sequence_indices,
+                    )
 
-                spec_query_start_loc = torch.zeros(
-                    num_spec_decodes + 1,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                torch.cumsum(
-                    spec_query_lens,
-                    dim=0,
-                    out=spec_query_start_loc[1:],
-                )
-                non_spec_query_start_loc = torch.zeros(
-                    query_lens.size(0) - num_spec_decodes + 1,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                torch.cumsum(
-                    non_spec_query_lens,
-                    dim=0,
-                    out=non_spec_query_start_loc[1:],
-                )
+                    spec_query_start_loc = torch.zeros(
+                        num_spec_decodes + 1,
+                        dtype=torch.int32,
+                        device=query_start_loc.device,
+                    )
+                    torch.cumsum(
+                        spec_query_lens,
+                        dim=0,
+                        out=spec_query_start_loc[1:],
+                    )
+                    non_spec_query_start_loc = torch.zeros(
+                        query_lens.size(0) - num_spec_decodes + 1,
+                        dtype=torch.int32,
+                        device=query_start_loc.device,
+                    )
+                    torch.cumsum(
+                        non_spec_query_lens,
+                        dim=0,
+                        out=non_spec_query_start_loc[1:],
+                    )
 
             assert num_accepted_tokens is not None
             if num_prefills == 0 and num_decodes == 0:
                 num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
+            elif spec_req_slice is not None:
+                num_accepted_tokens = num_accepted_tokens[spec_req_slice[0] : spec_req_slice[1]]
             else:
                 num_accepted_tokens = torch.index_select(num_accepted_tokens, 0, spec_sequence_indices)
 
@@ -1300,10 +1340,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 chunk_offsets = non_spec_chunked_prefill_metadata.chunk_offsets_chunk64
 
         if num_prefills > 0:
-            has_initial_state = self._build_prefill_has_initial_state(
-                context_lens_tensor=m.compute_num_computed_tokens(),
-                non_spec_sequence_indices=non_spec_sequence_indices,
-            )
+            if non_spec_req_slice is not None:
+                has_initial_state = (m.compute_num_computed_tokens() > 0)[
+                    non_spec_req_slice[0] : non_spec_req_slice[1]
+                ]
+            else:
+                has_initial_state = self._build_prefill_has_initial_state(
+                    context_lens_tensor=m.compute_num_computed_tokens(),
+                    non_spec_sequence_indices=non_spec_sequence_indices,
+                )
             if spec_sequence_masks is None and num_decodes > 0:
                 prefill_has_initial_state = has_initial_state[num_decodes:]
             else:
@@ -1316,6 +1361,17 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         assert not (num_decodes > 0 and num_spec_decodes > 0), (
             f"num_decodes: {num_decodes}, num_spec_decodes: {num_spec_decodes}"
         )
+
+        prefill_has_any_initial_state = True
+        seq_lens_cpu_ub = getattr(m, "seq_lens_cpu_upper_bound", None)
+        if num_prefills > 0 and seq_lens_cpu_ub is not None:
+            qlens_cpu = torch.diff(query_start_loc_cpu)
+            comp_cpu = seq_lens_cpu_ub[: qlens_cpu.shape[0]] - qlens_cpu
+            if spec_sequence_masks_cpu is not None:
+                ns_mask = ~spec_sequence_masks_cpu
+                prefill_has_any_initial_state = bool((comp_cpu[ns_mask] > 0).any().item())
+            else:
+                prefill_has_any_initial_state = bool((comp_cpu[num_decodes:] > 0).any().item())
 
         attn_metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,
@@ -1341,6 +1397,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_accepted_tokens=num_accepted_tokens,
             checkpoint=checkpoint,
         )
+        attn_metadata.spec_token_slice = spec_token_slice
+        attn_metadata.non_spec_token_slice = non_spec_token_slice
+        attn_metadata.spec_req_slice = spec_req_slice
+        attn_metadata.non_spec_req_slice = non_spec_req_slice
+        attn_metadata.prefill_has_any_initial_state = prefill_has_any_initial_state
         if (
             self.use_full_cuda_graph
             and num_spec_decodes > 0
@@ -1524,6 +1585,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         elif m.num_prefills == 0:
             # Like upstream, pure decode rows form a prefix before graph padding.
             spec_indices = block_table[: m.num_spec_decodes, : self.num_spec + 1]
+        elif (
+            getattr(m, "spec_req_slice", None) is not None
+            and getattr(m, "non_spec_req_slice", None) is not None
+        ):
+            s0, s1 = m.spec_req_slice
+            ns0, ns1 = m.non_spec_req_slice
+            spec_indices = block_table[s0:s1, : self.num_spec + 1]
+            non_spec_indices = block_table[ns0:ns1, 0]
+            prefill_indices = conv_cache_indices = non_spec_indices
         else:
             spec_indices = torch.index_select(block_table[:, : self.num_spec + 1], 0, m.spec_sequence_indices)
             non_spec_indices = torch.index_select(block_table[:, 0], 0, m.non_spec_sequence_indices)
