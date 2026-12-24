@@ -417,8 +417,7 @@ pool used for Prefill layerwise KV cache offload. Both sides use
 
 Prepare both nodes with CANN `9.2.0`, matching A3 ops/HIXL libraries, and
 HDK `25.5.1` with matching firmware. Use the qualified Mooncake NPU `0.3.13`
-PR3952 build, including the CANN `9.2.0` shared-segment device-ID fix,
-specified in [Mooncake dependencies](../../user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md#mooncake-dependencies).
+PR3952 build, including the CANN `9.2.0` shared-segment device-ID fix.
 
 Use the existing non-layerwise model launch options and add the Connector
 configuration below. The example uses DP=1 and TP=2 on both sides; replace
@@ -448,8 +447,8 @@ JSON boolean `true` inside `kv_connector_extra_config`:
 
 #### Decode Connector configuration
 
-Enable the [Mooncake Decode backend](../../user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md#mooncake-backend)
-with `use_fused_overlap=true` and `keep_device_kv_cache=false`. Add:
+Enable the Mooncake Decode backend with `host_backend="mooncake"`,
+`use_fused_overlap=true` and `keep_device_kv_cache=false`. Add:
 
 ```bash
 --kv-transfer-config '{
@@ -483,7 +482,7 @@ Requirements for this combination:
 
 Start the ordinary `load_balance_proxy_server_example.py`, not
 `load_balance_proxy_layerwise_server_example.py`, after both services are
-ready. See the [Mooncake sparse-offload proxy example](../../user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md#mooncake-sparse-offload-proxy).
+ready. See the [proxy deployment example](#example-proxy-for-deployment).
 When using external Decode DP, register all Decode API endpoints with the proxy.
 
 ### launch_online_dp.py

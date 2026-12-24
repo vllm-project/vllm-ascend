@@ -325,6 +325,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             raise ValueError("layerwise_prefill_put_writers must be an integer between 1 and Prefill TP")
         if writers > 1 and (
             not worker.use_mla
+            or worker.hf_config is None
             or worker.hf_config.model_type != "glm_moe_dsa"
             or worker.put_step != worker.tp_size
             or (worker.pp_size, worker.pcp_size, worker.dcp_size) != (1, 1, 1)

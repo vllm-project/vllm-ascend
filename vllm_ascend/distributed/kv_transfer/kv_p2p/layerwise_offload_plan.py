@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import Literal, NamedTuple
 
-from .mooncake_dsa_transfer import DsaCacheLayout, build_component_read, layout_span_bytes
+from .mooncake_dsa_transfer import DsaCacheLayout, DsaMappingCache, build_component_read, layout_span_bytes
 
 PROTOCOL_VERSION = 1
 Component = Literal["main", "indexer"]
@@ -62,7 +62,7 @@ class RegisteredRegion:
 class EntryId(NamedTuple):
     layer: int
     component: Component
-    index: int
+    position: int
 
 
 @dataclass(frozen=True)
@@ -81,7 +81,7 @@ class Destination:
     def as_layout(self, region_base: int) -> DsaCacheLayout:
         return DsaCacheLayout(
             str(self.entry.layer),
-            self.entry.index,
+            self.entry.position,
             region_base + self.offset,
             self.page_bytes,
             self.page_stride,
@@ -106,7 +106,7 @@ def validate_catalog(catalog: RankCatalog) -> dict[EntryId, tuple[Destination, R
     regions = {region.name: region for region in catalog.regions}
     if len(regions) != len(catalog.regions):
         raise ValueError("Duplicate registered region")
-    for region in regions.values():
+    for region in catalog.regions:
         if (
             not region.name
             or not region.backing
@@ -118,12 +118,13 @@ def validate_catalog(catalog: RankCatalog) -> dict[EntryId, tuple[Destination, R
     bound = {}
     extents: dict[tuple[str, int], list[Span]] = {}
     for entry in catalog.entries:
-        region = regions.get(entry.region)
+        if entry.region not in regions:
+            raise ValueError("Invalid component mapping in registered catalog")
+        region = regions[entry.region]
         if (
-            region is None
-            or entry.entry.component != region.kind
+            entry.entry.component != region.kind
             or entry.entry in bound
-            or min(entry.group, entry.entry.layer, entry.entry.index, entry.offset) < 0
+            or min(entry.group, entry.entry.layer, entry.entry.position, entry.offset) < 0
             or min(entry.page_tokens, entry.block_tokens, entry.page_bytes, entry.capacity) <= 0
             or entry.block_tokens % entry.page_tokens
             or entry.page_bytes % entry.page_tokens
@@ -186,7 +187,7 @@ class RegisteredLayout:
             raise ValueError("Registration must cover every D rank in order")
         per_rank = tuple(validate_catalog(catalog) for catalog in catalogs)
         main_writers = tuple(range(decode_tp)) if parallel_main else (0,)
-        indexer_backings = set()
+        indexer_backings: set[tuple[str, int]] = set()
         routes = []
         for rank, bound in enumerate(per_rank):
             if bound.keys() != per_rank[0].keys():
@@ -301,7 +302,7 @@ def plan_writes(
     if not 0 <= span.start <= span.end <= allocation.prompt_tokens:
         raise ValueError("Source chunk exceeds the admitted prompt")
     writes: dict[tuple[str, Component, tuple[int, ...]], Write] = {}
-    mapping_cache = {}
+    mapping_cache: DsaMappingCache = {}
     by_entry: dict[EntryId, list[Route]] = {}
     for route in layout.writer_routes(writer, layer):
         by_entry.setdefault(route.entry.entry, []).append(route)

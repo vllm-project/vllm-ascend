@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Render the supplied launch profiles using only the Python standard library."""
+"""Render the supplied launch profiles."""
 
 import argparse
 import ipaddress
 import json
-import re
 import shutil
 import subprocess
 from pathlib import Path
+
+import regex as re
 
 
 def main():

@@ -13,8 +13,8 @@ P (``kv_producer``): build metadata for layer-wise READ_READY notifications.
 from __future__ import annotations
 
 import threading
-import uuid
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import TYPE_CHECKING, Any

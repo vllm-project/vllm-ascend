@@ -10,7 +10,10 @@ from threading import Event, get_ident
 from time import monotonic
 
 import msgspec
-import zmq
+from zmq.constants import REQ
+from zmq.error import Again, ZMQError
+from zmq.sugar.context import Context
+from zmq.sugar.socket import Socket
 
 from vllm_ascend.core.layerwise_offload_scheduler import DecodeWorkerEvent, DecodeWorkerLink
 
@@ -50,7 +53,7 @@ class SideChannelClient:
         self._endpoints = endpoints
         self._timeout_ms = timeout_ms
         self._thread: int | None = None
-        self._sockets: dict[int, zmq.Socket] = {}
+        self._sockets: dict[int, Socket] = {}
 
     def request(self, rank: int, frame: tuple) -> tuple:
         thread = get_ident()
@@ -60,7 +63,7 @@ class SideChannelClient:
             raise RuntimeError("Layerwise side-channel socket crossed control threads")
         sock = self._sockets.get(rank)
         if sock is None:
-            sock = zmq.Context.instance().socket(zmq.REQ)
+            sock = Context.instance().socket(REQ)
             sock.linger = 0
             sock.rcvtimeo = self._timeout_ms
             sock.sndtimeo = self._timeout_ms
@@ -69,7 +72,7 @@ class SideChannelClient:
         try:
             sock.send(msgspec.msgpack.encode(frame))
             reply = msgspec.msgpack.decode(sock.recv(), type=tuple)
-        except zmq.Again as exc:
+        except Again as exc:
             # An unanswered REQ cannot send another request. A retry gets a fresh socket.
             self._sockets.pop(rank).close()
             raise TimeoutError(f"No layerwise reply from rank {rank}") from exc
@@ -146,14 +149,19 @@ class DecodeControl:
                 if not closing:
                     continue
                 state = None
-            except (ValueError, msgspec.DecodeError, zmq.ZMQError) as exc:
+            except (ValueError, msgspec.DecodeError, ZMQError) as exc:
                 if not closing:
                     logger.warning("Layerwise target %s failed at rank %s: %s", target, ref.rank, exc)
                 state = "failed"
             if closing and state != "closed":
                 self._pending[target, ref] = frame, deadline, monotonic() + _CLOSE_RETRY_INTERVAL_S
                 continue
-            self._post(DecodeWorkerEvent(state, target, ref))
+            if state == "closed":
+                self._post(DecodeWorkerEvent("closed", target, ref))
+            elif state == "ready":
+                self._post(DecodeWorkerEvent("ready", target, ref))
+            else:
+                self._post(DecodeWorkerEvent("failed", target, ref))
             del self._pending[target, ref]
 
     def run(self, stop: Event, interval_s: float = 0.02) -> None:
@@ -193,7 +201,7 @@ class WriterControl:
                 state, _ = decode_worker_status(self._client.request(ref.rank, frame), target, ref)
                 if state not in ("waiting", "closing"):
                     raise ValueError("Unexpected layerwise writer state")
-            except (TimeoutError, zmq.ZMQError):
+            except (TimeoutError, ZMQError):
                 return False
             except (ValueError, msgspec.DecodeError):
                 state = "closing"
@@ -215,7 +223,7 @@ class WriterControl:
         try:
             for worker in self._refs:
                 self._send(worker.rank, frame)
-        except (TimeoutError, ValueError, msgspec.DecodeError, zmq.ZMQError):
+        except (TimeoutError, ValueError, msgspec.DecodeError, ZMQError):
             return False  # Retry the same terminal; no worker is inferred to be closed.
         return True
 
@@ -242,14 +250,17 @@ class PrefillControl:
     def __init__(self, rank: int, tp_size: int, slots: SlotBarrier, write: Callable[[Write], NativeResult]):
         self._rank, self._tp_size = rank, tp_size
         self._slots, self._write = slots, write
-        self._sessions = {}
+        self._sessions: dict[
+            tuple[tuple[CatalogRef, ...], tuple[str, ...], bool],
+            tuple[SideChannelClient, WriterControl, LayerwiseSender],
+        ] = {}
         self._active: dict[TargetId, _WriterTask] = {}
         self._commands: SimpleQueue[tuple[Callable, Future | None]] = SimpleQueue()
 
     def prepare(self, chunks: tuple[PrefillChunk, ...]) -> tuple[tuple[LayerwiseSender, PrefillChunk], ...]:
         if not chunks or all(self._rank >= len(chunk.refs) for chunk in chunks):
             return ()
-        answer = Future()
+        answer: Future[tuple[tuple[LayerwiseSender, PrefillChunk], ...]] = Future()
         self._commands.put((lambda: self._attach(chunks), answer))
         return answer.result()
 
@@ -277,7 +288,7 @@ class PrefillControl:
                     layout = RegisteredLayout(catalogs, self._tp_size, parallel_main=chunk.parallel_main)
                     if layout.refs != chunk.refs:
                         raise ValueError("D worker returned a different registered catalog")
-                except (TimeoutError, ValueError, msgspec.DecodeError, zmq.ZMQError) as error:
+                except (TimeoutError, ValueError, msgspec.DecodeError, ZMQError) as error:
                     reason = str(error) or type(error).__name__
                     logger.warning("P rank %d could not read layerwise catalog for %s: %s", self._rank, target, reason)
                     # Only the receiver can confirm whether it issued an address grant.
@@ -296,7 +307,7 @@ class PrefillControl:
             _, control, sender = session
             try:
                 attached = sender.attach(chunk.allocation, chunk.refs)
-            except (TimeoutError, ValueError, msgspec.DecodeError, zmq.ZMQError) as error:
+            except (TimeoutError, ValueError, msgspec.DecodeError, ZMQError) as error:
                 logger.warning("P rank %d could not attach layerwise target %s: %s", self._rank, target, error)
                 self._active[target] = _WriterTask(sender, control, cancel=True)
                 continue

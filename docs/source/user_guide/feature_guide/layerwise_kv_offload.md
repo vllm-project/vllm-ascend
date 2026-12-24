@@ -247,7 +247,7 @@ git diff --numstat 4234a1f1815252e8b52c75d6956d0bdf9ae80cc0 \
 
 ```bash
 docker pull swr.cn-southwest-2.myhuaweicloud.com/ott9-didi/vllm-ascend-kvoffloading:v1119
-docker image inspect --format '{{.Id}}' \
+docker image inspect --format '{% raw %}{{.Id}}{% endraw %}' \
   swr.cn-southwest-2.myhuaweicloud.com/ott9-didi/vllm-ascend-kvoffloading:v1119
 ```
 
@@ -286,10 +286,11 @@ D 图捕获 sizes 为 `[1,2,4,6,12,18,24,30,36,42,48]`，compilation mode=3；P 
 
 ### 4.3 生成本地配置
 
-使用附件时进入 `runtime/`；使用代码仓时进入 `examples/disaggregated_prefill_v1/layerwise_kv_offload/`，执行相同命令。以下以附件目录为例，只需要 Python 3.9+ 标准库和 Bash。
+使用附件时进入 `runtime/`；使用代码仓时进入 `examples/disaggregated_prefill_v1/layerwise_kv_offload/`，执行相同命令。以下以附件目录为例，需要 Bash、Python 3.9+ 和 `regex` 包。
 
 ```bash
 cd runtime
+python3 -m pip install regex
 cp cluster.example.json cluster.json
 ```
 

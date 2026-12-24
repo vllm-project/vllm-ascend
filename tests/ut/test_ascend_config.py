@@ -1092,7 +1092,7 @@ class TestSparseKVOffloadConfig(TestBase):
                 decode_context_parallel_size=1,
                 pipeline_parallel_size=1,
             ),
-            kv_transfer_config=SimpleNamespace(is_kv_consumer=True),
+            kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV1", kv_role="kv_consumer"),
             use_v2_model_runner=False,
         )
 

@@ -1,7 +1,9 @@
 # Layerwise KV offloading runtime
 
 This folder is a standalone companion to the feature report. It uses Bash,
-Docker and Python 3.9+ standard library. No deployment repository, predecessor
+Docker and Python 3.9+ with the `regex` package. Install it with
+`python3 -m pip install regex` on the host running the scripts.
+No deployment repository, predecessor
 container, private benchmark image, external design PDF or orchestration runtime
 is needed.
 
@@ -9,7 +11,7 @@ Pull the feature inference image on every A3 node and prepare the complete
 GLM-5.2-w4a8c8 checkpoint. Authenticate to the registry with your authorized
 account if required. The measured image content ID is:
 
-```
+```text
 sha256:3de4ba4a2801ea65b97a7d32b02bf837abb7a5744e0b82605efa293cec5ada44
 ```
 

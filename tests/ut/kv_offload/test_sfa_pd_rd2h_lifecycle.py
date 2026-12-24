@@ -156,6 +156,7 @@ def test_producer_prepares_before_forward_and_preserves_target_state_for_mtp(
 @pytest.mark.parametrize("multi", [False, True])
 def test_consumer_destinations_still_follow_ordered_load_hook(has_sync_loads, multi):
     worker = object.__new__(SFAPDRD2HConsumerWorker)
+    worker._mf_read_thread = None
     worker.request_map = {}
     worker._dest_blocks_by_req = {}
     worker._cpu_blocks_by_req = {}

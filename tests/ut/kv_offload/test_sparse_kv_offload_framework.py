@@ -302,6 +302,13 @@ def test_paired_scatter_keeps_readiness_and_native_fallback(rank, supported):
     assert operations == expected
 
 
+@pytest.fixture(autouse=True)
+def mock_offload(monkeypatch):
+    # The CPU test environment may have no MemFabric runtime.
+    if not hasattr(manager_module, "offload"):
+        monkeypatch.setattr(manager_module, "offload", MagicMock(), raising=False)
+
+
 def make_layout_manager():
     manager = make_manager()
     manager.fused_reuse_writeback_layout = True

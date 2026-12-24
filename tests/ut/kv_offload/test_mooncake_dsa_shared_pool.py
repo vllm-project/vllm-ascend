@@ -118,8 +118,8 @@ def submit(worker, command):
 
 @pytest.mark.parametrize("ptp,dcp,dtp", [(8, 8, 4), (16, 16, 8), (4, 1, 4), (8, 1, 4)])
 def test_real_endpoint_handlers_cover_main_once_and_full_indexer_per_rank(ptp, dcp, dtp):
-    writes = []
-    done_counts = defaultdict(int)
+    writes: list[int] = []
+    done_counts: defaultdict[int, int] = defaultdict(int)
     expected_counts = {}
     for rank in range(dtp):
         worker, thread, command = make_worker(rank, ptp, dcp, dtp)
@@ -231,6 +231,25 @@ def test_all_ranks_build_layouts_from_local_main_views_without_registration(rank
     assert indexer_layout[0].base == indexer.data_ptr()
 
 
+def test_dsa_consumer_registers_shared_main_and_indexer_with_distinct_locations(monkeypatch):
+    worker = object.__new__(MooncakeConnectorWorker)
+    indexer = torch.empty((4, 8), dtype=torch.bfloat16)
+    pool = SimpleNamespace(data_ptr=4096, nbytes=64, topology=SimpleNamespace(device_id=3))
+    manager = SimpleNamespace(get_mooncake_host_pool=lambda: pool)
+    monkeypatch.setattr(mooncake_connector, "get_sparse_kv_offload_manager", lambda: manager)
+    main = DsaCacheLayout(MAIN, 0, pool.data_ptr, 16, 16, 1, 4, "bf16", 4)
+    index = DsaCacheLayout(INDEXER, 0, indexer.data_ptr(), 16, 16, 1, 4, "bf16", 4)
+    caches = {INDEXER: (indexer,)}
+
+    regions, locations = worker._dsa_consumer_register_regions(caches, ([index], [main]))
+    assert regions.ptrs == [pool.data_ptr, indexer.data_ptr()]
+    assert regions.lengths == [pool.nbytes, indexer.nbytes]
+    assert locations == ["npu:3", "*"]
+
+    with pytest.raises(ValueError, match="outside the Mooncake Host pool"):
+        worker._dsa_consumer_register_regions(caches, ([index], [replace(main, base=pool.data_ptr + 1)]))
+
+
 def test_dsa_consumer_registers_indexer_hbm_but_not_shared_main():
     worker = object.__new__(MooncakeConnectorWorker)
     indexer = torch.empty((4, 8), dtype=torch.bfloat16)
@@ -283,7 +302,7 @@ def test_dsa_producer_oversized_atom_uses_layout_base_chunks():
 
 
 def test_dsa_shutdown_drains_workers_before_unregister(monkeypatch):
-    events = []
+    events: list[str | tuple[str, object]] = []
     worker = object.__new__(MooncakeConnectorWorker)
     worker._dsa_decode = True
     worker._closing = False
@@ -314,7 +333,7 @@ def test_dsa_shutdown_drains_workers_before_unregister(monkeypatch):
 
 
 def test_producer_shutdown_stops_server_before_unregister(monkeypatch):
-    events = []
+    events: list[str | tuple[str, object]] = []
     worker = object.__new__(MooncakeConnectorWorker)
     worker._dsa_decode = False
     worker.kv_recv_thread = None
@@ -334,7 +353,7 @@ def test_producer_shutdown_stops_server_before_unregister(monkeypatch):
 
 
 def test_non_dsa_consumer_shutdown_unregisters_after_drain(monkeypatch):
-    events = []
+    events: list[str | tuple[str, object]] = []
     worker = object.__new__(MooncakeConnectorWorker)
     worker._dsa_decode = False
     worker.kv_send_thread = None

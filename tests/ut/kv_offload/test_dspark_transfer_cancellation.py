@@ -111,6 +111,9 @@ def _fixture(names=("cancel",), *, admit=True):
     reader._p_sessions = {b"p": "p-session"}
     reader._p_pp_topology = {b"p": (0, 1)}
     reader._p_layer_meta = {"target": {"base_addrs": [1000, 2000], "block_len": [16, 16]}}
+    worker._rendezvous_failed_ext_ids = set()
+    worker._reported_terminal_ext_ids = set()
+    worker._deferred_cleanup_ids = set()
     worker._mf_read_thread = reader
     scheduler = SFAPDRD2HScheduler.__new__(SFAPDRD2HScheduler)
     scheduler._request_trackers = {}
@@ -122,7 +125,9 @@ def _fixture(names=("cancel",), *, admit=True):
     scheduler._copy_sfa_slot_allocator = CopySfaTopkSlotAllocator(len(names))
     scheduler._copy_sfa_bindings = {}
     scheduler._metaserver_lock = threading.Lock()
-    scheduler._cancelled_metaserver_requests = set()
+    scheduler._cancelled_metaserver_requests = {}
+    scheduler._metaserver_retry_counts = {}
+    scheduler._rendezvous_failed_reqs = {}
     scheduler._metaserver_futures = {}
     scheduler._metaserver_retry_timers = {}
     for index, name in enumerate(names):

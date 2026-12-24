@@ -434,7 +434,7 @@ def _prepare_prefill_sessions(worker: KVPoolWorker, requests: list[ReqMeta]) -> 
                         reader_snapshots.append((request.req_id, group, key, index, tokens))
 
     worker._open_layerwise_get_sessions(get_slots, fallback_key=_prefill_get_fallback)
-    if any(view.load_block_keys[index] is None for view, _, _, index in get_slots):
+    if any(index is None or view.load_block_keys[index] is None for view, _, _, index in get_slots):
         raise RuntimeError("Prefill could not open the complete committed Store prefix")
     for req_id, key in superseded:
         tracker.drop_private_reference(req_id, key)
@@ -447,14 +447,14 @@ def _prepare_prefill_sessions(worker: KVPoolWorker, requests: list[ReqMeta]) -> 
         codes = _start_prefill_puts(worker, names, group)
         rejected_public = [key for key in public if codes.get(key, 0) != 0]
         unreadable = set(worker._filter_pool_existing_keys(rejected_public))
-        fallbacks = []
-        for view, key, index, tokens in puts:
+        fallbacks: list[tuple[ReqMeta, str, int]] = []
+        for view, key, index, partial_tokens in puts:
             if codes.get(key) == 0:
                 view.save_block_keys[index - view.save_key_block_offset] = key
-                if tokens is not None:
-                    tracker.register_private_snapshot(view.req_id, group, key, index, tokens, writer=True)
-            elif tokens is not None or key in unreadable:
-                if tokens is not None or codes[key] != _OBJECT_ALREADY_EXISTS:
+                if partial_tokens is not None:
+                    tracker.register_private_snapshot(view.req_id, group, key, index, partial_tokens, writer=True)
+            elif partial_tokens is not None or key in unreadable:
+                if partial_tokens is not None or codes[key] != _OBJECT_ALREADY_EXISTS:
                     raise RuntimeError(f"Mooncake could not allocate Prefill snapshot ranges for group {group}")
                 # A final step needs no later restore. For continuing requests,
                 # finish our own copy without waiting on the other PUT session.
@@ -463,8 +463,8 @@ def _prepare_prefill_sessions(worker: KVPoolWorker, requests: list[ReqMeta]) -> 
         if not fallbacks:
             continue
         keys = list(dict.fromkeys(key for _, key, _ in fallbacks))
-        missing = worker._filter_pool_existing_keys(keys)
-        fallback_codes = _start_prefill_puts(worker, missing, group)
+        missing_fallbacks = worker._filter_pool_existing_keys(keys)
+        fallback_codes = _start_prefill_puts(worker, missing_fallbacks, group)
         if any(fallback_codes.values()):
             raise RuntimeError(f"Mooncake could not allocate private full blocks for group {group}")
         for view, key, index in fallbacks:

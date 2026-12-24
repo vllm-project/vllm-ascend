@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 """Mooncake shared Host-memory pool for sparse KV offload."""
 
 from __future__ import annotations
@@ -272,4 +272,3 @@ class MooncakeHostPool:
             self.topology.tp_rank,
             self.topology.tp_size,
         )
-

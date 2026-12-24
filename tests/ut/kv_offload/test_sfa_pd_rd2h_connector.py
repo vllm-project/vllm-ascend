@@ -1529,7 +1529,9 @@ def test_consumer_scheduler_binds_copy_sfa_tail_at_alloc():
     scheduler._copy_sfa_hot_tokens = 8192
     scheduler._copy_sfa_slot_allocator = CopySfaTopkSlotAllocator(4)
     scheduler._metaserver_lock = threading.Lock()
-    scheduler._cancelled_metaserver_requests = set()
+    scheduler._cancelled_metaserver_requests = {}
+    scheduler._rendezvous_failed_reqs = {}
+    scheduler._metaserver_retry_counts = {}
     scheduler._metaserver_futures = {}
     scheduler._metaserver_retry_timers = {}
     scheduler._submit_metaserver_request = MagicMock()  # type: ignore[method-assign]
@@ -1579,7 +1581,9 @@ def test_consumer_scheduler_binds_copy_sfa_dense_row_at_alloc():
     scheduler._copy_sfa_hot_tokens = 8192
     scheduler._copy_sfa_slot_allocator = CopySfaTopkSlotAllocator(4)
     scheduler._metaserver_lock = threading.Lock()
-    scheduler._cancelled_metaserver_requests = set()
+    scheduler._cancelled_metaserver_requests = {}
+    scheduler._rendezvous_failed_reqs = {}
+    scheduler._metaserver_retry_counts = {}
     scheduler._metaserver_futures = {}
     scheduler._metaserver_retry_timers = {}
     scheduler._submit_metaserver_request = MagicMock()  # type: ignore[method-assign]
@@ -1609,6 +1613,7 @@ def test_consumer_scheduler_binds_copy_sfa_dense_row_at_alloc():
 
 def test_consumer_worker_records_copy_sfa_slot_for_runner():
     worker = SFAPDRD2HConsumerWorker.__new__(SFAPDRD2HConsumerWorker)
+    worker._mf_read_thread = None
     worker.request_map = {}
     worker._dest_blocks_by_req = {}
     worker._cpu_blocks_by_req = {}

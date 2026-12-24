@@ -20,12 +20,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
     FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT,
 )
-from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder  # noqa: E402
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (  # noqa: E402
-    FSA_EXTERNAL_PLAN_READY_MARKER,
-    FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT,
-    FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT,
-)
 
 
 def _make_boundary_decode_metadata():

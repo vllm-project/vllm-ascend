@@ -35,13 +35,13 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm_ascend import envs
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
-from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.mooncake_host_pool import (
     HostMemoryRegion,
     HostPoolTopology,
     MooncakeHostPool,
     allocate_mooncake_host_region,
 )
+from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
 
 # Main BF16 cache:
 # [k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v].
@@ -614,6 +614,9 @@ class SparseKVOffloadManager:
         self.fused_overlap_planner_membership_map: torch.Tensor | None = None
         self.fused_overlap_membership_plan_device_staging: torch.Tensor | None = None
         self.fused_plan_broadcast_buffer: torch.Tensor | None = None
+        self.fused_plan_metadata_npu: torch.Tensor | None = None
+        self.fused_plan_status_npu: torch.Tensor | None = None
+        self.fused_plan_current_linear_slots_npu: torch.Tensor | None = None
         self.fused_overlap_plan_owner_layer_id: int | None = None
         self.fused_overlap_plan_topk: int | None = None
         self.fused_overlap_plan_num_tokens = 0
@@ -1063,6 +1066,7 @@ class SparseKVOffloadManager:
         without per-step packing, casts, or additional device allocations.
         """
         metadata = self.fused_plan_metadata_npu
+        assert metadata is not None
         metadata_elements = metadata.numel()
         plan_width = self.topk + FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT
         plan_elements = row_capacity * plan_width
@@ -1161,7 +1165,7 @@ class SparseKVOffloadManager:
         layouts = [(descriptor, error)]
         if pool.topology.tp_size > 1:
             # Exchange initialization errors too, avoiding a stranded peer.
-            layouts = [None] * pool.topology.tp_size
+            layouts = [(None, None)] * pool.topology.tp_size
             torch.distributed.all_gather_object(layouts, (descriptor, error), group=self.tp_group.cpu_group)
         for peer_layout, peer_error in layouts:
             if peer_error is not None or peer_layout != descriptor:
@@ -1243,7 +1247,7 @@ class SparseKVOffloadManager:
             self.fused_async_plan = envs.VLLM_ASCEND_FSA_ASYNC_PLAN
             self.fused_reuse_writeback_layout = envs.VLLM_ASCEND_FSA_REUSE_WRITEBACK_LAYOUT
             self.fused_writeback_capture_token = None
-            self.fused_writeback_layouts = {}
+            self.fused_writeback_layouts: dict[tuple, tuple[torch.Tensor, ...]] = {}
             self.fused_plan_metadata_npu = torch.zeros(
                 1 + self.max_num_topk_rows,
                 dtype=torch.int32,
@@ -1286,10 +1290,10 @@ class SparseKVOffloadManager:
         # sparse_copy related addrs and buffers
         self.addr_k_bases: list[int] = [t.data_ptr() for t in self.topk_buffers_k]
         self.addr_v_bases: list[int] = [t.data_ptr() for t in self.topk_buffers_v]
-        self.gvas_k_bases: list[int] = []
-        self.gvas_v_bases: list[int] = []
+        self.gvas_k_bases = []
+        self.gvas_v_bases = []
         # RD2H consumers need byte strides for each TP-shared host KV block.
-        self.cpu_block_lens: list[tuple[int, int]] = []
+        self.cpu_block_lens = []
         if self._uses_mooncake_host_pool():
             self._register_local_mooncake_views()
         else:
@@ -1327,7 +1331,7 @@ class SparseKVOffloadManager:
                     )
                 )
 
-            if self.use_fused_overlap and self.tp_rank != 0:
+            if (self.use_fused_overlap or self.use_fused_copy_sfa) and self.tp_rank != 0:
                 cpu_k_shape = [int(x) for x in shape_k_tensor.tolist()]
                 cpu_v_shape = [int(x) for x in shape_v_tensor.tolist()]
                 self.k_caches_cpu = [self._restore_bfloat16_tensor(ptr, cpu_k_shape) for ptr in self.gvas_k_bases]
@@ -1343,6 +1347,7 @@ class SparseKVOffloadManager:
 
         if self.use_fused_copy_sfa:
             self._bind_copy_sfa_bases()
+            return
 
         gvas_buffer_offset = 0
         gvas_buffer_size_bytes = self.max_num_topk_rows * self.topk * 2 * 8  # 2: k+v, 8: int64
@@ -1663,6 +1668,7 @@ class SparseKVOffloadManager:
         result = offload.sparse_copy(sources, destinations, lengths, count, sources.device)
         if result not in (None, 0):
             raise RuntimeError(f"memfabric fused_copy_sfa tail H2D failed with result={result}")
+
     def _initialize_paired_current_scatter(self) -> None:
         self.fused_current_scatter = None
         if not self.use_fused_overlap or self.max_num_tokens == 0 or not envs.VLLM_ASCEND_FSA_PAIRED_CURRENT_SCATTER:
@@ -1849,6 +1855,8 @@ class SparseKVOffloadManager:
             and descriptor_builder is not None
             and token_count > 0
             and num_k_slots < FSA_WRITEBACK_MAX_TOKEN_CAPACITY
+            and k is not None
+            and v is not None
             and k.dtype == torch.bfloat16
             and v.dtype == torch.bfloat16
         ):
@@ -2074,8 +2082,6 @@ class SparseKVOffloadManager:
             # last layer (mtp layer) may have different metadata, do not skip.
             if token_to_req_npu is not None:
                 # spec decode case, expand block_table to actual num decode tokens.
-                token_to_req_cpu = self.lru_token_to_req_cpu[:num_tokens]
-                token_to_req_cpu.copy_(token_to_req_npu[:num_tokens], non_blocking=capturing)
                 block_table_expanded = torch.index_select(block_table, 0, token_to_req_npu[:num_tokens].to(torch.int64))
                 self.block_table_expanded_cpu[:num_tokens].copy_(block_table_expanded, non_blocking=capturing)
             else:
@@ -2281,6 +2287,8 @@ class SparseKVOffloadManager:
                 )
             return True
 
+        assert self.fused_plan_status_npu is not None and self.fused_plan_current_linear_slots_npu is not None
+
         def run_planner(enqueue: bool) -> None:
             planner = (
                 self.sparse_kv_offload_cpp.enqueue_lru_resident_compact_with_plan_stable_rows
@@ -2457,6 +2465,7 @@ class SparseKVOffloadManager:
         current_k, current_rope = current_kv
         current_k = current_k.reshape(-1, selection_kv_cache.shape[-1])[:num_tokens]
         current_rope = current_rope.reshape(-1, selection_k_rope.shape[-1])[:num_tokens]
+        assert self.fused_plan_current_linear_slots_npu is not None
         linear_slots = self.fused_plan_current_linear_slots_npu[:num_tokens]
         indices = linear_slots.view(-1, 1)
         flat_kv = selection_kv_cache.reshape(-1, selection_kv_cache.shape[-1])

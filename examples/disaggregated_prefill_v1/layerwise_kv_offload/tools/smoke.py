@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import re
 import time
 import urllib.request
 import uuid
@@ -12,13 +11,15 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 
+import regex as re
+
 HOST_TARGET_EVENT = re.compile(r"Layerwise Host target (ready|closed) request=(\S+) tp=(\d+)")
 
 
 def audit_receipts(args, results):
     deadline = time.monotonic() + 120
     while True:
-        lines = []
+        lines: list[tuple[str, str]] = []
         for log in args.logs.glob("d*/logs/vllm_decode_dp*.log"):
             lines.extend((str(log), line) for line in log.read_text(errors="replace").splitlines())
         covered = set()
@@ -76,7 +77,7 @@ def audit_receipts(args, results):
 
 
 def audit_plain_transfers(args, results):
-    ranks_by_request = {result["id"]: set() for result in results}
+    ranks_by_request: dict[str, set[int]] = {result["id"]: set() for result in results}
     pattern = re.compile(r"_TP(\d+)_EP.*Sending transmitting signal b'(done|failed)_sending_msg' for request (\S+)")
     for log in args.logs.glob("p*/logs/vllm_prefill_dp*.log"):
         with log.open(errors="replace") as lines:

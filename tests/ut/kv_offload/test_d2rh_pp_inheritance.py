@@ -14,7 +14,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector a
 @pytest.mark.parametrize("module", [v1, d2rh])
 @pytest.mark.parametrize("role", [v1.KVConnectorRole.SCHEDULER, v1.KVConnectorRole.WORKER])
 def test_facade_inherits_dispatch_and_selects_correct_implementation(module, role):
-    config = SimpleNamespace(kv_transfer_config=SimpleNamespace(engine_id="engine"))
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(engine_id="engine", get_from_extra_config=lambda name, default: default)
+    )
     cache = object()
     with (
         patch.object(module, "MooncakeConnectorScheduler") as scheduler,
@@ -45,6 +47,8 @@ def make_worker(worker_cls, role):
     worker.kv_cache_config = SimpleNamespace(num_blocks=4)
     worker.block_size = 128
     worker.kv_role = role
+    worker._dsa_decode = False
+    worker._dsa_pd_offload = False
     worker.use_hybrid = False
     worker._is_hma_required = True
     worker.engine_id = "engine"

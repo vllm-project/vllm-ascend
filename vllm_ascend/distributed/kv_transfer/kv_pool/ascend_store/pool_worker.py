@@ -2222,6 +2222,7 @@ class KVPoolWorker:
                 request.block_gvas_np = all_group_gvas[0]
                 request.gva_block_offset = 0
         return None
+
     def _prepare_load_gvas(self, requests: list[ReqMeta]) -> None:
         for request in requests:
             if self._prepare_load_gvas_for_request([request]) is False:
@@ -2477,23 +2478,10 @@ class KVPoolWorker:
                         all_group_load_gvas = []
                         all_group_load_keys = []
                         break
-                    else:
-                        leased_keys_to_release = list(
-                            dict.fromkeys(
-                                [
-                                    *all_group_load_keys,
-                                    *leased_keys,
-                                ]
-                            )
-                        )
-                        if leased_keys_to_release:
-                            self.m_store.batch_remove_lease(leased_keys_to_release)
-                        raise RuntimeError(
-                            "Layerwise multi-group KV load failed and cannot "
-                            "safely fall back to per-block recomputation: "
-                            f"request={request.req_id}, "
-                            f"failed_blocks={invalid_block_ids}"
-                        )
+                    # Abort the whole request. The step tracks leases from prior
+                    # groups and releases them together after the batch completes.
+                    record_failed_load((request.req_id,))
+                    return False
                 all_group_load_keys.extend(leased_keys)
 
                 logger.debug(
@@ -3125,6 +3113,7 @@ class KVPoolWorker:
                     group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
                 )
         self._build_shared_load_data()
+
     def _check_hybrid_load_errors(self) -> None:
         # Memcache reports invalid blocks through the existing scheduler policy.
         if self.use_layerwise_transfer:

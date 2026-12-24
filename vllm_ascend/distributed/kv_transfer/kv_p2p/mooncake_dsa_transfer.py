@@ -310,6 +310,9 @@ class _DsaPageMapping:
     max_remote_id: int
 
 
+DsaMappingCache = dict[tuple, _DsaPageMapping]
+
+
 def _aligned_page_mapping(
     local, remote, source_ids, destination_ids, start, end, cp_size, cp_rank, writer_rank, writer_size, indexer
 ):
@@ -352,7 +355,7 @@ def _aligned_page_mapping(
     block_count = max(0, (last_block - first + period - 1) // period)
     if block_count * (block // step) > MAX_VECTORIZED_DSA_SEGMENTS or period > _MAX_INT64 or first > _MAX_INT64:
         return None
-    blocks = np.arange(first, last_block, period, dtype=np.int64)
+    blocks: np.ndarray = np.arange(first, last_block, period, dtype=np.int64)
     source_ordinals = blocks // cp_size
     if blocks.size and (int(source_ordinals[-1]) >= len(source_ids) or int(blocks[-1]) >= len(destination_ids)):
         # Let the reference preserve first-error ordering if an earlier block
@@ -375,7 +378,7 @@ def _aligned_page_mapping(
     max_remote_id = int(source.max()) if source.size else -1
     if (max_local_id + 1) * local.scale > _MAX_INT64 or (max_remote_id + 1) * remote.scale > _MAX_INT64:
         return None
-    offsets = np.arange(0, block, step, dtype=np.int64)
+    offsets: np.ndarray = np.arange(0, block, step, dtype=np.int64)
     tokens = blocks[:, None] * block + offsets
     clipped = np.maximum(tokens, start)
     counts = np.minimum(tokens + step, end) - clipped
@@ -408,7 +411,7 @@ def build_component_read(
     writer_size: int,
     indexer: bool,
     statistics: dict[str, int] | None = None,
-    mapping_cache: dict[tuple, _DsaPageMapping] | None = None,
+    mapping_cache: DsaMappingCache | None = None,
 ) -> tuple[list[int], list[int], list[int]]:
     """Vectorize compatible page mappings, otherwise use the scalar reference.
 
@@ -446,18 +449,21 @@ def build_component_read(
     if local.stride < local.block_bytes or remote.stride < remote.block_bytes:
         raise ValueError("overlapping component page stride")
     token_bytes = local.block_bytes // local_page
-    fallback_args = dict(
-        cp_size=cp_size,
-        cp_rank=cp_rank,
-        writer_rank=writer_rank,
-        writer_size=writer_size,
-        indexer=indexer,
-        statistics=statistics,
-    )
 
     def scalar():
         return _build_component_read_scalar(
-            local, remote, source_ids, destination_ids, start_token, end_token, **fallback_args
+            local,
+            remote,
+            source_ids,
+            destination_ids,
+            start_token,
+            end_token,
+            cp_size=cp_size,
+            cp_rank=cp_rank,
+            writer_rank=writer_rank,
+            writer_size=writer_size,
+            indexer=indexer,
+            statistics=statistics,
         )
 
     if token_bytes <= 0 or token_bytes * (end_token - start_token) > _MAX_INT64:
@@ -515,7 +521,7 @@ def build_component_read(
             return scalar()
     dst = local.base + mapping.local_pages * local.stride + mapping.local_offsets * token_bytes
     src = remote.base + mapping.remote_pages * remote.stride + mapping.remote_offsets * token_bytes
-    lengths = mapping.counts * token_bytes
+    lengths: np.ndarray = mapping.counts * token_bytes
     if lengths.size:
         contiguous = (dst[1:] == dst[:-1] + lengths[:-1]) & (src[1:] == src[:-1] + lengths[:-1])
         starts = np.concatenate((np.array([0], dtype=np.int64), np.flatnonzero(~contiguous) + 1))
@@ -541,7 +547,7 @@ def coalesce_transfer_lists(local, remote, lengths):
     """Merge only byte ranges contiguous at both ends of one endpoint read."""
     if len(local) != len(remote) or len(local) != len(lengths):
         raise ValueError("transfer list coverage mismatch")
-    result = ([], [], [])
+    result: tuple[list[int], list[int], list[int]] = ([], [], [])
     for dst, src, size in zip(local, remote, lengths):
         if size <= 0:
             raise ValueError("transfer length must be positive")
@@ -568,7 +574,7 @@ def split_transfer_lists_at_region_boundaries(
         raise ValueError("transfer list coverage mismatch")
     if max_region_bytes <= 0:
         raise ValueError("max_region_bytes must be positive")
-    result = ([], [], [])
+    result: tuple[list[int], list[int], list[int]] = ([], [], [])
     for dst, src, size in zip(local, remote, lengths):
         if size <= 0 or dst < local_base or src < remote_base:
             raise ValueError("invalid transfer range for registered layout")

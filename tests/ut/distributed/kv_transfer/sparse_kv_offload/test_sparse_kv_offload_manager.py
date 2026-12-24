@@ -3,8 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from torch import Tensor
 import torch
+from torch import Tensor
 from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import (
@@ -20,7 +20,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     get_sparse_kv_offload_cpu_pool_size_bytes,
     plan_sparse_kv_offload_memory,
 )
-from vllm_ascend.utils import AscendDeviceType
 
 
 class _FakeKVCacheSpec:
@@ -90,6 +89,7 @@ def _make_manager_init_inputs(dram_size_per_dp_gb=1):
         topk_buffer_size=1,
         topk=1,
         use_fused_overlap=False,
+        use_fused_copy_sfa=False,
         host_backend="memfabric",
         dram_size_per_dp_GB=dram_size_per_dp_gb,
     )
@@ -446,6 +446,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
 
     def test_manager_close_releases_host_allocator_once(self):
         manager = object.__new__(SparseKVOffloadManager)
+        manager.fused_overlap_membership_region = None
         allocator = MagicMock()
         manager._host_kv_allocator = allocator
 
@@ -457,6 +458,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
 
     def test_manager_close_retains_host_allocator_when_close_fails(self):
         manager = object.__new__(SparseKVOffloadManager)
+        manager.fused_overlap_membership_region = None
         allocator = MagicMock()
         allocator.close.side_effect = [RuntimeError("close failed"), None]
         manager._host_kv_allocator = allocator
@@ -473,6 +475,7 @@ class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
 
     def test_manager_close_drops_membership_tensor_references(self):
         manager = object.__new__(SparseKVOffloadManager)
+        manager.fused_overlap_membership_region = None
         membership = MagicMock()
         planner = MagicMock()
         device_staging = MagicMock()
@@ -746,6 +749,7 @@ class TestHostBackendSelection(unittest.TestCase):
             HostPoolTopology(tp_rank=0, tp_size=1),
         )
         manager = object.__new__(SparseKVOffloadManager)
+        manager.fused_overlap_membership_region = None
         manager._host_kv_allocator = pool
 
         manager.close()
@@ -755,6 +759,7 @@ class TestHostBackendSelection(unittest.TestCase):
 
     def test_close_memfabric_allocator_is_noop(self):
         manager = object.__new__(SparseKVOffloadManager)
+        manager.fused_overlap_membership_region = None
         manager._host_kv_allocator = manager_module.MemFabricHostKVAllocator(0)
 
         manager.close()
@@ -877,6 +882,7 @@ class TestRegisterKvCachesBackendBranch(unittest.TestCase):
         manager.max_num_topk_rows = 4
         manager.max_model_len = 1024
         manager.use_fused_overlap = False
+        manager.use_fused_copy_sfa = False
         manager.tp_rank = 1
         manager.tp_group = MagicMock()
         return manager, kv_caches
@@ -968,11 +974,13 @@ class TestHostKVRegistration(unittest.TestCase):
                 manager.topk_buffer_size = 256
                 manager.block_size = 128
                 manager.max_num_tokens = 2
+                manager.max_num_topk_rows = 2
+                manager.topk = 8
+                manager.host_backend = "memfabric"
                 manager.use_fused_copy_sfa = True
                 manager.use_fused_overlap = False
                 manager._register_offload_layers = MagicMock()
-                manager._bind_copy_sfa_bases = MagicMock()
-                manager._init_fused_overlap_planner = MagicMock()
+                manager.max_num_reqs = 2
                 manager._restore_bfloat16_tensor = MagicMock(
                     side_effect=lambda ptr, shape: torch.empty(shape, dtype=torch.bfloat16)
                 )
@@ -1010,5 +1018,8 @@ class TestHostKVRegistration(unittest.TestCase):
 
                 # SfaRemoteD2H consumes these strides on every TP rank.
                 self.assertEqual(manager.cpu_block_lens, [(1024, 512)])
-                manager._bind_copy_sfa_bases.assert_called_once()
-                manager._init_fused_overlap_planner.assert_not_called()
+                self.assertEqual(
+                    manager.copy_sfa_host_bases[0].flatten().tolist(),
+                    [manager.k_caches_cpu[0].data_ptr(), manager.v_caches_cpu[0].data_ptr()],
+                )
+                self.assertFalse(hasattr(manager, "lru_workspace_threads"))

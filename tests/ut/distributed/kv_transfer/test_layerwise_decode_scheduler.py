@@ -105,7 +105,7 @@ class TestLayerwiseDecodeScheduler(unittest.TestCase):
         self.cache = _Cache(self.request)
         self.refs = tuple(CatalogRef(f"worker-{rank}", 3, rank) for rank in range(2))
         self.allocation = TargetAllocation(TargetId("transfer-instance", 1, 2), 6, ((3, 5), (7, 9)))
-        self.close_messages = []
+        self.close_messages: list[tuple[TargetId, tuple[CatalogRef, ...]]] = []
         self.link = DecodeWorkerLink(Mock(), lambda target, ranks: self.close_messages.append((target, ranks)), Mock())
 
     def _make_scheduler(self, cls=LayerwiseDecodeScheduler):

@@ -262,7 +262,9 @@ def test_worker_excludes_persistent_draft_from_layerwise_budget_for_any_dspark_c
     ):
         assert worker.get_kv_cache_spec() is specs
     excluded = {"draft.attn"} if method == "dspark" else set()
-    worker._get_layerwise_kv_cache_memory_info.assert_called_once_with(specs, {}, excluded_layer_names=excluded)
+    worker._get_layerwise_kv_cache_memory_info.assert_called_once_with(
+        specs, {}, excluded_layer_names=excluded, main_only=False
+    )
 
 
 def test_prefill_aux_config_delegates_to_backend_before_loading():

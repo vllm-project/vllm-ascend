@@ -220,6 +220,7 @@ class TestMooncakeLayerLoad(unittest.TestCase):
         store.batch_copy_get.side_effect = lambda keys, *_: [0] * len(keys)
 
         for layer, count in enumerate((1, 2)):
+
             def wait_for_attention(layer_id=layer, **_):
                 self.assertEqual(build_addrs.call_count, layer_id + 1)
                 self.assertEqual(store.batch_copy_get.call_count, layer_id)
@@ -295,7 +296,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.m_store.exists.side_effect = lambda keys: [0] * len(keys)
         worker.m_store.batch_put_start.side_effect = lambda keys, sizes: [0] * len(keys)
         worker.m_store.batch_get_end.return_value = 0
-        readable = set()
+        readable: set[str] = set()
         worker.m_store.batch_get_start.side_effect = lambda keys: [0 if key in readable else -1 for key in keys]
         return worker, readable
 

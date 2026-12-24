@@ -79,7 +79,7 @@ def test_each_rank_receives_full_indexer_pages(cp, dtype, token_bytes):
         for rank in range(4)
     ]
     assert plans == [plans[0]] * 4
-    expected = []
+    expected: list[tuple[int, int]] = []
     for token in range(5, 19):
         page = source[token // (4 * cp)] * remote.scale + token % (4 * cp) // 2
         expected.extend(
@@ -237,7 +237,7 @@ def test_build_component_read_does_not_remerge_64_gib_registration_edge():
 @pytest.mark.parametrize("indexer", [False, True])
 def test_vectorized_randomized_byte_mapping_matches_scalar(indexer):
     rng = random.Random(14730)
-    cache = {}
+    cache: transfer.DsaMappingCache = {}
     for _ in range(400):
         cp, writers = rng.choice([1, 2, 3, 4, 8]), rng.choice([1, 2, 3, 4])
         block = rng.choice([4, 8, 12])
@@ -268,7 +268,8 @@ def test_vectorized_randomized_byte_mapping_matches_scalar(indexer):
             writer_size=writers,
             indexer=indexer,
         )
-        old_stats, new_stats = {}, {}
+        old_stats: dict[str, int] = {}
+        new_stats: dict[str, int] = {}
         expected = transfer._build_component_read_scalar(
             local, remote, source, dest, start, end, statistics=old_stats, **args
         )
@@ -313,7 +314,7 @@ def test_cache_reuses_mapping_but_recomputes_each_layer_addresses():
     local = DsaCacheLayout("x", 0, 1000, 8, 16, 1, 4, "x", 20)
     remote = replace(local, base=10000)
     args = dict(cp_size=2, cp_rank=0, writer_rank=0, writer_size=2, indexer=False)
-    cache = {}
+    cache: transfer.DsaMappingCache = {}
     with patch.object(transfer, "_aligned_page_mapping", wraps=transfer._aligned_page_mapping) as mapper:
         build_component_read(local, remote, (3, 4), (1, 2, 3, 4), 0, 16, mapping_cache=cache, **args)
         other_local = replace(local, base=2000, stride=32, block_bytes=16, dtype="y", layer_name="y")
@@ -340,7 +341,7 @@ def test_cache_reuses_mapping_but_recomputes_each_layer_addresses():
 def test_cache_keys_include_block_ids_interval_and_ownership():
     local = DsaCacheLayout("x", 0, 1000, 8, 16, 1, 4, "x")
     remote = replace(local, base=10000)
-    cache = {}
+    cache: transfer.DsaMappingCache = {}
     cases = [
         ((3, 4), (1, 2, 3, 4), 0, 16, 0),
         ((4, 3), (1, 2, 3, 4), 0, 16, 0),
@@ -380,7 +381,8 @@ def test_vectorized_registration_split_and_statistics_match_reference():
     size = MAX_REGISTER_MEMORY_BYTES // 2 + 1
     local = DsaCacheLayout("x", 0, 100, size, size, 1, 1, "x", 4)
     remote = replace(local, base=1000)
-    old_stats, new_stats = {}, {}
+    old_stats: dict[str, int] = {}
+    new_stats: dict[str, int] = {}
     args = dict(cp_size=1, cp_rank=0, writer_rank=0, writer_size=1, indexer=False)
     expected = transfer._build_component_read_scalar(local, remote, (1, 2), (0, 1), 0, 2, statistics=old_stats, **args)
     actual = build_component_read(local, remote, (1, 2), (0, 1), 0, 2, statistics=new_stats, **args)
@@ -427,7 +429,7 @@ def test_concurrent_endpoint_caches_do_not_share_mutable_state():
     layout = DsaCacheLayout("x", 0, 1000, 8, 8, 1, 4, "x")
 
     def endpoint(rank):
-        cache = {}
+        cache: transfer.DsaMappingCache = {}
         source = tuple(5 + rank * 32 + i for i in range(16))
         dest = tuple(100 + rank * 32 + i for i in range(16))
         args = dict(cp_size=4, cp_rank=rank % 4, writer_rank=rank % 3, writer_size=3, indexer=False)

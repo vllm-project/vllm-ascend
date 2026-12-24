@@ -11,9 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import msgspec
-import zmq
+from zmq.constants import ROUTER
+from zmq.sugar.context import Context
 
-from vllm_ascend.core.layerwise_offload_scheduler import DecodeAdmission
+from vllm_ascend.core.layerwise_offload_scheduler import DecodeAdmission, DecodeWorkerEvent
 from vllm_ascend.distributed.kv_transfer.kv_p2p.layerwise_offload_control import (
     DecodeControl,
     PrefillControl,
@@ -91,14 +92,14 @@ def _catalog(rank):
 
 
 def _serve_rank(worker, endpoint, stop):
-    with zmq.Context() as context, context.socket(zmq.ROUTER) as sock:
+    with Context() as context, context.socket(ROUTER) as sock:
         port = sock.bind_to_random_port("tcp://127.0.0.1")
         endpoint.send(f"tcp://127.0.0.1:{port}")
         endpoint.close()
         while not stop.is_set():
             if sock.poll(20):
                 identity, delimiter, payload = sock.recv_multipart()
-                frame = msgspec.msgpack.decode(payload, type=tuple)
+                frame: tuple = msgspec.msgpack.decode(payload, type=tuple)
                 response = msgspec.msgpack.encode(worker.handle_side_channel(frame))
                 sock.send_multipart((identity, delimiter, response))
 
@@ -110,7 +111,7 @@ class _Fixture:
         self.allocation = TargetAllocation(TargetId("request", 1, 7), 7, ((1, 0), (2, 1)))
         self.target = self.allocation.target
         self.bytes = {}
-        self.visibility = []
+        self.visibility: list[tuple[int, TargetId]] = []
         self.d = tuple(
             DecodeTargets(
                 self.layout,
@@ -238,9 +239,7 @@ class TestLayerwiseRewrite(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disjoint"):
             prefill_source_atoms(main, [indexer, indexer], ((0, 1),))
         with self.assertRaisesRegex(ValueError, "does not alias"):
-            prefill_source_atoms(
-                {0: main[0], 1: [(replace(source, stride=16), atom)]}, [indexer], ((0, 1),)
-            )
+            prefill_source_atoms({0: main[0], 1: [(replace(source, stride=16), atom)]}, [indexer], ((0, 1),))
         with self.assertRaisesRegex(ValueError, "disjoint"):
             prefill_source_atoms(main, [indexer], ((0,), (1,)))
 
@@ -277,7 +276,7 @@ class TestLayerwiseRewrite(unittest.TestCase):
                     tensor(host + 128, rank),
                 ),
             )
-            registered = []
+            registered: list[tuple[int, int, str]] = []
             inputs = {main: object(), indexer: tensor(device, rank)}  # Selection buffers must never be registered.
             layers = {main: (0, 0, 4), indexer: (0, 1, 4)}
             catalog, bases = register_model_targets(
@@ -367,7 +366,7 @@ class TestLayerwiseRewrite(unittest.TestCase):
     def _side_channels(self, case):
         context = multiprocessing.get_context("fork")
         stop = context.Event()
-        workers = []
+        workers: list[multiprocessing.process.BaseProcess] = []
 
         def shutdown():
             stop.set()
@@ -394,7 +393,7 @@ class TestLayerwiseRewrite(unittest.TestCase):
     def test_side_channel_close_keeps_uncertain_native_writes_pinned(self):
         case = _Fixture(multi_writer=False)
         endpoints = self._side_channels(case)
-        events = []
+        events: list[DecodeWorkerEvent] = []
         d_client = SideChannelClient(endpoints, 1000)
         p_client = SideChannelClient(endpoints, 1000)
         self.addCleanup(p_client.close)
@@ -471,7 +470,7 @@ class TestLayerwiseRewrite(unittest.TestCase):
         endpoints = self._side_channels(case)
         client = SideChannelClient(endpoints, 1000)
         self.addCleanup(client.close)
-        events = []
+        events: list[DecodeWorkerEvent] = []
         control = DecodeControl(client, events.append, timeout_s=10)
         refs = case.scheduler.retain(case.allocation)
         control.prepare(case.allocation, refs)
@@ -627,7 +626,7 @@ class TestLayerwiseRewrite(unittest.TestCase):
         loop.start()
         try:
             self.assertTrue(first_started.wait(5))
-            answer = Future()
+            answer: Future[tuple[str, ...]] = Future()
             control._commands.put((lambda: tuple(visited), answer))
             release_first.set()
             self.assertEqual(answer.result(5), ("first",))
@@ -643,7 +642,7 @@ class TestLayerwiseRewrite(unittest.TestCase):
         endpoints = self._side_channels(case)
         client = SideChannelClient(endpoints, 1000)
         self.addCleanup(client.close)
-        events = []
+        events: list[DecodeWorkerEvent] = []
         control = DecodeControl(client, events.append, timeout_s=10)
         refs = case.scheduler.retain(case.allocation)
         control.prepare(case.allocation, refs)
@@ -661,7 +660,7 @@ class TestLayerwiseRewrite(unittest.TestCase):
         threads = tuple(Thread(target=p.run, args=(stop,)) for p in p_controls)
         for thread in threads:
             thread.start()
-        senders = {}
+        senders: dict[int, LayerwiseSender] = {}
         try:
             for span in (Span(0, 5), Span(5, 7)):
                 chunk = PrefillChunk(case.allocation, refs, endpoints, multi_writer, ((0, 1), (0, 1)), span)

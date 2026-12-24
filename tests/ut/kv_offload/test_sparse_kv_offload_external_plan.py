@@ -1,10 +1,9 @@
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from zlib import adler32
 
 import numpy as np
-
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -124,7 +123,6 @@ def test_fused_dense_fill_rejects_tensor_block_table_on_another_device():
 
     with pytest.raises(ValueError, match="same device"):
         manager.dense_fill_copy_sfa_rows({0: (0, 128)}, block_size=128, block_table=block_table)
-
 
 
 def _make_plan_manager():
@@ -269,10 +267,10 @@ def test_mapped_membership_allocation_initializes_external_plan_control():
 
 
 def _enable_mooncake_membership_staging(manager):
-    allocator = object.__new__(MooncakeHostPool)
-    allocator.topology = SimpleNamespace()
-    manager._host_kv_allocator = allocator
-    return allocator
+    manager._host_kv_allocator = MooncakeHostPool(
+        HostMemoryRegion(torch.empty(256, dtype=torch.int8)),
+        manager_module.HostPoolTopology(tp_rank=manager.tp_rank, tp_size=manager.tp_size, tp_group=manager.tp_group),
+    )
 
 
 @pytest.mark.parametrize("topk", [3, 4])
@@ -305,33 +303,39 @@ def test_combined_plan_buffer_preserves_metadata_and_int16_bits(topk):
 
 
 @pytest.mark.parametrize("mode", ["eager", "async", "capture", "failure"])
-def test_combined_plan_broadcast_publishes_to_each_rank(mode):
-    # Simulate the same collective on two ranks, including failed TP0 planning.
+def test_mooncake_shares_plan_and_broadcasts_only_metadata(mode):
+    # Both ranks map the same host storage, but each has its own metadata tensor.
+    owner = _make_plan_manager()
+    rows = owner.max_num_topk_rows
+    plan_width = owner.topk + FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT
+    start = FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT - owner.topk
+    shared_membership = torch.full((rows, FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT), -1, dtype=torch.int16)
+    planner_storage = torch.arange(rows * plan_width, dtype=torch.int16).view(rows, plan_width)
+    owner.fused_overlap_planner_membership_map = planner_storage
+    owner.fused_overlap_membership_plan_device_staging = torch.zeros_like(planner_storage)
+    owner.lru_physical_row_workspace[8:10] = torch.tensor([65537, 131079])
+    if mode == "failure":
+        owner.sparse_kv_offload_cpp.lru_resident_compact_with_plan_stable_rows.side_effect = ValueError("bad plan")
+
     payloads = []
-    for rank in (0, 1):
-        manager = _make_plan_manager()
+    for rank, manager in enumerate((owner, _make_plan_manager())):
         manager.tp_rank = rank
         manager.tp_size = 2
         manager.fused_async_plan = mode == "async"
         manager.fused_plan_stream = MagicMock()
         manager.current_kv_save_stream = MagicMock()
         _enable_mooncake_membership_staging(manager)
-        manager._allocate_fused_plan_staging(4, torch.device("cpu"))
-        plan = manager.fused_overlap_membership_plan_device_staging
-        planner_storage = torch.full_like(plan, -12345)
-        manager.fused_overlap_planner_membership_map = planner_storage if rank == 0 else None
-        manager.lru_physical_row_workspace[8:10] = torch.tensor([65537, 131079])
-        membership = torch.full((4, FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT), -1, dtype=torch.int16)
+        membership = shared_membership.view_as(shared_membership)
         manager.fused_overlap_membership_map = membership
-        if mode == "failure":
-            manager.sparse_kv_offload_cpp.lru_resident_compact_with_plan_stable_rows.side_effect = ValueError(
-                "bad plan"
-            )
 
         def broadcast(buffer, src, *, rank=rank, manager=manager):
             assert src == 0
-            assert buffer is manager.fused_plan_broadcast_buffer
+            assert buffer is manager.fused_plan_metadata_npu
+            assert buffer.shape == (1 + manager.max_num_topk_rows,)
+            assert buffer.dtype == torch.int32
             if rank == 0:
+                if mode != "failure":
+                    assert torch.equal(shared_membership[:2, start : start + plan_width], planner_storage[:2])
                 if mode == "capture":
                     manager.fused_plan_stream.wait_stream.assert_called_once_with(manager.current_kv_save_stream)
                 payloads.append(buffer.clone())
@@ -340,6 +344,9 @@ def test_combined_plan_broadcast_publishes_to_each_rank(mode):
 
         manager.tp_group.broadcast.side_effect = broadcast
         stream = MagicMock()
+        item_guard: AbstractContextManager = nullcontext()
+        if mode in ("async", "capture"):
+            item_guard = patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected host value read"))
         expected_error = (
             pytest.raises(RuntimeError, match="external planner failed") if mode == "failure" else nullcontext()
         )
@@ -347,9 +354,7 @@ def test_combined_plan_broadcast_publishes_to_each_rank(mode):
             patch.object(manager_module.torch_npu.npu, "current_stream", return_value=stream),
             patch.object(manager_module.torch_npu.npu, "stream", side_effect=lambda _: nullcontext()),
             patch.object(torch.Tensor, "record_stream"),
-            patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected host value read"))
-            if mode in ("async", "capture")
-            else nullcontext(),
+            item_guard,
             expected_error,
         ):
             manager.prepare_fused_overlap_external_plan(
@@ -362,14 +367,13 @@ def test_combined_plan_broadcast_publishes_to_each_rank(mode):
                 membership,
                 capturing=mode == "capture",
             )
-        manager.tp_group.broadcast.assert_called_once_with(manager.fused_plan_broadcast_buffer, src=0)
+        manager.tp_group.broadcast.assert_called_once_with(manager.fused_plan_metadata_npu, src=0)
         if mode == "failure":
             assert manager.fused_plan_status_npu.item() == 1
             assert manager.fused_overlap_plan_owner_layer_id is None
             assert torch.all(membership == -1)
         else:
-            start = FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT - manager.topk
-            torch.testing.assert_close(membership[:2, start : start + plan.shape[1]], planner_storage[:2])
+            torch.testing.assert_close(membership[:2, start : start + plan_width], planner_storage[:2])
             torch.testing.assert_close(
                 manager.fused_plan_current_linear_slots_npu[:2], torch.tensor([65537, 131079], dtype=torch.int32)
             )
@@ -413,9 +417,8 @@ def test_empty_aligned_swapped_tensor_returns_aligned_view():
     assert aligned.data_ptr() % manager_module._CPU_CACHE_ALIGNMENT == 0
 
 
-def test_mooncake_membership_uses_per_rank_swapped_storage_and_staging(
-    monkeypatch,
-):
+@pytest.mark.parametrize("rank", [0, 1])
+def test_mooncake_membership_uses_shared_region_and_tp0_staging(monkeypatch, rank):
     # CPU UT validates staging geometry/ordering, not accelerator pinning.
     allocate_tensor = torch.empty
 
@@ -424,22 +427,14 @@ def test_mooncake_membership_uses_per_rank_swapped_storage_and_staging(
         return allocate_tensor(*args, **kwargs)
 
     monkeypatch.setattr(torch, "empty", cpu_empty)
-    manager = SparseKVOffloadManager.__new__(SparseKVOffloadManager)
-    manager.use_fused_overlap = True
+    manager = _make_plan_manager()
     manager.topk = 2048
-    manager.tp_rank = 0
-    manager.tp_group = MagicMock()
-    manager.fused_overlap_membership_map = None
-    manager.fused_overlap_membership_map_rows = 0
-    manager.fused_overlap_planner_membership_map = None
-    manager.fused_overlap_membership_plan_device_staging = None
-    manager.fused_plan_broadcast_buffer = None
+    manager.tp_rank = rank
+    manager.tp_size = 2
     _enable_mooncake_membership_staging(manager)
-    manager.fused_plan_metadata_npu = torch.zeros(4, dtype=torch.int32)
-    swapped_membership = torch.empty(
-        (3, FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT),
-        dtype=torch.int16,
-    )
+    rows = 3
+    size_bytes = rows * FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT * torch.int16.itemsize
+    region = HostMemoryRegion(torch.zeros(size_bytes, dtype=torch.int8))
     synchronization_order = []
     manager.tp_group.barrier.side_effect = lambda: synchronization_order.append("barrier")
     current_stream = MagicMock()
@@ -448,8 +443,8 @@ def test_mooncake_membership_uses_per_rank_swapped_storage_and_staging(
     with (
         patch.object(
             manager_module,
-            "empty_aligned_swapped_tensor",
-            return_value=swapped_membership,
+            "allocate_mooncake_host_region",
+            return_value=region,
         ) as allocate,
         patch.object(
             manager_module.torch_npu.npu,
@@ -457,18 +452,32 @@ def test_mooncake_membership_uses_per_rank_swapped_storage_and_staging(
             return_value=current_stream,
         ),
     ):
-        membership = manager.allocate_fused_overlap_membership_map(3)
+        membership = manager.allocate_fused_overlap_membership_map(rows)
+        assert manager.allocate_fused_overlap_membership_map(rows) is membership
+
+    allocate.assert_called_once_with(
+        size_bytes=size_bytes,
+        alignment=manager_module._CPU_CACHE_ALIGNMENT,
+        topology=manager._host_kv_allocator.topology,
+        name="sparse_kv_offload_fused_membership",
+    )
+    assert manager.fused_overlap_membership_region is region
+    assert membership.data_ptr() == region.tensor.data_ptr()
+    assert membership.shape == (rows, FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT)
+    assert membership.dtype == torch.int16
+    manager.tp_group.barrier.assert_called_once_with()
+    manager.tp_group.broadcast.assert_not_called()
 
     planner = manager.fused_overlap_planner_membership_map
     device_staging = manager.fused_overlap_membership_plan_device_staging
-    plan_shape = (
-        3,
-        manager.topk + FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT,
-    )
-    assert membership.shape == (
-        3,
-        FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT,
-    )
+    if rank != 0:
+        assert planner is None
+        assert device_staging is None
+        assert torch.all(membership == 0)
+        assert synchronization_order == ["barrier"]
+        return
+
+    plan_shape = (rows, manager.topk + FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT)
     assert planner is not None
     assert planner.shape == plan_shape
     assert planner.is_contiguous()
@@ -479,12 +488,10 @@ def test_mooncake_membership_uses_per_rank_swapped_storage_and_staging(
     assert membership.data_ptr() != planner.data_ptr()
     assert device_staging.data_ptr() != planner.data_ptr()
     assert device_staging.data_ptr() != membership.data_ptr()
-    allocate.assert_called_once_with(
-        [3, FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT],
-        torch.int16,
+    assert torch.all(
+        membership[:, FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT + 1] == FSA_EXTERNAL_PLAN_READY_MARKER
     )
     current_stream.synchronize.assert_called_once_with()
-    manager.tp_group.barrier.assert_called_once_with()
     assert synchronization_order == ["stream_sync", "barrier"]
 
 
@@ -504,7 +511,7 @@ def test_mooncake_eager_external_plan_publishes_through_npu_staging():
     )
     manager.fused_overlap_membership_map = membership
     manager.fused_overlap_planner_membership_map = planner_membership
-    manager._allocate_fused_plan_staging(4, torch.device("cpu"))
+    manager.fused_overlap_membership_plan_device_staging = torch.zeros_like(planner_membership)
     sparse_kv_ops = SimpleNamespace(
         sparse_kv_lru_resident_compact_with_plan_stable_rows=(
             manager.sparse_kv_offload_cpp.lru_resident_compact_with_plan_stable_rows
@@ -542,12 +549,13 @@ def test_mooncake_eager_external_plan_publishes_through_npu_staging():
     planner = sparse_kv_ops.sparse_kv_lru_resident_compact_with_plan_stable_rows
     assert planner.call_args.args[17] == planner_membership[:2].data_ptr()
     assert planner.call_args.args[18] == plan_width
-    manager.tp_group.broadcast.assert_called_once_with(manager.fused_plan_broadcast_buffer, src=0)
+    manager.tp_group.broadcast.assert_called_once_with(manager.fused_plan_metadata_npu, src=0)
 
 
 def test_non_tp0_mooncake_plan_does_not_require_cpu_planner_storage():
     manager = _make_plan_manager()
     manager.tp_rank = 1
+    manager.tp_size = 2
     _enable_mooncake_membership_staging(manager)
     membership = torch.full(
         (4, FSA_SELECTION_MEMBERSHIP_STORAGE_INT16_COUNT),
@@ -557,8 +565,9 @@ def test_non_tp0_mooncake_plan_does_not_require_cpu_planner_storage():
     manager.fused_overlap_membership_map = membership
     manager.fused_overlap_planner_membership_map = None
     plan_width = manager.topk + FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT
-    manager._allocate_fused_plan_staging(4, torch.device("cpu"))
-    manager.fused_overlap_membership_plan_device_staging.fill_(9)
+    plan_start = FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT - manager.topk
+    membership[:1, plan_start : plan_start + plan_width].fill_(9)
+    published = membership.clone()
     sparse_kv_ops = SimpleNamespace(
         sparse_kv_lru_resident_compact_with_plan_stable_rows=(
             manager.sparse_kv_offload_cpp.lru_resident_compact_with_plan_stable_rows
@@ -582,12 +591,9 @@ def test_non_tp0_mooncake_plan_does_not_require_cpu_planner_storage():
 
     (sparse_kv_ops.sparse_kv_lru_resident_compact_with_plan_stable_rows.assert_not_called())
     (sparse_kv_ops.sparse_kv_enqueue_lru_resident_compact_with_plan_stable_rows.assert_not_called())
-    manager.tp_group.broadcast.assert_called_once_with(manager.fused_plan_broadcast_buffer, src=0)
-    plan_start = FSA_SELECTION_MEMBERSHIP_CONTROL_OFFSET_INT16_CNT - manager.topk
-    torch.testing.assert_close(
-        membership[:1, plan_start : plan_start + plan_width],
-        manager.fused_overlap_membership_plan_device_staging[:1],
-    )
+    manager.tp_group.broadcast.assert_called_once_with(manager.fused_plan_metadata_npu, src=0)
+    assert manager.fused_overlap_membership_plan_device_staging is None
+    torch.testing.assert_close(membership, published)
 
 
 def test_external_lru_plan_is_reused_by_three_skip_layers_and_replanned_at_owner():
@@ -709,7 +715,7 @@ def test_capture_external_plan_side_stream_and_mooncake_writeback_wait():
     _enable_mooncake_membership_staging(manager)
     manager.fused_overlap_membership_map = membership
     manager.fused_overlap_planner_membership_map = planner_membership
-    manager._allocate_fused_plan_staging(4, torch.device("cpu"))
+    manager.fused_overlap_membership_plan_device_staging = torch.zeros_like(planner_membership)
     topk = torch.tensor([[1, 2, 3, 4]], dtype=torch.int32)
     req_ids = torch.tensor([101], dtype=torch.int64)
     stable_prefix_lens = torch.tensor([10], dtype=torch.int32)
@@ -761,7 +767,7 @@ def test_capture_external_plan_side_stream_and_mooncake_writeback_wait():
     planner.assert_called_once()
     assert planner.call_args.args[17] == planner_membership[:1].data_ptr()
     assert planner.call_args.args[18] == plan_width
-    manager.tp_group.broadcast.assert_called_once_with(manager.fused_plan_broadcast_buffer, src=0)
+    manager.tp_group.broadcast.assert_called_once_with(manager.fused_plan_metadata_npu, src=0)
     current_stream.wait_stream.assert_any_call(manager.fused_plan_stream)
     current_stream.wait_stream.assert_any_call(manager.current_kv_save_stream)
     assert manager.current_kv_by_layer[0][0].numel() == 1

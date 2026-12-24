@@ -97,6 +97,7 @@ from .mooncake_dsa_metadata import (
 )
 from .mooncake_dsa_transfer import (
     DsaCacheLayout,
+    DsaMappingCache,
     DsaRegisterAtom,
     build_component_read,
     collect_bounded_register_regions,
@@ -135,9 +136,12 @@ def _resolve_remote_endpoint(
         return RemoteEndpoint(remote_host, remote_handshake_port, remote_engine_id)
     if not isinstance(info, Mapping):
         raise TypeError(f"remote endpoint mapping for rank {rank} must be a mapping")
+    port = info.get("handshake_port", remote_handshake_port)
+    if not isinstance(port, (str, int)):
+        raise TypeError("remote handshake port must be an integer or string")
     return RemoteEndpoint(
         str(info.get("host", remote_host)),
-        int(info.get("handshake_port", remote_handshake_port)),
+        int(port),
         str(info.get("engine_id", remote_engine_id)),
     )
 
@@ -546,6 +550,10 @@ class KVCacheSendingThread(threading.Thread):
 
 
 class KVCacheRecvingThread(threading.Thread):
+    _dsa_indexer_local_layout: list[DsaCacheLayout]
+    _dsa_main_local_layout: list[DsaCacheLayout]
+    _dsa_transformer_layers: dict[str, int]
+
     def __init__(
         self,
         tp_rank: int,
@@ -837,11 +845,11 @@ class KVCacheRecvingThread(threading.Thread):
         for indexer, layout in ((True, self._dsa_indexer_local_layout), (False, self._dsa_main_local_layout)):
             if indexer and not task["include_indexer"]:
                 continue
-            combined = ([], [], [])
-            statistics = {}
+            combined: tuple[list[int], list[int], list[int]] = ([], [], [])
+            statistics: dict[str, int] = {}
             # Private to this endpoint invocation/phase, bounded by the builder.
             # Other requests/threads cannot observe or reuse these mappings.
-            mapping_cache = {}
+            mapping_cache: DsaMappingCache = {}
             for local in layout:
                 transformer_layer = self._dsa_transformer_layers[local.layer_name]
                 if not first <= transformer_layer < last:
@@ -1880,7 +1888,7 @@ class KVCacheRecvingThread(threading.Thread):
         sock: zmq.Socket | None = None  # type: ignore
         try:
             sock = self._get_remote_socket(remote_host, remote_handshake_port)
-            message = (DONE_RECVING_MSG, request_id, remote_port_send_num)
+            message: tuple = (DONE_RECVING_MSG, request_id, remote_port_send_num)
             if participant is not None:
                 message += (participant,)
             data_bytes = self.encoder.encode(message)
@@ -2280,6 +2288,7 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
                     raise ValueError("Blockwise DSA Decode requires host_backend='mooncake'")
         self._connector_metadata = MooncakeConnectorMetadata()
 
+        self.connector_scheduler: MooncakeConnectorScheduler | _MooncakeDsaDecodeScheduler | None
         if role == KVConnectorRole.SCHEDULER:
             if self._dsa_decode:
                 self.connector_scheduler = _MooncakeDsaDecodeScheduler(vllm_config, kv_cache_config)
@@ -2757,7 +2766,7 @@ class MooncakeConnectorScheduler:
             logger.info("Delaying free of %d blocks for request %s", sum(computed_block_lens), request.request_id)
             self._reqs_need_send[request.request_id] = time.time()
 
-        component_groups = {}
+        component_groups: dict[str, int] = {}
         if self.vllm_config.kv_transfer_config.get_from_extra_config("dsa_pd_offload", False):
             for group_id, group in enumerate(self.kv_cache_groups):
                 for name in group.layer_names:
@@ -3373,7 +3382,7 @@ class MooncakeConnectorWorker:
         kv_caches: dict[str, torch.Tensor],
         layouts: tuple[list[DsaCacheLayout], list[DsaCacheLayout]],
     ) -> tuple[RegisterRegions, list[str]]:
-        """Collect Host Main and HBM Indexer atoms for one TE registration.
+        """Collect Host Main and HBM Indexer atoms for one transfer engine registration.
 
         Legacy (pre-VMM) path: the decode Main KV lives in a host-registered
         Mooncake shared segment, so both components must be registered.
@@ -3508,7 +3517,8 @@ class MooncakeConnectorWorker:
             for name in kv_caches
         }
         manager = get_sparse_kv_offload_manager()
-        indexer, main = [], []
+        indexer: list[DsaCacheLayout] = []
+        main: list[DsaCacheLayout] = []
         for name, caches in kv_caches.items():
             is_indexer = "indexer" in name.lower()
             tensors = self._as_kv_cache_tuple(caches) if is_indexer else manager.get_local_host_kv_views(name)
@@ -3638,7 +3648,7 @@ class MooncakeConnectorWorker:
             register_regions.lengths,
         )
         # After KV Caches registered, start the sending or receiving thread.
-        cache_dtypes = [[] for _ in self.kv_caches_base_addr]
+        cache_dtypes: list[list[str]] = [[] for _ in self.kv_caches_base_addr]
         for name, caches in kv_caches.items():
             if not self._dsa_decode or "indexer" in name.lower():
                 cache_dtypes[layer_name_to_idx[name]] = [str(t.dtype) for t in self._as_kv_cache_tuple(caches)]
@@ -3921,11 +3931,79 @@ class MooncakeConnectorWorker:
         r_blk = self.block_size // remote_block_size if self.block_size > remote_block_size else 1
         return remote_block_size, local_cp_rank, local_cp_size, remote_cp_size, r_blk
 
-    def _get_cp_source_ports(self, meta: ReqMeta, prefill_tp_size: int, r_blk: int):
+    def _get_decode_only_dcp_metadata(
+        self,
+        req_id: str,
+        meta: ReqMeta,
+        prefill_tp_size: int,
+    ) -> tuple[list[list[int]], list[BlockIds], list[BlockIds]]:
+        assert (meta.remote_block_size or self.block_size) == self.block_size, (
+            "Decode-only DCP requires equal P/D block sizes."
+        )
+        if self._is_hma_required:
+            chosen_rank_list, _ = self._get_hybrid_remote_rank_group_pulls(req_id, prefill_tp_size)
+        else:
+            chosen_rank_list = self._get_remote_rank(req_id, prefill_tp_size)
+        pcp_offset = self._get_selected_pcp_rank(req_id, meta.remote_pcp_size) * prefill_tp_size
+        remote_handshake_port_list = [[x + meta.remote_port + pcp_offset for x in chosen_rank_list]]
+        use_transfer_group_block_ids = transfer_groups_need_independent_block_ids(
+            self.kv_group2layeridx, self.block_size_scale
+        )
+        local_block_ids: list[list[int]] = [
+            [] for _ in (self.kv_group2layeridx if use_transfer_group_block_ids else meta.local_block_ids)
+        ]
+        remote_block_ids: list[list[int]] = [
+            [] for _ in (self.kv_group2layeridx if use_transfer_group_block_ids else meta.remote_block_ids)
+        ]
+        for group_idx, (group_spec, layer_indices) in self.kv_group2layeridx.items():
+            spec_type = group_spec["kv_cache_spec_type"]
+            group_id = self._get_kv_cache_group_id(group_idx, group_spec)
+            block_id_idx = group_idx if use_transfer_group_block_ids else group_id
+            if spec_type == "MambaSpec":
+                # KDA keeps the full sequence state for this TP rank's heads.
+                local_block_ids[block_id_idx], remote_block_ids[block_id_idx] = self._get_kernel_block_ids(
+                    layer_indices, meta, group_idx, group_spec
+                )
+                continue
+            if spec_type == "AscendSFAIndexerCacheSpec":
+                # The full indexer cache is transferred separately.
+                continue
+            if spec_type not in ("MLAAttentionSpec", "AscendMLAAttentionSpec"):
+                raise NotImplementedError(
+                    f"Decode-only DCP does not support cache type {spec_type} "
+                    f"in transfer group {group_idx} (layer indices {layer_indices})."
+                )
+            local_blocks = (meta.local_full_block_ids or meta.local_block_ids)[group_id]
+            if not local_blocks:
+                # Rejected requests enqueue an empty receive to release P-side KV.
+                # Keep the selected ports and empty IDs for the completion signal.
+                continue
+            remote_blocks = meta.remote_block_ids[group_id]
+            first_block = meta.num_computed_tokens // self.block_size
+            first_block += (self.dcp_rank - first_block) % self.dcp_size
+            # P owns the full sequence; D rank r owns r, r + DCP, ... .
+            global_blocks = range(first_block, min(meta.num_prompt_blocks, len(remote_blocks)), self.dcp_size)
+            scale = self._get_kernel_block_scale(layer_indices)
+            local_block_ids[block_id_idx] = self._expand_block_ids(
+                [local_blocks[block // self.dcp_size] for block in global_blocks], scale
+            )
+            remote_block_ids[block_id_idx] = self._expand_block_ids(
+                [remote_blocks[block] for block in global_blocks], scale
+            )
+        return remote_handshake_port_list, [tuple(local_block_ids)], [tuple(remote_block_ids)]
+
+    def _get_cp_source_ports(self, meta: ReqMeta, prefill_tp_size: int, r_blk: int, *, dsa: bool = False):
         """Shared ordinary CP source mapping and logical notification counts."""
 
         def context_parallel_parameters_check():
-            assert (meta.remote_pcp_size * meta.remote_dcp_size) % (self.pcp_size * self.dcp_size) == 0
+            remote_cp_size = meta.remote_dcp_size
+            local_cp_size = self.dcp_size
+            if dsa:
+                remote_cp_size *= meta.remote_pcp_size
+                local_cp_size *= self.pcp_size
+            assert remote_cp_size % local_cp_size == 0 or (not dsa and local_cp_size % remote_cp_size == 0), (
+                f"Incompatible P/D CP sizes: P={remote_cp_size}, D={local_cp_size}."
+            )
             if not (self.use_mla or self.use_sparse):
                 p_node_heads_per_rank = math.ceil(self.num_key_value_heads / prefill_tp_size)
                 d_node_heads_per_rank = math.ceil(self.num_key_value_heads / self.tp_size)
@@ -3956,7 +4034,10 @@ class MooncakeConnectorWorker:
             # key is kv_head_group, value is cp_groups and which cp_groups to select
             cp_group_meta: dict = {}
             kv_head_groups = get_kv_head_groups(tp_size)
-            dcp_repeat_num = tp_size // len(kv_head_groups) // dcp_size
+            # MRV2 orders DCP ranks across PCP first. The DSA transfer protocol
+            # instead addresses a separate set of DCP shards for each PCP rank.
+            group_width = dcp_size * pcp_size if dsa else dcp_size
+            dcp_repeat_num = tp_size * pcp_size // len(kv_head_groups) // group_width
 
             for kv_head_group_idx, kv_head_group in enumerate(kv_head_groups):
                 if kv_head_group not in cp_group_meta:
@@ -3965,15 +4046,15 @@ class MooncakeConnectorWorker:
                     cp_group_meta[kv_head_group]["select_cp_groups_id"] = 0
                 kv_head_group_offset = tp_size // len(kv_head_groups) * kv_head_group_idx
                 for dcp_repeat_idx in range(dcp_repeat_num):
-                    # len(cp_group) == pcp_size * dcp_size
                     cp_group = []
                     dcp_repeat_offset = dcp_size * dcp_repeat_idx
-                    for pcp_rank in range(pcp_size):
-                        pcp_rank_offset = tp_size * pcp_rank
-                        for dcp_rank in range(dcp_size):
-                            cp_group.append(
-                                dcp_rank + port_base + pcp_rank_offset + dcp_repeat_offset + kv_head_group_offset
-                            )
+                    for shard in range(group_width):
+                        if dsa:
+                            pcp_rank, dcp_rank = divmod(shard, dcp_size)
+                            tp_rank = dcp_repeat_offset + dcp_rank
+                        else:
+                            tp_rank, pcp_rank = divmod(dcp_repeat_offset + shard, pcp_size)
+                        cp_group.append(port_base + pcp_rank * tp_size + kv_head_group_offset + tp_rank)
                     cp_group_meta[kv_head_group]["cp_groups"].append(cp_group)
 
             return cp_group_meta
@@ -4005,7 +4086,7 @@ class MooncakeConnectorWorker:
                             for p_idx, p_port in enumerate(p_cp_group):
                                 # When Bd == Bp, r_blk = 1, which degenerates to the original `p_idx % Lcp` rule.
                                 # When Bd = r * Bp, all blocks of P CP rank q are mapped to D rank `(q // r) % Lcp`.
-                                if (p_idx // r_blk) % len(d_cp_group) == d_idx:
+                                if (p_idx // r_blk - d_idx) % min(len(d_cp_group), len(p_cp_group)) == 0:
                                     p_port_remote_list.append(p_port)
                             local_remote_block_port_mappings[d_port].append(p_port_remote_list)
 
@@ -4105,21 +4186,28 @@ class MooncakeConnectorWorker:
             * remote_block_ids_list[i]: remote kernel block ids, grouped by KV cache
               group, where blocks are read from.
 
-        In PCP/DCP scenarios, prompt blocks can be split across multiple remote
-        P workers. This method also accounts for unequal P/D prefix-cache hits
-        by reducing the number of remote blocks that still need to be pulled.
+        PCP selects one complete P-side KV replica; DCP splits prompt blocks
+        across P workers. Unequal P/D prefix-cache hits reduce the number of
+        remote blocks that still need to be pulled.
         """
         prefill_tp_size: int = meta.remote_ptp_size if meta.remote_ptp_size is not None else self._prefill_tp_size
 
-        if meta.remote_pcp_size * meta.remote_dcp_size * self.pcp_size * self.dcp_size == 1:
+        is_decode_only_dcp = self.dcp_size > 1 and meta.remote_dcp_size == 1
+        if is_decode_only_dcp:
+            return self._get_decode_only_dcp_metadata(req_id, meta, prefill_tp_size)
+
+        if self.dcp_size == meta.remote_dcp_size == 1:
             if self._is_hma_required:
                 chosen_rank_list, _ = self._get_hybrid_remote_rank_group_pulls(req_id, prefill_tp_size)
             else:
                 chosen_rank_list = self._get_remote_rank(req_id, prefill_tp_size)
 
-            remote_handshake_port_list = [[x + meta.remote_port for x in chosen_rank_list]]
-            # No CP: expand logical blocks into kernel blocks here so the transfer
-            # stage consumes kernel-level ids directly (chunk_starts no longer needed).
+            # Select the same TP rank in the chosen PCP replica.
+            # E.g. TP2/PP1, PCP rank 1, TP rank 1: offset = 2, port = base + 3.
+            pcp_offset = self._get_selected_pcp_rank(req_id, meta.remote_pcp_size) * prefill_tp_size
+            remote_handshake_port_list = [[x + meta.remote_port + pcp_offset for x in chosen_rank_list]]
+            # Complete KV replicas use the same logical-to-kernel block mapping
+            # as the non-CP path.
             use_transfer_group_block_ids = transfer_groups_need_independent_block_ids(
                 self.kv_group2layeridx,
                 self.block_size_scale,
@@ -4858,7 +4946,10 @@ class MooncakeConnectorWorker:
         if self.kv_send_thread is not None and self.dcp_size == 1:
             for req_id, delay_start_time in metadata.requests_to_send.items():
                 source_ranks = self._prefill_get_remote_rank(req_id)
-                if self.tp_rank in source_ranks:
+                # Ordinary PCP replicas only wait for DONE on the selected
+                # replica. DSA sends notifications to all participating shards.
+                selected = self._dsa_pd_offload or self.pcp_rank == self._get_selected_pcp_rank(req_id, self.pcp_size)
+                if selected and self.tp_rank in source_ranks:
                     self.kv_send_thread.add_delayed_request(req_id, delay_start_time)
                 else:
                     self.kv_send_thread.add_not_transfer_request(req_id)
@@ -4911,7 +5002,7 @@ class MooncakeConnectorWorker:
                 0,
                 source.remote_block_size,
             )
-            mappings, counts = self._get_cp_source_ports(meta, source.remote_ptp_size, 1)
+            mappings, counts = self._get_cp_source_ports(meta, source.remote_ptp_size, 1, dsa=True)
             # Source planner's virtual offsets retain CP shard identity. Actual
             # host/port translation happens after planning, as in ordinary pulls.
             all_ranks = [
@@ -4968,6 +5059,7 @@ class MooncakeConnectorWorker:
                 )
             self._dsa_active_commands[command.request_id] = command
             cancelled = self._dsa_cancel_events.setdefault(command.request_id, threading.Event())
+            assert self.kv_recv_thread is not None
             for index, (rank, cp_rank, pp_rank, indexer, expected, task_index) in enumerate(plan):
                 self.kv_recv_thread.add_dsa_request(
                     command,

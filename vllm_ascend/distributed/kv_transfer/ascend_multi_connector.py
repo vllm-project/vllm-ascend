@@ -143,8 +143,16 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
     def configure_prefill_restore(self) -> None:
         schedulers = [getattr(connector, "connector_scheduler", None) for connector in self._connectors]
-        stores = [scheduler for scheduler in schedulers if getattr(scheduler, "prefill_snapshots", False) is True]
-        senders = [scheduler for scheduler in schedulers if getattr(scheduler, "layerwise_host_prefill", False) is True]
+        stores = [
+            scheduler
+            for scheduler in schedulers
+            if scheduler is not None and getattr(scheduler, "prefill_snapshots", False) is True
+        ]
+        senders = [
+            scheduler
+            for scheduler in schedulers
+            if scheduler is not None and getattr(scheduler, "layerwise_host_prefill", False) is True
+        ]
         if len(schedulers) != 2 or len(stores) != 1 or len(senders) != 1:
             raise ValueError("Prefill restore requires one rewritten P/D sender and one block-key Store")
         stores[0].prefill_restore = True
@@ -153,7 +161,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         for sender in self._layerwise_slot_release_providers:
             metadata = getattr(sender, "_connector_metadata", None)
-            if getattr(metadata, "prefill_without_forward", False) is not True:
+            if metadata is None or getattr(metadata, "prefill_without_forward", False) is not True:
                 continue
             (store,) = self._non_slot_release_connectors
             store.restore_prefill_step(metadata.prefill_restores.keys(), sender.send_restored_layer)

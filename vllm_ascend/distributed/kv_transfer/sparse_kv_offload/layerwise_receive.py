@@ -3,13 +3,14 @@
 
 from bisect import bisect_left, bisect_right
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass, field
 from itertools import pairwise
 from threading import RLock
 
 from ..kv_p2p.layerwise_offload_plan import (
     CatalogRef,
+    Component,
     Destination,
     EntryId,
     PeerAddress,
@@ -58,12 +59,12 @@ def register_model_targets(
     if num_blocks <= 0 or not host_layers or set(layers) != kv_caches.keys() or not host_layers <= kv_caches.keys():
         raise ValueError("Model target layers do not match the registered Host/Indexer layout")
     host_start = pool.data_ptr
-    allocations = {}
+    allocations: dict[Hashable, tuple[str, int, Component]] = {}
     views = {}
     atoms = []
     positions: dict[tuple[int, str], int] = {}
     for name, (layer, group, block_tokens) in sorted(layers.items()):
-        component = "main" if name in host_layers else "indexer"
+        component: Component = "main" if name in host_layers else "indexer"
         if component == "main":
             tensors = manager.get_local_host_kv_views(name)
         else:
@@ -78,6 +79,8 @@ def register_model_targets(
             positions[layer, component] = position + 1
             layout = tensor_cache_layout(name, position, tensor, num_blocks, block_tokens)
             end = layout.base + layout_span_bytes(layout)
+            allocation: tuple[Component, int]
+            backing: tuple[str, int, Component]
             if component == "main":
                 if (
                     layout.scale != 1
@@ -86,7 +89,7 @@ def register_model_targets(
                 ):
                     raise ValueError("Main target must use the manager's BF16 Host allocation")
                 allocation = (component, host_start)
-                backing = (host_backing, host_start - pool.region.segment_offset)
+                backing = (host_backing, host_start - pool.region.segment_offset, component)
                 location = f"npu:{pool.topology.device_id}"
             else:
                 storage = tensor.untyped_storage()
@@ -98,7 +101,7 @@ def register_model_targets(
                 ):
                     raise ValueError("Indexer target must use a separate local NPU allocation")
                 allocation = (component, start)
-                backing = allocations.get(allocation, (f"{ref.engine}:indexer:{len(allocations)}", start))
+                backing = allocations.get(allocation, (f"{ref.engine}:indexer:{len(allocations)}", start, component))
                 location = "*"
             allocations[allocation] = backing
             views[EntryId(layer, component, position)] = (group, layout)
@@ -114,10 +117,9 @@ def register_model_targets(
         atom_index = bisect_right(atom_starts, base) - 1
         if atom_index < 0 or base >= ordered[atom_index].end:
             raise ValueError("Packed region does not start in a model target allocation")
-        allocation = ordered[atom_index].allocation
-        backing, origin = allocations[allocation]
+        backing_name, origin, kind = allocations[ordered[atom_index].allocation]
         name = f"{ref.rank}:{index}"
-        regions.append((RegisteredRegion(name, backing, ref.registration, base - origin, length, allocation[0]), base))
+        regions.append((RegisteredRegion(name, backing_name, ref.registration, base - origin, length, kind), base))
     catalog = register_rank_catalog(
         ref, endpoint, views, tuple(regions), lambda bases, lengths: register(bases, lengths, bounded.locations)
     )

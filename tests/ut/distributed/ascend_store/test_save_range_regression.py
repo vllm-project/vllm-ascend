@@ -17,11 +17,16 @@ SOURCE = Path(__file__).resolve().parents[4] / "vllm_ascend/distributed/kv_trans
 
 def extract_methods(filename, class_name, names):
     tree = ast.parse((SOURCE / filename).read_text(encoding="utf-8"))
-    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+    cls = (
+        tree
+        if class_name is None
+        else next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+    )
+    assert isinstance(cls, (ast.ClassDef, ast.Module))
     methods = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in methods} == names
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
-    module = ast.Module(body=[future] + methods, type_ignores=[])
+    module = ast.Module(body=[future, *methods], type_ignores=[])
     env = dict(
         np=np,
         logger=logging.getLogger(__name__),
@@ -49,9 +54,16 @@ WORKER = extract_methods(
     "KVPoolWorker",
     {
         "_process_save_for_layer_batch",
-        "_get_partial_block_index",
+        "_layerwise_save_full_end",
+        "_masked_block_runs_cached",
     },
 )
+
+
+METADATA = extract_methods(
+    "metadata.py", None, {"get_group_block_size", "get_partial_block_index", "masked_block_runs"}
+)
+WORKER.update(METADATA)
 
 
 def request(index, target, skip=0, hash_count=None):
@@ -59,11 +71,15 @@ def request(index, target, skip=0, hash_count=None):
     return NS(
         req_id=f"req-{index}",
         can_save=True,
+        prefill_history=None,
+        store_masks=None,
         save_start_token=0,
         save_end_token=target // 128 * 128,
         target_token_len=target,
         block_hashes=list(range(target // 128 if hash_count is None else hash_count)),
-        load_spec=NS(can_load=True, kvpool_store_skip_tokens=skip, kvpool_cached_tokens=skip),
+        load_spec=NS(
+            can_load=True, layerwise_previous_step=False, kvpool_store_skip_tokens=skip, kvpool_cached_tokens=skip
+        ),
         partial_block_index=None,
         save_keys=[],
         load_keys=[],
@@ -82,10 +98,18 @@ def ranges_for(requests):
         put_step=1,
         hash_block_size=128,
         layerwise_offload=True,
-        _get_effective_group_block_size=lambda group: 128,
+        grouped_block_size=[128],
+        _is_layerwise_save_owner=lambda group: True,
+        use_layerwise_transfer=True,
+        use_block_key_layerwise=False,
+        num_kv_cache_groups=1,
+        group_uses_align_state=[False],
+        num_layers=1,
+        _masked_runs_cache={},
         layer_save_tasks=[[]],
-        _get_partial_block_index=WORKER["_get_partial_block_index"],
     )
+    worker._layerwise_save_full_end = lambda *args: WORKER["_layerwise_save_full_end"](worker, *args)
+    worker._masked_block_runs_cached = lambda *args: WORKER["_masked_block_runs_cached"](worker, *args)
     WORKER["_process_save_for_layer_batch"](worker, requests, 0)
     return worker.layer_save_tasks[0]
 
@@ -133,7 +157,7 @@ class TestSaveRangeRegression(unittest.TestCase):
         for start, partial in [(3, 2), (5, 2), (5, None)]:
             with self.subTest(start=start, partial=partial):
                 r = NS(request=req, start_block=start, end_block=2, partial_block_index=partial)
-                result = build(NS(group_id=0, block_ranges=[r]))
+                result = build(NS(group_id=0, block_ranges=[r], use_key_major_ranges=False))
                 expected = [] if partial is None else [2]
                 np.testing.assert_array_equal(result.block_ids_arr, expected)
                 np.testing.assert_array_equal(result.block_gvas_arr, [] if partial is None else [900000])
@@ -159,7 +183,7 @@ class TestSaveRangeRegression(unittest.TestCase):
         ]:
             with self.subTest(start=start, end=end, partial=partial):
                 r = NS(request=req, start_block=start, end_block=end, partial_block_index=partial)
-                result = build(NS(group_id=0, block_ranges=[r]), builder)
+                result = build(NS(group_id=0, block_ranges=[r], use_key_major_ranges=False), builder)
                 np.testing.assert_array_equal(result.block_ids_arr, expected)
                 expected_gvas = [100000 + i for i in expected]
                 if partial is not None:
@@ -169,8 +193,8 @@ class TestSaveRangeRegression(unittest.TestCase):
     def test_full_boundary_and_partial_boundary(self):
         for target, hash_count, expected in [(256, 2, None), (256, 1, 1), (257, 2, 2), (0, 0, None)]:
             with self.subTest(target=target, hash_count=hash_count):
-                self.assertEqual(WORKER["_get_partial_block_index"](target, 128, hash_count, True), expected)
-        self.assertIsNone(WORKER["_get_partial_block_index"](257, 128, 2, False))
+                self.assertEqual(METADATA["get_partial_block_index"](target, 128, hash_count, True), expected)
+        self.assertIsNone(METADATA["get_partial_block_index"](257, 128, 2, False))
         req = request(0, 256, hash_count=1)
         req.save_end_token = 128  # from_request_tracker's boundary_without_hash rule
         result = build(ranges_for([req])[0])

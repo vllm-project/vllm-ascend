@@ -7,7 +7,7 @@ the MemFabric and Mooncake host backends.
 For installation and configuration, see the
 [Layerwise and Sparse KV Cache Offloading Guide](../../user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md).
 For the qualified Mooncake build and CANN requirements, see
-[Mooncake dependencies](../../user_guide/feature_guide/layerwise_and_sparse_kv_cache_offloading.md#mooncake-dependencies).
+[Mooncake dependencies](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#using-mooncakeconnectorv1-with-decode-sparse-offload).
 The offload strategies follow
 [RFC #48203](https://github.com/vllm-project/vllm/issues/48203).
 
@@ -97,10 +97,10 @@ The allocator and address views differ between backends:
 - **MemFabric:** the offload library initializes a TP-shared host allocation.
 TP rank 0 allocates the storage and broadcasts global virtual addresses;
 peer ranks restore views through the MemFabric offload path.
-- **Mooncake:** `MooncakeHostPool` allocates a shared segment through\
-`mooncake.shared_segment` using Ascend VMM. TP rank 0 owns the allocation\
-and peers map the same physical host memory into their own processes.\
-VMM address reservations are rounded to 1 GiB.
+- **Mooncake:** `MooncakeHostPool` uses `mooncake.shared_segment` with
+  `mmap=True` and `host_register=True`. TP rank 0 owns the allocation and
+  peers map the same physical host memory. The allocator reserves the
+  requested capacity plus up to one alignment unit minus one byte.
 
 ### Shared Decode step
 
@@ -187,7 +187,7 @@ sequenceDiagram
         opt First Decode layer
             Save->>Save: Build destination indices on NPU
         end
-        Save->>Save: index_copy_: K/V to VMM host views
+        Save->>Save: index_copy_: K/V to registered host views
     and External LRU planning
         Main->>Main: TopK / request / sequence metadata
         Main-->>Plan: E_plan: record / wait
@@ -230,7 +230,7 @@ byte lengths.
 
 #### Mooncake
 
-Mooncake uses NPU `index_copy_` to write rows into local VMM-backed host
+Mooncake uses NPU `index_copy_` to write rows into local registered host
 views. For graph execution, an NPU descriptor builder prepares destination
 indices and `index_copy_` runs on the current-KV save stream.
 
@@ -262,7 +262,7 @@ previous contents must complete. This combination uses the layerwise P/D
 proxy.
 
 For the control protocol and P/D TP mapping, see
-[SFA Remote D2H Connector Design](sfa_remote_d2h_connector.md).
+[SFA Remote D2H Connector Design](layerwise_and_sparse_kv_cache_offloading.md#connector-composition).
 
 ### Mooncake
 
@@ -274,11 +274,11 @@ Main reads through Mooncake Transfer Engine.
 
 To match the P/D cache layouts, descriptors map the uncached token range
 across Prefill CP/DCP shards and P/D TP ranks. Decode TP ranks write disjoint
-Main KV ranges into shared VMM host memory, while each receives a complete
+Main KV ranges into shared host memory, while each receives a complete
 Indexer copy in HBM. Cached prefixes and partial-block offsets are preserved.
 
-Decode registers the Indexer HBM destination with Transfer Engine; the VMM
-Main KV destination needs no local registration.
+Decode registers both the Indexer HBM and Main KV host destinations with
+Mooncake Transfer Engine.
 
 ## 5. Current Boundaries
 

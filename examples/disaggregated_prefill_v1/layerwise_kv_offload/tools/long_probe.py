@@ -3,11 +3,12 @@
 
 import argparse
 import json
-import re
 import time
 import urllib.request
 import uuid
 from pathlib import Path
+
+import regex as re
 
 
 def main():
@@ -36,7 +37,7 @@ def main():
         + "\nThe second reference word is QUARTZ.\n"
         + "Reply only with the first reference word."
     )
-    body = {
+    body: dict[str, object] = {
         "model": "glm-52",
         "messages": [{"role": "user", "content": prompt}],
         "chat_template_kwargs": {"enable_thinking": False},
