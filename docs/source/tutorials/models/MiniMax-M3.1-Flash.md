@@ -2253,6 +2253,8 @@ Proxy (:19080)
 
 ### 5.5 1M-Token Context Deployment
 
+For this 1M deployment, add `--ulimit memlock=-1` to the `docker run` commands in section 4.1 when creating the Prefill and Decode containers. CPU weight offloading on Decode requires pinned host memory and can fail with `aclrtMallocHostWithCfg 207001` if the memlock limit is too low.
+
 Both platforms use a text-only 1P1D topology: one Prefill service on one host and one distributed Decode service spanning two hosts. Here, 1M means **1,048,576 input tokens**. Both profiles set `--max-model-len 1050624`, reserving 2048 positions for generation, and disable local prefix caching on all roles. Select the hardware tab for its topology, scripts, launch commands, and verification workload.
 
 === "Atlas 800I A3 (W8A8)"
