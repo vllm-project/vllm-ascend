@@ -1,7 +1,7 @@
 # Qwen3.6-35B A3B W4A8C8, A3 2P1D PD disaggregation on two nodes:
 # node 0 runs 2 prefill workers (external DP, 1 NPU each),
 # node 1 runs one decode group of 2 workers (external DP, 1 NPU each).
-test_name: "Qwen3.6-35B-A3B-2P1D-A3"
+test_name: "Qwen3.6-35B-A3B-w4a8c8-A3"
 model: "Eco-Tech/Qwen3.6-35B-A3B-w4a8c8"
 num_nodes: 2
 npu_per_node: 16
