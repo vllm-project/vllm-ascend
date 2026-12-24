@@ -92,7 +92,7 @@ def test_short_runs_before_long_without_aging():
     q = make_queue()
     q.add_request(long_req("l"))
     q.add_request(short_req("s"))
-    assert q._select_schedulable_queue() is q._short_queue
+    assert q.peek_request().request_id == "s"
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["heap", "srf"])
@@ -150,7 +150,7 @@ def test_aged_long_promotes_over_short_after_wait():
         q.add_request(short_req("s"))
 
         clock.advance(0.15)
-        assert q._select_schedulable_queue() is q._long_queue
+        assert q.peek_request().request_id == "l"
 
 
 def test_long_wait_does_not_transfer_to_reused_id_or_survive_dispatch():
@@ -172,6 +172,21 @@ def test_long_wait_does_not_transfer_to_reused_id_or_survive_dispatch():
         assert q.pop_request().request_id == "short"
 
 
+def test_cancel_pinned_long_and_readd_starts_a_new_wait():
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = make_queue(long_max_wait_ms=100)
+        old = long_req("old")
+        q.add_request(old)
+        clock.advance(0.2)
+        q.prepend_request(long_req("new"))
+        q.add_request(short_req())
+        assert q.peek_request() is old
+        q.remove_requests([old])
+        q.add_request(old)
+        assert q.pop_request().request_id == "short"
+
+
 def test_no_aging_when_long_max_wait_is_zero():
     clock = FakeClock()
     with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
@@ -180,7 +195,7 @@ def test_no_aging_when_long_max_wait_is_zero():
         q.add_request(short_req("s"))
 
         clock.advance(10.0)
-        assert q._select_schedulable_queue() is q._short_queue
+        assert q.peek_request().request_id == "s"
 
 
 def test_peek_pins_the_selected_lane_until_pop():
@@ -210,14 +225,14 @@ def test_repeated_aged_long_promotions_trigger_warning_and_reset_after_short_dis
         q.add_request(short_req("s0"))
 
         clock.advance(0.2)
-        for _ in range(3):
-            assert q._select_schedulable_queue() is q._long_queue
+        for i in range(3):
+            assert q.peek_request().request_id == f"l{i}"
             q.pop_request()
 
         mock_warning_once.assert_called_once()
         assert q._consecutive_aged_long_promotions == 3
 
-        assert q._select_schedulable_queue() is q._short_queue
+        assert q.peek_request().request_id == "s0"
         q.pop_request()
         assert q._consecutive_aged_long_promotions == 0
 
