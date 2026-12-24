@@ -61,6 +61,7 @@ from vllm_ascend.compilation.updatable_graph import (
     get_capture_resource,
     register_task,
 )
+from vllm_ascend.core.kv_cache_interface import AscendPackedAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
@@ -102,20 +103,8 @@ class AscendAttentionBackend(AttentionBackend):
         block_size = spec.block_size if kernel_block_size is None else kernel_block_size
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
-        runtime_blocks = num_blocks * (spec.block_size // block_size)
-
-        if (
-            spec.dtype == torch.int8
-            and spec.kv_quant_mode == KVQuantMode.CUSTOM
-            and spec.state_content_bytes == 2 * spec.head_size + 4  # INT8 K/V plus FP32 K descale
-        ):
-            from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes
-
-            if spec.head_size_v != spec.head_size:
-                raise ValueError("QFA INT8 requires equal K and V head sizes.")
-            # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.
-            shapes = qfa_int8_packet_shapes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
-            return shapes, (torch.int8, torch.float32, torch.int8)
+        if isinstance(spec, AscendPackedAttentionSpec):
+            return spec.get_runtime_shapes_and_dtypes(num_blocks, block_size)
 
         if (
             spec.tokens_per_state != 1
@@ -124,6 +113,7 @@ class AscendAttentionBackend(AttentionBackend):
             or spec.kv_quant_mode not in (KVQuantMode.NONE, KVQuantMode.FP8_PER_TENSOR, KVQuantMode.CUSTOM)
         ):
             raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
         if layout is KVCacheLayout.LBHNC:
             prefix = (runtime_blocks, spec.num_kv_heads, block_size)
         elif layout is KVCacheLayout.LBNHC:
