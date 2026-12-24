@@ -40,6 +40,18 @@ Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
   NPUGraph capture/replay are supported. The public wrapper retains its
   PyTorch fallback for non-NPU tensors.
 
+### Deferred MoE addition
+
+The final-weight TextGR paths accept two equal-shaped expert outputs with
+the same dtype and device and unit inner strides. Both the row-wise and
+segmented kernels sum them in FP32, round to the expert dtype before gating,
+and reuse the sum across streams. A non-null routed pointer adds a Triton
+specialization. Both row strides participate in the wide-offset check.
+Partial rows use the masked final combine followed by a separate mix.
+The logits-based `hc_combine_norm` wrapper materializes the sum first.
+`test_hc_combine_rowpair_cpu.py` checks the rounding and segmented tail.
+`test_qwen4_exp_hc_fused.py` covers both final-weight paths in graph replay.
+
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |

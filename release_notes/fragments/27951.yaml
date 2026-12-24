@@ -1,0 +1,8 @@
+pr: 27951
+entries:
+  - category: feature
+    text: >-
+      Qwen4-35B-A3B can now add shared and routed expert outputs during the
+      next gated residual operation. Set `ascend_fusion_config.fuse_moe_hc_add`
+      to `true` in `--additional-config` to enable this optimization.
+      It is disabled by default.

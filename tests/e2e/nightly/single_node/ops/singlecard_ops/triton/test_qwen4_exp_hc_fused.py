@@ -100,33 +100,52 @@ def nz_enabled():
         torch.npu.config.allow_internal_format = previous
 
 
+@pytest.mark.parametrize("delayed", [False, True])
 @pytest.mark.parametrize("rows,norm", [(79, "_hc_combine_final_norm"), (80, "_hc_combine_final_norm_segmented")])
 @torch.inference_mode()
-def test_nz_combine_and_mix_graph(rows, norm, nz_enabled):
+def test_nz_combine_and_mix_graph(rows, norm, nz_enabled, delayed):
     torch.manual_seed(21794)
     module = make_hc(True)
     assert module.prepare_textgr_nz_weights()
     x = torch.randn(rows, 10240, device="npu", dtype=torch.bfloat16)
     block = torch.randn(rows, 2560, device="npu", dtype=x.dtype)
+    routed = torch.randn_like(block) if delayed else None
+    pending = (block, routed) if routed is not None else block
     injection = torch.rand(rows, 4, device="npu", dtype=x.dtype) * 2
     # Warm the real NZ kernels before capture. Let capture select the path itself.
     with patch.object(hc_fused, "_hc_decomposed_scope_active", return_value=True):
-        module.combine_and_mix(x, block, injection)
+        module.combine_and_mix(x, pending, injection)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with patch.object(hc_fused, norm, wraps=getattr(hc_fused, norm)) as selected:
         with torch.npu.graph(graph):
-            residual, mixed, gate = module.combine_and_mix(x, block, injection)
+            residual, mixed, gate = module.combine_and_mix(x, pending, injection)
         selected.assert_called_once()
     block.normal_()
+    if routed is not None:
+        routed.normal_()
     graph.replay()
     torch.npu.synchronize()
+    if routed is not None:
+        block = block + routed
     combined = x.float().reshape(rows, 4, 2560) + block.float()[:, None] * injection.float()[:, :, None]
     combined = combined.flatten(1).to(x.dtype)
     expected_mix, expected_gate = reference_mix(module, combined)
     torch.testing.assert_close(residual, combined, atol=0, rtol=0)
     _assert_accuracy(mixed, expected_mix)
     _assert_accuracy(gate, expected_gate)
+
+
+@pytest.mark.parametrize("rows,live", [(1, 1), (17, 17), (17, 13)])
+@torch.inference_mode()
+def test_delayed_combine_matches_materialized_add(rows, live):
+    residual = torch.randn(rows, 10240, device="npu", dtype=torch.bfloat16)
+    shared = torch.randn(live, 2560, device="npu", dtype=residual.dtype)
+    routed = torch.randn(live, 2568, device="npu", dtype=residual.dtype)[:, :2560]
+    injection = torch.rand(rows, 4, device="npu", dtype=residual.dtype)
+    expected = combine_final(residual, shared + routed, injection, 4)
+    actual = combine_final(residual, (shared, routed), injection, 4)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("tokens", [0, 1, 7])

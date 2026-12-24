@@ -22,6 +22,9 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
+# The MoE runner may leave the shared and routed outputs for HC to add.
+_BlockOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
 
 @lru_cache(maxsize=1)
 def _textgr_decomposed_nz_supported() -> bool:
@@ -501,6 +504,30 @@ def _validate_combine_final_inputs(
     return rows, group_dim, int(block_output.shape[0])
 
 
+def _validate_routed_output(block: torch.Tensor, routed: torch.Tensor) -> None:
+    if routed.device != block.device or routed.dtype != block.dtype or routed.shape != block.shape:
+        raise ValueError("HC addends must have the same device, dtype, and shape")
+    if block.ndim != 2:
+        raise ValueError("HC addends must be [block_rows, hidden_size]")
+    if block.stride(1) != 1 or routed.stride(1) != 1:
+        raise ValueError("HC combine requires unit inner strides")
+
+
+def _materialize_block_output(block_output: _BlockOutput) -> torch.Tensor:
+    if isinstance(block_output, tuple):
+        shared, routed = block_output
+        _validate_routed_output(shared, routed)
+        return shared + routed
+    return block_output
+
+
+@triton.jit
+def _hc_add_routed(shared, routed_ptr, offsets, mask):
+    routed = tl.load(routed_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    # Match the rounding of the original MoE output before applying the gate.
+    return (shared + routed).to(routed_ptr.dtype.element_ty).to(tl.float32)
+
+
 @triton.jit
 def _hc_combine_final_kernel(
     residual_ptr,
@@ -516,6 +543,8 @@ def _hc_combine_final_kernel(
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    routed_ptr=None,
+    stride_routed_row=0,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     stream = tl.program_id(1)
@@ -533,86 +562,10 @@ def _hc_combine_final_kernel(
         mask=mask & (row < block_rows),
         other=0.0,
     ).to(tl.float32)
-    if HAS_INJECTION:
-        injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
-        block_output *= injection
-    tl.store(
-        output_ptr + row * stride_output_row + offsets,
-        residual + block_output,
-        mask=mask,
-    )
-
-
-def _validate_pair_addends(
-    residual: torch.Tensor,
-    shared: torch.Tensor,
-    fused: torch.Tensor,
-    hc_count: int,
-) -> tuple[int, int, int]:
-    """Validate the delayed (shared, fused) MoE addend pair.
-
-    Both addends carry one hidden row per token (``[block_rows, group_dim]``),
-    exactly what the eager ``torch._foreach_add`` tail used to consume.
-    """
-    rows, group_dim, block_rows = _validate_combine_final_inputs(residual, shared, None, hc_count)
-    if fused.shape != shared.shape:
-        raise ValueError(
-            f"delayed addends must share a shape, got {tuple(shared.shape)} vs {tuple(fused.shape)}"
+    if routed_ptr is not None:
+        block_output = _hc_add_routed(
+            block_output, routed_ptr, row * stride_routed_row + inner_offsets, mask & (row < block_rows)
         )
-    if fused.dtype != shared.dtype:
-        raise ValueError("delayed addends must share a dtype")
-    if fused.stride(1) != 1:
-        raise ValueError("HC combine requires unit inner strides")
-    return rows, group_dim, block_rows
-
-
-@triton.jit
-def _hc_combine_final2_kernel(
-    residual_ptr,
-    shared_ptr,
-    fused_ptr,
-    injection_ptr,
-    output_ptr,
-    stride_residual_row,
-    stride_shared_row,
-    stride_fused_row,
-    stride_injection_row,
-    stride_output_row,
-    GROUP_DIM: tl.constexpr,
-    HC_COUNT: tl.constexpr,
-    HAS_INJECTION: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-) -> None:
-    """Dual-addend HC combine final: residual + injection * (shared + fused).
-
-    ``shared``/``fused`` are the delayed MoE shared/routed addends that the
-    eager path would combine with ForeachAddList before this kernel. The sum
-    is rounded to the addend dtype in-kernel to reproduce the BF16
-    materialization boundary the ForeachAddList output used to provide, so
-    the fused kernel is bitwise-identical to add-then-combine.
-    """
-    row = tl.program_id(0).to(tl.int64)
-    stream = tl.program_id(1)
-    tile = tl.program_id(2)
-    inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = inner_offsets < GROUP_DIM
-    offsets = stream * GROUP_DIM + inner_offsets
-    residual = tl.load(
-        residual_ptr + row * stride_residual_row + offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    shared = tl.load(
-        shared_ptr + row * stride_shared_row + inner_offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    fused = tl.load(
-        fused_ptr + row * stride_fused_row + inner_offsets,
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    block_output = (shared + fused).to(shared_ptr.dtype.element_ty).to(tl.float32)
     if HAS_INJECTION:
         injection = tl.load(injection_ptr + row * stride_injection_row + stream).to(tl.float32)
         block_output *= injection
@@ -634,10 +587,14 @@ def _hc_combine_final_row_segment(
     GROUP_DIM: tl.constexpr,
     HC_COUNT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
+    routed_ptr,
+    routed_offset,
 ) -> None:
     offsets = START + tl.arange(0, BLOCK_SIZE)
     active = offsets < GROUP_DIM
     block_output = tl.load(block_output_ptr + offsets, mask=active, other=0).to(tl.float32)
+    if routed_ptr is not None:
+        block_output = _hc_add_routed(block_output, routed_ptr, routed_offset + offsets, active)
     for channel in tl.static_range(HC_COUNT):
         group_offsets = channel * GROUP_DIM + offsets
         residual = tl.load(residual_ptr + group_offsets, mask=active, other=0).to(tl.float32)
@@ -665,6 +622,8 @@ def _hc_combine_final_rowpair_kernel(
     HAS_INJECTION: tl.constexpr,
     FULL_BLOCK: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
+    routed_ptr=None,
+    stride_routed_row=0,
 ) -> None:
     # Widen before stride multiplication: valid HC batches can span >2^31 elements.
     first = tl.program_id(0).to(tl.int64) * 2
@@ -676,7 +635,17 @@ def _hc_combine_final_rowpair_kernel(
             injection = injection_ptr + row * stride_injection_row
             output = output_ptr + row * stride_output_row
             _hc_combine_final_row_segment(
-                residual, block_output, injection, output, 0, FULL_BLOCK, GROUP_DIM, HC_COUNT, HAS_INJECTION
+                residual,
+                block_output,
+                injection,
+                output,
+                0,
+                FULL_BLOCK,
+                GROUP_DIM,
+                HC_COUNT,
+                HAS_INJECTION,
+                routed_ptr,
+                row * stride_routed_row,
             )
             if TAIL_BLOCK:
                 _hc_combine_final_row_segment(
@@ -689,6 +658,8 @@ def _hc_combine_final_rowpair_kernel(
                     GROUP_DIM,
                     HC_COUNT,
                     HAS_INJECTION,
+                    routed_ptr,
+                    row * stride_routed_row,
                 )
 
 
@@ -699,6 +670,7 @@ def _hc_combine_final_rowpair(
     hc_count: int,
     rows: int,
     group_dim: int,
+    routed: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch the row-pair path with metadata validated by the caller."""
     if group_dim == 0:
@@ -717,6 +689,8 @@ def _hc_combine_final_rowpair(
             block_output.stride(0),
             0 if injection is None else injection.stride(0),
             output.stride(0),
+            routed_ptr=routed,
+            stride_routed_row=0 if routed is None else routed.stride(0),
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -740,11 +714,14 @@ def _hc_combine_final(
     block_output: torch.Tensor,
     injection: torch.Tensor | None,
     hc_count: int,
+    routed: torch.Tensor | None = None,
 ) -> torch.Tensor:
     hc_count = int(hc_count)
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    if routed is not None:
+        _validate_routed_output(block_output, routed)
     if (
         _textgr_decomposed_nz_supported()
         and rows >= _HC_ROWPAIR_MIN_ROWS
@@ -752,9 +729,9 @@ def _hc_combine_final(
         and hc_count <= _HC_ROWPAIR_MAX_CHANNELS
         and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
     ):
-        return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
+        return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim, routed)
     output = residual.new_empty(residual.shape)
-    if rows:
+    if rows and group_dim:
         _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
             residual,
             block_output,
@@ -765,49 +742,8 @@ def _hc_combine_final(
             0 if injection is None else injection.stride(0),
             output.stride(0),
             block_rows,
-            GROUP_DIM=group_dim,
-            HC_COUNT=hc_count,
-            HAS_INJECTION=injection is not None,
-            BLOCK_SIZE=_HC_COMBINE_FINAL_BLOCK_SIZE,
-        )
-    return output
-
-
-def _hc_combine_final2(
-    residual: torch.Tensor,
-    shared: torch.Tensor,
-    fused: torch.Tensor,
-    injection: torch.Tensor | None,
-    hc_count: int,
-) -> torch.Tensor:
-    """Dual-addend HC combine final (delayed MoE add, opt item 7).
-
-    Fuses the eager ``torch._foreach_add([shared], [fused])`` tail into the
-    combine kernel while reproducing its BF16 rounding boundary.
-    """
-    hc_count = int(hc_count)
-    if (
-        shared.device != residual.device
-        or fused.device != residual.device
-        or (injection is not None and injection.device != residual.device)
-    ):
-        raise ValueError("HC combine inputs must be on the same NPU device")
-    rows, group_dim, block_rows = _validate_pair_addends(residual, shared, fused, hc_count)
-    if block_rows != rows:
-        raise ValueError("delayed MoE add requires one addend row per residual row")
-    output = residual.new_empty(residual.shape)
-    if rows:
-        _hc_combine_final2_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
-            residual,
-            shared,
-            fused,
-            residual if injection is None else injection,
-            output,
-            residual.stride(0),
-            shared.stride(0),
-            fused.stride(0),
-            0 if injection is None else injection.stride(0),
-            output.stride(0),
+            routed_ptr=routed,
+            stride_routed_row=0 if routed is None else routed.stride(0),
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -821,8 +757,9 @@ def _hc_combine_final_fake(
     block_output: torch.Tensor,
     injection: torch.Tensor | None,
     hc_count: int,
+    routed: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    del block_output, injection, hc_count
+    del block_output, injection, hc_count, routed
     return residual.new_empty(residual.shape)
 
 
@@ -835,33 +772,15 @@ direct_register_custom_op(
 )
 
 
-def _hc_combine_final2_fake(
-    residual: torch.Tensor,
-    shared: torch.Tensor,
-    fused: torch.Tensor,
-    injection: torch.Tensor | None,
-    hc_count: int,
-) -> torch.Tensor:
-    del shared, fused, injection, hc_count
-    return residual.new_empty(residual.shape)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_ascend_hc_combine_final2",
-    op_func=_hc_combine_final2,
-    fake_impl=_hc_combine_final2_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-
-
 def _fallback_hc_combine_final(
     residual: torch.Tensor,
     block_output: torch.Tensor,
     injection: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
-    group_dim = residual.shape[-1] // hc_count
+    rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    if block_rows < rows:
+        block_output = F.pad(block_output, (0, 0, 0, rows - block_rows))
     residual_grouped = residual.unflatten(-1, (hc_count, group_dim)).float()
     block = block_output.float().unsqueeze(-2)
     if injection is not None:
@@ -869,47 +788,18 @@ def _fallback_hc_combine_final(
     return (residual_grouped + block).flatten(-2).to(residual.dtype)
 
 
-def _fallback_hc_combine_final2(
-    residual: torch.Tensor,
-    shared: torch.Tensor,
-    fused: torch.Tensor,
-    injection: torch.Tensor | None,
-    hc_count: int,
-) -> torch.Tensor:
-    group_dim = residual.shape[-1] // hc_count
-    residual_grouped = residual.unflatten(-1, (hc_count, group_dim)).float()
-    # Reproduce the ForeachAddList BF16 materialization the fused kernel does.
-    block = (shared.float() + fused.float()).to(shared.dtype).float().unsqueeze(-2)
-    if injection is not None:
-        block = block * injection.float().unsqueeze(-1)
-    return (residual_grouped + block).flatten(-2).to(residual.dtype)
-
-
 def combine_final(
     residual: torch.Tensor,
-    block_output: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    block_output: _BlockOutput,
     injection: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
     """Write back final injection weights without applying another sigmoid."""
-    if isinstance(block_output, tuple):
-        # Delayed MoE add (opt item 7): block_output is the (shared_output,
-        # fused_output) addend pair returned by the MoE runner under
-        # VLLM_ASCEND_HC_DELAYED_MOE_ADD. Fuse the eager ForeachAddList tail
-        # into the combine kernel (bit-identical BF16 rounding boundary).
-        # Addend rows fewer than residual rows (graph padding) fall back to
-        # the eager materialization and the original single-addend kernel.
-        shared, fused = block_output
-        if shared.shape[0] != residual.shape[0]:
-            block_output = torch._foreach_add([shared], [fused])[0]
-        elif residual.device.type != "npu":
-            return _fallback_hc_combine_final2(residual, shared, fused, injection, hc_count)
-        else:
-            return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final2(
-                residual, shared, fused, injection, hc_count
-            )
     if residual.device.type != "npu":
-        return _fallback_hc_combine_final(residual, block_output, injection, hc_count)
+        return _fallback_hc_combine_final(residual, _materialize_block_output(block_output), injection, hc_count)
+    if isinstance(block_output, tuple):
+        shared, routed = block_output
+        return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, shared, injection, hc_count, routed)
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, block_output, injection, hc_count)
 
 
@@ -1002,14 +892,12 @@ def _hc_combine_norm_stream(
 def _hc_combine_norm_kernel(
     residual_ptr,
     block_output_ptr,
-    fused_ptr,
     injection_ptr,
     weight_ptr,
     combined_ptr,
     normalized_ptr,
     stride_residual_row,
     stride_block_row,
-    stride_fused_row,
     stride_injection_row,
     stride_combined_row,
     stride_normalized_row,
@@ -1022,7 +910,8 @@ def _hc_combine_norm_kernel(
     STREAMS_PER_PROGRAM: tl.constexpr,
     WIDE_OFFSETS: tl.constexpr,
     FINAL_INJECTION: tl.constexpr,
-    HAS_PAIR: tl.constexpr,
+    routed_ptr=None,
+    stride_routed_row=0,
 ) -> None:
     program = tl.program_id(0)
     stream_groups = HC_COUNT // STREAMS_PER_PROGRAM
@@ -1033,22 +922,13 @@ def _hc_combine_norm_kernel(
     first_stream = stream_group * STREAMS_PER_PROGRAM
     inner_offsets = tl.arange(0, BLOCK_SIZE)
     mask = inner_offsets < GROUP_DIM
-    shared = tl.load(
+    block_output = tl.load(
         block_output_ptr + row * stride_block_row + inner_offsets,
         mask=mask,
         other=0.0,
     ).to(tl.float32)
-    if HAS_PAIR:
-        # Delayed MoE add: sum the (shared, fused) addend pair and round to
-        # the addend dtype to reproduce the ForeachAddList BF16 boundary.
-        fused = tl.load(
-            fused_ptr + row * stride_fused_row + inner_offsets,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        block_output = (shared + fused).to(block_output_ptr.dtype.element_ty).to(tl.float32)
-    else:
-        block_output = shared
+    if routed_ptr is not None:
+        block_output = _hc_add_routed(block_output, routed_ptr, row * stride_routed_row + inner_offsets, mask)
     for stream_offset in tl.static_range(STREAMS_PER_PROGRAM):
         stream = first_stream + stream_offset
         _hc_combine_norm_stream(
@@ -1097,14 +977,12 @@ def _hc_store_segmented_norm(
 def _hc_combine_final_norm_segmented_kernel(
     residual_ptr,
     block_output_ptr,
-    fused_ptr,
     injection_ptr,
     weight_ptr,
     combined_ptr,
     normalized_ptr,
     stride_residual_row,
     stride_block_row,
-    stride_fused_row,
     stride_injection_row,
     stride_combined_row,
     stride_normalized_row,
@@ -1118,7 +996,8 @@ def _hc_combine_final_norm_segmented_kernel(
     STREAM_BLOCKS: tl.constexpr,
     EPS: tl.constexpr,
     WIDE_OFFSETS: tl.constexpr,
-    HAS_PAIR: tl.constexpr,
+    routed_ptr=None,
+    stride_routed_row=0,
 ) -> None:
     program = tl.program_id(0)
     row = program // STREAM_BLOCKS
@@ -1130,25 +1009,15 @@ def _hc_combine_final_norm_segmented_kernel(
     normalized = normalized_ptr + row * stride_normalized_row
     block_output = block_output_ptr + row * stride_block_row
     inner = tl.arange(0, FULL_BLOCK)
-    shared = tl.load(block_output + inner).to(tl.float32)
-    if HAS_PAIR:
-        fused = tl.load(fused_ptr + row * stride_fused_row + inner).to(tl.float32)
-        # Round the pair sum to the addend dtype to reproduce the ForeachAddList
-        # BF16 materialization boundary the eager path used to provide.
-        updates = (shared + fused).to(block_output_ptr.dtype.element_ty).to(tl.float32)
-    else:
-        updates = shared
+    updates = tl.load(block_output + inner).to(tl.float32)
+    if routed_ptr is not None:
+        updates = _hc_add_routed(updates, routed_ptr, row * stride_routed_row + inner, inner < GROUP_DIM)
     if TAIL_BLOCK:
         tail_inner = FULL_BLOCK + tl.arange(0, TAIL_BLOCK)
         tail_mask = tail_inner < GROUP_DIM
-        tail_shared = tl.load(block_output + tail_inner, mask=tail_mask, other=0.0).to(tl.float32)
-        if HAS_PAIR:
-            tail_fused = tl.load(
-                fused_ptr + row * stride_fused_row + tail_inner, mask=tail_mask, other=0.0
-            ).to(tl.float32)
-            tail_updates = (tail_shared + tail_fused).to(block_output_ptr.dtype.element_ty).to(tl.float32)
-        else:
-            tail_updates = tail_shared
+        tail_updates = tl.load(block_output + tail_inner, mask=tail_mask, other=0.0).to(tl.float32)
+        if routed_ptr is not None:
+            tail_updates = _hc_add_routed(tail_updates, routed_ptr, row * stride_routed_row + tail_inner, tail_mask)
     if HAS_INJECTION:
         # Load a contiguous row once. Never read into the next row or its padding.
         gate_columns = tl.arange(0, 16)
@@ -1193,7 +1062,7 @@ def _hc_combine_final_norm_segmented_kernel(
 
 def _hc_combine_norm_impl(
     residual: torch.Tensor,
-    block_output: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    block_output: _BlockOutput,
     injection: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
@@ -1202,23 +1071,14 @@ def _hc_combine_norm_impl(
     final_injection: bool,
     streams_per_program: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate HC inputs and choose the row-wise or segmented norm schedule."""
+    routed = None
+    if isinstance(block_output, tuple):
+        block_output, routed = block_output
+        _validate_routed_output(block_output, routed)
+    routed_stride = 0 if routed is None else routed.stride(0)
     hc_count = int(hc_count)
     eps = float(eps)
-    # Delayed MoE add (opt item 7): block_output may be the (shared_output,
-    # fused_output) addend pair returned by the runner under
-    # VLLM_ASCEND_HC_DELAYED_MOE_ADD. The pair sum is rounded to the addend
-    # dtype inside the fused kernels, reproducing the ForeachAddList BF16
-    # materialization boundary, so the result is bitwise-identical to
-    # add-then-combine. Pairs with fewer addend rows than residual rows
-    # (graph padding) fall back to the eager materialization below.
-    pair = None
-    if isinstance(block_output, tuple):
-        shared_t, fused_t = block_output
-        if shared_t.shape[0] != residual.shape[0]:
-            block_output = torch._foreach_add([shared_t], [fused_t])[0]
-        else:
-            pair = (shared_t, fused_t)
-            block_output = shared_t
     if final_injection:
         tensors = (block_output, norm_weight) if injection is None else (block_output, norm_weight, injection)
         if any(t.device != residual.device for t in tensors):
@@ -1228,17 +1088,6 @@ def _hc_combine_norm_impl(
             raise ValueError("HC combine norm requires one block-output row per residual row")
     else:
         rows, group_dim = _validate_combine_inputs(residual, block_output, injection, hc_count)
-    if pair is not None:
-        shared_t, fused_t = pair
-        if fused_t.shape != shared_t.shape or fused_t.dtype != shared_t.dtype or fused_t.stride(1) != 1:
-            raise ValueError("delayed MoE addends must share shape, dtype, and unit inner strides")
-        fused_ptr = fused_t
-        stride_fused_row = fused_t.stride(0)
-        has_pair = True
-    else:
-        fused_ptr = residual
-        stride_fused_row = 0
-        has_pair = False
     if not norm_weight.is_contiguous():
         raise ValueError("HC norm weight must be contiguous")
     residual_dim = int(residual.shape[1])
@@ -1253,7 +1102,7 @@ def _hc_combine_norm_impl(
         group_dim,
         hc_count,
         residual.stride(0),
-        block_output.stride(0),
+        max(block_output.stride(0), routed_stride),
         0 if injection is None else injection.stride(0),
         combined.stride(0),
         normalized.stride(0),
@@ -1266,17 +1115,17 @@ def _hc_combine_norm_impl(
         _hc_combine_final_norm_segmented_kernel[(rows * stream_blocks,)](
             residual,
             block_output,
-            fused_ptr,
             residual if injection is None else injection,
             norm_weight,
             combined,
             normalized,
             residual.stride(0),
             block_output.stride(0),
-            stride_fused_row,
             0 if injection is None else injection.stride(0),
             combined.stride(0),
             normalized.stride(0),
+            routed_ptr=routed,
+            stride_routed_row=routed_stride,
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -1287,7 +1136,6 @@ def _hc_combine_norm_impl(
             STREAM_BLOCKS=stream_blocks,
             WIDE_OFFSETS=wide_offsets,
             EPS=eps,
-            HAS_PAIR=has_pair,
             enable_fp_fusion=False,
         )
     elif rows and group_dim:
@@ -1296,17 +1144,17 @@ def _hc_combine_norm_impl(
         _hc_combine_norm_kernel[(rows * (hc_count // streams),)](
             residual,
             block_output,
-            fused_ptr,
             residual if injection is None else injection,
             norm_weight,
             combined,
             normalized,
             residual.stride(0),
             block_output.stride(0),
-            stride_fused_row,
             0 if injection is None else injection.stride(0),
             combined.stride(0),
             normalized.stride(0),
+            routed_ptr=routed,
+            stride_routed_row=routed_stride,
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
@@ -1316,7 +1164,6 @@ def _hc_combine_norm_impl(
             FINAL_INJECTION=final_injection,
             STREAMS_PER_PROGRAM=streams,
             WIDE_OFFSETS=wide_offsets,
-            HAS_PAIR=has_pair,
             **launch_options,
         )
     return combined, normalized
@@ -1337,7 +1184,7 @@ def _hc_combine_norm(
 
 def _hc_combine_final_norm(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: _BlockOutput,
     injection: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
@@ -1349,7 +1196,7 @@ def _hc_combine_final_norm(
 
 def _hc_combine_final_norm_segmented(
     residual: torch.Tensor,
-    block_output: torch.Tensor,
+    block_output: _BlockOutput,
     injection: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
@@ -1521,15 +1368,11 @@ def hc_gate_mix(
 
 def hc_combine(
     residual: torch.Tensor,
-    block_output: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    block_output: _BlockOutput,
     injection_logits: torch.Tensor | None,
     hc_count: int,
 ) -> torch.Tensor:
-    if isinstance(block_output, tuple):
-        # Delayed MoE add: materialize the ForeachAddList boundary and reuse
-        # the single-addend op (bit-identical). The fused dual-addend fast
-        # path for this baseline is combine_final / hc_combine_final2.
-        block_output = torch._foreach_add([block_output[0]], [block_output[1]])[0]
+    block_output = _materialize_block_output(block_output)
     if residual.device.type != "npu":
         return _fallback_hc_combine(residual, block_output, injection_logits, hc_count)
     return torch.ops.vllm.qwen4_exp_ascend_hc_combine(residual, block_output, injection_logits, hc_count)
@@ -1537,16 +1380,13 @@ def hc_combine(
 
 def hc_combine_norm(
     residual: torch.Tensor,
-    block_output: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    block_output: _BlockOutput,
     injection_logits: torch.Tensor | None,
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if isinstance(block_output, tuple):
-        # Delayed MoE add: materialize the ForeachAddList boundary and reuse
-        # the single-addend op (bit-identical); see hc_combine.
-        block_output = torch._foreach_add([block_output[0]], [block_output[1]])[0]
+    block_output = _materialize_block_output(block_output)
     if residual.device.type != "npu":
         combined = _fallback_hc_combine(residual, block_output, injection_logits, hc_count)
         normalized = _fallback_grouped_gemma_rmsnorm(combined, norm_weight, eps, hc_count)

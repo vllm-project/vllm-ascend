@@ -18,6 +18,22 @@
 - `_hc_combine_final_rowpair`: Selected on the supported A2/A3/A5 path for full block-output rows with at least 16 rows, at most 8 channels and group width at most 4096. These named limits bound the tuning regime, not the valid interface. The kernel handles odd final rows and independent row strides; neither even row counts nor fully contiguous tensors are required. Small-row calibration favors the stream-tiled path, while unrolling 9 channels is slower in the measured A3 case. Widths outside the bounded regime retain the general path. Device evidence applies only to the explicitly tested hardware/revision.
 - `_hc_combine_final_norm` / `_hc_combine_final_norm_segmented`: Fuses final-weight residual combine with grouped Gemma RMSNorm (`rows >= 80` selects the 2-segment reduction variant) for ACLGraph-captured `AscendTextGatedResidual.combine_and_mix` (`rows <= 256`), paired with `_hc_down_silu_inject` for merged down/injection activation.
 
+### Deferred MoE addition
+
+With `ascend_fusion_config.fuse_moe_hc_add` enabled, `combine_final` also accepts
+a `(shared, routed)` pair. Both tensors must have the same shape, dtype and
+device, with unit inner strides. The registered op takes the routed tensor
+as an optional last argument. Both schedules add the two values in FP32 and
+round the sum to the expert dtype before applying the gate. The general
+schedule masks both loads for missing rows. The CPU fallback pads the sum
+with zeros. Neither input is mutated.
+
+Passing a routed pointer instead of `None` creates a separate Triton
+specialization. Its row stride is independent of the shared stride.
+`test_hc_combine_rowpair_cpu.py` exercises masked and row-pair address
+calculations. `test_qwen4_exp_hc_fused.py` compares the NPU path against
+a materialized sum and checks graph replay with updated addends.
+
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |

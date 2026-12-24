@@ -15,23 +15,22 @@
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
 from collections.abc import Callable, Iterable
+from functools import partial
 from itertools import islice
 from typing import TYPE_CHECKING
-
-import os
 
 import torch
 from typing_extensions import Self
 from vllm.config import VllmConfig
-from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group, tensor_model_parallel_all_gather
+from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
-from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -44,6 +43,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -119,83 +119,40 @@ upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
 upstream_model.GatedResidual = AscendTextGatedResidual
 
 
-def _hc_delayed_moe_add_enabled() -> bool:
-    """Gate for the delayed MoE add (opt item 7).
-
-    When enabled, the MoE runner may return the (shared_output, fused_output)
-    addend pair instead of materializing ``torch._foreach_add``; the next
-    layer's HC combine kernel (``hc_combine_final2``) fuses the residual add.
-    """
-    return os.environ.get("VLLM_ASCEND_HC_DELAYED_MOE_ADD", "0") in ("1", "true", "True")
-
-
-def _delayed_pair_moe_forward(
-    self,
+def _moe_forward_for_hc(
+    mlp,
+    upstream_forward: Callable,
     hidden_states: torch.Tensor,
     already_sequence_parallel: bool = False,
-):
-    """Qwen3NextSparseMoeBlock.forward with delayed-addend support.
-
-    Replicates the upstream forward step by step. When the Ascend MoE runner
-    returns the delayed (shared_output, fused_output) addend pair (via the
-    baseline's native ``can_defer_add`` under ``VLLM_ASCEND_HC_DELAYED_MOE_ADD``),
-    the pair is passed through unchanged so the next layer's HC combine kernel
-    fuses the residual add; the runner has already validated all
-    reduction/transform preconditions. Batches that need a materialized
-    tensor (replicated shared expert or sequence-parallel all-gather) fall
-    back to the original combine.
-    """
-    orig_shape = hidden_states.shape
-    num_tokens, hidden_dim = hidden_states.shape
-    hidden_states = hidden_states.view(-1, hidden_dim)
-
-    if self.is_sequence_parallel and not already_sequence_parallel:
-        hidden_states = sequence_parallel_chunk(hidden_states)
-
-    replicated_shared_output = (
-        self.shared_expert(hidden_states)
-        if self.replicate_shared_expert and self.shared_expert is not None
-        else None
-    )
-    if _hc_delayed_moe_add_enabled():
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=hidden_states, can_defer_add=True
-        )
-    else:
-        final_hidden_states = self.experts(
-            hidden_states=hidden_states, router_logits=hidden_states
-        )
-    if isinstance(final_hidden_states, tuple):
-        shared_output, fused_output = final_hidden_states
-        if replicated_shared_output is not None or (
-            self.is_sequence_parallel and not already_sequence_parallel
-        ):
-            # Materialize the original ForeachAddList result so the shared
-            # add / all-gather below keep their exact reference semantics.
-            final_hidden_states = torch._foreach_add([shared_output], [fused_output])[0]
-            if replicated_shared_output is not None:
-                final_hidden_states += replicated_shared_output
-        else:
-            # Delayed pair: the HC combine kernel performs the residual add.
-            # The pair rows are 2-D [tokens, hidden], i.e. exactly the tensor
-            # the upstream .view(orig_shape) would have produced.
-            return shared_output, fused_output
-    elif replicated_shared_output is not None:
-        final_hidden_states += replicated_shared_output
-
-    if self.is_sequence_parallel and not already_sequence_parallel:
-        final_hidden_states = tensor_model_parallel_all_gather(
-            final_hidden_states, 0
-        )
-        final_hidden_states = final_hidden_states[:num_tokens]
-
-    return final_hidden_states.view(orig_shape)
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    # Only a local 2-D output can be consumed directly by HC. Leave chunking,
+    # all-gather and any other input ranks to the original block.
+    if hidden_states.ndim != 2 or (mlp.is_sequence_parallel and not already_sequence_parallel):
+        return upstream_forward(hidden_states, already_sequence_parallel=already_sequence_parallel)
+    inputs = hidden_states.view(-1, hidden_states.shape[-1])
+    output = mlp.experts(hidden_states=inputs, router_logits=inputs, can_defer_add=True)
+    # The runner may still need a final reduction or output transform.
+    return output if isinstance(output, tuple) else output.view(hidden_states.shape)
 
 
-# Only the Qwen4Exp MoE block takes the delayed pair; the base
-# Qwen3NextSparseMoeBlock stays untouched for other models. The gate is
-# checked per call, so the default (off) matches upstream behavior exactly.
-upstream_model.Qwen4ExpSparseMoeBlock.forward = _delayed_pair_moe_forward
+def configure_moe_hc_fusion(layers) -> None:
+    """Opt in local decoder instances without changing the upstream MoE class."""
+    try:
+        config = get_ascend_config()
+    except RuntimeError:
+        # Standalone model construction without Ascend plugin initialization.
+        return
+    if not config.ascend_fusion_config.fuse_moe_hc_add:
+        return
+    for layer in layers:
+        # With HC-only SP the decoder must shard or reduce-scatter a tensor
+        # immediately after the MLP, before the next HC consumer can run.
+        if layer.use_hc_sequence_parallel and not layer.use_sequence_parallel:
+            continue
+        mlp = layer.mlp
+        if mlp.replicate_shared_expert or not isinstance(mlp.experts, AscendMoERunner):
+            continue
+        mlp.forward = partial(_moe_forward_for_hc, mlp, mlp.forward)
 
 
 def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLELayer:
@@ -256,6 +213,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
+        configure_moe_hc_fusion(model_layers)
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
         # instead of slicing/copying it again in every CausalConv1d call.
