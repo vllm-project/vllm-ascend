@@ -68,7 +68,6 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
     mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
-        --ulimit memlock=-1 \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         --network host --shm-size=100g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
@@ -92,7 +91,6 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
     mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
-        --ulimit memlock=-1 \
         -e ASCEND_VISIBLE_DEVICES=0-15 \
         --network host --shm-size=100g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
@@ -116,7 +114,6 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
     mkdir -p "$WORK_DIR"
 
     docker run -it --name "$CONTAINER_NAME" \
-        --ulimit memlock=-1 \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         --network host --ipc host --shm-size=100g \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
@@ -2513,7 +2510,7 @@ On A3, compare counters before and after replay. A rise in `vllm:external_prefix
 
 ### 5.5 1M-Token Context Deployment {: #55-1m-token-context-deployment }
 
-Create all Prefill and Decode containers with `--ulimit memlock=-1` as shown in section 4.1, since CPU weight offloading requires pinned host memory.
+For this 1M deployment, add `--ulimit memlock=-1` to the `docker run` commands in section 4.1 when creating the Prefill and Decode containers. CPU weight offloading on Decode requires pinned host memory and can fail with `aclrtMallocHostWithCfg 207001` if the memlock limit is too low.
 
 On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 1M-token context includes **1,047,552 input tokens** (including the chat template) and **1,024 tokens reserved for output**. Both deployments use text-only 1P1D with one Prefill host and two hosts for a single distributed Decode service. Disable local prefix caching on all three hosts.
 
