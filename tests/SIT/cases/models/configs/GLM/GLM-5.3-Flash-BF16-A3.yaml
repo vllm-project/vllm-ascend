@@ -1,0 +1,66 @@
+# A3-560T single-node performance coverage for the GLM-5.3-Flash BF16
+# checkpoint. The A3 single-node deployment uses all 16 NPUs.
+test_cases:
+  - name: GLM-5.3-Flash-BF16-A3
+    model: vllm-ascend/GLM-5.3-Flash-BF16
+    envs:
+      ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+      SERVER_PORT: DEFAULT_PORT
+      VLLM_USE_MODELSCOPE: "true"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+      HCCL_OP_EXPANSION_MODE: AIV
+      HCCL_BUFFSIZE: "1024"
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      OMP_PROC_BIND: "false"
+      OMP_NUM_THREADS: "1"
+      PYTHONUNBUFFERED: "1"
+    server_cmd:
+      - --host
+      - 0.0.0.0
+      - --port
+      - $SERVER_PORT
+      - --trust-remote-code
+      - --dtype
+      - bfloat16
+      - --tensor-parallel-size
+      - "16"
+      - --data-parallel-size
+      - "1"
+      - --enable-expert-parallel
+      - --max-model-len
+      - "131072"
+      - --max-num-seqs
+      - "32"
+      - --max-num-batched-tokens
+      - "8192"
+      - --gpu-memory-utilization
+      - "0.90"
+      - --api-server-count
+      - "1"
+      - --enable-chunked-prefill
+      - --no-enable-prefix-caching
+      - --limit-mm-per-prompt
+      - '{"image":0,"video":0}'
+      - --compilation-config
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32]}'
+      - --speculative-config
+      - '{"method":"deepseek_mtp","num_speculative_tokens":3}'
+      - --seed
+      - "42"
+    benchmarks:
+      perf_gsm8k_2k:
+        case_type: performance
+        dataset_path: vllm-ascend/gsm8k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 32
+        max_out_len: 2048
+        batch_size: 8
+        request_rate: 0
+        temperature: 0
+        seed: 42
+        ignore_eos: true
+        # Calibrate on A3-560T CI before merge, then set threshold to 0.95.
+        baseline: null
+        threshold: null
