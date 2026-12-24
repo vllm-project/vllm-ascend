@@ -1058,6 +1058,17 @@ class NPUModelRunner(GPUModelRunner):
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+        if self.ascend_config.tree_spec_decode.enabled and batch_state is not None:
+            # Never replay the tree graph for a same-sized prompt or a
+            # truncated proposal. Keep upstream's dummy/idle DP dispatch.
+            drafts = batch_state.num_draft_tokens_np
+            if (
+                batch_state.has_prefill
+                or drafts is None
+                or not np.all(drafts == self.decode_query_len - 1)
+                or not np.all(batch_state.num_scheduled_tokens == self.decode_query_len)
+            ):
+                uniform_token_count = None
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 

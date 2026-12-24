@@ -21,6 +21,8 @@ def commit_ring_rows(
     ROWS: tl.constexpr,
     WIDTH: tl.constexpr,
     MAX_Q: tl.constexpr,
+    LinearLengths=None,
+    TREE_ONLY: tl.constexpr = False,
 ):
     req = tl.program_id(0)
     back = tl.program_id(1)
@@ -30,6 +32,11 @@ def commit_ring_rows(
     root = tl.load(Qsl + req)
     length = tl.load(Qsl + req + 1) - root
     tree = tl.load(Counts + req) > 0
+    if TREE_ONLY:
+        if tl.load(Counts + req) <= 0:
+            return
+    if LinearLengths is not None:
+        length = tl.load(LinearLengths + req)
     winner = tl.load(Winners + req)
     if tree:
         if tl.load(Active + req) == 0:

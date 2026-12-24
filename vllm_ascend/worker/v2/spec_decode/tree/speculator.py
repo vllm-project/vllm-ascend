@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eager MRV2 tree proposals, using the upstream drafter's context and query passes."""
+"""MRV2 tree proposals, using the upstream drafter's context and query passes."""
 
 from vllm.config import CUDAGraphMode
 
@@ -21,11 +21,11 @@ class _TreeDraft:
     markov = False
 
     def __init__(self, vllm_config, device):
-        super().__init__(vllm_config, device)
         cfg = TreeSpecDecodeConfig.parse(vllm_config.additional_config["tree_spec_decode"])
         cfg.validate_backend(vllm_config.speculative_config)
-        if not vllm_config.model_config.enforce_eager:
-            raise ValueError("Tree verification requires --enforce-eager until FULL graph support lands")
+        # DFlash allocates aux staging in its constructor, before tree_shape exists.
+        self._target_width = cfg.budget + 1
+        super().__init__(vllm_config, device)
         self.tree_shape = TreeShape(self.num_speculative_steps, cfg.budget, cfg.topk)
         scorer = MarkovScorer(None) if self.markov else IndependentScorer()
         self.tree_builder = TreeBuilder(
@@ -35,9 +35,19 @@ class _TreeDraft:
         self.draft_tokens = self.proposals.tokens
         self.metrics = TreeMetrics(device)
 
+    def _num_graph_context_tokens(self, num_reqs):
+        return min(num_reqs * self._target_width, self.max_num_tokens)
+
+    def capture(self):
+        if self.query_cudagraph_manager.needs_capture():
+            self.tree_builder.prepare_for_capture(
+                self.max_num_reqs, self.vllm_config.model_config.get_vocab_size(), self.tree_shape.depth, self.device
+            )
+        super().capture()
+
     def bind_runner(self, runner):
         if runner.use_pp or runner.pcp_manager is not None or runner.dcp_size != 1:
-            raise ValueError("Eager tree verification requires PP1 and unsharded contexts")
+            raise ValueError("Tree verification requires PP1 and unsharded contexts")
         self.pool = allocate_layout(runner.req_states.max_num_reqs, self.tree_shape.budget, runner.device)
         runner.req_states.draft_tokens = self.pool.tokens
         runner.draft_tokens_handler = TreeDraftTokensHandler(runner.device, runner.req_states, self)

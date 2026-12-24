@@ -5,6 +5,10 @@
 
 
 def commit_verified(batch, acceptance):
+    target = getattr(batch, "tree_graph", None)
+    if target is not None:
+        target.post.replay(acceptance)
+        return
     plan = batch.tree_plan
     active = acceptance.active & (plan["counts"] > 0)
     winners = plan["query_start_loc"][:-1] + acceptance.endpoint_node
@@ -12,11 +16,8 @@ def commit_verified(batch, acceptance):
         publish(plan, winners, active)
 
 
-def publish_packed(plan, winners, active):
+def build_descriptors(plan):
     import torch
-
-    from vllm_ascend.ops.triton.spec_decode.tree.node_commit import commit_packed_scratch_rows_direct
-    from vllm_ascend.ops.triton.spec_decode.tree.state_commit import commit_ring_rows
 
     # Descriptors use actual component addresses, never backing-storage IDs.
     # Keep the owners alive across all launches on the verification stream.
@@ -25,12 +26,22 @@ def publish_packed(plan, winners, active):
         jobs = descriptors[int(plane.folded)]
         for req, start in enumerate(plan["req_cu"][:-1]):
             jobs.append(plane.descriptor(req, alloc.req_pages_cpu[req], alloc.req_lane_offsets_cpu[req], start))
-    for folded, jobs in enumerate(descriptors):
-        if not jobs:
-            continue
-        host = torch.tensor(jobs, dtype=torch.int64, pin_memory=True)
-        desc = host.to(winners.device, non_blocking=True)
-        commit_packed_scratch_rows_direct[(len(jobs),)](
+    return [
+        (
+            bool(folded),
+            torch.tensor(jobs, dtype=torch.int64, pin_memory=True).to(plan["start"].device, non_blocking=True),
+        )
+        for folded, jobs in enumerate(descriptors)
+        if jobs
+    ]
+
+
+def commit_rows(plan, descriptors, winners, active):
+    from vllm_ascend.ops.triton.spec_decode.tree.node_commit import commit_packed_scratch_rows_direct
+    from vllm_ascend.ops.triton.spec_decode.tree.state_commit import commit_ring_rows
+
+    for folded, desc in descriptors:
+        commit_packed_scratch_rows_direct[(desc.shape[0],)](
             desc,
             plan["ancestors"],
             plan["depths"],
@@ -38,7 +49,7 @@ def publish_packed(plan, winners, active):
             winners,
             active,
             MAX_Q=plan["max_q"],
-            FOLDED=bool(folded),
+            FOLDED=folded,
         )
     for ring, rows, blocks in plan["rings"]:
         commit_ring_rows[(plan["n_req"], ring.shape[1])](
@@ -55,8 +66,14 @@ def publish_packed(plan, winners, active):
             PAGE=ring.stride(0),
             ROWS=ring.shape[1],
             WIDTH=rows.shape[1],
+            LinearLengths=plan.get("linear_lengths"),
+            TREE_ONLY=not plan["mixed"],
             MAX_Q=plan["max_q"],
         )
+
+
+def publish_packed(plan, winners, active):
+    commit_rows(plan, build_descriptors(plan), winners, active)
     plan.pop("bound", None)
     plan["records"].clear()
     plan["rings"].clear()

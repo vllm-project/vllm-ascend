@@ -20,6 +20,28 @@ from vllm_ascend.worker.v2.spec_decode.tree.commit import publish_packed
 from vllm_ascend.worker.v2.spec_decode.tree.kv_binding import CachePlane
 
 
+def prepare_static_slots(plan, metadata, layers):
+    """Materialize the immutable SWA/C1 lane addresses before graph capture."""
+    slots = plan["static_slots"]
+    for name, meta in metadata.items():
+        layer = layers.get(name)
+        base = getattr(layer, "tree_scratch_base", None)
+        if base is None or getattr(meta, "cache_kind", None) not in ("swa", "long_kv", "index_k"):
+            continue
+        if meta.cache_kind != "swa" and meta.compress_ratio != 1:
+            continue
+        rows = meta.storage_block_size
+        key = (rows, base, 1)
+        if key in slots:
+            continue
+        cache = layer.kv_cache
+        if not isinstance(cache, torch.Tensor):
+            cache = cache[0]
+        alloc = allocate_a5_scratch_plane(plan, cache, rows, base)
+        # These are private scratch addresses, never committed pages.
+        slots[key] = build_a5_scratch_write_slots(dict(plan, req_valid=plan["tree_rows"]), alloc, 1)
+
+
 def bind_tree_caches(impl, swa, long_kv, index):
     """Redirect target writes before either the QKV or compressor stream starts."""
     plan = swa.tree_plan
@@ -49,10 +71,17 @@ def bind_tree_caches(impl, swa, long_kv, index):
         key = (rows, base, ratio)
         slots = plan.setdefault("slots", {})
         if key not in slots:
-            slots[key] = build_a5_scratch_write_slots(plan, alloc, ratio)
+            static = plan.get("static_slots", {}).get(key)
+            if static is None:
+                slots[key] = build_a5_scratch_write_slots(plan, alloc, ratio)
+            else:
+                valid = plan["req_valid"]
+                slots[key] = torch.where(valid, static[0], -1), torch.where(valid[:, None], static[1], -1)
         flat, coords = slots[key]
         if plan["mixed"]:
-            mask = plan["tree_rows"]
+            # Exclude both tree queries and prompt-tail placeholders
+            # from the upstream linear write plane.
+            mask = plan["tree_rows"] | ~plan["token_valid"]
             flat = torch.where(mask, flat, meta.flat_slot_mapping[: plan["n"]])
             coords = torch.where(mask[:, None], coords, meta.slot_mapping[: plan["n"]])
         view = replace(meta, flat_slot_mapping=flat, slot_mapping=coords, tree_scratch=alloc)
@@ -123,7 +152,7 @@ def prepare_tree_attention(metadata, q, compressed_lengths, window_size):
         )
         if plan["mixed"]:
             linear, linear_lengths = _resolve_window_indices(q, metadata, window_size)
-            mask = plan["tree_rows"]
+            mask = plan["tree_rows"] | ~plan["token_valid"]
             indices = torch.where(mask[:, None, None], indices, linear.view_as(indices))
             lengths = torch.where(mask[:, None], lengths, linear_lengths.view_as(lengths))
         windows[key] = indices, lengths

@@ -7,6 +7,11 @@ import torch
 from vllm_ascend.ops.triton.spec_decode.tree.fused_compact_query import CompactQueryWorkspace, fused_compact_tree_query_
 
 
+def unique_context(hidden, aux):
+    # Aux layers can expose aliases of the last hidden state.
+    return list({x.data_ptr(): x for x in (hidden, *(aux or ())) if x is not None}.values())
+
+
 def compact_context(batch, hidden, aux):
     acceptance = getattr(batch, "tree_acceptance", None)
     if acceptance is None:
@@ -14,8 +19,10 @@ def compact_context(batch, hidden, aux):
     path = acceptance.path_node_ids
     active = acceptance.active & (batch.tree_layout.num_nodes > 0)
     starts = batch.query_start_loc[: batch.num_reqs + 1]
-    # Aux layers can expose aliases of the last hidden state.
-    values = list({x.data_ptr(): x for x in (hidden, *(aux or ())) if x is not None}.values())
+    values = unique_context(hidden, aux)
+    target = getattr(batch, "tree_graph", None)
+    if target is not None and target.query.replay(values, batch.positions):
+        return
     workspace = CompactQueryWorkspace.allocate(path.shape[0], path.shape[1] + 1, path.device)
     if fused_compact_tree_query_(
         tensors=values,

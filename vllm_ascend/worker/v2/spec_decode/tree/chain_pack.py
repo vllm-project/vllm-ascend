@@ -23,12 +23,18 @@ def stage_tree_batch(batch, pool, shape):
     # cu_num_logits includes exactly one bonus per request, including
     # prefill chunks. Never use stale trees on newly reused request slots.
     counts = (batch.cu_num_logits[1 : r + 1] - batch.cu_num_logits[:r] - 1).clamp_min(0)
+    linear_lengths = None
+    if geometry.mixed:
+        linear_lengths = torch.tensor(geometry.linear_lengths, device=qsl.device, dtype=torch.int32)
+        counts = torch.where(linear_lengths > 0, 0, counts)
     tree.num_nodes = torch.minimum(tree.num_nodes, counts).int().contiguous()
     ancestors, _, depths, _, parent = build_ancestors(
         tree.parents, tree.depths, tree.num_nodes, owners, qsl, shape.depth
     )
     scheduled = counts[owners] > 0
-    token_valid = (~scheduled) | (local <= tree.num_nodes[owners])
+    token_valid = local <= tree.num_nodes[owners]
+    if linear_lengths is not None:
+        token_valid = torch.where(scheduled, token_valid, local < linear_lengths[owners])
     original = batch.positions[:n]
     prefix = original[qsl[:-1].long()]
     start = prefix[owners]
@@ -43,6 +49,7 @@ def stage_tree_batch(batch, pool, shape):
         max_q=shape.depth + 1,
         req_cu=geometry.starts,
         mixed=geometry.mixed,
+        linear_lengths=linear_lengths,
         req_ids=owners,
         query_start_loc=qsl,
         local=local,

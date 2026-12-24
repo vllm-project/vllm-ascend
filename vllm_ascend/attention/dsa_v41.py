@@ -301,6 +301,8 @@ def _request_counts(common: Any, num_reqs: int):
         and query_start_loc_cpu.ndim == 1
         and query_start_loc_cpu.dtype in (torch.int32, torch.int64)
     ):
+        # Never classify FIA padding or a stale CPU suffix as a real
+        # phase. Prompt chunks and verification requests can interleave.
         num_flags = min(num_reqs, is_prefilling.numel(), query_start_loc_cpu.numel() - 1)
         if num_flags <= 0:
             return 0, 0, 0, 0
@@ -1323,6 +1325,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False, **kwargs):
         self._device_metadata_tasks = ()
+        self._pure_tree_decode = self._uses_a5_packed_cache and kwargs.get("pure_tree_decode", False)
         common = common_attn_metadata
         num_reqs = int(getattr(common, "num_reqs", common.seq_lens.shape[0]))
         num_actual_reqs = min(int(kwargs.pop("num_actual_reqs", num_reqs)), num_reqs)
@@ -1341,7 +1344,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             counts = dict(
                 zip(
                     ("num_decodes", "num_decode_tokens", "num_prefills", "num_prefill_tokens"),
-                    _request_counts(common, num_reqs),
+                    _request_counts(common, num_actual_reqs if kwargs.get("tree_batch", False) else num_reqs),
                 )
             )
             counts_cache["request_counts"] = counts
@@ -1384,6 +1387,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         return req
 
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+        if self._pure_tree_decode:
+            # bind_tree_caches supplies private scratch destinations.
+            return
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
         compressed = req.cache_kind in {"long_kv", "index_k"}
@@ -1594,7 +1600,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 replay_plans = self.common_v41_batch_metadata.setdefault("replay_smla_plans", {})
                 self.common_v41_smla_metadata = replay_plans.setdefault(replay_key, {})
         if (
-            not noncausal
+            not self._pure_tree_decode
+            and not noncausal
             and req.ori_sparse_indices is None
             and self._a5_causal_swa_indices is not None
             and req.positions is not None
@@ -1995,7 +2002,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     def prepare_step_metadata(self, attn_metadata, layer_names, rows, prepared_metadata_ids):
         # Target MRV2 captures this producer and its event in the same graph as
         # the consumer. Other runners keep their existing per-layer ABI.
-        if not self._device_metadata_in_graph or not use_deepselect_indexer(self.vllm_config):
+        if self._pure_tree_decode or not self._device_metadata_in_graph or not use_deepselect_indexer(self.vllm_config):
             return
         if id(attn_metadata) in prepared_metadata_ids:
             return
@@ -2040,6 +2047,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         self._build_qli_metadata(common, req, **kwargs)
 
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
+        if self._pure_tree_decode:
+            return
         text_config = self.vllm_config.model_config.hf_text_config
         index_topk = int(get_config_value(text_config, "index_topk"))
         if self._supports_device_ops and req.cache_kind == "index_k":

@@ -271,6 +271,8 @@ def build_attn_metadata(
     for_cudagraph_capture: bool = False,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
+    pure_tree_decode: bool = False,
+    tree_batch: bool = False,
     req_ids_tensor: torch.Tensor | None = None,
     token_to_req: torch.Tensor | None = None,
     offload_dummy: bool = False,
@@ -517,6 +519,8 @@ def build_attn_metadata(
                 )
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
+                    pure_tree_decode=pure_tree_decode,
+                    tree_batch=tree_batch,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
                     flashmla_swa_groups=flashmla_swa_groups
@@ -568,6 +572,8 @@ def build_attn_metadata(
     if pre_step_metadata_callback is not None:
         pre_step_metadata_callback(attn_metadata)
     if step_metadata_builders:
+        if tree_batch and not 0 <= num_actual_reqs < query_start_loc_cpu.numel():
+            raise ValueError("Missing CPU query boundary for the tree batch")
         rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
         prepared_metadata_ids: set[int] = set()
         for layer_names, builder in step_metadata_builders:
