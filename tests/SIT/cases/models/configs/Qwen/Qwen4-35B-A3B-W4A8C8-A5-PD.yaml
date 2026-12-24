@@ -79,7 +79,7 @@ test_cases:
         - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"32000","engine_id":"2","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1}}}'
         - --speculative-config
         - '{"method":"mtp","num_speculative_tokens":2}'
-      # Decode (TP1, FULL_DECODE_ONLY + npugraph_ex + static_kernel)
+      # Decode (TP1, FULL_DECODE_ONLY + npugraph_ex)
       - - *model
         - --host
         - "0.0.0.0"
@@ -122,7 +122,7 @@ test_cases:
         - --engram-config
         - '{"cpu_offload":true}'
         - --additional-config
-        - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
+        - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
         - --compilation-config
         - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
         - --no-enable-prefix-caching
