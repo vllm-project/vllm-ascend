@@ -58,14 +58,16 @@ def test_ones_buffer_covers_scheduler_and_graph_capacity(monkeypatch, max_num_se
     torch.testing.assert_close(builder._ones[:graph_rows], torch.ones(graph_rows, dtype=torch.int32))
 
 
-def test_build_forces_active_decodes_onto_recoverssm_path(monkeypatch):
+@pytest.mark.parametrize("mega", [False, True])
+def test_build_forces_active_decodes_onto_recoverssm_path(monkeypatch, mega):
     builder = AscendGDNRecoverSSMMetadataBuilder.__new__(AscendGDNRecoverSSMMetadataBuilder)
     builder.use_spec_decode = True
     builder._capturing = False
     builder._ones = torch.ones(3, dtype=torch.int32)
     builder._checkpoint_indices = torch.empty_like(builder._ones)
     builder.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none")
+        additional_config={"enable_mega_gdn_decode": mega},
+        cache_config=SimpleNamespace(enable_prefix_caching=False, mamba_cache_mode="none"),
     )
     builder.kv_cache_spec = SimpleNamespace(block_size=16)
     monkeypatch.setattr(builder, "_get_context", Mock(return_value=object()))
@@ -121,6 +123,11 @@ def test_build_forces_active_decodes_onto_recoverssm_path(monkeypatch):
     assert result.recoverssm_commit is not None
     assert result.recoverssm_commit.request_indices is None
     assert result.pcp_context is common.pcp_context
+    if mega:
+        assert result.mega_decode_page_ids.data_ptr() == builder._checkpoint_indices.data_ptr()
+        assert result.mega_decode_page_ids.tolist() == [10, 20]
+    else:
+        assert result.mega_decode_page_ids is None
 
 
 def test_commit_uses_gdn_context_and_returns_align_postprocess_metadata():
