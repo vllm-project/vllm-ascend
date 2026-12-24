@@ -321,7 +321,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
     ) -> StoreLookupResult | None:
         if self.layerwise_offload:
-            prefetched, self._prefetched_external_hit = self._prefetched_external_hit, None
+            prefetched = self._prefetched_external_hit
+            self._prefetched_external_hit = None
             if prefetched is not None and prefetched[0] is request:
                 return prefetched[1]
             if getattr(request, "skip_reading_external_kv", False):
