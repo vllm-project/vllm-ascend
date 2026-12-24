@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import httpx
 import msgspec
 import pytest
+import torch
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.request import RequestStatus
 from zmq.constants import SocketOption, SocketType
@@ -36,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
 def workers():
@@ -80,6 +82,7 @@ def scheduler():
     obj.metaserver_client = None
     obj._remote_worker_addresses = ()
     obj.group_block_size = [16, 16]
+    obj._retained_window_groups = ()
     obj.kv_cache_groups = [make_group(make_full_spec()) for _ in range(2)]
     obj.num_speculative_tokens = 0
     obj._reqs_pending_recv = {}
@@ -148,6 +151,222 @@ def query(thread, message):
         sock.connect(thread.address)
         sock.send(msgspec.msgpack.encode(message))
         return sock.recv()
+
+
+@pytest.mark.parametrize(
+    "start,uses_offload_scheduler,original,expected",
+    [(None, False, None, None), (0, False, None, 0), (16, False, 8, 8), (16, True, None, None)],
+)
+def test_push_window_preserves_scheduler_choice_and_caps_native_requests(
+    scheduler, start, uses_offload_scheduler, original, expected
+):
+    scheduler.need_truncate = False
+    scheduler.vllm_config.scheduler_config = SimpleNamespace(
+        get_scheduler_cls=lambda: SimpleNamespace(supports_layerwise_offload_prefix=uses_offload_scheduler),
+    )
+    request = SimpleNamespace(
+        kv_transfer_params={"do_remote_decode": True, "retained_window_start": start},
+        num_prompt_tokens=32,
+        prefix_cache_hit_limit=original,
+    )
+    scheduler.on_new_request(request)
+    assert request.prefix_cache_hit_limit == expected
+
+
+@pytest.fixture
+def window_scheduler(scheduler):
+    def configure(alignment, *, interval=0, lookahead=1, hisparse=True):
+        scheduler.dcp_size = 1
+        scheduler.kv_transfer_config.is_kv_consumer = True
+        scheduler.vllm_config.cache_config = SimpleNamespace(enable_prefix_caching=True)
+        scheduler.vllm_config.attention_config = SimpleNamespace(hisparse_config={} if hisparse else None)
+        scheduler.vllm_config.num_hash_lookahead_tokens = lookahead
+        scheduler.kv_cache_config = SimpleNamespace(
+            cache_hit_alignment_tokens=alignment, prefix_cache_retention_interval=interval
+        )
+        spec = Glm54WindowCacheSpec(
+            kv_lora_rank=8,
+            qk_rope_head_dim=8,
+            block_size=128,
+            num_kv_heads=1,
+            head_size=16,
+            dtype=torch.bfloat16,
+            sliding_window=128,
+            extra_retained_tokens=alignment + max(0, lookahead - 1),
+            dcp_sharded=False,
+        )
+        scheduler.group_block_size = [alignment, 128]
+        policy = SlidingWindowManager.config(sliding_window=128, extra_retained_tokens=spec.extra_retained_tokens)
+        scheduler.kv_cache_groups = [make_group(make_attention_spec(alignment)), make_group(spec, policy)]
+        scheduler._window_alignment, scheduler._retained_window_groups = scheduler._resolve_retained_window_groups()
+        scheduler.metaserver_client = Mock()
+        scheduler.metaserver_client.get_failed_requests.return_value = {}
+        return scheduler
+
+    return configure
+
+
+@pytest.mark.parametrize(
+    "alignment,length,local,expected_limit,pages",
+    [
+        (1792, 131074, 0, 130816, {1021, 1023, 1024}),
+        (1792, 131074, 130816, 130816, {1023, 1024}),
+        (4096, 131072, 0, 126976, {991, 1023}),
+        (4096, 131074, 0, 131072, {1023, 1024}),
+        (4096, 131074, 131072, 131072, {1024}),
+        (1792, 100, 0, 0, {0}),
+    ],
+)
+def test_dispatch_only_reachable_and_live_window_pages(
+    window_scheduler, alignment, length, local, expected_limit, pages
+):
+    scheduler = window_scheduler(alignment)
+    request = SimpleNamespace(
+        request_id="d-12345678",
+        num_prompt_tokens=length,
+        shared_prefix_boundary=0,
+        kv_transfer_params={"do_remote_prefill": True, "num_computed_tokens": local},
+    )
+    end = length - 1
+    first = max(0, (end - alignment - 127) // 128)
+    window = [0] * first + list(range(first + 1, (end + 127) // 128 + 1))
+    blocks = (list(range(1, (end + alignment - 1) // alignment + 1)), window)
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), end - local)
+    message = scheduler.metaserver_client.submit.call_args.args[-1]
+    assert message["retained_window_groups"] == (1,)
+    assert message["retained_window_start"] == expected_limit
+    assert message["prefix_cache_checkpoint_tokens"] == expected_limit
+    assert message["remote_block_ids"][0] == tuple(blocks[0])
+    remote = message["remote_block_ids"][1]
+    assert {i for i, block in enumerate(remote) if block and i * 128 >= local} == pages
+    # Filtering the wire table must not mutate either D's allocation or its receive metadata.
+    recv = scheduler.build_connector_meta(SimpleNamespace()).push_requests[request.request_id]
+    assert not request.kv_transfer_params["do_remote_prefill"]
+    assert request.kv_transfer_params["retained_window_start"] == expected_limit
+    assert "prefix_cache_checkpoint_tokens" not in request.kv_transfer_params
+    assert recv.retained_window_start == expected_limit
+    assert list(recv.local_block_ids[1]) == window
+    assert all(window[first:])
+
+
+@pytest.mark.parametrize("interval,junction", [(None, 0), (1792, 0), (0, 129024)])
+def test_push_preserves_earlier_reachable_window(window_scheduler, interval, junction):
+    scheduler = window_scheduler(1792, interval=interval)
+    request = SimpleNamespace(num_prompt_tokens=130818, shared_prefix_boundary=junction)
+    ids = [0] * 1007 + list(range(1, 17))
+    limit, checkpoint = scheduler._plan_window_transfer(request, ([], ids), 0, 130817)
+    assert (limit, checkpoint) == (129024, 130816)
+    assert {i for i, block in enumerate(ids) if block} == {1007, 1021, 1022}
+
+
+@pytest.mark.parametrize("missing", [1021, 1023, 1024])
+def test_push_rejects_unbacked_required_destination(window_scheduler, missing, metaserver, monkeypatch):
+    scheduler = window_scheduler(1792)
+    scheduler.metaserver_client = metaserver(Mock())
+    submit = Mock()
+    monkeypatch.setattr(scheduler.metaserver_client, "submit", submit)
+    request = SimpleNamespace(
+        request_id="d-12345678",
+        num_prompt_tokens=131074,
+        shared_prefix_boundary=0,
+        kv_transfer_params={"do_remote_prefill": True, "num_computed_tokens": 0},
+    )
+    ids = [0] * 1009 + list(range(1, 17))
+    ids[missing] = 0
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: ([], ids)), 131073)
+    # Retrying the allocation callback must not queue a second failed receive.
+    assert not request.kv_transfer_params["do_remote_prefill"]
+    scheduler.update_state_after_alloc(request, Mock(), 131073)
+    submit.assert_not_called()
+    meta = scheduler.build_connector_meta(SimpleNamespace())
+    assert meta.push_failed_requests == {request.request_id: True}
+    assert request.request_id in meta.push_requests
+    assert not scheduler.build_connector_meta(SimpleNamespace()).push_failed_requests
+
+
+def test_dispatch_failure_preserves_uncertain_delivery(metaserver):
+    client = metaserver(Mock())
+    try:
+        client.record_dispatch_failure("d", httpx.ReadTimeout("timeout"), not_dispatched=False)
+        client.record_dispatch_failure("d", ValueError("missing Window"), not_dispatched=True)
+        assert client.get_failed_requests() == {"d": False}
+        assert not client.get_failed_requests()
+    finally:
+        client.shutdown()
+
+
+def test_push_without_hisparse_keeps_all_window_pages(window_scheduler):
+    # The same coarse layout would trigger Window filtering with HiSparse enabled.
+    scheduler = window_scheduler(1792, hisparse=False)
+    assert scheduler._retained_window_groups == ()
+    request = SimpleNamespace(
+        request_id="d-12345678",
+        num_prompt_tokens=1794,
+        kv_transfer_params={"do_remote_prefill": True, "num_computed_tokens": 0},
+    )
+    blocks = ([1, 2], list(range(3, 18)))
+    scheduler.update_state_after_alloc(request, SimpleNamespace(get_block_ids=lambda: blocks), 1793)
+    message = scheduler.metaserver_client.submit.call_args.args[-1]
+    assert message["remote_block_ids"] == tuple(map(tuple, blocks))
+    assert "retained_window_start" not in message
+    assert "prefix_cache_checkpoint_tokens" not in message
+
+
+def test_push_preserves_both_boundaries_with_longer_hash_lookahead(window_scheduler):
+    scheduler = window_scheduler(1792, lookahead=3)
+    # Resending this prompt can reuse 129024 tokens. An extension can reuse 130816.
+    request = SimpleNamespace(num_prompt_tokens=130818, shared_prefix_boundary=0)
+    ids = [0] * 1007 + list(range(1, 17))
+    assert scheduler._plan_window_transfer(request, ([], ids), 0, 130817) == (129024, 129024)
+    assert {i for i, block in enumerate(ids) if block} == {1007, 1021, 1022}
+
+
+def test_push_falls_back_without_native_window_manager(window_scheduler):
+    scheduler = window_scheduler(1792)
+    scheduler.kv_cache_groups[1] = SimpleNamespace()
+    assert not scheduler._can_filter_window_pages
+
+
+def test_push_falls_back_for_different_lookup_alignment(window_scheduler):
+    scheduler = window_scheduler(1792)
+    scheduler.kv_cache_config.cache_hit_alignment_tokens = 128
+    request = SimpleNamespace(num_prompt_tokens=131074, shared_prefix_boundary=0)
+    ids = [0] * 1009 + list(range(1, 17))
+    assert scheduler._plan_window_transfer(request, ([], ids), 0, 131073) == (129152, 130816)
+    assert all(ids[1009:])
+
+
+@pytest.mark.parametrize("local,expected", [(0, 8), (12, 12)])
+def test_window_import_reports_first_new_backed_page(scheduler, local, expected):
+    scheduler._retained_window_groups = ((1, 4),)
+    assert scheduler._retained_window_transfer_start(([1, 2], [0, 0, 12, 13, 14, 15]), local, end=21) == expected
+
+
+@pytest.mark.parametrize(
+    "is_consumer,coarse_size,extra_retained,expected",
+    [
+        (True, 1792, 1796, (1792, ((1, 128),))),
+        (True, 1792, 0, (0, ())),
+        (False, 1792, 1796, (0, ())),
+        (True, 128, 1796, (0, ())),
+    ],
+)
+def test_resolve_retained_window_groups_uses_generic_spec_retention(
+    scheduler, is_consumer, coarse_size, extra_retained, expected
+):
+    scheduler.kv_transfer_config = SimpleNamespace(is_kv_consumer=is_consumer)
+    scheduler.vllm_config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
+    scheduler.vllm_config.cache_config = SimpleNamespace(enable_prefix_caching=True)
+    scheduler.dcp_size = 1
+    scheduler.group_block_size = [coarse_size, 128]
+    scheduler.kv_cache_groups = [
+        make_group(make_attention_spec(coarse_size)),
+        make_group(
+            make_attention_spec(128),
+            SlidingWindowManager.config(sliding_window=128, extra_retained_tokens=extra_retained),
+        ),
+    ]
+    assert scheduler._resolve_retained_window_groups() == expected
 
 
 def test_d_serves_all_ranks_and_snapshot_is_stable(scheduler):

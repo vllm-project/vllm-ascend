@@ -1533,3 +1533,59 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     scatter_indices = torch.stack((slots // spec.block_size, slots % spec.block_size), dim=-1)
     writer.write_cache(values, scales, slots, scatter_indices)
     torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
+def test_c8_expanded_indexer_subpages_share_the_correct_k_and_scale(monkeypatch, indexer_spec, dtype, scale_dtype):
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerMetadataBuilder, AscendSFAIndexerMetadataBuilder
+
+    manager_size = 256
+    width, kernel_size = 128, 128
+    spec = replace(
+        indexer_spec,
+        block_size=manager_size,
+        head_size=width,
+        dtype=dtype,
+        scale_dim=1,
+        scale_dtype=scale_dtype,
+        cache_sparse_li_c8=True,
+    )
+    row_bytes = width + scale_dtype.itemsize
+    page_bytes = kernel_size * row_bytes
+    stride = 5 * page_bytes
+    raw = torch.full((stride + 3 * page_bytes,), 165, dtype=torch.uint8)
+    cache = raw.view(dtype).as_strided(
+        (2, 1, manager_size, row_bytes), (stride, manager_size * row_bytes, row_bytes, 1)
+    )
+    layer = NS()
+    caches = {"indexer": cache}
+    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
+    key, scale = caches["indexer"]
+    assert (layer.hisparse_manager_block_size, layer.hisparse_block_stride) == (256, 5)
+    assert key.shape == (7, 128, 1, 128)
+    assert scale.shape == (7, 128, 1, 1)
+    metadata = NS(block_table=torch.tensor([[0, 1, 2, 3]]), slot_mapping=torch.tensor([127, 128, 383, 384, -1]))
+    monkeypatch.setattr(AscendSFAIndexerMetadataBuilder, "_build", lambda *args, **kwargs: metadata)
+    builder = AscendHiSparseIndexerMetadataBuilder.__new__(AscendHiSparseIndexerMetadataBuilder)
+    builder._cache_layers = [layer]
+    builder.kernel_block_size = kernel_size
+    builder._physical_metadata_buffers = {}
+    builder._table_capacity = (1, 4)
+    builder._slot_capacity = 5
+    builder.device = torch.device("cpu")
+    mapped = builder._build(None, 0, False, False)
+    assert mapped.block_table.tolist() == [[0, 1, 5, 6]]
+    assert mapped.slot_mapping.tolist() == [127, 128, 767, 768, -1]
+
+    expected = raw.clone()
+    for slot, value in zip(mapped.slot_mapping.tolist()[:-1], range(7, 11), strict=True):
+        page, row = divmod(slot, kernel_size)
+        key.view(torch.uint8)[page, row, 0].fill_(value)
+        scale[page, row, 0].fill_(value)
+        start = page * page_bytes
+        expected[start + row * width : start + (row + 1) * width] = value
+        scale_start = start + kernel_size * width + row * scale_dtype.itemsize
+        expected[scale_start : scale_start + scale_dtype.itemsize] = torch.tensor([value], dtype=scale_dtype).view(
+            torch.uint8
+        )
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)

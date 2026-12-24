@@ -1386,6 +1386,27 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             mask[window] = True
             masks[group] = cast(Sequence[bool], mask)
 
+    def _include_push_checkpoint(
+        self, request: ReqMeta, masks: tuple[Sequence[bool] | None, ...]
+    ) -> tuple[Sequence[bool] | None, ...]:
+        """Publish the backed replay history on both GVA and block-key paths."""
+        checkpoint = getattr(request, "prefix_cache_checkpoint_tokens", 0)
+        if not (
+            request.can_save and self.can_put and type(checkpoint) is int and 0 < checkpoint <= request.target_token_len
+        ):
+            return masks
+        result = list(masks)
+        for group, _, ids, window in self._get_continuation_window_pages(request, checkpoint):
+            mask = masks[group]
+            # A private partial page has no public hash yet. Never promote it
+            # or a reclaimed page just because the target reaches a checkpoint.
+            if mask is None or window.stop > min(len(ids), len(mask)) or not all(ids[window]):
+                continue
+            selected = list(mask)
+            selected[window] = [True] * (window.stop - window.start)
+            result[group] = selected
+        return tuple(result)
+
     def _compute_reachable_store_masks(
         self,
         request: ReqMeta,
@@ -1398,7 +1419,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if getattr(self, "block_key_hybrid", False) and request.can_save and request.save_end_token > 0:
             if self.cache_coordinator is None or request.save_end_token % self.cache_transfer_granularity:
                 raise ValueError("Block-key hybrid saves require a coordinator-aligned full-block boundary")
-            return self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
+            masks = self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
+            return self._include_push_checkpoint(request, masks)
         masks = None
         if (
             self.cache_coordinator is not None
@@ -1417,6 +1439,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if request.can_save and self.can_put
             else []
         )
+        if masks is not None:
+            masks = self._include_push_checkpoint(request, masks)
         if not windows and not any(align_groups):
             return masks
         result: list[Sequence[bool] | None] = list(masks) if masks is not None else [None] * self.num_kv_cache_groups

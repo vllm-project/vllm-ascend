@@ -43,13 +43,20 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         runner_only_attn_layers = runner_only_attn_layers or set()
         excluded_cache_components = set(excluded_cache_components or ())
         groups = list(attn_groups_iter)
+        from vllm_ascend.hisparse.binding import hisparse_indexer_zero_views
+
+        manager_indexers: set[str] = set()
         layer_caches: dict[str, Any] = {}
         for group in groups:
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
                 layer_obj = static_forward_context[layer_name]
-                layer_caches[layer_name] = layer_obj.kv_cache
+                cache = layer_obj.kv_cache
+                if getattr(layer_obj, "hisparse_manager_block_size", 0) > 128:
+                    cache = hisparse_indexer_zero_views(cache, layer_obj)
+                    manager_indexers.add(layer_name)
+                layer_caches[layer_name] = cache
                 excluded_cache_components.update(
                     (layer_name, i) for i in getattr(layer_obj, "static_kv_cache_components", ())
                 )
@@ -81,7 +88,10 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                         layer_names.append(layer_name)
                         component_context[layer_name] = SimpleNamespace(kv_cache=component)
                 if layer_names:
-                    component_groups.append(replace(group, layer_names=layer_names))
+                    zero_group = replace(group, layer_names=layer_names)
+                    if manager_indexers.intersection(layer_names):
+                        zero_group.kernel_block_stride = 0
+                    component_groups.append(zero_group)
 
             if not component_groups:
                 continue

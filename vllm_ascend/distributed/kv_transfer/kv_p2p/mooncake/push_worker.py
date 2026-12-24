@@ -80,6 +80,7 @@ class _ReceiveState:
     expected_ranks: set[WorkerRank] = field(default_factory=set)
     finished_ranks: set[WorkerRank] = field(default_factory=set)
     failed: bool = False
+    retained_window_start: int | None = None
 
 
 class MooncakeDecodeListenerThread(threading.Thread):
@@ -190,6 +191,8 @@ class MooncakeDecodeListenerThread(threading.Thread):
                 raise ValueError("DONE requires a transfer status")
             # Only request fields may vary; the validated source/target is shared.
             completion = dict(message, request_id=entry["request_id"], status=entry["status"])
+            if "retained_window_start" in entry:
+                completion["retained_window_start"] = entry["retained_window_start"]
             if "error" in entry:
                 completion["error"] = entry["error"]
             completions.append(completion)
@@ -446,7 +449,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     or recv_request.request_id in self._reqs_recv_state
                 ):
                     continue
-                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(request_id, time.monotonic())
+                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(
+                    request_id,
+                    time.monotonic(),
+                    retained_window_start=recv_request.retained_window_start,
+                )
                 if recv_request.do_virtual:
                     self._pending_completions.pop(recv_request.request_id, None)
                     self._result_queue.put(("virtual", recv_request.request_id, None))
@@ -510,6 +517,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 entry = dict(request_id=request["request_id"], status="error" if error else "ok")
                 if error:
                     entry["error"] = error
+                if request.get("retained_window_start") is not None:
+                    entry["retained_window_start"] = request["retained_window_start"]
                 entries.append(entry)
             message["producer_sizes"] = [self.pp_size, self.pcp_size, self.tp_size]
             expected_reply: dict[str, Any]
@@ -543,6 +552,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             block_ids=request.remote_block_ids,
             num_computed_tokens=request.remote_num_computed_tokens,
             num_external_tokens=request.remote_num_external_tokens,
+            retained_window_start=request.retained_window_start,
+            retained_window_groups=request.retained_window_groups,
         )
         key = (request.remote_engine_id, path)
         future = self._remote_metadata.get(key)
@@ -762,9 +773,16 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         group = self.kv_cache_config.kv_cache_groups[local_group]
         manager = group.manager_cls
         final = available >= meta.num_prompt_tokens
-        if not final and issubclass(manager, (MambaManager, CircularBufferManager, SlidingWindowManager)):
-            return None
+        is_window = issubclass(manager, SlidingWindowManager)
         remote_group = pp.group_indices[remote_index]
+        stream_window = (
+            is_window
+            and params.get("retained_window_start") is not None
+            and remote_group in params.get("retained_window_groups", ())
+        )
+        final_only = issubclass(manager, (MambaManager, CircularBufferManager)) or (is_window and not stream_window)
+        if final_only and not final:
+            return None
         local_blocks = meta.local_block_ids[local_group]
         remote_blocks = params["block_ids"][remote_group]
         cache_key = None
@@ -785,11 +803,23 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             offsets: npt.NDArray[np.uint64] = np.arange(local_scale, dtype=np.uint64)
             local_ids = np.uint64(local_blocks[0] * local_scale) + offsets
             remote_ids = np.uint64(remote_blocks[0] * remote_scale) + offsets
-        elif issubclass(manager, SlidingWindowManager):
+        elif is_window:
             page_size = self.transfer_metadata.layer_block_sizes[local_index]
             remote_page_size = pp.layer_block_sizes[remote_index]
             local_scale = self.transfer_metadata.block_size_scales[local_index][0]
             remote_scale = pp.block_size_scales[remote_index][0]
+            if stream_window:
+                block_size, remainder = divmod(page_size, local_scale)
+                if remainder or remote_page_size != block_size * remote_scale:
+                    raise ValueError("Push requires equal P/D kernel block sizes")
+                # A checkpoint needs only attended history, not the extra pages retained for Push.
+                history = group.manager_config.params.sliding_window - 1
+                earliest = max(0, params["retained_window_start"] - history)
+                start = max(start, earliest // block_size * block_size)
+                if not final:
+                    end = end // block_size * block_size
+                if end <= start:
+                    return None
             if page_size == remote_page_size and local_scale != remote_scale:
                 raise ValueError("Push requires equal P/D kernel block sizes")
             cache_key = (spec_index, remote_group, local_scale, remote_scale, 1)
@@ -801,7 +831,21 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_end = params["num_computed_tokens"] + params["num_external_tokens"]
             remote_origin = max(0, cdiv(remote_end, remote_page_size) - len(remote_blocks))
             retained_start = max(start, remote_end - group.sliding_window_reach)
-            if page_size == remote_page_size:
+            if stream_window:
+                # The retained tables use absolute page indices, even for an
+                # intermediate chunk. D marks unrequested pages with zero.
+                positions = np.arange(start // block_size, cdiv(end, block_size), dtype=np.uint64)
+                remote_ids = np.asarray(remote_blocks, dtype=np.uint64)[positions // remote_scale]
+                selected = remote_ids != 0
+                positions = positions[selected]
+                remote_ids = remote_ids[selected] * remote_scale + positions % remote_scale
+                if len(positions) and positions[-1] // local_scale >= len(local_blocks):
+                    raise ValueError("Required Push Window source is not resident")
+                local_ids = np.asarray(local_blocks, dtype=np.uint64)[positions // local_scale]
+                if np.any(local_ids == 0):
+                    raise ValueError("Required Push Window source is not resident")
+                local_ids = local_ids * local_scale + positions % local_scale
+            elif page_size == remote_page_size:
                 first = max(local_origin, remote_origin, retained_start // page_size)
                 count = min(len(local_blocks) + local_origin, len(remote_blocks) + remote_origin) - first
                 local_ids = np.asarray(
@@ -1404,6 +1448,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     }
                 source = tuple(payload["producer_rank"])
                 state.failed |= payload["status"] == "error"
+                if state.retained_window_start is not None and (
+                    payload.get("retained_window_start") != state.retained_window_start
+                ):
+                    state.failed = True
                 if source in state.finished_ranks:
                     continue
                 state.finished_ranks.add(source)
