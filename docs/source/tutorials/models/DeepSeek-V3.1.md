@@ -510,7 +510,7 @@ In the standard single-node deployment mode, Prefill (prompt processing) and Dec
 
 This architecture is recommended for production deployments with concurrent multi-user workloads, where stable latency and high throughput are both required.
 
-Take Atlas 800 A3 (64GB × 16) for example, we recommend to deploy 2P1D (4 nodes) rather than 1P1D (2 nodes), because there is no enough NPU memory to serve high concurrency in 1P1D case.
+For high concurrency on Atlas 800 A3 (64 GB × 16), we recommend 2P1D because the two-node 1P1D setup may run out of NPU memory. Here, 2P1D means two prefill instances and one decode instance. Each prefill instance (`p0`, `p1`) runs on its own node. A single decode instance spans two nodes, with data parallel ranks 0–15 on `d0` and 16–31 on `d1`. This brings the total to four nodes.
 
 - `DeepSeek-V3.1-w8a8-mtp-QuaRot 2P1D Layerwise` require 4 Atlas 800 A3 (64GB × 16).
 - `DeepSeek-V3.1-w8a8c8-mtp 2P1D` require 8 Ascend 950DT (96GB × 8).
