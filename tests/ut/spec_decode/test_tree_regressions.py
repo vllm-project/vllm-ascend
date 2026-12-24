@@ -26,6 +26,84 @@ def host_function(path, name, **bindings):
     return bindings[name]
 
 
+@pytest.mark.parametrize("budget", [7, 15, 31])
+def test_tree_sampler_and_grammar_use_verification_width(monkeypatch, budget):
+    configure = host_function(TREE.parents[1] / "model_runner.py", "_configure_tree_sampling")
+    shape = runpy.run_path(str(TREE / "shape.py"))["TreeShape"](7, budget, 8)
+    rejection = Mock()
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler", NS(TreeRejectionSampler=rejection)
+    )
+    runner = NS(
+        ascend_config=NS(tree_spec_decode=NS(enabled=True)),
+        speculator=NS(tree_shape=shape),
+        speculative_config=NS(num_speculative_tokens=7),
+        num_speculative_steps=7,
+        decode_query_len=8,
+        sampler=NS(num_speculative_tokens=8),
+        structured_outputs_worker=NS(mask_stride=8),
+        batch_sharder=object(),
+        device="cpu",
+    )
+    configure(runner)
+    assert runner.decode_query_len == runner.structured_outputs_worker.mask_stride == budget + 1
+    assert runner.sampler.num_speculative_tokens == budget + 1
+    assert runner.batch_sharder is None
+    assert runner.num_speculative_steps == runner.speculative_config.num_speculative_tokens == 7
+    rejection.assert_called_once_with(runner.sampler, runner.speculative_config, "cpu")
+    # Reinitialization without a grammar worker must still restore the target width.
+    del runner.structured_outputs_worker
+    runner.sampler = NS(num_speculative_tokens=8)
+    runner.decode_query_len = 8
+    configure(runner)
+    assert runner.sampler.num_speculative_tokens == runner.decode_query_len == budget + 1
+
+
+def test_linear_sampling_width_unchanged():
+    configure = host_function(TREE.parents[1] / "model_runner.py", "_configure_tree_sampling")
+    runner = NS(
+        ascend_config=NS(tree_spec_decode=NS(enabled=False)),
+        decode_query_len=8,
+        sampler=NS(num_speculative_tokens=8),
+        structured_outputs_worker=NS(mask_stride=8),
+    )
+    configure(runner)
+    assert (
+        runner.decode_query_len
+        == runner.sampler.num_speculative_tokens
+        == runner.structured_outputs_worker.mask_stride
+        == 8
+    )
+
+
+def test_tree_warmup_expands_only_synthetic_verification_rows():
+    execute = host_function(ROOT / "worker/worker.py", "_execute_tree_warmup", SchedulerOutput=NS)
+    worker = NS(model_runner=NS(decode_query_len=16), execute_model=Mock())
+    params = NS(logprobs=5, prompt_logprobs=1)
+    prefill = NS(scheduled_new_reqs=[NS(sampling_params=params)], scheduled_spec_decode_tokens={})
+    execute(worker, prefill)
+    assert params.logprobs is None and params.prompt_logprobs == 1
+    decode = NS(
+        scheduled_new_reqs=[],
+        num_spec_tokens_to_schedule=7,
+        scheduled_spec_decode_tokens={"tree": [0] * 7},
+        num_scheduled_tokens={"tree": 16, "linear": 1},
+    )
+    assert execute(worker, decode) is worker.execute_model.return_value
+    assert decode.num_spec_tokens_to_schedule == 7
+    assert decode.scheduled_spec_decode_tokens == {"tree": [0] * 15}
+    batch = NS(
+        num_reqs=2,
+        num_tokens=17,
+        query_start_loc_np=[0, 16, 17],
+        num_draft_tokens_per_req=[
+            len(decode.scheduled_spec_decode_tokens.get(k, ())) for k in decode.num_scheduled_tokens
+        ],
+    )
+    geometry = runpy.run_path(str(TREE / "mixed_batch.py"))["TreeMixedBatch"].from_batch(batch, 15)
+    assert geometry.linear_lengths == (0, 1)
+
+
 def test_deepselect_bypassed_only_for_tree():
     can_use = host_function(ROOT / "attention/dsa_v41.py", "_can_use_mqa")
     impl = NS(use_deepselect_indexer=True, _mqa_decode_batch=Mock(return_value=True))

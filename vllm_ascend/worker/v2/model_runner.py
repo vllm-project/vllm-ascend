@@ -401,12 +401,7 @@ class NPUModelRunner(GPUModelRunner):
                     # Ascend's verified GEMM input rank and the new 2D logits.
                     classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
 
-        if self.ascend_config.tree_spec_decode.enabled:
-            from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
-
-            self.decode_query_len = self.speculator.tree_shape.target_query_len
-            self.batch_sharder = None  # Path pointers index the original batch.
-            self.rejection_sampler = TreeRejectionSampler(self.sampler, self.speculative_config, self.device)
+        self._configure_tree_sampling()
         expert_offload.initialize(self)
 
         # In cudagraph modes the dumper must be started before graph capture so
@@ -429,6 +424,22 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
+
+    def _configure_tree_sampling(self) -> None:
+        if not self.ascend_config.tree_spec_decode.enabled:
+            return
+        from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+
+        # Core load_model recreates the sampler and grammar worker with the
+        # linear width. Both count target rows including the root, while the
+        # drafter and accepted-path buffers still use num_speculative_steps.
+        self.decode_query_len = self.speculator.tree_shape.target_query_len
+        if getattr(self, "structured_outputs_worker", None) is not None:
+            self.structured_outputs_worker.mask_stride = self.decode_query_len
+        self.batch_sharder = None  # Path pointers index the original batch.
+        if self.sampler is not None:
+            self.sampler.num_speculative_tokens = self.decode_query_len
+            self.rejection_sampler = TreeRejectionSampler(self.sampler, self.speculative_config, self.device)
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
