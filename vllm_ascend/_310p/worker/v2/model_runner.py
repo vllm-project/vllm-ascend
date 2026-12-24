@@ -687,18 +687,17 @@ class NPUModelRunner310V2(NPUModelRunner):
             self._force_eager_pc_batch = self._scheduler_output_needs_pc_eager(scheduler_output)
             self._force_eager_spec_batch = self._scheduler_output_needs_spec_eager(scheduler_output)
         try:
-            execute_kwargs: dict[str, Any] = {
-                "intermediate_tensors": intermediate_tensors,
-                "dummy_run": dummy_run,
-                "skip_attn_for_dummy_run": skip_attn_for_dummy_run,
-                "is_profile": is_profile,
-                "context_len": context_len,
-                "valid_dummy_state_slots": valid_dummy_state_slots,
-                "randomize_inputs": randomize_inputs,
-            }
-            if not vllm_version_is("0.35.0"):
-                execute_kwargs["num_dummy_reqs"] = num_dummy_reqs
-            return super().execute_model(scheduler_output, **execute_kwargs)
+            return super().execute_model(
+                scheduler_output,
+                intermediate_tensors=intermediate_tensors,
+                dummy_run=dummy_run,
+                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                is_profile=is_profile,
+                context_len=context_len,
+                num_dummy_reqs=num_dummy_reqs,
+                valid_dummy_state_slots=valid_dummy_state_slots,
+                randomize_inputs=randomize_inputs,
+            )
         finally:
             self._force_eager_pc_batch = False
             self._force_eager_spec_batch = False
