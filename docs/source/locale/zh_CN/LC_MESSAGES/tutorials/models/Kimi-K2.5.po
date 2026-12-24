@@ -100,10 +100,8 @@ msgstr ""
 "草稿模型）：[下载模型权重](https://huggingface.co/lightseekorg/kimi-k2.5-eagle3)"
 
 #: ../../source/tutorials/models/Kimi-K2.5.md:24
-msgid ""
-"It is recommended to download the model weight to the shared directory of "
-"multiple nodes, such as `/root/.cache/`."
-msgstr "建议将模型权重下载到多节点的共享目录中，例如 `/root/.cache/`。"
+msgid "The examples in Section 5 use EAGLE3 speculative decoding. Download the main model and the EAGLE3 draft model separately. For multi-node deployments, make both directories accessible at the same paths on every node."
+msgstr "第 5 节的示例使用 EAGLE3 投机解码。请分别下载主模型和 EAGLE3 草稿模型。多节点部署时，请确保每个节点都能通过相同的路径访问这两个目录。"
 
 #: ../../source/tutorials/models/Kimi-K2.5.md:26
 msgid "3.2 Verify Multi-node Communication (Optional)"
@@ -181,6 +179,10 @@ msgid "5 Online Service Deployment"
 msgstr "5 在线服务部署"
 
 #: ../../source/tutorials/models/Kimi-K2.5.md:133
+msgid "A local path passed to `vllm serve` selects only the main model. For example, if you serve `/root/.cache/Kimi-K2.5-w4a8` and store the draft model in `/root/.cache/kimi-k2.5-eagle3`, replace `lightseekorg/kimi-k2.5-eagle3` with `/root/.cache/kimi-k2.5-eagle3` in the `model` field of `--speculative-config`. Use paths visible inside the container. To run without speculative decoding, omit `--speculative-config`."
+msgstr "传给 `vllm serve` 的本地路径只指定主模型。例如，若主模型位于 `/root/.cache/Kimi-K2.5-w4a8`，草稿模型位于 `/root/.cache/kimi-k2.5-eagle3`，请将 `--speculative-config` 的 `model` 字段中的 `lightseekorg/kimi-k2.5-eagle3` 替换为 `/root/.cache/kimi-k2.5-eagle3`。请使用容器内可访问的路径。如需关闭投机解码，请省略 `--speculative-config`。"
+
+#: ../../source/tutorials/models/Kimi-K2.5.md:135
 msgid "5.1 Single-Node Online Deployment"
 msgstr "5.1 单节点在线部署"
 

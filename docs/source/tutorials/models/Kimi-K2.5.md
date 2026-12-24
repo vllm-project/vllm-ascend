@@ -21,7 +21,7 @@ Refer to [feature guide](../../user_guide/feature_guide/index.md) to get the fea
 - `Kimi-K2.5-w4a8` (Quantized version for w4a8): requires 1 Atlas 800 A3 (64G × 16) node or 2 Atlas 800 A2 (64G × 8) nodes. [Download model weight](https://www.modelscope.cn/models/Eco-Tech/Kimi-K2.5-W4A8).
 - `kimi-k2.5-eagle3` (Eagle3 MTP draft model for accelerating inference of Kimi-K2.5): [Download model weight](https://huggingface.co/lightseekorg/kimi-k2.5-eagle3)
 
-It is recommended to download the model weight to the shared directory of multiple nodes, such as `/root/.cache/`.
+The examples in Section 5 use EAGLE3 speculative decoding. Download the main model and the EAGLE3 draft model separately. For multi-node deployments, make both directories accessible at the same paths on every node.
 
 ### 3.2 Verify Multi-node Communication (Optional)
 
@@ -129,6 +129,8 @@ If you don't want to use the docker image as above, you can also build all from 
 If you want to deploy multi-node environment, you need to set up environment on each node.
 
 ## 5 Online Service Deployment
+
+A local path passed to `vllm serve` selects only the main model. For example, if you serve `/root/.cache/Kimi-K2.5-w4a8` and store the draft model in `/root/.cache/kimi-k2.5-eagle3`, replace `lightseekorg/kimi-k2.5-eagle3` with `/root/.cache/kimi-k2.5-eagle3` in the `model` field of `--speculative-config`. Use paths visible inside the container. To run without speculative decoding, omit `--speculative-config`.
 
 ### 5.1 Single-Node Online Deployment
 
