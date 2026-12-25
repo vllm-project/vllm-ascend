@@ -1,0 +1,8 @@
+pr: 28388
+entries:
+  - category: config
+    text: >-
+      On Ascend A2, unquantized BF16 Qwen4 QSA deployments with TP2 and LoRA
+      or MTP now default to FULL_DECODE_ONLY instead of FULL_AND_PIECEWISE at
+      optimization level O2. No action is needed to use the new default.
+      To keep the previous behavior, pass --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'.
