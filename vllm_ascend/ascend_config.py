@@ -988,6 +988,11 @@ class AscendConfig:
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
+    enable_mega_gdn_prefill: bool = False
+    """Enable the experimental A3 FlashInfer Mega GDN prefill path."""
+    mega_gdn_prefill_graph_shapes: tuple[tuple[int, int], ...] = ()
+    """(Token capacity, request capacity) pairs for pure prefill ACLGraph capture."""
+
     # ---- derived fields: sentinel default, after-validator overwrites ----
     # This switches the prefill recurrence; keep opt-in until cold/cache-hit
     # numerical equivalence and performance are qualified on supported NPUs.
