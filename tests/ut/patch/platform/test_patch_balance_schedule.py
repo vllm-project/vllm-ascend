@@ -68,6 +68,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request, create_vllm_config
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequestQueue
+from vllm_ascend.utils import vllm_version_is
 
 _UPSTREAM_SCHED_FILE = _upstream_sched_mod.__file__
 
@@ -234,7 +235,16 @@ def test_balance_scheduler_does_not_import_sfr_when_disabled(monkeypatch):
     assert not isinstance(scheduler.waiting, ShortRequestFirstRequestQueue)
 
 
-def test_mamba_waiting_path_schedules_without_argument_mismatch():
+@pytest.mark.parametrize(
+    "divergent_hit",
+    [
+        False,
+        pytest.param(
+            True, marks=pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires connector-aware prefix lookup")
+        ),
+    ],
+)
+def test_mamba_waiting_path_schedules_without_argument_mismatch(monkeypatch, divergent_hit):
     """Run the balance waiting path through the real upstream Mamba helper."""
     block_size = 4
     ascend_config = SimpleNamespace(
@@ -322,6 +332,16 @@ def test_mamba_waiting_path_schedules_without_argument_mismatch():
     # Exercise the exact branch involved in the regression without requiring
     # an NPU or a remote KV backend.
     scheduler.connector = None
+    if divergent_hit:
+        # Attention hits one block, but no external load can restore its Mamba state.
+        scheduler.connector = MagicMock(supports_divergent_local_hybrid_hits=True)
+        scheduler.connector.get_num_new_matched_tokens.return_value = (0, False)
+        manager = scheduler.kv_cache_manager
+        monkeypatch.setattr(
+            manager,
+            "get_computed_blocks_for_connector",
+            lambda *_: (manager.empty_kv_cache_blocks, block_size, 0, True),
+        )
     scheduler.need_mamba_block_aligned_split = True
     scheduler.has_mamba_layers = True
     scheduler.mamba_partial_cache_hit = False
@@ -335,6 +355,9 @@ def test_mamba_waiting_path_schedules_without_argument_mismatch():
 
     scheduler_output = scheduler.schedule()
 
+    if divergent_hit:
+        assert scheduler.connector is not None
+        scheduler.connector.get_num_new_matched_tokens.assert_called_once_with(request, block_size)
     assert scheduler_output.num_scheduled_tokens[request.request_id] == block_size
     assert request in scheduler.running
 

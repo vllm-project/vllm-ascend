@@ -353,7 +353,9 @@ class BalanceScheduler(Scheduler):
 
                     # A deferred free will not help with immediate allocation.
                     # Check before removing the victim from the running queue.
-                    if not self._request_blocks_can_be_freed(preempted_req):
+                    if not self._request_blocks_can_be_freed(preempted_req) or (
+                        not vllm_version_is("0.35.0") and not self._connector_allows_preemption(preempted_req)
+                    ):
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
@@ -560,7 +562,16 @@ class BalanceScheduler(Scheduler):
                         # A one-token tail would run on the decode kernel.
                         max_cache_hit_length = max(0, request.get_max_cache_hit_length() - 1)
                     # Get locally-cached tokens.
-                    if (
+                    hit_diverged = False
+                    if self.connector is not None and self.has_mamba_layers and not vllm_version_is("0.35.0"):
+                        # A lagging attention group cannot resume at the longest hit.
+                        (
+                            new_computed_blocks,
+                            num_new_local_computed_tokens,
+                            request.shared_prefix_boundary,
+                            hit_diverged,
+                        ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+                    elif (
                         self.connector is not None
                         and self.has_mamba_layers
                         and isinstance(
@@ -609,6 +620,14 @@ class BalanceScheduler(Scheduler):
                             continue
 
                         num_external_computed_tokens = ext_tokens
+
+                        if hit_diverged and num_external_computed_tokens == 0:
+                            # No transfer will supply the missing Mamba state.
+                            (
+                                new_computed_blocks,
+                                num_new_local_computed_tokens,
+                                request.shared_prefix_boundary,
+                            ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
 
                         connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                         connector_prefix_cache_hits = num_external_computed_tokens
@@ -1009,6 +1028,8 @@ class BalanceScheduler(Scheduler):
                 resolve_block_ids=self.kv_cache_manager.get_block_ids,
                 boundary_state_offloads=boundary_state_offloads,
             )
+            if not vllm_version_is("0.35.0"):
+                kv_connector_block_state.has_inflight_sync_kv_loads = bool(self._sync_kv_load_blocks)
 
         new_block_ids_to_zero = (
             (self.kv_cache_manager.take_new_block_ids() or None) if self.needs_kv_cache_zeroing else None

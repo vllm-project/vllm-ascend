@@ -387,6 +387,30 @@ def test_placeholder_recovers_from_target(placeholder_step, method, has_draft_lo
     reason="Requires Ascend A2/A3/A5",
 )
 @torch.inference_mode()
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires vLLM #74588 NaN propagation")
+@pytest.mark.parametrize("block", [False, True])
+def test_invalid_draft_resamples_across_target_blocks(block):
+    torch.manual_seed(7)
+    target = torch.full((10000,), -float("inf"), device="npu")
+    target[7] = target[9000] = 50.0
+    inputs = _build_rejection_sample_inputs(target, target, 3, 1.0, num_trials=256)
+    # Corrupt a partial tile after sampling. A valid-looking ID must still be rejected.
+    inputs["draft_logits_cache"][:, :, 8192:] = float("nan")
+    inputs["draft_sampled"].view(-1, 4)[:, 1:] = 7
+    tokens, counts = rejection_sample(
+        **inputs, num_speculative_steps=3, use_block_verification=block, use_entropy_verify=False
+    )
+    assert (counts == 1).all()
+    recovered = tokens[:, 0]
+    assert ((recovered == 7) | (recovered == 9000)).all()
+    assert 0.3 < (recovered == 9000).float().mean().item() < 0.7
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
 def test_block_verification_extends_accepted_prefix():
     """Block verification must do more than silently run standard verification."""
     torch.manual_seed(0)

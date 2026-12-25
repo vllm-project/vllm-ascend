@@ -20,7 +20,7 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.worker.gpu.input_batch import InputBuffers
     from vllm.v1.worker.gpu.spec_decode import speculator as upstream_speculator
 
-    from vllm_ascend.models.hy_v4_flash.dfly import FlashDFlyDraft
+    from vllm_ascend.models.hy_v4_flash.dfly import DFlyFusion, FlashDFlyDraft
     from vllm_ascend.models.hy_v4_flash.dfly21 import DFlyFusion012, Fuse012DFlyDraft
     from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
     from vllm_ascend.worker.v2.spec_decode import lmhead_tp_utils
@@ -478,7 +478,15 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
     spec.model.layers = torch.nn.ModuleList([Layer()])
     spec.model.norm = torch.nn.Identity()
     spec.model.query_width = 3
-    monkeypatch.setattr(spec.model, "mtp_fusion", lambda embeddings, hidden: embeddings, raising=False)
+    fusion = DFlyFusion.__new__(DFlyFusion)
+    torch.nn.Module.__init__(fusion)
+    fusion.enorm = fusion.hnorm = torch.nn.Identity()
+    fusion.gate = torch.ones(1)
+    fusion.eh_proj = lambda x: (x, None)
+    monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.dfly.dual_rms_concat", lambda a, b, *_: a + b)
+    monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.dfly.gated_residual", lambda a, b, gate: a + b * gate)
+    spec.model.mtp_fusion = fusion
+    spec.model.logit_correction = None
     monkeypatch.setattr(spec.model, "hidden_correction", lambda hidden, previous: hidden, raising=False)
     logits = Mock(side_effect=lambda hidden: torch.cat((-hidden, hidden), dim=1))
     monkeypatch.setattr(spec.model, "compute_logits", logits)
@@ -491,6 +499,7 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
     query(ids.flatten(), torch.arange(6), torch.zeros(2, 1), torch.tensor([True, False]))
 
     assert result.tolist() == [[1, 1], [-1, -1]]
+    assert [call.args[0][0, 0].item() for call in logits.call_args_list] == [6, 5]
     assert all(module is not spec.target for module in query.modules())
     assert [call.args[0].shape for call in logits.call_args_list] == [(3, 1), (3, 1)]
 

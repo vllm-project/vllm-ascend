@@ -28,6 +28,7 @@ from vllm_ascend.models.hy_v4_flash.dfly import (
 from vllm_ascend.models.hy_v4_flash.dfly21 import Fuse012DFlyDraft, LocalHeadInputs
 from vllm_ascend.models.hy_v4_flash.dfly_config import FUSE012
 from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, requires_draft_vocab_dp_sync
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 
 from .aclgraph import DFlyAclGraphManager
@@ -68,6 +69,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self._lmhead_tp_validate_draft_sampling()
         draft_config = self.draft_model_config.hf_text_config
         self.draft_cls = Fuse012DFlyDraft if getattr(draft_config, "mtp_fusion", None) == FUSE012 else FlashDFlyDraft
+        if not vllm_version_is("0.35.0"):
+            self.use_logit_correction = self.draft_cls is Fuse012DFlyDraft
         self.num_query_per_req = self.draft_cls.query_width_for(self.num_speculative_steps)
         self.offsets = torch.arange(self.num_query_per_req, device=device)
         self._step_cols = self.offsets[: self.num_speculative_steps].to(torch.int32)
@@ -265,7 +268,16 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             # The per-layer adapter consumes metadata through its context.
             super()._run_query_model(count, None, None, cg_mode)
 
-    def _sample_step(self, step: int, hidden: torch.Tensor | LocalHeadInputs) -> torch.Tensor:
+    def _sample_step(
+        self,
+        step: int,
+        hidden: torch.Tensor | LocalHeadInputs,
+        *,
+        slot_hidden: torch.Tensor | None = None,
+        lc_low: torch.Tensor | None = None,
+        logits_as_input: bool = False,
+    ) -> torch.Tensor:
+        # Fuse012DFlyQueryModel already records confidence from the slot and correction.
         # vLLM v0.35.0's DFly speculator calls compute_logits directly and
         # bypasses DraftModelSpeculator.sample_draft, which skips the
         # LM-head TP row padding in LmheadTPDraftSamplingMixin.
@@ -279,6 +291,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             self.seeds,
             self._step_cols[step],
             self.draft_logits,
+            **({} if vllm_version_is("0.35.0") else {"logits_as_input": logits_as_input}),
         )
 
     @contextmanager

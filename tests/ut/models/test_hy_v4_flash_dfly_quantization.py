@@ -100,6 +100,8 @@ def test_checkpoint_filter_keeps_confidence_head_for_fuse012(uses_logit_correcti
     draft_cls = Fuse012DFlyDraft if uses_logit_correction else FlashDFlyDraft
     skip = draft_cls.is_unused_checkpoint_weight
     assert skip("model.dfly_layers.confidence_head.proj.weight") is not uses_logit_correction
+    if not vllm_version_is("0.35.0") and not uses_logit_correction:
+        assert skip("model.dfly_layers.lm_head.weight")
     assert skip("model.layers.0.mlp.up_proj.weight")
     assert not skip("model.dfly_layers.0.mlp.up_proj.weight")
 
@@ -253,7 +255,11 @@ def fuse012_target():
 def test_fuse012_reports_missing_checkpoint_fields(fuse012_target, missing):
     delattr(fuse012_target, missing)
     with pytest.raises(ValueError, match=missing):
-        _derive_fuse012_draft_config(fuse012_target)
+        AscendFlashDFlyConfig.derive_draft_hf_config(
+            SimpleNamespace(model_type="hy_v4_flash"),
+            target_config=fuse012_target,
+            **({} if vllm_version_is("0.35.0") else {"model_path": "local-checkpoint"}),
+        )
 
 
 @pytest.mark.parametrize(
@@ -299,7 +305,7 @@ def test_fuse012_reload_updates_packed_gates_in_place(monkeypatch):
     monkeypatch.setattr("vllm.models.hy_v4.nvidia.dfly.ReplicatedLinear", lambda *args, **kwargs: torch.nn.Identity())
     draft = Fuse012DFlyDraft.__new__(Fuse012DFlyDraft)
     torch.nn.Module.__init__(draft)
-    draft.config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-6, attn_post_proj_norm=False)
+    draft.config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-6, attn_post_proj_norm=False, mtp_fusion="fuse012")
     draft.layers = torch.nn.ModuleList()
     draft.ffn_width = 4
     with set_current_vllm_config(VllmConfig()):

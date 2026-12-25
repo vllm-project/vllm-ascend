@@ -62,6 +62,7 @@ def _resample_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    REJECT_NAN_DRAFT: tl.constexpr,
 ):
     """Compute one probability-mass statistic per request/vocabulary block."""
     worker_id = tl.program_id(0)
@@ -91,6 +92,10 @@ def _resample_kernel(
         if needs_resample:
             rejected_draft_token = tl.load(draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=0)
             is_valid_rejected_draft = rejected_draft_token >= 0
+            if REJECT_NAN_DRAFT and HAS_DRAFT_LOGITS:
+                # A NaN normalizer invalidates the entire draft distribution.
+                draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx, mask=not is_bonus, other=0.0)
+                is_valid_rejected_draft &= draft_lse == draft_lse
             vocab_offsets = block_idx * BLOCK_SIZE + block_lanes
             vocab_mask = vocab_offsets < vocab_size
             target_block_logits = tl.load(
@@ -196,6 +201,7 @@ def _categorical_finalize_kernel(
     HAS_DRAFT_LOGITS: tl.constexpr,
     RESAMPLE_NOISE_SALT: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    REJECT_NAN_DRAFT: tl.constexpr,
 ):
     """Select the final token using one global categorical threshold per request."""
     req_idx = tl.program_id(0)
@@ -213,6 +219,10 @@ def _categorical_finalize_kernel(
     is_bonus = resample_token_idx == end_idx - 1
     rejected_draft_token = tl.load(draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=0)
     is_valid_rejected_draft = rejected_draft_token >= 0
+    if REJECT_NAN_DRAFT and HAS_DRAFT_LOGITS:
+        # Use the same target-only masses for block selection and token selection.
+        draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx, mask=~is_greedy & ~is_bonus, other=0.0)
+        is_valid_rejected_draft &= draft_lse == draft_lse
     is_greedy_bonus = is_greedy & is_bonus
     is_random = ~is_greedy
     is_random_bonus = is_random & (is_bonus | ~is_valid_rejected_draft)
@@ -485,6 +495,7 @@ def resample(
         BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         USE_BLOCK_VERIFICATION=use_block_verification,
+        REJECT_NAN_DRAFT=not vllm_version_is("0.35.0"),
         has_auto_blockify_blacklist_op=True,
     )
 
@@ -522,4 +533,5 @@ def resample(
         HAS_DRAFT_LOGITS=has_draft_logits,
         RESAMPLE_NOISE_SALT=1 << 29,
         USE_BLOCK_VERIFICATION=use_block_verification,
+        REJECT_NAN_DRAFT=not vllm_version_is("0.35.0"),
     )
