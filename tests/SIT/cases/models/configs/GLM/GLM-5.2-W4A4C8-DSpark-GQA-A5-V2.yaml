@@ -74,6 +74,7 @@ test_cases:
     test_content:
       - spec_decode_acceptance
     acceptance_rate:
+      benchmark: acc_gsm8k
       # Per-position acceptance baselines for five speculative tokens.
-      baseline: [0.9058, 0.8123, 0.7317, 0.6623, 0.6040]
+      baseline: [0.9098, 0.8126, 0.7275, 0.6526, 0.5894]
       tolerance: 0.08

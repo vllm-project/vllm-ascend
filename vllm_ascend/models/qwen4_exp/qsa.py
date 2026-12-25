@@ -59,12 +59,13 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionS
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
-from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale, fill_mxfp_v_scale_cache
+from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
@@ -93,6 +94,13 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    INDEXER_HEAD_DIM,
+    INDEXER_MXFP4_KEY_BYTES,
+    INDEXER_MXFP4_SCALE_BYTES,
+    MX_GROUP_SIZE,
+    MX_SCALE_PACK_SIZE,
+)
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, union_restore
@@ -111,6 +119,7 @@ from .c8_formats import (
     QSAMXSpec,
     QSAStaticInt8VParameters,
     layer_kv_format,
+    qsa_mx_slot_bytes,
     resolve_qsa_indexer_format,
     resolve_qsa_kv_cache_format,
     uses_qsa_int8_c8_target_layers,
@@ -232,6 +241,7 @@ _INT8_C8_GROUPED_PREFILL_MIN_TOKENS = 512
 _INT8_C8_GROUPED_PREFILL_MAX_KV_LEN = 10240
 QSAKVCache: TypeAlias = tuple[torch.Tensor, ...]
 DCPTopK: TypeAlias = Iterator[tuple[int, Callable[[], None]]]
+KVCacheRuntimeShapesAndDtypes: TypeAlias = tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]
 
 
 def int8_c8_prefill_kv_length(
@@ -1870,28 +1880,100 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
     def get_builder_cls() -> type[AscendQSAMetadataBuilder]:
         return AscendQSAMetadataBuilder
 
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapesAndDtypes:
+        """Describe the physical K/V (and optional MXFP8 scale) views used by GBSA."""
+        block_size = GBSA_PAGE_SIZE if kernel_block_size is None else kernel_block_size
+        if block_size != GBSA_PAGE_SIZE or spec.block_size % block_size:
+            raise ValueError("QSA manager blocks must split into 128-token kernel pages")
+        if spec.head_size != spec.head_size_v:
+            raise ValueError("QSA page-major K/V slots require symmetric head sizes")
+        pages = spec.block_size // block_size
+        runtime_blocks = num_blocks * pages
+        if layout is KVCacheLayout.LBHNC:
+
+            def _view_shape(tokens: int, width: int) -> tuple[int, ...]:
+                return (runtime_blocks, spec.num_kv_heads, tokens, width)
+        elif layout is KVCacheLayout.LBNHC:
+
+            def _view_shape(tokens: int, width: int) -> tuple[int, ...]:
+                return (runtime_blocks, tokens, spec.num_kv_heads, width)
+        else:
+            raise ValueError(f"QWEN4_EXP_QSA_ASCEND does not support KV cache layout {layout.name}.")
+        if isinstance(spec, QSAMXSpec):
+            kv_shape = _view_shape(block_size, spec.head_size // spec.values_per_byte)
+            return (
+                (kv_shape, kv_shape, _view_shape(block_size, spec.head_size // 32), _view_shape(2, spec.head_size * 2)),
+                (spec.dtype, spec.dtype, torch.uint8, torch.uint8),
+            )
+        kv_shape = _view_shape(block_size, spec.head_size)
+        if isinstance(spec, QSAInt8C8Spec):
+            # Expose head-major FP32 K scales as a 4D HND view [pages, kv_heads, kernel_block_size, 1]
+            # so Mooncake P2P KV transfer handles K scales natively with zero connector special cases.
+            k_scale_shape = (runtime_blocks, spec.num_kv_heads, block_size, 1)
+            return (
+                (kv_shape, kv_shape, k_scale_shape),
+                (torch.int8, torch.int8, torch.float32),
+            )
+        pair_bytes = 2 * block_size * spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+        if spec.page_size_bytes != pages * pair_bytes:
+            raise ValueError("QSA manager pages must contain contiguous kernel K/V pairs")
+        return (kv_shape, kv_shape), (spec.dtype, spec.dtype)
+
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         """Store main K/V in two page-major slots of one descriptor page."""
         if spec.head_size != spec.head_size_v:
             raise ValueError("QSA page-major K/V slots require symmetric head sizes")
         if isinstance(spec, QSAMXSpec):
-            return spec
-        if (
-            spec.block_size == 1
-            and not isinstance(spec, QSAInt8C8Spec)
-            and spec.head_size % INT8_C8_SCALE_BYTES == 0
-            and (vllm_config := get_current_vllm_config_or_none()) is not None
-            and getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", "auto") == "auto"
-            and uses_qsa_int8_c8_target_layers(getattr(vllm_config, "quant_config", None))
-        ):
-            return QSAInt8C8Spec(
-                block_size=1,
-                num_kv_heads=spec.num_kv_heads,
-                head_size=spec.head_size,
-                head_size_v=spec.head_size_v,
-                dtype=torch.int8,
+            slot_bytes = qsa_mx_slot_bytes(spec.num_kv_heads, spec.head_size, spec.values_per_byte)
+            if spec.num_head_slots == 2 and spec.state_content_bytes == slot_bytes:
+                return spec
+            mx_spec: AttentionSpec = spec
+            return replace(
+                mx_spec,
+                num_head_slots=2,
+                state_content_bytes=slot_bytes,
             )
+        if spec.block_size == 1 and not isinstance(spec, QSAInt8C8Spec):
+            vllm_config = get_current_vllm_config_or_none()
+            cache_config = getattr(vllm_config, "cache_config", None) if vllm_config is not None else None
+            cache_dtype = getattr(cache_config, "cache_dtype", "auto")
+            if cache_dtype in ("mxfp4", "mxfp8") and spec.head_size % MX_GROUP_SIZE == 0:
+                expected_dtype = torch.uint8 if cache_dtype == "mxfp4" else torch.float8_e4m3fn
+                if spec.dtype == expected_dtype:
+                    spec_type = QSAMXFP4Spec if cache_dtype == "mxfp4" else QSAMXFP8Spec
+                    return spec_type(
+                        block_size=1,
+                        num_kv_heads=spec.num_kv_heads,
+                        head_size=spec.head_size,
+                        head_size_v=spec.head_size_v,
+                        dtype=expected_dtype,
+                        num_head_slots=2,
+                        state_content_bytes=qsa_mx_slot_bytes(
+                            spec.num_kv_heads,
+                            spec.head_size,
+                            spec_type.values_per_byte,
+                        ),
+                    )
+            if (
+                spec.head_size % INT8_C8_SCALE_BYTES == 0
+                and vllm_config is not None
+                and cache_dtype == "auto"
+                and uses_qsa_int8_c8_target_layers(getattr(vllm_config, "quant_config", None))
+            ):
+                return QSAInt8C8Spec(
+                    block_size=1,
+                    num_kv_heads=spec.num_kv_heads,
+                    head_size=spec.head_size,
+                    head_size_v=spec.head_size_v,
+                    dtype=torch.int8,
+                )
         storage_head_size = spec.storage_head_size if isinstance(spec, QSAInt8C8Spec) else spec.head_size
         slot_bytes = spec.num_kv_heads * storage_head_size * get_dtype_size(spec.dtype)
         if spec.num_head_slots == 2 and spec.state_content_bytes == slot_bytes:
@@ -1904,7 +1986,10 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.BLNHC, KVCacheLayout.BLHNC)
+        return (
+            KVCacheLayout.LBNHC,
+            KVCacheLayout.LBHNC,
+        )
 
 
 class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
@@ -1995,15 +2080,103 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
                 )
 
 
+class AscendQSAHiSparseDraftBackend(AscendQSABackend):
+    """Preserve BLNHC layout negotiation for dense MTP layers alongside a HiSparse target."""
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (KVCacheLayout.BLNHC,)
+
+
 class AscendQSAIndexerBackend(QSAIndexerBackend):
+    """Describe key-only raw rings and compressed pages for Ascend QSA."""
+
     @staticmethod
     def get_builder_cls() -> type[AscendQSAStateMetadataBuilder]:
         return AscendQSAStateMetadataBuilder
 
+    @staticmethod
+    def uses_contiguous_cache_components(spec: KVCacheSpec | None = None) -> bool:
+        # Only quantized (FP8 / MXFP4) compressed indexer specs split K and
+        # K-scale into separate components that must stay contiguous across
+        # blocks; single-component raw rings and BF16 compressed pages can
+        # share cross-group layer-reuse slots via block strides.
+        return (
+            isinstance(spec, AttentionSpec) and not isinstance(spec, CircularBufferSpec) and spec.dtype == torch.uint8
+        )
 
-class AscendQSARawKeyCache(QSARawKeyCache):
-    def get_attn_backend(self) -> type[AscendQSAIndexerBackend]:
-        return AscendQSAIndexerBackend
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        """Delegate 1-token hybrid block-size probing to AscendQSABackend without altering MLA indexer specs."""
+        if (
+            isinstance(spec, AttentionSpec)
+            and not isinstance(spec, MLAAttentionSpec)
+            and spec.block_size == 1
+            and spec.head_size_v == spec.head_size
+        ):
+            return AscendQSABackend.customize_spec(spec)
+        return spec
+
+    @classmethod
+    def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
+        return (
+            KVCacheLayout.LBNHC,
+            KVCacheLayout.LBHNC,
+            KVCacheLayout.BLNHC,
+            KVCacheLayout.BLHNC,
+        )
+
+    @staticmethod
+    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
+        if isinstance(kv_cache_spec, CircularBufferSpec):
+            return [kv_cache_spec.block_size]
+        return [GBSA_PAGE_SIZE]
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapesAndDtypes:
+        del layout
+        if isinstance(spec, CircularBufferSpec):
+            # A request owns one full raw ring, independent of GBSA's pages.
+            block_size = spec.block_size
+        else:
+            block_size = GBSA_PAGE_SIZE if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or spec.block_size % block_size or block_size % spec.tokens_per_state:
+            raise ValueError("QSA indexer block size must divide the manager block and align to compression")
+        runtime_blocks = num_blocks * (spec.block_size // block_size)
+        num_states = spec.get_num_kernel_states(block_size)
+        if not isinstance(spec, CircularBufferSpec) and spec.dtype == torch.uint8:
+            if spec.num_kv_heads != 1:
+                raise ValueError("Quantized QSA indexer requires a single key head")
+            if spec.head_size == INDEXER_MXFP4_PACKET_BYTES:
+                return (
+                    (
+                        (runtime_blocks, num_states, 1, INDEXER_MXFP4_KEY_BYTES),
+                        (
+                            runtime_blocks,
+                            num_states,
+                            1,
+                            INDEXER_MXFP4_SCALE_BYTES // MX_SCALE_PACK_SIZE,
+                            MX_SCALE_PACK_SIZE,
+                        ),
+                    ),
+                    (torch.uint8, torch.float8_e8m0fnu),
+                )
+            if spec.head_size == INDEXER_HEAD_DIM + get_dtype_size(torch.float32):
+                return (
+                    ((runtime_blocks, num_states, 1, INDEXER_HEAD_DIM), (runtime_blocks, num_states, 1, 1)),
+                    (torch.float8_e4m3fn, torch.float32),
+                )
+            raise ValueError(f"Unsupported quantized QSA indexer packet width {spec.head_size}")
+        # Indexer caches (raw_key_cache / compressed_key_cache) are single-head
+        # and downstream indexer kernels always consume [B, N, H, D] views even
+        # when main QSA negotiates HND (LBHNC / BLHNC).
+        shape = (runtime_blocks, num_states, spec.num_kv_heads, spec.head_size)
+        return (shape,), (spec.dtype,)
 
 
 class AscendQSACompressedKeyBackend(AscendQSAIndexerBackend):
@@ -2037,28 +2210,48 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
     return bool(cache_config is not None and getattr(cache_config, "user_specified_block_size", False))
 
 
-class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
-    def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
-        self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
-        super().__init__(vllm_config=vllm_config, **kwargs)
+class _QSAIndexerCacheBinding:
+    """Expose Ascend's indexer backend and unwrap single-component runtime tuples on bind."""
+
+    binds_materialized_kv_cache = True
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        block_size = self.cache_config.block_size
-        if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
-            return AscendQSACompressedKeyBackend
         return AscendQSAIndexerBackend
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+        if isinstance(kv_cache, tuple):
+            self.kv_cache = kv_cache[0] if len(kv_cache) == 1 else kv_cache
+            return
+        super().bind_kv_cache(kv_cache)  # type: ignore[misc]
 
-def _customize_qsa_indexer_spec(cls: type[AttentionBackend], spec: AttentionSpec) -> AttentionSpec:
-    """Delegate 1-token hybrid block-size probing to AscendQSABackend without altering MLA indexer specs."""
-    if (
-        isinstance(spec, AttentionSpec)
-        and not isinstance(spec, MLAAttentionSpec)
-        and spec.block_size == 1
-        and spec.head_size_v == spec.head_size
-    ):
-        return AscendQSABackend.customize_spec(spec)
-    return spec
+
+class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
+    pass
+
+
+def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: VllmConfig) -> Any:
+    """Keep draft MTP compressed-key block_size aligned with hybrid block-size updates."""
+    block_size = getattr(getattr(vllm_config, "cache_config", None), "block_size", None)
+    if block_size and config.spec.block_size != block_size:
+        layer._aligned_block_size = block_size
+        return replace(config, spec=replace(config.spec, block_size=block_size))
+    return config
+
+
+class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompressedKeyCache):
+    def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
+        self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
+        self._aligned_block_size: int | None = None
+        super().__init__(vllm_config=vllm_config, **kwargs)
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        return _align_compressed_key_kv_cache_config(self, super().get_kv_cache_config(vllm_config), vllm_config)
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        block_size = self._aligned_block_size or self.cache_config.block_size
+        if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
+            return AscendQSACompressedKeyBackend
+        return super().get_attn_backend()
 
 
 upstream_indexer.apply_qsa_rope = apply_qsa_rope
@@ -2067,8 +2260,6 @@ upstream_indexer.QSACompressedKeyCache = AscendQSACompressedKeyCache
 upstream_qsa.QSAIndexer = AscendQSAIndexer
 upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
-
-QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # type: ignore[method-assign, assignment]
 
 
 # The upstream builder resolves the metadata function from its module globals.
@@ -2168,7 +2359,7 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
         return metadata
 
 
-class AscendPCPQSAIndexerBackend(QSAIndexerBackend):
+class AscendPCPQSAIndexerBackend(AscendQSAIndexerBackend):
     @classmethod
     def supports_dcp(cls) -> bool:
         return True
@@ -2182,7 +2373,7 @@ class AscendPCPQSAIndexerBackend(QSAIndexerBackend):
         return AscendPCPQSAIndexerMetadataBuilder
 
 
-class AscendPCPQSARawKeyCache(QSARawKeyCache):
+class AscendPCPQSARawKeyCache(AscendQSARawKeyCache):
     supports_dcp = True
 
     def get_kv_cache_config(self, vllm_config):
@@ -2207,15 +2398,19 @@ class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
         return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
 
 
-class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
+class AscendPCPQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompressedKeyCache):
     supports_dcp = True
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
+        self._aligned_block_size: int | None = None
         super().__init__(vllm_config=vllm_config, **kwargs)
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        return _align_compressed_key_kv_cache_config(self, super().get_kv_cache_config(vllm_config), vllm_config)
+
     def get_attn_backend(self) -> type[AscendPCPQSAIndexerBackend]:
-        block_size = self.cache_config.block_size
+        block_size = self._aligned_block_size or self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
             return AscendPCPQSACompressedKeyBackend
         return AscendPCPQSAIndexerBackend
@@ -2379,6 +2574,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             from .hisparse import init_qsa_hisparse
 
             init_qsa_hisparse(self, vllm_config)
+        elif vllm_config.attention_config.hisparse_config is not None and (
+            self.is_mtp_qsa
+            or getattr(getattr(vllm_config.model_config, "hf_config", None), "model_type", None) == "qwen4_exp_mtp"
+        ):
+            self.attn_backend = AscendQSAHiSparseDraftBackend
 
         if (
             not hisparse
@@ -2473,11 +2673,15 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         validate_oscar_rotations(self)
         kv_format = layer_kv_format(self)
         if kv_format.is_mx:
-            self._refresh_mxfp_v_scale(kv_resident=False)
+            # Once bound, the worker validates residency before publishing a
+            # new reciprocal to captured graphs and refreshing scale pages.
+            state = getattr(self, "mxfp_v_scale", None)
+            if state is None or not state.is_bound:
+                self._refresh_mxfp_v_scale()
         elif kv_format is QSAKVCacheFormat.INT8_C8:
             self.fa_v.process_weights_after_loading()
 
-    def _refresh_mxfp_v_scale(self, kv_resident: bool) -> None:
+    def _refresh_mxfp_v_scale(self) -> None:
         scale = self.attn.v_cache_scale
         if bool((scale == 255).any()):
             raise ValueError("QSA MX requires loaded finite static E8M0 fa_v.scale for every KV channel")
@@ -2493,8 +2697,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.v_cache_scale_reciprocal.copy_(reciprocal)
         else:
             self.register_buffer("v_cache_scale_reciprocal", reciprocal, persistent=False)
-        if kv_resident:
-            fill_mxfp_v_scale_cache(scale, self._v_scale_view(self.kv_cache))
 
     def _v_scale_view(self, cache: QSAKVCache | torch.Tensor) -> torch.Tensor:
         """Expose QSA channel pairs in the axis order expected by fill_mxfp_v_scale_cache."""
@@ -2514,8 +2716,11 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 head_size_v=self.head_dim,
                 dtype=torch.uint8 if kv_format is QSAKVCacheFormat.MXFP4_C4 else torch.float8_e4m3fn,
                 num_head_slots=2,
-                state_content_bytes=self.num_kv_heads
-                * (self.head_dim // spec_type.values_per_byte + self.head_dim // 32),
+                state_content_bytes=qsa_mx_slot_bytes(
+                    self.num_kv_heads,
+                    self.head_dim,
+                    spec_type.values_per_byte,
+                ),
             )
         if kv_format is QSAKVCacheFormat.INT8_C8:
             return QSAInt8C8Spec(
