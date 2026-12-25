@@ -93,6 +93,8 @@ class HardwareCapability(Enum):
     # QFA INT8 paged attention (quant_flash_attn, quant_mode=12): the fused
     # INT8 GQA operator only ships kernels for the A2/A3 arches.
     QFA_INT8_PAGED_ATTENTION = auto()
+    # Requantize E4M3 weight tiles to per-channel INT8 at load time.
+    FP8_TO_W8A8 = auto()
     # Build CPU-affinity pools from the cluster-aware CPU topology.
     CLUSTER_CPU_TOPOLOGY = auto()
     # Legacy implementation selector: install the 310P-specific operator overrides.
@@ -446,6 +448,7 @@ _STANDARD_CAPABILITIES = frozenset(
     }
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+    HardwareCapability.FP8_TO_W8A8,
     HardwareCapability.GMM1_SITU_QUANT_MSD,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,

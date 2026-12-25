@@ -886,6 +886,7 @@ def _attend_eager(
                             tail=li_tail[lo - start : hi - start],
                         )
                     else:
+                        logger.info_once("HY4 Flash prefill scores IndexPool groups on the fallback path.")
                         selected, fallback_pool = _select_sparse_prefill_fallback(
                             layer,
                             q_index,

@@ -12,8 +12,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_s
 from vllm.models.deepseek_v4 import DeepseekV4FP8Config
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
-from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD
+from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
+from vllm_ascend.utils import FP8_METHOD, FP8_TO_W8A8_METHOD, NATIVE_FP8_METHOD
 
 from ..methods import get_scheme_class
 from ..utils import is_fused_moe_layer
@@ -77,6 +77,21 @@ def _use_native_fp8(weight_block_size: tuple[int, int] | None, *, is_moe: bool =
             '"mxfp8".'
         )
     return True
+
+
+def _select_fp8_scheme(weight_block_size: tuple[int, int] | None, *, is_moe: bool) -> str:
+    try:
+        ascend_config = get_ascend_config()
+    except RuntimeError:
+        ascend_config = None
+    if ascend_config is not None and ascend_config.fp8_mode == "w8a8":
+        if not get_current_hardware_profile().supports(HardwareCapability.FP8_TO_W8A8):
+            raise ValueError('fp8_mode "w8a8" is supported on Atlas A3.')
+        if is_moe and ascend_config.enable_fused_mc2:
+            raise ValueError('fp8_mode "w8a8" requires enable_fused_mc2=0 for MoE.')
+        return FP8_TO_W8A8_METHOD
+    _require_fp8_weight_matmul()
+    return NATIVE_FP8_METHOD if _use_native_fp8(weight_block_size, is_moe=is_moe) else FP8_METHOD
 
 
 @register_quantization_config(FP8_METHOD)
@@ -169,14 +184,11 @@ class AscendFp8Config(Fp8Config):
             return AscendUnquantizedFusedMoEMethod(layer.moe_config)
 
         self._verify_block_quantization()
-        _require_fp8_weight_matmul()
-        native_fp8 = _use_native_fp8(self.weight_block_size, is_moe=is_moe)
+        scheme_method = _select_fp8_scheme(self.weight_block_size, is_moe=is_moe)
         logger.info_once(
             "Using the vLLM Ascend block-wise fp8 Quantization now! fp8_mode=%s",
-            "native" if native_fp8 else "mxfp8",
+            {FP8_METHOD: "mxfp8", NATIVE_FP8_METHOD: "native", FP8_TO_W8A8_METHOD: "w8a8"}[scheme_method],
         )
-
-        scheme_method = NATIVE_FP8_METHOD if native_fp8 else FP8_METHOD
         if is_linear:
             scheme_class = get_scheme_class(scheme_method, "linear")
             assert scheme_class is not None, f"No scheme registered for {scheme_method}/linear"

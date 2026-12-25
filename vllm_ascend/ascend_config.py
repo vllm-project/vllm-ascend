@@ -906,7 +906,7 @@ class AscendConfig:
     torch_npu_profiler_with_stack: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
-    fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
+    fp8_mode: Literal["mxfp8", "native", "w8a8"] = "mxfp8"
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
     npu_op_timeout_seconds: int = Field(default=60, ge=1)
 

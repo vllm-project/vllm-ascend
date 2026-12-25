@@ -2,7 +2,7 @@
 
 ## 1 Introduction
 
-This release has been validated only on 950DT products. A2 and A3 have not yet been validated; support is planned for future releases.
+The disaggregated deployment in this guide targets 950DT products. For single-node eager serving on Atlas A3, see [Section 11](#11-single-node-serving-on-atlas-a3).
 
 Hy4.1-Flash is a Mixture-of-Experts model with sliding-window attention, IndexPool sparse attention, iHC, and Engram conditional memory. The checkpoint has 42 language-model layers and an embedded five-layer Fuse012 DFly draft with anchor-based sampling and logit correction for speculative decoding.
 
@@ -718,3 +718,24 @@ Prefill loads the Engram tables and Decode captures graphs during startup. Check
 ### 10.3 What should I check if KV cache transfer fails?
 
 Check that the two hosts can reach each other on the configured KV transfer ports. For pool errors, verify that the metadata service and provider are running on host P and that both hosts use the same metadata address in `mmc-worker.conf`.
+
+## 11 Single-node serving on Atlas A3
+
+The A3 configuration uses TP8 with expert parallelism, eager execution, BF16 KV cache, and CPU offload for Engram. It has been verified on eight Ascend 910C devices with short text, long text that enters IndexPool sparse attention, and single-image requests.
+
+Prepare a Hy4.1-Flash checkpoint in the standard block-FP8 format, with E4M3 weights, FP32 inverse scales for 128 × 128 blocks, and `weight_block_size: [128, 128]` in its `quantization_config`. Keep Engram in BF16. With `fp8_mode` set to `w8a8`, the loader converts eligible weights to INT8 and uses dynamic INT8 activation quantization. IndexPool emulates its E4M3 rounding in FP32.
+
+```bash
+vllm serve /path/to/Hy4.1-Flash-FP8 \
+    --dtype bfloat16 \
+    --kv-cache-dtype auto \
+    --tensor-parallel-size 8 \
+    --enable-expert-parallel \
+    --enforce-eager \
+    --max-model-len 16384 \
+    --max-num-seqs 8 \
+    --limit-mm-per-prompt '{"image":3,"video":0}' \
+    --engram-config '{"cpu_offload":true}' \
+    --additional-config '{"enable_fused_mc2":0,"fp8_mode":"w8a8"}' \
+    --reasoning-parser hy_v4
+```
