@@ -105,23 +105,25 @@ def parallel_groups(monkeypatch):
 def test_merged_projection_loads_heads_and_replicates_low_rank_shards(
     monkeypatch, parallel_groups, loader_name, rank, group_kind
 ):
+    from vllm_ascend.models.glm5next.kda_projection import make_kda_input_projection
+
     sizes = [8, 8, 8, 4, 2, 2]
-    projection: type[head_parallel.ReplicatedMergedColumnLinear] = head_parallel.HeadParallelMergedColumnLinear
-    kwargs = {}
+    group = None
     if group_kind == "tp":
         parallel_groups.world_size = 1
         parallel_groups.rank_in_group = 0
         monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 4)
         monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: rank)
-        projection = head_parallel.ReplicatedMergedColumnLinear
     elif group_kind == "explicit":
         # QKV IProj TP owns its shard rank and size independently of PCP.
         parallel_groups.world_size = 2
         parallel_groups.rank_in_group = 1
-        kwargs["tp_group"] = SimpleNamespace(world_size=4, rank_in_group=rank)
+        group = SimpleNamespace(world_size=4, rank_in_group=rank)
     else:
         parallel_groups.rank_in_group = rank
-    layer = projection(3, sizes, replicated_shard_ids=(4, 5), bias=False, params_dtype=torch.float32, **kwargs)
+    layer = make_kda_input_projection(
+        3, sizes, use_pcp_head_sharding=group_kind == "pcp", tp_group=group, bias=False, params_dtype=torch.float32
+    )
     weights = [
         torch.arange(size * 3, dtype=torch.float32).reshape(size, 3) + 100 * sid for sid, size in enumerate(sizes)
     ]

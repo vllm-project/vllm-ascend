@@ -159,8 +159,10 @@ class TestFLAImportBoundaries(unittest.TestCase):
     def test_discovery_paths_have_no_eager_fla_imports(self):
         paths = [
             "device/device_op.py",
+            "ops/head_parallel.py",
             "ops/kda.py",
             "ops/layernorm.py",
+            "models/glm5next/model.py",
             "models/glm5next/kda.py",
             "models/glm5next/ops/kda.py",
         ]
@@ -177,12 +179,28 @@ class TestFLAImportBoundaries(unittest.TestCase):
                 else:
                     self.generic_visit(node)
 
-            def visit_ImportFrom(self, node):
+            def check_module(self, node, module):
                 # Importing a Kimi or GLM5Next submodule also loads its model package and FLA.
-                if node.module and node.module.startswith(
-                    ("vllm.third_party.flash_linear_attention", "vllm.models.kimi_k3", "vllm.models.glm5next")
+                if (
+                    module.startswith(
+                        (
+                            "vllm.third_party.flash_linear_attention",
+                            "vllm.models.kimi_k3",
+                            "vllm.models.glm5next",
+                        )
+                    )
+                    or module.rsplit(".", 1)[-1] == "kda_projection"
                 ):
-                    raise AssertionError(f"eager FLA import at line {node.lineno}: {node.module}")
+                    raise AssertionError(f"eager FLA import at line {node.lineno}: {module}")
+
+            def visit_Import(self, node):
+                for alias in node.names:
+                    self.check_module(node, alias.name)
+
+            def visit_ImportFrom(self, node):
+                self.check_module(node, node.module or "")
+                for alias in node.names:
+                    self.check_module(node, f"{node.module or ''}.{alias.name}")
 
         for path in paths:
             with self.subTest(path=path):
