@@ -10,6 +10,9 @@ from vllm.v1.worker.gpu.sample.output import MAX_COMPACT_SUPPORT, SamplingMaskTe
 
 _BLOCK_SIZE = 4096
 _BITS_PER_BYTE = 8
+_KEY_BYTES_PER_ELEMENT = 4
+# Bound the temporary float32 token-ID keys; chunks reuse this buffer.
+_MAX_KEY_BUFFER_BYTES = 64 * 1024 * 1024
 
 
 @triton.jit
@@ -25,11 +28,13 @@ def _pack_sampling_mask_kernel_ascend(
     packed_mask_row_stride,
     counts_ptr,
     vocab_size,
+    row_start,
     WRITE_KEYS: tl.constexpr,
     ROWS_PER_REQUEST: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    output_row = tl.program_id(0)
+    local_row = tl.program_id(0)
+    output_row = row_start + local_row
     req_idx = output_row // ROWS_PER_REQUEST
     slot_idx = output_row % ROWS_PER_REQUEST
     is_active = slot_idx < tl.load(num_sampled_tokens_ptr + req_idx)
@@ -59,7 +64,7 @@ def _pack_sampling_mask_kernel_ascend(
             # sentinel, so invalid lanes still rank below every finite token ID.
             key = tl.where(keep, -offsets.to(tl.float32), -3.4028234663852886e38)
             tl.store(
-                token_id_keys_ptr + output_row * token_id_keys_stride + offsets,
+                token_id_keys_ptr + local_row * token_id_keys_stride + offsets,
                 key,
                 mask=offsets < vocab_size,
             )
@@ -104,11 +109,6 @@ def sampling_mask_from_logits_npu(
     num_output_rows = num_reqs * rows_per_request
     # Static shapes only: no device-to-host reads of counts during capture.
     write_keys = num_output_rows > 0 and compact_width > 0
-    token_id_keys = torch.empty(
-        (num_output_rows, vocab_size if write_keys else 1),
-        dtype=torch.float32,
-        device=logits.device,
-    )
     packed_width = triton.cdiv(vocab_size, _BITS_PER_BYTE)
     packed_mask = torch.empty(
         (num_output_rows, packed_width),
@@ -116,7 +116,55 @@ def sampling_mask_from_logits_npu(
         device=logits.device,
     )
     counts = torch.empty(num_output_rows, dtype=torch.int32, device=logits.device)
-    if num_output_rows:
+    token_ids = torch.empty(
+        (num_output_rows, compact_width),
+        dtype=torch.int32,
+        device=logits.device,
+    )
+
+    if write_keys:
+        rows_per_chunk = max(1, _MAX_KEY_BUFFER_BYTES // (vocab_size * _KEY_BYTES_PER_ELEMENT))
+        chunk_capacity = min(num_output_rows, rows_per_chunk)
+        token_id_keys = torch.empty(
+            (chunk_capacity, vocab_size),
+            dtype=torch.float32,
+            device=logits.device,
+        )
+        for row_start in range(0, num_output_rows, rows_per_chunk):
+            chunk_rows = min(rows_per_chunk, num_output_rows - row_start)
+            _pack_sampling_mask_kernel_ascend[(chunk_rows,)](
+                logits,
+                logits.stride(0),
+                logits.stride(1),
+                cu_num_logits,
+                num_sampled_tokens,
+                token_id_keys,
+                token_id_keys.stride(0),
+                packed_mask,
+                packed_mask.stride(0),
+                counts,
+                vocab_size,
+                row_start,
+                WRITE_KEYS=True,
+                ROWS_PER_REQUEST=rows_per_request,
+                BLOCK_SIZE=_BLOCK_SIZE,
+            )
+            chunk_indices = torch.topk(
+                token_id_keys[:chunk_rows],
+                compact_width,
+                dim=1,
+                largest=True,
+                sorted=True,
+            ).indices
+            # TopK indices are int64; copy_ casts them to the int32 output.
+            token_ids[row_start : row_start + chunk_rows].copy_(chunk_indices)
+    elif num_output_rows:
+        # Compact IDs disabled: retain the packed-mask-only path.
+        token_id_keys = torch.empty(
+            (num_output_rows, 1),
+            dtype=torch.float32,
+            device=logits.device,
+        )
         _pack_sampling_mask_kernel_ascend[(num_output_rows,)](
             logits,
             logits.stride(0),
@@ -129,24 +177,9 @@ def sampling_mask_from_logits_npu(
             packed_mask.stride(0),
             counts,
             vocab_size,
-            WRITE_KEYS=write_keys,
+            0,
+            WRITE_KEYS=False,
             ROWS_PER_REQUEST=rows_per_request,
             BLOCK_SIZE=_BLOCK_SIZE,
-        )
-
-    if write_keys:
-        # Finite keys are unique. Sentinel ties affect only the unused tail.
-        token_ids = torch.topk(
-            token_id_keys,
-            compact_width,
-            dim=1,
-            largest=True,
-            sorted=True,
-        ).indices.to(torch.int32)
-    else:
-        token_ids = torch.empty(
-            (num_output_rows, compact_width),
-            dtype=torch.int32,
-            device=logits.device,
         )
     return SamplingMaskTensors(token_ids, packed_mask, counts, vocab_size, rows_per_request)
