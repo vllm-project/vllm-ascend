@@ -1,0 +1,7 @@
+pr: 28386
+entries:
+  - category: performance
+    text: >-
+      Eager Qwen3.5 deployments using DFlash with sequence parallelism and matching
+      target and draft TP sizes can now project token features locally on each rank,
+      reducing the data gathered for draft context on single-stage deployments.
