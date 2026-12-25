@@ -5232,7 +5232,7 @@ Select the tab that matches your deployment hardware.
               --max-model-len 1048576 \
               --max-num-batched-tokens 16384 \
               --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
+              --gpu-memory-utilization 0.92 \
               --max-num-seqs 500 \
               --trust-remote-code \
               --enforce-eager \
@@ -5356,7 +5356,7 @@ Select the tab that matches your deployment hardware.
               --max-model-len 1048576 \
               --max-num-batched-tokens 16384 \
               --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
+              --gpu-memory-utilization 0.92 \
               --max-num-seqs 500 \
               --trust-remote-code \
               --enforce-eager \
@@ -5473,7 +5473,7 @@ Select the tab that matches your deployment hardware.
               --max-model-len 1048576 \
               --max-num-batched-tokens 240 \
               --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
+              --gpu-memory-utilization 0.92 \
               --max-num-seqs 40 \
               --trust-remote-code \
               --quantization ascend \
@@ -5599,7 +5599,7 @@ Select the tab that matches your deployment hardware.
               --max-model-len 1048576 \
               --max-num-batched-tokens 240 \
               --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
+              --gpu-memory-utilization 0.92 \
               --max-num-seqs 40 \
               --trust-remote-code \
               --quantization ascend \
