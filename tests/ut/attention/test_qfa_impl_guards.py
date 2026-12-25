@@ -106,7 +106,10 @@ def test_static_kernel_plain_graph_capture_isolates_qfa_step_cache():
         qfa_int8_step_cache={},
     )
 
-    with patch("torch.npu.is_current_stream_capturing", return_value=True) as is_capturing:
+    # Patch the torch.npu object the implementation reads. String-target patch
+    # resolves sys.modules["torch.npu"], which another test in this xdist worker
+    # may have replaced without updating the attribute on torch.
+    with patch.object(torch.npu, "is_current_stream_capturing", return_value=True) as is_capturing:
         _, collected = impl._step_lengths(metadata, num_tokens=1)
         assert metadata.qfa_int8_step_cache == {}
 
@@ -134,7 +137,7 @@ def test_updatable_graph_capture_shares_qfa_step_lengths_across_layers():
     )
 
     with (
-        patch("torch.npu.is_current_stream_capturing", return_value=True),
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=True),
         patch.object(updatable_graph, "_ACTIVE_GRAPH", SimpleNamespace(get=lambda: graph)),
     ):
         first = impl._step_lengths(metadata, num_tokens=1)
