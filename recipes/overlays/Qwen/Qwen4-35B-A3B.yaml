@@ -572,6 +572,7 @@ variants:
     label: W4A8 (Ascend 910B)
     supported_hardware: [ascend_910b]
     supported_frontends: [python]
+    supported_features: [reasoning, tool_calling, spec_decoding]
     tp:
       ascend_910b: 2
     hardware_overrides:

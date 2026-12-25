@@ -15,6 +15,7 @@ from tests.ut.kvpp_utils import (
     make_dspark_kvpp_case,
     make_kvpp_config,
     make_kvpp_specs,
+    make_layer_cache_configs,
 )
 from vllm_ascend.core.kv_cache_placement import (
     apply_kvpp_kv_cache_plan,
@@ -38,7 +39,7 @@ class TestKVPPAllocation(TestCase):
             config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
         layers: dict[str, Any] = config.compilation_config.static_forward_context
         attach_kvpp_backends(layers, specs)
-        plan = create_kvpp_cache_allocation_plan(config, specs, 1)
+        plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), 1)
         worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs, num_blocks), plan)
         with (
             patch.object(attn_utils, "get_current_vllm_config", return_value=config),
@@ -82,7 +83,7 @@ class TestKVPPAllocation(TestCase):
         config, specs, drafts = make_dspark_kvpp_case(draft_names=draft_names)
         context = config.compilation_config.static_forward_context
         attach_kvpp_backends(context, specs, drafts=drafts)
-        plan = create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=rank)
+        plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs, drafts), kvpp_rank=rank)
         worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
         with (
             patch.object(attn_utils, "get_current_vllm_config", return_value=config),

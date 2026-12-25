@@ -3,7 +3,7 @@ import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-NANO_ARCHITECTURES = tuple(f"Mistral5For{task}" for task in ("CausalLM", "ConditionalGeneration"))
+from . import NANO_ARCHITECTURES
 
 
 class Mistral5NanoConfig(VerifyAndUpdateConfig):
@@ -16,9 +16,6 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
             raise ValueError("Ascend Mistral 5 currently supports the Nano and Flash preview checkpoints only")
         if model_config.dtype != torch.bfloat16:
             raise ValueError("Mistral 5 requires --dtype bfloat16")
-        mm = model_config.multimodal_config
-        if mm is not None and not mm.language_model_only:
-            raise ValueError("Mistral 5 requires --language-model-only")
         if model_config.quantization or model_config.quantization_config:
             raise ValueError("Mistral 5 uses the original MXFP4 checkpoint. Omit --quantization.")
         quant = model_config.model_arch_config.quantization_config
@@ -49,8 +46,16 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config):
         cache = vllm_config.cache_config
         parallel = vllm_config.parallel_config
-        if vllm_config.speculative_config:
-            raise ValueError("Mistral 5 does not support speculative decoding")
+        spec = vllm_config.speculative_config
+        if spec is not None:
+            if vllm_config.model_config.hf_text_config.hidden_size != 3072:
+                raise ValueError("Mistral 5 Flash requires speculation disabled")
+            if spec.method != "mtp" or not 1 <= spec.num_speculative_tokens <= 3:
+                raise ValueError("Nano supports native MTP with one to three draft tokens")
+            draft = getattr(spec, "draft_model_config", None)
+            text_config = getattr(draft, "hf_text_config", None)
+            if getattr(text_config, "model_type", None) != "mistral5_mtp":
+                raise ValueError("Nano requires its checkpoint's MTP head")
         if (
             cache.cache_dtype not in ("auto", "bfloat16")
             or cache.mamba_cache_dtype not in ("auto", "bfloat16")
@@ -84,5 +89,5 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
 def register_mistral5_config():
     from vllm.model_executor.models.config import register_model_config
 
-    for architecture in NANO_ARCHITECTURES:
+    for architecture in (*NANO_ARCHITECTURES, "Mistral5MTP"):
         register_model_config(architecture, Mistral5NanoConfig)

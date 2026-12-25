@@ -18,6 +18,7 @@ from vllm_ascend.models.mistral5.ops import (
     dequantize_expert_shard,
     route_tokens,
     routed_clamped_relu2,
+    write_decode_states,
 )
 
 
@@ -88,9 +89,32 @@ class TestMistral5Nano(unittest.TestCase):
         Mistral5NanoConfig.verify_and_update_model_config(model)
         self.assertEqual(text.nano_topk, 2048)
 
+    def test_multimodal_config(self):
+        for hidden_size, latent_size in ((3072, 768), (5632, 1536)):
+            with self.subTest(hidden_size=hidden_size):
+                text = SimpleNamespace(
+                    hidden_size=hidden_size, moe_latent_size=latent_size, linear_num_householder=3, index_topk=2048
+                )
+                vision = SimpleNamespace(image_token_id=10)
+                config = SimpleNamespace(
+                    hf_config=SimpleNamespace(text_config=text, vision_config=vision),
+                    hf_text_config=text,
+                    multimodal_config=SimpleNamespace(language_model_only=False),
+                    dtype=torch.bfloat16,
+                    quantization=None,
+                    quantization_config=None,
+                    model_arch_config=SimpleNamespace(quantization_config={"quant_method": "mistral5"}),
+                    max_model_len=2048,
+                )
+                Mistral5NanoConfig.verify_and_update_model_config(config)
+                self.assertFalse(config.multimodal_config.language_model_only)
+                self.assertIs(config.hf_config.vision_config, vision)
+                self.assertEqual(config.hf_config.text_config.nano_topk, 2048)
+                self.assertIsNone(config.model_arch_config.quantization_config)
+
     def test_nano_decode_graph_is_opt_in(self):
         config = SimpleNamespace(
-            model_config=SimpleNamespace(enforce_eager=True),
+            model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(hidden_size=3072)),
             compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL),
             cache_config=CacheConfig(enable_prefix_caching=False),
             parallel_config=ParallelConfig(tensor_parallel_size=4, distributed_executor_backend="mp"),
@@ -100,6 +124,20 @@ class TestMistral5Nano(unittest.TestCase):
         Mistral5NanoConfig.verify_and_update_config(config)
         self.assertEqual(config.cache_config.mamba_ssm_cache_dtype, "float32")
 
+        config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=4)
+        with self.assertRaisesRegex(ValueError, "one to three"):
+            Mistral5NanoConfig.verify_and_update_config(config)
+        config.speculative_config.num_speculative_tokens = 1
+        with self.assertRaisesRegex(ValueError, "checkpoint's MTP head"):
+            Mistral5NanoConfig.verify_and_update_config(config)
+        config.speculative_config.draft_model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="mistral5_mtp")
+        )
+        Mistral5NanoConfig.verify_and_update_config(config)
+        config.model_config.hf_text_config.hidden_size = 5632
+        with self.assertRaisesRegex(ValueError, "Flash requires speculation disabled"):
+            Mistral5NanoConfig.verify_and_update_config(config)
+        config.speculative_config = None
         config.model_config.enforce_eager = False
         config.compilation_config = CompilationConfig()
         Mistral5NanoConfig.verify_and_update_config(config)
@@ -159,9 +197,15 @@ class TestMistral5Nano(unittest.TestCase):
         self._initialize_checkpoints(layer, enabled=False)
         self.assertIsNone(attention.NanoGDP.get_cache_checkpoint_alignment(layer))
         self.assertFalse(getattr(layer, "_ascend_internal_checkpoint_enabled", False))
-        config.speculative_config = SimpleNamespace()
-        with self.assertRaisesRegex(ValueError, "speculative"):
-            Mistral5NanoConfig.verify_and_update_config(config)
+        # Prefix caching and native MTP are accepted together; speculation
+        # keeps the checks the shared hook already applies.
+        config.model_config.hf_text_config = SimpleNamespace(hidden_size=3072)
+        config.speculative_config = SimpleNamespace(
+            method="mtp",
+            num_speculative_tokens=2,
+            draft_model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="mistral5_mtp")),
+        )
+        Mistral5NanoConfig.verify_and_update_config(config)
 
     def test_gdp_checkpoints_snapshot_padded_values_and_store_cache_rows(self):
         attention = self._import_nano("attention")
@@ -311,6 +355,7 @@ class TestMistral5Nano(unittest.TestCase):
 
         layer = SimpleNamespace(
             num_householder=3,
+            num_spec=0,
             local_v_heads=1,
             head_v_dim=1,
             # Narrow synthetic heads, with the kernels patched out: no padding.
@@ -325,7 +370,7 @@ class TestMistral5Nano(unittest.TestCase):
             o_norm=lambda x, _: x,
             o_proj=lambda x: (x, None),
         )
-        for name in ("_prefill", "_conv_filter", "_prefill_conv"):
+        for name in ("_prefill", "_conv_filter", "_prefill_conv", "_regular"):
             setattr(layer, name, getattr(attention.NanoGDP, name).__get__(layer))
 
         def run(*spans):
@@ -351,6 +396,7 @@ class TestMistral5Nano(unittest.TestCase):
                 prefill_state_indices=torch.tensor([slot for *_, slot in spans[decodes:]]),
                 prefill_has_initial_state=torch.tensor([start > 0 for start, _, _ in spans[decodes:]]),
                 checkpoint=None,
+                num_spec_decodes=0,
             )
             layer._metadata = lambda: meta
             positions = torch.cat([torch.arange(start, end) for start, end, _ in spans])
@@ -379,6 +425,73 @@ class TestMistral5Nano(unittest.TestCase):
         for slot in (1, 2):
             torch.testing.assert_close((conv[0], state[0]), (conv[slot], state[slot]))
 
+        # Resume from column 1 after a partial rejection, with one fewer token in the next window.
+        conv[0].zero_()
+        state[0].zero_()
+        meta = SimpleNamespace(
+            spec_state_indices_tensor=torch.tensor([[0, 1, 0]]),
+            spec_query_start_loc=torch.tensor([0, 2]),
+            num_accepted_tokens=torch.tensor([2]),
+        )
+        x, _, decay, beta = layer._project(hidden[1:3])
+
+        def gather(cache, packed, slots, *args, write_back):
+            self.assertFalse(write_back)
+            packed[: slots.numel()].copy_(cache[slots])
+
+        def recurrent(*, q, k, v, g, beta, o, h0, ht, ssm_state_indices, num_accepted_tokens, **kwargs):
+            slots = ssm_state_indices[0]
+            current = h0[slots[num_accepted_tokens.item() - 1]]
+            for i, slot in enumerate(slots):
+                key = k.flatten(0, 1)[i]
+                current = current * g.flatten(0, 1)[i].exp()
+                error = v.flatten(0, 1)[i] - (current * key).sum(-1)
+                current = current + beta.flatten(0, 1)[i] * error.unsqueeze(-1) * key
+                o.flatten(0, 1)[i] = (current * q.flatten(0, 1)[i]).sum(-1)
+                if slot:
+                    ht[slot] = current
+
+        with (
+            patch.object(attention, "write_decode_states") as write,
+            patch("vllm_ascend.models.mistral5.ops.fused_recurrent_gated_delta_rule_fwd_kernel") as kernel,
+            patch("vllm_ascend.models.mistral5.ops.copy_conv_state", gather),
+            patch.object(attention, "chunk_gated_delta_rule", chunk_reference),
+            patch.object(attention, "causal_conv1d_update_varlen", conv_update),
+            patch.object(attention, "causal_conv1d_fn", conv_prefill),
+            patch.object(attention, "gather_ssm_states", gather_states),
+            patch.object(attention, "scatter_ssm_states_", scatter_states),
+            patch.object(attention, "gated_delta_net_decode", decode_reference),
+        ):
+            kernel.__getitem__.return_value.side_effect = recurrent
+            out = attention.NanoGDP._verify(layer, meta, (conv, state, weight), x, decay, beta)
+            # The mocked writeback leaves slot 1 where the loop above left it,
+            # so the same two tokens replayed there are the reference.
+            expected = torch.cat(run((1, 2, 1)) + run((2, 3, 1)))
+        self.assertEqual(write.call_args.args[4].tolist(), [0, 1, -1])
+        torch.testing.assert_close(out.flatten(1), expected)
+        torch.testing.assert_close(tuple(t[1] for t in write.call_args.args[2:4]), (conv[1], state[1]))
+
+    def test_decode_writeback_skips_null_and_empty_rows(self):
+        def copy_rows(cache, packed, indices, starts, packed_indices, *, write_back):
+            self.assertTrue(write_back)
+            self.assertTrue(packed.is_contiguous())
+            active = (indices >= 0) & (starts[1:] > starts[:-1])
+            cache[indices[active]] = packed[active]
+
+        slots = torch.tensor([2, 0, 1, 3])
+        offsets = torch.tensor([0, 1, 2, 3, 3], dtype=torch.int32)
+        history = torch.arange(60).view(4, 5, 3).bfloat16()
+        state = torch.arange(96).view(4, 2, 3, 4).float()
+        conv_cache = torch.full((4, 3, 5), -1, dtype=torch.bfloat16).transpose(1, 2)
+        pages = torch.full((4, 28), -1.0)
+        state_cache = pages[:, :24].view_as(state)
+        with patch("vllm_ascend.models.mistral5.ops.copy_conv_state", copy_rows):
+            write_decode_states(conv_cache, state_cache, history, state, slots, offsets)
+        for cache, updates in ((conv_cache, history), (state_cache, state)):
+            torch.testing.assert_close(cache[[2, 1]], updates[[0, 2]])
+            self.assertTrue((cache[[0, 3]] == -1).all())
+        self.assertTrue((pages[:, 24:] == -1).all())
+
     def test_tp_experts_preserve_mx_groups_in_matmul_layout(self):
         buffer = torch.empty(8, 64, dtype=torch.uint8)
         scales = torch.arange(32, dtype=torch.uint8).view(8, 4) % 7 + 124
@@ -403,6 +516,7 @@ class TestMistral5Nano(unittest.TestCase):
         loader.num_moe_layers = loader.num_routed_experts = 1
         loader._packed_weights_mapper = lambda: None
         loader.model = torch.nn.Module()
+        loader.model.sparse = True
         layer = torch.nn.Module()
         loader.model.layers = torch.nn.ModuleList([layer])
         layer.mlp = torch.nn.Module()

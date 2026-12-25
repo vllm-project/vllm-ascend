@@ -26,6 +26,7 @@ from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varl
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 
 from .gdp_metadata import NanoGDPBackend
+from .ops import read_gdp_states, verify_gdp_window, write_decode_states
 from .sparse import NanoIndexer, NanoSparseAttention, NanoSparseBackend, sparse_mqa
 
 
@@ -195,19 +196,82 @@ class NanoGDP(MistralGDPAttention):
             raise ValueError("Nano GDP expects one token per decode request")
         if not metadata.num_actual_tokens:
             return torch.zeros_like(hidden_states)
-        offsets = metadata.non_spec_query_start_loc
-        slots = metadata.non_spec_state_indices_tensor[: offsets.numel() - 1]
         num_tokens = metadata.num_actual_tokens
         if qkv_gate_input is not None:
             qkv_gate_input = qkv_gate_input[:num_tokens]
         mixed, gate, decay, beta = self._project(hidden_states[:num_tokens], qkv_gate_input)
 
-        # The convolution pages hold [blocks, channels, inputs]; both kernels
-        # read them transposed, and the checkpoint exporter as they are.
-        conv_pages = self._conv_state_and_weight()[0]
+        # The pages hold [blocks, channels, inputs]. Speculation reserves
+        # trailing rollback inputs that neither path below reads.
+        conv_pages, weight = self._conv_state_and_weight()
+        caches = conv_pages[..., : weight.size(1) - 1], self.kv_cache[1], weight
+        if not metadata.num_spec_decodes:
+            output = self._regular(metadata, caches, positions, mixed, decay, beta)
+        elif not (num_decodes or metadata.num_prefills):
+            output = self._verify(metadata, caches, mixed, decay, beta)
+        else:
+            spec, regular = metadata.spec_token_indx.long(), metadata.non_spec_token_indx.long()
+            verified = self._verify(metadata, caches, mixed[spec], decay[spec], beta[spec])
+            normal = self._regular(metadata, caches, positions[regular], mixed[regular], decay[regular], beta[regular])
+            output = verified.new_zeros(num_tokens, self.local_v_heads, self.head_v_dim)
+            output.index_copy_(0, spec, verified)
+            output.index_copy_(0, regular, normal)
+        output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
+        padding = hidden_states.size(0) - num_tokens
+        if padding:
+            output = torch.nn.functional.pad(output, (0, 0, 0, padding))
+        return output
+
+    def _verify(self, metadata, caches, mixed, decay, beta):
+        conv_cache, state_cache, weight = caches
+        slots = metadata.spec_state_indices_tensor
+        rows, width = slots.shape
+        starts = metadata.spec_query_start_loc[: rows + 1]
+        # The count includes the sampled token. Both caches must resume
+        # from the same column, including after a partial rejection.
+        accepted = metadata.num_accepted_tokens[:rows].long().clamp(1, width)
+        source = slots.gather(1, (accepted - 1)[:, None]).flatten()
+        history, state = read_gdp_states(conv_cache, state_cache, source, starts)
+        n = mixed.size(0)
+        if n != rows * width:
+            # A partial window can occur at the request's length limit.
+            indices = starts[:-1, None].long() + torch.arange(width, device=mixed.device)
+            valid = indices < starts[1:, None]
+            slots = slots.masked_fill(~valid, -1)
+            take = indices.flatten().clamp_max(n - 1)
+            mixed, decay, beta = (x.index_select(0, take) for x in (mixed, decay, beta))
+
+        inputs = torch.cat((history, mixed.view(rows, width, -1)), dim=1)
+        windows = inputs.unfold(1, weight.size(1), 1)
+        filtered = torch.nn.functional.silu((windows.float() * weight.float()).sum(-1)).to(mixed.dtype)
+        q, k, v = self._split_qkv(filtered.flatten(0, 1))
+        q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
+        output, snapshots = verify_gdp_window(q, k, v, decay, beta, state, width)
+        dest = slots.flatten().long()
+        offsets = torch.arange(dest.numel() + 1, device=dest.device, dtype=torch.int32)
+        write_decode_states(
+            conv_cache,
+            state_cache,
+            windows[..., 1:].flatten(0, 1),
+            snapshots,
+            dest,
+            offsets,
+        )
+        if n == rows * width:
+            return output
+        restored = output.new_zeros(n + 1, *output.shape[1:])
+        restored.index_copy_(0, indices.masked_fill(~valid, n).flatten(), output)
+        return restored[:n]
+
+    def _regular(self, metadata, caches, positions, mixed, decay, beta):
+        # Both convolution kernels read the pages transposed; the checkpoint
+        # exporter reads them as they are.
+        conv_pages, state_cache, _ = caches
         conv_cache = conv_pages.transpose(1, 2)
-        state_cache = self.kv_cache[1]
-        output = mixed.new_empty(num_tokens, self.local_v_heads, self.head_v_dim)
+        num_decodes = metadata.num_decodes
+        offsets = metadata.non_spec_query_start_loc
+        slots = metadata.non_spec_state_indices_tensor[: offsets.numel() - 1]
+        output = mixed.new_empty(mixed.size(0), self.local_v_heads, self.head_v_dim)
         if num_decodes:
             # Decodes update their slots in place; null-block graph padding is skipped.
             rows = slice(0, num_decodes)
@@ -261,10 +325,6 @@ class NanoGDP(MistralGDPAttention):
                     self, checkpoint, mixed[rows], conv_pages, metadata.prefill_query_start_loc, snapshots
                 )
             scatter_ssm_states_(state_cache, prefill_slots, state.contiguous())
-        output, _ = self.o_proj(self.o_norm(output.flatten(1), gate))
-        padding = hidden_states.size(0) - num_tokens
-        if padding:
-            output = torch.nn.functional.pad(output, (0, 0, 0, padding))
         return output
 
 
