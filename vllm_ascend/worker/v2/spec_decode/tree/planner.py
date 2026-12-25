@@ -109,7 +109,10 @@ def comb_tree(
         parent.append(spine_pos[-1])
         spine_pos.append(len(parent) - 1)
 
-    for d, slen in enumerate(side_lens):
+    # Emit side branches from deepest spine node back to root so the resulting
+    # parent array is in strict DFS pre-order (no backtracking into closed subtrees).
+    for d in range(len(side_lens) - 1, -1, -1):
+        slen = side_lens[d]
         if slen < 0:
             raise ValueError(f"side branch length at depth {d} must be non-negative, got {slen}")
         if slen == 0:
@@ -186,7 +189,13 @@ def plan_batch_trees(
     # Global priority list: sort by (-cum_prob, req_idx, cand_id) so parents precede children.
     global_cands: list[tuple[float, int, int, int, int]] = []
     for r, cands in enumerate(candidates_per_req):
+        seen_cids: set[int] = set()
         for cp, tok_id, cid, pcid in cands:
+            if cid < 1:
+                raise ValueError(f"request {r} has invalid cand_id {cid}; must be >= 1")
+            if cid in seen_cids:
+                raise ValueError(f"request {r} has duplicate cand_id {cid}")
+            seen_cids.add(cid)
             global_cands.append((cp, r, cid, pcid, tok_id))
     global_cands.sort(key=lambda x: (-x[0], x[1], x[2]))
 
