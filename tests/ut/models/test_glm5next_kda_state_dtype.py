@@ -9,6 +9,7 @@ from vllm.config import CacheConfig
 
 from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 from vllm_ascend.models.glm5next.model import Glm5NextForCausalLM, Glm5NextForConditionalGeneration
+from vllm_ascend.ops import kda as kda_ops
 
 
 def make_layer_and_config(ssm_dtype, conv_dtype="auto"):
@@ -62,3 +63,34 @@ def test_kda_rejects_unsupported_recurrent_state_dtype():
         layer.get_state_dtype()
     with pytest.raises(ValueError, match="KDA recurrent state supports only"):
         Glm5NextForCausalLM.get_mamba_state_dtype_from_config(config)
+
+
+@pytest.mark.parametrize(
+    "case,heads,batched,scheduled,extra,alignment",
+    [
+        ("limit", 4, 131072, None, None, 32),
+        ("scheduled_limit", 8, 131104, 131072, None, 32),
+        ("unsupported_heads", 2, 24576, None, None, None),
+        ("too_many_tokens", 4, 131073, None, None, None),
+        ("no_prefix_cache", 4, 24576, None, None, None),
+        ("missing_op", 4, 24576, None, None, None),
+        ("shared_buffers", 4, 24576, None, {"use_layerwise": True, "layerwise_num_shared_buffers": 1}, None),
+        ("layerwise", 4, 24576, None, {"use_layerwise": True}, None),
+        ("bulk", 4, 24576, None, {"use_layerwise": False}, 32),
+    ],
+)
+def test_kda_checkpoint_alignment(monkeypatch, case, heads, batched, scheduled, extra, alignment):
+    layer, config = make_layer_and_config("auto")
+    layer.local_num_heads = heads
+    config.scheduler_config = SimpleNamespace(max_num_batched_tokens=batched, max_num_scheduled_tokens=scheduled)
+    config.kv_transfer_config = None
+    if extra is not None:
+        config.kv_transfer_config = SimpleNamespace(
+            kv_connector="AscendStoreConnector", kv_role="kv_producer", kv_connector_extra_config=extra
+        )
+    layer.cache_config.enable_prefix_caching = case != "no_prefix_cache"
+    monkeypatch.setattr(kda_ops, "load_flashinfer_kda", lambda: None if case == "missing_op" else object())
+    layer._init_kda_checkpoints(config)
+    assert layer.get_cache_checkpoint_alignment() == alignment
+    assert layer._ascend_internal_checkpoint_enabled is (alignment is not None)
+    assert hasattr(layer, "_checkpoint_exporter") is (alignment is not None)

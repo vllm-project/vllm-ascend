@@ -859,7 +859,11 @@ def test_glm5_next_single_cacheable_group_ignores_private_tail_block_size() -> N
     assert resolve_kv_cache_block_sizes(kv_cache_config, vllm_config) == (384, 384)
 
 
-def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> None:
+def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager(monkeypatch) -> None:
+    # Each xdist worker can run this test before any other cache test.
+    monkeypatch.setattr(KVCacheSpecRegistry, "_managers", {})
+    monkeypatch.setattr(KVCacheSpecRegistry, "_uniform_types", {})
+    register_all_kvcache_specs(None)
     c128_spec = MLAAttentionSpec(
         block_size=128 * 128,
         num_kv_heads=1,
