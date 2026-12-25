@@ -961,29 +961,13 @@ vllm serve Qwen/Qwen3.6-35B-A3B \
     method and window, draft checkpoint if used, prefix-caching settings,
     state dtypes, and convolution layout.
 
-**MemCache pooling with Qwen3.8-Flash-Next and Qwen4-35B-A3B**
-
-Enable `--use-replayssm` on both Prefill and Decode with speculative decoding.
-Use PP, PCP and DCP of 1 on each side. Configure the built-in `MultiConnector`
-with exactly two children, `MooncakeConnectorV2` for P/D transfer and
-`AscendStoreConnector` with `backend="memcache"` for pooling. Give both children
-the same role as their parent (`kv_producer` on Prefill, `kv_consumer` on Decode).
-
-Start with prefix caching enabled on both roles. By default, Prefill reads
-and writes the pool and Decode receives committed state via Mooncake.
-On versions that support capacity-only Decode, you can disable prefix caching
-on Decode if both `enable_lookup` and `save_decode_cache` are false.
-
-AscendStore controls lookup, Decode writes and layerwise transfers. To reuse
-blocks across roles, use matching storage modes and hash settings. Verify that
-the next request restores the generated prefix and its GDN checkpoint before
-relying on Decode writes. Leave `store_tp_size` unset because the shared
-layout cannot represent the local Replay tensor.
-
-For GDN layers, the pool stores the convolution state and checkpoint.
-Replay records stay local. To verify an external hit, repeat a prefix after
-evicting it locally and check the [MemCache backend](kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
-read counters.
+For MemCache pooling on Qwen3.8-Flash-Next and Qwen4-35B-A3B, enable
+`--use-replayssm` on both roles with PP, PCP and DCP set to 1. Use the built-in
+`MultiConnector` with `MooncakeConnectorV2` and `AscendStoreConnector`
+(`backend="memcache"`). Match both child roles to the parent and leave
+`store_tp_size` unset. On Qwen4 with Ascend 950DT, we verified layerwise
+Prefill reads and writes with Decode contributing pool capacity and receiving
+state via Mooncake (`enable_lookup=false`, `save_decode_cache=false` on Decode).
 
 #### Dynamic Speculative Decoding
 
