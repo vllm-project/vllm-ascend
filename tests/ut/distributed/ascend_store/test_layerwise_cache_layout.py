@@ -30,6 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    CacheReusePolicy,
     LayerwiseCacheConfig,
     allocate_cache_backing,
     apply_layerwise_kv_cache_plan,
@@ -86,7 +87,7 @@ def _plan(config, runtime, rules):
         config,
         runtime,
         runtime.kv_transfer_config.kv_connector_extra_config,
-        spec_reuse_rules=rules,
+        reuse_policy=CacheReusePolicy(spec_reuse_rules=rules),
     ).build()
 
 
