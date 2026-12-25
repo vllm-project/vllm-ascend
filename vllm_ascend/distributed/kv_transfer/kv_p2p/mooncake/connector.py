@@ -274,7 +274,9 @@ class MooncakePullConnector(MooncakeBaseConnector):
             return _MemFabricPullWorker(vllm_config, str(self.engine_id), kv_cache_config)
         worker = MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
         if (transfer.kv_connector_extra_config or {}).get("enable_heterogeneous_kv_transfer", False):
-            from .heterogeneous_adapter import MooncakeHeterogeneousAdapter
+            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
+                MooncakeHeterogeneousAdapter,
+            )
 
             worker.transfer_policy = MooncakeHeterogeneousAdapter()
         return worker

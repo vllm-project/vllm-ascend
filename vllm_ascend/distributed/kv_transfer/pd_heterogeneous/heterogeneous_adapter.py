@@ -7,9 +7,14 @@ from dataclasses import dataclass
 import msgspec
 import torch
 
-from ...pd_heterogeneous.planning import TransferPlanner
-from ...pd_heterogeneous.strategies.registry import BUILTIN_TRANSFER_STRATEGIES
-from ...pd_heterogeneous.transfer_contract import CacheTransferStrategy, LayoutOffer, TransferPlan, WorkerLayout
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.planning import TransferPlanner
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.strategies.registry import BUILTIN_TRANSFER_STRATEGIES
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import (
+    CacheTransferStrategy,
+    LayoutOffer,
+    TransferPlan,
+    WorkerLayout,
+)
 
 STAGING_ALIGNMENT_BYTES = 2 * 1024 * 1024
 

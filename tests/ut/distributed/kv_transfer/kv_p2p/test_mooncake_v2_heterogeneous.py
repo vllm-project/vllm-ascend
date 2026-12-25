@@ -6,7 +6,7 @@ import msgspec
 import pytest
 import torch
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heterogeneous_adapter import (
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
     STAGING_ALIGNMENT_BYTES,
     MooncakeHeterogeneousAdapter,
 )

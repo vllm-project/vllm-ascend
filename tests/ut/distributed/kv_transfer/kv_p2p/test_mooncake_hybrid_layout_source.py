@@ -63,7 +63,7 @@ def test_heterogeneous_diagnostics_and_file_gated_clamp_are_removed() -> None:
     assert "/tmp/kv_clamp_en" not in source
     assert "canonical.clamp_" not in source
 
-    policy = (KV_P2P / "mooncake" / "heterogeneous_adapter.py").read_text(encoding="utf-8")
+    policy = (PD_HETEROGENEOUS / "heterogeneous_adapter.py").read_text(encoding="utf-8")
     assert "Registered heterogeneous KV staging buffer" not in policy
 
 

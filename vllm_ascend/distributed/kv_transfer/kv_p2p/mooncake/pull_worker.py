@@ -70,8 +70,10 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
 )
 
 if TYPE_CHECKING:
-    from ...pd_heterogeneous.transfer_contract import TransferPlan
-    from .heterogeneous_adapter import MooncakeHeterogeneousAdapter
+    from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
+        MooncakeHeterogeneousAdapter,
+    )
+    from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import TransferPlan
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):

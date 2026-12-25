@@ -71,7 +71,9 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
-    from .heterogeneous_adapter import MooncakeHeterogeneousAdapter
+    from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
+        MooncakeHeterogeneousAdapter,
+    )
 
 
 def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tensor, ...]) -> bool:
