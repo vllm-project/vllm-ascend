@@ -27,6 +27,7 @@ class ChunkedTokenDatabase:
         partitions: list[int] | None,
         hash_block_size: int | None = None,
     ):
+        self.unowned_pp_group_ids: frozenset[int] = frozenset()
         self.metadata = metadata
         self.block_size = block_size
         # Raw per-group buffers, kept alongside the layouts for local

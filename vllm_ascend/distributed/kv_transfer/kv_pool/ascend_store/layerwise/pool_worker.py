@@ -175,6 +175,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if self.layerwise_backend is not None and self.layerwise_data_plane is not None
             else None
         )
+        if self.use_layerwise_transfer and self.layerwise_keys is not None and self.layerwise_keys.owner_stages:
+            owners = self.layerwise_keys.owner_stages
+            self.cacheable_group_ids = [
+                i for i in self.cacheable_group_ids if self.pp_rank in owners.get(i, range(self.pp_size))
+            ]
         # The plane routes the plane-specific parts of each transfer step; it
         # resolves worker helpers at call time, so post-init flag adjustments
         # in tests keep affecting it.

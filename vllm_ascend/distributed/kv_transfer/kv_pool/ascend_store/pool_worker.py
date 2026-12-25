@@ -45,9 +45,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVI
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     PoolCachePolicy,
     get_group_cache_family,
-    get_sharded_mamba_group_ids,
     infer_group_cache_families,
+    infer_sharded_mamba_group_ids,
     infer_tp_mismatch_info,
+    native_pp_group_owners,
     uses_hybrid_kv_cache,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
@@ -257,9 +258,12 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         )
         self.block_size = self.grouped_block_size[0]
         self.num_kv_cache_groups = len(self.grouped_block_size)
-        self.kv_cache_group_families = infer_group_cache_families(kv_cache_groups, self.compress_ratios, self.hf_config)
+        # Empty PP projections lack the specs needed for key families and state sharding.
+        global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ())
+        key_groups = global_groups if self.pp_size > 1 and global_groups else kv_cache_groups
+        self.kv_cache_group_families = infer_group_cache_families(key_groups, self.compress_ratios, self.hf_config)
         self.group_uses_align_state = self._infer_group_uses_align_state()
-        self.sharded_mamba_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
+        self.sharded_mamba_group_ids = infer_sharded_mamba_group_ids(key_groups)
 
         logger.info(
             "use_hybrid: %s, use_mamba: %s, num_kv_cache_groups: %s, hash_block_size: %s, lcm_block_size: %s",
@@ -270,18 +274,12 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             self.lcm_block_size,
         )
 
-    def _collect_group_pp_ranks(self) -> tuple[tuple[int, ...], ...] | None:
-        """Collect the PP ranks that own each projected global cache group."""
+    def _collect_group_pp_ranks(self) -> dict[int, tuple[int, ...]]:
         if self.kv_cache_config is None or self.pp_size <= 1 or self.use_layerwise:
-            return None
-        local_groups = tuple(bool(group.layer_names) for group in self.kv_cache_config.kv_cache_groups)
-        gathered: list[tuple[bool, ...]] = [()] * self.pp_size
-        torch.distributed.all_gather_object(gathered, local_groups, group=get_pp_group().cpu_group)
-        owners = tuple(
-            tuple(rank for rank, rank_groups in enumerate(gathered) if rank_groups[group_id])
-            for group_id in range(len(local_groups))
-        )
-        assert all(owners), "Each global cache group must have at least one PP owner"
+            return {}
+        owners = native_pp_group_owners(self.kv_cache_config)
+        if len(owners) != len(self.kv_cache_config.kv_cache_groups):
+            raise ValueError("Each global cache group must have at least one PP owner")
         return owners
 
     def _compute_use_hybrid(self, vllm_config, kv_cache_groups) -> bool:
@@ -426,6 +424,9 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self.token_database = ChunkedTokenDatabase(
             self.metadata, self.grouped_block_size, partitions, hash_block_size=self.hash_block_size
         )
+        self.token_database.unowned_pp_group_ids = frozenset(
+            i for i, ranks in self._group_pp_ranks.items() if self.pp_rank not in ranks
+        )
         self.cache_coordinator = None if self.capacity_only else self._build_cache_coordinator()
         self.token_database.cache_coordinator = self.cache_coordinator
 
@@ -466,9 +467,13 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
     def _init_kv_events(self, vllm_config) -> None:
         kv_event_config = vllm_config.kv_events_config
-        self.enable_kv_events = False
-        if kv_event_config and kv_event_config.enable_kv_cache_events:
-            self.enable_kv_events = True
+        self.enable_kv_events = bool(kv_event_config and kv_event_config.enable_kv_cache_events)
+        # DCP partitions the TP/PCP workers; it adds no extra ranks.
+        self.group_event_worker_counts = {
+            i: len(ranks) * self.tp_size * self.pcp_size
+            for i, ranks in self._group_pp_ranks.items()
+            if self.enable_kv_events and len(ranks) < self.pp_size
+        }
 
     def _stop_transfer_threads(self) -> None:
         threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
@@ -1131,10 +1136,9 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         """Per-group count of aggregated workers that do not report one block.
 
         The output aggregator counts every PP, TP and PCP worker. A logical
-        block is complete when ``reports * factor >= num_workers``. PP stages
-        store different layers of the same block, so they stay in the report
-        count. ``put_step`` replicas and PCP ranks own different blocks, so
-        they multiply the factor. Under DCP with replicated KV
+        block is complete when reports times the factor cover all workers
+        on the PP stages that own the group. ``put_step`` replicas and PCP ranks
+        own different blocks, so they multiply the factor. Under DCP with replicated KV
         (``put_step == tp_size``, e.g. MLA), block ownership rotates across
         the DCP replica groups and the factor is the group count, so the
         quorum closes exactly when the duty group's members have reported;
@@ -1197,7 +1201,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         # Keep each rank shard's block/layer keys contiguous to match
         # lookup_scheduler()'s [rank_shard][block] result slicing.
         expanded: list[str] = []
-        pp_ranks = self._group_pp_ranks[group_id] if self._group_pp_ranks is not None else range(self.pp_size)
+        pp_ranks = self._group_pp_ranks[group_id] if self._group_pp_ranks else range(self.pp_size)
         if self.tp_mismatch:
             # TP-mismatch peers publish with a different TP layout; keep the
             # cross-product expansion over the effective TP size.
