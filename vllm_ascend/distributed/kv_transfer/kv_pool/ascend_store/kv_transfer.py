@@ -19,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     Backend,
     BatchResultShapeError,
     require_aligned_batch_results,
+    writer_state_getter,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
@@ -74,7 +75,7 @@ def _get_bulk_by_memory_location_with_state(
 
     results = [-1] * len(keys)
     writer_unknown = False
-    get_with_state = getattr(backend, "get_with_writer_state", None)
+    get_with_state = writer_state_getter(backend)
     for memory_location, indices in indices_by_location.items():
         if not indices:
             continue
@@ -249,6 +250,10 @@ class KVTransferThread(threading.Thread):
         self._fatal_error: BaseException | None = None
         self.save_disabled = threading.Event()
         self.load_disabled = threading.Event()
+        # The repair-evidence hand-off buffer: installed by the receiving
+        # subclass (KVCacheStoreRecvingThread) when the evidence path is on;
+        # None here means the path is disabled for a plain transfer thread.
+        self._evidence_buffer: Any | None = None
         # Liveness statements of receives that failed with an unknown transport
         # writer state; drained by the worker's get_load_attestations().
         self.non_terminal_attestations: list = []
@@ -1770,7 +1775,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             load_get_start = time.perf_counter()
             writer_unknown = False
             if memory_locations is None:
-                get_with_state = getattr(self.m_store, "get_with_writer_state", None)
+                get_with_state = writer_state_getter(self.m_store)
                 if get_with_state is not None:
                     ret, writer_unknown = get_with_state(key_list, addr_list, size_list)
                 else:
