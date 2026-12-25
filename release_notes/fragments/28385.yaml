@@ -2,8 +2,10 @@ pr: 28385
 entries:
   - category: bugfix
     text: >-
-      Fixed unquantized MoE models that use model-specific expert loaders (such as
-      models served with `--model-impl transformers` or GPT-OSS) silently falling
-      back to non-310P MoE execution on Ascend 310P. No configuration change is
-      required.
+      Fixed unquantized SiLU MoE models that use model-specific expert loaders
+      (such as models served with `--model-impl transformers`) silently falling
+      back to non-310P MoE execution on Ascend 310P. Unsupported unquantized
+      310P MoE configurations (expert biases or non-SiLU activations) now raise
+      `NotImplementedError` before inference instead of failing silently or
+      crashing during forward.
     hardware: [310P]

@@ -31,6 +31,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import (
 )
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
+from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp as shared_apply_moe_mlp
 from vllm_ascend.quantization.quant_type import QuantType
 
 
@@ -187,6 +188,21 @@ class TestUnquantHooks310(TestBase):
         self.assertTrue(method.supports_fused_activation("swiglu"))
         self.assertTrue(method.supports_fused_activation(MoEActivation.SILU))
         self.assertFalse(method.supports_fused_activation(MoEActivation.GELU))
+
+    def test_shared_apply_moe_mlp_rejects_unsupported_activation(self):
+        method, _, layer = self._build_method_and_input()
+        mlp_compute_input = build_mlp_compute_input_fixture(
+            hidden_states=torch.randn(4, 8, dtype=torch.float16),
+            w1=layer.w13_weight,
+            w2=layer.w2_weight,
+            group_list=torch.tensor([2, 4], dtype=torch.int64),
+            with_quant=False,
+            group_list_type=0,
+            layer=layer,
+            activation=MoEActivation.SWIGLUOAI,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "swigluoai"):
+            shared_apply_moe_mlp(mlp_compute_input, method)
 
     def test_process_weights_after_loading_preserves_param_objects_and_nz_base_shape(self):
         loader = object()

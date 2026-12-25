@@ -214,6 +214,38 @@ def test_factory_real_dispatch_preserves_310p_routed_experts(routed_experts_cls)
     assert type(experts.quant_method) is AscendUnquantizedFusedMoEMethod310
 
 
+@pytest.mark.parametrize(
+    ("extra_kwargs", "match"),
+    [
+        pytest.param({"has_bias": True}, "expert biases", id="has-bias"),
+        pytest.param({"activation": "swigluoai"}, "swigluoai", id="unsupported-activation"),
+    ],
+)
+def test_factory_real_dispatch_rejects_unsupported_310p_unquantized_config(extra_kwargs, match):
+    vllm_config = VllmConfig()
+    init_ascend_config(vllm_config)
+    try:
+        with (
+            patch.dict(op_registry_oot, {"RoutedExperts": AscendRoutedExperts310}, clear=True),
+            set_current_vllm_config(vllm_config),
+            pytest.raises(NotImplementedError, match=match),
+        ):
+            patch_fused_moe._ascend_FusedMoE(
+                num_experts=4,
+                top_k=2,
+                hidden_size=16,
+                intermediate_size=32,
+                params_dtype=torch.float16,
+                tp_size=1,
+                dp_size=1,
+                pcp_size=1,
+                routed_experts_cls=_CustomRoutedExperts,
+                **extra_kwargs,
+            )
+    finally:
+        clear_ascend_config()
+
+
 @pytest.mark.parametrize("scale_output", [False, True])
 @pytest.mark.parametrize("guard_shared", [False, True])
 def test_factory_maps_legacy_scaling_to_the_active_native_contract(scale_output, guard_shared):
