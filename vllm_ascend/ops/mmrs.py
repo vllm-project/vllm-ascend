@@ -5,12 +5,14 @@
 # TODO: The scenarios where this operator pays off are not fully determined
 # yet, so this is a temporary standalone implementation. Once the benefits
 # are confirmed, it will be moved into RowParallelLinear.
+from typing import Literal
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -32,12 +34,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MM + ReduceScatter. Both paths return the SP token shard, so the caller
     receives the same output layout from either path.
 
-    A PCP projection can opt in by passing its PCP group. In that mode the
-    input must contain this rank's local feature shard and the result is
-    the PCP token shard. The caller can supply rank-ordered row
-    indices, or omit them if the input is already in scatter order. Any
-    independent TP reduction belongs to the caller. Pass no attention
-    layer name to use the unfused projection and ReduceScatter only.
+    With PCP enabled, the caller supplies rows in collective order.
+    Select "pcp" to scatter across PCP, or "tp_first" to scatter across TP
+    before the caller scatters the result across PCP. Any second collective
+    is owned by the caller.
 
     Every gate is evaluated dynamically in _can_fuse, keeping the only
     fused/fallback branch in run(). Facts that cannot change after loading
@@ -62,14 +62,15 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         *,
         min_tokens: int,
         max_tokens: int,
-        pcp_group: GroupCoordinator | None = None,
+        context_parallel_mode: Literal["pcp", "tp_first"] | None = None,
     ):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
         self.min_tokens = min_tokens
         self.max_tokens = max_tokens
-        self._pcp_group = pcp_group
+        self._context_parallel_mode = context_parallel_mode
+        self._pcp_group = get_pcp_group() if context_parallel_mode == "pcp" else None
         # A custom op already owning the layer's communication (e.g.
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = getattr(layer, "custom_op", None)
@@ -114,9 +115,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return "a pure decode node never runs a prefill batch"
         if config.lora_config is not None:
             return "LoRA owns the projection weights"
-        # Keep the TP sequence-parallel policy for existing callers. PCP
-        # callers explicitly provide the group that owns the scatter.
-        if self._pcp_group is None and (
+        # Context-parallel callers must explicitly select a scatter order.
+        if self._context_parallel_mode is None and (
             config.parallel_config.prefill_context_parallel_size != 1
             or config.parallel_config.decode_context_parallel_size != 1
         ):
@@ -164,8 +164,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         self,
         input_: torch.Tensor,
         output: torch.Tensor,
-        *,
-        token_indices: torch.Tensor | slice | None = None,
     ) -> torch.Tensor:
         """Write the sharded projection directly into the caller-owned buffer.
 
@@ -179,10 +177,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             output.copy_(result)
             return output
         if self._pcp_group is not None:
-            output.copy_(self.run(input_, token_indices=token_indices))
+            output.copy_(self.run(input_))
             return output
-        if token_indices is not None:
-            raise ValueError("MMRS token indices require a PCP group")
         if self._can_fuse(input_):
             output.copy_(self._run_fused(input_))
             return output
@@ -196,42 +192,11 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         output.copy_(sp_reduce_scatter(parallel_output))
         return output
 
-    def run(
-        self, input_: torch.Tensor, *, token_indices: torch.Tensor | slice | None = None
-    ) -> torch.Tensor:
-        """Project and return this rank's shard of the selected token rows."""
-        if self._pcp_group is not None:
-            if self._can_fuse_pcp(input_, token_indices=token_indices):
-                selected_input = input_ if token_indices is None else input_[token_indices]
-                return self._run_fused(selected_input)
-            layer = self.layer
-            assert layer.quant_method is not None
-            bias = None if layer.tp_rank > 0 or layer.skip_bias_add else layer.bias
-            output = layer.quant_method.apply(layer, input_, bias)
-            if token_indices is not None:
-                output = output[token_indices]
-            return self._pcp_group.reduce_scatter(output, dim=0)
-        if token_indices is not None:
-            raise ValueError("MMRS token indices require a PCP group")
+    def run(self, input_: torch.Tensor) -> torch.Tensor:
+        """Project and reduce-scatter rows in the order supplied by the caller."""
         if not self._can_fuse(input_):
             return self._run_fallback(input_)
         return self._run_fused(input_)
-
-    def _can_fuse_pcp(
-        self, x: torch.Tensor, *, token_indices: torch.Tensor | slice | None = None
-    ) -> bool:
-        """Check whether the selected PCP rows can use the fused projection."""
-        if not self._can_fuse(x) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
-            return False
-        if isinstance(token_indices, torch.Tensor):
-            if token_indices.ndim != 1 or token_indices.dtype not in (torch.int32, torch.int64):
-                return False
-            num_rows = token_indices.numel()
-        elif isinstance(token_indices, slice):
-            num_rows = len(range(*token_indices.indices(x.shape[0])))
-        else:
-            num_rows = x.shape[0]
-        return max(1, self.min_tokens) <= num_rows < self.max_tokens and num_rows % self._scatter_size == 0
 
     def _get_attention_metadata(self):
         if self.attention_layer_name is None or not is_forward_context_available():
@@ -258,9 +223,12 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         if not self.MIN_K <= x.shape[1] < self.MAX_K:
             return False
-        # The model gates the token count to the range where fusion pays
-        # off; TP ranks see the same count after the SP all-gather.
-        if self._pcp_group is None and not self.min_tokens <= x.shape[0] < self.max_tokens:
+        if not self.min_tokens <= x.shape[0] < self.max_tokens:
+            return False
+        # PCP's rank-major input already includes any required padding.
+        if self._pcp_group is not None and (
+            x.shape[0] % self._scatter_size or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND
+        ):
             return False
         return self._weight_supported(x)
 
@@ -284,6 +252,12 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
 
     def _run_fallback(self, input_: torch.Tensor) -> torch.Tensor:
         """Plain MM + ReduceScatter fallback returning the SP token shard."""
+        if self._pcp_group is not None:
+            layer = self.layer
+            assert layer.quant_method is not None
+            bias = None if layer.tp_rank > 0 or layer.skip_bias_add else layer.bias
+            output = layer.quant_method.apply(layer, input_, bias)
+            return self._pcp_group.reduce_scatter(output, dim=0)
         assert self.quant_method is not None
         input_parallel = self.get_input_parallel(input_)
         # Only rank 0 adds the bias, so the ReduceScatter does not duplicate it.
