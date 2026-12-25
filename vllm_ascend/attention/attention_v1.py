@@ -128,6 +128,8 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
             raise ValueError("Attention kernel block size must divide the manager block size.")
         if isinstance(spec, AscendPackedAttentionSpec):
             return spec.get_runtime_shapes_and_dtypes(num_blocks, block_size)
+        if isinstance(spec, AscendGQASpec):
+            return spec.get_runtime_shapes_and_dtypes(num_blocks, layout=layout, kernel_block_size=block_size)
 
         if (
             spec.tokens_per_state != 1

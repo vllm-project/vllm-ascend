@@ -56,6 +56,32 @@ class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
             for name, dim in (("k", self.head_size), ("v", self.head_size_v))
         }
 
+    def get_runtime_shapes_and_dtypes(
+        self,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        """Describe dense K/V runtime views for this spec."""
+        block_size = self.block_size if kernel_block_size is None else kernel_block_size
+        if block_size <= 0 or self.block_size % block_size:
+            raise ValueError("Attention kernel block size must divide the manager block size.")
+        if (
+            self.tokens_per_state != 1
+            or self.num_head_slots is not None
+            or self.state_content_bytes is not None
+            or self.kv_quant_mode not in (kvi.KVQuantMode.NONE, kvi.KVQuantMode.FP8_PER_TENSOR, kvi.KVQuantMode.CUSTOM)
+        ):
+            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
+        runtime_blocks = num_blocks * (self.block_size // block_size)
+        if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
+            prefix = (runtime_blocks, self.num_kv_heads, block_size)
+        elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
+            prefix = (runtime_blocks, block_size, self.num_kv_heads)
+        else:
+            raise ValueError(f"Unsupported KV cache layout {layout.name}.")
+        return ((*prefix, self.head_size), (*prefix, self.head_size_v)), (self.dtype, self.dtype)
+
 
 def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
     """Dense GQA stores one uncompressed K vector and V vector per head and token."""
@@ -466,6 +492,8 @@ class KVCacheViewMixin:
         )
         if isinstance(spec, (AscendPackedAttentionSpec, AscendSFAIndexerCacheSpec)):
             shapes, dtypes = spec.get_runtime_shapes_and_dtypes(blocks, size)
+        elif isinstance(spec, AscendGQASpec):
+            shapes, dtypes = spec.get_runtime_shapes_and_dtypes(blocks, layout=layout, kernel_block_size=size)
         else:
             shapes, dtypes = cls.get_runtime_shapes_and_dtypes(spec, blocks, layout=layout, kernel_block_size=size)
         if not (planes and len(shapes) > 1) and config is None and shapes[0][0] == page.shape[0]:
