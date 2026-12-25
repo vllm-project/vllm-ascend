@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+from __future__ import annotations
+
 import ast
 import sys
 import unittest
@@ -127,7 +129,7 @@ class TestFLALazyImports(unittest.TestCase):
             return object()
 
         namespace = {
-            "register_ascend_fla_customop": lambda: events.append("register"),
+            "register_ascend_fla_customop": lambda config: events.append(("register", config)),
             "init_workspace_manager": Mock(),
             "NPUModelRunner": lambda *args: events.append("model_runner"),
         }
@@ -139,7 +141,7 @@ class TestFLALazyImports(unittest.TestCase):
             rank=1,
         )
         init_device(worker)
-        self.assertEqual(events, ["device", "register", "model_runner"])
+        self.assertEqual(events, ["device", ("register", worker.vllm_config), "model_runner"])
 
 
 class TestFLAImportBoundaries(unittest.TestCase):

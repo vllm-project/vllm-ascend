@@ -109,6 +109,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     make_qsa_kernel_page_cache,
     make_slab_view,
 )
+from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBuilder
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -444,6 +445,7 @@ def build_attn_metadata(
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     num_computed_tokens_cpu: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
+    rotary_positions: torch.Tensor | None = None,
     attn_state: Any | None = None,
     graph_pad_size: int = -1,
     num_actual_tokens: int | None = None,
@@ -464,6 +466,8 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     common_metadata_callback=None,
+    mamba_aligned_state_indices: dict[int, torch.Tensor] | None = None,
+    ling_gdn_metadata: dict[int, Any] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
@@ -551,6 +555,11 @@ def build_attn_metadata(
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
     for i, kv_cache_spec in enumerate(kv_cache_groups):
+        if ling_gdn_metadata is not None and i in ling_gdn_metadata:
+            metadata = ling_gdn_metadata[i]
+            for layer_name in attn_groups[i][0].layer_names:
+                attn_metadata[layer_name] = metadata
+            continue
         block_table = block_tables[i]
         slot_mapping = slot_mappings[i]
         # Hybrid drafters can configure causality per KV cache group.
@@ -613,15 +622,25 @@ def build_attn_metadata(
                     common_attn_metadata,
                     query_start_loc_cpu=common_attn_metadata.query_start_loc_cpu[: num_actual_reqs + 1],
                 )
-            metadata_variants = [(attn_group.layer_names, common_attn_metadata)]
+            group_common = common_attn_metadata
+            if (
+                rotary_positions is not None
+                and is_sfa_builder
+                and getattr(attn_metadata_builder, "bailing_rotary_emb", None) is not None
+            ):
+                # Only the attention layer consumes T/H/W coordinates. Pooling
+                # and cache addressing must keep the absolute token positions.
+                group_common = copy(common_attn_metadata)
+                group_common.positions = rotary_positions
+            metadata_variants = [(attn_group.layer_names, group_common)]
             if is_sfa_builder and draft_layer_names:
                 target_names = [name for name in attn_group.layer_names if name not in draft_layer_names]
                 draft_names = [name for name in attn_group.layer_names if name in draft_layer_names]
                 if draft_names:
-                    draft_common = copy(common_attn_metadata)
+                    draft_common = copy(group_common)
                     draft_common.copy_sfa_draft_index = 0
                     draft_common.copy_sfa_restore_tails = False
-                    metadata_variants = ([(target_names, common_attn_metadata)] if target_names else []) + [
+                    metadata_variants = ([(target_names, group_common)] if target_names else []) + [
                         (draft_names, draft_common)
                     ]
             attn_metadata_extra_kwargs = (
@@ -665,6 +684,12 @@ def build_attn_metadata(
                 else:
                     if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
                         attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                    if (
+                        mamba_aligned_state_indices is not None
+                        and i in mamba_aligned_state_indices
+                        and isinstance(attn_metadata_builder, AscendGDNHostMetadataBuilder)
+                    ):
+                        attn_metadata_extra_kwargs["aligned_state_indices"] = mamba_aligned_state_indices[i]
                     metadata = attn_metadata_builder.build(
                         common_prefix_len=0,
                         common_attn_metadata=variant_common,

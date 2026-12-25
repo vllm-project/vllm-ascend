@@ -24,9 +24,12 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker import mamba_utils
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridAttnMetadata,
@@ -40,6 +43,14 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.bailing_moe_v3 import use_ling_dspark_dual_graph, use_zero_draft_kda
+from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBuilder
+from vllm_ascend.ops.triton.v2.mamba.aligned_state_indices import (
+    prepare_aligned_state_indices,
+    prepare_uniform_spec_decode,
+)
 from vllm_ascend.utils import model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -88,12 +99,39 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
     # analyze the upstream base class body where these are defined.
     _mamba_ctx: MambaSpecDecodeGPUContext | None
     _mamba_state_copy_funcs: Any
+    _mamba_batch_table_addresses: tuple[int, ...] = ()
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+        self._ling_gdn_output_addresses: tuple[tuple[int, ...], ...] = ()
+        self._ling_gdn_output_ptrs: torch.Tensor | None = None
+        # Only Ling V3 VL consumes M-RoPE in the SFA metadata builder. Other
+        # models may still update their coordinates during multimodal pruning.
+        self._bailing_mrope = (
+            self.rope_state
+            if getattr(self.model_config, "architecture", None) == "BailingMoeV3VLForConditionalGeneration"
+            and self.model_config.use_mla
+            else None
+        )
+
+    def prepare_attn_rotary_positions(self, input_batch, req_states) -> None:
+        if self._bailing_mrope is None:
+            return
+        self._bailing_mrope.prepare_positions(
+            input_batch.idx_mapping,
+            input_batch.query_start_loc,
+            req_states.prefill_len.gpu,
+            req_states.num_computed_tokens.gpu,
+        )
+        self._bailing_mrope.positions[:, input_batch.num_tokens : input_batch.num_tokens_after_padding].zero_()
+
+    def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
+        if self._bailing_mrope is None:
+            return super().prepare_inputs(input_batch, req_states)
+        return {"positions": self._bailing_mrope.get_positions(input_batch.num_tokens_after_padding)}
 
     def _get_layer_state_ranges(self, kv_cache_config: KVCacheConfig) -> dict[str, tuple[int, int]]:
         """Map every mamba layer name to its (start, end) range in the
@@ -238,6 +276,111 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 [block_tables[gid] for gid in mamba_group_ids],
             )
         return ctx
+
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        self._mamba_batch_table_addresses = ()
+        self._ling_gdn_output_addresses = ()
+        self._ling_gdn_output_ptrs = None
+        if (
+            self._align_mode
+            and self.device.type == "npu"
+            and use_ling_dspark_dual_graph(self.vllm_config)
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and self.vllm_config.parallel_config.pipeline_parallel_size == 1
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and self.vllm_config.parallel_config.decode_context_parallel_size == 1
+            and self._mamba_ctx is not None
+            and getattr(self._mamba_ctx, "aligned_state_indices", None) is not None
+        ):
+            # These are the batch-ordered tables registered by the parent for
+            # aligned indices. State migration uses separate request-slot tables.
+            self._mamba_batch_table_addresses = tuple(
+                block_tables.input_block_tables[group_id].data_ptr() for group_id in self._mamba_ctx.mamba_group_ids
+            )
+
+    def _matches_mamba_batch_tables(
+        self, ctx: MambaSpecDecodeGPUContext, block_tables: tuple[torch.Tensor, ...]
+    ) -> bool:
+        # The persistent pointers describe batch-ordered tables only.
+        return all(
+            block_tables[group_id].data_ptr() == address
+            and block_tables[group_id].stride() == (ctx.block_table_stride_req, 1)
+            for group_id, address in zip(ctx.mamba_group_ids, self._mamba_batch_table_addresses, strict=True)
+        )
+
+    def _prepare_aligned_state_indices(
+        self, seq_lens: torch.Tensor, num_reqs: int, block_tables: tuple[torch.Tensor, ...]
+    ) -> dict[int, torch.Tensor] | None:
+        ctx = self._mamba_ctx
+        assert ctx is not None and ctx.aligned_state_indices is not None
+        if not self._matches_mamba_batch_tables(ctx, block_tables):
+            return None
+
+        out = ctx.aligned_state_indices
+        prepare_aligned_state_indices(
+            ctx.aligned_index_block_table_ptrs,
+            seq_lens,
+            out,
+            num_reqs=num_reqs,
+            table_row_stride=ctx.block_table_stride_req,
+            cache_block_size=ctx.block_size,
+        )
+        return {group_id: out[i, :num_reqs] for i, group_id in enumerate(ctx.mamba_group_ids)}
+
+    def _prepare_ling_gdn_replay(
+        self,
+        input_batch: AscendInputBatch,
+        num_accepted_tokens: torch.Tensor,
+        block_tables: tuple[torch.Tensor, ...],
+        attn_groups: list[list[AttentionGroup]],
+    ) -> dict[int, GDNAttentionMetadata] | None:
+        ctx = self._mamba_ctx
+        assert ctx is not None
+        if not self._matches_mamba_batch_tables(ctx, block_tables):
+            return None
+
+        num_reqs = input_batch.num_reqs
+        graph_num_reqs = input_batch.num_reqs_after_padding
+        builders = []
+        for group_id in ctx.mamba_group_ids:
+            groups = attn_groups[group_id]
+            if len(groups) != 1:
+                return None
+            builder = groups[0].get_metadata_builder(0)
+            if type(builder) is not AscendGDNHostMetadataBuilder:
+                return None
+            buffers = builder.get_uniform_spec_decode_graph_buffers(num_reqs, graph_num_reqs)
+            if buffers is None:
+                return None
+            builders.append((group_id, builder, buffers))
+
+        addresses = tuple(tuple(buffer.data_ptr() for buffer in buffers) for _, _, buffers in builders)
+        if addresses != self._ling_gdn_output_addresses:
+            # Each builder owns the storage captured by its layers. Register
+            # those addresses once; each replay only updates their contents.
+            pointers = np.asarray(addresses, dtype=np.uint64).view(np.int64)
+            self._ling_gdn_output_ptrs = torch.from_numpy(pointers).to(input_batch.seq_lens.device)
+            self._ling_gdn_output_addresses = addresses
+        assert self._ling_gdn_output_ptrs is not None
+        prepare_uniform_spec_decode(
+            ctx.aligned_index_block_table_ptrs,
+            self._ling_gdn_output_ptrs,
+            input_batch.seq_lens,
+            input_batch.query_start_loc,
+            num_accepted_tokens,
+            num_reqs=num_reqs,
+            graph_num_reqs=graph_num_reqs,
+            num_live_tokens=input_batch.num_tokens,
+            table_row_stride=ctx.block_table_stride_req,
+            cache_block_size=ctx.block_size,
+            spec_width=self.vllm_config.num_speculative_tokens + 1,
+            pad_block_id=NULL_BLOCK_ID,
+        )
+        return {
+            group_id: builder.build_uniform_spec_decode_graph_metadata(num_reqs, buffers)
+            for group_id, builder, buffers in builders
+        }
 
     def preprocess_state(
         self,
@@ -436,6 +579,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
 
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        num_decode_draft_tokens_np = None
         if not for_capture and self.vllm_config.num_speculative_tokens > 0:
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
@@ -464,6 +608,14 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                         # pure-spec GDN path so its persistent state metadata is
                         # refreshed before graph replay.
                         num_decode_draft_tokens_np[input_batch.num_reqs :] = padded_query_lens - 1
+            if use_zero_draft_kda(self.vllm_config):
+                # A single verification token still reads the last accepted
+                # state. Never reclassify prompt tokens or graph padding.
+                live = input_batch.num_reqs
+                zero_draft = ~is_prefilling_np & (input_batch.num_scheduled_tokens[:live] == 1)
+                if num_draft_tokens_per_req is not None:
+                    zero_draft &= num_draft_tokens_per_req[:live] == 0
+                np.copyto(num_decode_draft_tokens_np[:live], 0, where=zero_draft)
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
         model_specific_metadata = MambaHybridAttnMetadata(
@@ -471,6 +623,33 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
+        aligned_state_indices = None
+        ling_gdn_metadata = None
+        if (
+            getattr(self, "_mamba_batch_table_addresses", ())
+            and cudagraph_mode == CUDAGraphMode.FULL
+            and not for_capture
+            and not input_batch.is_dummy
+            and pcp_context is None
+            and input_batch.num_reqs > 0
+            and not is_prefilling_np.any()
+        ):
+            if (
+                num_accepted_tokens is not None
+                and num_decode_draft_tokens_np is not None
+                and input_batch.num_tokens == input_batch.num_reqs * (self.vllm_config.num_speculative_tokens + 1)
+                and np.all(
+                    num_decode_draft_tokens_np[: input_batch.num_reqs] == self.vllm_config.num_speculative_tokens
+                )
+            ):
+                ling_gdn_metadata = self._prepare_ling_gdn_replay(
+                    input_batch, num_accepted_tokens, block_tables, attn_groups
+                )
+            if ling_gdn_metadata is None:
+                aligned_state_indices = self._prepare_aligned_state_indices(
+                    input_batch.seq_lens, input_batch.num_reqs, block_tables
+                )
+        rotary_state = getattr(self, "_bailing_mrope", None)
         return build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -490,8 +669,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             parallel_config=self.vllm_config.parallel_config,
             seq_lens_np=input_batch.seq_lens_np,
             positions=input_batch.positions,
+            rotary_positions=rotary_state.get_positions(num_input_tokens) if rotary_state is not None else None,
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=model_specific_metadata,
             pcp_context=pcp_context,
             for_cudagraph_capture=for_capture,
+            mamba_aligned_state_indices=aligned_state_indices,
+            ling_gdn_metadata=ling_gdn_metadata,
         )

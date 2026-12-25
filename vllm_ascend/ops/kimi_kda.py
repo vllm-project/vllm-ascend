@@ -176,11 +176,8 @@ def _prepare_beta(
     return beta if is_preprocessed else beta.float().sigmoid()
 
 
-class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
-    """Kimi K3 KDA using AscendC prefill and recurrent kernels."""
-
-    # Worker startup prepares this layer after KV-cache binding.
-    _requires_kda_state_copy = True
+class _KimiK3Projections(KimiK3DeltaAttention):
+    """Kimi-specific projections, gates and packed convolution parameters."""
 
     def __init__(self, config, vllm_config, prefix: str = "") -> None:
         quant_config = getattr(vllm_config, "quant_config", None)
@@ -250,9 +247,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return result
 
         self.conv1d.quant_method.process_weights_after_loading = process_weights_and_pack
-
-    def get_attn_backend(self) -> type[AttentionBackend]:
-        return AscendGDNHostMetadataBackend
 
     def forward(
         self,
@@ -379,51 +373,6 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             bias=None,
         )
 
-    @staticmethod
-    def _run_causal_conv1d(
-        mixed_qkv: torch.Tensor,
-        conv_weights_t: torch.Tensor,
-        conv_state: torch.Tensor,
-        query_start_loc: torch.Tensor,
-        cache_indices: torch.Tensor,
-        initial_state_mode: torch.Tensor | None,
-        *,
-        run_mode: int,
-        max_query_len: int = -1,
-        num_accepted_tokens: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        cache_indices = _normalize_causal_cache_indices(cache_indices)
-        if run_mode == 0:
-            return causal_conv1d_fn(
-                mixed_qkv,
-                conv_weights_t,
-                None,
-                conv_states=conv_state,
-                query_start_loc=query_start_loc,
-                cache_indices=cache_indices,
-                has_initial_state=initial_state_mode,
-                activation="silu",
-                pad_slot_id=PAD_SLOT_ID,
-                null_block_id=0,
-            )
-        if run_mode != 1:
-            raise ValueError(f"Unsupported causal_conv1d run_mode: {run_mode}")
-
-        output = torch.empty_like(mixed_qkv)
-        return causal_conv1d_update(
-            mixed_qkv,
-            conv_state,
-            conv_weights_t,
-            bias=None,
-            activation="silu",
-            conv_state_indices=cache_indices,
-            num_accepted_tokens=num_accepted_tokens,
-            query_start_loc=query_start_loc,
-            max_query_len=max_query_len,
-            null_block_id=0,
-            out=output,
-        )
-
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
         if self.conv1d.weight.is_meta:
@@ -450,6 +399,62 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 _PACKED_CONV_WEIGHT_NAME,
                 packed_weight,
             )
+
+
+class AscendKDARuntime:
+    """Shared GDN metadata, causal convolution and state updates for Kimi and Ling."""
+
+    _requires_kda_state_copy = True
+    _run_chunk_kda = staticmethod(run_chunk_kda)
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        return AscendGDNHostMetadataBackend
+
+    @staticmethod
+    def _run_causal_conv1d(
+        mixed_qkv: torch.Tensor,
+        conv_weights_t: torch.Tensor,
+        conv_state: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        cache_indices: torch.Tensor,
+        initial_state_mode: torch.Tensor | None,
+        *,
+        run_mode: int,
+        max_query_len: int = -1,
+        null_block_id: int = 0,
+        num_accepted_tokens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        cache_indices = _normalize_causal_cache_indices(cache_indices)
+        if run_mode == 0:
+            return causal_conv1d_fn(
+                mixed_qkv,
+                conv_weights_t,
+                None,
+                conv_states=conv_state,
+                query_start_loc=query_start_loc,
+                cache_indices=cache_indices,
+                has_initial_state=initial_state_mode,
+                activation="silu",
+                pad_slot_id=PAD_SLOT_ID,
+                null_block_id=null_block_id,
+            )
+        if run_mode != 1:
+            raise ValueError(f"Unsupported causal_conv1d run_mode: {run_mode}")
+
+        output = torch.empty_like(mixed_qkv)
+        return causal_conv1d_update(
+            mixed_qkv,
+            conv_state,
+            conv_weights_t,
+            bias=None,
+            activation="silu",
+            conv_state_indices=cache_indices,
+            num_accepted_tokens=num_accepted_tokens,
+            query_start_loc=query_start_loc,
+            max_query_len=max_query_len,
+            null_block_id=null_block_id,
+            out=output,
+        )
 
     def _run_recurrent(
         self,
@@ -512,7 +517,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             raise RuntimeError("KDA state copy requires worker cache initialization before prefill")
         initial_state_vk = state_copy.gather(recurrent_state, state_indices, has_initial_state)
 
-        output, final_state = run_chunk_kda(
+        output, final_state = self._run_chunk_kda(
             q,
             k,
             v,
@@ -533,7 +538,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self,
         mixed_qkv: torch.Tensor,
         g1: torch.Tensor,
-        g2: torch.Tensor,
+        g2: torch.Tensor | None,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
         *,
@@ -561,7 +566,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         num_actual_tokens = attn_metadata.num_actual_tokens
         mixed_qkv = mixed_qkv[:num_actual_tokens]
         g1 = g1[:, :num_actual_tokens]
-        g2 = g2[:num_actual_tokens]
+        if g2 is not None:
+            g2 = g2[:num_actual_tokens]
         beta = _prepare_beta(
             beta,
             num_actual_tokens,
@@ -569,7 +575,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         )
 
         conv_state, recurrent_state = self.kv_cache
-        conv_weights_t = self.get_parameter(_PACKED_CONV_WEIGHT_NAME)
+        # The packed weights may be a parameter or a non-persistent buffer.
+        conv_weights_t = getattr(self, _PACKED_CONV_WEIGHT_NAME)
         spec_masks = attn_metadata.spec_sequence_masks
         spec_token_indices = attn_metadata.spec_token_indx
         non_spec_token_indices = attn_metadata.non_spec_token_indx
@@ -744,7 +751,13 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
 
         # Keep the registered norm's parameters while writing into the
         # caller-owned attention output directly.
-        norm_out = core_attn_out[:, :num_actual_tokens]
-        self.o_norm.forward_oot(norm_out, g2, out=norm_out)
+        # Ling applies its output gate outside the registered KDA custom op.
+        if g2 is not None:
+            norm_out = core_attn_out[:, :num_actual_tokens]
+            self.o_norm.forward_oot(norm_out, g2, out=norm_out)
         core_attn_out[:, num_actual_tokens:].zero_()
         maybe_save_kv_layer_to_connector("", [])
+
+
+class AscendKimiK3DeltaAttention(AscendKDARuntime, _KimiK3Projections):
+    """Kimi K3 KDA using AscendC prefill and recurrent kernels."""

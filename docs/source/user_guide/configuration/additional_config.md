@@ -84,6 +84,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configuration options for rejection sampler (block verify and entropy verify). |
 | `dynamic_spec_config`               | dict | `{}`    | Configuration options for Dynamic Speculative Decoding. See [Dynamic Speculative Decoding](../feature_guide/speculative_decoding.md#dynamic-speculative-decoding). |
+| `enable_ling_dspark_linear_chunking` | bool | `false` | Process selected BF16 linear projections in 24-row chunks during Ling 3.3 DSpark target verification on Ascend A3. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable dsa multi-stream overlap for DeepSeek V4.  |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Fused MC2 configuration. This configuration will be passed as the `comm_quant_mode` argument for the `torch_npu.npu_moe_distribute_combine_v2` operator. Please refer to the operator documentation for the valid value range. |
@@ -238,6 +239,26 @@ settings; enabling both selects the combined DyntraLB recompute scheduler.
 | `enable_entropy_verify` | bool  | `False` | Whether to enable entropy verify mode. Entropy verify adjusts the acceptance threshold based on the entropy of the target distribution — higher entropy (uncertain) tokens get a lower threshold (easier to accept), while lower entropy (confident) tokens get a stricter threshold. |
 | `posterior_threshold`   | float | `0.95`  | Upper bound for the entropy-adjusted acceptance threshold. Must be in (0, 1]. The effective threshold is `min(exp(-entropy * posterior_alpha), posterior_threshold)`. |
 | `posterior_alpha`       | float | `0.4`   | Scaling factor for entropy in the threshold computation. Must be >= 0. Higher values make the threshold more sensitive to entropy — high-entropy tokens become much easier to accept, improving performance but reducing precision. |
+
+**enable_ling_dspark_linear_chunking**
+
+Set `--additional-config '{"enable_ling_dspark_linear_chunking": true}'` on the
+Ascend A3 decode node (`kv_role="kv_consumer"`). This top-level option applies
+only to Ling 3.3 with Model Runner V2, five DSpark draft tokens per request
+(`K=5`), and `FULL_DECODE_ONLY` graph capture for both target and draft models.
+This graph configuration requires `--max-num-seqs 16`, `--max-model-len 1048576`,
+and target capture sizes that include every multiple of six from 6 through 96.
+Restart the decode service to recapture the graphs after changing this setting.
+
+Each target verification request contributes six rows (`q=6`). For captures
+with more than 24 rows, the target model runs selected BF16 linear projections
+in groups of 24. It pads the last group with zeros and discards the extra output
+rows. For example, five requests produce 30 rows. The second group contains six
+real rows and 18 padding rows.
+
+Captures with at most 24 rows, single-token decode, prefill, and the draft model
+are unchanged. Chunking limits how the batch size affects these projections.
+Other operations can still produce numerical differences across batches.
 
 **dynamic_spec_config**
 

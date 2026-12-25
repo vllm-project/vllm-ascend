@@ -15,7 +15,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Any, cast
 
 import numpy as np
@@ -23,6 +24,7 @@ import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -57,6 +59,11 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     _speculator_name = "DSpark"
+    _context_only_prefill = False
+    _ling_draft_graph = False
+    _ling_replay_required = False
+    _ling_device_tiling = False
+    _ling_step_metadata: dict[str, Any] | None = None
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin sample_draft alignment is not used; instead load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -144,6 +151,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # It needs this speculator to update full-graph params, so set it here.
         self.query_cudagraph_manager.speculator = self
         self.query_cudagraph_manager.update_stream = self.update_stream
+        draft = getattr(self.speculative_config, "draft_model_config", None)
+        self._ling_draft_graph = (
+            "LingV3ForCausalLMDSparkMLA" in (getattr(draft, "architectures", None) or ())
+            and not self.speculative_config.enforce_eager
+            and not self.vllm_config.model_config.enforce_eager
+        )
+        if self._ling_draft_graph and not getattr(self.query_cudagraph_manager, "_ling_draft_graph", False):
+            raise RuntimeError("Ling DSpark draft requires the Ascend full-graph manager")
 
     @torch.inference_mode()
     def get_draft_context_group_layout(self) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
@@ -246,6 +261,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                     attn_backends[layer_name] = attn_layers[layer_name].get_attn_backend()
 
             self.attn_backends = attn_backends
+            draft_builders = [group.get_metadata_builder(0) for groups in self.attn_groups for group in groups]
+            self._ling_device_tiling = bool(draft_builders) and all(
+                getattr(builder, "ling_device_tiling", False) for builder in draft_builders
+            )
+            if self._ling_device_tiling:
+                logger.info("Ling DSpark draft uses device-side window tiling for FULL decode")
             backend = _get_graph_update_backend(self.attn_groups)
             if issubclass(backend, AscendMLABackend):
                 self.attn_architecture = "MLA"
@@ -259,11 +280,11 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             )
 
     def _prepare_draft_dcp_metadata_inputs(
-        self, num_reqs: int, num_reqs_padded: int, step: int
+        self, num_reqs: int, num_reqs_padded: int, step: int, *, device_tiling: bool = False
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         is_prefilling = torch.zeros(num_reqs_padded, dtype=torch.bool)
         if not self.use_dcp:
-            if self.attn_architecture == "MLA":
+            if self.attn_architecture == "MLA" and not device_tiling:
                 # FIA consumes a host list of *valid* KV lengths. The target's
                 # optimistic upper bound includes rejected/lookahead tokens;
                 # adding the draft width again exposes unwritten cache slots
@@ -288,9 +309,16 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Graph capture builds metadata from the padded request shape.
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
         assert self.input_batch is not None
+        # Upstream builds this before run_fullgraph on the standard MLA
+        # path. Reuse its exact lengths and refreshed RoPE for FIA updates.
+        if self._ling_replay_required and self._ling_step_metadata is not None:
+            return [self._ling_step_metadata]
         num_tokens_padded = num_reqs_padded * self.num_query_per_req
         seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
-            self.input_batch.num_reqs, num_reqs_padded, self.num_query_per_req
+            self.input_batch.num_reqs,
+            num_reqs_padded,
+            self.num_query_per_req,
+            device_tiling=self._ling_device_tiling,
         )
         with (
             build_attn_metadata_wrapper(),
@@ -332,6 +360,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         dcp_local_seq_lens: torch.Tensor | None = None,
     ) -> dict[str, Any] | None:
         """Build Ascend draft metadata through the upstream attention hook."""
+        if self._context_only_prefill and batch_desc.cg_mode == CUDAGraphMode.NONE:
+            # Eager DFlash has already stored every context KV row. Only the
+            # query attention needs the blocking FIA length copy below.
+            return None
         if self.attn_architecture not in ("GQA", "MLA"):
             # Non-MLA/GQA (e.g. SFA) delegates straight to upstream without
             # Ascend CPU-side DCP preparation.
@@ -349,7 +381,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         # The draft forward may process padded inputs outside FULL graphs, but
         # attention only consumes the tokens owned by real requests there.
         num_tokens = batch_desc.num_tokens if batch_desc.cg_mode == CUDAGraphMode.FULL else int(query_start_loc_np[-1])
-        seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(num_reqs, num_reqs_padded, step)
+        seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
+            num_reqs,
+            num_reqs_padded,
+            step,
+            device_tiling=self._ling_device_tiling and batch_desc.cg_mode == CUDAGraphMode.FULL,
+        )
         with (
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
@@ -374,13 +411,18 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             # FULL replay uses the captured padded Q, so FIA needs cumulative
             # query lengths through every padded request slot.
             self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
+            if self._ling_replay_required:
+                self._ling_step_metadata = attn_metadata
         return attn_metadata
 
     def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
         """Match FULL-graph query lengths to the padded request count."""
         query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
         for metadata in attn_metadata.values():
-            if getattr(metadata, "external_flashmla", None) is not None:
+            if (
+                getattr(metadata, "external_flashmla", None) is not None
+                or getattr(getattr(metadata, "decode", None), "sparse_indices", None) is not None
+            ):
                 continue
             decode_metadata = metadata.decode if self.attn_architecture == "MLA" else metadata
             decode_metadata.actual_seq_lengths_q = query_lens_list
@@ -415,6 +457,91 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             hidden_states, hidden_states, num_tokens, replicated_pcp=self.replicated_pcp
         )
         return hidden_states
+
+    def _can_skip_draft_query(self, batch: InputBatch) -> bool:
+        """Skip eager draft queries when every scheduled chunk is still prefilling."""
+        if batch.num_reqs == 0 or batch.num_draft_tokens or not batch.has_prefill or batch.has_structured_output_reqs:
+            return False
+
+        transfer = getattr(self.vllm_config, "kv_transfer_config", None)
+        if (
+            transfer is None
+            or transfer.kv_role != "kv_producer"
+            or not transfer.has_connector("MooncakeConnectorV2")
+            or self.attn_architecture != "MLA"
+            or "LingV3ForCausalLMDSparkMLA" not in (self.draft_model_config.architectures or ())
+            or not self.speculative_config.enforce_eager
+        ):
+            return False
+
+        # Keep proposal collectives and proposal-side state updates paired.
+        if (
+            self.dp_size != 1
+            or self.vllm_config.parallel_config.pipeline_parallel_size != 1
+            or self.replicated_pcp
+            or self.use_dcp
+            or self.enable_adaptive_verification
+            or self.eplb_state is not None
+            or self.draft_logits is not None
+            or self.draft_watermarker is not None
+            or lmhead_tp_enable()
+        ):
+            return False
+
+        # A final chunk or a decode row can consume proposals. The CPU snapshots
+        # describe the real batch before postprocess_sampled updates its progress.
+        scheduled = batch.num_scheduled_tokens
+        computed = batch.num_computed_prefill_tokens_np
+        return bool(
+            scheduled.sum() == batch.num_tokens
+            and np.all(
+                (scheduled > 0)
+                & (computed == batch.num_computed_tokens_np)
+                & (computed + scheduled < batch.prefill_len_np)
+            )
+        )
+
+    @contextmanager
+    def _store_context_only(self) -> Iterator[None]:
+        self._context_only_prefill = True
+        try:
+            yield
+        finally:
+            self._context_only_prefill = False
+
+    @contextmanager
+    def _require_ling_draft_replay(self) -> Iterator[None]:
+        manager = self.query_cudagraph_manager
+        replays = manager.ling_draft_replays
+        self._ling_replay_required = True
+        try:
+            yield
+            if manager.ling_draft_replays != replays + 1:
+                raise RuntimeError("Ling DSpark expected one successful draft graph replay per proposal")
+        finally:
+            self._ling_step_metadata = None
+            self._ling_replay_required = False
+
+    def _generate_draft(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> None:
+        if self._ling_replay_required:
+            raise RuntimeError(f"Ling DSpark draft graph miss for {num_reqs} requests, {num_tokens_padded} tokens")
+        if self._context_only_prefill and cudagraph_runtime_mode == CUDAGraphMode.NONE:
+            # The scheduler ignores drafts on intermediate chunks. Keep the
+            # runner's fixed-width output contract without exposing stale IDs.
+            self.draft_tokens[:num_reqs].fill_(-1)
+            logger.info_once("LING_DSPARK_CONTEXT_ONLY skipped intermediate prefill draft query and sampling")
+            return
+        super()._generate_draft(
+            num_reqs, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode
+        )
 
     def propose(
         self,
@@ -459,7 +586,20 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             seq_lens_cpu, is_prefilling = self._prepare_draft_dcp_metadata_inputs(
                 input_batch.num_reqs, self.max_num_reqs, self.num_query_per_req
             )
+        # Leave DFlash in charge of input preparation, padding, per-layer
+        # slot mappings and context writes. Only suppress its eager query.
+        context_only = (
+            not dummy_run
+            and not skip_attn_for_dummy_run
+            and not is_profile
+            and dp_sync_state is None
+            and mm_inputs is None
+            and self._can_skip_draft_query(input_batch)
+        )
+        require_replay = self._ling_draft_graph and not dummy_run and not is_profile
         with (
+            self._require_ling_draft_replay() if require_replay else nullcontext(),
+            self._store_context_only() if context_only else nullcontext(),
             build_attn_metadata_wrapper(),
             build_attn_metadata_factory(
                 self.input_buffers.positions,

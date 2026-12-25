@@ -92,6 +92,16 @@ def _is_glm5_next_main_spec(spec: KVCacheSpec) -> bool:
     return isinstance(spec, MLAAttentionSpec) and _is_glm5_next_spec(spec) and get_kv_cache_compression_ratio(spec) == 1
 
 
+def _is_ling_dspark_mla(spec: KVCacheSpec) -> bool:
+    """Dense draft layers share the target block table but have no compressor."""
+    return (
+        isinstance(spec, MLAAttentionSpec)
+        and spec.model_version == "ling_dspark"
+        and spec.non_causal_multi_token_decode
+        and get_kv_cache_compression_ratio(spec) == 1
+    )
+
+
 def _is_glm5_next_indexer_spec(spec: KVCacheSpec) -> bool:
     return isinstance(spec, MLAAttentionSpec) and _is_glm5_next_spec(spec) and get_kv_cache_compression_ratio(spec) > 1
 
@@ -117,7 +127,8 @@ def _align_glm5_next_cache_specs(kv_cache_spec: dict[str, KVCacheSpec]) -> None:
     if not main_specs or not indexer_specs or not tail_specs:
         raise ValueError("GLM-Next cache layout requires main MLA, compressed indexer, and compressor-tail specs.")
 
-    main_candidates = (*main_specs, *mamba_specs)
+    draft_specs = [spec for spec in kv_cache_spec.values() if _is_ling_dspark_mla(spec)]
+    main_candidates = (*main_specs, *mamba_specs, *draft_specs)
     main_page_size = max(
         max(spec.page_size_bytes for spec in main_candidates),
         max(_unpadded_page_size(spec) for spec in main_candidates),
@@ -157,7 +168,8 @@ def _create_glm5_next_attention_groups(
     )
     tail_names = _sorted_layer_names([name for name, spec in kv_cache_spec.items() if _is_glm5_next_tail_spec(spec)])
 
-    classified_names = {*main_names, *indexer_names, *tail_names}
+    draft_names = _sorted_layer_names([name for name, spec in kv_cache_spec.items() if _is_ling_dspark_mla(spec)])
+    classified_names = {*main_names, *indexer_names, *tail_names, *draft_names}
     if classified_names != set(kv_cache_spec):
         raise ValueError("GLM-Next KV cache specs contain an unsupported cache role.")
     if not (len(main_names) == len(indexer_names) == len(tail_names) > 0):
@@ -171,7 +183,7 @@ def _create_glm5_next_attention_groups(
     ):
         raise ValueError("GLM-Next MLA, indexer, and tail cache layer indices do not match.")
 
-    full_block_sizes = {kv_cache_spec[name].block_size for name in (*main_names, *indexer_names)}
+    full_block_sizes = {kv_cache_spec[name].block_size for name in (*main_names, *indexer_names, *draft_names)}
     if len(full_block_sizes) != 1:
         raise ValueError("GLM-Next main MLA and compressed indexer caches must use one logical block size.")
 
@@ -201,6 +213,7 @@ def _create_glm5_next_attention_groups(
     full_names = [
         name for main_name, indexer_name in zip(main_names, indexer_names) for name in (main_name, indexer_name)
     ]
+    full_names.extend(draft_names)
     full_specs = {name: kv_cache_spec[name] for name in full_names}
     full_uniform_spec = UniformTypeKVCacheSpecs.from_specs(full_specs)
     if full_uniform_spec is None:
@@ -241,7 +254,10 @@ def _get_glm5_next_cache_layout(
         values = list(group_spec.kv_cache_specs.values())
         if (
             values
-            and all(isinstance(spec, MLAAttentionSpec) and _is_glm5_next_spec(spec) for spec in values)
+            and all(
+                isinstance(spec, MLAAttentionSpec) and (_is_glm5_next_spec(spec) or _is_ling_dspark_mla(spec))
+                for spec in values
+            )
             and any(_is_glm5_next_main_spec(spec) for spec in values)
             and any(_is_glm5_next_indexer_spec(spec) for spec in values)
         ):
@@ -280,12 +296,18 @@ def _get_glm5_next_cache_layout(
     ):
         raise ValueError("GLM-Next MLA, indexer, and tail cache layer indices do not match.")
 
+    # Dense draft KV needs one independent main slot per layer. Only the
+    # paired target layers above consume indexer and compressor-tail slots.
+    mla_names += _sorted_layer_names([name for name in full_group.layer_names if _is_ling_dspark_mla(full_specs[name])])
+
     # Pipeline-parallel projection keeps empty groups with their global spec.
     # Derive the two canonical page classes from the retained specs, while the
     # slot counts below use only this worker's projected layer names.
-    main_page_sizes = {spec.page_size_bytes for spec in full_specs.values() if _is_glm5_next_main_spec(spec)} | {
-        group.kv_cache_spec.page_size_bytes for group in mamba_groups
-    }
+    main_page_sizes = {
+        spec.page_size_bytes
+        for spec in full_specs.values()
+        if _is_glm5_next_main_spec(spec) or _is_ling_dspark_mla(spec)
+    } | {group.kv_cache_spec.page_size_bytes for group in mamba_groups}
     small_page_sizes = {spec.page_size_bytes for spec in full_specs.values() if _is_glm5_next_indexer_spec(spec)} | {
         spec.page_size_bytes for spec in tail_specs.values()
     }

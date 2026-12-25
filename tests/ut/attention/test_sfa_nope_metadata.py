@@ -13,11 +13,20 @@ from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 import vllm_ascend.attention.sfa_v1 as sfa
 import vllm_ascend.attention.sfa_v1 as sparse_mla
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+from vllm_ascend.models.bailing_moe_v3.attention import BailingSFABackend
 
 
 def _builder(
-    block_size, a5, monkeypatch, rope_dim=0, builder_cls=sfa.AscendSFAMetadataBuilder, tp_size=1, speculative=False
+    block_size,
+    a5,
+    monkeypatch,
+    rope_dim=0,
+    builder_cls=sfa.AscendSFAMetadataBuilder,
+    tp_size=1,
+    speculative=False,
+    rotary_emb=None,
 ):
+    layer = SimpleNamespace(qk_rope_head_dim=rope_dim, impl=SimpleNamespace(rotary_emb=rotary_emb))
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=block_size),
         model_config=SimpleNamespace(
@@ -30,7 +39,7 @@ def _builder(
         speculative_config=SimpleNamespace(num_speculative_tokens=5) if speculative else None,
         compilation_config=SimpleNamespace(
             cudagraph_capture_sizes=[32] if speculative else [],
-            static_forward_context={"layer": SimpleNamespace(qk_rope_head_dim=rope_dim)},
+            static_forward_context={"layer": layer},
         ),
     )
     monkeypatch.setattr(
@@ -307,6 +316,81 @@ def test_nope_c8_output_returns_kernel_buffer_without_python_mask(monkeypatch):
             torch.empty(4, 2, 8), None, (cache,), None, metadata, None, None
         )
     assert result is dispatch.return_value
+
+
+def test_ordinary_sfa_keeps_default_rotary_and_indexer(monkeypatch):
+    builder = _builder(640, False, monkeypatch, rope_dim=64)
+    common = _common(640)
+    # Non-Ling SFA must continue to slice along the token axis, without
+    # requiring a Bailing embedding or passing new kwargs to metadata_cls.
+    common.positions = torch.arange(5).view(-1, 1)
+    expected = common.positions[:4]
+    tables = (torch.randn(4, 1, 1, 64), torch.randn(4, 1, 1, 64))
+    with patch.object(sfa, "get_cos_and_sin_mla", return_value=tables) as get_tables:
+        metadata = builder.build(0, common)
+    assert get_tables.call_count == 1 and get_tables.call_args.kwargs == {"use_cache": True}
+    torch.testing.assert_close(get_tables.call_args.args[0], expected)
+    torch.testing.assert_close(metadata.positions, expected)
+    torch.testing.assert_close((metadata.cos, metadata.sin), tables)
+    assert type(metadata) is sfa.AscendSFAMetadata
+    impl = sfa.AscendSFAImpl.__new__(sfa.AscendSFAImpl)
+    indexer = SimpleNamespace(cos=object(), sin=object())
+    original = (indexer.cos, indexer.sin)
+    impl._prepare_indexer_metadata(indexer, metadata)
+    assert (indexer.cos, indexer.sin) == original
+
+
+@pytest.mark.parametrize("three_axes", [False, True])
+@pytest.mark.parametrize("yarn", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_bailing_sfa_indexer_rotary_precision_and_positions(monkeypatch, three_axes, yarn, dtype):
+    from vllm.model_executor.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
+
+    rope = BailingMRotaryEmbedding.__new__(BailingMRotaryEmbedding)
+    torch.nn.Module.__init__(rope)
+    rope.rotary_dim, rope.spatial_size = 64, 24
+    rope.base, rope.max_position_embeddings = 6000000, 16
+    rope.scaling_factor = 2 if yarn else None
+    angles = torch.arange(16, dtype=torch.float32)[:, None] * (
+        1 / rope.base ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64)
+    )
+    fp32 = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    rope.cos_sin_cache = fp32.to(dtype)
+    builder = _builder(
+        640, False, monkeypatch, rope_dim=64, rotary_emb=rope, builder_cls=BailingSFABackend.get_builder_cls()
+    )
+    common = _common(640)
+    coordinates = torch.tensor([[8, 9, 4, 0, 7], [-2, 2, 3, 0, 7], [3, -1, -3, 0, 7]])
+    pointers = (builder.cos_cache.data_ptr(), builder.sin_cache.data_ptr())
+    indexer_pointers = (
+        pointers if yarn else (builder.indexer_cos_cache.data_ptr(), builder.indexer_sin_cache.data_ptr())
+    )
+    for current in (coordinates, -coordinates):
+        common.positions = current if three_axes else current[0]
+        metadata = builder.build(0, common)
+        expected = tuple(t.repeat(1, 2)[:, None, None] for t in rope.select_cos_sin(common.positions[..., :4]))
+        torch.testing.assert_close(metadata.positions, common.positions[..., :4])
+        assert metadata.cos.shape == metadata.sin.shape == (4, 1, 1, 64)
+        assert (metadata.cos.data_ptr(), metadata.sin.data_ptr()) == pointers
+        torch.testing.assert_close((metadata.cos, metadata.sin), expected, rtol=0, atol=0)
+        assert (metadata.indexer_cos.data_ptr(), metadata.indexer_sin.data_ptr()) == indexer_pointers
+        expected_indexer = expected if yarn else rope.select_cos_sin(common.positions[..., :4], fp32)
+        torch.testing.assert_close((metadata.indexer_cos, metadata.indexer_sin), expected_indexer, rtol=0, atol=0)
+        if not yarn:
+            assert metadata.indexer_cos.shape == metadata.indexer_sin.shape == (4, 32)
+            assert metadata.indexer_cos.dtype == metadata.indexer_sin.dtype == torch.float32
+            if dtype != torch.float32:
+                assert not torch.equal(metadata.indexer_cos, metadata.cos[:, 0, 0, :32].float())
+    common.positions = torch.arange(4)
+    draft = builder.build_for_drafting(common, draft_index=1)
+    assert draft.cos.data_ptr() != pointers[0] and draft.sin.data_ptr() != pointers[1]
+    torch.testing.assert_close((metadata.indexer_cos, metadata.indexer_sin), expected_indexer, rtol=0, atol=0)
+
+
+def test_bailing_sfa_rejects_incompatible_rotary_dimension(monkeypatch):
+    rope = SimpleNamespace(rotary_dim=32)
+    with pytest.raises(ValueError, match="must match qk_rope_head_dim"):
+        _builder(640, False, monkeypatch, rope_dim=64, rotary_emb=rope, builder_cls=BailingSFABackend.get_builder_cls())
 
 
 @pytest.mark.parametrize("a5", [False, True])

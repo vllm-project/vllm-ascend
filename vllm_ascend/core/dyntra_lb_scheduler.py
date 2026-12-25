@@ -896,6 +896,11 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     )
                     if num_new_tokens == 0:
                         break
+                    if pad_spec_decode and num_new_tokens != 1 + self.num_spec_tokens:
+                        # Match Scheduler: a clipped verifier window cannot
+                        # carry a full set of speculative placeholders.
+                        num_new_tokens = 1
+                        pad_spec_decode = False
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid

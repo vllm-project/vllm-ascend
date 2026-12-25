@@ -869,6 +869,9 @@ class NPUModelRunner(GPUModelRunner):
         if self._uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+        manager = getattr(self, "cudagraph_manager", None)
+        if getattr(manager, "_ling_dspark_graph", False):
+            manager.set_ling_batch(batch_state)
         return batch_state, uniform_token_count
 
     def _check_finegrained_tp_graph_step(self, cg_mode: CUDAGraphMode) -> None:
@@ -893,6 +896,16 @@ class NPUModelRunner(GPUModelRunner):
         seq_lens_cpu here.
         """
         self._check_finegrained_tp_graph_step(batch_desc.cg_mode)
+        # Check the final decision as well as the manager's candidates: DP
+        # synchronization or an unsupported layout can bypass dispatch.
+        if (
+            getattr(getattr(self, "cudagraph_manager", None), "_ling_dual_graph", False)
+            and batch_req_state.decode_graph_eligible
+            and batch_desc.cg_mode != CUDAGraphMode.FULL
+        ):
+            raise RuntimeError(
+                f"Ling DSpark decode missing FULL graph for query lengths {batch_req_state.num_scheduled_tokens}"
+            )
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         # Sequence-parallel collectives require an equal number of token rows
@@ -1154,6 +1167,13 @@ class NPUModelRunner(GPUModelRunner):
 
         # For mla/sfa, update cos/sin. Here is for execute_model.
         update_cos_sin(input_batch.positions)
+
+        # V2 prepares attention metadata before model-state model inputs. MLA
+        # consumes M-RoPE here, while cache slots and Mamba retain absolute 1D
+        # positions. Preparing after metadata would reuse the previous batch.
+        prepare_rotary = getattr(self.model_state, "prepare_attn_rotary_positions", None)
+        if prepare_rotary is not None:
+            prepare_rotary(input_batch, self.req_states)
 
         return input_batch
 

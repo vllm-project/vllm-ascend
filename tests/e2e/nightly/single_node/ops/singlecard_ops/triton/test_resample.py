@@ -77,6 +77,42 @@ def _repeat_rows(rows: torch.Tensor, repeats: int) -> torch.Tensor:
     return rows.unsqueeze(0).expand(repeats, -1).contiguous()
 
 
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 rounding regression")
+@pytest.mark.parametrize(
+    "is_bonus,seed,position,blocks,decay",
+    [(True, 1031, 516691, 14, 0.2), (True, 1031, 516691, 12, 0.4), (False, 1135, 169099, 12, 0.2)],
+)
+@torch.inference_mode()
+def test_sparse_upper_tail_stays_on_positive_mass(is_bonus, seed, position, blocks, decay):
+    """A near-one draw must not land in a masked block, including after rejection."""
+    # These seeds and positions produce 1 - 2**-24 on A3, including the
+    # residual draw's position offset. Keep a long zero-mass suffix.
+    length = 1 if is_bonus else 2
+    logits = torch.full((157184,), -torch.inf)
+    support = torch.arange(blocks) * VOCAB_BLOCK_SIZE + 37
+    logits[support] = torch.tensor([-decay * i for i in range(blocks)])
+    sampled = torch.full((1, length), -1, dtype=torch.int64, device=DEVICE)
+    count = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+    draft = torch.full((length,), 37, dtype=torch.int64, device=DEVICE)
+    resample(
+        sampled,
+        count,
+        logits.repeat(length, 1).to(DEVICE),
+        logits.logsumexp(0).reshape(1).to(DEVICE),
+        None,
+        torch.zeros(1, device=DEVICE),
+        _cu_num_logits([length]),
+        _expanded_mapping([length]),
+        draft,
+        torch.ones(1, device=DEVICE),
+        torch.tensor([seed], dtype=torch.int64, device=DEVICE),
+        torch.arange(position, position + length, dtype=torch.int64, device=DEVICE),
+    )
+    assert count.item() == 1
+    valid = support if is_bonus else support[1:]
+    assert sampled[0, 0].item() in valid.tolist()
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",

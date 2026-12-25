@@ -22,6 +22,7 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
 
 import torch
 import torch.nn as nn
+import torch_npu
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config
 from vllm.distributed import divide
@@ -40,10 +41,13 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ascend_forward_context import BF16_LINEAR_CHUNK_ROWS
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
 from vllm_ascend.utils import maybe_trans_nz, vllm_version_is
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
+
+_PLAIN_WEIGHT_FORMATS = (0, 2)  # NCHW, ND
 
 
 def unquantized_gemm(
@@ -51,6 +55,27 @@ def unquantized_gemm(
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    # Compiled models can call this op directly, bypassing the Python layer.
+    # Keep the GEMM row count fixed even for the final partial chunk. No
+    # padding reaches attention, expert routing or the residual stream.
+    rows = BF16_LINEAR_CHUNK_ROWS.get()
+    if (
+        rows
+        and bias is None
+        and x.ndim == weight.ndim == 2
+        and x.shape[0] > rows
+        and x.shape[1] == weight.shape[1]
+        and x.dtype == weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+        and int(torch_npu.get_npu_format(weight)) in _PLAIN_WEIGHT_FORMATS
+    ):
+        outputs = []
+        for chunk in x.split(rows):
+            valid = chunk.shape[0]
+            if valid < rows:
+                chunk = torch.nn.functional.pad(chunk, (0, 0, 0, rows - valid))
+            outputs.append(torch.nn.functional.linear(chunk, weight)[:valid])
+        return torch.cat(outputs, dim=0)
     return torch.nn.functional.linear(x, weight, bias)
 
 

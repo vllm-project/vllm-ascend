@@ -457,6 +457,9 @@ def _build_reference(data, case):
             query_pos = last_valid_pos + 1 + query_off
             ref.input_ids[query_idx] = bonus_token if query_off == 0 else case["parallel_drafting_token_id"]
             ref.query_positions[query_idx] = min(query_pos, max_model_len - 1)
+            if query_pos >= max_model_len:
+                ref.query_slot_mapping[query_idx] = PAD_SLOT_ID
+                continue
             ref.query_slot_mapping[query_idx] = _local_slot(
                 query_pos, block_table[req_idx], kv_cache_block_size, block_size, cp_rank, cp_size, cp_interleave
             )
@@ -578,6 +581,36 @@ def _run_case(case):
 @pytest.mark.parametrize("case", ACCURACY_CASES, ids=lambda case: case["name"])
 def test_prepare_dflash_inputs_impl(case):
     _run_case(case)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("block_size", [128, 640])
+def test_dspark_queries_past_model_len_have_no_cache_slot(block_size):
+    case = {
+        "req_lens": [1],
+        "position_starts": [1277],
+        "idx_mapping": [0],
+        "max_num_reqs": 1,
+        "max_num_tokens": 8,
+        "max_model_len": 1280,
+        "block_size": block_size,
+        "kv_cache_block_size": 640,
+        "num_query_per_req": 5,
+        "num_speculative_steps": 5,
+        "sample_from_anchor": True,
+        "parallel_drafting_token_id": 654,
+    }
+    data = _build_inputs(case, "npu")
+    # Two physical pages, without any spare columns beyond the model limit.
+    ratio = 640 // block_size
+    data.block_table = torch.arange(ratio, 3 * ratio, dtype=torch.int32, device="npu").view(1, -1)
+    prepare_dflash_inputs_triton(*_impl_args(data, case), kv_cache_block_size=640)
+    _assert_exact(data.outputs.query_slot_mapping[:5], [1918, 1919, PAD_SLOT_ID, PAD_SLOT_ID, PAD_SLOT_ID])
+    _validate_outputs(data, case, _build_reference(data, case))
+    _cleanup()
 
 
 @pytest.mark.skipif(

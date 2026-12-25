@@ -1761,6 +1761,16 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_ling_dspark_linear_chunking_is_opt_in(self, mock_fix):
+        key = "enable_ling_dspark_linear_chunking"
+        for options, expected in (({}, False), ({key: True}, True), ({key: "false"}, False)):
+            with self.subTest(options=options):
+                vc = VllmConfig()
+                vc.additional_config = options
+                self.assertIs(init_ascend_config(vc).enable_ling_dspark_linear_chunking, expected)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_a_family_additional_config_gets_typed_validation(self, mock_fix):
         vc = VllmConfig()
         vc.additional_config = {

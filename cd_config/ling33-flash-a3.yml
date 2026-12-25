@@ -1,0 +1,66 @@
+############ 服务配置区 ############
+#必填项目
+model_image: hcr.meta-guian02.guian.hw-a3.local/aistudio/modelhub_87100037_ling3.3-flash-w4a8:166900524_20261218161601
+port: 8000
+
+
+############ 本地部署后CD必填区############
+ip: 172.16.79.66
+
+
+############ Theta服务配置区（流水线CD模板需要）############
+refStrategyName: ling33-flash-2p1d-a3
+#混部，填写vllmImage，删除PD分离的配置
+# vllmImage: hcr.meta-guian02.guian.hw-a3.local/antsys/vllm:release_v0.26.0_20260817_202610292206
+
+#PD分离，填写prefill、decode、conductor镜像信息，删除混部配置
+prefill: hcr.meta-guian02.guian.hw-a3.local/antsys/vllm:release_v0.32.0_20260817_202612212335_aarch64
+decode: hcr.meta-guian02.guian.hw-a3.local/antsys/vllm:release_v0.32.0_20260817_202612212335_aarch64
+conductor: hcr.meta-guian02.guian.hw-a3.local/disaggregation/conductor-arm:v1-20261019114805-6bc0b177
+
+modelName: ling33-flash-2p1d-a3 #最终拉起的服务命名是cicd-modelname-流水线号
+deployContextPath: ThetaOpsDeployContextGuiAn.yaml # A2:ThetaOpsDeployContext.yaml  A3:ThetaOpsDeployContext.yaml
+
+
+############ 测试参数区 ############
+## 测试参数
+title: 测试报告
+#下列参数只需要修改有需要的部分，不需要的部分可以不动也不用删
+
+############ 性能测试参数区域 ############
+### 4k1.5k性能测试参数
+num_prompts: 1440
+random_input_len: 4096
+random_output_len: 1536
+request_rate: inf
+concurrency_list: "1,2,4,8,16,32,48,64,72,100,128"
+### 多模性能测试参数
+mm_input_len: 1024
+mm_output_len: 500
+mm_request_rate: 1.5
+mm_concurrency_list: "1 2 4 8 16 20 22 24 26 28 30 32 40 48 64 128"
+model_path: /home/admin/model/
+### Coding性能测试参数
+#每个逗号代表一个测试数据集
+long_seq_rr: inf,inf,inf,inf,inf #长序列测试request rate，默认为inf，表示不限制请求速率
+long_seq_concurrency: 1,1,1,1,1 #长序列测试并发数，默认为inf，表示不限制并发数
+
+
+############ 精度测试参数区域 ############
+max_concurrency: 360
+# is_reasoning: false
+antoc_thread_size: 20
+antoc_worker_size: 4
+# is_qwen25_7b: false
+antoc_delete_task: 0 # 可选，是否删除测试结果，1为删除测试数据（默认），0为保留测试数据
+#4k1.5k专用，根据eve标杆填写数据集类型
+gsm8k_dataset: gsm8k_gen
+ceval_dataset: ceval_gen
+mmlu_dataset: mmlu_gen
+
+############ bad case ############
+thinkTagOutput: false #true、false，chat接口是否需要吐出think标签
+maxModelLength: 1024 # 模型服务支持的最大上下文长度，单位：k，示例：128k
+engineType: vllm
+engineArchitecture: pd  # single/pd
+executeCases: "" #测试用例选择, 默认为空，全部执行。如果指定，遵循pytest格式要求,示例之一：filename::class::func...

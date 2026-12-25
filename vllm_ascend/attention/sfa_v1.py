@@ -635,6 +635,14 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         """
         return build_metadata()
 
+    def _get_rotary(self, positions: torch.Tensor, num_input_tokens: int, draft_index: int | None):
+        input_positions = positions[:num_input_tokens].long()
+        if self.nope:
+            cos, sin = None, None
+        else:
+            cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None))
+        return input_positions, cos, sin
+
     def _build(
         self,
         common_attn_metadata: AscendCommonAttentionMetadata,
@@ -647,7 +655,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         block_table = common_attn_metadata.block_table_tensor[:num_reqs]
         pcp_slot_mapping = common_attn_metadata.slot_mapping
         slot_mapping = pcp_slot_mapping[:num_input_tokens]
-        input_positions = common_attn_metadata.positions[:num_input_tokens].long()
+        input_positions, cos, sin = self._get_rotary(common_attn_metadata.positions, num_input_tokens, draft_index)
 
         block_size = self.kernel_block_size
 
@@ -666,11 +674,6 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             seq_lens_cpu = None
         else:
             seq_lens_cpu = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
-
-        if self.nope:
-            cos, sin = None, None
-        else:
-            cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None))
 
         metadata = self.metadata_cls(  # type: ignore
             num_input_tokens=num_input_tokens,

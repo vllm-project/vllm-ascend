@@ -24,6 +24,17 @@ def _get_vectorcore_num() -> int:
         return int(get_vectorcore_num())
 
 
+@triton.jit
+def _select_positive_mass(mass, ids, threshold, SIZE: tl.constexpr):
+    # FP32 sum and cumsum may round differently. A threshold near the
+    # total can cross on a zero-mass entry or miss the last positive one.
+    positive = mass > 0.0
+    prefix = tl.cumsum(mass, axis=0)
+    selected = tl.min(tl.where(positive & (prefix > threshold), ids, SIZE), axis=0)
+    last_positive = tl.max(tl.where(positive, ids, 0), axis=0)
+    return tl.where(selected < SIZE, selected, last_positive)
+
+
 # Stage 1: scan logits and build hierarchical probability-mass metadata.
 # Stage 2: select coarse/fine blocks from metadata and sample one token.
 @triton.jit(
@@ -221,13 +232,7 @@ def _categorical_sample_kernel(
         )
         threshold = uniform * total_mass
 
-        block_prefix = tl.cumsum(block_mass, axis=0)
-        candidate_blocks = tl.where(
-            (block_prefix > threshold) & valid_block_mask & has_total_mass,
-            block_ids,
-            PADDED_NUM_BLOCKS,
-        )
-        selected_block = tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks - 1)
+        selected_block = _select_positive_mass(block_mass, block_ids, threshold, PADDED_NUM_BLOCKS)
         prefix_before_block = tl.sum(
             tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0),
             axis=0,
@@ -248,13 +253,7 @@ def _categorical_sample_kernel(
             stored_fine_mass * block_scale,
             0.0,
         )
-        fine_prefix = tl.cumsum(fine_mass_values, axis=0)
-        candidate_fine_blocks = tl.where(
-            (fine_prefix > block_threshold) & is_random & has_total_mass,
-            fine_block_ids,
-            NUM_FINE_BLOCKS,
-        )
-        selected_fine_block = tl.minimum(tl.min(candidate_fine_blocks, axis=0), NUM_FINE_BLOCKS - 1)
+        selected_fine_block = _select_positive_mass(fine_mass_values, fine_block_ids, block_threshold, NUM_FINE_BLOCKS)
         prefix_before_fine = tl.sum(
             tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
             axis=0,
@@ -278,22 +277,7 @@ def _categorical_sample_kernel(
             tl.exp(logits - safe_global_max),
             0.0,
         )
-        token_prefix = tl.cumsum(token_mass, axis=0)
-        candidate_offsets = tl.where(
-            (token_prefix > token_threshold) & token_mask & has_total_mass,
-            fine_offsets,
-            FINE_BLOCK_SIZE,
-        )
-        selected_offset = tl.min(candidate_offsets, axis=0)
-        fallback_offset = tl.max(
-            tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
-            axis=0,
-        )
-        selected_offset = tl.where(
-            selected_offset < FINE_BLOCK_SIZE,
-            selected_offset,
-            fallback_offset,
-        )
+        selected_offset = _select_positive_mass(token_mass, fine_offsets, token_threshold, FINE_BLOCK_SIZE)
         categorical_token = fine_base + selected_offset
         categorical_token = tl.where(has_total_mass, categorical_token, 0)
         sampled_token = tl.where(is_random, categorical_token, greedy_token)

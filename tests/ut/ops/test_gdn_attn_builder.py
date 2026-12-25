@@ -227,6 +227,8 @@ def _make_builder(
     block_size: int = 16,
     num_speculative_blocks: int = 0,
     cudagraph_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    architecture: str | None = None,
+    use_v2: bool = False,
 ):
     vllm_config = _make_vllm_config(
         num_heads=num_heads,
@@ -234,6 +236,8 @@ def _make_builder(
         mamba_cache_mode=mamba_cache_mode,
         cudagraph_mode=cudagraph_mode,
     )
+    vllm_config.model_config.architecture = architecture
+    vllm_config.use_v2_model_runner = use_v2
     spec = MambaSpec(
         block_size=block_size,
         shapes=((1,), (1,)),
@@ -1117,6 +1121,125 @@ def test_one_token_prefill_selection_respects_recurrent_state(
     assert attn_metadata.num_prefills == expected_prefills
 
 
+@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY])
+@pytest.mark.parametrize(
+    "use_v2,drafts,spec_rows",
+    [
+        (True, [0], [0]),
+        (True, [0, 0], [0, 1]),
+        (True, [-1, 0], [1]),
+        (True, [5, 0, -1], [0, 1]),
+        (True, [-1], []),
+        (False, [0, 0], []),
+        (False, [-1, 0], []),
+        (False, [5, 0, -1], [0, 1]),
+    ],
+)
+def test_zero_draft_decode_keeps_accepted_offset(monkeypatch, builder_cls, graph_mode, use_v2, drafts, spec_rows):
+    _patch_missing_runtime_cdiv(monkeypatch)
+    # MRV2 marks a one-token verification with 0 so the previous step's
+    # accepted-token offset still selects the correct recurrent state.
+    device = torch.device("cpu")
+    num_spec = 5
+    block_size = 16
+    query_lens = [max(0, n) + 1 for n in drafts]
+    batch = BatchSpec(seq_lens=[block_size * (num_spec + 1)] * len(drafts), query_lens=query_lens)
+    common = create_common_attn_metadata(batch, block_size, device)
+    common.is_prefilling.zero_()
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=num_spec,
+        builder_cls=builder_cls,
+        cudagraph_mode=graph_mode,
+        architecture="BailingMoeV3VLForConditionalGeneration",
+        use_v2=use_v2,
+    )
+    accepted = torch.tensor([4, 2, 3][: len(drafts)], dtype=torch.int32)
+    metadata = builder.build(
+        0,
+        common,
+        num_accepted_tokens=accepted.clone(),
+        num_decode_draft_tokens_cpu=torch.tensor(drafts, dtype=torch.int32),
+        num_actual_reqs=batch.batch_size,
+    )
+
+    assert metadata.num_spec_decodes == len(spec_rows)
+    if not spec_rows:
+        assert metadata.num_decodes == batch.batch_size
+        assert metadata.spec_sequence_masks is None
+        assert metadata.num_accepted_tokens is None
+        assert metadata.spec_decode_metadata is None
+        return
+    assert metadata.spec_sequence_masks.tolist() == [i in spec_rows for i in range(batch.batch_size)]
+    assert metadata.spec_query_start_loc.diff().tolist() == [query_lens[i] for i in spec_rows]
+    assert torch.equal(metadata.num_accepted_tokens, accepted[spec_rows])
+    conv = metadata.spec_decode_metadata.spec_causal_conv1d
+    assert torch.equal(conv.num_accepted_tokens, accepted[spec_rows])
+
+
+@pytest.mark.parametrize("seq_len,accepted,expected_slot", [(104, 3, 43), (640, 6, 46), (641, 1, 42)])
+def test_zero_draft_kda_graph_refreshes_aligned_state(seq_len, accepted, expected_slot):
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=5,
+        num_speculative_blocks=5,
+        mamba_cache_mode="align",
+        block_size=640,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        architecture="BailingMoeV3VLForConditionalGeneration",
+        use_v2=True,
+    )
+    capture = create_common_attn_metadata(BatchSpec([1, 1], [1, 1]), 640, device)
+    capture.block_table_tensor = torch.arange(14, dtype=torch.int32).view(2, 7) + 1
+    captured = builder.build_for_cudagraph_capture(capture)
+    assert captured.num_spec_decodes == 2
+    conv = captured.spec_decode_metadata.spec_causal_conv1d
+
+    replay = create_common_attn_metadata(BatchSpec([seq_len, 0], [1, 1]), 640, device)
+    replay.block_table_tensor = torch.arange(14, dtype=torch.int32).view(2, 7) + 41
+    actual = builder.build(
+        0,
+        replay,
+        num_accepted_tokens=torch.tensor([accepted, 5], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([0, -1], dtype=torch.int32),
+        num_actual_reqs=1,
+    )
+    assert actual.num_actual_tokens == actual.num_spec_decodes == 1
+    assert conv.query_start_loc.tolist() == [0, 1, 1]
+    assert conv.num_accepted_tokens.tolist() == [accepted, 1]
+    slots = captured.spec_state_indices_tensor
+    assert slots.data_ptr() == actual.spec_state_indices_tensor.data_ptr()
+    assert slots[0, conv.num_accepted_tokens[0] - 1].item() == expected_slot
+    assert (slots[1] == NULL_BLOCK_ID).all()
+    assert replay.query_start_loc_cpu.tolist() == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen3NextForCausalLM", "Qwen4ExpForConditionalGeneration", "Glm5NextForCausalLM", "DeepseekV41ForCausalLM"],
+)
+def test_other_v2_models_keep_plain_zero_draft_capture(architecture):
+    device = torch.device("cpu")
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=5,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        architecture=architecture,
+        use_v2=True,
+    )
+    common = create_common_attn_metadata(BatchSpec([1], [1]), 16, device)
+    metadata = builder.build_for_cudagraph_capture(common)
+    assert metadata.num_spec_decodes == 0
+    assert metadata.num_decodes == 1
+
+
 @pytest.mark.parametrize(
     "dcp_size,num_spec,context_len,mixed_spec,graph_mode",
     [
@@ -1184,6 +1307,135 @@ def test_spec_width_prompt_chunk_retains_prefill_metadata(
     else:
         assert metadata.spec_sequence_masks is None
         assert metadata.num_accepted_tokens is None
+
+
+@pytest.mark.parametrize("width", [1, 6])
+def test_aligned_ling_indices_match_recomputed_graph_metadata(width):
+    device = torch.device("cpu")
+    common = create_common_attn_metadata(BatchSpec([640, 641, 0], [width, width, 0]), 640, device)
+    common.is_prefilling = torch.zeros(3, dtype=torch.bool)
+    common.block_table_tensor = torch.arange(30, dtype=torch.int32).view(3, 10)
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=5,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        mamba_cache_mode="align",
+        block_size=640,
+        num_speculative_blocks=5,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        architecture="BailingMoeV3VLForConditionalGeneration",
+        use_v2=True,
+    )
+    kwargs = dict(
+        num_accepted_tokens=torch.tensor([1, 6, 1], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([width - 1, width - 1, -1], dtype=torch.int32),
+        num_actual_reqs=2,
+    )
+    expected = builder.build(0, common, **kwargs)
+    expected_states = expected.spec_state_indices_tensor.clone()
+    expected_accepted = expected.num_accepted_tokens.clone()
+
+    aligned = torch.stack((common.block_table_tensor[0, :6], common.block_table_tensor[1, 1:7]))
+    with patch.object(
+        ascend_gdn_attn_builder, "mamba_get_block_table_tensor", side_effect=AssertionError("duplicate gather")
+    ):
+        actual = builder.build(0, common, aligned_state_indices=aligned, **kwargs)
+    torch.testing.assert_close(actual.spec_state_indices_tensor, expected_states)
+    torch.testing.assert_close(actual.num_accepted_tokens, expected_accepted)
+
+
+@pytest.mark.parametrize("graph_reqs", [2, 4])
+def test_prefilled_uniform_spec_graph_metadata_matches_build(graph_reqs):
+    device = torch.device("cpu")
+    actual_reqs = 2
+    width = 6
+    seq_lens = [640, 641] + [0] * (graph_reqs - actual_reqs)
+    common = create_common_attn_metadata(BatchSpec(seq_lens, [width] * graph_reqs), 640, device)
+    common.num_actual_tokens = actual_reqs * width
+    common.is_prefilling = torch.zeros(graph_reqs, dtype=torch.bool)
+    common.block_table_tensor = torch.arange(10 * graph_reqs, dtype=torch.int32).view(graph_reqs, 10)
+    builder = _make_builder(
+        device=device,
+        num_heads=32,
+        num_speculative_tokens=width - 1,
+        builder_cls=AscendGDNHostMetadataBuilder,
+        mamba_cache_mode="align",
+        block_size=640,
+        num_speculative_blocks=width - 1,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        architecture="BailingMoeV3VLForConditionalGeneration",
+        use_v2=True,
+    )
+    accepted = torch.tensor([1, width] + [0] * (graph_reqs - actual_reqs), dtype=torch.int32)
+    drafts = torch.full((graph_reqs,), width - 1, dtype=torch.int32)
+    expected = builder.build(0, common, accepted, drafts, num_actual_reqs=actual_reqs)
+    expected_spec = expected.spec_decode_metadata
+    expected_buffers = (
+        expected.spec_state_indices_tensor,
+        expected.spec_query_start_loc,
+        expected.num_accepted_tokens,
+        expected.spec_sequence_masks,
+        expected.spec_token_indx,
+        expected_spec.actual_seq_lengths,
+    )
+    expected_values = [tensor.clone() for tensor in expected_buffers]
+
+    assert builder.get_uniform_spec_decode_graph_buffers(0, graph_reqs) is None
+    assert builder.get_uniform_spec_decode_graph_buffers(actual_reqs, actual_reqs - 1) is None
+    assert builder.get_uniform_spec_decode_graph_buffers(actual_reqs, builder.decode_cudagraph_max_bs + 1) is None
+    buffers = builder.get_uniform_spec_decode_graph_buffers(actual_reqs, graph_reqs)
+    assert buffers is not None
+    for buf, expected_buf in zip(buffers, expected_buffers):
+        assert buf.is_contiguous()
+        assert buf.data_ptr() == expected_buf.data_ptr()
+        assert buf.dtype == expected_buf.dtype
+
+    state, query, graph_accepted, mask, token_indices, actual_lengths = buffers
+    state.fill_(NULL_BLOCK_ID)
+    state[0].copy_(common.block_table_tensor[0, :width])
+    state[1].copy_(common.block_table_tensor[1, 1 : width + 1])
+    query.copy_(torch.arange(graph_reqs + 1).clamp_max(actual_reqs) * width)
+    graph_accepted.fill_(1)
+    graph_accepted[:actual_reqs].copy_(accepted[:actual_reqs])
+    mask.copy_(torch.arange(graph_reqs) < actual_reqs)
+    token_indices.copy_(torch.arange(actual_reqs * width))
+    actual_lengths.zero_()
+    actual_lengths[1 : actual_reqs + 1].fill_(width)
+
+    with patch.object(ascend_gdn_attn_builder, "_build_actual_seq_lengths", side_effect=AssertionError("extra work")):
+        actual = builder.build_uniform_spec_decode_graph_metadata(actual_reqs, buffers)
+
+    for field in (
+        "num_prefills",
+        "num_prefill_tokens",
+        "num_decodes",
+        "num_decode_tokens",
+        "num_spec_decodes",
+        "num_spec_decode_tokens",
+        "num_actual_tokens",
+        "non_spec_decode_metadata",
+        "non_spec_prefill_metadata",
+        "pcp_context",
+    ):
+        assert getattr(actual, field) == getattr(expected, field)
+    actual_spec = actual.spec_decode_metadata
+    for actual_buf, expected_value in zip(
+        (
+            actual.spec_state_indices_tensor,
+            actual.spec_query_start_loc,
+            actual.num_accepted_tokens,
+            actual.spec_sequence_masks,
+            actual.spec_token_indx,
+            actual_spec.actual_seq_lengths,
+        ),
+        expected_values,
+    ):
+        torch.testing.assert_close(actual_buf, expected_value)
+    assert actual_spec.spec_causal_conv1d.cache_indices.data_ptr() == state.data_ptr()
+    assert actual_spec.spec_causal_conv1d.query_start_loc.data_ptr() == query.data_ptr()
+    assert actual_spec.spec_causal_conv1d.num_accepted_tokens.data_ptr() == graph_accepted.data_ptr()
+    assert actual.non_spec_token_indx.shape == expected.non_spec_token_indx.shape
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])

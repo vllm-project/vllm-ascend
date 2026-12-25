@@ -1171,10 +1171,21 @@ class AscendMLAImpl(MLAAttentionImpl):
                     actual_seq_lengths = [spec_multiple * (i + 1) for i in range(num_tokens // spec_multiple)]
                 elif _EXTRA_CTX.is_draft_model:
                     actual_seq_lengths = layer_metadata.decode.actual_seq_lengths_q
-                    block_table = layer_metadata.decode.block_table
-                    # TODO: This is a hack and should be fixed in the future.
-                    if speculative_config.disable_padded_drafter_batch:
-                        block_table = block_table[: len(actual_seq_lengths)]
+                    window_size = getattr(layer_metadata.decode, "graph_window_size", None)
+                    if isinstance(window_size, int):
+                        # Ling's captured gather writes a compact non-causal
+                        # window. Its dense page IDs address the captured K/V,
+                        # whereas the live block table addresses the full cache.
+                        if block_table.shape[0] != len(actual_seq_lengths) or len(seq_lens_list) != len(
+                            actual_seq_lengths
+                        ):
+                            raise ValueError("Ling DSpark graph requires one compact KV table row per draft request")
+                        seq_lens_list = [min(length, window_size) for length in seq_lens_list]
+                    else:
+                        block_table = layer_metadata.decode.block_table
+                        # TODO: This is a hack and should be fixed in the future.
+                        if speculative_config.disable_padded_drafter_batch:
+                            block_table = block_table[: len(actual_seq_lengths)]
                     seq_lens_list = seq_lens_list + [0] * (len(actual_seq_lengths) - len(seq_lens_list))
                 else:
                     seq_lens_list = seq_lens_list + [0] * (num_tokens - len(seq_lens_list))

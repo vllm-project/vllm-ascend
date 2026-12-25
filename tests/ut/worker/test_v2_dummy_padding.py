@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.input_batch import set_dummy_context
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
+from vllm_ascend.ascend_forward_context import BF16_LINEAR_CHUNK_ROWS
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
@@ -65,6 +66,134 @@ def _make_graph_manager(buffers, mode, uniform, capture_size):
     manager._graphs_captured = True
     manager._init_candidates()
     return manager
+
+
+def _ling_manager(buffers):
+    manager = _make_graph_manager(buffers, CUDAGraphMode.FULL_DECODE_ONLY, 6, 6)
+    manager._capture_descs.clear()
+    manager._candidates.clear()
+    manager.compilation_config.cudagraph_capture_sizes = list(range(6, 97, 6))
+    manager.compilation_config.max_cudagraph_capture_size = 96
+    manager._init_candidates()
+    manager._ling_dspark_graph = True
+    manager._ling_dual_graph = True
+    manager._init_ling_graphs()
+    manager.graphs = dict.fromkeys(manager._capture_descs[CUDAGraphMode.FULL])
+    return manager
+
+
+@pytest.mark.parametrize("width", [1, 6])
+def test_ling_dspark_graph_dispatch(buffers, width):
+    manager = _ling_manager(buffers)
+    assert len(manager.graphs) == 32
+    computed = np.arange(16, dtype=np.int32) + 100
+    # The unscheduled slot must not drive dispatch, even at the context limit.
+    computed[0] = 1_048_576
+    computed[15] = 984_708
+    manager.model_runner = SimpleNamespace(req_states=SimpleNamespace(num_computed_tokens_np=computed))
+    for batch in range(1, 17):
+        if batch == 16:
+            computed[0] -= width
+        state = SimpleNamespace(
+            idx_mapping_np=np.arange(15, 15 - batch, -1),
+            num_scheduled_tokens=np.full(batch, width, dtype=np.int32),
+            decode_graph_eligible=True,
+        )
+        manager.set_ling_batch(state)
+        assert manager._ling_required_len == (984_708 + width if batch < 16 else 1_048_576)
+        desc = manager.dispatch(batch, width * batch, width, 0)
+        assert desc.cg_mode == CUDAGraphMode.FULL and desc in manager.graphs
+        assert desc.num_reqs == batch and desc.uniform_token_count == width
+        assert desc.indexer_max_seq_len == 1_048_576
+    computed[0] += 1
+    manager.set_ling_batch(state)
+    assert manager.dispatch(16, width * 16, width, 0).cg_mode == CUDAGraphMode.NONE
+    manager.set_ling_batch(None)
+    assert manager._ling_required_len is None
+
+
+def test_ling_missing_capture_and_mixed_step_are_rejected(buffers, runner):
+    manager = _ling_manager(buffers)
+    manager.graphs.clear()
+    assert manager.dispatch(1, 6, 6, 0).cg_mode == CUDAGraphMode.NONE
+    runner.cudagraph_manager = manager
+    runner._finegrained_tp_requires_graph = False
+    mixed = manager.dispatch(2, 7, None, 0)
+    state = SimpleNamespace(decode_graph_eligible=True, num_scheduled_tokens=[1, 6])
+    with pytest.raises(RuntimeError, match="missing FULL graph"):
+        runner._prepare_inputs_impl(None, state, mixed)
+
+
+def test_ling_capture_scopes_width_and_restores_plan(buffers):
+    manager = _make_graph_manager(buffers, CUDAGraphMode.FULL_DECODE_ONLY, 6, 6)
+    manager._init_ling_graphs()
+    manager._max_full_descs_to_capture = None
+    plan = manager._capture_descs
+    builder = SimpleNamespace(dspark_capture_max_seq_len=40_960)
+    groups = [[SimpleNamespace(metadata_builders=[builder, object()])]]
+    seen = []
+
+    def capture():
+        (desc,) = manager._capture_descs[CUDAGraphMode.FULL]
+        assert builder.dspark_capture_max_seq_len == desc.indexer_max_seq_len
+        seen.append(desc.indexer_max_seq_len)
+
+    manager._capture_ling_graphs(capture, groups)
+    assert seen == [1_048_576]
+    assert manager._capture_descs is plan
+    manager._max_full_descs_to_capture = 1
+    manager._capture_ling_graphs(capture, groups)
+    assert seen == [1_048_576, 1_048_576]
+    with pytest.raises(RuntimeError, match="capture failed"):
+        manager._capture_ling_graphs(Mock(side_effect=RuntimeError("capture failed")), groups)
+    assert manager._capture_descs is plan
+    assert builder.dspark_capture_max_seq_len == 40_960
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("limit", [None, 0, 1, 12, 13])
+def test_ling_linear_chunking_preserves_capture_order_and_profile_limit(buffers, enabled, limit):
+    manager = _ling_manager(buffers)
+    manager._ling_linear_chunking = enabled
+    manager._max_full_descs_to_capture = limit
+    plan = manager._capture_descs
+    builder = SimpleNamespace(dspark_capture_max_seq_len=None)
+    seen = []
+
+    def capture():
+        for desc in manager._capture_descs[CUDAGraphMode.FULL]:
+            assert builder.dspark_capture_max_seq_len == desc.indexer_max_seq_len
+            chunked = enabled and desc.uniform_token_count == 6 and desc.num_reqs > 4
+            assert BF16_LINEAR_CHUNK_ROWS.get() == (24 if chunked else 0)
+            seen.append(desc)
+
+    manager._capture_ling_graphs(capture, [[SimpleNamespace(metadata_builders=[builder])]])
+    assert seen == plan[CUDAGraphMode.FULL][:limit]
+    assert manager._capture_descs is plan
+    assert builder.dspark_capture_max_seq_len is None
+    assert BF16_LINEAR_CHUNK_ROWS.get() == 0
+
+
+def test_ling_linear_chunking_restores_outer_context_on_capture_error(buffers):
+    manager = _ling_manager(buffers)
+    manager._ling_linear_chunking = True
+    manager._max_full_descs_to_capture = None
+    plan = manager._capture_descs
+    builder = SimpleNamespace(dspark_capture_max_seq_len=None)
+
+    def fail_capture():
+        assert BF16_LINEAR_CHUNK_ROWS.get() == 24
+        raise RuntimeError("capture failed")
+
+    token = BF16_LINEAR_CHUNK_ROWS.set(8)
+    try:
+        with pytest.raises(RuntimeError, match="capture failed"):
+            manager._capture_ling_graphs(fail_capture, [[SimpleNamespace(metadata_builders=[builder])]])
+        assert BF16_LINEAR_CHUNK_ROWS.get() == 8
+    finally:
+        BF16_LINEAR_CHUNK_ROWS.reset(token)
+    assert manager._capture_descs is plan
+    assert builder.dspark_capture_max_seq_len is None
 
 
 @pytest.mark.parametrize("num_reqs,valid_tokens,padded_tokens", [(1, 2, 16), (3, 6, 8), (3, 7, 16), (2, 4, 4)])

@@ -204,12 +204,14 @@ def _prepare_dflash_inputs_kernel(
 
     input_id = tl.where(query_off == 0, bonus_token, parallel_drafting_token_id)
 
+    # Keep the fixed query shape, but never map a padded position back
+    # into the last page of valid KV when the page table is full.
     q_slot = _dflash_local_slot(
         query_pos,
         block_table_ptr,
         block_table_stride,
         req_idx,
-        query_mask,
+        query_mask & (query_pos < max_model_len),
         block_size,
         cp_rank,
         KV_CACHE_BLOCK_SIZE,

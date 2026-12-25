@@ -75,10 +75,16 @@ def build_mlp_compute_input(
     activation = fused_experts_input.activation
     activation_situ_beta = None if moe_config is None else moe_config.activation_situ_beta
     activation_situ_linear_beta = None if moe_config is None else moe_config.activation_situ_linear_beta
-    # Prefer the per-layer swiglu params threaded through the fused-experts
-    # input when no moe_config is available (direct callers/tests); with a
-    # moe_config, upstream keeps reading the values from it.
     swiglu_limit = 0.0 if moe_config is None else getattr(moe_config, "swiglu_limit", 0.0) or 0.0
+    # Ling can share a communication object across clipped SwiGLUStep and
+    # unclipped SiLU layers. Only the limit depends on the current layer.
+    if activation == MoEActivation.SWIGLUSTEP or (
+        activation == MoEActivation.SILU
+        and swiglu_limit
+        and getattr(moe_config, "activation", None) == MoEActivation.SWIGLUSTEP
+    ):
+        layer_config = getattr(fused_experts_input.layer, "moe_config", None)
+        swiglu_limit = getattr(layer_config, "swiglu_limit", swiglu_limit) or 0.0
     swiglu_alpha = 1.0 if moe_config is None else getattr(moe_config, "swiglu_alpha", 1.0) or 1.0
     swiglu_beta = 0.0 if moe_config is None else getattr(moe_config, "swiglu_beta", 0.0) or 0.0
     fusion_enabled = enable_fusion_gmmswigluquant() if use_fusion_ops is None else use_fusion_ops

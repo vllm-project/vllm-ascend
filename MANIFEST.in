@@ -1,0 +1,6 @@
+include third_party/flash_kda_npu/LICENSE
+include third_party/flash_kda_npu/README.md
+include third_party/flash_kda_npu/pyproject.toml
+include third_party/flash_kda_npu/*.py
+recursive-include third_party/flash_kda_npu/compat *.py
+recursive-include third_party/flash_kda_npu/csrc *.cpp *.h

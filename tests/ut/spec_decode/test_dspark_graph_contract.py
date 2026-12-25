@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
+import vllm_ascend.attention.mla_v1 as mla
 import vllm_ascend.worker.v2.spec_decode.dflash.aclgraph as aclgraph_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as speculator_module
@@ -28,6 +29,119 @@ class _BackendA:
         return object
 
 
+def test_ling_draft_capture_plan_has_exact_batches_and_preserves_target():
+    target = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        compilation_config=SimpleNamespace(
+            cudagraph_capture_sizes=list(range(6, 97, 6)), max_cudagraph_capture_size=96
+        ),
+    )
+    draft = aclgraph_module._ling_draft_graph_config(target, query_len=5)
+    assert draft.compilation_config.cudagraph_capture_sizes == list(range(5, 81, 5))
+    assert draft.compilation_config.max_cudagraph_capture_size == 80
+    assert target.compilation_config.cudagraph_capture_sizes == list(range(6, 97, 6))
+    assert target.compilation_config.max_cudagraph_capture_size == 96
+
+
+def test_ling_graph_rejects_eager_misses_and_clears_previous_metadata():
+    speculator = _speculator(query_cudagraph_manager=SimpleNamespace(ling_draft_replays=0))
+    with pytest.raises(RuntimeError, match="draft graph miss"), speculator._require_ling_draft_replay():
+        speculator._ling_step_metadata = {"stale": object()}
+        speculator._generate_draft(3, 15, None, None, None)
+    assert not speculator._ling_replay_required
+    assert speculator._ling_step_metadata is None
+    with (
+        pytest.raises(RuntimeError, match="one successful draft graph replay"),
+        speculator._require_ling_draft_replay(),
+    ):
+        pass
+
+
+def test_ling_draft_counts_only_complete_live_replays(monkeypatch):
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    manager._ling_draft_graph = True
+    manager.ling_draft_replays = 0
+    manager._ling_seen_sizes = set()
+    metadata = {"draft.0": SimpleNamespace(decode=SimpleNamespace(graph_window_size=2053))}
+    speculator = _speculator(
+        attn_backends={"draft.0": _BackendA},
+        input_batch=SimpleNamespace(num_reqs=3, seq_lens_cpu_upper_bound=None),
+        query_cudagraph_manager=manager,
+    )
+    manager.speculator = speculator
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=15, num_reqs=3)
+    params = SimpleNamespace(attn_params={15: [object()]}, handles={15: [object()]}, events={15: [object()]})
+    monkeypatch.setattr(aclgraph_module, "get_draft_graph_params", lambda: params)
+    manager._graph_replay = MagicMock(side_effect=RuntimeError("FIA failed"))
+    with pytest.raises(RuntimeError, match="FIA failed"), speculator._require_ling_draft_replay():
+        speculator._ling_step_metadata = metadata
+        manager.run_fullgraph(desc)
+    assert manager.ling_draft_replays == 0
+    manager._graph_replay.side_effect = None
+    with speculator._require_ling_draft_replay():
+        speculator._ling_step_metadata = metadata
+        manager.run_fullgraph(desc)
+    assert manager.ling_draft_replays == 1
+    assert manager._ling_seen_sizes == {15}
+    params.events[15].clear()
+    with pytest.raises(RuntimeError, match="registration mismatch"), speculator._require_ling_draft_replay():
+        speculator._ling_step_metadata = metadata
+        manager.run_fullgraph(desc)
+    assert manager.ling_draft_replays == 1
+    assert manager._graph_replay.call_count == 2
+
+
+def test_ling_draft_fia_updates_lengths_but_retains_captured_dense_kv(monkeypatch):
+    dense = torch.arange(34).reshape(2, 17)
+    cached_args = (
+        None,
+        None,
+        None,
+        None,
+        8,
+        1,
+        "TND_NTD",
+        None,
+        0,
+        1.0,
+        dense,
+        128,
+        [5, 5],
+        [5, 10],
+        None,
+        None,
+        None,
+        None,
+    )
+    event = MagicMock()
+    params = SimpleNamespace(
+        attn_params={10: [cached_args]}, handles={10: [object()]}, events={10: [event]}, workspaces={}
+    )
+    live = SimpleNamespace(
+        block_table=torch.full((2, 8192), 42),
+        seq_lens_list=[1_048_576, 123],
+        actual_seq_lengths_q=[5, 10],
+        graph_window_size=2053,
+    )
+    metadata = {"draft.0": SimpleNamespace(decode=live)}
+    fia = MagicMock()
+    monkeypatch.setattr(mla, "_EXTRA_CTX", SimpleNamespace(is_draft_model=True, is_draft_model_prefill=False))
+    monkeypatch.setattr(mla, "get_draft_graph_params", lambda: params)
+    monkeypatch.setattr(mla.torch_npu, "npu_fused_infer_attention_score_v2", fia)
+    npu = MagicMock()
+    npu.stream.return_value = nullcontext()
+    monkeypatch.setattr(mla.torch, "npu", npu)
+    stream = object()
+    mla.AscendMLAImpl.update_graph_params(stream, None, 10, draft_attn_metadatas=[metadata])
+    kwargs = fia.out.call_args.kwargs
+    assert kwargs["actual_seq_kvlen"] == [2053, 123]
+    assert kwargs["actual_seq_qlen"] == [5, 10]
+    assert kwargs["block_table"] is dense
+    assert kwargs["sparse_mode"] == 0 and kwargs["atten_mask"] is None
+    assert live.seq_lens_list == [1_048_576, 123]
+    event.record.assert_called_once_with(stream)
+
+
 def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monkeypatch):
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     manager.speculator = SimpleNamespace(
@@ -41,6 +155,33 @@ def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monke
     assert manager.run_fullgraph(desc) is replay.return_value
     replay.assert_called_once_with(desc)
     manager.speculator.build_draft_attn_metadatas.assert_not_called()
+
+
+def test_ling_device_tiling_replays_without_fia_tasks(monkeypatch):
+    manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
+    manager._ling_draft_graph = True
+    manager.ling_draft_replays = 0
+    manager._ling_seen_sizes = set()
+    metadata = {"draft.0": SimpleNamespace(decode=SimpleNamespace(graph_window_size=2053, sparse_indices=object()))}
+    speculator = _speculator(
+        attn_backends={"draft.0": _BackendA},
+        input_batch=SimpleNamespace(num_reqs=3, seq_lens_cpu_upper_bound=None),
+        query_cudagraph_manager=manager,
+        _ling_device_tiling=True,
+    )
+    manager.speculator = speculator
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=15, num_reqs=3)
+    params = SimpleNamespace(attn_params={15: []}, handles={15: []}, events={15: []})
+    monkeypatch.setattr(aclgraph_module, "get_draft_graph_params", lambda: params)
+    replay = MagicMock(return_value=object())
+    monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
+    manager._graph_replay = MagicMock(side_effect=AssertionError("unexpected FIA graph update"))
+
+    with speculator._require_ling_draft_replay():
+        speculator._ling_step_metadata = metadata
+        assert manager.run_fullgraph(desc) is replay.return_value
+    assert manager.ling_draft_replays == 1
+    replay.assert_called_once_with(desc)
 
 
 def _speculator(**attributes):
@@ -67,7 +208,7 @@ def test_set_attn_preserves_cache_group_order(monkeypatch):
     def parent_set_attn(self, *_args):
         assert active_context == [draft_config]
         self._context_slot_mappings = torch.zeros(2, dtype=torch.int64)
-        self.attn_groups = [[SimpleNamespace(backend=_BackendA)]]
+        self.attn_groups = [[SimpleNamespace(backend=_BackendA, get_metadata_builder=lambda _: object())]]
 
     def get_layers(config, layer_type, names):
         assert active_context == [draft_config]

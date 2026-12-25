@@ -546,7 +546,7 @@ def test_kda_forward_preserves_live_rows_with_nan_padding(mode):
         head_dim=2,
         num_spec=3,
         kv_cache=(torch.zeros(1), state),
-        get_parameter=lambda name: torch.empty(1),
+        ascend_conv1d_weight=torch.empty(1),
         _run_causal_conv1d=lambda x, *args, **kwargs: x,
         _run_recurrent=recurrent,
         o_norm=SimpleNamespace(forward_oot=norm_into),

@@ -827,6 +827,26 @@ def _create_dyntra_lb_scheduler(async_scheduling: bool):
     return vllm_config, scheduler
 
 
+@pytest.mark.parametrize("aligned", [1, 3, 6])
+def test_dyntra_lb_speculative_padding_after_mamba_split(monkeypatch, aligned):
+    config, scheduler = _create_dyntra_lb_scheduler(async_scheduling=False)
+    scheduler.num_spec_tokens = 5
+    scheduler.need_mamba_block_aligned_split = True
+    split = []
+
+    def align(request, num_new_tokens, *args):
+        split.append(num_new_tokens)
+        return aligned
+
+    monkeypatch.setattr(scheduler, "_mamba_block_aligned_split", align)
+    request = create_request(request_id=1, num_tokens=1, block_size=config.cache_config.block_size)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert split == [6]
+    assert output.num_scheduled_tokens[request.request_id] == (6 if aligned == 6 else 1)
+    assert output.scheduled_spec_decode_tokens.get(request.request_id, []) == ([-1] * 5 if aligned == 6 else [])
+
+
 def test_dyntra_lb_async_finished_lb_paused_request_is_removed_from_kv_holding_waiting():
     vllm_config, scheduler = _create_dyntra_lb_scheduler(async_scheduling=True)
     request = create_request(

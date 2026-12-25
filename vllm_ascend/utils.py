@@ -964,7 +964,7 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     _ASCEND_CUSTOMOP_IS_REIGISTERED = True
 
 
-def register_ascend_fla_customop():
+def register_ascend_fla_customop(vllm_config: VllmConfig | None = None):
     """Resolve the FLA subclass after selecting a device, before model loading.
 
     Registration happens once inside the imported module, under Python's
@@ -977,6 +977,12 @@ def register_ascend_fla_customop():
     from vllm_ascend.ops.fused_rms_norm_gated import AscendFusedRMSNormGated
 
     REGISTERED_ASCEND_OPS["FusedRMSNormGated"] = AscendFusedRMSNormGated
+    if vllm_config is not None and not get_current_hardware_profile().supports(
+        HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS
+    ):
+        from vllm_ascend.models.bailing_moe_v3 import register_bailing_ops
+
+        register_bailing_ops(vllm_config, REGISTERED_ASCEND_OPS)
     return AscendFusedRMSNormGated
 
 
@@ -1647,6 +1653,9 @@ def check_gdn_layer(vllm_config) -> bool:
     for config in (hf_config, getattr(hf_config, "text_config", None)):
         if config is None:
             continue
+        # Ling V3 text configs may omit both attention-type fields below.
+        if "BailingMoeV3ForCausalLM" in (getattr(config, "architectures", None) or []):
+            return True
         # Most hybrid models expose layer_types. Kimi Linear/K3 instead
         # exposes the equivalent is_linear_attn property.
         layer_types = getattr(config, "layer_types", None) or []

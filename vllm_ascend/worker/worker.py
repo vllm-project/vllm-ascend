@@ -588,7 +588,7 @@ class NPUWorker(WorkerBase):
         # device, and registration must finish before any model is constructed.
         # TODO: Drop this separate call when supported vLLM FLA or Triton Ascend
         # versions fix import-time NPU init and general registration is restored.
-        register_ascend_fla_customop()
+        register_ascend_fla_customop(self.vllm_config)
         # Initialize workspace manager
         num_ubatches = 1
         init_workspace_manager(self.device, num_ubatches)

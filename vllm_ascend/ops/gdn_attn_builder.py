@@ -32,6 +32,7 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_ascend.models.bailing_moe_v3 import use_zero_draft_kda
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
@@ -62,6 +63,8 @@ def _stable_argsort_for_npu(tensor: torch.Tensor) -> torch.Tensor:
 def _remove_spec_graph_padding_queries(
     common_attn_metadata: CommonAttentionMetadata,
     num_decode_draft_tokens_cpu: torch.Tensor | None,
+    *,
+    keep_zero_drafts: bool = False,
 ) -> CommonAttentionMetadata:
     """Remove inactive FIA graph rows from the GDN-local query view.
 
@@ -74,7 +77,8 @@ def _remove_spec_graph_padding_queries(
         return common_attn_metadata
     num_reqs = common_attn_metadata.num_reqs
     draft_tokens = num_decode_draft_tokens_cpu[:num_reqs]
-    if draft_tokens.numel() != num_reqs or not torch.any(draft_tokens > 0).item():
+    min_drafts = 0 if keep_zero_drafts else 1
+    if draft_tokens.numel() != num_reqs or not torch.any(draft_tokens >= min_drafts).item():
         return common_attn_metadata
     inactive = (seq_lens[:num_reqs] == 0) & (draft_tokens < 0)
     if not torch.any(inactive).item():
@@ -373,6 +377,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._keep_zero_drafts = use_zero_draft_kda(vllm_config)
         sequence_index_capacity = max(
             self.vllm_config.scheduler_config.max_num_seqs,
             self.decode_cudagraph_max_bs,
@@ -717,6 +722,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        *,
+        aligned_state_indices: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
         runtime_batch = num_actual_reqs is not None
         # Normalize FIA's full-width dummy queries before slicing requests:
@@ -725,6 +732,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             common_attn_metadata = _remove_spec_graph_padding_queries(
                 common_attn_metadata,
                 num_decode_draft_tokens_cpu,
+                keep_zero_drafts=self._keep_zero_drafts,
             )
         m = common_attn_metadata
         # Common metadata follows the padded graph shape. Build request-phase
@@ -754,8 +762,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         else:
             num_reqs = num_decode_draft_tokens_cpu.numel()
             spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
-            runtime_draft_tokens = num_decode_draft_tokens_cpu[num_decode_draft_tokens_cpu >= 0]
-            if runtime_draft_tokens.sum().item() > 0:
+            # KDA reads column accepted-1, including a whole batch of
+            # single-token verifications. Capture and replay must agree.
+            if self._keep_zero_drafts or torch.any(num_decode_draft_tokens_cpu > 0).item():
                 torch.ge(
                     num_decode_draft_tokens_cpu,
                     0,
@@ -790,25 +799,25 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu
-        mamba_cache_mode = self.vllm_config.cache_config.mamba_cache_mode
-        mamba_block_table = m.block_table_tensor
-        # vLLM #58737 derives num_reqs from the block table and asserts that
-        # seq_lens has the same number of rows. Ascend's unpadded() intentionally
-        # keeps the padded block-table rows, so on vLLM main pass only the real
-        # request rows. v0.32.0's align path already derives its output rows from
-        # seq_lens, so the result is unchanged there.
-        if (
-            not vllm_version_is("0.32.0")
-            and mamba_cache_mode != "none"
-            and mamba_block_table.shape[0] != m.seq_lens.shape[0]
-        ):
-            mamba_block_table = mamba_block_table[: m.seq_lens.shape[0]]
-        block_table_tensor = mamba_get_block_table_tensor(
-            mamba_block_table,
-            m.seq_lens,
-            self.kv_cache_spec,
-            mamba_cache_mode,
-        )
+        if aligned_state_indices is not None:
+            block_table_tensor = aligned_state_indices[: m.num_reqs]
+        else:
+            mamba_cache_mode = self.vllm_config.cache_config.mamba_cache_mode
+            mamba_block_table = m.block_table_tensor
+            # vLLM #58737 needs the block table and lengths to agree on row
+            # count. Ascend's unpadded() can retain graph-padding table rows.
+            if (
+                not vllm_version_is("0.32.0")
+                and mamba_cache_mode != "none"
+                and mamba_block_table.shape[0] != m.seq_lens.shape[0]
+            ):
+                mamba_block_table = mamba_block_table[: m.seq_lens.shape[0]]
+            block_table_tensor = mamba_get_block_table_tensor(
+                mamba_block_table,
+                m.seq_lens,
+                self.kv_cache_spec,
+                mamba_cache_mode,
+            )
 
         non_spec_conv1d_cache_indices: torch.Tensor | None = None
         if spec_sequence_masks is not None:
@@ -1115,6 +1124,65 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         if self._spec_conv_indices is not None:
             self._spec_conv_indices[:graph_batch_size].fill_(PAD_SLOT_ID)
 
+    def get_uniform_spec_decode_graph_buffers(
+        self,
+        num_actual_reqs: int,
+        graph_request_count: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Return stable buffers in the uniform speculative metadata writer's output order."""
+        num_tokens = num_actual_reqs * (self.num_spec + 1)
+        layers = getattr(self.compilation_config, "static_forward_context", {})
+        layer = layers.get(self._conv_layer_name)
+        if (
+            not self.use_full_cuda_graph
+            or not self.use_spec_decode
+            or not 0 < num_actual_reqs <= graph_request_count
+            or not self._can_pad_spec_decode(graph_request_count, num_tokens)
+            or self.spec_actual_seq_lengths is None
+            or self.vllm_config.cache_config.mamba_cache_mode != "align"
+            or self.kv_cache_spec.num_speculative_blocks < self.num_spec
+            or getattr(layer, "use_contiguous_conv_indices", False)
+            or getattr(layer, "use_shared_conv_output", False)
+        ):
+            return None
+
+        return (
+            self.spec_state_indices_tensor[:graph_request_count],
+            self.spec_query_start_loc[: graph_request_count + 1],
+            self.num_accepted_tokens[:graph_request_count],
+            self.spec_sequence_masks[:graph_request_count],
+            self.spec_token_indx[:num_tokens],
+            self.spec_actual_seq_lengths[: graph_request_count + 1],
+        )
+
+    def build_uniform_spec_decode_graph_metadata(
+        self,
+        num_actual_reqs: int,
+        graph_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> GDNAttentionMetadata:
+        """Wrap graph buffers after device preparation for a pure K+1 verification batch."""
+        states, query, accepted, mask, token_indices, actual_lengths = graph_buffers
+        num_tokens = token_indices.numel()
+        metadata = GDNAttentionMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=num_actual_reqs,
+            num_spec_decode_tokens=num_tokens,
+            num_actual_tokens=num_tokens,
+            spec_state_indices_tensor=states,
+            spec_query_start_loc=query,
+            num_accepted_tokens=accepted,
+            spec_sequence_masks=mask,
+            spec_token_indx=token_indices,
+            non_spec_token_indx=self.non_spec_token_indx[:0],
+        )
+        metadata.non_spec_prefill_metadata = None
+        metadata.non_spec_decode_metadata = None
+        metadata.pcp_context = None
+        return self._attach_spec_decode_metadata(metadata, actual_lengths)
+
     def _build_fused_metadata(
         self,
         m: CommonAttentionMetadata,
@@ -1262,6 +1330,8 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        *,
+        aligned_state_indices: torch.Tensor | None = None,
     ) -> GDNAttentionMetadata:
         self._ensure_conv_index_buffers()
         self._ensure_conv_output_buffer()
@@ -1272,6 +1342,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             fast_build=fast_build,
             num_actual_reqs=num_actual_reqs,
+            aligned_state_indices=aligned_state_indices,
         )
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata
