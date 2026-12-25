@@ -202,6 +202,7 @@ class HardwareCapability(Enum):
     MLA_FLASH = auto()
     # NoPE Prolog V3 with W8A8 projections and per-group INT8 KV.
     SFA_NOPE_PROLOG_V3 = auto()
+    FP4_SPARSE_KV_CACHE = auto()
     # Allow MLAPO with native floating-point projection weights, not only quantized weights.
     MLAPO_NATIVE_WEIGHTS = auto()
     # Accept ``fullmesh_v2`` as the MC2 communication algorithm.
@@ -648,6 +649,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.HISPARSE_FAST_RESIDENCY,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.HISPARSE_URMA_PREFETCH,
+                    HardwareCapability.FP4_SPARSE_KV_CACHE,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP,

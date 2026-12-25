@@ -19,6 +19,7 @@
 #include "kernel_operator_list_tensor_intf.h"
 #include "lib/matrix/matmul/tiling.h"
 #include "lib/matmul_intf.h"
+#include "c_api/asc_simd.h"
 // The installed AscendC package flattens each dependency's op_kernel directory.
 #if __has_include("../../common/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h")
 #include "../../common/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h"
@@ -54,7 +55,10 @@ public:
     static constexpr uint32_t vec1Srcstride = (s1BaseSize >> 1) + 1;
     static constexpr uint32_t dVTemplateType = 512;
     static constexpr uint32_t qsfaDTemplateAlign64 = Align64Func(dVTemplateType);
-    static constexpr uint32_t dVTemplateTypeInput = NO_ROPE ? 544 : 672;
+    static constexpr bool IS_FP4 = IsSameType<KV_T, uint8_t>::value;
+    using HoistedCopyType = std::conditional_t<IS_FP4, uint8_t, int8_t>;
+    static constexpr uint32_t PACKED_ROW_BYTES = IS_FP4 ? (NO_ROPE ? 288U : 352U) : (NO_ROPE ? 528U : 656U);
+    static constexpr uint32_t dVTemplateTypeInput = IS_FP4 ? PACKED_ROW_BYTES : (NO_ROPE ? 544U : 672U);
     static constexpr float R0 = 1.0f;
     static constexpr uint64_t SYNC_SINKS_BUF_FLAG = 6;
 
@@ -114,7 +118,8 @@ private:
                                          ConstInfo& qsfaConstInfo);
     __aicore__ inline uint32_t CopyInKvHoisted(LocalTensor<KV_T> kvInUb, int64_t startRow, int64_t token0Idx,
                                                int64_t token1Idx, const RunInfo& info, ConstInfo& ci,
-                                               DataCopyExtParams& params, const DataCopyPadExtParams<int8_t>& padding);
+                                               DataCopyExtParams& params,
+                                               const DataCopyPadExtParams<HoistedCopyType>& padding);
     __aicore__ inline void ProcessVec1SoftmaxDispatchQSFA(LocalTensor<Q_T> &stage1CastTensor,
         LocalTensor<T> &mmRes, LocalTensor<float> &sumUb, LocalTensor<float> &maxUb,
         LocalTensor<T> &apiTmpBuffer, RunInfo &runInfo, ConstInfo &constInfo);
@@ -173,6 +178,7 @@ private:
     TQue<QuePosition::VECOUT, 1> stage1OutQue[2]; // 2份表示可能存在pingpong
     TQue<QuePosition::VECIN, 2> stage0InQue; // for v0 input, 2份表示可能存在pingpong
     TQue<QuePosition::VECOUT, 2> stage0OutQue; // for v0 output, 2份表示可能存在pingpong
+    TBuf<> fp4ScaleScratchUb;
     TBuf<> stage2OutBuf;
     TEventID mte3ToVId[2]; // 存放MTE3_V的eventId, 2份表示可能存在pingpong
     TEventID vToMte3Id[2]; // 存放V_MTE3的eventId, 2份表示可能存在pingpong
@@ -236,14 +242,14 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline int64_t QSFAVectorService<TEMPLATE_AR
         int64_t blkTableIdx = s2Idx / blockSize;
         int64_t blkTableOffset = s2Idx % blockSize;
         realkeyOffset = blockTableGm.GetValue(runInfo.boIdx * maxBlockNumPerBatch + blkTableIdx) *
-            static_cast<int64_t>(blockSize) * (NO_ROPE ? 528 : 656) +
-            blkTableOffset * (NO_ROPE ? 528 : 656); // BlockNum, BlockSize, N(1), D
+            static_cast<int64_t>(blockSize) * PACKED_ROW_BYTES +
+            blkTableOffset * PACKED_ROW_BYTES; // BlockNum, BlockSize, N(1), D
     } else {
         if constexpr (LAYOUT_T == QSFA_LAYOUT::BSND) {
-            realkeyOffset = (runInfo.boIdx * constInfo.s2Size + s2Idx) * (NO_ROPE ? 528 : 656); // BSN(1)D
+            realkeyOffset = (runInfo.boIdx * constInfo.s2Size + s2Idx) * PACKED_ROW_BYTES; // BSN(1)D
         } else if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
             int64_t batchKvStart = (runInfo.boIdx == 0) ? 0 : actualSeqLengthsKVGm.GetValue(runInfo.boIdx - 1);
-            realkeyOffset = (batchKvStart + s2Idx) * (NO_ROPE ? 528 : 656);
+            realkeyOffset = (batchKvStart + s2Idx) * PACKED_ROW_BYTES;
         }
     }
     return realkeyOffset;
@@ -276,10 +282,10 @@ QSFAVectorService<TEMPLATE_ARGS>::CopyInSingleKv(LocalTensor<KV_T> kvInUb, int64
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_ARGS>::CopyInKvHoisted(
     LocalTensor<KV_T> kvInUb, int64_t startRow, int64_t token0Idx, int64_t token1Idx, const RunInfo& info,
-    ConstInfo& ci, DataCopyExtParams& params, const DataCopyPadExtParams<int8_t>& padding)
+    ConstInfo& ci, DataCopyExtParams& params, const DataCopyPadExtParams<HoistedCopyType>& padding)
 {
-    constexpr uint32_t packedBytes = NO_ROPE ? 528 : 656;
-    constexpr uint32_t packedStride = NO_ROPE ? 544 : 672;
+    constexpr uint32_t packedBytes = PACKED_ROW_BYTES;
+    constexpr uint32_t packedStride = dVTemplateTypeInput;
     int64_t p0 = token0Idx;
     int64_t p1 = token1Idx;
     if constexpr (!IS_VEC_S2PHYADDR) {
@@ -322,7 +328,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_A
     if (unlikely(keyOffset0 < 0 && keyOffset1 < 0)) {
         return 0;
     }
-    constexpr uint32_t combineBytes = NO_ROPE ? 528 : 656;
+    constexpr uint32_t combineBytes = PACKED_ROW_BYTES;
     int64_t keySrcStride = (keyOffset0 > keyOffset1 ? (keyOffset0 - keyOffset1) * sizeof(KV_T):
         (keyOffset1 - keyOffset0)) * sizeof(KV_T) - combineBytes;
     if (keySrcStride >= INT32_MAX || keySrcStride < 0 || constInfo.sparseBlockSize > 1) {
@@ -457,27 +463,137 @@ __aicore__ inline void AntiquantVFFp8D448(LocalTensor<Q_T>& outputUb, LocalTenso
     AntiquantVFImplFp8D448<Q_T, KV_T, NO_ROPE ? 544 : 672>(ubSrcAddr, ubDstAddr, ubScaleAddr, dealRowCount);
 }
 
+namespace Fp4Kv {
+constexpr uint32_t LATENT_BYTES = 256;
+constexpr uint32_t SCALES_PER_ROW = 32;
+constexpr uint32_t ROPE_OFFSET = LATENT_BYTES + SCALES_PER_ROW;
+constexpr uint32_t NZ_BLOCK_STRIDE = 17;
+constexpr uint32_t BF16_BLOCK_ELEMS = 16;
+constexpr uint32_t BF16_VECTOR_ELEMS = 128;
+constexpr uint32_t ROWS_PER_BATCH = 16;
+constexpr uint32_t ROPE_WIDTH = 64;
+constexpr uint32_t ROPE_DWORDS = ROPE_WIDTH / sizeof(uint32_t);
+constexpr uint32_t ROPE_ROWS_PER_VECTOR = 4;
+
+__simd_callee__ inline void ExpandE4m3Pairs(
+    vector_uint32_t &low, vector_uint32_t &high, vector_fp8_e4m3fn_t &packed, vector_bool mask)
+{
+    vector_float p0, p1, p2, p3;
+    asc_e4m32float(p0, packed, mask, ASC_DISPERSE_FIRST_QUARTER);
+    asc_e4m32float(p1, packed, mask, ASC_DISPERSE_SECOND_QUARTER);
+    asc_e4m32float(p2, packed, mask, ASC_DISPERSE_THIRD_QUARTER);
+    asc_e4m32float(p3, packed, mask, ASC_DISPERSE_FOURTH_QUARTER);
+    // E4M3 needs no rounded cast to BF16. Each dword holds two BF16 values.
+    asc_shiftright_scalar(low, reinterpret_cast<vector_uint32_t &>(p0), 16, mask);
+    asc_or(low, low, reinterpret_cast<vector_uint32_t &>(p1), mask);
+    asc_shiftright_scalar(high, reinterpret_cast<vector_uint32_t &>(p2), 16, mask);
+    asc_or(high, high, reinterpret_cast<vector_uint32_t &>(p3), mask);
+}
+
+template <uint32_t rowStride>
+__simd_callee__ inline void DequantRopeRows(__ubuf__ uint32_t *src, __ubuf__ uint32_t *dst, uint16_t rowCount)
+{
+    using namespace MicroAPI;
+    MaskReg full = CreateMask<uint32_t, MaskPattern::ALL>();
+    RegTensor<int32_t> lanes;
+    RegTensor<uint32_t> inRowMask, inBlockMask, row, col, kvIndex, ropeIndexLo, ropeIndexHi, colBlock, colDword;
+    Arange(lanes, 0);
+    Duplicate(inRowMask, ROPE_DWORDS - 1);
+    Duplicate(inBlockMask, BF16_BLOCK_ELEMS / 4 - 1);
+    auto &indices = reinterpret_cast<RegTensor<uint32_t> &>(lanes);
+    ShiftRights(row, indices, static_cast<int16_t>(4), full);
+    And(col, indices, inRowMask, full);
+    Muls(kvIndex, row, static_cast<uint32_t>(rowStride / sizeof(uint32_t)), full);
+    Add(kvIndex, kvIndex, col, full);
+
+    // Each gathered dword covers four E4M3 columns at (row, col * 4).
+    // Scatter its two BF16 pairs to the appropriate 32-byte NZ column block.
+    ShiftRights(colBlock, col, static_cast<int16_t>(2), full);
+    Muls(colBlock, colBlock, NZ_BLOCK_STRIDE * (BF16_BLOCK_ELEMS / 2), full);
+    And(colDword, col, inBlockMask, full);
+    Muls(colDword, colDword, 2U, full);
+    Muls(ropeIndexLo, row, BF16_BLOCK_ELEMS / 2, full);
+    Add(ropeIndexLo, ropeIndexLo, colBlock, full);
+    Add(ropeIndexLo, ropeIndexLo, colDword, full);
+    Adds(ropeIndexHi, ropeIndexLo, 1U, full);
+    const auto packedMask = asc_create_mask_b8(PAT_ALL);
+    for (uint16_t first = 0; first < rowCount; first += ROPE_ROWS_PER_VECTOR) {
+        uint32_t remaining = rowCount - first;
+        uint32_t lanesToLoad = (remaining < ROPE_ROWS_PER_VECTOR ? remaining : ROPE_ROWS_PER_VECTOR) * ROPE_DWORDS;
+        MaskReg mask = UpdateMask<uint32_t>(lanesToLoad);
+        RegTensor<uint32_t> packed, low, high;
+        Gather(packed, src + first * (rowStride / sizeof(uint32_t)), kvIndex, mask);
+        ExpandE4m3Pairs(reinterpret_cast<vector_uint32_t &>(low), reinterpret_cast<vector_uint32_t &>(high),
+            reinterpret_cast<vector_fp8_e4m3fn_t &>(packed), packedMask);
+        auto *ropeNz = dst + first * (BF16_BLOCK_ELEMS / 2);
+        Scatter(ropeNz, low, ropeIndexLo, mask);
+        Scatter(ropeNz, high, ropeIndexHi, mask);
+    }
+}
+
+template <uint32_t rowStride, bool HasRope>
+__simd_vf__ inline void Dequant(
+    __ubuf__ uint8_t *src, __ubuf__ bfloat16_t *dst, __ubuf__ bfloat16_t *scales, uint16_t rowCount)
+{
+    constexpr uint32_t scaleBlockStride = rowStride / 32;
+    constexpr uint32_t scaleLoadControl = (scaleBlockStride << 16) | (8 * scaleBlockStride);
+    const auto fullMask = asc_create_mask_b8(PAT_ALL);
+    auto *srcScales = reinterpret_cast<__ubuf__ fp8_e4m3fn_t *>(src + LATENT_BYTES);
+    // The gather queue always has storage for 16 rows. Tail loads round up to
+    // eight rows, and only the requested rows are used in the second loop.
+    for (uint16_t row = 0; row < rowCount; row += 8) {
+        vector_fp8_e4m3fn_t packed;
+        vsldb(packed, srcScales, scaleLoadControl, fullMask, POST_UPDATE);
+        vector_uint32_t low, high;
+        ExpandE4m3Pairs(low, high, packed, fullMask);
+        auto *dstScales = reinterpret_cast<__ubuf__ uint32_t *>(scales + row * SCALES_PER_ROW);
+        asc_storealign_intlv(dstScales, low, high);
+    }
+    asc_mem_bar(VST_VLD);
+
+    asc_store_align_config_post storeConfig;
+    storeConfig.block_stride = NZ_BLOCK_STRIDE;
+    storeConfig.repeat_stride = NZ_BLOCK_STRIDE * (BF16_VECTOR_ELEMS / BF16_BLOCK_ELEMS);
+    auto *payload = reinterpret_cast<__ubuf__ fp4x2_e2m1_t *>(src);
+    auto *rowScales = scales;
+    for (uint16_t row = 0; row < rowCount; ++row) {
+        #pragma unroll
+        for (uint16_t chunk = 0; chunk < 4; ++chunk) {
+            vector_bfloat16_t groupScales, values;
+            vector_fp4x2_e2m1_t packed;
+            asc_loadalign_brc_elem2datablock_postupdate(groupScales, rowScales, 8);
+            asc_loadalign_unpack4_postupdate(
+                packed, payload, BF16_VECTOR_ELEMS / 2 + (chunk == 3 ? rowStride - LATENT_BYTES : 0));
+            asc_e2m1x22bfloat16(values, packed, fullMask, ASC_DISPERSE_FIRST_QUARTER);
+            asc_mul(values, values, groupScales, fullMask);
+            auto *nz = dst + chunk * BF16_VECTOR_ELEMS * NZ_BLOCK_STRIDE + row * BF16_BLOCK_ELEMS;
+            vsstb(values, nz, storeConfig.config, fullMask, POST_UPDATE);
+        }
+    }
+    if constexpr (HasRope) {
+        DequantRopeRows<rowStride>(reinterpret_cast<__ubuf__ uint32_t *>(src + ROPE_OFFSET),
+            reinterpret_cast<__ubuf__ uint32_t *>(dst + LATENT_BYTES * 2 * NZ_BLOCK_STRIDE), rowCount);
+    }
+}
+} // namespace Fp4Kv
+
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::DequantKv(LocalTensor<Q_T> antiKvTensorAsB16,
     LocalTensor<KV_T> srcTensor, int64_t dealRow, ConstInfo &constInfo)
 {
-    // External rows contain NoPE, optional RoPE, then four FP32 scales.
-    AntiquantVFFp8D448<Q_T, KV_T, NO_ROPE>(antiKvTensorAsB16, srcTensor, dealRow);
-
-    LocalTensor<Q_T> kRopeUb = srcTensor[constInfo.dSizeNope].template ReinterpretCast<Q_T>();
-    LocalTensor<Q_T> kRopeUbNz = antiKvTensorAsB16[constInfo.dSizeNope * (16 + 1)]; // V0单次处理16行数据
-    if constexpr (NO_ROPE) {
-        // Only the NoPE columns are consumed when the effective head dimension is 512.
-        return;
+    if constexpr (IS_FP4) {
+        auto *src = reinterpret_cast<__ubuf__ uint8_t *>(srcTensor.GetPhyAddr());
+        auto *dst = reinterpret_cast<__ubuf__ bfloat16_t *>(antiKvTensorAsB16.GetPhyAddr());
+        auto *scales = reinterpret_cast<__ubuf__ bfloat16_t *>(fp4ScaleScratchUb.Get<bfloat16_t>().GetPhyAddr());
+        Fp4Kv::Dequant<dVTemplateTypeInput, !NO_ROPE>(src, dst, scales, dealRow);
+    } else {
+        // External rows contain NoPE, optional RoPE, then four FP32 scales.
+        AntiquantVFFp8D448<Q_T, KV_T, NO_ROPE>(antiKvTensorAsB16, srcTensor, dealRow);
+        if constexpr (!NO_ROPE) {
+            LocalTensor<Q_T> kRopeUb = srcTensor[constInfo.dSizeNope].template ReinterpretCast<Q_T>();
+            LocalTensor<Q_T> kRopeUbNz = antiKvTensorAsB16[constInfo.dSizeNope * (16 + 1)];
+            Copy(kRopeUbNz, kRopeUb, constInfo.dSizeRope, static_cast<uint8_t>(dealRow), {17, 1, 1, 21});
+        }
     }
-    Copy(kRopeUbNz, kRopeUb,
-        constInfo.dSizeRope, // mask 处理多少列数据
-        static_cast<uint8_t>(dealRow), // repeatTime, 每次处理多少个block
-        {
-            17, // dst stride
-            1, // src stride
-            1, // dst repeat stride
-            21 // src repeat stride, 640 / 32   // 640 -> 672 : 20 -> 21
-        });
 }
 
 TEMPLATES_DEF_NO_DEFAULT
@@ -601,8 +717,8 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
     }
     int64_t s2LoopOffset = qsfaRunInfo.s2LoopCount * qsfaConstInfo.s2BaseSize;
     int64_t maxDealRow = Min(16, qsfaSparseCalSize);
-    DataCopyExtParams kvParams{1, NO_ROPE ? 528U : 656U, 0, 0, 0};
-    DataCopyPadExtParams<int8_t> kvPadding{true, 0, 16, 0};
+    DataCopyExtParams kvParams{1, PACKED_ROW_BYTES, 0, 0, 0};
+    DataCopyPadExtParams<HoistedCopyType> kvPadding{true, 0, dVTemplateTypeInput - PACKED_ROW_BYTES, 0};
 
     // 处理一个s2的base块
     while ((s2 < sparseS2End) && !meetEnd) { // 拷贝到s2End或者遇到-1
@@ -620,7 +736,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
                 meetEnd = true;
                 break;
             }
-            if constexpr (IsSameType<KV_T, int8_t>::value && !IS_VEC_S2PHYADDR) {
+            if constexpr ((IsSameType<KV_T, int8_t>::value || IS_FP4) && !IS_VEC_S2PHYADDR) {
                 if (qsfaConstInfo.sparseBlockSize == 1) {
                     dealRow += CopyInKvHoisted(kvInUb, dealRow, token0Idx, token1Idx, qsfaRunInfo, qsfaConstInfo,
                                                kvParams, kvPadding);
@@ -964,6 +1080,9 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
 
     tPipe->InitBuffer(commonTBuf, 512); // commonTBuf内存申请512B
     tPipe->InitBuffer(stage0InQue, 2, dVTemplateTypeInput * 16 * sizeof(KV_T)); // V0阶段每次处理16个seq, 开2 buffer
+    if constexpr (IS_FP4) {
+        tPipe->InitBuffer(fp4ScaleScratchUb, Fp4Kv::ROWS_PER_BATCH * Fp4Kv::SCALES_PER_ROW * sizeof(bfloat16_t));
+    }
     // The dequantized NZ output contains only the effective QK columns.
     tPipe->InitBuffer(stage0OutQue, 2, (NO_ROPE ? 512 : 576) * (16 + 1) * sizeof(Q_T));
 

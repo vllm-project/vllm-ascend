@@ -53,6 +53,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     hisparse_shared_host: bool = False
     nhd_layers: tuple[str, ...] = ()
     kv_transforms: dict[str, str] = field(default_factory=dict)
+    # Packed format and latent-rescale hash, keyed by FP4 layer name.
+    fp4_cache_identities: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -139,6 +141,7 @@ class MooncakePPTransferMetadata:
     hisparse_host_layers: tuple[str, ...] = ()
     nhd_layers: tuple[str, ...] = ()
     kv_transforms: dict[str, str] = field(default_factory=dict)
+    fp4_cache_identities: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
