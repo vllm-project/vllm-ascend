@@ -32,19 +32,17 @@ class TreeReplayWorker:
             for layer in self.model_runner.model.modules()
         ), "The target must use the mask-aware FA3 implementation"
         manager = self.model_runner.tree_spec_manager
-        begin_sampling = manager.begin_sampling
+        commit = manager.commit_accepted
         self.replay_siblings: list[torch.Tensor] = []
 
-        def observe(state):
-            begin_sampling(state)
-            if state is None:
-                return
+        def observe(state, acceptance, num_rejected):
             batch = state.input_batch
             desc = batch.tree_target_graph_desc
             if desc is not None and desc.cg_mode == CUDAGraphMode.FULL:
                 self.replay_siblings.append(batch.tree_layout.next_sibling[0].clone())
+            return commit(state, acceptance, num_rejected)
 
-        manager.begin_sampling = observe
+        manager.commit_accepted = observe
 
     def read_tree_replays(self) -> tuple[int, bool]:
         # Read the snapshots once per request, keeping the decode loop asynchronous.

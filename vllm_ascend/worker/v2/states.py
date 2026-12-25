@@ -61,7 +61,7 @@ class AscendRequestState(RequestState):
                 device=device,
             )
             node_shape = (self.max_num_reqs, max_nodes)
-            link_shape = (self.max_num_reqs, max_nodes + 1)
+            link_shape = (self.max_num_reqs, tree_shape.target_verification_width)
             self.tree_layout = TreeLayout(
                 tokens=self.draft_tokens,
                 depths=torch.zeros(node_shape, dtype=torch.int32, device=device),

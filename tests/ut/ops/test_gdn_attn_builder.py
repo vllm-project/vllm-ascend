@@ -56,6 +56,7 @@ from vllm_ascend.ops.triton.fla.utils import (
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import TreeCommitAddressCache, TreeRecoverPool
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMambaHybridModelState, _tree_decode_rows
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
 
@@ -226,6 +227,22 @@ def test_tree_step_shares_only_current_batch(monkeypatch):
     second.tree_recover_buffers.parent_slots.fill_(1)
     assert second._refresh_tree_visit_order(2, next_step).tolist() == [[1] * 4] * 2
     assert kernel.__getitem__.call_count == 2
+
+
+def test_sampling_failure_clears_acceptance_before_next_prefill():
+    state = object.__new__(AscendTreeMambaHybridModelState)
+    step = SimpleNamespace(input_batch=SimpleNamespace(tree_acceptance=None))
+    with patch.object(AscendMambaHybridModelState, "postprocess_state") as fallback:
+        with pytest.raises(RuntimeError, match="sampling failed"), state.tree_sampling(step):
+            step.input_batch.tree_acceptance = sentinel.acceptance
+            state.postprocess_state(sentinel.rows, 1)
+            fallback.assert_not_called()
+            raise RuntimeError("sampling failed")
+        assert step.input_batch.tree_acceptance is None
+        assert state.tree_sampling_step is None
+        with state.tree_sampling(step):
+            state.postprocess_state(sentinel.rows, 0)
+        fallback.assert_called_once_with(sentinel.rows, 0, None)
 
 
 def test_tree_recoverssm_commit_selects_interleaved_decode_rows():

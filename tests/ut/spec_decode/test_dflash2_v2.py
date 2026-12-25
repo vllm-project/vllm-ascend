@@ -38,6 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.tree_attention.common_tree import ensure_tree_capture_sizes
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
@@ -54,6 +55,35 @@ from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeS
 
 def _loader_config(**fields):
     return make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
+
+
+@pytest.mark.parametrize("budget", [8, 32])
+def test_tree_buffers_and_graphs_distinguish_draft_and_target_widths(budget):
+    config = SimpleNamespace(
+        additional_config={"tree_spec_config": {"budget": budget}},
+        speculative_config=SimpleNamespace(num_speculative_tokens=15),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            cudagraph_capture_sizes=[1, 64],
+            max_cudagraph_capture_size=64,
+        ),
+    )
+    ensure_tree_capture_sizes(config)
+    assert config.compilation_config.cudagraph_capture_sizes == sorted([1, 16, budget + 1, 64])
+
+    def init_draft(self, vllm_config, device):
+        self.use_local_argmax_reduction = False
+        self.num_speculative_steps = vllm_config.speculative_config.num_speculative_tokens
+        self.max_num_reqs, self.hidden_size, self.dtype = 2, 4, torch.float32
+        self.draft_tokens = torch.empty((2, self.num_speculative_steps), device=device, dtype=torch.int32)
+
+    with patch.object(AscendDFlashSpeculator, "__init__", init_draft):
+        speculator = AscendDFlash2TreeSpeculator(config, torch.device("cpu"))
+    assert speculator._draft_hidden_buf.shape == (2 * 16, 4)
+    assert speculator.tree.tokens.shape == (2, budget)
+    assert speculator.tree.visibility.shape == (2, budget, budget)
+    assert speculator.tree.first_child.shape == speculator.tree.next_sibling.shape == (2, budget + 1)
 
 
 @pytest.mark.parametrize("block_size_kwargs", [{}, {"kernel_block_sizes": [128]}])
@@ -504,11 +534,8 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         d1.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "use_replayssm, expected",
-    [(False, "AscendDFlash2TreeSpeculator"), (True, "AscendGdnSsmTreeSpeculator")],
-)
-def test_dflash2_tree_speculator_routing(use_replayssm, expected):
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_dflash2_tree_speculator_routing(use_replayssm):
     config = SimpleNamespace(
         additional_config={"tree_spec_config": {"budget": 32}},
         cache_config=SimpleNamespace(use_replayssm=use_replayssm),
@@ -519,7 +546,7 @@ def test_dflash2_tree_speculator_routing(use_replayssm, expected):
             ),
         ),
     )
-    with patch(f"vllm_ascend.worker.v2.spec_decode.tree.speculator.{expected}") as factory:
+    with patch("vllm_ascend.worker.v2.spec_decode.tree.speculator.AscendDFlash2TreeSpeculator") as factory:
         assert init_speculator(config, torch.device("cpu")) is factory.return_value
 
 

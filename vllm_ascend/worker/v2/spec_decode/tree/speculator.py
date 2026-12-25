@@ -15,8 +15,7 @@ from vllm.logger import init_logger
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.utils import DraftTokensHandler
 
-from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape
+from vllm_ascend.attention.tree_attention.common_tree import TreeShape, get_tree_spec_config
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
@@ -39,37 +38,38 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         if self.use_local_argmax_reduction:
             raise ValueError("MegaTree requires use_local_argmax_reduction=False")
 
-        tree_cfg = get_ascend_config().tree_spec_config
+        tree_cfg = get_tree_spec_config(vllm_config)
         assert tree_cfg is not None
-        self.budget = tree_cfg.budget
+        self.tree_shape = TreeShape(self.num_speculative_steps, tree_cfg.budget)
         self.candidate_size = tree_cfg.candidate_size
-        self.tree_shape = TreeShape(self.num_speculative_steps, self.budget)
+        budget = self.tree_shape.draft_node_budget
+        width = self.tree_shape.target_verification_width
         self.tree_graph_stats = TreeGraphStats()
         self.tree_builder: DFlash2MegaTreeBuilder
         # Persistent so FULL replay can update hidden without re-entering Python.
         self._draft_hidden_buf = torch.empty(
-            self.max_num_reqs * self.num_query_per_req,
+            self.max_num_reqs * self.tree_shape.draft_query_width,
             self.hidden_size,
             dtype=self.dtype,
             device=device,
         )
         # The draft forward still projects every depth. Its published tokens
         # have exactly B columns, including when B is smaller than that depth.
-        if self.budget != self.draft_tokens.shape[1]:
+        if budget != self.draft_tokens.shape[1]:
             self.draft_tokens = torch.zeros(
                 self.max_num_reqs,
-                self.budget,
+                budget,
                 dtype=self.draft_tokens.dtype,
                 device=device,
             )
         self.tree_parents = torch.full(
-            (self.max_num_reqs, self.budget),
+            (self.max_num_reqs, budget),
             -1,
             dtype=torch.int32,
             device=device,
         )
         self.tree_depths = torch.zeros(
-            (self.max_num_reqs, self.budget),
+            (self.max_num_reqs, budget),
             dtype=torch.int32,
             device=device,
         )
@@ -79,18 +79,18 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             device=device,
         )
         self.tree_visibility = torch.zeros(
-            (self.max_num_reqs, self.budget, self.budget),
+            (self.max_num_reqs, budget, budget),
             dtype=torch.bool,
             device=device,
         )
         self.tree_first_child = torch.full(
-            (self.max_num_reqs, self.budget + 1),
+            (self.max_num_reqs, width),
             -1,
             dtype=torch.int32,
             device=device,
         )
         self.tree_next_sibling = torch.full(
-            (self.max_num_reqs, self.budget + 1),
+            (self.max_num_reqs, width),
             -1,
             dtype=torch.int32,
             device=device,
@@ -98,9 +98,9 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self.tree = self._view_tree_layout(self.max_num_reqs)
         logger.info(
             "MegaTree enabled: depth=%d candidates=%d budget=%d",
-            self.num_speculative_steps,
+            self.tree_shape.draft_depth,
             self.candidate_size,
-            self.budget,
+            budget,
         )
 
     def load_draft_model(
@@ -163,7 +163,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        if num_speculative_tokens not in (None, 0, self.num_speculative_steps):
+        if num_speculative_tokens not in (None, 0, self.tree_shape.draft_depth):
             raise ValueError(
                 "Tree speculation requires a fixed draft depth; dynamic speculative token counts are not supported."
             )
@@ -243,16 +243,17 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
 
     def _build_tree_from_draft_hidden_states(self, num_reqs: int) -> None:
         """Project the DFlash2 candidate lattice and build the next tree."""
-        num_sample = num_reqs * self.num_speculative_steps
+        depth = self.tree_shape.draft_depth
+        num_sample = num_reqs * depth
         hidden = self._draft_hidden_buf[self.sample_indices[:num_sample]]
         candidate_ids, logits = self.model.compute_candidates(hidden, top_k=self.candidate_size)
-        lattice_shape = (num_reqs, self.num_speculative_steps, self.candidate_size)
+        lattice_shape = (num_reqs, depth, self.candidate_size)
         query_ids = self.input_buffers.input_ids[: num_reqs * self.num_query_per_req]
         root_token_ids = query_ids.view(num_reqs, self.num_query_per_req)[:, 0]
         self.tree = self.tree_builder.build(
             candidate_ids.view(lattice_shape),
             logits.view(lattice_shape),
-            hidden.view(num_reqs, self.num_speculative_steps, -1),
+            hidden.view(num_reqs, depth, -1),
             root_token_ids,
             self._view_tree_layout(num_reqs),
         )
@@ -284,15 +285,16 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
 
     def _view_tree_layout(self, num_reqs: int) -> TreeLayout:
         """Views into persistent buffers."""
-        budget = self.budget
+        budget = self.tree_shape.draft_node_budget
+        width = self.tree_shape.target_verification_width
         return TreeLayout(
             tokens=self.draft_tokens[:num_reqs, :budget],
             depths=self.tree_depths[:num_reqs, :budget],
             parents=self.tree_parents[:num_reqs, :budget],
             num_nodes=self.tree_num_nodes[:num_reqs],
             visibility=self.tree_visibility[:num_reqs, :budget, :budget],
-            first_child=self.tree_first_child[:num_reqs, : budget + 1],
-            next_sibling=self.tree_next_sibling[:num_reqs, : budget + 1],
+            first_child=self.tree_first_child[:num_reqs, :width],
+            next_sibling=self.tree_next_sibling[:num_reqs, :width],
         )
 
 
@@ -420,20 +422,3 @@ class TreeGraphStats:
                 "workspace_bytes": sum(stats.workspaces.values()),
             }
         return result
-
-
-# ---- merged from gdn_ssm_speculator.py ----
-
-
-class AscendGdnSsmTreeSpeculator(AscendDFlash2TreeSpeculator):
-    """Explicit GDN/SSM tree interface backed by the existing tree host.
-
-    Enabling ``use_replayssm`` with ``tree_spec_config`` selects this class,
-    whose verification step composes GDN states from per-node replay records
-    instead of materializing per-node state pages.  The target-side GDN
-    metadata and Triton recurrent operator are owned by the Mamba hybrid
-    model state and are not duplicated here.
-    """
-
-    _speculator_name = "DFlashGdnSsmTree"
-    gdn_ssm_tree_enabled = True

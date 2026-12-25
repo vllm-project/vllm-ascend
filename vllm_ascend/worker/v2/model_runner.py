@@ -464,15 +464,14 @@ class NPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
         tree_spec = self.tree_spec_manager
-        if tree_spec is not None:
-            tree_spec.begin_sampling(state)
         try:
-            output = super().sample_tokens(grammar_output)
+            with (
+                self.model_state.tree_sampling(state) if tree_spec is not None and state is not None else nullcontext()
+            ):
+                output = super().sample_tokens(grammar_output)
             d2h_record_source_ready(self)
         finally:
-            if tree_spec is not None:
-                tree_spec.end_sampling()
-        self._lmhead_pad_size = None
+            self._lmhead_pad_size = None
         if tree_spec is not None:
             tree_spec.publish_proposal(state)
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
@@ -1694,7 +1693,9 @@ class NPUModelRunner(GPUModelRunner):
             # Postprocess skips -1 (freed/unsampled) rows; gather needs valid indices.
             self.block_tables.gather_block_tables(idx_mapping.clamp_min(0), idx_mapping.shape[0])
         if self.tree_spec_manager is not None:
-            self.tree_spec_manager.commit_accepted(idx_mapping, num_rejected)
+            state = self.model_state.tree_sampling_step
+            if state is not None and (acceptance := state.input_batch.tree_acceptance) is not None:
+                self.tree_spec_manager.commit_accepted(state, acceptance, num_rejected)
 
         with early_num_computed_tokens_copy(self):
             super().postprocess_sampled(
