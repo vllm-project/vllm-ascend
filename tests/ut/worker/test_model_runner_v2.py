@@ -354,69 +354,57 @@ def test_gather_batch_preserves_pd_tail_and_flashmla_request_order(uses_flashmla
 
 
 @pytest.mark.parametrize(
-    "computed_prefill,draft_tokens,expected_mask,expected_graph_eligible,expected_dispatch_tokens",
+    "dcp_size,computed_prefill,draft_tokens,uses_flashmla,expected_dispatch_tokens",
     [
-        (127, 0, [True, False], True, 1),
-        (127, 3, [True, False], True, 4),
-        (0, 0, None, False, 2),
-        (0, 3, None, False, 6),
+        (1, 127, 0, False, 1),
+        (1, 127, 3, True, 4),
+        (1, 0, 0, False, 2),
+        (1, 0, 3, True, 6),
+        (2, 4096, 0, False, 2),
+        (2, 4096, 3, False, 8),
+        (2, 4096, 5, False, 12),
+        (2, 0, 5, False, 9),
     ],
 )
-@pytest.mark.parametrize("backend", ["mla", "flashmla", "other"])
 def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
-    computed_prefill,
-    expected_mask,
-    expected_graph_eligible,
-    expected_dispatch_tokens,
-    backend,
-    draft_tokens,
+    dcp_size, computed_prefill, draft_tokens, uses_flashmla, expected_dispatch_tokens
 ):
     runner = _make_runner()
-    runner.model_config.use_mla = backend != "other"
-    runner._target_uses_flashmla = backend == "flashmla"
-    runner.vllm_config = SimpleNamespace(
-        model_config=runner.model_config,
-        parallel_config=ParallelConfig(
-            prefill_context_parallel_size=2,
-            decode_context_parallel_size=1,
-        ),
+    runner._target_uses_flashmla = uses_flashmla
+    runner.dcp_size = dcp_size
+    runner.vllm_config.parallel_config = ParallelConfig(
+        prefill_context_parallel_size=2, decode_context_parallel_size=dcp_size
     )
-    runner.pcp_manager = AscendPCPManager(
-        2,
-        0,
-        torch.device("cpu"),
-        shard_decode_requests=True,
+    manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=dcp_size == 1, dcp_world_size=dcp_size)
+    manager.vllm_config = runner.vllm_config
+    runner.pcp_manager = manager
+    # Let the upstream gather build the unclassified PCP batch from the scheduler.
+    runner.decode_query_len = 1 + draft_tokens
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"prompt": 0, "decode": 1},
+        prefill_len=SimpleNamespace(np=np.array([computed_prefill + 1, 128], dtype=np.int32)),
+        num_computed_prefill_tokens=np.array([computed_prefill, 128], dtype=np.int32),
     )
-    runner.pcp_manager.vllm_config = runner.vllm_config
-    batch_state = _make_batch_state(
-        [computed_prefill, 128],
-        [1 + draft_tokens] * 2,
-        [128 if computed_prefill else 1, 128],
-        draft_tokens,
-    )._replace(
-        prefill_runs_as_decode_np=None,
-        decode_graph_eligible=False,
+    counts = {"prompt": runner.decode_query_len, "decode": runner.decode_query_len}
+    scheduler_output = SimpleNamespace(
+        num_scheduled_tokens=counts,
+        total_num_scheduled_tokens=sum(counts.values()),
+        scheduled_spec_decode_tokens={req: [-1] * draft_tokens for req in counts} if draft_tokens else {},
     )
 
-    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch_state, None)):
-        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
+    gathered, uniform = runner.gather_batch_req_state(scheduler_output, False)
 
-    order = [1, 0] if backend == "flashmla" and computed_prefill == 0 else [0, 1]
-    np.testing.assert_array_equal(gathered.is_prefilling_np, batch_state.is_prefilling_np[order])
-    if expected_mask is None:
-        assert gathered.prefill_runs_as_decode_np is None
-        if backend != "flashmla":
-            assert gathered is batch_state
+    cached = computed_prefill > 0
+    expected_phases = [False, True] if uses_flashmla and not cached else [True, False]
+    np.testing.assert_array_equal(gathered.is_prefilling_np, expected_phases)
+    if cached:
+        np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [True, False])
     else:
-        np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, np.array(expected_mask)[order])
-    assert gathered.decode_graph_eligible is expected_graph_eligible
-    assert uniform == (1 + draft_tokens if expected_graph_eligible else None)
-    assert (
-        runner.pcp_manager.get_num_tokens_for_dispatch(
-            gathered.num_scheduled_tokens,
-            gathered.is_prefilling_np,
-        )
-        == expected_dispatch_tokens
+        assert gathered.prefill_runs_as_decode_np is None
+    assert gathered.decode_graph_eligible is cached
+    assert uniform == (runner.decode_query_len if cached else None)
+    assert manager.get_num_tokens_for_dispatch(gathered.num_scheduled_tokens, gathered.is_prefilling_np) == (
+        expected_dispatch_tokens
     )
 
 

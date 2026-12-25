@@ -1927,8 +1927,8 @@ def test_sfa_pcp_fused_preprocess_gathers_only_prefill_kv(cache_dtype, pcp_size,
         torch.testing.assert_close(args["value"], gathered[:, 3:].unsqueeze(1))
 
 
-def _make_sfa_split_builder(threshold: int = 1) -> AscendSFAMetadataBuilder:
-    builder = AscendSFAMetadataBuilder.__new__(AscendSFAMetadataBuilder)
+def _make_sfa_split_builder(threshold: int = 1, *, builder_cls=AscendSFAMetadataBuilder) -> AscendSFAMetadataBuilder:
+    builder = builder_cls.__new__(builder_cls)
     builder.speculative_config = None
     builder.is_pcp_decode_sharded = False
     builder.decode_threshold = threshold
@@ -2053,6 +2053,40 @@ def test_sfa_pcp_metadata_keeps_global_prefill_when_local_rank_is_empty(global_h
     else:
         assert metadata.pcp_prolog_local_slots is None
         assert metadata.pcp_prolog_global_slots is None
+
+
+@pytest.mark.parametrize("rank,local_len", [(0, 2054), (1, 2048)])
+def test_sfa_pcp_dcp_cached_tail_skips_prefill_gather(rank, local_len):
+    # A 4096-token hit leaves one prompt token and five MTP slots on both PCP ranks.
+    builder = _make_sfa_split_builder(threshold=6, builder_cls=AscendSFAPCPDCPMetadataBuilder)
+    builder.metadata_cls = AscendSFADCPMetadata
+    builder.device = torch.device("cpu")
+    builder.use_dcp = True
+    builder.dcp_size, builder.dcp_rank = 2, rank
+    builder.cp_kv_cache_interleave_size = 128
+    builder.dcp_local_seq_lens_buf = torch.empty(1, dtype=torch.int32)
+    builder.vllm_config = SimpleNamespace(model_config=SimpleNamespace(), kv_transfer_config=None)
+    common = _make_sfa_split_common([6], [False], 6, 6)
+    common.seq_lens.fill_(4102)
+    common.max_seq_len = 4102
+    common.positions.add_(4096)
+    common.pcp_context = SimpleNamespace(
+        global_batch=SimpleNamespace(
+            is_prefilling_np=torch.tensor([True]), prefill_runs_as_decode_np=torch.tensor([True])
+        )
+    )
+    with (
+        patch.object(builder, "_get_dcp_local_block_table", return_value=common.block_table_tensor),
+        patch.object(builder, "_build_block_table_replicated_view", return_value=common.block_table_tensor),
+        patch.object(builder, "_build_slot_mapping_replicated_view", return_value=common.slot_mapping),
+        patch.object(sparse_mla, "get_cos_and_sin_mla", return_value=(None, None)),
+    ):
+        metadata = builder.build(0, common)
+
+    assert (metadata.num_decodes, metadata.num_prefills, metadata.num_decode_tokens) == (1, 0, 6)
+    assert not metadata.pcp_has_global_prefill
+    assert metadata.dcp_context.kv_gather_block_ids is None
+    assert metadata.dcp_context.seq_lens.tolist() == [local_len]
 
 
 def test_sfa_pcp_builder_prepares_local_prolog_slots():
