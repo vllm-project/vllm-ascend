@@ -25,16 +25,35 @@ using AscendC::Reg::StoreDist;
 
 #include "common/flash_decode.h"
 
-#include SMLA_A5_OP_HEADER(arch35/vf/vf_flash_decode_arch35.h)
+#if __has_include("../../common/op_kernel/arch35/vf/vf_flash_decode_arch35.h")
+#include "../../common/op_kernel/arch35/vf/vf_flash_decode_arch35.h"
+#else
+#include "../common/arch35/vf/vf_flash_decode_arch35.h"
+#endif
 
-#include SMLA_A5_OP_HEADER(arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h)
+#if __has_include("../../common/op_kernel/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h")
+#include "../../common/op_kernel/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h"
+#else
+#include "../../common/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h"
+#endif
 
-#include SMLA_A5_OP_HEADER(arch35/vf/vf_flashupdate_new.h)
+#if __has_include("../../common/op_kernel/arch35/vf/vf_flashupdate_new.h")
+#include "../../common/op_kernel/arch35/vf/vf_flashupdate_new.h"
+#else
+#include "../../common/arch35/vf/vf_flashupdate_new.h"
+#endif
 
-#include SMLA_A5_OP_HEADER(buffers_policy.h)
-#include SMLA_A5_OP_HEADER(attn_buffer_manager.h)
-#include SMLA_A5_OP_HEADER(attn_buffer.h)
-#include SMLA_A5_OP_HEADER(init_output.h)
+#if __has_include("../../common/op_kernel/buffers_policy.h")
+#include "../../common/op_kernel/buffers_policy.h"
+#else
+#include "../common/buffers_policy.h"
+#endif
+#include "common/smla_vector_utils.h"
+#if __has_include("../../common/op_kernel/init_output.h")
+#include "../../common/op_kernel/init_output.h"
+#else
+#include "../common/init_output.h"
+#endif
 
 using namespace AscendC;
 using namespace FaVectorApi;
@@ -366,7 +385,6 @@ private:
     StaticBuffer<T> softmaxExpBufs[2];
     StaticBuffer<float> batchReduceTmpUb;
     StaticBuffer<float> outLseUbs[2];
-    TBuf<> vselrIndexesBuf[2];
     AttentionCommon::FdBuffers<StaticBuffer<uint8_t>> fdBuffers;
 
     // Each AIV owns a fixed slice of each full V0 GM tile. Remember the
@@ -803,15 +821,15 @@ __aicore__ inline void CSABlockVec<TEMPLATE_ARGS>::ComputeVec1Softmax(LocalTenso
 {
     if (likely(runInfo.s2RealSize == 128 && runInfo.s2RealSizeUpdate == 128)) {
         ProcessVec1Vf<T, Q_T, UPDATE, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::EQ_128_SFA>(
-            stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, vselrIndexesBuf, runInfo.halfMRealSize,
+            stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize,
             runInfo.s2RealSizeUpdate, static_cast<T>(constInfo.softmaxScale), negativeFloatScalar);
     } else if (runInfo.s2RealSize <= 64) {
         ProcessVec1Vf<T, Q_T, UPDATE, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_0_AND_LTE_64_SFA>(
-            stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, vselrIndexesBuf, runInfo.halfMRealSize,
+            stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize,
             runInfo.s2RealSizeUpdate, static_cast<T>(constInfo.softmaxScale), negativeFloatScalar);
     } else if (runInfo.s2RealSize < 128 || runInfo.s2RealSizeUpdate < 128) {
         ProcessVec1Vf<T, Q_T, UPDATE, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_64_AND_LTE_128_SFA>(
-            stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, vselrIndexesBuf, runInfo.halfMRealSize,
+            stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, runInfo.halfMRealSize,
             runInfo.s2RealSizeUpdate, static_cast<T>(constInfo.softmaxScale), negativeFloatScalar);
     }
 }

@@ -38,7 +38,11 @@
 
 #include <stdint.h>
 
-#include SMLA_A5_OP_HEADER(arch35/vf/vf_flash_decode_arch35.h)
+#if __has_include("../../../../common/op_kernel/arch35/vf/vf_flash_decode_arch35.h")
+#include "../../../../common/op_kernel/arch35/vf/vf_flash_decode_arch35.h"
+#elif __has_include("../../../common/arch35/vf/vf_flash_decode_arch35.h")
+#include "../../../common/arch35/vf/vf_flash_decode_arch35.h"
+#endif
 #include "static_buffer.h"
 
 namespace AttentionCommon {
