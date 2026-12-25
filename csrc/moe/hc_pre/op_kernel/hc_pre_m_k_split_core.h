@@ -245,7 +245,7 @@ private:
     uint64_t squareSumFp32BufSize_;
 };
 
-template <typename T, bool useOriginal, bool applyPreMix = true>
+template <typename T, bool useOriginal>
 class HcPreMembaseKSplitCorePart2 {
 public:
     __aicore__ inline HcPreMembaseKSplitCorePart2()
@@ -286,7 +286,7 @@ public:
 
     __aicore__ inline void InitPreMixBuffer(int64_t rowFactor)
     {
-        if (applyPreMix && tilingData->hasPreMix != 0) {
+        if (tilingData->hasPreMix != 0) {
             pipe->InitBuffer(preMixBuf, rowFactor * tilingData->hcMultAlign * sizeof(float));
             preMixLocal = preMixBuf.Get<float>();
         }
@@ -303,7 +303,7 @@ public:
                     preGm[(globalRowOffset + rowIdx) * tilingData->hcMult], 1, tilingData->hcMult);
             }
         }
-        if (applyPreMix && tilingData->hasPreMix != 0) {
+        if (tilingData->hasPreMix != 0) {
             // Keep every UB row 32-byte aligned while GM rows contain four FP32 values.
             for (int64_t rowIdx = 0; rowIdx < curRowFactor; rowIdx++) {
                 CopyIn(preMixGm[(globalRowOffset + rowIdx) * tilingData->hcMult],
@@ -327,11 +327,9 @@ public:
         InitPreMixBuffer(rowFactor);
         pipe->InitBuffer(mixesQue01, NUM_TWO,
             stage1UsedCoreNum * rowFactor * tilingData->hcMultAlign * NUM_TWO * sizeof(float));
-        if constexpr (applyPreMix) {
-            pipe->InitBuffer(xQue, NUM_TWO, xQueSize * sizeof(T));
-            pipe->InitBuffer(yQue, NUM_TWO,
-                yRowFactor * RoundUp<T>(tilingData->dFactor) * sizeof(T));
-        }
+        pipe->InitBuffer(xQue, NUM_TWO, xQueSize * sizeof(T));
+        pipe->InitBuffer(yQue, NUM_TWO,
+            yRowFactor * RoundUp<T>(tilingData->dFactor) * sizeof(T));
         // ProcessPost 按 prePostRowFactor 批量处理行，postQue 需容纳整个批次。
         pipe->InitBuffer(postQue, NUM_TWO,
             tilingData->prePostRowFactor * tilingData->hcMultAlign * sizeof(float));
@@ -341,20 +339,16 @@ public:
             RoundUp<float>(rowFactor * tilingData->hcMultAlign) * BLOCK_SIZE);
         pipe->InitBuffer(mixes01ReduceBuf,
             rowFactor * tilingData->hcMultAlign * NUM_TWO * sizeof(float));
-        if constexpr (applyPreMix) {
-            pipe->InitBuffer(xCastBuf, xQueSize * sizeof(float));
-            pipe->InitBuffer(yCastBuf,
-                yRowFactor * RoundUp<T>(tilingData->dFactor) * sizeof(float));
-        }
+        pipe->InitBuffer(xCastBuf, xQueSize * sizeof(float));
+        pipe->InitBuffer(yCastBuf,
+            yRowFactor * RoundUp<T>(tilingData->dFactor) * sizeof(float));
 
         hcBase0Local = hcBaseBuf0.Get<float>();
         hcBase1Local = hcBaseBuf1.Get<float>();
         hcBrcbLocal1 = hcBrcbBuf1.Get<float>();
         mixes01ReduceLocal = mixes01ReduceBuf.Get<float>();
-        if constexpr (applyPreMix) {
-            xCastLocal = xCastBuf.Get<float>();
-            yCastLocal = yCastBuf.Get<float>();
-        }
+        xCastLocal = xCastBuf.Get<float>();
+        yCastLocal = yCastBuf.Get<float>();
     }
 
     __aicore__ inline void InitSinkhornBuffers(int64_t stage1UsedCoreNum)
@@ -390,11 +384,9 @@ public:
             stage1UsedCoreNum * rowFactor * tilingData->hcMultAlign * NUM_TWO * sizeof(float));
         pipe->InitBuffer(mixesQue2, NUM_TWO,
             stage1UsedCoreNum * rowFactor * tilingData->hcMult * tilingData->hcMultAlign * sizeof(float));
-        if constexpr (applyPreMix) {
-            pipe->InitBuffer(xQue, NUM_TWO, xQueSize * sizeof(T));
-            pipe->InitBuffer(yQue, NUM_TWO,
-                rowFactor * RoundUp<T>(tilingData->dFactor) * sizeof(T));
-        }
+        pipe->InitBuffer(xQue, NUM_TWO, xQueSize * sizeof(T));
+        pipe->InitBuffer(yQue, NUM_TWO,
+            rowFactor * RoundUp<T>(tilingData->dFactor) * sizeof(T));
         pipe->InitBuffer(postQue, NUM_TWO,
             rowFactor * tilingData->hcMultAlign * sizeof(float));
         pipe->InitBuffer(combFragQue, NUM_TWO,
@@ -412,11 +404,9 @@ public:
             rowFactor * tilingData->hcMultAlign * NUM_TWO * sizeof(float));
         pipe->InitBuffer(mixes02ReduceBuf,
             rowFactor * tilingData->hcMult * tilingData->hcMultAlign * sizeof(float));
-        if constexpr (applyPreMix) {
-            pipe->InitBuffer(xCastBuf, xQueSize * sizeof(float));
-            pipe->InitBuffer(yCastBuf,
-                rowFactor * RoundUp<T>(tilingData->dFactor) * sizeof(float));
-        }
+        pipe->InitBuffer(xCastBuf, xQueSize * sizeof(float));
+        pipe->InitBuffer(yCastBuf,
+            rowFactor * RoundUp<T>(tilingData->dFactor) * sizeof(float));
 
         hcBase0Local = hcBaseBuf0.Get<float>();
         hcBase1Local = hcBaseBuf1.Get<float>();
@@ -425,10 +415,8 @@ public:
         reduceLocal = reduceBuf.Get<float>();
         mixes01ReduceLocal = mixes01ReduceBuf.Get<float>();
         mixes02ReduceLocal = mixes02ReduceBuf.Get<float>();
-        if constexpr (applyPreMix) {
-            xCastLocal = xCastBuf.Get<float>();
-            yCastLocal = yCastBuf.Get<float>();
-        }
+        xCastLocal = xCastBuf.Get<float>();
+        yCastLocal = yCastBuf.Get<float>();
     }
 
     __aicore__ inline void Init(GM_ADDR x, GM_ADDR hcScale, GM_ADDR hcBase,
@@ -746,35 +734,33 @@ public:
         mixesQue01.template FreeTensor(mixes01Local);
         squareSumQue.template FreeTensor(squareSumOutLocal);
 
-        if constexpr (applyPreMix) {
-            // Keep the D tile resident for each row. This lets the row-only
-            // pre/post transforms run in a larger batch without inflating the
-            // x/y UB buffers that are sized for one full-D row.
-            for (int64_t rowIdx = 0; rowIdx < curRowFactor; rowIdx++) {
-                int64_t rowOffset = globalRowOffset + rowIdx;
-                const LocalTensor<float> preRow =
-                    tilingData->hasPreMix != 0 ?
-                    preMixLocal[rowIdx * tilingData->hcMultAlign] :
-                    mixes01ReduceLocal[rowIdx * tilingData->hcMultAlign];
-                for (int64_t dLoopIdx = 0; dLoopIdx < tilingData->dLoop; dLoopIdx++) {
-                    int64_t curDFactor = dLoopIdx == tilingData->dLoop - 1 ?
-                        tilingData->tailDFactor : tilingData->dFactor;
-                    xLocal = xQue.template AllocTensor<T>();
-                    CopyIn(xGm[rowOffset * tilingData->hcMult * tilingData->d +
-                        dLoopIdx * tilingData->dFactor], xLocal,
-                        tilingData->hcMult, curDFactor, tilingData->d - curDFactor);
-                    xQue.template EnQue(xLocal);
-                    xLocal = xQue.template DeQue<T>();
-                    yLocal = yQue.template AllocTensor<T>();
-                    ProcessY(yLocal, xLocal, preRow, hcBrcbLocal1, xCastLocal, yCastLocal,
-                        1, tilingData->hcMult, curDFactor);
-                    xQue.template FreeTensor(xLocal);
-                    yQue.template EnQue(yLocal);
-                    yLocal = yQue.template DeQue<T>();
-                    CopyOut(yLocal, yGm[rowOffset * tilingData->d + dLoopIdx * tilingData->dFactor],
-                        1, curDFactor, tilingData->d - curDFactor);
-                    yQue.template FreeTensor(yLocal);
-                }
+        // Keep the D tile resident for each row. This lets the row-only
+        // pre/post transforms run in a larger batch without inflating the
+        // x/y UB buffers that are sized for one full-D row.
+        for (int64_t rowIdx = 0; rowIdx < curRowFactor; rowIdx++) {
+            int64_t rowOffset = globalRowOffset + rowIdx;
+            const LocalTensor<float> preRow =
+                tilingData->hasPreMix != 0 ?
+                preMixLocal[rowIdx * tilingData->hcMultAlign] :
+                mixes01ReduceLocal[rowIdx * tilingData->hcMultAlign];
+            for (int64_t dLoopIdx = 0; dLoopIdx < tilingData->dLoop; dLoopIdx++) {
+                int64_t curDFactor = dLoopIdx == tilingData->dLoop - 1 ?
+                    tilingData->tailDFactor : tilingData->dFactor;
+                xLocal = xQue.template AllocTensor<T>();
+                CopyIn(xGm[rowOffset * tilingData->hcMult * tilingData->d +
+                    dLoopIdx * tilingData->dFactor], xLocal,
+                    tilingData->hcMult, curDFactor, tilingData->d - curDFactor);
+                xQue.template EnQue(xLocal);
+                xLocal = xQue.template DeQue<T>();
+                yLocal = yQue.template AllocTensor<T>();
+                ProcessY(yLocal, xLocal, preRow, hcBrcbLocal1, xCastLocal, yCastLocal,
+                    1, tilingData->hcMult, curDFactor);
+                xQue.template FreeTensor(xLocal);
+                yQue.template EnQue(yLocal);
+                yLocal = yQue.template DeQue<T>();
+                CopyOut(yLocal, yGm[rowOffset * tilingData->d + dLoopIdx * tilingData->dFactor],
+                    1, curDFactor, tilingData->d - curDFactor);
+                yQue.template FreeTensor(yLocal);
             }
         }
 
@@ -946,29 +932,27 @@ public:
                 rsqrtLocal, rowBrcbLocal0, hcBrcbLocal1, hcScale0,
                 tilingData->hcEps, curRowFactor, tilingData->hcMult);
             CopyOutPreAndLoadPreMix(globalRowOffset, curRowFactor);
-            if constexpr (applyPreMix) {
-                for (int64_t dLoopIdx = 0; dLoopIdx < tilingData->dLoop; dLoopIdx++) {
-                    int64_t curDFactor = dLoopIdx == tilingData->dLoop - 1 ?
-                        tilingData->tailDFactor : tilingData->dFactor;
-                    xLocal = xQue.template AllocTensor<T>();
-                    CopyIn(xGm[globalRowOffset * tilingData->hcMult * tilingData->d +
-                        dLoopIdx * tilingData->dFactor], xLocal,
-                        curRowFactor * tilingData->hcMult, curDFactor,
-                        tilingData->d - curDFactor);
-                    xQue.template EnQue(xLocal);
-                    xLocal = xQue.template DeQue<T>();
-                    yLocal = yQue.template AllocTensor<T>();
-                    ProcessY(yLocal, xLocal,
-                        tilingData->hasPreMix != 0 ? preMixLocal : mixes01ReduceLocal, hcBrcbLocal1,
-                        xCastLocal, yCastLocal, curRowFactor, tilingData->hcMult, curDFactor);
-                    xQue.template FreeTensor(xLocal);
-                    yQue.template EnQue(yLocal);
-                    yLocal = yQue.template DeQue<T>();
-                    CopyOut(yLocal,
-                        yGm[globalRowOffset * tilingData->d + dLoopIdx * tilingData->dFactor],
-                        curRowFactor, curDFactor, tilingData->d - curDFactor);
-                    yQue.template FreeTensor(yLocal);
-                }
+            for (int64_t dLoopIdx = 0; dLoopIdx < tilingData->dLoop; dLoopIdx++) {
+                int64_t curDFactor = dLoopIdx == tilingData->dLoop - 1 ?
+                    tilingData->tailDFactor : tilingData->dFactor;
+                xLocal = xQue.template AllocTensor<T>();
+                CopyIn(xGm[globalRowOffset * tilingData->hcMult * tilingData->d +
+                    dLoopIdx * tilingData->dFactor], xLocal,
+                    curRowFactor * tilingData->hcMult, curDFactor,
+                    tilingData->d - curDFactor);
+                xQue.template EnQue(xLocal);
+                xLocal = xQue.template DeQue<T>();
+                yLocal = yQue.template AllocTensor<T>();
+                ProcessY(yLocal, xLocal,
+                    tilingData->hasPreMix != 0 ? preMixLocal : mixes01ReduceLocal, hcBrcbLocal1,
+                    xCastLocal, yCastLocal, curRowFactor, tilingData->hcMult, curDFactor);
+                xQue.template FreeTensor(xLocal);
+                yQue.template EnQue(yLocal);
+                yLocal = yQue.template DeQue<T>();
+                CopyOut(yLocal,
+                    yGm[globalRowOffset * tilingData->d + dLoopIdx * tilingData->dFactor],
+                    curRowFactor, curDFactor, tilingData->d - curDFactor);
+                yQue.template FreeTensor(yLocal);
             }
 
             postLocal = postQue.AllocTensor<float>();
