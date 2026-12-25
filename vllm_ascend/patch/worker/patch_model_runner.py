@@ -1,25 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
-from dataclasses import dataclass
-from functools import partial
-from typing import Any
 
-import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.worker.gpu import attn_utils as core_attn
-from vllm.v1.worker.gpu import kv_connector
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens
-from vllm_ascend.worker.kv_cache_placement import (
-    prepare_kv_cache_placement,
-)
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
-from vllm_ascend.worker.v2.kv_connector import INITIALIZING_RUNNER
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -44,125 +33,6 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
 
-def _init_kv_cache(self, kv_cache_allocation_context=None, *, block_tables=None, attn_groups=None, allocate=None):
-    """Allocate Core pages and expose component views for transfer workers."""
-    context = self.compilation_config.static_forward_context
-    config = self.kv_cache_config
-    if attn_groups is None:
-        draft = getattr(getattr(self, "speculator", None), "attn_groups", [])
-        attn_groups = (g for group in self.attn_groups + draft for g in group)
-    groups = list(attn_groups)
-    hisparse = self.vllm_config.attention_config.hisparse_config is not None
-    sizes = self.kernel_block_sizes
-    transfer = bool(groups) and not hisparse and getattr(self.vllm_config, "kv_transfer_config", None) is not None
-    plan = None
-    if hisparse:
-        # HiSparse indexers already provide kernel views.
-        groups = [g for g in groups if not isinstance(g.kv_cache_spec, AscendSFAIndexerCacheSpec)]
-    elif groups:
-        layout = self.cache_config.get_resolved_kv_cache_layout()
-        plan = getattr(config, "qsa_layout", None)
-        config = (
-            plan.core_config(config, {} if transfer else context, sizes, layout)
-            if plan
-            else prepare_kv_cache_placement(config)
-        )
-        if transfer and allocate is None:
-            from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
-            from vllm_ascend.distributed.kv_transfer.utils.utils import allocate_transfer_buffer
-
-            allocate = partial(
-                allocate_transfer_buffer,
-                alignment=KV_CACHE_BUFFER_ALIGNMENT,
-                device=self.device,
-            )
-
-    caches = core_attn.init_kv_cache(
-        {} if transfer else context,
-        config,
-        self.device,
-        None if plan else sizes,
-        self.vllm_config,
-        kv_cache_allocation_context=kv_cache_allocation_context,
-        block_tables=getattr(self, "block_tables", None) if block_tables is None else block_tables,
-        attn_groups=() if plan else groups,
-        allocate=allocate,
-    )
-    if not transfer:
-        return caches
-
-    # Aliases share the same Tensor object, even when different layers overlap storage.
-    components = {}
-    for group in groups:
-        if group.kv_cache_group_id >= len(sizes):
-            continue
-        size = group.kernel_block_size or sizes[group.kv_cache_group_id]
-        backend, spec = plan or group.backend, group.kv_cache_spec
-        view = getattr(backend, "get_kv_cache_view", None)
-        if view is None:
-            continue
-        for name in group.layer_names:
-            page = caches.get(name)
-            if page is None or id(page) in components:
-                continue
-            components[id(page)] = view(
-                spec, page, layout=layout, config=config, size=size, transfer=transfer, name=name
-            )
-    bound = {name: components.get(id(page), page) for name, page in caches.items()}
-    core_attn.bind_kv_cache_to_layers({n: v for n, v in bound.items() if n in context}, context)
-    caches.update(bound)
-    return caches
-
-
-@dataclass
-class _RunnerCache:
-    """Core enumerates device tensors for block copy, connectors need original layer views."""
-
-    by_layer: dict[str, Any]
-
-    def values(self):
-        for cache in self.by_layer.values():
-            if isinstance(cache, (tuple, list)):
-                yield from (tensor for tensor in cache if tensor is not None)
-            elif cache is not None:
-                yield cache
-
-
-def _init_runner_cache(forward_context, kv_cache_config, device, kernel_block_sizes, vllm_config, *args, **kwargs):
-    runner = INITIALIZING_RUNNER.get()
-    if runner is None or kv_cache_config is not runner.kv_cache_config:
-        return core_attn.init_kv_cache(
-            forward_context, kv_cache_config, device, kernel_block_sizes, vllm_config, *args, **kwargs
-        )
-    caches = _init_kv_cache(runner, *args, **kwargs)
-    register = getattr(runner, "_register_sparse_kv_caches", None)
-    if register is not None:
-        register(caches)
-    if (
-        vllm_config.attention_config.hisparse_config is None
-        and getattr(vllm_config, "kv_transfer_config", None) is None
-    ):
-        return caches
-    if all(isinstance(cache, torch.Tensor) for cache in caches.values()):
-        return caches
-    return _RunnerCache(caches)
-
-
-def _get_kv_connector(*args, **kwargs):
-    # Core saves the same object before registration. Preserve the layer mapping
-    # and pool spans regardless of the connector signature in this vLLM version.
-    runner = INITIALIZING_RUNNER.get()
-    cache = getattr(runner, "kv_caches_by_layer", None)
-    if isinstance(cache, _RunnerCache):
-        runner.kv_caches_by_layer = cache.by_layer
-        args = tuple(cache.by_layer if arg is cache else arg for arg in args)
-        if kwargs.get("kv_caches_dict") is cache:
-            kwargs["kv_caches_dict"] = cache.by_layer
-    return kv_connector.get_kv_connector(*args, **kwargs)
-
-
-upstream.init_kv_cache = _init_runner_cache
-upstream.get_kv_connector = _get_kv_connector
 upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
 
 upstream.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp

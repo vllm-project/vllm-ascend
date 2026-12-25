@@ -2,7 +2,7 @@
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -42,36 +42,6 @@ def get_layer_kv_cache_specs(
         for name, spec in group.kv_cache_specs.items()
         if name not in shared_layers
     }
-
-
-def prepare_kv_cache_placement(config: KVCacheConfig) -> KVCacheConfig:
-    """Validate the logical slice and express rotating slots as Core layer placements."""
-    specs = get_layer_kv_cache_specs(config)
-    tensors = []
-    has_aliases = False
-    for tensor in config.kv_cache_tensors:
-        if tensor.size != config.kv_cache_tensors[0].size:
-            raise ValueError("Unified KV cache descriptors must share one backing allocation.")
-        blocks = config.num_blocks_of(tensor)
-        if len(tensor.layers) > 1 and 0 < tensor.layer_stride < specs[tensor.layers[0]].page_size_bytes:
-            raise ValueError("KV cache placement has an overlapping layer stride.")
-        for index, name in enumerate(tensor.layers):
-            # The underlying storage can extend past the aligned allocation.
-            start = tensor.offset + index * tensor.layer_stride
-            page_bytes = specs[name].page_size_bytes
-            end = start + (blocks - 1) * tensor.block_stride + page_bytes
-            if blocks <= 0 or start < 0 or tensor.block_stride < page_bytes or end > tensor.size:
-                raise ValueError(f"KV cache placement for {name} exceeds its backing allocation.")
-        if tensor.layer_stride:
-            tensors.append(tensor)
-        else:
-            # Core requires positive strides. Each singleton still starts at
-            # the same offset, so sharing and the planner's descriptors survive.
-            has_aliases = True
-            tensors.extend(
-                replace(tensor, layers=[name], layer_stride=blocks * tensor.block_stride) for name in tensor.layers
-            )
-    return replace(config, kv_cache_tensors=tensors) if has_aliases else config
 
 
 def bundle_bytes(bundle: tuple[str, ...], specs: Mapping[str, KVCacheSpec], num_blocks: int = 1) -> int:

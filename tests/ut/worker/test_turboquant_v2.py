@@ -233,7 +233,7 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
         num_blocks=blocks,
         kv_cache_tensors=[
             KVCacheTensor(size=pool_size, layers=names, offset=0, layer_stride=layer_span, block_stride=stride),
-            KVCacheTensor(size=pool_size, layers=[alias_name], offset=0, layer_stride=0, block_stride=stride),
+            KVCacheTensor(size=pool_size, layers=[alias_name], offset=0, layer_stride=layer_span, block_stride=stride),
         ],
         kv_cache_groups=[
             KVCacheGroupSpec(

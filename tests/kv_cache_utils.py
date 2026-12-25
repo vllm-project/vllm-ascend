@@ -16,8 +16,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin, is_dense_kv_spec
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
-from vllm_ascend.models.qwen4_exp.cache_config import bind_qsa_cache
-from vllm_ascend.patch.worker.patch_model_runner import _init_kv_cache
+from vllm_ascend.models.qwen4_exp.cache_config import QSA_COMPRESSED, make_qsa_indexer_views
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 
 
@@ -97,36 +96,39 @@ def allocate_cache(
                 layer = SimpleNamespace()
                 layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
                 context[name] = layer
-    runner = SimpleNamespace(
-        vllm_config=runtime,
-        cache_config=runtime.cache_config,
-        compilation_config=SimpleNamespace(static_forward_context=context or {}),
-        kv_cache_config=config,
-        device=device,
-        kernel_block_sizes=kernel_block_sizes,
-        attn_groups=[list(_selected_groups(attn_groups, kernel_block_sizes))],
-        block_tables=None,
-    )
+    groups = list(_selected_groups(attn_groups, kernel_block_sizes))
+    plan = getattr(config, "qsa_layout", None)
     # Supply the real backend hooks on the lightweight layer doubles.
-    for group in runner.attn_groups[0]:
+    for group in groups:
         backend, spec = group.backend, group.kv_cache_spec
         for name in group.layer_names:
             layer = context.get(name)
             if getattr(getattr(layer, "bind_kv_cache", None), "__func__", None) is not AttentionLayerBase.bind_kv_cache:
                 continue
-            if getattr(config, "qsa_layout", None) is not None:
-                layer.bind_kv_cache = bind_qsa_cache.__get__(layer)
-            elif isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):
+            if plan is None and isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):
                 if backend is AscendAttentionBackend and is_dense_kv_spec(spec):
                     continue
                 layer.cache_spec = spec
                 layer.get_attn_backend = lambda backend=backend: backend
                 layer.bind_kv_cache = backend.bind_kv_cache.__get__(layer)
     with patch.object(core_attn, "get_shared_kv_cache_layers", return_value=shared_layers):
-        caches = _init_kv_cache(runner, allocate=allocate)
+        caches = core_attn.init_kv_cache(
+            context, config, device, kernel_block_sizes, runtime, attn_groups=groups, allocate=allocate
+        )
+    if plan is not None:
+        # Layer doubles have no checkpoint weights for V-scale initialization.
+        with patch(
+            "vllm_ascend.models.qwen4_exp.cache_config.QSAMXFPVScale.bind",
+            side_effect=lambda layer, views: setattr(layer, "kv_cache", views),
+        ):
+            plan.bind_layer_views(context, layout)
+        for owner in plan.owners:
+            if owner.role == QSA_COMPRESSED:
+                layer = context[owner.layer_name]
+                layer.kv_cache = make_qsa_indexer_views(layer.kv_cache)
     bound = {name: layer.kv_cache for name, layer in context.items() if name in caches and hasattr(layer, "kv_cache")}
     # Layout tests inspect the kernel inputs, while Core binds the original page.
-    for group in runner.attn_groups[0]:
+    for group in groups:
         if group.backend is AscendAttentionBackend and is_dense_kv_spec(group.kv_cache_spec):
             for name in group.layer_names:
                 page = bound.get(name)

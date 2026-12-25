@@ -214,17 +214,18 @@ def test_main_planner_uses_one_shared_backing_geometry() -> None:
     ple_tensor = config.kv_cache_tensors[4]
     hidden_tensor = config.kv_cache_tensors[5]
     expected_backing_size = layout.slot_count * layout.slot_backing_size
-    assert all(tensor.size == expected_backing_size for tensor in role_tensors)
+    assert {tensor.size for tensor in config.kv_cache_tensors} == {expected_backing_size + 3 * 128 * 5 * 2 + 49152}
     assert [tensor.offset for tensor in role_tensors] == [
         layout.region(name).offset for name in ("r0", "r4", "r5", "r1")
     ]
     assert all(tensor.layer_stride == layout.slot_backing_size for tensor in role_tensors)
     assert ple_tensor.layers == ["model.ple"]
-    assert ple_tensor.size == 3 * 128 * 5 * 2
+    assert ple_tensor.layer_stride == 3 * 128 * 5 * 2
     assert ple_tensor.block_stride == 128 * 5 * 2
-    assert ple_tensor.offset == 0
+    assert ple_tensor.offset == expected_backing_size
     assert hidden_tensor.layers == ["model.cache_only_layers.0"]
-    assert hidden_tensor.size == 49152
+    assert hidden_tensor.layer_stride == 49152
+    assert hidden_tensor.offset == ple_tensor.offset + ple_tensor.layer_stride
 
 
 def _allocate_mrv2_kv_cache(
