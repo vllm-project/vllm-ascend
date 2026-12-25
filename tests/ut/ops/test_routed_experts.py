@@ -391,3 +391,115 @@ def test_owner_producer_refreshes_shared_routing_ids(monkeypatch):
     ids = torch.tensor([3, 4])
     layer.forward_impl(hidden_states=torch.ones(2, 64), router_logits=torch.zeros(2, 8), input_ids=ids)
     refresh_ids.assert_called_once_with(ids, 16)
+
+
+@pytest.mark.parametrize(
+    "role,eager,a5,invariant,expected",
+    [
+        ("kv_producer", True, True, False, True),
+        ("kv_consumer", True, True, False, False),
+        (None, True, True, False, False),
+        ("kv_producer", False, True, False, False),
+        ("kv_producer", True, False, False, False),
+        ("kv_producer", True, True, True, False),
+    ],
+)
+def test_mxfp4_prefill_scope(monkeypatch, role, eager, a5, invariant, expected):
+    monkeypatch.setattr(routed_experts_module, "is_950", lambda: a5)
+    monkeypatch.setattr(routed_experts_module.envs, "VLLM_BATCH_INVARIANT", invariant)
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role=role) if role else None,
+        model_config=SimpleNamespace(enforce_eager=eager),
+    )
+    assert AscendRoutedExperts._is_eager_prefill_producer(config) is expected
+
+
+def _make_mxfp4_owner_layer(monkeypatch, pcp_size):
+    layer, method = _make_owner_routed_layer(monkeypatch, top_k=2)
+    layer.use_mxfp4_owner_prefill = True
+    layer._expert_map = torch.arange(8)
+    layer.router.scoring_func = "softmax"
+    scheme = layer.quant_method.quant_method
+    scheme._quant_hidden_states = Mock()
+    scheme.quant_type = QuantType.W4A4MXFP
+    scheme.act_quant_type = routed_experts_module.torch_npu.float4_e2m1fn_x2
+    monkeypatch.setattr(routed_experts_module, "get_forward_context", lambda: SimpleNamespace())
+    monkeypatch.setattr(routed_experts_module, "get_moe_comm_method", lambda *args: method)
+    monkeypatch.setattr(pf, "_EXTRA_CTX", routed_experts_module._EXTRA_CTX)
+
+    prepare = pf.PrepareAndFinalizeWithAllGather.__new__(pf.PrepareAndFinalizeWithAllGather)
+    method.prepare_finalize = prepare
+    method.finalize = prepare.finalize
+    prepare.moe_config = layer.moe_config
+    prepare.lora_context = None
+    layer.moe_config.dp_size = 2
+    layer.moe_config.ep_size = 2 * pcp_size
+    layer.moe_config.tp_size = 1
+    layer.moe_config.pcp_size = pcp_size
+    pf._EXTRA_CTX.max_tokens_across_pcp = 4
+    return layer, method
+
+
+@pytest.mark.parametrize("case", ["pcp_padding", "wrong_ep", "sequence_parallel", "hash", "grouped", "lora", "draft"])
+def test_mxfp4_prefill_falls_back(monkeypatch, case):
+    layer, method = _make_mxfp4_owner_layer(monkeypatch, pcp_size=2)
+    if case == "pcp_padding":
+        pf._EXTRA_CTX.max_tokens_across_pcp = 5
+    elif case == "wrong_ep":
+        layer.moe_config.ep_size = 2
+    elif case == "sequence_parallel":
+        layer.moe_config.is_sequence_parallel = True
+    elif case == "hash":
+        layer.router.tid2eid = torch.ones(2, 2)
+    elif case == "grouped":
+        layer.router.num_expert_group = 2
+    elif case == "draft":
+        pf._EXTRA_CTX.is_draft_model = True
+    hidden = torch.ones(1, 64, dtype=torch.bfloat16)
+    assert not layer._can_gather_mxfp4_prefill(method, hidden, torch.ones(1, 8), object() if case == "lora" else None)
+
+
+@pytest.mark.parametrize("local_tokens,pcp_size", [(0, 1), (1, 1), (2, 1), (1, 2)])
+def test_mxfp4_owner_prefill_gathers_one_packed_row_per_padded_token(monkeypatch, local_tokens, pcp_size):
+    layer, method = _make_mxfp4_owner_layer(monkeypatch, pcp_size)
+    prepare = method.prepare_finalize
+    hidden = torch.arange(local_tokens * 64, dtype=torch.bfloat16).reshape(local_tokens, 64)
+    logits = torch.arange(local_tokens * 8, dtype=torch.float32).reshape(local_tokens, 8)
+    padded = torch.nn.functional.pad(hidden, (0, 0, 0, 2 - local_tokens))
+    packed = padded[:, ::2].byte()
+    scales = torch.tensor([[[1, 2]], [[3, 4]]], dtype=torch.uint8)
+    weights = torch.tensor([[0.25, 0.75], [0.125, 0.875]])
+    ids = torch.tensor([[7, 1], [2, 3]], dtype=torch.int32)
+
+    def route(x, scores, force_balance):
+        assert torch.equal(x, padded)
+        assert torch.equal(scores, torch.nn.functional.pad(logits, (0, 0, 0, 2 - local_tokens)))
+        return weights, ids
+
+    def quantize(x, scale):
+        assert torch.equal(x, padded) and scale is None
+        return packed, scales
+
+    def gather(rows, dim):
+        assert rows.dtype == torch.uint8 and dim == 0
+        # The second rank sends different rows, so a field or rank swap is observable.
+        return torch.cat([rows, rows.flip(0)] * pcp_size)
+
+    def experts(*, layer, x, topk_weights, topk_ids, **kwargs):
+        actual = (x, layer.ascend_pertoken_scale, topk_weights, topk_ids)
+        for result, local in zip(actual, (packed, scales, weights, ids)):
+            torch.testing.assert_close(result, torch.cat([local, local.flip(0)] * pcp_size), rtol=0, atol=0)
+        return SimpleNamespace(routed_out=x)
+
+    layer._select_experts = route
+    layer.quant_method.quant_method._quant_hidden_states = quantize
+    layer.quant_method.apply = experts
+    group = SimpleNamespace(all_gather=Mock(side_effect=gather), reduce_scatter=Mock(side_effect=lambda x, dim: x[:2]))
+    layer.moe_config.dp_group = group if pcp_size == 1 else None
+    monkeypatch.setattr(pf, "get_dp_group", lambda: layer.moe_config.dp_group)
+    monkeypatch.setattr(pf, "get_ep_group", lambda: group if pcp_size > 1 else None)
+    output = layer.forward_impl(hidden_states=hidden, router_logits=logits)
+    torch.testing.assert_close(output, packed[:local_tokens])
+    assert group.all_gather.call_count == group.reduce_scatter.call_count == 1
+    assert prepare.num_tokens == local_tokens and prepare.flat_ep == (pcp_size > 1)
+    assert layer.ascend_pertoken_scale is None

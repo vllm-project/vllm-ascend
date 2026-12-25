@@ -20,6 +20,7 @@ from typing import cast
 
 import torch
 import torch_npu
+from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
@@ -38,6 +39,7 @@ from vllm_ascend.ascend_forward_context import (
     get_mrv2_draft_routing_config,
     use_cann_megamoe,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
@@ -395,6 +397,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     matching upstream vLLM's RoutedExperts responsibility split.
     """
 
+    use_mxfp4_owner_prefill: bool = False
+
     def __init__(
         self,
         *args,
@@ -410,6 +414,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.router: FusedMoERouter | None = None
         ascend_config = get_ascend_config()
         vllm_config = get_current_vllm_config()
+        self.use_mxfp4_owner_prefill = self._is_eager_prefill_producer(vllm_config)
         self.n_shared_experts = n_shared_experts
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
@@ -590,6 +595,57 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         ids.record_stream(main)
         return weights, ids, topk_done
 
+    @staticmethod
+    def _is_eager_prefill_producer(vllm_config) -> bool:
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        return (
+            getattr(transfer, "kv_role", None) == "kv_producer"
+            and vllm_config.model_config.enforce_eager
+            and is_950()
+            and not envs.VLLM_BATCH_INVARIANT
+        )
+
+    def _can_gather_mxfp4_prefill(
+        self, comm, hidden_states: torch.Tensor, router_logits: torch.Tensor, lora_context
+    ) -> bool:
+        # Eligibility must agree across ranks, including padded or empty local batches.
+        cfg = self.moe_config
+        scheme = getattr(self.quant_method, "quant_method", None)
+        return (
+            self.quant_type == QuantType.W4A4MXFP
+            and isinstance(comm, AllGatherCommImpl)
+            and isinstance(comm.prepare_finalize, PrepareAndFinalizeWithAllGather)
+            and not cfg.is_sequence_parallel
+            and cfg.tp_size == 1
+            and ((cfg.pcp_size == 1 and cfg.ep_size == cfg.dp_size > 1) or comm.prepare_finalize.can_use_flat_ep())
+            and not _EXTRA_CTX.is_draft_model
+            and not _EXTRA_CTX.in_profile_run
+            and _EXTRA_CTX.max_tokens_across_dp > 0
+            and not get_ascend_config().enable_force_eplb
+            and not self.apply_router_weight_on_input
+            and not self.mix_placement
+            and lora_context is None
+            and comm.prepare_finalize.lora_context is None
+            and self.ascend_expert_map is not None
+            and type(self.router) is AscendFusedTopKRouter
+            and self.router.eplb_state is None
+            and self.router.capture_fn is None
+            and self.router.custom_routing_function is None
+            and self.router._expert_pool_binding is None
+            and self.router.tid2eid is None
+            and self.router.bias_vl is None
+            and self.router.scoring_func in ("sigmoid", "softmax")
+            and self.router.num_expert_group in (None, 1)
+            and self.router.topk_group in (None, 1)
+            and hidden_states.ndim == router_logits.ndim == 2
+            and hidden_states.dtype == torch.bfloat16
+            and router_logits.dtype == torch.float32
+            and hidden_states.shape[1] % 64 == 0
+            and self.router.is_fused_supported(router_logits)
+            and callable(getattr(scheme, "_quant_hidden_states", None))
+            and getattr(scheme, "act_quant_type", None) == torch_npu.float4_e2m1fn_x2
+        )
+
     def _can_route_on_owner(self, moe_comm_method, enable_force_load_balance: bool) -> bool:
         return (
             self.quant_type == QuantType.W4A8
@@ -700,6 +756,24 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             raise RuntimeError("AscendRoutedExperts requires a router for expert selection.")
         topk_done = None
         if (
+            self.use_mxfp4_owner_prefill
+            and mega_gate is None
+            and topk_after is None
+            and input_ids is None
+            and self._can_gather_mxfp4_prefill(moe_comm_method, hidden_states, router_logits, lora_context)
+        ):
+            logger.info_once("Using owner-side MXFP4 prefill routing and a packed AllGather.")
+            prepare = moe_comm_method.prepare_finalize
+            assert isinstance(prepare, PrepareAndFinalizeWithAllGather)
+            local_hidden, local_logits = prepare.pad_dp_inputs(hidden_states, router_logits)
+            weights, ids = self._select_experts(local_hidden, local_logits, False)
+            packed, scales = self.quant_method.quant_method._quant_hidden_states(local_hidden, None)
+            hidden_states, pertoken_scale, topk_weights, topk_ids = prepare.gather_mxfp4_routes(
+                packed, scales, weights, ids
+            )
+            mc2_mask = None
+            padded_hidden_states_shape = None
+        elif (
             mega_gate is None
             and topk_after is None
             and self._can_route_on_owner(moe_comm_method, enable_force_load_balance)

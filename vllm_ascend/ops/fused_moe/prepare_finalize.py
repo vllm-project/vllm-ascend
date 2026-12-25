@@ -455,6 +455,33 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             and _EXTRA_CTX.max_tokens_across_pcp <= _EXTRA_CTX.max_tokens_across_dp * self.moe_config.dp_size
         )
 
+    def pad_dp_inputs(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.num_tokens = hidden_states.shape[0]
+        pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
+        if pad_size > 0:
+            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
+            router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
+        return hidden_states, router_logits
+
+    def gather_mxfp4_routes(
+        self, packed: torch.Tensor, scales: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gather quantized tokens and their routes in the same rank order as reduce-scatter."""
+        # Multi-PCP callers have already checked can_use_flat_ep().
+        self.flat_ep = self.moe_config.pcp_size > 1
+        group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
+        fields = (packed, scales, weights, ids)
+        # Byte views preserve FP4 pairs, E8M0 scales and integer IDs without a common numeric cast.
+        rows = [x.flatten(1).contiguous().view(torch.uint8) for x in fields]
+        gathered = group.all_gather(torch.cat(rows, dim=1), dim=0)
+        chunks = gathered.split([x.shape[1] for x in rows], dim=1)
+        packed, scales, weights, ids = (
+            data.contiguous().view(field.dtype).view(-1, *field.shape[1:]) for data, field in zip(chunks, fields)
+        )
+        return packed, scales, weights, ids
+
     def prepare_owner_routes(
         self,
         hidden_states: torch.Tensor,
@@ -578,14 +605,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         # Preserve PCP pre-gather quantization for the existing 8-bit paths.
         self.flat_ep = self.can_use_flat_ep() and quant_type not in (QuantType.W8A8, QuantType.W8A8MXFP)
         if self.moe_config.dp_size > 1:
-            max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
-
-            self.num_tokens = hidden_states.shape[0]
-            pad_size = max_tokens_across_dp - self.num_tokens
-            if pad_size > 0:
-                hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
-                router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
-
+            hidden_states, router_logits = self.pad_dp_inputs(hidden_states, router_logits)
             group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
             hidden_states = group.all_gather(hidden_states, 0)
             router_logits = group.all_gather(router_logits, 0)
