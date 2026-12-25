@@ -264,8 +264,13 @@ def test_implicit_fuse012_limits_verification_to_correction_slots():
     assert spec.num_speculative_tokens == 3
 
 
-def test_fuse012_implicit_fusion_field_falls_back_to_use_mtp_fuse012(fuse012_target):
+def test_fuse012_implicit_fusion_field_falls_back_to_use_mtp_fuse012(monkeypatch, fuse012_target):
     del fuse012_target.dfly_mtp_fusion
+    monkeypatch.setattr(
+        AscendFlashDFlyConfig,
+        "target_rope_parameters",
+        classmethod(lambda cls, text, draft: {"rope_theta": 10000.0, "rope_type": "default"}),
+    )
     draft = _derive_fuse012_draft_config(fuse012_target)
     assert draft.mtp_fusion == "fuse012"
     assert draft.sample_from_anchor is True
@@ -273,7 +278,13 @@ def test_fuse012_implicit_fusion_field_falls_back_to_use_mtp_fuse012(fuse012_tar
 
 @pytest.fixture
 def fuse012_target():
-    text = SimpleNamespace(model_type="hy_v4_flash", vocab_size=32, index_topk=4)
+    text = PretrainedConfig(
+        model_type="hy_v4_flash",
+        vocab_size=32,
+        index_topk=4,
+        num_hidden_layers=2,
+        hidden_size=8,
+    )
     target = SimpleNamespace(
         get_text_config=lambda: text,
         dfly_num_hidden_layers=2,
