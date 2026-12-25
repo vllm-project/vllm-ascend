@@ -949,13 +949,8 @@ def _allocate_kv_cache(
     has_mamba = any(isinstance(spec, MambaSpec) for spec in layer_kv_cache_spec.values())
     has_attention = any(isinstance(spec, AttentionSpec) for spec in layer_kv_cache_spec.values())
     use_hybrid_layout = has_mamba and has_attention
-    # Step-3.5/3.7 lay out their attention groups as views into one common
-    # backing allocation. The group count is derived from kv_cache_config
-    # below rather than being fixed here.
     text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
     is_step_model = getattr(text_config, "model_type", None) in (
-        "step3p5",
-        "step3p7",
         "step5",
         "step5_vl",
         "step5_mtp",
@@ -1004,11 +999,8 @@ def _allocate_kv_cache(
             continue
 
         if is_step_model:
-            # Step-3.5/3.7 describe interleaved full/sliding groups with
-            # descriptors that all start at offset zero. Step5 additionally
-            # splits the pool by page size (main 96 KiB pages alias one
-            # backing exactly as before; the 32 KiB CSA tail ring and 4 KiB
-            # sparse summary get their own).
+            # Step5 main pages share one backing. The CSA tail ring and
+            # sparse summary each use a separate backing of a different size.
             backing_key = kv_cache_tensor.size
             step_backing = step_backings.get(backing_key)
             if step_backing is None:
@@ -1591,6 +1583,8 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "qwen4_exp",
     "qwen4_exp_text",
     "qwen4_exp_mtp",
+    "step3p5",
+    "step3p7",
 )
 
 
