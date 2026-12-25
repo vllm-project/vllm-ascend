@@ -246,13 +246,15 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         return metadata.get(self.attention_layer_name) if isinstance(metadata, dict) else metadata
 
     def _can_fuse(self, x: torch.Tensor, *, metadata=None) -> bool:
+        # Unsupported hardware or projection configurations always use the fallback.
         if not self.enabled:
             return False
         # PCP already looked up metadata to check its batch-specific conditions.
         if self._pcp_group is None:
             metadata = self._get_attention_metadata()
-        # Missing metadata includes dummy/profile runs. Decode and mixed
-        # batches stay on the existing path, including FULL_DECODE_ONLY capture.
+        # Fusion is restricted to pure prefills with attention metadata.
+        # GDN counts speculative decodes separately, so num_decodes can be zero
+        # even when prefill and speculative decode share a batch.
         if (
             metadata is None
             or getattr(metadata, "num_prefills", 0) <= 0
