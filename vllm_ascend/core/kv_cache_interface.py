@@ -253,8 +253,10 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     num_query_heads: int = 1
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
+    # A3 INT8 full-quant keeps NoPE in INT8 and RoPE in BF16; None keeps the upstream single-dtype page.
+    rope_dtype: torch.dtype | None = None
     # TODO(#23913): Remove this field once FIA and FlashMLA have separate backends.
-    mla_cache_layout: Literal["component_major", "token_interleaved"] | None = None
+    mla_cache_layout: Literal["component_major", "token_interleaved", "nz_mixed"] | None = None
     # True stores each component across all blocks, e.g. [L0 L1][R0 R1].
     # False keeps components within a page or interleaves them per token.
     # TODO: Remove this flag once GLM DSA supports non-contiguous SFA cache components.
@@ -295,6 +297,17 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         return self.cache_sparse_sfa_c8 or self.cache_sparse_sfa_turboquant
 
     @property
+    def state_content_size_bytes(self) -> int:
+        """Bytes per token, including the mixed-dtype RoPE plane."""
+        if self.state_content_bytes is not None:
+            return super().state_content_size_bytes
+        if self.rope_dtype is None or self.rope_dtype == self.dtype:
+            return super().state_content_size_bytes
+        if not self.kv_lora_rank or not self.qk_rope_head_dim:
+            raise ValueError("A mixed-dtype MLA page requires kv_lora_rank and qk_rope_head_dim.")
+        return self.kv_lora_rank * get_dtype_size(self.dtype) + self.qk_rope_head_dim * get_dtype_size(self.rope_dtype)
+
+    @property
     def supports_single_raw_backing(self) -> bool:
         """Whether this geometry can be exposed from one raw MLA backing."""
         return (
@@ -307,6 +320,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
+        if self.rope_dtype is not None and self.rope_dtype != self.dtype:
+            # A mixed-dtype page is sized by its per-plane byte budget, not head_size times the NoPE dtype.
+            return self.num_heads * self.num_states * self.state_content_size_bytes
         return (
             self.num_states
             * self.num_kv_heads
@@ -330,6 +346,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.num_query_heads,
                 spec.kv_lora_rank,
                 spec.qk_rope_head_dim,
+                spec.rope_dtype,
                 spec.mla_cache_layout,
                 spec.contiguous_cache_components,
                 spec.scale_dtype,

@@ -181,6 +181,8 @@ class AscendMLABackend(AttentionBackend):
             raise ValueError("MLA runtime views require an explicit mla_cache_layout.")
         if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
             raise ValueError("MLA runtime views require component dimensions in the cache spec.")
+        if spec.mla_cache_layout == "nz_mixed":
+            return AscendMLABackend._nz_mixed_runtime_shapes(spec, num_blocks, kernel_block_size)
         # Keep the legacy 640-byte budget per token for 8-bit NoPE and 16-bit RoPE.
         # QuantFlashMLA stores both in FP8, so the block stride skips the unused bytes.
         # TODO(#23913): Once FIA and FlashMLA have separate backends, size each cache
@@ -199,6 +201,33 @@ class AscendMLABackend(AttentionBackend):
             return ((*prefix, width),), (spec.dtype,)
         shapes = ((*prefix, spec.kv_lora_rank), (*prefix, spec.qk_rope_head_dim))
         return shapes, (spec.dtype, spec.dtype)
+
+    @staticmethod
+    def _nz_mixed_runtime_shapes(
+        spec: AscendMLAAttentionSpec,
+        num_blocks: int,
+        kernel_block_size: int | None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Contiguous PA_NZ planes for the arch22 INT8 kernel: INT8 NoPE, BF16 RoPE."""
+        if spec.rope_dtype is None or spec.rope_dtype == spec.dtype:
+            raise ValueError("The nz_mixed MLA layout requires a mixed-dtype RoPE plane.")
+        if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
+            raise ValueError("The nz_mixed MLA layout requires component dimensions in the cache spec.")
+        if spec.kv_lora_rank % 32 or spec.qk_rope_head_dim % 16:
+            raise ValueError(
+                "The nz_mixed MLA layout requires kv_lora_rank and qk_rope_head_dim "
+                "to be multiples of the 32-byte PA_NZ fragment."
+            )
+        # vLLM returns (blocks, num_heads, num_kernel_states, state_content_bytes).
+        blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
+        if heads != 1:
+            raise ValueError("The nz_mixed MLA layout requires one KV head.")
+        # arch22 addresses a cache block as blockId * block_size * head_dim,
+        # so each plane must be one contiguous PA_NZ tensor with the singleton
+        # head axis at dim 1: [blocks, 1, D//32, block_size, 32].
+        nope_shape = (blocks, 1, spec.kv_lora_rank // 32, states, 32)
+        rope_shape = (blocks, 1, spec.qk_rope_head_dim // 16, states, 16)
+        return (nope_shape, rope_shape), (spec.dtype, spec.rope_dtype)
 
     @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:
@@ -272,13 +301,24 @@ class AscendMLAAttention(MLAAttention):
         query_heads = spec.num_heads if is_kimi else self.num_heads
         # Only dense MLA declares a FlashMLA/FIA choice. Paired SFA sets its own page layout.
         use_flashmla = getattr(self.impl, "use_flashmla", None)
-        if use_flashmla is not None:
+        if getattr(self.impl, "use_quant_flashmla_int8", False):
+            # arch22 reads two contiguous PA_NZ planes: an INT8 NoPE plane
+            # followed by a BF16 RoPE plane across the layer's 640-byte budget.
+            values["mla_cache_layout"] = "nz_mixed"
+            values["contiguous_cache_components"] = True
+        elif use_flashmla is not None:
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
             # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.
             values["contiguous_cache_components"] = not use_flashmla and not is_kimi
-        head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
-            spec
-        )
+        (
+            head_size,
+            dtype,
+            cache_dtype_str,
+            use_sfa_turboquant,
+            use_sfa_c8,
+            use_sfa_hif8,
+            rope_dtype,
+        ) = self._get_kv_cache_format(spec)
         speculative_config = getattr(vllm_config, "speculative_config", None)
         draft_config = getattr(speculative_config, "draft_model_config", None)
         if (
@@ -319,6 +359,7 @@ class AscendMLAAttention(MLAAttention):
             head_size=head_size,
             dtype=dtype,
             cache_dtype_str=cache_dtype_str,
+            rope_dtype=rope_dtype,
         )
         return AscendMLAAttentionSpec(**values)
 
@@ -338,13 +379,16 @@ class AscendMLAAttention(MLAAttention):
             is_index_group_leader=hisparse_cache.runtime.is_group_leader,
         )
 
-    def _get_kv_cache_format(self, spec: MLAAttentionSpec) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:
+    def _get_kv_cache_format(
+        self, spec: MLAAttentionSpec
+    ) -> tuple[int, torch.dtype, str | None, bool, bool, bool, torch.dtype | None]:
         """Resolve cache dimensions, dtype and SFA flags from the execution format."""
         # Keep TurboQuant's existing precedence when both SFA switches are set.
         use_sfa_turboquant = getattr(self.impl, "enable_sparse_sfa_turboquant", False)
         use_sfa_c8 = not use_sfa_turboquant and getattr(self.impl, "enable_sparse_sfa_c8", False)
         use_packed_sfa = use_sfa_turboquant or use_sfa_c8
         use_fa_quant = getattr(self.impl, "fa_quant_layer", False)
+        rope_dtype: torch.dtype | None = None
         # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe) and never
         # coexists with the packed C8/TurboQuant layouts or dense FA quant.
         use_sfa_hif8 = (
@@ -366,6 +410,9 @@ class AscendMLAAttention(MLAAttention):
             head_size = self.impl.head_size + self.qk_rope_head_dim
             dtype = self.impl.dtype
             cache_dtype_str = None
+            if getattr(self.impl, "use_quant_flashmla_int8", False):
+                # arch22 keeps the RoPE plane in BF16 while the NoPE plane is INT8.
+                rope_dtype = torch.bfloat16
         elif use_sfa_hif8:
             dtype = torch.uint8
         elif cache_dtype_str == HIF8_C8_KV_CACHE_DTYPE:
@@ -373,7 +420,7 @@ class AscendMLAAttention(MLAAttention):
             dtype = self.impl.vllm_config.model_config.dtype
             cache_dtype_str = "auto"
 
-        return head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8
+        return head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8, rope_dtype
 
 
 def _mask_empty_context_lse(lse: torch.Tensor, query_ends: list[int], kv_ends: list[int]) -> None:
@@ -624,11 +671,23 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             attn_mask = None if self.use_a3_mla_sink else self.attn_mask_builder.get_splitfuse_attn_mask()
             adapter = None
             if impl.use_quant_flashmla:
+                is_int8 = getattr(impl, "use_quant_flashmla_int8", False)
+                config_kwargs = (
+                    {
+                        "layout_kv": QuantFlashMLAConfig.INT8_KV_LAYOUT,
+                        "quant_mode": QuantFlashMLAConfig.INT8_QUANT_MODE,
+                        "return_softmax_lse": False,
+                    }
+                    if is_int8
+                    else {
+                        "return_softmax_lse": vllm_config.parallel_config.decode_context_parallel_size > 1,
+                    }
+                )
                 adapter = QuantFlashMLAImpl.load(
                     QuantFlashMLAConfig(
                         impl.num_heads,
                         impl.scale,
-                        return_softmax_lse=vllm_config.parallel_config.decode_context_parallel_size > 1,
+                        **config_kwargs,
                     )
                 )
             self.flashmla_state = FlashMLAMetadataBuilder(
@@ -1385,7 +1444,57 @@ class AscendMLAImpl(MLAAttentionImpl):
         self._mlapo_uses_native_weights = False
         self.use_quant_flashmla: bool = self._can_use_quant_flashmla()
         if self.fa_quant_layer and not self.use_quant_flashmla:
-            raise ValueError("Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported.")
+            int8_detail = ""
+            if self.dtype == torch.int8 and get_current_hardware_profile().supports(
+                HardwareCapability.QUANT_FLASHMLA_INT8
+            ):
+                parallel = self.vllm_config.parallel_config
+                if parallel.decode_context_parallel_size > 1 or parallel.prefill_context_parallel_size > 1:
+                    int8_detail = (
+                        " QuantFlashMLA INT8 requires decode_context_parallel_size=1 and "
+                        "prefill_context_parallel_size=1."
+                    )
+                else:
+                    transfer = self.vllm_config.kv_transfer_config
+                    if transfer is None or not transfer.is_kv_consumer:
+                        int8_detail = (
+                            " QuantFlashMLA INT8 is a decode-only D-node backend; run it with PD "
+                            "disaggregation so the prefill node keeps a floating KV cache and the "
+                            "connector quantizes KV during transfer."
+                        )
+                    elif transfer.is_kv_producer:
+                        int8_detail = (
+                            " QuantFlashMLA INT8 is a decode-only backend; run the prefill node "
+                            "with a floating KV cache and quantize during KV transfer."
+                        )
+                    elif self.sliding_window is not None:
+                        int8_detail = (
+                            " QuantFlashMLA INT8 has no sliding-window (BAND) mask mode; run the "
+                            "windowed DSpark draft with a floating KV cache."
+                        )
+                    elif not self.enable_kv_nz:
+                        int8_detail = (
+                            " On A3, int8 KV cache layers also need enable_kv_nz=true in the "
+                            "additional config so the arch22 PA_NZ planes can be allocated."
+                        )
+                    elif not use_component_major_mla_pd_layout(self.vllm_config):
+                        int8_detail = (
+                            " QuantFlashMLA INT8 needs a PD connector that transfers the raw MLA "
+                            "page (MooncakeConnectorV2 or MooncakePullConnector)."
+                        )
+            raise ValueError(
+                "Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported." + int8_detail
+            )
+        if self.use_quant_flashmla_int8 and self.enable_mlapo:
+            # arch22 reads the mixed-dtype planes through the standard
+            # projections. MLAPO's fused prolog cannot serve that cache, and its
+            # weight transform would duplicate the QKV-A projection for a path
+            # that never runs.
+            self.enable_mlapo = False
+            logger.warning_once(
+                "QuantFlashMLA INT8 layers disable MLAPO: the arch22 adapter uses the "
+                "standard projections and the mixed-dtype PA_NZ cache."
+            )
         dflash_draft_window = kwargs.get("dflash_draft_window", False)
         self.use_flashmla: bool = self.use_quant_flashmla or self._can_use_flashmla(
             dflash_draft_window=dflash_draft_window
@@ -1410,6 +1519,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 self.a3_mla_adapter = A3MLAAdapter(config, *ops)
         self.use_a3_mla_sink = self.a3_mla_adapter is not None
         self._flashmla_writer_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._quant_flashmla_int8_writer_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._flashmla_strided_kv_writer = self._enable_flashmla_strided_kv_writer()
         self._quant_flashmla_writer_scales: tuple[torch.Tensor, torch.Tensor] | None = None
         self._quant_flashmla_prolog_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
@@ -1417,7 +1527,14 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _supports_flashmla(self, supported_q_heads: frozenset[int]) -> bool:
         return (
             get_current_hardware_profile().supports(HardwareCapability.MLA_FLASH)
-            and self.num_heads in supported_q_heads
+            and not self.enable_kv_nz
+            and self._supports_flashmla_shape(supported_q_heads)
+        )
+
+    def _supports_flashmla_shape(self, supported_q_heads: frozenset[int]) -> bool:
+        """Geometry check shared by the FP8 and INT8 adapters."""
+        return (
+            self.num_heads in supported_q_heads
             and self.num_kv_heads == FLASHMLA_NUM_KV_HEADS
             and self.kv_lora_rank == FLASHMLA_V_DIM
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
@@ -1425,18 +1542,61 @@ class AscendMLAImpl(MLAAttentionImpl):
             and use_component_major_mla_pd_layout(self.vllm_config)
         )
 
+    @property
+    def use_quant_flashmla_int8(self) -> bool:
+        """Whether this layer runs the arch22 INT8 full-quant adapter."""
+        return (
+            self.use_quant_flashmla
+            and self.dtype == torch.int8
+            and get_current_hardware_profile().supports(HardwareCapability.QUANT_FLASHMLA_INT8)
+        )
+
+    def _quant_flashmla_quant_mode(self) -> int | None:
+        """Select the operator quant mode from this layer's cache dtype."""
+        profile = get_current_hardware_profile()
+        if self.dtype == torch.int8 and profile.supports(HardwareCapability.QUANT_FLASHMLA_INT8):
+            return QuantFlashMLAConfig.INT8_QUANT_MODE
+        if self.dtype == torch.float8_e4m3fn and self.support_fp8_attention and profile.supports(
+            HardwareCapability.MLA_FLASH
+        ):
+            return QuantFlashMLAConfig.FP8_QUANT_MODE
+        return None
+
     def _can_use_quant_flashmla(self) -> bool:
         config = self.vllm_config
-        supported_heads = QuantFlashMLAConfig.SUPPORTED_Q_HEADS
-        if not self._is_k3_dspark_draft or not self.support_fp8_attention:
+        quant_mode = self._quant_flashmla_quant_mode()
+        if quant_mode is None:
             return False
-        if not self._supports_flashmla(supported_heads):
+        is_int8 = quant_mode == QuantFlashMLAConfig.INT8_QUANT_MODE
+        supported_heads = (
+            QuantFlashMLAConfig.INT8_SUPPORTED_Q_HEADS if is_int8 else QuantFlashMLAConfig.SUPPORTED_Q_HEADS
+        )
+        if is_int8:
+            # arch22 requires the PA_NZ cache layout and a 512-wide latent plane.
+            if not self.enable_kv_nz or not self._supports_flashmla_shape(supported_heads):
+                return False
+            if self.sliding_window is not None:
+                # arch22 exposes mask modes 0 and 3 only; it has no BAND
+                # mode for a windowed DSpark draft.
+                return False
+            transfer = config.kv_transfer_config
+            if transfer is None or not transfer.is_kv_consumer or transfer.is_kv_producer:
+                # The arch22 adapter only serves a decode-only D node. A
+                # prefill node must keep a floating cache and quantize during
+                # KV transfer, and a standalone server still has to prefill.
+                return False
+        elif not self._is_k3_dspark_draft or not self._supports_flashmla(supported_heads):
+            # The FP8 adapter is validated for the K3 DSpark draft only.
             return False
-        if not self.fa_quant_layer or self.dtype != torch.float8_e4m3fn or config.model_config.dtype != torch.bfloat16:
+        if not self.fa_quant_layer or config.model_config.dtype != torch.bfloat16:
             return False
         # DCP history consumes all group heads; the current chunk keeps the
         # local heads. Both adapters must accept their actual head counts.
         dcp_size = config.parallel_config.decode_context_parallel_size
+        if is_int8 and dcp_size != 1:
+            # The arch22 kernel cannot return softmax_lse, which the DCP
+            # combine needs, so INT8 decode stays single-rank.
+            return False
         return self.num_heads * dcp_size in supported_heads and get_quant_flashmla_ops() is not None
 
     def _enable_flashmla_strided_kv_writer(self) -> bool:
@@ -1524,6 +1684,10 @@ class AscendMLAImpl(MLAAttentionImpl):
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         """Defer MXFP8 projection NZ conversion to the enabled FP8 prolog."""
+        if getattr(self, "use_quant_flashmla_int8", False):
+            # The INT8 adapter runs the standard projections, so their weights
+            # must keep the ordinary NZ layout instead of PROLOG_V3's ND views.
+            return None
         if not self.support_fp8_attention or not (self.enable_mlapo or self.fa_quant_layer):
             return None
         if self.fused_qkv_a_proj is None or self.q_proj is None:
@@ -1612,7 +1776,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         elif not getattr(self, "use_dcp", False):
             self._prepare_prolog_v3_weights_after_loading()
         self._prepare_strided_kv_workspace()
-        if self.use_flashmla and (self.supports_prolog_v3_writer() or (self.use_quant_flashmla and self.use_mla_rope)):
+        if getattr(self, "use_quant_flashmla_int8", False):
+            self._prepare_flashmla_writer_buffers()
+        elif self.use_flashmla and (
+            self.supports_prolog_v3_writer() or (self.use_quant_flashmla and self.use_mla_rope)
+        ):
             self._prepare_flashmla_writer_buffers()
             if self.use_quant_flashmla and self._quant_flashmla_prolog_workspace is None:
                 self._prepare_quant_flashmla_prolog_workspace()
@@ -1645,6 +1813,21 @@ class AscendMLAImpl(MLAAttentionImpl):
 
     def _prepare_flashmla_writer_buffers(self) -> None:
         """Keep a bounded dense PROLOG workspace alive across graph replay."""
+        if getattr(self, "use_quant_flashmla_int8", False):
+            if getattr(self, "_quant_flashmla_int8_writer_buffers", None) is None:
+                if self.fak_descale_float.numel() != 1 or self.fak_descale_reciprocal.numel() != 1:
+                    raise ValueError("QuantFlashMLA INT8 requires a single per-tensor latent KV scale")
+                capacity = self.vllm_config.scheduler_config.max_num_batched_tokens
+                block_size = min(AscendMLABackend.get_supported_kernel_block_sizes())
+                shape = (cdiv(capacity, block_size), block_size, self.num_kv_heads)
+                # The RMSNorm/RoPE writer must target dense BF16 pages; the
+                # quantized payload is scattered into the PA_NZ planes after.
+                self._quant_flashmla_int8_writer_buffers = (
+                    torch.empty((*shape, self.kv_lora_rank), dtype=torch.bfloat16, device=self.W_UV.device),
+                    torch.empty((*shape, self.qk_rope_head_dim), dtype=torch.bfloat16, device=self.W_UV.device),
+                    torch.arange(capacity, dtype=torch.int64, device=self.W_UV.device),
+                )
+            return
         if self.use_quant_flashmla:
             if self.fak_descale_reciprocal.numel() != 1:
                 raise ValueError("QuantFlashMLA requires a single per-tensor latent KV scale")
@@ -1779,6 +1962,14 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _process_weights_for_fused(self, act_dtype: torch.dtype):
         if self.fa_quant_layer:
             self._load_fa_quant_scales()
+
+        if getattr(self, "use_quant_flashmla_int8", False):
+            # arch22 consumes the standard projections and the mixed-dtype
+            # planes; MLAPO's transformed weights would never be read. The
+            # standard BMM path still wants the same NZ weight layout as any
+            # other non-MLAPO layer.
+            self.W_UK_T = maybe_trans_nz(self.W_UK_T)
+            return
 
         assert self.q_proj is not None
         assert self.fused_qkv_a_proj is not None
@@ -1994,6 +2185,12 @@ class AscendMLAImpl(MLAAttentionImpl):
         prefill_metadata = attn_metadata.prefill
         if prefill_metadata is None or prefill_metadata.chunked_context is None:
             return prefix_output, prefix_lse
+        if getattr(self, "use_quant_flashmla_int8", False):
+            raise NotImplementedError(
+                "QuantFlashMLA INT8 does not read chunked-prefill history from the "
+                "mixed-dtype PA_NZ cache; run the A3 full-quant MLA cache on a "
+                "decode-only (PD disaggregation) node."
+            )
 
         current_attn_result = prefix_output, prefix_lse
         iters = len(prefill_metadata.chunked_context.seq_tot)
@@ -2267,7 +2464,18 @@ class AscendMLAImpl(MLAAttentionImpl):
             if return_current_kv:
                 return kv_cache[1], kv_cache[0], current_k_pe, current_k_nope
             return kv_cache[1], kv_cache[0]
-        if self.use_quant_flashmla and any(not cache.is_contiguous() for cache in kv_cache):
+        if getattr(self, "use_quant_flashmla_int8", False):
+            current_k_pe, current_k_nope = self._exec_quant_flashmla_int8_kv_writer(
+                kv_no_split, cos, sin, kv_cache, slots
+            )
+            if return_current_kv:
+                return current_k_pe, current_k_nope, current_k_pe, current_k_nope
+            return current_k_pe, current_k_nope
+        if (
+            self.use_quant_flashmla
+            and not getattr(self, "use_quant_flashmla_int8", False)
+            and any(not cache.is_contiguous() for cache in kv_cache)
+        ):
             current_k_pe, current_k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_quantized_current=return_current_kv
             )
@@ -2306,6 +2514,67 @@ class AscendMLAImpl(MLAAttentionImpl):
         if return_current_kv:
             return k_pe, k_nope, current_k_pe, current_k_nope
         return k_pe, k_nope
+
+    def _exec_quant_flashmla_int8_kv_writer(self, kv_no_split, cos, sin, kv_cache, slots):
+        """Stage BF16 KV, quantize the latent plane, then scatter into PA_NZ planes.
+
+        ``aclnnKvRmsNormRopeCache`` marks its cache references ``AutoContiguous``.
+        The arch22 planes are separate contiguous tensors, so writing them
+        through that operator would copy the whole KV cache on every step.
+        Normalize and rotate into dense pages instead, then scatter each plane
+        with the byte-level PA_NZ kernel. The two planes have different widths
+        (512B NoPE vs 128B RoPE), and the fused ``npu_scatter_pa_kv_cache``
+        PA_NZ branch assumes one payload section, so it cannot address both.
+        The RoPE plane is scattered through an int8 byte view so both planes
+        keep the same one-byte lane geometry.
+        """
+        buffers = getattr(self, "_quant_flashmla_int8_writer_buffers", None)
+        if buffers is None:
+            raise RuntimeError("QuantFlashMLA INT8 KV writer workspace was not prepared during weight loading")
+        nope, rope, indices = buffers
+        num_tokens = kv_no_split.shape[0]
+        if num_tokens > indices.numel():
+            raise RuntimeError("QuantFlashMLA INT8 KV input exceeds the profiled writer capacity")
+        if num_tokens == 0:
+            return rope.flatten(0, 1)[:0], nope.flatten(0, 1)[:0]
+        self._validate_mla_cache_layout(kv_cache)
+        assert self.kv_a_layernorm is not None
+        blocks = cdiv(num_tokens, nope.shape[1])
+        torch_npu.npu_kv_rmsnorm_rope_cache(
+            kv_no_split.view(num_tokens, self.num_kv_heads, 1, self.kv_lora_rank + self.qk_rope_head_dim),
+            self.kv_a_layernorm.weight,
+            cos,
+            sin,
+            indices[:num_tokens],
+            rope[:blocks],
+            nope[:blocks],
+            epsilon=self.kv_a_layernorm.variance_epsilon,
+            cache_mode="PA",
+            is_output_kv=False,
+        )
+        current_rope = rope.flatten(0, 1)[:num_tokens]
+        current_nope = nope.flatten(0, 1)[:num_tokens]
+        # arch22 multiplies the whole 576-wide QK dot by q_descale * k_descale,
+        # so both the INT8 NoPE plane and the BF16 RoPE plane must be stored on
+        # the same descale grid (see the ops-transformer int8 golden). The
+        # returned current KV stays in natural BF16 units for the caller.
+        latent_int8 = torch_npu.npu_quantize(
+            current_nope, self.fak_descale_float.reshape(1), None, torch.int8, axis=1, div_mode=True
+        )
+        # fak_descale_reciprocal is BF16 on A3 (it is only FP32 where FP8
+        # attention exists), which would round the RoPE grid. Divide by the
+        # FP32 checkpoint scale so both planes share the exact k_descale grid.
+        rope_on_grid = (current_rope.float() / self.fak_descale_float).to(torch.bfloat16)
+        from vllm_ascend.ops.triton.qfa_kv_scatter import scatter_kv_payload
+
+        block_size = nope.shape[1]
+        # Padding rows carry -1; the null block (0) is never handed to a
+        # request, matching the QFA scatter contract.
+        safe_slots = slots.to(torch.int64).clamp_min(0)
+        slot_index = (safe_slots // block_size, safe_slots % block_size)
+        scatter_kv_payload(latent_int8, kv_cache[0], slot_index)
+        scatter_kv_payload(rope_on_grid.view(torch.int8), kv_cache[1].view(torch.int8), slot_index)
+        return current_rope, current_nope
 
     @staticmethod
     def _get_context_prolog_quant_method(layer: torch.nn.Module | None):
@@ -2764,6 +3033,9 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _validate_mla_cache_layout(self, kv_cache: tuple[torch.Tensor, torch.Tensor]) -> None:
         """Validate component-major MLA views or slices of a token-interleaved MLA page."""
         nope_cache, rope_cache = kv_cache
+        if getattr(self, "use_quant_flashmla_int8", False):
+            self._validate_nz_mixed_cache(nope_cache, rope_cache)
+            return
         if nope_cache.dim() != 4 or rope_cache.dim() != 4:
             raise RuntimeError(
                 f"MLA KV caches must be 4-D, got nope={tuple(nope_cache.shape)} and rope={tuple(rope_cache.shape)}."
@@ -2795,6 +3067,39 @@ class AscendMLAImpl(MLAAttentionImpl):
             if cache.stride(1) != cache.shape[2] * cache.stride(2):
                 raise RuntimeError(f"Component-major MLA {name} cache must have a contiguous token axis.")
 
+    def _validate_nz_mixed_cache(self, nope_cache: torch.Tensor, rope_cache: torch.Tensor) -> None:
+        """Validate the contiguous mixed-dtype PA_NZ planes arch22 reads."""
+        if nope_cache.dim() != 5 or rope_cache.dim() != 5:
+            raise RuntimeError(
+                "QuantFlashMLA INT8 requires 5-D blocked PA_NZ planes, got "
+                f"nope={tuple(nope_cache.shape)} and rope={tuple(rope_cache.shape)}."
+            )
+        if nope_cache.dtype != torch.int8 or rope_cache.dtype != torch.bfloat16:
+            raise RuntimeError(
+                "QuantFlashMLA INT8 requires an int8 NoPE plane and a bfloat16 RoPE plane, got "
+                f"{nope_cache.dtype} and {rope_cache.dtype}."
+            )
+        if nope_cache.shape[0] != rope_cache.shape[0] or nope_cache.shape[3] != rope_cache.shape[3]:
+            raise RuntimeError("QuantFlashMLA INT8 cache planes must cover the same blocks and block size.")
+        if nope_cache.shape[1] != 1 or rope_cache.shape[1] != 1:
+            raise RuntimeError("QuantFlashMLA INT8 cache planes must keep the singleton head axis at dim 1.")
+        if nope_cache.shape[2] * 32 != self.kv_lora_rank or rope_cache.shape[2] * 16 != self.qk_rope_head_dim:
+            raise RuntimeError(
+                "QuantFlashMLA INT8 cache planes do not match the MLA geometry: "
+                f"nope={tuple(nope_cache.shape)}, rope={tuple(rope_cache.shape)}, "
+                f"kv_lora_rank={self.kv_lora_rank}, rope_dim={self.qk_rope_head_dim}."
+            )
+        if nope_cache.shape[4] != 32 or rope_cache.shape[4] != 16:
+            raise RuntimeError("QuantFlashMLA INT8 cache planes must keep the PA_NZ lane width.")
+        # arch22 derives every block address from the shape (blockId *
+        # block_size * head_dim) instead of consuming the view strides, so a
+        # page-strided plane would silently read the wrong cache blocks.
+        if not nope_cache.is_contiguous() or not rope_cache.is_contiguous():
+            raise RuntimeError(
+                "QuantFlashMLA INT8 requires contiguous PA_NZ planes; arch22 computes block "
+                "addresses from the plane shape and ignores view strides."
+            )
+
     def _is_token_fused_mla_cache(self, nope_cache: torch.Tensor, rope_cache: torch.Tensor) -> bool:
         fused_dim = self.kv_lora_rank + self.qk_rope_head_dim
         return (
@@ -2814,6 +3119,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         PROLOG_V3 marks the same references ``IgnoreContiguous`` and is the
         supported writer on A2/A3/A5.
         """
+        if getattr(self, "use_quant_flashmla_int8", False):
+            # PROLOG_V3 writes PA_BSND token-interleaved pages and cannot
+            # produce the mixed-dtype PA_NZ planes arch22 reads.
+            return False
         if not self.supports_prolog_v3_writer():
             return False
         if not isinstance(kv_cache, tuple) or len(kv_cache) != 2:
@@ -3241,6 +3550,14 @@ class AscendMLAImpl(MLAAttentionImpl):
         is_draft_context: bool = False,
         return_bf16_kv: bool = True,
     ):
+        if getattr(self, "use_quant_flashmla_int8", False):
+            # The arch22 adapter is decode-only. Prefill KV arrives from the P
+            # node through the connector; writing it here would truncate the
+            # BF16 RoPE plane into the INT8 cache and read it back as garbage.
+            raise NotImplementedError(
+                "QuantFlashMLA INT8 is a decode-only cache; prefill KV must be produced by the "
+                "prefill node and transferred instead of written by the arch22 decode backend."
+            )
         pcp_local_range = None
         if attn_metadata is not None and attn_metadata.pcp_partitioned:
             # Gather before any RoPE-specific writer. use_mla_rope=False used
@@ -3280,7 +3597,13 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         if not self.use_mla_rope:
             k_pe, k_nope = self._exec_kv_no_rope(kv_no_split, kv_cache, slots)
-        elif self.use_quant_flashmla and any(not cache.is_contiguous() for cache in kv_cache):
+        elif getattr(self, "use_quant_flashmla_int8", False):
+            k_pe, k_nope = self._exec_quant_flashmla_int8_kv_writer(kv_no_split, cos, sin, kv_cache, slots)
+        elif (
+            self.use_quant_flashmla
+            and not getattr(self, "use_quant_flashmla_int8", False)
+            and any(not cache.is_contiguous() for cache in kv_cache)
+        ):
             k_pe, k_nope = self._exec_quant_flashmla_kv_writer(
                 kv_no_split, cos, sin, kv_cache, slots, return_bf16_kv=return_bf16_kv
             )
@@ -3586,6 +3909,8 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _forward_external_flashmla(self, preprocessed, fused_cache, metadata):
         flash = metadata.external_flashmla
         assert flash is not None
+        if getattr(self, "use_quant_flashmla_int8", False):
+            return self._forward_quant_flashmla_int8(preprocessed, fused_cache, flash)
         if not isinstance(fused_cache, torch.Tensor) and not getattr(self, "use_a3_mla_sink", False):
             raise RuntimeError(
                 "External FlashMLA requires the original fused BBND cache; component-major tuples are invalid"
@@ -3626,6 +3951,47 @@ class AscendMLAImpl(MLAAttentionImpl):
             **quant_kwargs,
         )
         return self._v_up_proj(latent)
+
+    def _forward_quant_flashmla_int8(self, preprocessed, fused_cache, flash):
+        """Run the arch22 INT8 kernel over the mixed-dtype PA_NZ cache pair."""
+        if not isinstance(fused_cache, tuple) or len(fused_cache) != 2:
+            raise RuntimeError(
+                "QuantFlashMLA INT8 requires the (NoPE, RoPE) cache pair from the mixed-dtype page"
+            )
+        k_cache, k_rope = fused_cache
+        q_descale = preprocessed.dequant_scale_q_nope
+        if q_descale is None:
+            raise RuntimeError("QuantFlashMLA INT8 requires the per-token-head query descale")
+        inputs = flash.draft_window or flash
+        # The metadata builder pads Q rows and cu_seqlens_q[-1] to the same
+        # token count, which keeps arch22's qTSize (q.shape[0]) consistent
+        # under graph replay.
+        q_descale = q_descale.view(preprocessed.ql_nope.shape[0], self.num_heads)
+        # The kernel scales the fused 576-wide dot by q_descale * k_descale,
+        # so the BF16 query RoPE must be pre-divided by the query descale just
+        # like the cache RoPE plane is pre-divided by k_descale.
+        q_rope = (preprocessed.q_pe.float() / q_descale.unsqueeze(-1)).to(torch.bfloat16)
+        # The runtime views are already the operator's contiguous PA_NZ planes
+        # [B, 1, D//32, Bs, 32]; arch22 requires that exact head-axis order.
+        latent, _ = flash.adapter.attention(
+            preprocessed.ql_nope,
+            k_cache,
+            q_descale=q_descale,
+            k_descale=self.fak_descale_float.view(1),
+            block_table=inputs.block_table,
+            cache_seqlens=inputs.cache_lens,
+            cu_seqlens_q=inputs.cu,
+            seqused_q=inputs.used_q,
+            metadata=flash.schedule,
+            attn_mask=flash.attn_mask,
+            q_rope=q_rope,
+            k_rope=k_rope,
+        )
+        # arch22 writes TND (token-major) latent output; keep the fused
+        # batch-major V up-projection instead of transposing it first.
+        if self.head_padding > 0:
+            latent = latent[:, : self.num_heads].contiguous()
+        return self._v_up_proj_batch_major(latent)
 
     def mla_preprocess_only_decode(self, hidden_states, kv_cache, attn_metadata):
         from cann_ops_transformer import mla_prolog  # type: ignore[import-not-found,import-untyped]  # noqa: PLC0415
@@ -3834,7 +4200,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
         decode_q_pe = self.rope_single(decode_q_pe, cos, sin)
         dequant_scale_q_nope = None
-        if self.fa_quant_layer and self.support_fp8_attention:
+        if self.fa_quant_layer and getattr(self, "use_quant_flashmla_int8", False):
+            # arch22 takes an INT8 NoPE query and keeps the RoPE plane in BF16,
+            # so only the latent query is quantized here.
+            decode_ql_nope, dequant_scale_q_nope = torch_npu.npu_dynamic_quant(
+                decode_ql_nope.contiguous(), dst_type=torch.int8
+            )
+        elif self.fa_quant_layer and self.support_fp8_attention:
             if self.use_quant_flashmla:
                 joint_query, dequant_scale_q_nope = _quantize_flashmla_query(
                     decode_ql_nope, decode_q_pe, self.fak_descale_float
@@ -4118,7 +4490,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         # MLA implementation still expects separate NoPE/RoPE logical tensors.
         # Split it here as zero-copy views.
         fused_mla_cache = isinstance(kv_cache, torch.Tensor)
-        external_flash_cache = kv_cache if fused_mla_cache or getattr(self, "use_a3_mla_sink", False) else None
+        external_flash_cache = (
+            kv_cache
+            if fused_mla_cache
+            or getattr(self, "use_a3_mla_sink", False)
+            or getattr(self, "use_quant_flashmla_int8", False)
+            else None
+        )
         if isinstance(kv_cache, torch.Tensor):
             kv_cache = (
                 kv_cache[..., : self.kv_lora_rank],
@@ -4210,6 +4588,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         elif (
             (self.fa_quant_layer or self.enable_mlapo)
             and not fused_mla_cache
+            and not getattr(self, "use_quant_flashmla_int8", False)
             and (not decode_requires_current_kv or can_use_dcp_prolog)
             # The fused prolog writes only local KV, while sharded decode must gather it.
             and not self.is_pcp_decode_sharded

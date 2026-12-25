@@ -1728,7 +1728,7 @@ def _reshape_kv_cache_v2(
                 fused_dim = nope_dim + rope_dim
 
                 attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
-                if attn_impl.use_flashmla:
+                if attn_impl.use_flashmla and kv_cache_spec.rope_dtype is None:
                     # FlashMLA consumes one token-fused tensor with
                     # [nope | rope] in the trailing 576 lanes of every token.
                     fused_cache = make_page_strided_cache_view(
@@ -1738,6 +1738,18 @@ def _reshape_kv_cache_v2(
                         slot_bytes,
                     )
                     kv_caches[layer_name] = fused_cache
+                    continue
+
+                if getattr(kv_cache_spec, "mla_cache_layout", None) == "nz_mixed":
+                    # arch22 reads two contiguous PA_NZ planes (INT8 NoPE + BF16 RoPE) back to back across the layer.
+                    blocks, tokens = component_shape[0], component_shape[1]
+                    shapes = (
+                        (blocks, 1, nope_dim // 32, tokens, 32),
+                        (blocks, 1, rope_dim // 16, tokens, 16),
+                    )
+                    kv_caches[layer_name] = create_contiguous_cache_component_views(
+                        single_raw_mla_cache, shapes, (kv_cache_spec.dtype, kv_cache_spec.rope_dtype)
+                    )
                     continue
 
                 # FIA keeps each component internally contiguous and puts
@@ -1822,6 +1834,20 @@ def _reshape_kv_cache_v2(
                 v_cache = raw_v_tensor.view(v_dtype).view(v_shape)
                 kv_caches[layer_name] = (k_cache, v_cache)
             else:
+                if getattr(kv_cache_spec, "mla_cache_layout", None) == "nz_mixed":
+                    # arch22 reads two contiguous PA_NZ planes: an INT8 NoPE
+                    # plane followed by a BF16 RoPE plane across the layer.
+                    if not isinstance(raw_cache, torch.Tensor):
+                        raise ValueError(f"The nz_mixed MLA cache for {layer_name} must use one raw tensor.")
+                    blocks, tokens = k_shape[0], k_shape[1]
+                    shapes = (
+                        (blocks, 1, kv_cache_spec.kv_lora_rank // 32, tokens, 32),
+                        (blocks, 1, kv_cache_spec.qk_rope_head_dim // 16, tokens, 16),
+                    )
+                    kv_caches[layer_name] = create_contiguous_cache_component_views(
+                        raw_cache, shapes, (kv_cache_spec.dtype, kv_cache_spec.rope_dtype)
+                    )
+                    continue
                 if k_dtype != v_dtype:
                     raise ValueError("Combined hybrid K/V cache requires matching K/V dtypes.")
                 if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):

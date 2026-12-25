@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+"""arch22 INT8 full-quant MLA adapter: PA_NZ planes and the operator ABI."""
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+
+import vllm_ascend.ops  # noqa: F401  # Register ops before importing attention/device modules.
+from vllm_ascend.attention import mla_v1
+from vllm_ascend.attention.flashmla import QuantFlashMLAConfig, QuantFlashMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendMLAImpl
+
+
+def _int8_inputs(tokens: int = 2, heads: int = 8, pages: int = 2):
+    q = torch.zeros((tokens, heads, 512), dtype=torch.int8)
+    q_rope = torch.zeros((tokens, heads, 64), dtype=torch.bfloat16)
+    k_cache = torch.zeros((pages, 1, 16, 128, 32), dtype=torch.int8)
+    k_rope = torch.zeros((pages, 1, 4, 128, 16), dtype=torch.bfloat16)
+    return {
+        "q": q,
+        "k_cache": k_cache,
+        "q_descale": torch.ones((tokens, heads), dtype=torch.float32),
+        "k_descale": torch.ones(1, dtype=torch.float32),
+        "block_table": torch.zeros((tokens, 1), dtype=torch.int32),
+        "cache_seqlens": torch.ones(tokens, dtype=torch.int32),
+        "cu_seqlens_q": torch.arange(tokens + 1, dtype=torch.int32),
+        "seqused_q": torch.ones(tokens, dtype=torch.int32),
+        "metadata": torch.zeros((2, 64), dtype=torch.int32),
+        "q_rope": q_rope,
+        "k_rope": k_rope,
+    }
+
+
+def _adapter(mask_mode: int = 0, attention_op=None) -> QuantFlashMLAImpl:
+    config = QuantFlashMLAConfig(
+        8,
+        0.125,
+        mask_mode=mask_mode,
+        layout_kv=QuantFlashMLAConfig.INT8_KV_LAYOUT,
+        quant_mode=QuantFlashMLAConfig.INT8_QUANT_MODE,
+        return_softmax_lse=False,
+    )
+    return QuantFlashMLAImpl(config, attention_op or MagicMock(), MagicMock())
+
+
+@pytest.mark.parametrize(
+    "kwargs,message",
+    [
+        ({"layout_kv": "PA_BBND"}, "layout_kv=PA_NZ"),
+        ({"return_softmax_lse": True}, "softmax_lse"),
+        ({"mask_mode": 4}, "mask_mode"),
+    ],
+)
+def test_int8_config_rejects_unsupported_modes(kwargs, message):
+    config = {
+        "layout_kv": QuantFlashMLAConfig.INT8_KV_LAYOUT,
+        "quant_mode": QuantFlashMLAConfig.INT8_QUANT_MODE,
+        "return_softmax_lse": False,
+    }
+    config.update(kwargs)
+    with pytest.raises(ValueError, match=message):
+        QuantFlashMLAConfig(8, 0.125, **config)
+
+
+def test_int8_attention_passes_rope_planes_in_arch22_mode():
+    attention_op = MagicMock(
+        return_value=(torch.zeros((2, 8, 512), dtype=torch.bfloat16), torch.zeros(0, dtype=torch.float32))
+    )
+    adapter = _adapter(attention_op=attention_op)
+    inputs = _int8_inputs()
+
+    output, _ = adapter.attention(**inputs)
+
+    assert output is attention_op.return_value[0]
+    args, kwargs = attention_op.call_args
+    assert args[6] == QuantFlashMLAConfig.INT8_QUANT_MODE
+    assert kwargs["q_rope"] is inputs["q_rope"]
+    assert kwargs["k_rope"] is inputs["k_rope"]
+    assert kwargs["layout_kv"] == QuantFlashMLAConfig.INT8_KV_LAYOUT
+    assert kwargs["layout_q"] == "TND"
+    assert kwargs["layout_out"] == "TND"
+    assert kwargs["return_softmax_lse"] is False
+
+
+def test_int8_attention_rejects_a_4d_cache():
+    adapter = _adapter()
+    inputs = _int8_inputs()
+    inputs["k_cache"] = torch.zeros((2, 128, 1, 512), dtype=torch.int8)
+
+    with pytest.raises(ValueError, match="INT8 k_cache"):
+        adapter.attention(**inputs)
+
+
+def test_int8_attention_rejects_a_mask_in_non_causal_mode():
+    adapter = _adapter(mask_mode=0)
+    inputs = _int8_inputs()
+    inputs["attn_mask"] = torch.zeros((2048, 2048), dtype=torch.int8)
+
+    with pytest.raises(ValueError, match="mask_mode=0 requires attn_mask=None"):
+        adapter.attention(**inputs)
+
+
+def test_int8_attention_requires_the_causal_mask():
+    adapter = _adapter(mask_mode=QuantFlashMLAConfig.CAUSAL_MASK_MODE)
+
+    with pytest.raises(ValueError, match="mask_mode=3 requires"):
+        adapter.attention(**_int8_inputs())
+
+
+def test_int8_forward_scales_query_rope_onto_the_descale_grid():
+    attention_op = MagicMock(return_value=(torch.zeros((2, 8, 512), dtype=torch.bfloat16), None))
+    impl = SimpleNamespace(
+        num_heads=8,
+        fak_descale_float=torch.tensor([0.5]),
+        head_padding=0,
+        _v_up_proj_batch_major=MagicMock(return_value="projected"),
+    )
+    preprocessed = SimpleNamespace(
+        dequant_scale_q_nope=torch.full((2, 8), 0.25, dtype=torch.float32),
+        ql_nope=torch.zeros((2, 8, 512), dtype=torch.int8),
+        q_pe=torch.ones((2, 8, 64), dtype=torch.bfloat16),
+    )
+    flash = SimpleNamespace(
+        draft_window=None,
+        block_table=torch.zeros((2, 1), dtype=torch.int32),
+        cache_lens=torch.ones(2, dtype=torch.int32),
+        cu=torch.arange(3, dtype=torch.int32),
+        used_q=torch.ones(2, dtype=torch.int32),
+        schedule=torch.zeros((2, 64), dtype=torch.int32),
+        attn_mask=None,
+        adapter=_adapter(attention_op=attention_op),
+    )
+    fused_cache = (
+        torch.zeros((1, 1, 16, 128, 32), dtype=torch.int8),
+        torch.zeros((1, 1, 4, 128, 16), dtype=torch.bfloat16),
+    )
+
+    assert AscendMLAImpl._forward_quant_flashmla_int8(impl, preprocessed, fused_cache, flash) == "projected"
+
+    kwargs = attention_op.call_args.kwargs
+    assert kwargs["q_rope"].dtype == torch.bfloat16
+    # The kernel multiplies the fused dot by q_descale * k_descale, so the
+    # query RoPE is pre-divided by the per-token-head query descale.
+    assert torch.all(kwargs["q_rope"] == 4.0)
+    assert kwargs["q_descale"].shape == (2, 8)
+
+
+def _int8_writer_impl(capacity=257):
+    impl = SimpleNamespace(
+        use_quant_flashmla_int8=True,
+        _quant_flashmla_int8_writer_buffers=None,
+        fak_descale_float=torch.tensor([0.5]),
+        fak_descale_reciprocal=torch.tensor([2.0]),
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        num_kv_heads=1,
+        W_UV=torch.empty(1),
+        kv_a_layernorm=SimpleNamespace(weight=torch.ones(512), variance_epsilon=1e-5),
+        _validate_mla_cache_layout=MagicMock(),
+        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_batched_tokens=capacity)),
+    )
+    AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
+    return impl
+
+
+def test_int8_prefill_writer_fails_fast():
+    """Prefill would truncate the BF16 RoPE plane into the INT8 cache."""
+    impl = SimpleNamespace(use_quant_flashmla_int8=True)
+    cache = (torch.empty(1), torch.empty(1))
+
+    with pytest.raises(NotImplementedError, match="decode-only"):
+        AscendMLAImpl.exec_kv_prefill(impl, torch.empty(1), None, None, cache, torch.empty(1))
+
+
+def test_int8_writer_stages_dense_pages_then_scatters_pa_nz_planes(monkeypatch):
+    from vllm_ascend.ops.triton import qfa_kv_scatter
+
+    impl = _int8_writer_impl()
+    nope, rope, _ = impl._quant_flashmla_int8_writer_buffers
+    assert nope.dtype == rope.dtype == torch.bfloat16
+    assert nope.shape[1] == rope.shape[1] == 128
+    tokens = 3
+    nope_plane = torch.zeros(2, 1, 16, 128, 32, dtype=torch.int8)
+    rope_plane = torch.zeros(2, 1, 4, 128, 16, dtype=torch.bfloat16)
+    cache = (nope_plane, rope_plane)
+    slots = torch.tensor([5, 300, -1], dtype=torch.int64)
+    kv = torch.zeros(tokens, 1, 1, 576, dtype=torch.bfloat16)
+    calls = {}
+
+    def stage(*args, **kwargs):
+        calls["stage_cache_mode"] = kwargs["cache_mode"]
+        calls["stage_output"] = kwargs["is_output_kv"]
+        # kCacheRef is the RoPE plane and ckvCacheRef is the NoPE plane.
+        args[5].flatten(0, 1)[:tokens] = 2.0
+        args[6].flatten(0, 1)[:tokens] = 1.0
+
+    def quantize(value, scale, offset, dtype, axis, div_mode):
+        calls["quantize_dtype"] = dtype
+        calls["quantize_div"] = div_mode
+        return torch.full(value.shape, 3, dtype=torch.int8)
+
+    scatters = []
+
+    monkeypatch.setattr(mla_v1.torch_npu, "npu_kv_rmsnorm_rope_cache", stage)
+    monkeypatch.setattr(mla_v1.torch_npu, "npu_quantize", quantize)
+    monkeypatch.setattr(
+        qfa_kv_scatter,
+        "scatter_kv_payload",
+        lambda payload, cache, slot_index: scatters.append((payload, cache, slot_index)),
+    )
+
+    current_rope, current_nope = AscendMLAImpl._exec_quant_flashmla_int8_kv_writer(
+        impl, kv, None, None, cache, slots
+    )
+
+    # Dense BF16 staging keeps AutoContiguous away from the persistent planes.
+    assert calls["stage_cache_mode"] == "PA" and calls["stage_output"] is False
+    assert current_rope.dtype == current_nope.dtype == torch.bfloat16
+    # The caller keeps natural BF16 units; only the scattered copy is scaled.
+    assert current_rope.flatten()[:1].tolist() == [2.0]
+    assert calls["quantize_dtype"] == torch.int8 and calls["quantize_div"] is True
+    assert len(scatters) == 2
+    nope_call, rope_call = scatters
+    assert nope_call[1] is nope_plane
+    assert rope_call[1].shape == (2, 1, 4, 128, 32)
+    assert rope_call[1].dtype == torch.int8
+    assert nope_call[0].dtype == rope_call[0].dtype == torch.int8
+    # Slot 5 -> page 0 pos 5; slot 300 -> page 2 pos 44; padding -1 -> null block 0.
+    pages, positions = nope_call[2]
+    assert pages.tolist() == [0, 2, 0]
+    assert positions.tolist() == [5, 44, 0]
+    assert rope_call[2] is nope_call[2]
+    # fak_descale_float=0.5, so staged BF16 2.0 is scattered as 2.0/0.5=4.0
+    # (0x4080), i.e. the little-endian byte view starts with [0x80, 0x40].
+    assert rope_call[0].view(torch.bfloat16)[0, 0, 0].item() == 4.0
+    assert rope_call[0][0, 0, :2].view(torch.uint8).tolist() == [128, 64]

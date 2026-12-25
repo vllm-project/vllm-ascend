@@ -236,6 +236,45 @@ def test_quant_flashmla_selection_supports_k31_dspark_draft_c8(monkeypatch):
     assert not AscendMLAImpl._can_use_quant_flashmla(impl)
 
 
+def test_quant_flashmla_int8_selection_requires_a_decode_d_node(monkeypatch):
+    config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True, is_kv_producer=False),
+    )
+    impl = _selector_impl(
+        vllm_config=config,
+        num_heads=8,
+        num_kv_heads=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        fa_quant_layer=True,
+        dtype=torch.int8,
+        enable_kv_nz=True,
+        use_pcp=False,
+    )
+    monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
+    monkeypatch.setattr(mla_v1, "get_quant_flashmla_ops", lambda: (object(), object()))
+
+    assert AscendMLAImpl._can_use_quant_flashmla(impl)
+
+    # A standalone server and a prefill node both have to prefill, which the
+    # decode-only arch22 cache cannot serve.
+    config.kv_transfer_config = None
+    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=False, is_kv_producer=True)
+    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+
+    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
+    impl.enable_kv_nz = False
+    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    impl.enable_kv_nz = True
+    impl.sliding_window = 2048
+    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+
+
 @pytest.mark.parametrize("dcp_size", [1, 8])
 @pytest.mark.parametrize("pcp_size", [1, 8])
 @pytest.mark.parametrize(

@@ -372,8 +372,14 @@ def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "Quanti
     if cache_config is None or cache_config.cache_dtype not in ["fp8", "int8"]:
         return False
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
-    if not is_kv_consumer and not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
-        return False
+    if not is_kv_consumer:
+        profile = get_current_hardware_profile()
+        # A3 has no FP8 attention, but arch22 serves INT8 MLA; keep the layer marked to surface a missing PA_NZ setup.
+        has_quant_attention = profile.supports(HardwareCapability.FP8_ATTENTION) or (
+            cache_config.cache_dtype == "int8" and profile.supports(HardwareCapability.QUANT_FLASHMLA_INT8)
+        )
+        if not has_quant_attention:
+            return False
     if quant_config is not None and has_fa_recipe:
         if layer_name is not None:
             # Determine whether quantization is enabled at each layer.

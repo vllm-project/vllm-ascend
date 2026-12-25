@@ -4780,3 +4780,30 @@ def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_erro
             [128],
             {},
         )
+
+
+def test_nz_mixed_component_views_expose_contiguous_arch22_planes():
+    """arch22 derives block addresses from the shape, so both planes are contiguous."""
+    page_bytes = 128 * 640
+    raw = torch.zeros(2 * page_bytes, dtype=torch.int8)
+    shapes = ((2, 1, 16, 128, 32), (2, 1, 4, 128, 16))
+
+    nope, rope = attn_utils.create_contiguous_cache_component_views(
+        raw, shapes, (torch.int8, torch.bfloat16)
+    )
+
+    assert nope.shape == (2, 1, 16, 128, 32) and nope.dtype == torch.int8
+    assert rope.shape == (2, 1, 4, 128, 16) and rope.dtype == torch.bfloat16
+    assert nope.is_contiguous() and rope.is_contiguous()
+    assert nope.data_ptr() == raw.data_ptr()
+    assert rope.data_ptr() == nope.data_ptr() + nope.numel()
+    assert nope[1].data_ptr() - nope[0].data_ptr() == 128 * 512
+    assert rope[1].data_ptr() - rope[0].data_ptr() == 128 * 128
+
+    # PA_NZ addresses a token as [fragment, token_in_block, lane].
+    nope[0, 0, 5, 7, 9] = 3
+    assert raw[5 * 128 * 32 + 7 * 32 + 9].item() == 3
+    rope[1, 0, 2, 3, 1] = 1.0
+    rope_offset = sum(idx * stride for idx, stride in zip((1, 0, 2, 3, 1), rope.stride()))
+    byte_offset = nope.numel() + rope_offset * rope.element_size()
+    assert raw[byte_offset : byte_offset + 2].view(torch.uint8).tolist() == [128, 63]
