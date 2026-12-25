@@ -14,7 +14,6 @@ from vllm.v1.attention.backends.recoverssm_metadata import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionBackend,
     AscendGDNAttentionMetadataBuilder,
@@ -256,7 +255,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             and result_meta.num_spec_decodes == 0
             and result_meta.non_spec_token_indx is None
             and result_meta.checkpoint is None
-            and get_ascend_config().enable_mega_gdn_prefill
+            and hasattr(torch.ops.vllm, "ascend_mega_gdn_prefill_with_output")
         ):
             requests = result_meta.num_prefills
             slots = result_meta.prefill_state_indices
@@ -272,9 +271,14 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         return result_meta
 
     def _prepare_mega_prefill_graph_metadata(self, meta, common, num_actual_reqs) -> None:
-        shapes = get_ascend_config().mega_gdn_prefill_graph_shapes
         tokens, requests = meta.num_prefill_tokens, meta.num_prefills
-        if not shapes or requests <= 0:
+        compilation = self.vllm_config.compilation_config
+        token_capacity = getattr(common, "num_input_tokens", 0) or tokens
+        if (
+            not compilation.cudagraph_mode.has_piecewise_cudagraphs()
+            or token_capacity not in (compilation.cudagraph_capture_sizes or ())
+            or not 0 < requests <= tokens <= token_capacity
+        ):
             return
         if (
             meta.num_decodes
@@ -300,26 +304,22 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             or initial.numel() != requests
         ):
             return
-        # Only the configured (token capacity, request capacity) pairs can
-        # allocate persistent graph storage. Use the smallest matching request
-        # capacity for each token bucket.
+        # Reuse the runner's token bucket. Round requests up to limit the
+        # number of fixed-address metadata buffers without padding to max_num_seqs.
+        request_capacity = min(
+            1 << (requests - 1).bit_length(),
+            token_capacity,
+            self.vllm_config.scheduler_config.max_num_seqs,
+        )
         device = self.spec_state_indices_tensor.device
-        max_slot = max(slots)
-        for token_capacity, request_capacity in sorted(shapes):
-            if token_capacity < tokens or not requests <= request_capacity <= token_capacity:
-                continue
-            if token_capacity in meta.mega_prefill_graph:
-                continue
-            key = (token_capacity, request_capacity)
-            if key not in self._mega_prefill_graph_buffers:
-                self._mega_prefill_graph_buffers[key] = MegaPrefillGraphMetadata(
-                    torch.empty(request_capacity, dtype=torch.int32, device=device),
-                    torch.empty(request_capacity + 1, dtype=torch.int32, device=device),
-                    torch.empty(request_capacity, dtype=torch.bool, device=device),
-                )
-            meta.mega_prefill_graph[token_capacity] = MegaPrefillGraphBatch(
-                self._mega_prefill_graph_buffers[key], max_slot
+        key = (token_capacity, request_capacity)
+        if key not in self._mega_prefill_graph_buffers:
+            self._mega_prefill_graph_buffers[key] = MegaPrefillGraphMetadata(
+                torch.empty(request_capacity, dtype=torch.int32, device=device),
+                torch.empty(request_capacity + 1, dtype=torch.int32, device=device),
+                torch.empty(request_capacity, dtype=torch.bool, device=device),
             )
+        meta.mega_prefill_graph[token_capacity] = MegaPrefillGraphBatch(self._mega_prefill_graph_buffers[key], max(slots))
 
 
     @staticmethod

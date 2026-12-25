@@ -585,7 +585,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             and not self.gqa_interleaved_layout
             and not hasattr(self, "in_proj_qkv")
             and getattr(self.out_proj, "pcp_group", None) is None
-            and get_ascend_config().enable_mega_gdn_prefill
+            and hasattr(torch.ops.vllm, "ascend_mega_gdn_prefill_with_output")
         ):
             target = torch.empty_like(hidden_states) if output is None else output[: hidden_states.shape[0]]
             torch.ops.vllm.ascend_mega_gdn_prefill_with_output(hidden_states, target, self.prefix)

@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
+from vllm.config import CUDAGraphMode
 
 from vllm_ascend.attention.gdn_recoverssm_metadata import (
     AscendGDNRecoverSSMMetadataBuilder as Builder,
@@ -49,16 +50,15 @@ def test_prefill_all_null_slots_leave_the_cache_untouched():
     "variant",
     ["exact", "padding", "token_padding", "request_padding", "mixed", "null_page", "duplicate_page", "uncaptured"],
 )
-def test_prefill_graph_metadata_requires_supported_pure_batch(monkeypatch, variant):
-    from vllm_ascend.attention import gdn_recoverssm_metadata as metadata_module
-
-    monkeypatch.setattr(
-        metadata_module, "get_ascend_config", lambda: NS(mega_gdn_prefill_graph_shapes=((8, 2), (8, 4)))
-    )
+def test_prefill_graph_metadata_requires_supported_pure_batch(variant):
     slots = [7, 3]
     builder = NS(
         spec_state_indices_tensor=torch.empty(2, dtype=torch.int32),
         _mega_prefill_graph_buffers={},
+        vllm_config=NS(
+            compilation_config=NS(cudagraph_mode=CUDAGraphMode.PIECEWISE, cudagraph_capture_sizes=[8]),
+            scheduler_config=NS(max_num_seqs=4),
+        ),
     )
     meta = NS(
         num_prefills=2,
@@ -70,7 +70,7 @@ def test_prefill_graph_metadata_requires_supported_pure_batch(monkeypatch, varia
         prefill_has_initial_state=torch.zeros(2, dtype=torch.bool),
         mega_prefill_graph={},
     )
-    batch = NS(num_actual_tokens=8, num_reqs=3 if variant == "padding" else 2)
+    batch = NS(num_actual_tokens=8, num_input_tokens=8, num_reqs=3 if variant == "padding" else 2)
     if variant == "token_padding":
         meta.num_prefill_tokens = batch.num_actual_tokens = 7
     elif variant == "request_padding":
@@ -82,7 +82,7 @@ def test_prefill_graph_metadata_requires_supported_pure_batch(monkeypatch, varia
     elif variant == "duplicate_page":
         slots[1] = slots[0]
     elif variant == "uncaptured":
-        meta.num_prefill_tokens = batch.num_actual_tokens = 9
+        meta.num_prefill_tokens = batch.num_actual_tokens = batch.num_input_tokens = 9
     meta.mega_prefill_pages = prepare_mega_prefill_pages(
         torch.tensor(slots), torch.tensor([0, 3, meta.num_prefill_tokens] if len(slots) == 2 else [0, 8])
     )
@@ -99,7 +99,7 @@ def test_prefill_graph_metadata_requires_supported_pure_batch(monkeypatch, varia
         assert meta.mega_prefill_graph[8].max_slot == 9
         assert meta.mega_prefill_graph[8].buffers is first.buffers
     elif variant in {"token_padding", "request_padding"}:
-        assert meta.mega_prefill_graph[8].buffers.slots.numel() == 2
+        assert meta.mega_prefill_graph[8].buffers.slots.numel() == meta.num_prefills
     else:
         assert not meta.mega_prefill_graph
         assert not builder._mega_prefill_graph_buffers
