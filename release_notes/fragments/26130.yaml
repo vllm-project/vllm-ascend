@@ -1,8 +1,0 @@
-pr: 26130
-entries:
-  - category: performance
-    text: >-
-      On Ascend A5, DeepSeek V4 Flash with DSpark K15 can now prepare
-      common Triton block batching decisions at startup when the V2 runner
-      cannot run dummy prefill and decode. This can increase startup time
-      and reduce first-request compilation on supported backends.
