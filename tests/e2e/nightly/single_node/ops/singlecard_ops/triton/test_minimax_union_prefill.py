@@ -10,7 +10,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3SparseMetadataBuilder, _can_use_union_attention
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
@@ -161,7 +161,7 @@ def test_union_graph_reads_refreshed_builder_counts(dtype):
         speculative_config=None,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, tensor_parallel_size=1),
     )
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=dtype)
+    spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=dtype)
     builder = AscendMiniMaxM3SparseMetadataBuilder(spec, ["attn"], config, torch.device("npu"))
     common = AscendCommonAttentionMetadata(
         query_start_loc=prefix,

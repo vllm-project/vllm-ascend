@@ -23,7 +23,7 @@ from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionImpl,
     AscendFlashAttentionMetadataBuilder,
 )
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.models.minimax_m3 import msa_m3
 from vllm_ascend.utils import vllm_version_is
 
@@ -31,7 +31,7 @@ from vllm_ascend.utils import vllm_version_is
 def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1):
     layers = {f"draft.{i}": SimpleNamespace(impl=impl) for i, impl in enumerate(impls)}
     first = impls[0]
-    kv_spec = FullAttentionSpec(
+    kv_spec = AttentionSpec(
         block_size=128, num_kv_heads=first.num_kv_heads, head_size=first.head_size, dtype=torch.bfloat16
     )
     with monkeypatch.context() as patches:
@@ -47,7 +47,7 @@ def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1)
 
 @pytest.mark.parametrize("head_size,padding", [(128, None), (256, None), (192, None), (192, 64), (192, 1048576)])
 def test_flash_attn_physical_cache_budget(head_size, padding):
-    original = FullAttentionSpec(
+    original = AttentionSpec(
         block_size=128, num_kv_heads=8, head_size=head_size, dtype=torch.bfloat16, page_size_padded=padding
     )
     physical = AscendFlashAttentionBackend.customize_spec(original)

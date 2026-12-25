@@ -6,10 +6,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
 )
@@ -25,7 +24,7 @@ def upstream_reservation(manager, **kwargs):
 
 def make_coordinator():
     specs = [
-        FullAttentionSpec(block_size=b, num_kv_heads=1, head_size=8, dtype=torch.bfloat16) for b in (251904, 50688)
+        AttentionSpec(block_size=b, num_kv_heads=1, head_size=8, dtype=torch.bfloat16) for b in (251904, 50688)
     ] + [
         LegacyMambaSpec(block_size=1536, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         for _ in range(3)
@@ -116,7 +115,7 @@ def test_external_extension_of_partial_local_hit_counts_state_once():
 
 
 def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
-    specs = [FullAttentionSpec(block_size=1536, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)] + [
+    specs = [AttentionSpec(block_size=1536, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)] + [
         LegacyMambaSpec(block_size=1536, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         for _ in range(3)
     ]

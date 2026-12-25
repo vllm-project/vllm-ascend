@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 from vllm_ascend.models.qwen4_exp import gbsa
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
@@ -39,7 +39,7 @@ def _make_qsa_kernel_page_cache(
     block_stride: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build interleaved [K, V] kernel-page views via production AscendQSABackend helpers."""
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=manager_block_size,
         num_kv_heads=num_kv_heads,
         head_size=head_size,

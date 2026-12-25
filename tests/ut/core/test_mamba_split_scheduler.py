@@ -10,7 +10,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.v1.core.sched import scheduler as scheduler_module
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
@@ -19,7 +19,6 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_vllm_config,
 )
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
 )
@@ -82,7 +81,7 @@ def _make_scheduler(
 
     groups = [
         KVCacheGroupSpec(
-            ["attention"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+            ["attention"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
         )
     ]
     if has_mamba:

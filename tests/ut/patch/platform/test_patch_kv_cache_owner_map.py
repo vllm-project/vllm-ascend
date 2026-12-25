@@ -10,7 +10,7 @@ from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.engine import core as engine_core
 
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
 from vllm_ascend.patch.platform.patch_kv_cache_owner_map import attach_group_owner_stages, collect_group_owner_stages
 from vllm_ascend.utils import vllm_version_is
@@ -65,7 +65,7 @@ class TestPatchKVCacheOwnerMap(unittest.TestCase):
 
     def test_owner_map_survives_real_config_copy(self):
         def make_config(layer_names):
-            spec = FullAttentionSpec(
+            spec = AttentionSpec(
                 block_size=16,
                 num_kv_heads=1,
                 head_size=1,
