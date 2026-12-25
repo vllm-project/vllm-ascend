@@ -284,8 +284,11 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
         vllm_config, kv_cache_config
     )
     original_init = vllm_model_runner.init_kv_cache
+    original_get_connector = getattr(vllm_model_runner, "get_kv_connector", None)
+    bound_kv_caches: dict[str, Any] | None = None
 
     def _init_and_bind(forward_context, cfg, dev, kernel_block_sizes, vcfg, *args, allocate=None, **kwargs):
+        nonlocal bound_kv_caches
         if needs_aligned_transfer and allocate is None:
             allocate = lambda size: allocate_transfer_buffer(size, KV_CACHE_BUFFER_ALIGNMENT, device)
         kv_caches_dict = original_init(
@@ -299,15 +302,27 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
             **kwargs,
         )
         # Split 4D pages into backend component views once here so layers,
-        # kv_block_zeroer, and get_kv_connector all see the same tuples,
-        # regardless of any custom ModelState override.
-        return bind_ascend_kv_caches(kv_caches_dict, forward_context, cfg, vllm_config=vcfg)
+        # kv_block_zeroer, and get_kv_connector all see the same tuples, while
+        # returning the original tensor mapping to upstream initialize_kv_cache
+        # so its ``cache.device == self.device`` filter never hits tuples.
+        bound_kv_caches = bind_ascend_kv_caches(kv_caches_dict, forward_context, cfg, vllm_config=vcfg)
+        return kv_caches_dict
+
+    def _get_connector(vcfg, cfg, caches, *args, **kwargs):
+        assert original_get_connector is not None
+        return original_get_connector(
+            vcfg, cfg, bound_kv_caches if bound_kv_caches is not None else caches, *args, **kwargs
+        )
 
     vllm_model_runner.init_kv_cache = _init_and_bind
+    if original_get_connector is not None:
+        vllm_model_runner.get_kv_connector = _get_connector
     try:
         yield
     finally:
         vllm_model_runner.init_kv_cache = original_init
+        if original_get_connector is not None:
+            vllm_model_runner.get_kv_connector = original_get_connector
 
 
 def sync_contiguous_plane_copy_views(runner: Any) -> None:
