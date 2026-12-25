@@ -308,11 +308,12 @@ def test_deferred_capture_batches_all_layers_into_single_all_gather(
                 if gather is not None:
                     routed_experts_capture.finalize_deferred_routing_gather(capturer, gather)
                 if rows == 0:
-                    assert gather is None
-                    assert torch.all(capturer.device_buffer == -1)
+                    # The rank joins the all_gather but has no local rows to restore.
+                    assert gather is not None and gather.local_rows == 0
+                    torch.testing.assert_close(capturer.device_buffer, buf)
                 torch.testing.assert_close(capturer.device_buffer[:rows], wanted_rows)
                 torch.testing.assert_close(capturer.snapshot_routing_data(rows).to(torch.int32), wanted_rows)
-            expected_calls = tp_size if tp_size > 1 and rows > 0 else 0
+            expected_calls = tp_size if tp_size > 1 else 0
             assert collective.call_count == expected_calls
 
 
