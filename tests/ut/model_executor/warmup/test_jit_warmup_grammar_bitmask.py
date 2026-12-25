@@ -47,6 +47,8 @@ def test_grammar_warmup_covers_runtime(monkeypatch, max_reqs, stride, widths):
     monkeypatch.setattr(op, "get_ub_size_bytes", lambda: 192 * 1024)
     monkeypatch.setattr(op, "get_vectorcore_num", lambda: 40)
     wrapper = op._GRAMMAR_BITMASK_KERNEL
+    # The CPU Triton stub returns a plain function, which would bind to the instance.
+    definition = type(wrapper).kernel
 
     def static_args(args):
         # Only total_tasks varies between the warmup row and the runtime batch.
@@ -55,7 +57,7 @@ def test_grammar_warmup_covers_runtime(monkeypatch, max_reqs, stride, widths):
     compiled = []
 
     class RecordingKernel:
-        arg_names = tuple(signature(getattr(wrapper.kernel, "fn", wrapper.kernel)).parameters)
+        arg_names = tuple(signature(getattr(definition, "fn", definition)).parameters)
 
         def warmup(self, grid, **kwargs):
             compiled.append(static_args(kwargs))
