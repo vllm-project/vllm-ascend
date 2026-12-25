@@ -44,6 +44,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
+from vllm_ascend.attention.cache_writer import CacheWriterOwnership, select_backend_cache_inputs
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
@@ -293,6 +294,10 @@ class AscendMetadata:
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False
+    # Optional exactly-one-writer split for mixed batches. When set, the
+    # canonical backend cache writer only writes ``backend_token_indices`` and
+    # leaves ``fused_token_indices`` to the fused operator that owns them.
+    cache_writer_ownership: CacheWriterOwnership | None = None
 
 
 class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
@@ -1342,14 +1347,25 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
-            DeviceOperator.reshape_and_cache(
-                key=key_to_cache,
-                value=value_to_cache,
-                key_cache=self.key_cache,
-                value_cache=self.value_cache,
-                slot_mapping=slots_to_cache,
-                use_bnsd=self.use_bnsd_kv_cache,
-            )
+            ownership = attn_metadata.cache_writer_ownership
+            if ownership is not None:
+                if ownership.num_tokens != attn_metadata.num_actual_tokens:
+                    raise ValueError(
+                        f"cache writer ownership covers {ownership.num_tokens} tokens, "
+                        f"but the batch has {attn_metadata.num_actual_tokens} actual tokens."
+                    )
+                key_to_cache, value_to_cache, slots_to_cache = select_backend_cache_inputs(
+                    ownership, key_to_cache, value_to_cache, slots_to_cache
+                )
+            if ownership is None or ownership.num_backend_tokens > 0:
+                DeviceOperator.reshape_and_cache(
+                    key=key_to_cache,
+                    value=value_to_cache,
+                    key_cache=self.key_cache,
+                    value_cache=self.value_cache,
+                    slot_mapping=slots_to_cache,
+                    use_bnsd=self.use_bnsd_kv_cache,
+                )
             notify_kv_cache_written()
         return query, key, value, output
 
