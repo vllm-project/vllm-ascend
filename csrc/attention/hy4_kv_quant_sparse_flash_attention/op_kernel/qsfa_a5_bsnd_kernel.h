@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-CANN-Open-Software-License-Agreement-2.0
 #pragma once
+#include "hy4_kv_quant_sparse_flash_attention_tiling_data.h"
 #include "qsfa_a5_bsnd_kv_predecode.h"
 #include "qsfa_a5_bsnd_kv_cache_policy.h"
 #include "qsfa_a5_bsnd_service_cube_prefill.h"
@@ -12,11 +13,37 @@ __aicore__ inline int RawLock(int bank, int half) {
     return 8 + bank + (half != 0 ? 6 : 0);
 }
 
+// Four consecutive physical rows can be read in one strided DMA. Check all
+// lanes: the tail can be partial, and arbitrary holes/duplicates must keep order.
+__aicore__ inline void GatherRawChunk(GlobalTensor<uint32_t> gm, int tile, int sub, int half) {
+    constexpr int rows = 32, pitch = RawPitch / sizeof(uint32_t), stride = RawCacheBytes / sizeof(uint32_t);
+    auto ids = Local<uint32_t>(Ub::Id, 17 * KTile)[tile * KTile + sub * 64 + half * rows];
+    auto raw = Local<uint32_t>(Ub::Raw + ((tile & 1) * 64 + half * rows) * RawPitch, rows * pitch);
+    DataCopyExtParams single{1, RecordBytes, 0, 0, 0}, four{4, RecordBytes, RawCacheBytes - RecordBytes, 0, 0};
+    DataCopyPadExtParams<uint32_t> pad{false, 0, 0, 0};
+    const int lock = RawLock(tile & 1, half);
+    Acquire<PIPE_MTE2>(lock);
+    for (int r = 0; r < rows; r += 4) {
+        const uint32_t a = ids.GetValue(r);
+        if (a != ~0U && ids.GetValue(r + 1) == a + 1 && ids.GetValue(r + 2) == a + 2 && ids.GetValue(r + 3) == a + 3) {
+            DataCopyPad(raw[r * pitch], gm[static_cast<uint64_t>(a) * stride], four, pad);
+        } else {
+            for (int i = r; i < r + 4; ++i) {
+                const uint32_t id = ids.GetValue(i);
+                if (id != ~0U)
+                    DataCopyPad(raw[i * pitch], gm[static_cast<uint64_t>(id) * stride], single, pad);
+            }
+        }
+    }
+    Release<PIPE_MTE2>(lock);
+}
+
 template <int Width, typename Unit>
 __aicore__ inline void GatherChunk(GlobalTensor<Unit> gm, int tile, int sub, int half, uint32_t stride) {
     constexpr int rows = 32;
     constexpr int pitch = RawPitch / sizeof(Unit);
-    auto ids = Local<uint32_t>(Ub::Id, Width)[tile * KTile + sub * 64 + half * rows];
+    constexpr int slots = (Width + KTile - 1) / KTile * KTile;
+    auto ids = Local<uint32_t>(Ub::Id, slots)[tile * KTile + sub * 64 + half * rows];
     auto raw = Local<Unit>(Ub::Raw + ((tile & 1) * 64 + half * rows) * RawPitch, rows * pitch);
     DataCopyExtParams single{1, RecordBytes, 0, 0, 0}, pair{2, RecordBytes, 0, 0, 0};
     // The 16 trailing UB bytes are alignment slack. Decode only consumes bytes [0, 656).
@@ -38,9 +65,14 @@ __aicore__ inline void GatherChunk(GlobalTensor<Unit> gm, int tile, int sub, int
     }
     Release<PIPE_MTE2>(lock);
 }
-template <int Width, typename Unit>
+template <int Width, bool Dfly, bool RawPaged, typename Unit>
 __aicore__ inline void Gather(GlobalTensor<Unit> gm, int tile, int sub, uint32_t stride, GM_ADDR local) {
-    if (Width > TopK && tile == 0) {
+    if constexpr (RawPaged) {
+        GatherRawChunk(gm, tile, sub, 0);
+        GatherRawChunk(gm, tile, sub, 1);
+        return;
+    }
+    if (Dfly && tile == 0) {
         gm = Global<Unit>(local);
         stride = RecordBytes;
     }
@@ -163,13 +195,19 @@ __aicore__ inline void Credits(bool start) {
     }
 }
 
-template <bool Decode, bool Dfly = false, int HeadTile = Heads>
+template <bool Decode, bool Dfly = false, int HeadTile = Heads,
+          int Width = Dfly ? TopK + KTile : TopK, int Groups = 1, bool Paged = false, bool RawPaged = false>
 __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_ADDR out, GM_ADDR scratch, int batch,
                            int sq, int sk, float scale, GM_ADDR sinks, GM_ADDR local = nullptr,
-                           uint32_t stride = RecordBytes, int queryHeads = Heads) {
-    // DFly's extra tile extends the IDs into the dense bias area. Move only its bias to unused UB.
-    constexpr int Width = Dfly ? TopK + KTile : TopK;
-    constexpr int Bias = Dfly ? Ub::End : Ub::Bias;
+                           uint32_t stride = RecordBytes, int queryHeads = Heads, GM_ADDR table = nullptr,
+                           int pages = 0, int columns = 0, uint32_t pageSize = PageUnit, uint32_t pageMultiplier = 0) {
+    // Extended IDs overlap the original bias region; keep the upstream layout for ordinary rows.
+    constexpr int Bias = Dfly || Paged ? Ub::End : Ub::Bias;
+    constexpr int Slots = (Width + KTile - 1) / KTile * KTile;
+    constexpr int TableUb = RawPaged ? Ub::Raw : Ub::End + 17 * KTile * sizeof(float);
+    constexpr bool trim = Decode && Width > 512;
+    static_assert(!Paged || RawPaged || TableUb + 64 * sizeof(uint32_t) <= 256 * 1024);
+    static_assert(!RawPaged || TableUb + MaxTablePages * sizeof(uint32_t) <= Ub::Pack);
     static_assert(Ub::Id + Width * sizeof(uint32_t) <= Ub::Raw && Bias + Width * sizeof(float) <= 256 * 1024);
     int core = GetBlockIdx();
     if ASCEND_IS_AIV {
@@ -183,39 +221,71 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
     if ASCEND_IS_AIV {
         if (cacheKV)
             Predecode(k, scratch, sk);
-        auto sink = Local<float>(Ub::Sink, HalfHeads);
-        auto sinkInput = Global<float>(sinks)[sub * liveHeads];
-        if constexpr (HeadTile == Heads) {
-            DataCopy(sink, sinkInput, HalfHeads);
-        } else {
-            DataCopyPad(sink, sinkInput, {1, static_cast<uint32_t>(liveHeads * sizeof(float)), 0, 0, 0},
-                        DataCopyPadExtParams<float>{false, 0, 0, 0});
+        if constexpr (Groups == 1) {
+            auto sink = Local<float>(Ub::Sink, HalfHeads);
+            auto sinkInput = Global<float>(sinks)[sub * liveHeads];
+            if constexpr (HeadTile == Heads) {
+                DataCopy(sink, sinkInput, HalfHeads);
+            } else {
+                DataCopyPad(sink, sinkInput, {1, static_cast<uint32_t>(liveHeads * sizeof(float)), 0, 0, 0},
+                            DataCopyPadExtParams<float>{false, 0, 0, 0});
+            }
+            Fence<HardEvent::MTE2_V>(0);
         }
-        Fence<HardEvent::MTE2_V>(0);
     }
     Credits(true);
-    for (int row = core; row < batch * sq; row += GetBlockNum()) {
-        const int b = Decode && !Dfly ? row : 0;
-        const int used = Decode && !Dfly ? Global<int32_t>(lens).GetValue(b) : sk;
+    for (int row = core; row < batch * sq * Groups; row += GetBlockNum()) {
+        const int request = row / Groups;
+        const int b = Decode && !Dfly ? request : 0;
+        const int used = Decode && !Dfly && !RawPaged ? Global<int32_t>(lens).GetValue(b) : sk;
         // HY4 supplies causal visibility in the explicit sparse indices (mode 0).
         const int visible = used < 0 ? 0 : (used > sk ? sk : used);
-        int tiles = visible > 0 ? Width / KTile : 0;
+        int tiles = visible > 0 ? Slots / KTile : 0;
         if (visible > 0) {
             if ASCEND_IS_AIV {
-                auto idx = Local<int32_t>(Ub::Id, Width);
-                DataCopy(idx, Global<int32_t>(ids)[static_cast<int64_t>(row) * Width], Width);
+                if constexpr (Groups > 1) {
+                    const int first = (row % Groups) * Heads + sub * liveHeads;
+                    DataCopy(Local<float>(Ub::Sink, HalfHeads), Global<float>(sinks)[first], HalfHeads);
+                }
+                auto idx = Local<int32_t>(Ub::Id, Slots);
+                auto src = Global<int32_t>(ids)[static_cast<int64_t>(request) * Width];
+                if constexpr (Paged) {
+                    DataCopyPad(idx, src, DataCopyExtParams{1, Width * 4, 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{});
+                    const int count = RawPaged ? columns : 33;
+                    const int tableRow = RawPaged ? request / sq : request;
+                    DataCopyPad(Local<int32_t>(TableUb, RawPaged ? MaxTablePages : 64),
+                                Global<int32_t>(table)[tableRow * count],
+                                DataCopyExtParams{1, static_cast<uint32_t>(count * 4), 0, 0, 0},
+                                DataCopyPadExtParams<int32_t>{});
+                } else {
+                    DataCopy(idx, src, Width);
+                }
                 Fence<HardEvent::MTE2_V>(0);
                 auto cnt = Local<int32_t>(Ub::Stats + 512, 8);
-                ResolveIds<Decode, Width>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Bias),
-                                   UbPtr<int32_t>(Ub::Stats + 512), visible, sq);
+                if constexpr (Paged) {
+                    if (pageSize != PageUnit) {
+                        ResolvePagedIds<trim, Width, true>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Bias),
+                            UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(TableUb), pages, pageSize, pageMultiplier);
+                    } else {
+                        ResolvePagedIds<trim, Width>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Bias),
+                            UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(TableUb), pages, PageUnit, 0);
+                    }
+                    if constexpr (RawPaged) {
+                        Fence<HardEvent::V_MTE2>(0);
+                    }
+                } else {
+                    ResolveIds<trim, Width>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Bias),
+                                           UbPtr<int32_t>(Ub::Stats + 512), visible, sq);
+                }
                 Fence<HardEvent::V_S>(0);
-                if constexpr (Decode) {
+                if constexpr (trim) {
                     tiles = cnt.GetValue(0);
                     Fence<HardEvent::V_MTE3>(0);
                     DataCopy(counts[static_cast<int64_t>(row) * 16 + sub * 8], cnt, 8);
                     Send<PIPE_MTE3>(CountReady);
                 }
-            } else if constexpr (Decode) {
+            } else if constexpr (trim) {
                 Receive<PIPE_S>(CountReady);
                 auto slot = counts[static_cast<int64_t>(row) * 16];
                 DataCacheCleanAndInvalid<int32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(slot);
@@ -264,37 +334,37 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 }
                 Consume(tiles - 1, tiles, sub, row, output, queryHeads, liveHeads);
             } else {
-                auto kv = Global<uint32_t>(k)[static_cast<int64_t>(b) * sk * (RecordBytes / sizeof(uint32_t))];
+                auto kv = Global<uint32_t>(k)[static_cast<int64_t>(Paged ? 0 : b) * sk * (RecordBytes / sizeof(uint32_t))];
                 GM_ADDR prefix = nullptr;
                 if constexpr (Dfly)
                     prefix = local + static_cast<int64_t>(row / sq) * sq * RecordBytes;
                 if (!Decode && sk >= 524288) kv.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
                 if constexpr (Decode && !Dfly) {
                     // Single-token decode waves have little cross-query KV reuse.
-                    if (sk >= TopK && batch > 2 * GetBlockNum()) {
+                    if (!Paged && sk >= TopK && batch > 2 * GetBlockNum()) {
                         kv.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
                     }
                 }
                 if (Decode && tiles <= 3) {
                     for (int t = 0; t < tiles; ++t) {
-                        Gather<Width>(kv, t, sub, stride, prefix);
+                        Gather<Width, Dfly, RawPaged>(kv, t, sub, stride, prefix);
                         PackToL1<Bias>(t, sub);
                         MakeProb<Bias, HeadTile>(t, sub, scale, liveHeads);
                         Consume(t, tiles, sub, row, output, queryHeads, liveHeads);
                     }
                 } else {
-                    Gather<Width>(kv, 0, sub, stride, prefix);
+                    Gather<Width, Dfly, RawPaged>(kv, 0, sub, stride, prefix);
                     if (tiles > 1)
-                        Gather<Width>(kv, 1, sub, stride, prefix);
+                        Gather<Width, Dfly, RawPaged>(kv, 1, sub, stride, prefix);
                     PackToL1<Bias>(0, sub);
                     if (tiles > 2) {
-                        Gather<Width>(kv, 2, sub, stride, prefix);
+                        Gather<Width, Dfly, RawPaged>(kv, 2, sub, stride, prefix);
                     }
                     for (int t = 0; t < tiles; ++t) {
                         if (t + 1 < tiles) {
                             PackToL1<Bias>(t + 1, sub);
                             if (t + 3 < tiles) {
-                                Gather<Width>(kv, t + 3, sub, stride, prefix);
+                                Gather<Width, Dfly, RawPaged>(kv, t + 3, sub, stride, prefix);
                             }
                         }
                         MakeProb<Bias, HeadTile>(t, sub, scale, liveHeads);

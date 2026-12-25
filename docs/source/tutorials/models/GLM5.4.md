@@ -31,7 +31,7 @@ Choose the checkpoint for your hardware. The 950DT example uses MXFP8 weights. T
 | Weight Version | Hardware Requirements | Download Links |
 | --- | --- | --- |
 | `GLM-5.4` (MXFP8) | 4 nodes with 8 Ascend 950DT NPUs each | [Hugging Face](https://huggingface.co/zai-org/GLM-5.4/tree/main) or [ModelScope](https://www.modelscope.cn/models/ZhipuAI/GLM-5.4) |
-| `GLM-5.4` (INT8) | 4 A3 series nodes (16 NPUs per node) or 8 A2 series nodes (8 NPUs per node) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8c8) |
+| `GLM-5.4` (INT8) | 4 A3 series nodes (16 NPUs per node) or 8 A2 series nodes (8 NPUs per node) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8) |
 
 Place the checkpoint under `/root/.cache/` on every node. Section 4 mounts this directory at the same path inside the container.
 
