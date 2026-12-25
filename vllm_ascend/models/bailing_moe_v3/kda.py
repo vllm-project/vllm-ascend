@@ -104,6 +104,26 @@ class AscendBailingMoeV3KimiDeltaAttention(AscendKDARuntime, BailingMoeV3KimiDel
                 lower_bound=lower_bound,
             )
 
+        if (
+            -5.0 <= lower_bound <= 0.0
+            and q.shape[0] == 1
+            and q.shape[-2:] == (8, 128)
+            and q.shape[1] > 0
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and isinstance(cu_seqlens, (tuple, list))
+            and len(cu_seqlens) == 2
+            and cu_seqlens[0] == 0
+            and cu_seqlens[1] == q.shape[1]
+            and initial_state is not None
+            and initial_state.dtype == torch.float32
+            and beta.dtype == torch.float32
+        ):
+            from vllm_ascend.models.bailing_moe_v3.flash_kda_prefill import run_flash_kda_prefill
+
+            result = run_flash_kda_prefill(q, k, v, raw_gate, beta, initial_state, a_log, dt_bias, lower_bound)
+            if result is not None:
+                return result
+
         # On A3 the native bounded-gate chunk kernel can change earlier rows
         # when a later gate changes. Use the causal Triton path for Ling prefill.
         from vllm_ascend.ops.triton.kda.kda import chunk_kda_with_fused_gate

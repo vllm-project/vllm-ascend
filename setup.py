@@ -20,8 +20,10 @@
 import importlib.util
 import logging
 import os
+import platform
 import subprocess
 import sys
+from pathlib import Path
 from sysconfig import get_paths
 
 from setuptools import Command, Extension, find_packages, setup
@@ -41,6 +43,9 @@ def load_module_from_path(module_name, path):
 
 
 ROOT_DIR = os.path.dirname(__file__)
+DEFAULT_ASCEND_HOME_PATH = "/usr/local/Ascend/ascend-toolkit/latest"
+FLASH_KDA_PACKAGE = "vllm_ascend.third_party.flash_kda_npu"
+FLASH_KDA_SOURCE_DIR = "third_party/flash_kda_npu"
 logger = logging.getLogger(__name__)
 
 
@@ -178,6 +183,12 @@ class custom_develop(develop):
 
 
 class custom_build_info(build_py):
+    def find_package_modules(self, package, package_dir):
+        modules = super().find_package_modules(package, package_dir)
+        if package == FLASH_KDA_PACKAGE:
+            modules = [module for module in modules if module[1] != "setup"]
+        return modules
+
     def run(self):
         gen_build_info()
         super().run()
@@ -259,7 +270,7 @@ class cmake_build_ext(build_ext):
             cmake_args,
             "ASCEND_HOME_PATH",
             envs.ASCEND_HOME_PATH,
-            "/usr/local/Ascend/ascend-toolkit/latest",
+            DEFAULT_ASCEND_HOME_PATH,
         )
 
         # find PYTHON_EXECUTABLE
@@ -347,8 +358,11 @@ class cmake_build_ext(build_ext):
 
         # Build all the extensions
         for ext in self.extensions:
-            self.configure(ext)
-            targets.append(target_name(ext.name))
+            if isinstance(ext, CMakeExtension):
+                self.configure(ext)
+                targets.append(target_name(ext.name))
+            else:
+                self.build_extension(ext)
 
         num_jobs = self.compute_num_jobs()
 
@@ -411,6 +425,28 @@ class custom_install(install):
         install.run(self)
 
 
+def flash_kda_extension() -> Extension | None:
+    """Build the bundled Ling provider when the A3 toolkit supplies RTC."""
+    cann_home = Path(envs.ASCEND_HOME_PATH or DEFAULT_ASCEND_HOME_PATH)
+    for toolkit in (cann_home / f"{platform.machine()}-linux", cann_home):
+        include_dir = toolkit / "include"
+        library_dir = toolkit / "lib64"
+        if (include_dir / "acl/acl_rt_compile.h").is_file() and (library_dir / "libacl_rtc.so").is_file():
+            from pybind11 import get_include
+
+            return Extension(
+                name=f"{FLASH_KDA_PACKAGE}.flash_kda_npu_C",
+                sources=[f"{FLASH_KDA_SOURCE_DIR}/csrc/flash_kda.cpp"],
+                include_dirs=[str(include_dir), get_include()],
+                library_dirs=[str(library_dir)],
+                libraries=["ascendcl", "acl_rtc"],
+                extra_compile_args=["-std=c++17"],
+                language="c++",
+            )
+    logger.warning("Skipping FlashKDA because CANN RTC headers or libacl_rtc.so are missing under %s", cann_home)
+    return None
+
+
 ROOT_DIR = os.path.dirname(__file__)
 try:
     VERSION = get_version(write_to="vllm_ascend/_version.py")
@@ -420,8 +456,24 @@ except LookupError:
     VERSION = "0.0.0"
 
 ext_modules = []
+packages = find_packages(exclude=("docs", "examples", "tests*", "csrc"))
+package_dir = {}
+package_data = {"vllm_ascend.observability.ms_metrics": ["config/*.yaml"]}
 if envs.COMPILE_CUSTOM_KERNELS:
-    ext_modules = [CMakeExtension(name="vllm_ascend.vllm_ascend_C")]
+    ext_modules.append(CMakeExtension(name="vllm_ascend.vllm_ascend_C"))
+    device_type = hardware.device_type_from_soc_version(envs.SOC_VERSION)
+    if device_type == hardware.AscendDeviceType.A3:
+        flash_kda = flash_kda_extension()
+        if flash_kda is not None:
+            ext_modules.append(flash_kda)
+            packages.append(FLASH_KDA_PACKAGE)
+            package_dir[FLASH_KDA_PACKAGE] = FLASH_KDA_SOURCE_DIR
+            package_data[FLASH_KDA_PACKAGE] = [
+                "LICENSE",
+                "csrc/ascendc/*.cpp",
+                "csrc/ascendc950/*.cpp",
+                "csrc/ascendc950/*.h",
+            ]
 
 
 def get_path(*filepath) -> str:
@@ -494,10 +546,9 @@ setup(
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: Scientific/Engineering :: Information Analysis",
     ],
-    packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
-    package_data={
-        "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
-    },
+    packages=packages,
+    package_dir=package_dir,
+    package_data=package_data,
     python_requires=">=3.10",
     install_requires=get_requirements(),
     ext_modules=ext_modules,

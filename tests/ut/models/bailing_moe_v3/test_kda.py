@@ -204,6 +204,34 @@ def test_a3_bounded_prefill_uses_triton_with_live_states(layer, triton_chunk, ho
     torch.testing.assert_close(plan.scatter.call_args.args[2], live_slots)
 
 
+@pytest.mark.parametrize("provider_available", [True, False])
+def test_a3_prefill_selects_flash_kda_automatically(layer, triton_chunk, provider_available):
+    q, k, v, gate = torch.zeros(4, 1, 5, 8, 128, dtype=torch.bfloat16).unbind(0)
+    beta = torch.ones(1, 5, 8)
+    state = torch.zeros(1, 8, 128, 128)
+    a_log, bias = torch.zeros(8), torch.zeros(8, 128)
+    flash_forward = Mock()
+
+    with (
+        patch("vllm_ascend.models.bailing_moe_v3.kda.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch(
+            "vllm_ascend.models.bailing_moe_v3.flash_kda_prefill._load_provider",
+            return_value=flash_forward if provider_available else None,
+        ),
+    ):
+        result = layer._run_chunk_kda(q, k, v, gate, beta, state, (0, 5), (0, 0), a_log, bias, lower_bound=-5.0)
+
+    if provider_available:
+        flash_forward.assert_called_once()
+        assert flash_forward.call_args.kwargs["beta_is_preprocessed"]
+        assert result is flash_forward.return_value
+        triton_chunk.assert_not_called()
+    else:
+        flash_forward.assert_not_called()
+        triton_chunk.assert_called_once()
+        assert result is triton_chunk.return_value
+
+
 @pytest.mark.parametrize(
     "device,lower_bound",
     [(AscendDeviceType.A2, -5.0), (AscendDeviceType.A5, -5.0), (AscendDeviceType.A3, None)],
