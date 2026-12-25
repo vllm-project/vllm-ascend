@@ -9,6 +9,7 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     HiddenStateCacheSpec,
     MLAAttentionSpec,
 )
@@ -125,7 +126,7 @@ def test_rules_keep_ple_raw_and_hidden_resident():
     hidden = HiddenStateCacheSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
     assert not LayerwiseCachePlanner.can_reuse_spec(hidden, rules)
     with pytest.raises(TypeError):
-        rules[FullAttentionSpec] = False
+        rules[AttentionSpec] = False
 
 
 @pytest.mark.parametrize("buffers", [2, 4, 8])
