@@ -195,10 +195,15 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # Build the constants eagerly so their host-to-device copies happen
         # during module setup instead of inside a graph capture window
         # (aclrtMemcpy is rejected in GLOBAL capture). The helpers below keep
-        # the lazy device-change fallback.
-        device = torch.device("npu", torch.npu.current_device())
-        self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
-        self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
+        # the lazy device-change fallback. Construction also runs on
+        # CPU-only/mock configs, where no NPU device exists yet.
+        if torch.npu.is_available():
+            device = torch.device("npu", torch.npu.current_device())
+            self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+            self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
+        else:
+            self._p_scale = None
+            self._ones_v_scale = None
 
     def _validate_supported_config(self) -> None:
         """Reject unsupported combinations up front (review findings).

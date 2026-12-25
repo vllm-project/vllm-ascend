@@ -27,8 +27,8 @@ def _profile(supported: bool):
 
 
 def _impl_with(vllm_config):
-    # object.__new__ bypasses the full backend __init__ (NPU-bound); the
-    # guards only read vllm_config, mirroring the mxfp ut pattern.
+    # Build the impl without running the backend __init__; the guards only
+    # read vllm_config, mirroring the mxfp ut pattern.
     impl = object.__new__(AscendQFA3Int8Impl)
     impl.vllm_config = vllm_config
     return impl
@@ -77,6 +77,25 @@ def test_rejects_unsupported_device():
         pytest.raises(NotImplementedError, match="A2/A3 hardware"),
     ):
         _impl_with(_config())._validate_supported_config()
+
+
+def test_constructor_keeps_constants_lazy_without_npu():
+    config = _config()
+    impl = object.__new__(AscendQFA3Int8Impl)
+
+    def _base_init(self, *args, **kwargs):
+        self.vllm_config = config
+
+    with (
+        patch.object(AscendAttentionBackendImpl, "__init__", _base_init),
+        patch(PROFILE_PATCH, return_value=_profile(True)),
+        patch("torch.npu.is_available", return_value=False),
+        patch("torch.npu.current_device", side_effect=AssertionError("no NPU device expected")),
+    ):
+        AscendQFA3Int8Impl.__init__(impl)
+
+    assert impl._p_scale is None
+    assert impl._ones_v_scale is None
 
 
 def test_static_kernel_plain_graph_capture_isolates_qfa_step_cache():
