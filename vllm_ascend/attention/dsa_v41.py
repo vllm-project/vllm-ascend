@@ -2224,8 +2224,6 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
 
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
         """Bind a single cache view or a tuple of component views."""
-        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4 and not isinstance(self.spec, CircularBufferSpec):
-            kv_cache = self.get_attn_backend().get_kv_cache_view(self.spec, kv_cache)
         if isinstance(kv_cache, tuple) and len(kv_cache) == 1:
             kv_cache = kv_cache[0]
         self.kv_cache = kv_cache

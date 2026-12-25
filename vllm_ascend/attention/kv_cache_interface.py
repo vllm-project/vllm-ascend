@@ -62,7 +62,10 @@ class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
         spec = cls(
             block_size=tokens, num_kv_heads=heads, head_size=head_size, head_size_v=width - head_size, dtype=page.dtype
         )
-        parts = spec.split(page.view(torch.uint8))
+        return spec.kernel_page_views(page, hnd)
+
+    def kernel_page_views(self, page, hnd):
+        parts = self.split(page.view(torch.uint8))
         return tuple((part if hnd else part.transpose(1, 2)).view(page.dtype) for part in parts.values())
 
 
@@ -336,16 +339,15 @@ def uses_contiguous_cache_components(backend, spec: KVCacheSpec) -> bool:
 
 
 class KVCacheViewMixin:
-    """Interpret Core pages at binding time without changing the manager tensors."""
+    """Interpret bound Core pages without changing the manager tensors."""
 
-    def bind_kv_cache(self: Any, page, spec=None):
-        if isinstance(page, torch.Tensor) and page.ndim == 4:
-            if spec is None:
-                page = (page.transpose(1, 2),)
-            else:
-                layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
-                page = self.get_attn_backend().get_kv_cache_view(spec, page, layout=layout)
-        self.kv_cache = page
+    @classmethod
+    def bind_kv_cache(cls, layer, page, spec):
+        layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
+        if isinstance(spec, AscendGQASpec):
+            layer.kv_cache = spec.kernel_page_views(page, layout == KVCacheLayout.LBHNC)
+        elif isinstance(spec, (AscendCacheComponents, AscendSlidingWindowMLASpec, FullAttentionSpec)):
+            layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout))
 
     @classmethod
     def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
@@ -359,7 +361,7 @@ class KVCacheViewMixin:
             blocks = config.num_blocks
         # The logical block can span several indexer CP ranks.
         if isinstance(spec, AscendSFAIndexerCacheSpec):
-            size = min(size, spec.num_states)
+            size = page.shape[2] if config is None else min(size, spec.num_states)
         planes = False
         if transfer:
             dense = getattr(cls, "get_dense_kv_cache_layout", None)

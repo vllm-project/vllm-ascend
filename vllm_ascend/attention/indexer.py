@@ -14,6 +14,7 @@ from torch import nn
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.platform_utils import is_pin_memory_available
@@ -255,8 +256,7 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         self.backend_cls = type(backend)
         self._backend = ref(backend)
         self.cache_enabled = True
-        self.vllm_config = get_current_vllm_config()
-        self.vllm_config.compilation_config.static_forward_context[self.prefix] = self
+        get_current_vllm_config().compilation_config.static_forward_context[self.prefix] = self
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         if not self.cache_enabled:
@@ -266,10 +266,8 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         assert backend is not None
         return replace(config, spec=backend._build_cache_spec(config.spec, vllm_config))
 
-    def bind_kv_cache(self, page):
-        config = self.get_kv_cache_config(self.vllm_config)
-        assert config is not None
-        self.backend_cls.bind_kv_cache(self, page, config.spec)
+    # Preserve the 4D page until ModelState receives the final indexer spec.
+    bind_kv_cache = AttentionLayerBase.bind_kv_cache
 
     def get_attn_backend(self):
         return self.backend_cls

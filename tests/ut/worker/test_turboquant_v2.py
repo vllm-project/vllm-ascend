@@ -322,3 +322,10 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
     components = _runtime_views(raw, spec, 3)
     assert components[0].shape == (3, 32, 1, 128)
     assert components[1].shape == (3, 32, 1, 1)
+
+    # Core can split one compressed manager page into two padded kernel slots.
+    pages = torch.zeros(6, 2, 16, 128 + scale_dtype.itemsize, dtype=spec.dtype)[:, 1:]
+    key, scale = AscendDSAC4Backend.get_kv_cache_view(spec, pages)
+    assert key.shape == (6, 16, 1, 128) and scale.shape == (6, 16, 1, 1)
+    assert scale.data_ptr() == pages.data_ptr() + 16 * 128
+    assert scale.stride(0) * scale.element_size() == pages.stride(0)

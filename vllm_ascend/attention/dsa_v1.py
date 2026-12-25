@@ -21,7 +21,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, compute_layer_kv_cache_shape_bytes
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -332,9 +332,9 @@ class AscendDSABackend(KVCacheViewMixin, AttentionBackend):
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """Return physical [B, N, H, C] data and optional scale shapes and dtypes."""
-        del layout, kernel_block_size
-        # V4's compressed-token count is defined by the storage spec.
-        prefix = (num_blocks, spec.num_states, spec.num_kv_heads)
+        del layout
+        blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
+        prefix = (blocks, states, heads)
         shapes: KVCacheRuntimeShapes = ((*prefix, spec.head_size),)
         dtypes: tuple[torch.dtype, ...] = (spec.dtype,)
         if getattr(spec, "scale_dim", 0):

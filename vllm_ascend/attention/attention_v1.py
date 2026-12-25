@@ -953,9 +953,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 )
                 self._cache_page = kv_cache
         elif len(kv_cache) >= 2:
-            if self.key_cache is None or getattr(self, "_cache_page", None) is not None:
-                self._cache_page = None
-                self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
+            self._cache_page = None
+            self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
         else:
             return False
         return True

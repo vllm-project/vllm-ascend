@@ -209,13 +209,6 @@ class AscendMLAAttention(MLAAttention):
     binds_materialized_kv_cache: ClassVar[bool] = True
 
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
-        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
-            target = self.kv_sharing_target_layer_name
-            owner = self.impl.vllm_config.compilation_config.static_forward_context[target] if target else self
-            spec = owner.get_kv_cache_spec(owner.impl.vllm_config)
-            if isinstance(spec, AscendMLAAttentionSpec):
-                spec = replace(spec, block_size=kv_cache.shape[2], dtype=kv_cache.dtype, page_size_padded=None)
-                kv_cache = owner.get_attn_backend().get_kv_cache_view(spec, kv_cache)
         # TODO(#23913): Move tuple unpacking to the dedicated FlashMLA backend.
         # FlashMLA consumes the fused tensor directly. Packed SFA keeps its one-element tuple.
         if isinstance(kv_cache, tuple) and len(kv_cache) == 1 and getattr(self.impl, "use_flashmla", False):

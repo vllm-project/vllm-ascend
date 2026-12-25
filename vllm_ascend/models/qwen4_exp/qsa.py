@@ -1849,6 +1849,21 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
     uses_qsa_page_major_kv_view = True
 
     @staticmethod
+    def bind_kv_cache(layer, page, spec):
+        if getattr(layer, "hisparse_cache", None) is not None:
+            return
+        scales = (layer.k_scale_cache.kv_cache, layer.v_scale_cache.kv_cache) if isinstance(spec, QSAMXSpec) else ()
+        layer.bind_kv_cache(qsa_cache_views(page, spec.num_kv_heads, spec.head_size, scales))
+
+        compressed = layer.indexer.compressed_key_cache
+        if hasattr(compressed, "scale_cache"):
+            keys, scale = compressed.kv_cache, compressed.scale_cache.kv_cache
+            if keys.shape[-1] == INDEXER_MXFP4_KEY_BYTES:
+                compressed.kv_cache = keys, scale.view(torch.float8_e8m0fnu).unflatten(-1, (-1, 2))
+            else:
+                compressed.kv_cache = keys.view(torch.float8_e4m3fn), scale.view(torch.float32)
+
+    @staticmethod
     def get_name() -> str:
         return "QWEN4_EXP_QSA_ASCEND"
 
@@ -2108,15 +2123,7 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
 
 class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
     def bind_kv_cache(self, page):
-        keys = page.transpose(1, 2)
-        if not hasattr(self, "scale_cache"):
-            self.kv_cache = keys
-            return
-        scales = self.scale_cache.kv_cache
-        if keys.shape[-1] == INDEXER_MXFP4_KEY_BYTES:
-            self.kv_cache = keys, scales.view(torch.float8_e8m0fnu).unflatten(-1, (-1, 2))
-        else:
-            self.kv_cache = keys.view(torch.float8_e4m3fn), scales.view(torch.float32)
+        self.kv_cache = page.transpose(1, 2)
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
@@ -2768,11 +2775,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
-        fmt = layer_kv_format(self)
-        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4 and getattr(self, "hisparse_cache", None) is None:
-            scales = (self.k_scale_cache.kv_cache, self.v_scale_cache.kv_cache) if fmt.is_mx else ()
-            kv_cache = qsa_cache_views(kv_cache, self.num_kv_heads, self.head_dim, scales)
-        if fmt.is_mx:
+        if layer_kv_format(self).is_mx and not (isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4):
             QSAMXFPVScale.bind(self, kv_cache)
         else:
             self.kv_cache = kv_cache
