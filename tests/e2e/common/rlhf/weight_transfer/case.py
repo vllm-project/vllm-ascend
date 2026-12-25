@@ -561,6 +561,32 @@ MINIMAX_M3_CASE = WeightUpdateModelCase(
 )
 
 
+MINIMAX_M3_W8A8_MXFP_CASE = replace(
+    MINIMAX_M3_CASE,
+    id="minimax-m3-quant-mxfp8",
+    weight_source_factory=_mxfp8_weight_source,
+    extra_server_args=(*MINIMAX_M3_CASE.extra_server_args, "--quantization", "ascend", "--host", "127.0.0.1"),
+    # Use the expanded checkpoint names. Sparse QKV also includes both index projections.
+    quantized_modules=(
+        "language_model.model.layers.*.self_attn.q_proj",
+        "language_model.model.layers.*.self_attn.k_proj",
+        "language_model.model.layers.*.self_attn.v_proj",
+        "language_model.model.layers.*.self_attn.index_q_proj",
+        "language_model.model.layers.*.self_attn.index_k_proj",
+        "language_model.model.layers.*.self_attn.o_proj",
+        "language_model.model.layers.*.mlp.gate_proj",
+        "language_model.model.layers.*.mlp.up_proj",
+        "language_model.model.layers.*.mlp.down_proj",
+        "language_model.model.layers.*.block_sparse_moe.shared_experts.gate_proj",
+        "language_model.model.layers.*.block_sparse_moe.shared_experts.up_proj",
+        "language_model.model.layers.*.block_sparse_moe.shared_experts.down_proj",
+        "language_model.model.layers.*.block_sparse_moe.experts.*.w1",
+        "language_model.model.layers.*.block_sparse_moe.experts.*.w2",
+        "language_model.model.layers.*.block_sparse_moe.experts.*.w3",
+    ),
+)
+
+
 MINIMAX_M31_FLASH_CASE = replace(
     MINIMAX_M3_CASE,
     id="minimax-m3.1-flash-sparse-moe-layout",

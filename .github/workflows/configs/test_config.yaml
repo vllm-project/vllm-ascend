@@ -60,6 +60,7 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py
+    - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_minimax_ipc_mxfp8.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
     - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
@@ -142,8 +143,10 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
-  # Qwen MXFP weight export and inference require Ascend 950.
+  # MXFP weight export and inference require Ascend 950.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8\.py$:
+    default: a5-4
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_minimax_ipc_mxfp8\.py$:
     default: a5-4
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8\.py$:
     default: a5-4
