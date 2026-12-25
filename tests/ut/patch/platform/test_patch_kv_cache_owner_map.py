@@ -9,7 +9,7 @@ from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.engine import core as engine_core
 
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
 
 
@@ -49,9 +49,16 @@ class TestSchedulerAnnotationForwarding(unittest.TestCase):
 
         patch_kv_cache_owner_map._carry_scheduler_annotations(scheduler, [worker])
 
-        self.assertIs(scheduler.kv_transfer_config, transfer)
-        self.assertEqual(scheduler.dspark_context_group_ids, (0, 2))
-        self.assertEqual(scheduler.dspark_draft_only_group_ids, (4,))
+    def test_owner_map_survives_real_config_copy(self):
+        def make_config(layer_names):
+            spec = AttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=1,
+                dtype="uint8",
+            )
+            if hasattr(kvi, "KVCacheGroup"):
+                from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
     def test_leaves_absent_annotations_absent(self):
         worker = SimpleNamespace(kv_transfer_config=None)

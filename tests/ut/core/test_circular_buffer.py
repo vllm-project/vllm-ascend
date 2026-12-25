@@ -6,11 +6,10 @@ import torch
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -82,7 +81,7 @@ def test_uniform_properties_and_single_plane_size():
 
 
 def test_scratch_groups_do_not_reduce_prefix_hits_or_truncation():
-    full = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float32)
+    full = AttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float32)
     scratch = ring_spec()
     groups = [KVCacheGroupSpec(["kv"], full), KVCacheGroupSpec(["state"], scratch)]
     coordinator = AscendHybridKVCacheCoordinator.__new__(AscendHybridKVCacheCoordinator)

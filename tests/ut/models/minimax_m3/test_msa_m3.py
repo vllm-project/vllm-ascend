@@ -20,7 +20,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -287,7 +287,7 @@ def _make_sparse_builder(
     vllm_config.speculative_config = SimpleNamespace(
         num_speculative_tokens=7, max_num_new_slots_for_drafting=0, parallel_drafting=False
     )
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128,
         num_kv_heads=layer.num_kv_heads,
         head_size=128,
@@ -309,7 +309,7 @@ def _make_indexer_builder(
 ) -> AscendMiniMaxM3IndexerMetadataBuilder:
     vllm_config = _make_vllm_config()
     vllm_config.parallel_config.tensor_parallel_size = tp_size
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=128,
@@ -357,7 +357,7 @@ def test_indexer_cache_uses_sfa_indexer_spec(mock_get_vllm_config: MagicMock) ->
         prefix="layer0.attn.index_cache",
     )
     spec = index_cache.get_kv_cache_spec(vllm_config)
-    old_full_spec = FullAttentionSpec(
+    old_full_spec = AttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=128,
@@ -849,7 +849,7 @@ def test_speculative_gbsa_query_limit(monkeypatch, mock_union_ops, mock_gbsa_ops
     config.speculative_config = SimpleNamespace(num_speculative_tokens=drafts, max_num_new_slots_for_drafting=extra)
     layer = config.compilation_config.static_forward_context["layer0.attn"]
     layer.num_heads, layer.num_kv_heads, layer.main_kv_cache_format = 16, 1, cache_format
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, head_size_v=128, dtype=torch.float8_e4m3fn)
+    spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, head_size_v=128, dtype=torch.float8_e4m3fn)
     main = AscendMiniMaxM3SparseMetadataBuilder(spec, ["layer0.attn"], config, device)
     indexer = AscendMiniMaxM3IndexerMetadataBuilder(spec, ["layer0.attn.index_cache"], config, device)
     query = 1 + drafts + extra
@@ -4028,7 +4028,7 @@ def _run_builder_refresh(
 def test_sparse_builder_keeps_unverified_gbsa_paths_in_layers(dtype, block_size, query_len, mock_gbsa_ops):
     config = _make_vllm_config()
     config.model_config.dtype = dtype
-    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=2, head_size=128, dtype=dtype)
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=2, head_size=128, dtype=dtype)
     config.speculative_config = SimpleNamespace(
         num_speculative_tokens=3, max_num_new_slots_for_drafting=0, parallel_drafting=False
     )
@@ -4618,7 +4618,7 @@ def test_gbsa_schedule_lengths_follow_speculative_config(spec_tokens, mock_gbsa_
         if spec_tokens
         else None
     )
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=128, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
     builder = AscendMiniMaxM3SparseMetadataBuilder(spec, ["layer0.attn"], config, torch.device("cpu"))
     widths = range(1, spec_tokens + 2)
     assert list(builder.decode_gbsa_query_lengths) == list(widths)
