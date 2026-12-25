@@ -96,7 +96,6 @@ def test_can_resolve_gracefully_rejects_unsupported_runtime_inputs():
     assert planner.can_resolve(base_args, qsl, seq_lens, slots)
     assert planner.can_resolve(base_args, qsl, seq_lens, slots.to(torch.int64))
 
-    # Reject mismatched dtypes, 2-D metadata tensors, and incomplete optional swap tuples without throwing.
     assert not planner.can_resolve(base_args, qsl.to(torch.int64), seq_lens, slots)
     assert not planner.can_resolve(base_args, qsl, seq_lens.unsqueeze(0), slots)
     assert not planner.can_resolve(base_args, qsl, seq_lens.to(torch.int64), slots)
@@ -116,41 +115,68 @@ def test_can_resolve_gracefully_rejects_unsupported_runtime_inputs():
     assert not planner.can_resolve(base_args, qsl, seq_lens, None)
 
 
-def test_sync_after_fallback_reconstructs_cached_tokens_and_preserves_state_zero():
+def test_sync_after_fallback_reconstructs_cached_tokens_and_duplicate_pages():
     planner = object.__new__(ResolvePlan)
     planner.resolve_op = None
     planner.cached_tokens = torch.full((4, 16), -1, dtype=torch.int32)
-    planner.cached_tokens[0, 0] = 999  # Must be overwritten by live state 0, never by padded -1 rows.
-    planner.cached_tokens[2, 3] = 777  # Untouched state 2 must remain intact.
+    planner.has_fused_state = False
+    planner.cached_tokens[0, 0] = 999
+    planner.cached_tokens[0, 1] = 133  # Logical page 1 * 128 + 5 -> physical block 7, offset 5 (tag 901).
+    planner.cached_tokens[2, 3] = 777
 
-    # Include both leading and trailing -1 padded states around state 0 and state 1.
     states = torch.tensor([-1, 0, 1, -1], dtype=torch.int32)
     source = torch.tensor(
         [
-            [99, 99, 99, 99],  # padded slot 0 (-1): must be ignored
-            [10, 25, 0, 40],  # state 0: logical page 0->blk 10, page 1->blk 25, page 3->blk 40
-            [50, 12, 33, 0],  # state 1: logical page 0->blk 50, page 1->blk 12, page 2->blk 33
-            [10, 25, 0, 40],  # padded slot 3 (-1): must be ignored
+            [99, 99, 99, 99],
+            [7, 7, 25, 40],  # Duplicate physical block 7 at logical pages 0 and 1!
+            [50, 12, 33, 0],
+            [10, 25, 0, 40],
         ],
         dtype=torch.int32,
     )
     dgi = torch.full((4, 16), -1, dtype=torch.int32)
-    dgi[0, 0] = 25 * 128 + 17  # logical token 1 * 128 + 17 = 145
-    dgi[0, 5] = 40 * 128 + 127  # logical token 3 * 128 + 127 = 511
+    dgi[0, 0] = 25 * 128 + 17  # logical page 2 * 128 + 17 = 273
+    dgi[0, 1] = 7 * 128 + 5  # tag 901: existing valid cached token 133 (page 1 -> blk 7) must be preserved!
+    dgi[0, 2] = 7 * 128 + 5  # tag 901 with cur_tok == -1: resolves to first matching page 0 -> token 5!
+    dgi[0, 5] = 40 * 128 + 127  # logical page 3 * 128 + 127 = 511
     dgi[0, 7] = 99 * 128 + 3  # unmapped/recycled block -> -1
-    dgi[1, 2] = 33 * 128 + 5  # logical token 2 * 128 + 5 = 261
+    dgi[1, 2] = 33 * 128 + 5  # logical page 2 * 128 + 5 = 261
 
-    planner.sync_after_fallback(
-        {
-            "device_global_indices": dgi,
-            "request_state_indices": states,
-            "source_block_table": source,
-            "source_block_size": 128,
-        }
-    )
+    sync_args = {
+        "device_global_indices": dgi,
+        "request_state_indices": states,
+        "source_block_table": source,
+        "source_block_size": 128,
+    }
+    # Before any fused Decode step runs (`has_fused_state=False`), fallback sync is a zero-cost no-op.
+    planner.sync_after_fallback(sync_args)
+    assert int(planner.cached_tokens[0, 0]) == 999
 
-    assert int(planner.cached_tokens[0, 0]) == 145
+    planner.has_fused_state = True
+    planner.sync_after_fallback(sync_args)
+    assert int(planner.cached_tokens[0, 0]) == 273
+    assert int(planner.cached_tokens[0, 1]) == 133
+    assert int(planner.cached_tokens[0, 2]) == 5
     assert int(planner.cached_tokens[0, 5]) == 511
     assert int(planner.cached_tokens[0, 7]) == -1
     assert int(planner.cached_tokens[1, 2]) == 261
     assert int(planner.cached_tokens[2, 3]) == 777
+
+
+def test_bind_shared_dgi_shares_cached_tokens_across_kv_sharing_groups():
+    dgi = torch.full((4, 4096), -1, dtype=torch.int32)
+    owner = object.__new__(ResolvePlan)
+    owner.cached_tokens = torch.full((4, 4096), -1, dtype=torch.int32)
+    owner.has_fused_state = False
+
+    sharer = object.__new__(ResolvePlan)
+    sharer.cached_tokens = torch.full((4, 4096), -1, dtype=torch.int32)
+    sharer.has_fused_state = False
+
+    owner.bind_shared_dgi(dgi)
+    sharer.bind_shared_dgi(dgi)
+    assert sharer.cached_tokens.data_ptr() == owner.cached_tokens.data_ptr()
+    owner.has_fused_state = True
+    owner.cached_tokens[0, 10] = 42
+    assert sharer.has_fused_state is True
+    assert int(sharer.cached_tokens[0, 10]) == 42

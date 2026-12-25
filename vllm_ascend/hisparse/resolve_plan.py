@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Device-resident fused planning for Ascend 950 HiSparse decode."""
 
+import contextlib
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -12,7 +14,8 @@ _MAX_TOKEN = 1 << 20
 _INT32_MAX = (1 << 31) - 1
 _FALLBACK_WORDS_PER_BLOCK = 32768
 _SYNC_REQ_TILE = 256
-_SYNC_SLOT_TILE = 512
+_SYNC_SLOT_TILE = 128
+_SYNC_PAGE_TILE = 32
 _SHARED_EXCHANGE_BUFFERS: dict[torch.device, torch.Tensor] = {}
 
 
@@ -29,6 +32,7 @@ def _sync_cached_tokens_kernel(
     hot_size,
     REQ_TILE: tl.constexpr,
     SLOT_TILE: tl.constexpr,
+    PAGE_TILE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
 ):
     pid_req = tl.program_id(0)
@@ -65,10 +69,18 @@ def _sync_cached_tokens_kernel(
         if tl.sum((in_slot & ~already_ok).to(tl.int32), axis=0) > 0:
             reconstructed = tl.where(keep_hit, cur_tok, -1)
             need_search = has_tag & ~keep_hit
-            for p in range(0, src_cols):
-                blk = tl.load(req_src_base + p)
-                matched = need_search & (blk == want_blk) & (reconstructed < 0)
-                reconstructed = tl.where(matched, p * PAGE_SIZE + offset, reconstructed)
+            if tl.sum(need_search.to(tl.int32), axis=0) > 0:
+                p_base = 0
+                while (p_base < src_cols) & (tl.sum(need_search.to(tl.int32), axis=0) > 0):
+                    p_offs = p_base + tl.arange(0, PAGE_TILE)
+                    p_valid = p_offs < src_cols
+                    blks = tl.load(req_src_base + p_offs, mask=p_valid, other=-1)
+                    eq = need_search[:, None] & p_valid[None, :] & (want_blk[:, None] == blks[None, :])
+                    first_p = tl.min(tl.where(eq, p_offs[None, :], src_cols), axis=1)
+                    any_eq = first_p < src_cols
+                    reconstructed = tl.where(any_eq, first_p * PAGE_SIZE + offset, reconstructed)
+                    need_search = need_search & ~any_eq
+                    p_base += PAGE_TILE
             tl.store(cached_ptr + row_off, reconstructed, mask=in_slot)
 
 
@@ -162,23 +174,33 @@ def _sync_cached_tokens_cpu(
 ) -> None:
     """Deterministic single-writer CPU reference matching `_sync_cached_tokens_kernel`."""
     num_states = cached_tokens.size(0)
+    src_cols = source.size(1)
     req_states = states[:requests].tolist()
     last_req_for_state: dict[int, int] = {}
     for req, st in enumerate(req_states):
         if 0 <= st < num_states:
             last_req_for_state[st] = req
     for st, req in last_req_for_state.items():
+        src_row = source[req].tolist()
         page_to_logical: dict[int, int] = {}
-        for p, blk in enumerate(source[req].tolist()):
+        for p, blk in enumerate(src_row):
             if blk >= 1 and blk not in page_to_logical:
                 page_to_logical[blk] = p
         tags = dgi[st]
+        cur_row = cached_tokens[st].tolist()
         out = torch.full_like(tags, -1)
         for slot, tag in enumerate(tags.tolist()):
             if tag >= _PAGE_SIZE:
-                lp = page_to_logical.get(tag // _PAGE_SIZE)
+                want_blk, off = divmod(tag, _PAGE_SIZE)
+                cur_tok = cur_row[slot]
+                if cur_tok >= 0:
+                    cur_pg, cur_off = divmod(cur_tok, _PAGE_SIZE)
+                    if cur_pg < src_cols and cur_off == off and src_row[cur_pg] == want_blk:
+                        out[slot] = cur_tok
+                        continue
+                lp = page_to_logical.get(want_blk)
                 if lp is not None:
-                    out[slot] = lp * _PAGE_SIZE + (tag % _PAGE_SIZE)
+                    out[slot] = lp * _PAGE_SIZE + off
         cached_tokens[st].copy_(out)
 
 
@@ -187,9 +209,46 @@ class ResolvePlan:
 
     def __init__(self, requests: int, capacity: int, device: torch.device):
         self.cached_tokens = torch.full((requests, capacity), -1, dtype=torch.int32, device=device)
+        self._shared_box: list = [self.cached_tokens, False]
         self.vector_cores = int(torch.npu.get_device_properties(device).vector_core_num)
         self.peer_summaries = _get_shared_exchange(device, requests, self.vector_cores)
         self.resolve_op = getattr(torch.ops._C_ascend, "hisparse_resolve_plan", None)
+
+    def _ensure_shared_box(self) -> list:
+        box = self.__dict__.get("_shared_box")
+        if box is None:
+            box = [self.cached_tokens, True]
+            self._shared_box = box
+        return box
+
+    @property
+    def has_fused_state(self) -> bool:
+        return bool(self._ensure_shared_box()[1])
+
+    @has_fused_state.setter
+    def has_fused_state(self, value: bool) -> None:
+        self._ensure_shared_box()[1] = bool(value)
+
+    def bind_shared_dgi(self, dgi: torch.Tensor) -> torch.Tensor:
+        """Share `cached_tokens` across index groups that alias one `device_global_indices` table."""
+        own_box = self._ensure_shared_box()
+        box = getattr(dgi, "_ascend_resolve_plan_box", None)
+        if (
+            isinstance(box, list)
+            and len(box) == 2
+            and isinstance(box[0], torch.Tensor)
+            and box[0].device == dgi.device
+            and box[0].shape == dgi.shape
+        ):
+            if box is not own_box:
+                box[1] = bool(box[1] or own_box[1])
+                self._shared_box = box
+                self.cached_tokens = box[0]
+        else:
+            own_box[0] = self.cached_tokens
+            with contextlib.suppress(AttributeError):
+                dgi._ascend_resolve_plan_box = own_box
+        return self.cached_tokens
 
     def cores_per_request(self, requests: int) -> int:
         """Use four vector cores per request when the batch fits in one wave."""
@@ -300,14 +359,13 @@ class ResolvePlan:
     def try_resolve(self, args, attention_stride, errors, query_start_loc, seq_lens, slot_mapping) -> bool:
         if not self.can_resolve(args, query_start_loc, seq_lens, slot_mapping, attention_stride, errors):
             return False
+        dgi = args["device_global_indices"]
+        cached = self.bind_shared_dgi(dgi)
         logical = args["global_indices"]
         rows = logical.size(0)
-        requests = min(query_start_loc.numel() - 1, self.cached_tokens.size(0), rows)
+        requests = min(query_start_loc.numel() - 1, cached.size(0), rows)
         team = self.cores_per_request(requests)
-        needed = (
-            requests * team * (16 + 2 * (self.cached_tokens.size(1) // 32))
-            + self.vector_cores * _FALLBACK_WORDS_PER_BLOCK
-        )
+        needed = requests * team * (16 + 2 * (cached.size(1) // 32)) + self.vector_cores * _FALLBACK_WORDS_PER_BLOCK
         if self.peer_summaries.numel() < needed:
             if torch.npu.is_current_stream_capturing():
                 return False
@@ -326,8 +384,8 @@ class ResolvePlan:
             seq_lens,
             slot_mapping,
             args["request_ids"],
-            args["device_global_indices"],
-            self.cached_tokens,
+            dgi,
+            cached,
             args["lru_slots"],
             args["hot_indices"],
             args["attention_indices"],
@@ -346,18 +404,29 @@ class ResolvePlan:
             args["max_union_rows"],
             args["resident_null_block"],
         )
+        self.has_fused_state = True
         return True
 
     def sync_after_fallback(self, args) -> None:
         """Deterministically synchronize `cached_tokens` in place after a fallback step."""
         dgi = args.get("device_global_indices")
+        if (
+            isinstance(dgi, torch.Tensor)
+            and dgi.shape == self.cached_tokens.shape
+            and dgi.device == self.cached_tokens.device
+        ):
+            cached = self.bind_shared_dgi(dgi)
+        else:
+            cached = self.cached_tokens
+        if not self.has_fused_state:
+            return
         states = args.get("request_state_indices")
         source = args.get("source_block_table")
         if (
             not isinstance(dgi, torch.Tensor)
             or not isinstance(states, torch.Tensor)
             or not isinstance(source, torch.Tensor)
-            or dgi.device != self.cached_tokens.device
+            or dgi.device != cached.device
             or states.device != dgi.device
             or source.device != dgi.device
             or dgi.dtype != torch.int32
@@ -370,7 +439,7 @@ class ResolvePlan:
             or states.ndim != 1
             or not states.is_contiguous()
             or not dgi.is_contiguous()
-            or dgi.shape != self.cached_tokens.shape
+            or dgi.shape != cached.shape
         ):
             return
         if dgi.device.type == "npu" and self.resolve_op is None:
@@ -381,13 +450,13 @@ class ResolvePlan:
         if requests <= 0:
             return
         if dgi.device.type == "cpu":
-            _sync_cached_tokens_cpu(self.cached_tokens, dgi, states, source, requests)
+            _sync_cached_tokens_cpu(cached, dgi, states, source, requests)
             return
-        num_states, hot_size = self.cached_tokens.shape
+        num_states, hot_size = cached.shape
         grid = (requests, triton.cdiv(hot_size, _SYNC_SLOT_TILE))
         _sync_cached_tokens_kernel[grid](
             dgi,
-            self.cached_tokens,
+            cached,
             states,
             source,
             source.stride(0),
@@ -397,5 +466,6 @@ class ResolvePlan:
             hot_size,
             REQ_TILE=_SYNC_REQ_TILE,
             SLOT_TILE=_SYNC_SLOT_TILE,
+            PAGE_TILE=_SYNC_PAGE_TILE,
             PAGE_SIZE=_PAGE_SIZE,
         )

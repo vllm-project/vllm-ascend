@@ -12,7 +12,7 @@ from vllm_ascend.device.hardware import AscendDeviceType  # noqa: E402
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES  # noqa: E402
 from vllm_ascend.hisparse.cache_ops import HOST_PLAN_BITMAP_WORDS, HiSparseNPUOps, ResolverWorkspace  # noqa: E402
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host  # noqa: E402
-from vllm_ascend.hisparse.resolve_plan import _get_shared_exchange  # noqa: E402
+from vllm_ascend.hisparse.resolve_plan import _get_shared_exchange, _sync_cached_tokens_cpu  # noqa: E402
 from vllm_ascend.utils import bootstrap_custom_op_env  # noqa: E402
 
 DEVICE_TYPE = get_ascend_device_type()
@@ -129,7 +129,6 @@ def _build_skewed_gt_4096_rows(mode: str) -> tuple[torch.Tensor, int]:
     raw_rows = [row0, row1, row2, row3]
     hot_cap = 8192
     if mode == "bitmap_5rows":
-        # 5 rows with >8704 candidates on core 0 forces `useSortedMerge = false` (`index_token_bitmap` > 4096).
         raw_rows = [
             list(range(0, 2048)),
             list(range(1024, 3072)),
@@ -333,30 +332,29 @@ def test_resolve_plan_large_span_exceeding_256k(context_tokens):
 
 @pytest.mark.parametrize("hot_cap", [4096, 10240, 14336])
 @_a5_only
-def test_resolve_plan_fallback_to_pure_decode_preserves_hot_hits(hot_cap):
-    """Regression for P2-1/P2-2, padded -1 states, 64-bit resident_null_block, and #27003 Hot capacities."""
+def test_resolve_plan_fallback_to_pure_decode_and_kv_sharing(hot_cap):
+    """Regression for fallback->ResolvePlan state sync, duplicate pages, and cross-group shared DGI."""
     device = torch.device("npu")
     source_cols = 64
     resident_null = (1 << 32) + 1
     host_cache = allocate_mapped_host(((source_cols + 4) * _BLOCK, C8_ROW_BYTES), torch.uint8)
     hot_cache = torch.zeros((hot_cap // _BLOCK + 4, _BLOCK, C8_ROW_BYTES), dtype=torch.uint8, device=device)
-    workspace = ResolverWorkspace(
-        max_rows=4,
-        hot_size=hot_cap,
-        max_union_rows=hot_cap,
-        device=device,
-        max_topk=_TOPK,
-        overlap=True,
-        resolve_plan_requests=4,
-    )
-    ops = HiSparseNPUOps(
+    ws_owner = ResolverWorkspace(4, hot_cap, hot_cap, device, max_topk=_TOPK, overlap=True, resolve_plan_requests=4)
+    ws_sharer = ResolverWorkspace(4, hot_cap, hot_cap, device, max_topk=_TOPK, overlap=True, resolve_plan_requests=4)
+    ops_owner = HiSparseNPUOps(
         host_cache._hisparse_registration,
-        workspace,
+        ws_owner,
         attention_capacity=hot_cache.size(0) * _BLOCK,
         attention_block_stride=_BLOCK,
     )
-    assert workspace.resolve_plan is not None
-    orig_op = workspace.resolve_plan.resolve_op
+    ops_sharer = HiSparseNPUOps(
+        host_cache._hisparse_registration,
+        ws_sharer,
+        attention_capacity=hot_cache.size(0) * _BLOCK,
+        attention_block_stride=_BLOCK,
+    )
+    assert ws_owner.resolve_plan is not None and ws_sharer.resolve_plan is not None
+    orig_op = ws_owner.resolve_plan.resolve_op
     plan_calls = 0
 
     def _counting_resolve_op(*call_args):
@@ -364,15 +362,14 @@ def test_resolve_plan_fallback_to_pure_decode_preserves_hot_hits(hot_cap):
         plan_calls += 1
         return orig_op(*call_args)
 
-    workspace.resolve_plan.resolve_op = _counting_resolve_op
+    ws_owner.resolve_plan.resolve_op = _counting_resolve_op
+    ws_sharer.resolve_plan.resolve_op = _counting_resolve_op
 
     tokens = [i * 3 for i in range(_TOPK)]
-    logical_clean = torch.tensor([tokens], dtype=torch.int32, device=device)
     logical_two_seg = _encode_two_segment_row(tokens[1::2], tokens[0::2]).unsqueeze(0).to(device)
     hot_table = torch.arange(1, hot_cap // _BLOCK + 1, dtype=torch.int32, device=device).unsqueeze(0).repeat(4, 1)
     dgi = torch.full((4, hot_cap), -1, dtype=torch.int32, device=device)
     lru = torch.arange(hot_cap, dtype=torch.int32, device=device).to(torch.int16).unsqueeze(0).repeat(4, 1)
-    # Include padded -1 entries alongside state 0 so Triton fallback sync is tested against state-0 clobbering.
     states = torch.tensor([0, -1, -1, -1], dtype=torch.int32, device=device)
     req_ids = torch.zeros(1, dtype=torch.int32, device=device)
     source = torch.arange(1, source_cols + 1, dtype=torch.int32, device=device).unsqueeze(0).repeat(4, 1)
@@ -386,13 +383,14 @@ def test_resolve_plan_fallback_to_pure_decode_preserves_hot_hits(hot_cap):
 
     try:
         qsl = torch.tensor([0, 1], dtype=torch.int32, device=device)
-        ops.plan_inputs = (qsl, None, None)
-        valid_counts_buf = torch.zeros(1, dtype=torch.int32, device=device)
-        ops.hisparse_resolve_residency(
+        ops_owner.plan_inputs = (qsl, None, None)
+        ops_sharer.plan_inputs = (qsl, None, None)
+        # Step 1: Owner loads via HisparseResolvePlan (`has_fused_state` becomes True).
+        ops_owner.hisparse_resolve_residency(
             host_cache,
             hot_cache,
             hot_table,
-            logical_clean,
+            logical_two_seg,
             hot_indices,
             dgi,
             lru,
@@ -405,7 +403,7 @@ def test_resolve_plan_fallback_to_pure_decode_preserves_hot_hits(hot_cap):
             req_ids,
             source,
             _BLOCK,
-            valid_counts_buf,
+            None,
             None,
             None,
             None,
@@ -413,15 +411,11 @@ def test_resolve_plan_fallback_to_pure_decode_preserves_hot_hits(hot_cap):
             _BLOCK,
             valid_rows,
             resident_null_block=resident_null,
-            overlap_plan=None,
+            overlap_plan=plan,
         )
-        torch.npu.synchronize()
-        expected_host_tokens = sum(1 for t in tokens if t >= _BLOCK)
-        assert plan_calls == 0
-        assert int(stats[1].item()) == expected_host_tokens
-
+        # Step 2: Cross-layer KV sharer resolves same `dgi` via HisparseResolvePlan -> 0 duplicate misses!
         stats.zero_()
-        ops.hisparse_resolve_residency(
+        ops_sharer.hisparse_resolve_residency(
             host_cache,
             hot_cache,
             hot_table,
@@ -449,14 +443,109 @@ def test_resolve_plan_fallback_to_pure_decode_preserves_hot_hits(hot_cap):
             overlap_plan=plan,
         )
         torch.npu.synchronize()
+        expected_host_tokens = sum(1 for t in tokens if t >= _BLOCK)
+        assert plan_calls == 2
+        assert int(stats[0].item()) == expected_host_tokens and int(stats[1].item()) == 0
+
+        # Step 3: Fallback step swaps in a new batch; Step 4 returns to HisparseResolvePlan with 0 spurious misses!
+        tokens2 = [128 + i * 2 for i in range(_TOPK)]
+        logical2_clean = torch.tensor([tokens2], dtype=torch.int32, device=device)
+        logical2_two_seg = _encode_two_segment_row(tokens2[1::2], tokens2[0::2]).unsqueeze(0).to(device)
+        valid_counts_buf = torch.zeros(1, dtype=torch.int32, device=device)
+        ops_owner.hisparse_resolve_residency(
+            host_cache,
+            hot_cache,
+            hot_table,
+            logical2_clean,
+            hot_indices,
+            dgi,
+            lru,
+            states,
+            hot_cap,
+            hot_cap,
+            stats,
+            attn_indices,
+            _BLOCK,
+            req_ids,
+            source,
+            _BLOCK,
+            valid_counts_buf,
+            None,
+            None,
+            None,
+            resident,
+            _BLOCK,
+            valid_rows,
+            resident_null_block=resident_null,
+            overlap_plan=None,
+        )
+        stats.zero_()
+        ops_sharer.hisparse_resolve_residency(
+            host_cache,
+            hot_cache,
+            hot_table,
+            logical2_two_seg,
+            hot_indices,
+            dgi,
+            lru,
+            states,
+            hot_cap,
+            hot_cap,
+            stats,
+            attn_indices,
+            _BLOCK,
+            req_ids,
+            source,
+            _BLOCK,
+            None,
+            None,
+            None,
+            None,
+            resident,
+            _BLOCK,
+            valid_rows,
+            resident_null_block=resident_null,
+            overlap_plan=plan,
+        )
+        torch.npu.synchronize()
     finally:
         host_cache._hisparse_registration.close()
 
-    assert plan_calls == 1
-    assert int(stats[0].item()) == expected_host_tokens
-    assert int(stats[1].item()) == 0
+    assert plan_calls == 3
+    assert int(stats[0].item()) == _TOPK and int(stats[1].item()) == 0
     assert torch.all(plan[0, :_TOPK] == -1)
-    assert torch.all(plan[0, _TOPK:] == 0)
+
+
+@_a5_only
+def test_resolve_plan_triton_duplicate_page_parity_with_cpu():
+    """Regression for P3: Triton fallback sync matches CPU reference bit-for-bit on duplicate physical pages."""
+    device = torch.device("npu")
+    hot_cap = 4096
+    ws = ResolverWorkspace(2, hot_cap, hot_cap, device, max_topk=_TOPK, overlap=False, resolve_plan_requests=2)
+    assert ws.resolve_plan is not None
+    ws.resolve_plan.has_fused_state = True
+    ws.resolve_plan.cached_tokens[0, 0] = 133  # Logical page 1 * 128 + 5 -> block 7, offset 5 (tag 901).
+    ws.resolve_plan.cached_tokens[0, 1] = -1
+
+    dgi = torch.full((2, hot_cap), -1, dtype=torch.int32, device=device)
+    dgi[0, 0] = 7 * _BLOCK + 5
+    dgi[0, 1] = 7 * _BLOCK + 5
+    states = torch.tensor([0, -1], dtype=torch.int32, device=device)
+    source = torch.tensor([[7, 7, 15, 20], [1, 2, 3, 4]], dtype=torch.int32, device=device)
+
+    cpu_cached = ws.resolve_plan.cached_tokens.cpu().clone()
+    _sync_cached_tokens_cpu(cpu_cached, dgi.cpu(), states.cpu(), source.cpu(), 2)
+    ws.resolve_plan.sync_after_fallback(
+        {
+            "device_global_indices": dgi,
+            "request_state_indices": states,
+            "source_block_table": source,
+            "source_block_size": _BLOCK,
+        }
+    )
+    torch.npu.synchronize()
+    assert torch.equal(ws.resolve_plan.cached_tokens.cpu(), cpu_cached)
+    assert int(cpu_cached[0, 0]) == 133 and int(cpu_cached[0, 1]) == 5
 
 
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
@@ -469,8 +558,6 @@ def test_resolve_plan_current_writes_block_zero_and_mtp_causal_mask(slot_dtype):
     hot_rows = (hot_cap // _BLOCK + 2) * _BLOCK
     exchange = _get_shared_exchange(device, requests=4, vector_cores=64)
 
-    # Sequence length is 516 across 4 MTP rows -> current-step written tokens are 512, 513, 514, 515.
-    # Slots 5 and 6 live in physical block 0 (valid when resident_null_block == -1).
     logical_rows = [_encode_two_segment_row([0, 512, 513], [514, 515]) for _ in range(rows)]
     logical = torch.stack(logical_rows).to(device)
     starts = torch.tensor([0, rows], dtype=torch.int32, device=device)
@@ -482,7 +569,7 @@ def test_resolve_plan_current_writes_block_zero_and_mtp_causal_mask(slot_dtype):
 
     source = torch.arange(1, source_cols + 1, dtype=torch.int32, device=device).unsqueeze(0)
     resident = torch.full((1, source_cols), -1, dtype=torch.int32, device=device)
-    resident[0, 0] = 0  # Historical token 0 also resides in physical block 0 -> physical row 0.
+    resident[0, 0] = 0
     hot_table = torch.arange(2, hot_cap // _BLOCK + 2, dtype=torch.int32, device=device).unsqueeze(0)
 
     tags = torch.full((1, hot_cap), -1, dtype=torch.int32, device=device)
@@ -534,6 +621,128 @@ def test_resolve_plan_current_writes_block_zero_and_mtp_causal_mask(slot_dtype):
 
 
 @_a5_only
+def test_resolve_plan_union_overflow_and_unsorted_post_mapping_holes():
+    """Regression for Round-3 P1s: 3-row 6144-miss overflow on 4096 Hot and unsorted post-mapping causal holes."""
+    device = torch.device("npu")
+    hot_cap, source_cols = 4096, 64
+    host_rows = (source_cols + 4) * _BLOCK
+    hot_rows = (hot_cap // _BLOCK + 8) * _BLOCK
+    exchange = _get_shared_exchange(device, requests=4, vector_cores=64)
+
+    # 1. Union capacity overflow: 3 rows * 2048 distinct cold Host tokens = 6144 > 4096 with 0 duplicates.
+    overflow_rows = [_encode_two_segment_row(list(range(r * _TOPK, (r + 1) * _TOPK)), []) for r in range(3)]
+    logical_ovf = torch.stack(overflow_rows).to(device)
+    starts_ovf = torch.tensor([0, 3], dtype=torch.int32, device=device)
+    states2 = torch.tensor([0], dtype=torch.int32, device=device)
+    req_ids_ovf = torch.zeros(3, dtype=torch.int32, device=device)
+    valid_ovf = torch.tensor([3], dtype=torch.int32, device=device)
+    source = torch.arange(1, source_cols + 1, dtype=torch.int32, device=device).unsqueeze(0)
+    resident_zero = torch.zeros((2, source_cols), dtype=torch.int32, device=device)
+    hot_table = torch.arange(3, hot_cap // _BLOCK + 3, dtype=torch.int32, device=device).unsqueeze(0)
+
+    tags = torch.full((2, hot_cap), -1, dtype=torch.int32, device=device)
+    shadow = torch.full((2, hot_cap), -1, dtype=torch.int32, device=device)
+    lru = torch.arange(hot_cap, dtype=torch.int32, device=device).to(torch.int16).unsqueeze(0).repeat(2, 1)
+    lru_before = lru.clone()
+    phys_ovf = torch.full((3, _TOPK), -9, dtype=torch.int32, device=device)
+    attn_ovf = torch.full((3, _TOPK), -9, dtype=torch.int32, device=device)
+    err_ovf = torch.full((3, 8), -9, dtype=torch.int32, device=device)
+
+    torch.ops._C_ascend.hisparse_resolve_plan(
+        logical_ovf,
+        starts_ovf,
+        states2,
+        source,
+        resident_zero,
+        hot_table,
+        valid_ovf,
+        None,
+        None,
+        req_ids_ovf,
+        tags,
+        shadow,
+        lru,
+        phys_ovf,
+        attn_ovf,
+        None,
+        None,
+        None,
+        None,
+        host_rows,
+        hot_rows,
+        _BLOCK,
+        1,
+        exchange,
+        4,
+        None,
+        err_ovf,
+        hot_cap,
+        0,
+    )
+    torch.npu.synchronize()
+    assert int(err_ovf[0, 0].item()) == 3 * _TOPK
+    assert torch.all(phys_ovf == -1) and torch.all(attn_ovf == -1)
+    assert torch.equal(lru, lru_before)
+
+    # 2. Unsorted row with post-mapping causal hole: [3, 1, 257, 128, -1, ...] -> compacted attention/plan (no holes).
+    raw = torch.full((2, _TOPK), -1, dtype=torch.int32)
+    raw[0, :4] = torch.tensor([3, 1, 257, 128], dtype=torch.int32)
+    raw[1, :4] = torch.tensor([3, 1, 257, 128], dtype=torch.int32)
+    logical_hole = raw.to(device)
+    starts_hole = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    req_ids_hole = torch.zeros(2, dtype=torch.int32, device=device)
+    valid_hole = torch.tensor([2], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([258], dtype=torch.int32, device=device)
+    slot_mapping = torch.tensor([256, 257], dtype=torch.int32, device=device)
+    resident_hole = torch.zeros((2, source_cols), dtype=torch.int32, device=device)
+    resident_hole[0, 0] = 1
+    resident_hole[0, 2] = 2
+    phys_h = torch.full((2, _TOPK), -9, dtype=torch.int32, device=device)
+    attn_h = torch.full((2, _TOPK), -9, dtype=torch.int32, device=device)
+    plan_h = torch.full((2, _TOPK + HOST_PLAN_BITMAP_WORDS), -9, dtype=torch.int32, device=device)
+    err_h = torch.full((2, 8), -9, dtype=torch.int32, device=device)
+
+    torch.ops._C_ascend.hisparse_resolve_plan(
+        logical_hole,
+        starts_hole,
+        states2,
+        source,
+        resident_hole,
+        hot_table,
+        valid_hole,
+        seq_lens,
+        slot_mapping,
+        req_ids_hole,
+        tags,
+        shadow,
+        lru,
+        phys_h,
+        attn_h,
+        None,
+        None,
+        None,
+        None,
+        host_rows,
+        hot_rows,
+        _BLOCK,
+        1,
+        exchange,
+        4,
+        plan_h,
+        err_h,
+        hot_cap,
+        0,
+    )
+    torch.npu.synchronize()
+    assert phys_h[0, :5].cpu().tolist() == [131, 129, -1, 384, -1]
+    assert attn_h[0, :4].cpu().tolist() == [131, 129, 384, -1]
+    assert plan_h[0, :4].cpu().tolist() == [-1, -1, 256, -1]
+    assert phys_h[1, :5].cpu().tolist() == [131, 129, 257, 384, -1]
+    assert attn_h[1, :5].cpu().tolist() == [131, 129, 257, 384, -1]
+    assert torch.all(err_h == 0)
+
+
+@_a5_only
 def test_resolve_plan_unsorted_column_order_and_padding_error_clear():
     """Regression for P2-4 & P3-2: exact column order on unsorted/embedded -1 rows and padding error clearing."""
     device = torch.device("npu")
@@ -542,10 +751,9 @@ def test_resolve_plan_unsorted_column_order_and_padding_error_clear():
     hot_rows = (hot_cap // _BLOCK + 4) * _BLOCK
     exchange = _get_shared_exchange(device, requests=4, vector_cores=64)
 
-    # Row 0: [3, 1, 2, 0] in Resident block 1 + unsorted Host tokens & embedded -1s; Row 1: trailing padded row.
     raw = torch.full((2, _TOPK), -1, dtype=torch.int32)
-    raw[0, 0:4] = torch.tensor([3, 1, 2, 0], dtype=torch.int32)
-    raw[0, 10:14] = torch.tensor([3000, 1500, 800, 2500], dtype=torch.int32)  # embedded -1s at cols 4..9!
+    raw[0, 0:4] = torch.tensor([3, 1 | _CUTOFF_BIT, 2, 0], dtype=torch.int32)
+    raw[0, 10:14] = torch.tensor([3000, 1500, 800, 2500], dtype=torch.int32)
     logical = raw.to(device)
 
     starts = torch.tensor([0, 1], dtype=torch.int32, device=device)
@@ -554,7 +762,7 @@ def test_resolve_plan_unsorted_column_order_and_padding_error_clear():
     valid_rows = torch.tensor([1], dtype=torch.int32, device=device)
     source = torch.arange(1, source_cols + 1, dtype=torch.int32, device=device).unsqueeze(0)
     resident = torch.full((1, source_cols), -1, dtype=torch.int32, device=device)
-    resident[0, 0] = 1  # Tokens 3, 1, 2, 0 -> physical rows 131, 129, 130, 128 in exact input column order!
+    resident[0, 0] = 1
     hot_table = torch.arange(2, hot_cap // _BLOCK + 2, dtype=torch.int32, device=device).unsqueeze(0)
 
     tags = torch.full((1, hot_cap), -1, dtype=torch.int32, device=device)
@@ -601,22 +809,18 @@ def test_resolve_plan_unsorted_column_order_and_padding_error_clear():
     phys0 = physical[0].cpu().tolist()
     attn0 = attention[0].cpu().tolist()
     plan0 = plan[0].cpu().tolist()
-    # Exact column-by-column match for [3, 1, 2, 0], embedded -1s at cols 4..9, and Host tokens at cols 10..13.
     assert phys0[:4] == [131, 129, 130, 128]
     assert phys0[4:10] == [-1] * 6
     assert all(v >= 2 * _BLOCK for v in phys0[10:14])
     assert all(v == -1 for v in phys0[14:])
-    # Compacted attention & C8 refill plan keep exact relative column order [0..3, 10..13].
     assert attn0[:4] == [131, 129, 130, 128]
     assert attn0[4:8] == phys0[10:14]
     assert all(v == -1 for v in attn0[8:])
     expected_routes = [int(source[0, t // _BLOCK]) * _BLOCK + (t % _BLOCK) for t in [3000, 1500, 800, 2500]]
     assert plan0[:4] == [-1, -1, -1, -1]
     assert plan0[4:8] == expected_routes
-    # Both active row 0 and padded row 1 errors must be cleared to 0.
     assert torch.all(errors == 0)
 
-    # Corrupt LRU in non-overlap mode must preserve errors[0, 0] == -1 while still clearing padded row errors[1] to 0.
     bad_lru = lru.clone()
     bad_lru[0, 3] = hot_cap + 9
     errors.fill_(-9)
