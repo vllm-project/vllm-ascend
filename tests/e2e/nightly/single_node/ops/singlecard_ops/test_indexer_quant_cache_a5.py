@@ -20,7 +20,7 @@ def test_indexer_fp8_cache_write_preserves_unwritten_slots(page_stride_padding):
     x = torch.tensor([448.0, 896.0, -448.0], dtype=torch.bfloat16, device="npu")[:, None].expand(-1, width)
     mapping = torch.tensor([9, -1, 2], dtype=torch.int32, device="npu")
 
-    A5DeviceAdaptor.indexer_quant_scatter_part1(x.contiguous(), key, scale, mapping)
+    A5DeviceAdaptor.indexer_quant_scatter_part1(x.contiguous(), key, None, mapping, indexer_scale_cache=scale)
 
     expected_key = torch.zeros(pages, slots, 1, width)
     expected_key[2, 1] = 448
