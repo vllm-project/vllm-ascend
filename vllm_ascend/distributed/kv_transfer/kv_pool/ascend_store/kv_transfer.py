@@ -434,8 +434,9 @@ class KVTransferThread(threading.Thread):
             {block_id for block_id, code in zip(block_id_list, codes, strict=True) if code != 0 and block_id > 0}
         )
         loaded = sum(1 for code in codes if code == 0)
-        if evidence is not None and self._evidence_buffer is not None:
-            self._evidence_buffer.drop_if_identity(req_id, evidence.transfer_generation)
+        evidence_buffer = self._evidence_buffer
+        if evidence is not None and evidence_buffer is not None:
+            evidence_buffer.drop_if_identity(req_id, evidence.transfer_generation)
         with self.done_task_lock:
             self.non_terminal_attestations.append(
                 attestation_cls(
@@ -491,8 +492,9 @@ class KVTransferThread(threading.Thread):
         failed_blocks = sorted(
             {block_id for block_id, code in zip(block_id_list, codes, strict=True) if code != 0 and block_id > 0}
         )
-        if evidence is not None and getattr(self, "_evidence_buffer", None) is not None:
-            self._evidence_buffer.drop_if_identity(req_id, evidence.transfer_generation)
+        evidence_buffer = getattr(self, "_evidence_buffer", None)
+        if evidence is not None and evidence_buffer is not None:
+            evidence_buffer.drop_if_identity(req_id, evidence.transfer_generation)
         self._uncertain_writer_req_ids.add(req_id)
         error = RuntimeError(
             f"KV receive of request {req_id} failed with an unknown transport writer "
