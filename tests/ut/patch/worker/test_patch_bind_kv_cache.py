@@ -50,14 +50,13 @@ def test_bind_kv_cache_preserves_materialized_attention_tuple() -> None:
     assert layer.kv_cache is allocated
 
 
-def test_layer_binding_takes_precedence_over_adapter() -> None:
-    layer = SimpleNamespace(binds_materialized_kv_cache=True, bind_kv_cache=Mock(), kv_cache_adapter=Mock())
+def test_layer_binding_accepts_materialized_tuple() -> None:
+    layer = SimpleNamespace(binds_materialized_kv_cache=True, bind_kv_cache=Mock())
     cache = (torch.empty(0), torch.empty(0))
 
     patch_bind_kv_cache.bind_kv_cache_to_layers({"attn": cache}, {"attn": layer})
 
     layer.bind_kv_cache.assert_called_once_with(cache)
-    layer.kv_cache_adapter.assert_not_called()
 
 
 @pytest.mark.parametrize("container_type", [list, tuple])

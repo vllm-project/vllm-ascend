@@ -1,7 +1,7 @@
 # mypy: disable-error-code="operator, union-attr"
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -11,6 +11,7 @@ from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import AttentionSpec, HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.utils import AttentionGroup
 
 from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.kv_cache_compat import (
@@ -248,50 +249,30 @@ def _allocate_mrv2_kv_cache(
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(cache_storage, "enable_sfa", lambda _: False)
     block_sizes = kernel_block_sizes or [128] * len(config.kv_cache_groups)
-    backend = SimpleNamespace(
-        full_cls_name=lambda: "qwen-cache-test",
-        get_supported_kernel_block_sizes=lambda _spec: block_sizes,
-        get_supported_kernel_block_sizes_for_layers=lambda _spec, _names: block_sizes,
-    )
-    layers = {
-        name: SimpleNamespace(get_attn_backend=lambda: backend, num_heads=1)
-        for group in config.kv_cache_groups
-        for name in group.layer_names
-    }
-    monkeypatch.setattr(
-        cache_storage,
-        "get_layers_from_vllm_config",
-        lambda *_: layers,
-    )
+    backend = SimpleNamespace()
+    groups = [
+        AttentionGroup(backend, [name], spec, i)
+        for i, group in enumerate(config.kv_cache_groups)
+        for name, spec in group.kv_cache_specs.items()
+    ]
     layout = build_qwen4_kv_cache_layout(config.kv_cache_groups, config.num_blocks)
-    raw = cache_storage._allocate_kv_cache(config, {}, torch.device("cpu"), qwen4_cache_layout=layout)
+    device = torch.device("cpu")
+    if use_main and kv_transfer_config is None:
+        size = config.num_blocks * get_qwen4_exp_pool_bytes_per_block(config.kv_cache_groups)
+        pool = torch.zeros(size, dtype=torch.int8)
+        allocate = Mock(return_value=pool)
+        monkeypatch.setattr("vllm.v1.worker.utils._allocate_kv_cache_buffer", allocate)
+        caches = allocate_cache(config, device, KVCacheLayout.BLNHC, block_sizes, attn_groups=groups)
+        allocate.assert_called_once_with(size, device)
+        return {"pool": pool}, caches, layout
+
+    raw = cache_storage._allocate_kv_cache(config, {}, device, qwen4_cache_layout=layout)
     if use_main:
         monkeypatch.setattr(cache_storage, "_allocate_kv_cache", lambda *_, **__: raw)
-        caches = allocate_cache(
-            config,
-            torch.device("cpu"),
-            KVCacheLayout.BLNHC,
-            block_sizes,
-        )
+        caches = allocate_cache(config, device, KVCacheLayout.BLNHC, block_sizes, attn_groups=groups)
     else:
-        groups = [
-            SimpleNamespace(
-                kernel_block_size=None,
-                kv_cache_group_id=i,
-                kv_cache_spec=group.kv_cache_spec,
-                layer_names=group.layer_names,
-                backend=backend,
-            )
-            for i, group in enumerate(config.kv_cache_groups)
-        ]
         caches = cache_storage._reshape_kv_cache_v2(
-            groups,
-            raw,
-            "auto",
-            block_sizes,
-            {},
-            config,
-            qwen4_cache_layout=layout,
+            groups, raw, "auto", block_sizes, {}, config, qwen4_cache_layout=layout
         )
     return raw, caches, layout
 
@@ -364,12 +345,19 @@ def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, run
     assert layout is not None
 
     shared_names = [owner.layer_name for owner in layout.owners if owner.role not in (HIDDEN, PLE)]
-    backing = raw[shared_names[0]]
-    assert isinstance(backing, torch.Tensor)
-    assert all(raw[name] is backing for name in shared_names)
-    if with_kv_transfer:
-        assert all(t.data_ptr() % (2 * 1024 * 1024) == 0 for t in raw.values())
-    assert raw["model.cache_only_layers.0"] is not backing
+    shared_pool = runner_kind == "v2_main" and not with_kv_transfer
+    if shared_pool:
+        backing = raw["pool"]
+        for views in caches.values():
+            for view in views if isinstance(views, (list, tuple)) else (views,):
+                assert view.untyped_storage().data_ptr() == backing.data_ptr()
+        assert caches["model.cache_only_layers.0"].data_ptr() >= backing.data_ptr() + layout.backing_size
+    else:
+        backing = raw[shared_names[0]]
+        assert all(raw[name] is backing for name in shared_names)
+        assert raw["model.cache_only_layers.0"] is not backing
+        if with_kv_transfer:
+            assert all(t.data_ptr() % (2 * 1024 * 1024) == 0 for t in raw.values())
 
     expected_regions = {
         "model.layers.0.linear_attn": ("r1", "r2"),
@@ -395,12 +383,16 @@ def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, run
             assert state.untyped_storage().data_ptr() == (backing.untyped_storage().data_ptr())
             assert state[0].numel() * state.element_size() <= region.page_size_bytes
 
-    ple = caches["model.ple"][0]
+    ple = caches["model.ple"].view(torch.bfloat16).view(3, 128, 5) if shared_pool else caches["model.ple"][0]
     assert ple.is_contiguous()
     assert ple.shape == (3, 128, 5)
     assert ple.stride(0) == 128 * 5
-    assert raw["model.ple"] is not backing
-    assert raw["model.ple"].numel() == ple.numel() * ple.element_size()
+    if shared_pool:
+        assert ple.untyped_storage().data_ptr() == backing.data_ptr()
+        assert ple.data_ptr() >= backing.data_ptr() + layout.backing_size
+    else:
+        assert raw["model.ple"] is not backing
+        assert raw["model.ple"].numel() == ple.numel() * ple.element_size()
     # Indexed updates address only selected request blocks in the private bank.
     indices = torch.tensor([0, 2])
     selected = ple.index_select(0, indices)
@@ -424,6 +416,8 @@ def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, run
     assert torch.count_nonzero(ssm[:2]) == 0
 
     raw_qsa = caches["model.layers.11.self_attn.indexer.raw_key_cache"]
+    if shared_pool:
+        raw_qsa = raw_qsa.transpose(1, 2)
     assert raw_qsa.shape == (3, 8, 1, 32)
     assert raw_qsa.is_contiguous()
 

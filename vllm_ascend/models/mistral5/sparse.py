@@ -59,6 +59,8 @@ class NanoSparseAttention(Attention):
     binds_materialized_kv_cache = True
 
     def bind_kv_cache(self, kv_cache):
+        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
+            kv_cache = (kv_cache.squeeze(1),)
         if len(kv_cache) == 2:
             kv_cache = (self._join_cache_views(*kv_cache),)
         if len(kv_cache) != 1:

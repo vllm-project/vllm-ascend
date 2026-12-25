@@ -338,9 +338,9 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
 
         self.assertIs(layer.attn_backend, AscendC8MXFPAttentionBackend)
         self.assertIsInstance(layer.impl, AscendC8MXFPAttentionBackendImpl)
-        self.assertEqual(layer.kv_cache_adapter, MXFPVScale.bind)
-        self.assertNotIn("bind_kv_cache", vars(layer))
-        self.assertNotIn("binds_materialized_kv_cache", vars(layer))
+        self.assertEqual(layer.bind_kv_cache.func, MXFPVScale.bind)
+        self.assertEqual(layer.bind_kv_cache.args, (layer,))
+        self.assertTrue(layer.binds_materialized_kv_cache)
         self.assertFalse(layer.impl.enable_hamming_sparse)
         self.assertEqual(AscendAttentionBackend.get_supported_kernel_block_sizes(), [128])
         self.assertEqual(AscendC8MXFPAttentionBackend.get_supported_kernel_block_sizes(), [512])

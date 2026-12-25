@@ -53,6 +53,7 @@ from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
     GBSAPrefillMetadata,
@@ -148,7 +149,7 @@ class AscendStep5SparseSummaryBackend(Step5SparseSummaryBackend):
         return AscendStep5SparseSummaryMetadataBuilder
 
 
-class AscendStep5DSABackend(AttentionBackend):
+class AscendStep5DSABackend(KVCacheViewMixin, AttentionBackend):
     accept_output_buffer: bool = True
 
     @staticmethod

@@ -36,6 +36,8 @@ def prepare_kv_cache_placement(config: KVCacheConfig) -> KVCacheConfig:
         if tensor.size != config.kv_cache_tensors[0].size:
             raise ValueError("Unified KV cache descriptors must share one backing allocation.")
         blocks = config.num_blocks_of(tensor)
+        if len(tensor.layers) > 1 and 0 < tensor.layer_stride < specs[tensor.layers[0]].page_size_bytes:
+            raise ValueError("KV cache placement has an overlapping layer stride.")
         for index, name in enumerate(tensor.layers):
             # The underlying storage can extend past the aligned allocation.
             start = tensor.offset + index * tensor.layer_stride

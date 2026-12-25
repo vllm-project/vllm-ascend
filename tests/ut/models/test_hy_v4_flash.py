@@ -1024,15 +1024,25 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
     assert not layers["layer.1"].kv_cache.any()
 
-    # Pool sizing lives on AscendKVCacheConfigBuilder and unified allocation
-    # requires an opted-in model type, compatible layout, and capable backends.
-    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == 6 * full.page_size_bytes
-    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
-    original_model_type = runtime.model_config.hf_text_config.model_type
-    for layout, model_type, expected in (
-        (KVCacheLayout.LBHNC, original_model_type, True),
-        (KVCacheLayout.BLHNC, original_model_type, False),
-        (KVCacheLayout.LBHNC, "other_model", False),
+    # Connector budgets still depend on the backend's transfer layout.
+    runtime.kv_transfer_config = SimpleNamespace()
+    runtime.model_config.hf_text_config.model_type = "declared_layout_model"
+    worker = cast(
+        worker_module.NPUWorker,
+        SimpleNamespace(
+            vllm_config=runtime,
+            model_config=runtime.model_config,
+            get_kv_cache_layer_configs=lambda: configs,
+        ),
+    )
+    budget = 70 * 6 * full.page_size_bytes
+    for shared_backing, sparse, compressed, layout, declared, expected in (
+        (True, False, False, KVCacheLayout.LBHNC, True, budget),
+        (False, False, False, KVCacheLayout.LBHNC, True, budget // 7),
+        (True, True, False, KVCacheLayout.LBHNC, True, budget // 7),
+        (True, False, True, KVCacheLayout.LBHNC, True, budget // 7),
+        (True, False, False, KVCacheLayout.BLHNC, True, budget // 7),
+        (True, False, False, KVCacheLayout.LBHNC, False, budget // 7),
     ):
         runtime.model_config.hf_text_config.model_type = model_type
         assert attn_utils._can_use_unified_kv_cache(runtime, config, layout, attn_groups) is expected

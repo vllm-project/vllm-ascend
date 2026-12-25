@@ -14,6 +14,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, SparseCacheRole
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
+    KVCacheViewMixin,
 )
 
 
@@ -96,8 +97,11 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
+    bind_kv_cache = KVCacheViewMixin.bind_kv_cache
+
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)
+        self.cache_spec = spec
         return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
@@ -166,8 +170,11 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
+    bind_kv_cache = KVCacheViewMixin.bind_kv_cache
+
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)
+        self.cache_spec = spec
         return KpoolTailManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
