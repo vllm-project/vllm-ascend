@@ -130,7 +130,7 @@ class AscendModelState(DefaultModelState):
                 if isinstance(page, torch.Tensor) and page.ndim == 4:
                     bind = getattr(layer.get_attn_backend(), "bind_kv_cache", None)
                     if bind is not None:
-                        bind(layer, page, spec)
+                        bind(layer, page, spec, kv_cache_config)
 
     def runner_plan_launch_d2h(self, **kwargs) -> None:
         """Runner-assigned hook: plan and launch the delayed D2H batch."""

@@ -39,8 +39,8 @@ class NanoSparseBackend(AscendAttentionBackend):
     """Store packed K|V and the index key in the same runner-owned page."""
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec):
-        layer.bind_kv_cache(cls.get_kv_cache_view(spec, page))
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, config=config))
 
     @classmethod
     def get_runtime_shapes_and_dtypes(cls, spec, num_blocks, layout=None, kernel_block_size=None):

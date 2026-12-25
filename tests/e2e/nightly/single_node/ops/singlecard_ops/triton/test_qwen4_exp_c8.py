@@ -17,6 +17,7 @@ enable_custom_op()
 
 from vllm.v1.kv_cache_layout import KVCacheLayout  # noqa: E402
 
+from vllm_ascend.attention.kv_cache_interface import create_cache_component_views  # noqa: E402
 from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
     INT8_C8_SCALE_MIN,
     QSAInt8C8Spec,
@@ -34,7 +35,6 @@ from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_k
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not get_current_hardware_profile().supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION),

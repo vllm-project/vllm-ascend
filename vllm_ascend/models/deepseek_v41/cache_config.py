@@ -16,7 +16,6 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
-    KVCacheBlockSpan,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheTensor,
@@ -25,6 +24,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
+    KVCacheBlockSpan,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
