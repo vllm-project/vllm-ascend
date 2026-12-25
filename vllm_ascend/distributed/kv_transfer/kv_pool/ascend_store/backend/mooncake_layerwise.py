@@ -17,7 +17,12 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    group_spec_format_signature,
+    kv_cache_spec_format_signature,
+    layerwise_cp_layout_digest,
+    resolve_layout_groups,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -104,6 +109,9 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     )
     if kvpp_namespace:
         identity += (kvpp_namespace,)
+    spec_format = kv_cache_spec_format_signature(kv_cache_config, vllm_config=vllm_config)
+    if spec_format is not None:
+        identity += (spec_format,)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return f"mooncake_pp_v4:{digest}"
 
@@ -187,15 +195,23 @@ def hybrid_layout_id(kv_cache_config, tp_size: int = 1, *, namespace: str = "") 
     processes always derive the same key space even when per-stage layer
     membership differs under PP.
 
-    Without PP, layer membership, group order and page sizes are identical in
-    both representations. With PP, membership is stage-local: use the shared
-    model/config/partition namespace plus the globally ordered page signatures.
+    Without PP, layer membership, group order, page sizes and resolved per-group
+    storage formats are identical in both representations. With PP, membership
+    is stage-local: use the shared model/config/partition namespace plus the
+    globally ordered page and storage-format signatures.
     """
+    local_groups = kv_cache_config.kv_cache_groups
+    layout_groups = resolve_layout_groups(kv_cache_config)
     groups = []
-    for group in kv_cache_config.kv_cache_groups:
+    for index, group in enumerate(local_groups):
         # PP projects global groups onto each stage. The model/partition hash
         # supplies the global identity; local membership must not split it.
-        groups.append(([] if namespace else sorted(group.layer_names), group_block_size_signature(group)))
+        spec_group = layout_groups[index] if index < len(layout_groups) else group
+        format_sig = group_spec_format_signature(spec_group)
+        entry: tuple[Any, ...] = ([] if namespace else sorted(group.layer_names), group_block_size_signature(group))
+        if format_sig:
+            entry += (format_sig,)
+        groups.append(entry)
     # No default= fallback on purpose: anything non-serializable here would have
     # to come from a repr that can differ per process, which is exactly the bug
     # this hash must never reacquire. Fail loudly instead.

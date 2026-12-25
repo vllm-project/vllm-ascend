@@ -15,8 +15,13 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 import torch
 from vllm.config.model import ModelConfig
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheStage, MambaSpec
 
+from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
@@ -539,3 +544,274 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         ]
         self.assertNotEqual(builders[0].make_full_key(0, "hash", 0, 0), builders[0].make_full_key(1, "hash", 0, 0))
         self.assertNotEqual(builders[0].make_full_key(1, "hash", 0, 0), builders[1].make_full_key(1, "hash", 0, 0))
+
+    def test_stacked_cp_isolates_resolved_indexer_formats_and_matches_auto(self):
+        mla_spec = AscendMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+
+        def make_cp_config(indexer_kv_dtype):
+            cfg = self.make_config(pp_size=1)
+            cfg.model_config.use_mla = True
+            cfg.parallel_config.prefill_context_parallel_size = 2
+            cfg.parallel_config.decode_context_parallel_size = 4
+            cfg.parallel_config.cp_kv_cache_interleave_size = 16
+            cfg.attention_config = SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype)
+            return cfg
+
+        # DeepSeek V4: A5 resolves "auto" -> fp8+fp32 scale; A3 resolves "auto" -> int8+fp16 scale.
+        dsv4_fp8 = AscendMLAAttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            scale_dim=1,
+            scale_dtype=torch.float32,
+            tokens_per_state=4,
+            model_version="deepseek_v4",
+        )
+        dsv4_int8 = AscendMLAAttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.int8,
+            scale_dim=1,
+            scale_dtype=torch.float16,
+            tokens_per_state=4,
+            model_version="deepseek_v4",
+        )
+        cache_a5 = SimpleNamespace(
+            pipeline_stages=(),
+            kv_cache_groups=[
+                self.make_group(["model.layers.0.mla"], mla_spec),
+                self.make_group(["model.layers.0.indexer"], dsv4_fp8),
+            ],
+        )
+        cache_a3 = SimpleNamespace(
+            pipeline_stages=(),
+            kv_cache_groups=[
+                self.make_group(["model.layers.0.mla"], mla_spec),
+                self.make_group(["model.layers.0.indexer"], dsv4_int8),
+            ],
+        )
+        ns_a5_auto = mooncake_layerwise.stacked_cp_layout_namespace(make_cp_config("auto"), cache_a5, [64, 64])
+        ns_a5_fp8 = mooncake_layerwise.stacked_cp_layout_namespace(make_cp_config("fp8"), cache_a5, [64, 64])
+        ns_a3_auto = mooncake_layerwise.stacked_cp_layout_namespace(make_cp_config("auto"), cache_a3, [64, 64])
+        ns_a3_int8 = mooncake_layerwise.stacked_cp_layout_namespace(make_cp_config("int8"), cache_a3, [64, 64])
+        self.assertEqual(ns_a5_auto, ns_a5_fp8)
+        self.assertEqual(ns_a3_auto, ns_a3_int8)
+        self.assertNotEqual(ns_a5_auto, ns_a3_auto)
+
+        # SFA models share one KV cache group between MLA and AscendSFAIndexerCacheSpec.
+        sfa_specs = [
+            AscendSFAIndexerCacheSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.float8_e4m3fn,
+                scale_dim=1,
+                scale_dtype=torch.float32,
+                cache_sparse_li_c8=True,
+            ),
+            AscendSFAIndexerCacheSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.int8,
+                scale_dim=1,
+                scale_dtype=torch.float16,
+                cache_sparse_li_c8=True,
+            ),
+            AscendSFAIndexerCacheSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.bfloat16,
+                scale_dim=0,
+                scale_dtype=torch.int8,
+            ),
+            AscendSFAIndexerCacheSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.uint8,
+                scale_dim=4,
+                scale_dtype=torch.float8_e8m0fnu,
+                cache_sparse_li_c4=True,
+            ),
+        ]
+        sfa_key_sets = []
+        for idx_spec in sfa_specs:
+            group = KVCacheGroup.from_layers(
+                {
+                    "model.layers.0.mla": FullAttentionManager.layer_config(mla_spec),
+                    "model.layers.0.indexer": FullAttentionManager.layer_config(idx_spec),
+                }
+            )
+            cache = SimpleNamespace(pipeline_stages=(), kv_cache_groups=[group], global_kv_cache_groups=(group,))
+            builder = MooncakeBackend.bind_layerwise_keys(
+                vllm_config=make_cp_config("auto"),
+                kv_cache_config=cache,
+                model_name="model",
+                use_hybrid=False,
+                grouped_block_size=[64],
+            )
+            keys = set(builder.make_hit_check_keys(0, "hash", 1))
+            self.assertTrue(all(keys.isdisjoint(other) for other in sfa_key_sets))
+            sfa_key_sets.append(keys)
+
+        # Fallback when kv_cache_config is None still isolates explicit indexer_kv_dtype.
+        fallback_ns = {
+            mooncake_layerwise.stacked_cp_layout_namespace(make_cp_config(mode), None, [64])
+            for mode in ("auto", "fp8", "int8", "bf16")
+        }
+        self.assertEqual(len(fallback_ns), 4)
+
+    def test_pp_topology_namespace_isolates_indexer_formats_across_projected_stages(self):
+        mla_spec = AscendMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+
+        def make_pp_config(indexer_kv_dtype):
+            cfg = self.make_config(pp_size=2)
+            cfg.attention_config = SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype)
+            return cfg
+
+        def make_pp_caches(idx_spec):
+            groups = [
+                self.make_group(["model.layers.0.mla", "model.layers.3.mla"], mla_spec),
+                self.make_group(["model.layers.3.indexer"], idx_spec),
+            ]
+            stages = (
+                KVCacheStage(bytes_per_block=128, layers=frozenset(["model.layers.0.mla"])),
+                KVCacheStage(bytes_per_block=128, layers=frozenset(["model.layers.3.mla", "model.layers.3.indexer"])),
+            )
+            scheduler = KVCacheConfig(
+                num_blocks=1,
+                kv_cache_tensors=[],
+                kv_cache_groups=groups,
+                global_kv_cache_groups=tuple(groups),
+                pipeline_stages=stages,
+            )
+            stage0 = KVCacheConfig(
+                num_blocks=1,
+                kv_cache_tensors=[],
+                kv_cache_groups=scheduler.stage_groups(stages[0].layers),
+                global_kv_cache_groups=tuple(groups),
+                pipeline_stages=stages,
+            )
+            stage1 = KVCacheConfig(
+                num_blocks=1,
+                kv_cache_tensors=[],
+                kv_cache_groups=scheduler.stage_groups(stages[1].layers),
+                global_kv_cache_groups=tuple(groups),
+                pipeline_stages=stages,
+            )
+            return scheduler, stage0, stage1
+
+        fp8_spec = AscendIndexerKPoolSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            scale_dim=1,
+            scale_dtype=torch.float32,
+            tokens_per_state=4,
+        )
+        int8_spec = AscendIndexerKPoolSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.int8,
+            scale_dim=1,
+            scale_dtype=torch.float16,
+            tokens_per_state=4,
+        )
+        bf16_spec = AscendIndexerKPoolSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            scale_dim=0,
+            scale_dtype=torch.int8,
+            tokens_per_state=4,
+        )
+
+        sched_fp8, s0_fp8, s1_fp8 = make_pp_caches(fp8_spec)
+        ns_fp8_auto = mooncake_layerwise.layerwise_topology_namespace(make_pp_config("auto"), sched_fp8)
+        ns_fp8_explicit = mooncake_layerwise.layerwise_topology_namespace(make_pp_config("fp8"), sched_fp8)
+        # Stage 0 has an empty projected indexer group; global_kv_cache_groups keeps parity.
+        self.assertEqual(ns_fp8_auto, ns_fp8_explicit)
+        self.assertEqual(ns_fp8_auto, mooncake_layerwise.layerwise_topology_namespace(make_pp_config("auto"), s0_fp8))
+        self.assertEqual(ns_fp8_auto, mooncake_layerwise.layerwise_topology_namespace(make_pp_config("auto"), s1_fp8))
+
+        sched_int8, _, _ = make_pp_caches(int8_spec)
+        sched_bf16, _, _ = make_pp_caches(bf16_spec)
+        ns_int8 = mooncake_layerwise.layerwise_topology_namespace(make_pp_config("auto"), sched_int8)
+        ns_bf16 = mooncake_layerwise.layerwise_topology_namespace(make_pp_config("auto"), sched_bf16)
+        self.assertEqual(len({ns_fp8_auto, ns_int8, ns_bf16}), 3)
+
+        # Fallback without kv_cache_config still isolates explicit indexer_kv_dtype.
+        fallback = {
+            mooncake_layerwise.layerwise_topology_namespace(make_pp_config(mode))
+            for mode in ("auto", "fp8", "int8", "bf16")
+        }
+        self.assertEqual(len(fallback), 4)
+
+    def test_mooncake_hybrid_pp1_isolates_indexer_kv_formats(self):
+        mla_spec = AscendMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+
+        def bind_for(indexer_kv_dtype, idx_spec):
+            cfg = self.make_config(pp_size=1)
+            cfg.attention_config = SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype)
+            cache = SimpleNamespace(
+                pipeline_stages=(),
+                kv_cache_groups=[
+                    self.make_group(["model.layers.0.mla"], mla_spec),
+                    self.make_group(["model.layers.0.indexer"], idx_spec),
+                ],
+            )
+            return MooncakeBackend.bind_layerwise_keys(
+                vllm_config=cfg,
+                kv_cache_config=cache,
+                model_name="model",
+                use_hybrid=True,
+                grouped_block_size=[16, 16],
+            )
+
+        fp8_spec = AscendIndexerKPoolSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            scale_dim=1,
+            scale_dtype=torch.float32,
+            tokens_per_state=4,
+        )
+        int8_spec = AscendIndexerKPoolSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.int8,
+            scale_dim=1,
+            scale_dtype=torch.float16,
+            tokens_per_state=4,
+        )
+        bf16_spec = AscendIndexerKPoolSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            scale_dim=0,
+            scale_dtype=torch.int8,
+            tokens_per_state=4,
+        )
+
+        b_fp8_auto = bind_for("auto", fp8_spec)
+        b_fp8_explicit = bind_for("fp8", fp8_spec)
+        b_int8 = bind_for("int8", int8_spec)
+        b_bf16 = bind_for("bf16", bf16_spec)
+
+        self.assertEqual(b_fp8_auto.make_hit_check_keys(1, "hash", 1), b_fp8_explicit.make_hit_check_keys(1, "hash", 1))
+        keys_fp8 = set(b_fp8_auto.make_hit_check_keys(1, "hash", 1))
+        keys_int8 = set(b_int8.make_hit_check_keys(1, "hash", 1))
+        keys_bf16 = set(b_bf16.make_hit_check_keys(1, "hash", 1))
+        self.assertTrue(keys_fp8.isdisjoint(keys_int8))
+        self.assertTrue(keys_fp8.isdisjoint(keys_bf16))
+        self.assertTrue(keys_int8.isdisjoint(keys_bf16))

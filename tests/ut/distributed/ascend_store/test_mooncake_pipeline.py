@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import torch
 from numpy.typing import NDArray
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
@@ -25,6 +26,7 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise as protocol
@@ -511,6 +513,44 @@ class TestMooncakePipeline(unittest.TestCase):
             protocol.hybrid_block_key("model", "layout", 0, 16, "hash", 1),
             "model@mooncake_hybrid_v1:layout@group:0@block:16@hash@1",
         )
+
+    def test_pp_layout_namespace_and_hybrid_id_isolate_indexer_specs(self):
+        worker, _ = self.make_stage(0, MemoryRangeStore())
+        config = worker.vllm_config
+
+        def make_cache(dtype, scale_dim, scale_dtype):
+            return SimpleNamespace(
+                kv_cache_groups=[
+                    KVCacheGroupSpec(
+                        ["model.layers.0.kv"],
+                        FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.bfloat16),
+                    ),
+                    KVCacheGroupSpec(
+                        ["model.layers.0.indexer"],
+                        AscendIndexerKPoolSpec(
+                            block_size=16,
+                            num_kv_heads=1,
+                            head_size=128,
+                            dtype=dtype,
+                            scale_dim=scale_dim,
+                            scale_dtype=scale_dtype,
+                            tokens_per_state=4,
+                        ),
+                    ),
+                ]
+            )
+
+        caches = [
+            make_cache(torch.float8_e4m3fn, 1, torch.float32),
+            make_cache(torch.int8, 1, torch.float16),
+            make_cache(torch.bfloat16, 0, torch.int8),
+        ]
+        namespaces = [protocol.layerwise_topology_namespace(config, cache) for cache in caches]
+        layouts = [
+            protocol.hybrid_layout_id(cache, 2, namespace=ns) for cache, ns in zip(caches, namespaces, strict=True)
+        ]
+        self.assertEqual(len(set(namespaces)), 3)
+        self.assertEqual(len(set(layouts)), 3)
 
 
 if __name__ == "__main__":
