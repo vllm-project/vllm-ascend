@@ -1,0 +1,9 @@
+pr: 28408
+entries:
+  - category: performance
+    text: >-
+      Optimized paged FP8 NoPE sparse attention KV loads on Ascend A5 by
+      merging paired KV row copies, reducing single-operator attention latency
+      by 4.5% to 8.5% on contiguous sparse prefill and single-token decode
+      workloads with no configuration changes required.
+    hardware: [A5]
