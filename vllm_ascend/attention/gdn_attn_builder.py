@@ -1289,12 +1289,23 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     # Do not round at a boundary without a reserved cache page.
                     checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
             if self._USE_COMMON_KERNEL_METADATA:
-                non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
-                    self,
-                    prefill_query_start_loc_cpu,
-                    query_start_loc.device,
-                    build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
-                )
+                if (
+                    isinstance(self, AscendGDNPCPMetadataBuilder)
+                    and not num_decodes
+                    and not num_spec_decodes
+                    and spec_sequence_masks_cpu is None
+                    and self._can_use_pcp_host_chunks(query_start_loc.device)
+                ):
+                    non_spec_chunked_prefill_metadata = self._pcp_host_chunks(
+                        prefill_query_start_loc_cpu, query_start_loc.device
+                    )
+                else:
+                    non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
+                        self,
+                        prefill_query_start_loc_cpu,
+                        query_start_loc.device,
+                        build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
+                    )
                 # Common GDN/KDA callers also consume the upstream chunk fields.
                 chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64
                 chunk_offsets = non_spec_chunked_prefill_metadata.chunk_offsets_chunk64
@@ -1675,7 +1686,33 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    pass
+    # Each builder keeps only the last layout. Never cache request-dependent
+    # state indices, restore/scatter maps or device-side compaction masks.
+    _last_pcp_chunk: GDNChunkedPrefillMetadata | None = None
+
+    def _can_use_pcp_host_chunks(self, device: torch.device) -> bool:
+        if (
+            device.type != "npu"
+            or self._ascend_gdn_checkpoints
+            or self.vllm_config.model_config.dtype != torch.bfloat16
+        ):
+            return False
+
+        from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+
+        return AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
+
+    def _pcp_host_chunks(self, starts: torch.Tensor, device: torch.device) -> GDNChunkedPrefillMetadata:
+        # The CPU prefix sums include every request boundary. The same token
+        # count can represent a single long prompt or several shorter ones.
+        cached = self._last_pcp_chunk
+        if cached is not None and cached.cu_seqlens_host == tuple(starts.tolist()):
+            return copy(cached)
+
+        chunk = _build_non_spec_chunked_prefill_metadata(self, starts, device, build_device_metadata=False)
+        if chunk.keep_meta is None:
+            self._last_pcp_chunk = copy(chunk)
+        return chunk
 
 
 class AscendGDNPCPBackend(AscendGDNAttentionBackend):
