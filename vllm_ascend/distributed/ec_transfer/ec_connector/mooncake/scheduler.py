@@ -21,6 +21,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
 )
+from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.lazy_control import init_with_lazy_control
 
 
 class _StoreGetState(Enum):
@@ -50,7 +51,7 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
 
     def __init__(self, vllm_config: Any) -> None:
         """Initialize asynchronous GET admission budgets and request waiters."""
-        super().__init__(vllm_config)
+        init_with_lazy_control(super().__init__, vllm_config)
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
         extra = ec_config.ec_connector_extra_config
