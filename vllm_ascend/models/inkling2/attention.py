@@ -93,10 +93,10 @@ class AscendInkling2Attention(nn.Module):
         if count and k.device.type == "npu" and k.dtype == torch.bfloat16 and is_950():
             from vllm_ascend.device.device_op import DeviceOperator
 
-            reshape_and_cache = getattr(DeviceOperator, "reshape_and_cache")
+            reshape_and_cache = DeviceOperator.reshape_and_cache
             reshape_and_cache(
                 k[:count], v[:count], *owner.kv_cache, md.slot_mapping[:count], use_bnsd=head_major
-            )
+            )  # type: ignore[call-arg, misc]
         else:
             active, blocks, cols = batch.write_indices(md.slot_mapping, kc.shape[1])
             kc[blocks, cols] = k[active]
