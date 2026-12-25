@@ -1,4 +1,0 @@
-pr: 26949
-entries:
-  - category: performance
-    text: GLM-5.3-Flash sends 20% fewer activation bytes between pipeline stages with four BF16 mHC streams and no auxiliary hidden states.
