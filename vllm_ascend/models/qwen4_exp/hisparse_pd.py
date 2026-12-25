@@ -230,23 +230,24 @@ def _native_qsa_reads(
 class _PackedPage(NamedTuple):
     page_bytes: int
     tokens: int
-    heads: int
-    widths: tuple[int, ...]
+    components: Sequence[_MLAComponent]
 
 
 def _pack_c8_rows(pages: dict[int, _PackedPage]) -> None:
-    # Run after READ completes. P stores head-major planes, D packs all heads
-    # of K before all heads of V, then dynamic K scales and padding per token.
+    # P can mix NHD data and HND scales. D packs all heads of K before
+    # all heads of V, then dynamic K scales and padding per token.
     scratch = np.empty(max(layout.page_bytes for layout in pages.values()), dtype=np.uint8)
     for address, layout in pages.items():
         page = np.frombuffer((ctypes.c_uint8 * layout.page_bytes).from_address(address), dtype=np.uint8)
         rows = page.reshape(layout.tokens, -1)
         scratch[: layout.page_bytes] = page
         start = 0
-        for width in layout.widths:
-            end = start + width * layout.heads
-            plane = scratch[start * layout.tokens : end * layout.tokens].reshape(layout.heads, layout.tokens, width)
-            rows[:, start:end].reshape(layout.tokens, layout.heads, width)[:] = plane.swapaxes(0, 1)
+        for component in layout.components:
+            end = start + component.bytes_per_token
+            target = rows[:, start:end].reshape(layout.tokens, component.num_heads, -1)
+            if not component.token_major:
+                target = target.swapaxes(0, 1)
+            target[:] = scratch[start * layout.tokens : end * layout.tokens].reshape(target.shape)
             start = end
         rows[:, start:] = 0
 
@@ -546,11 +547,15 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
         bases: Sequence[int],
         remote_metadata: MooncakePPTransferMetadata,
     ) -> tuple[int, list[_MLAComponent]]:
-        """Read separate head-major K and V pages into one token-major Host page."""
+        """Read separate HND or NHD K and V pages into one token-major Host page."""
         page_bytes = self.block_lens[local_index][0]
         host_stride = self.block_strides[local_index][0]
         name = self.layer_names[local_index]
-        shape = (spec.num_kv_heads, spec.block_size, spec.head_size)
+        shape = (
+            (spec.block_size, spec.num_kv_heads, spec.head_size)
+            if name in getattr(remote_metadata, "nhd_layers", ())
+            else (spec.num_kv_heads, spec.block_size, spec.head_size)
+        )
         head_bytes = spec.head_size * spec.dtype.itemsize
         row_bytes = spec.num_kv_heads * head_bytes
         component_bytes = spec.block_size * row_bytes
@@ -620,7 +625,9 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
             raise ValueError("Quantized QSA HiSparse Pull Host page does not match the packed row layout")
 
         kv_width = dim // MXFP4_VALUES_PER_BYTE if kv_format is QSAKVCacheFormat.MXFP4_C4 else dim
-        kv_shape = (heads, tokens, kv_width)
+        nhd = self.layer_names[local_index] in getattr(remote_metadata, "nhd_layers", ())
+        axes = (tokens, heads) if nhd else (heads, tokens)
+        kv_shape = (*axes, kv_width)
         expected_shapes: list[tuple[int, ...]] = [kv_shape, kv_shape]
         # Only native MX pages consume the V-scale bank. The token-major
         # resolver uses calibrated V scales from the layer instead.
@@ -631,8 +638,8 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
             # Older producers omitted the final axis and have the same byte layout.
             expected_shapes.append((heads, tokens, 1))
         else:
-            v_scale_shape = (heads, MX_V_SCALE_TILES, dim * MX_SCALE_PACK_SIZE)
-            expected_shapes.extend(((heads, tokens, k_scale_bytes), v_scale_shape))
+            v_axes = (MX_V_SCALE_TILES, heads) if nhd else (heads, MX_V_SCALE_TILES)
+            expected_shapes.extend(((*axes, k_scale_bytes), (*v_axes, dim * MX_SCALE_PACK_SIZE)))
             v_scale_bytes = heads * MX_V_SCALE_TILES * dim * MX_SCALE_PACK_SIZE
             expected_lens.append(v_scale_bytes)
             if native:
@@ -657,8 +664,11 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
         components = []
         offset = 0
         for plane, width in enumerate(widths):
-            components.append(_MLAComponent(_BlockRegion(bases[plane], strides[plane]), width, offset))
-            offset += width
+            # INT8 keeps FP32 K scales in HND even when K/V are token-major.
+            token_major = nhd and (kv_format.is_mx or plane < 2)
+            region = _BlockRegion(bases[plane], strides[plane])
+            components.append(_MLAComponent(region, width, offset, heads, token_major))
+            offset += width // heads
         return row_bytes, components
 
     @override
@@ -812,13 +822,12 @@ class QSAHiSparsePullThread(_HiSparsePullThread):
             remote_chunks.append(sources)
             length_chunks.append(sizes)
             return
-        heads = spec.num_kv_heads
-        layout = _PackedPage(tokens * row_bytes, tokens, heads, tuple(c.bytes_per_token // heads for c in components))
+        layout = _PackedPage(tokens * row_bytes, tokens, components)
         local_dsts, remote_srcs, lengths = [], [], []
         for dst, src in pairs.items():
             page = local.block_addr(dst)
             for component in components:
-                local_dsts.append(page + tokens * component.host_row_offset_bytes)
+                local_dsts.append(page + tokens * component.num_heads * component.host_row_offset_bytes)
                 remote_srcs.append(component.region.block_addr(src))
                 lengths.append(tokens * component.bytes_per_token)
             packed[page] = layout
