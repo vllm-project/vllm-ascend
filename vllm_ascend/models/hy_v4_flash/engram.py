@@ -1285,11 +1285,11 @@ class FlashModelState(AscendModelState):
                     torch.ones(shape, dtype=scales_dtype, device=cache.device) if scales_dtype is not None else None,
                 )
             layer.decode_index_pages, layer.decode_index_scales = shared[key]
-            if scales_dtype is None:
-                if self._pool_refresh is None:
-                    capacity = self.vllm_config.scheduler_config.max_num_seqs
-                    self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
-                layer.pool_refresh = self._pool_refresh
+            # Both derived FP8 and BF16 scoring pages need admission refresh.
+            if self._pool_refresh is None:
+                capacity = self.vllm_config.scheduler_config.max_num_seqs
+                self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
+            layer.pool_refresh = self._pool_refresh
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Skip the runner snapshot only when eager batches recover exact lengths below."""

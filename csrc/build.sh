@@ -44,7 +44,7 @@ ENABLE_BUILT_CUSTOM=FALSE
 ENABLE_STATIC=FALSE
 ENABLE_EXPERIMENTAL=FALSE
 ASCEND_SOC_UNITS="ascend910b"
-SUPPORT_COMPUTE_UNIT_SHORT=("ascend310p" "ascend910b" "ascend910_93" "ascend950" "kirinx90" "ascend960dt" "ascend960pr")
+SUPPORT_COMPUTE_UNIT_SHORT=("ascend310p" "ascend910b" "ascend910_93" "ascend950" "kirinx90")
 CMAKE_BUILD_MODE=""
 BUILD_TYPE=""
 VERSION=""
@@ -446,7 +446,7 @@ function build_example()
     fi
 
     files=($(find ../ -path "*/${EXAMPLE_NAME}/examples/${pattern}*.cpp"))
-    if [[ "$ASCEND_SOC_UNITS" =~ ^ascend(950|960) ]]; then
+    if [[ "$ASCEND_SOC_UNITS" == "ascend950" ]]; then
         files+=($(find ../ -path "*/${EXAMPLE_NAME}/examples/arch35/${pattern}*.cpp"))
     fi
     if [[ "${EXAMPLE_MODE}" == "eager" ]]; then
@@ -1394,7 +1394,7 @@ function set_compute_unit_option() {
       for support_unit in "${SUPPORT_COMPUTE_UNIT_SHORT[@]}"; do
         lowercase_word=$(echo "$soc" | tr '[:upper:]' '[:lower:]')
         if [[ "$lowercase_word" == *"$support_unit"* ]]; then
-          COMPUTE_UNIT_SHORT="${COMPUTE_UNIT_SHORT:+${COMPUTE_UNIT_SHORT};}${support_unit}"
+          COMPUTE_UNIT_SHORT="$COMPUTE_UNIT_SHORT$support_unit;"
           break
         fi
       done
