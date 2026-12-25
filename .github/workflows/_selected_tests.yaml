@@ -148,6 +148,7 @@ jobs:
       - name: Checkout vllm-project/vllm repo
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           repository: vllm-project/vllm
           ref: ${{ inputs.vllm }}
           path: ./vllm-empty
@@ -174,6 +175,7 @@ jobs:
       - name: Checkout vllm-ascend repo
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           # A caller can point this at a fork branch (e.g. the main2main fix
           # chain's verification branch); empty falls back to this repository.
           repository: ${{ inputs.repository || github.repository }}
@@ -376,6 +378,10 @@ jobs:
         env:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b4"
+
+      - name: Install FlashInfer Ascend for A5 selected tests
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.dev20261223
 
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
@@ -632,7 +638,14 @@ jobs:
         - name: Checkout vllm-ascend source code
           uses: actions/checkout@v7
           with:
+            persist-credentials: false
             ref: ${{ inputs.ref || github.ref }}
+            sparse-checkout: |
+              .github/workflows/scripts/assemble_coverage.py
+              .github/workflows/scripts/merge_extra_recommended_tests.py
+              tests/coverage_settingInfo.xml
+              vllm_ascend/**
+            sparse-checkout-cone-mode: false
 
         - name: Download all coverage artifacts
           uses: actions/download-artifact@v8

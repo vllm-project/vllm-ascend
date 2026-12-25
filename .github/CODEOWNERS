@@ -3,6 +3,7 @@
 # Infra, CI
 /.gemini @wangxiyuan
 /.github @zhangxinyuehfad @czydyy
+/.github/workflows/bot_pr_labeler.yaml @zhangxinyuehfad @czydyy
 /.github/CODEOWNERS @wangxiyuan
 /tools @zhangxinyuehfad @czydyy
 /.gitignore @zhangxinyuehfad @czydyy
@@ -335,10 +336,10 @@
 /recipes/ @SOMEONEUNSEEN
 
 # tests
-/tests/ @wenjun91
+/tests/ @wenjun91 @CuixyHW
 # RLHF e2e tests
 /tests/e2e/common/rlhf/ @Ronald1995 @Liccol
-/tests/e2e/nightly @wenjun91
+/tests/e2e/nightly @wenjun91 @CuixyHW
 /tests/e2e/nightly/single_node/ops @Foriv
 /tests/e2e/nightly/single_node/ops/singlecard_ops/triton/ @Foriv @ShyRa1n
 /tests/e2e/nightly/single_node/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n

@@ -176,8 +176,6 @@ variants:
       - '--trust-remote-code'
       - '--quantization'
       - ascend
-    extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_910b: *container_a2
       ascend_910c: *container_a3
@@ -210,7 +208,6 @@ variants:
       - ascend
       - '--enable-prefix-caching'
     extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_OP_EXPANSION_MODE: AIV
     hardware_overrides:

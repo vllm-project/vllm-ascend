@@ -573,7 +573,7 @@ This is vLLM Ascend v0.30.0rc1, a model-focused release built on the v0.29 relea
 ### Dependencies
 
 - vLLM: v0.30.0
-- CANN: 9.2.0
+- CANN: 9.2.0 (validated reference; the official v0.30.0rc1 image ships with 9.1.0 and the v0.30.0rc2 image upgrades to 9.2.0)
 - Ascend HDK: 26.0.RC1
 - PyTorch / torch_npu: 2.10.0 / 2.10.0.post4
 - Triton Ascend: 3.2.2
