@@ -1,0 +1,7 @@
+pr: 28452
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a possible decode request failure when layerwise AscendStore
+      found a cached prefix that another connector was already transferring
+      through `MultiConnector`.
