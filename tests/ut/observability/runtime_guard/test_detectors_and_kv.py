@@ -2442,4 +2442,4 @@ def test_draft_logits_finite_truncated_device_metadata_is_unusable(tmp_path: Pat
     kwargs = proc.detectors.check_before_verify_draft.call_args.kwargs
     assert kwargs["draft_row_slots"] is None
     assert kwargs["cu_num_logits_dev"] is None
-    assert kwargs["cu_num_draft_tokens"] == [2, 2]
+    assert kwargs["cu_num_draft_tokens"] == [2, 4]  # cumulative: 2 + 2
