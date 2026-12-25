@@ -216,6 +216,19 @@ class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
     """
 
     def create_weights(self, layer: torch.nn.Module) -> None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        from vllm_ascend.utils import is_qfa_int8_kv_quant
+
+        if hasattr(layer, "impl") and is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
+            from vllm_ascend.attention.attention_int8_gqa import (
+                AscendQFA3Int8Impl,
+                AscendQFAInt8AttentionBackend,
+            )
+
+            layer.attn_backend = AscendQFAInt8AttentionBackend
+            layer.impl.__class__ = AscendQFA3Int8Impl
+
         # FP32 regardless of the model dtype: the scale is consumed as FP32 by
         # the backend, and creating it in the model dtype (e.g. BF16) would
         # round the FP32 calibration values on load (0.1 -> 0.10009765625)

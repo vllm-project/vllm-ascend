@@ -157,13 +157,6 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendAttentionBackendImpl"]:
-        # get_impl_cls can run without a config context (unit tests call it
-        # bare); no config means the QFA INT8 scheme is not enabled, so fall back to
-        # the default impl.
-        if is_qfa_int8_kv_quant(get_current_vllm_config_or_none()):
-            from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
-
-            return AscendQFA3Int8Impl
         return AscendAttentionBackendImpl
 
     @staticmethod
