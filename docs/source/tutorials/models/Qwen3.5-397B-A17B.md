@@ -1411,30 +1411,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export LD_LIBRARY_PATH=/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
 export ASCEND_BUFFER_POOL="0:0"
-export FLASHINFER_NPU_JIT_DISABLE=1
 
-export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
-import json
-from flashinfer._resources import data_root
-prefixes=('ascendc/attention/quant_flash_attn/native/',
-          'ascendc/attention/quant_flash_attn_metadata/native/')
-matched={p: [] for p in prefixes}
-for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
-    kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
-    for p in prefixes:
-        if kid.startswith(p):
-            pkg=json.loads((m.parent/'op-package.json').read_text())
-            matched[p].append(str(m.parent/pkg['vendor_path']))
-for p, vs in matched.items():
-    if len(vs) != 1:
-        if not vs:
-            reason='the operator package is missing (non-standard flashinfer wheel?)'
-        else:
-            reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
-        raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
-                         % (p, len(vs), ', '.join(vs) or 'none', reason))
-print(':'.join(v[0] for v in matched.values()))")
-echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
 vllm serve "${MODEL_PATH}" \
   --enable-auto-tool-choice \
   --tool-call-parser qwen3_coder \
@@ -1528,30 +1505,6 @@ export ASCEND_RT_VISIBLE_DEVICES="${1:-0,1,2,3,4,5,6,7}"
 export LD_LIBRARY_PATH=/usr/local/Ascend/cann/opp/vendors/custom_transformer/op_api/lib:$LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=/usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake:$LD_LIBRARY_PATH
 export ASCEND_BUFFER_POOL="0:0"
-export FLASHINFER_NPU_JIT_DISABLE=1
-
-export ASCEND_CUSTOM_OPP_PATH=$(python3 -c "
-import json
-from flashinfer._resources import data_root
-prefixes=('ascendc/attention/quant_flash_attn/native/',
-          'ascendc/attention/quant_flash_attn_metadata/native/')
-matched={p: [] for p in prefixes}
-for m in sorted((data_root()/'op_packages').glob('*/manifest.json')):
-    kid=str(json.loads(m.read_text())['spec'].get('kernel_id',''))
-    for p in prefixes:
-        if kid.startswith(p):
-            pkg=json.loads((m.parent/'op-package.json').read_text())
-            matched[p].append(str(m.parent/pkg['vendor_path']))
-for p, vs in matched.items():
-    if len(vs) != 1:
-        if not vs:
-            reason='the operator package is missing (non-standard flashinfer wheel?)'
-        else:
-            reason='several SoC variants are installed (uninstall the flashinfer wheel that does not match this machine)'
-        raise SystemExit('%s: expected exactly one vendor path, got %d (%s); %s'
-                         % (p, len(vs), ', '.join(vs) or 'none', reason))
-print(':'.join(v[0] for v in matched.values()))")
-echo "ASCEND_CUSTOM_OPP_PATH=$ASCEND_CUSTOM_OPP_PATH"  # must show two colon-joined vendor paths
 
 vllm serve "${MODEL_PATH}" \
   --enable-auto-tool-choice \
@@ -1571,7 +1524,7 @@ vllm serve "${MODEL_PATH}" \
   --gpu-memory-utilization 0.90 \
   --quantization ascend \
   --kv-cache-dtype int8 \
-  --no-enable-prefix-caching \
+  --enable-prefix-caching \
   --async-scheduling \
   --all2all-backend allgather_reducescatter \
   --mm-processor-cache-gb 0 \
@@ -1620,12 +1573,11 @@ Common Issues Tip: If the decode node fails to initialize, check that `--data-pa
 - Decode uses `--data-parallel-size 4` and `--tensor-parallel-size 2`. This creates 4 DP groups with TP2 on one node, and the EP world size stays 8.
 - `--max-num-batched-tokens` is larger on the prefill node and smaller on the decode node because prefill is prompt-token intensive while decode is latency sensitive.
 - `--kv-cache-dtype int8` enables int8 KV cache and must match the checkpoint's KV quantization recipe.
-- Prefix caching is enabled on Prefill and disabled on Decode in this recipe.
+- Prefix caching is enabled on both Prefill and Decode in this recipe.
 - `scheduler_config.recompute_scheduler_enable` sends requests back to the prefill side to recompute KV cache when decode KV cache is insufficient. Enable it only on the decode node in PD mode.
 - `--kv-transfer-config` sets `MooncakeConnectorV2`. `kv_role` is `kv_producer` on prefill and `kv_consumer` on decode, and both sides must declare the same topology: prefill DP1/TP8 and decode DP4/TP2.
 - `kv_connector_extra_config.prefill.dp_size/tp_size` and `decode.dp_size/tp_size` must match the actual global DP and TP layout.
 - `--compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'` is recommended on the decode node to reduce decode dispatch overhead.
-- `ASCEND_CUSTOM_OPP_PATH` points to the FlashInfer NPU operator packages. The inline Python snippet fails fast when exactly one vendor path per kernel prefix cannot be resolved.
 
 Run the two scripts on their respective hosts after filling in each host's NIC, IP, and model path. The HTTP ports are fixed in the scripts: Prefill uses 30050 and Decode uses 30060. Both device lists default to NPUs 0-7; `run_d.sh` accepts an optional device list as its first argument. The connector topology is fixed to prefill DP1/TP8 and decode DP4/TP2; changing it also requires updating the connector JSON on both sides and the device allocation. Set the A2 proxy's `--prefiller-ports` and `--decoder-ports` in [Section 5.6.3](#563-proxy) to 30050 and 30060.
 
