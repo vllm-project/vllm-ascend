@@ -2958,6 +2958,13 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 reader = workers[0]
                 reader.m_store.exists.side_effect = lambda keys, stored=stored: [int(key in stored) for key in keys]
                 self.assertEqual(reader.lookup_scheduler(tokens, hashes), StoreLookupResult(tokens))
+                # Evict one shard of the first block while it is still local.
+                stored.remove(shards[1][0])
+                self.assertEqual(reader.lookup_scheduler(tokens, hashes), StoreLookupResult(0))
+                self.assertEqual(
+                    reader.lookup_scheduler(tokens, hashes, hbm_hit_tokens=block_size), StoreLookupResult(tokens)
+                )
+                stored.add(shards[1][0])
                 stored.remove(shards[1][1])
                 self.assertEqual(reader.lookup_scheduler(tokens, hashes), StoreLookupResult(block_size))
 

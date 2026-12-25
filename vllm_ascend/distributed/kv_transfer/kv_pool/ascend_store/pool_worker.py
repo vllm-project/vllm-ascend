@@ -1433,7 +1433,12 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                     )
                 else:
                     group_hits = self.find_all_continuous_hit_positions(
-                        multi_tp_values, ends, num_block, max_hit_position, self.cache_transfer_granularity
+                        multi_tp_values,
+                        ends,
+                        num_block,
+                        max_hit_position,
+                        self.cache_transfer_granularity,
+                        hbm_hit_tokens=0 if use_layerwise else hbm_hit_tokens,
                     )
                 if not group_hits:
                     return StoreLookupResult(0)
@@ -1505,13 +1510,14 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
 
     @staticmethod
     def find_all_continuous_hit_positions(
-        arr, ends, num_blocks: int, max_hit_position: int, cache_transfer_granularity: int
+        arr, ends, num_blocks: int, max_hit_position: int, cache_transfer_granularity: int, hbm_hit_tokens: int = 0
     ) -> list[int]:
         hits: list[int] = []
         for i in range(num_blocks):
             if ends[i] > max_hit_position:
                 break
-            if all(row[i] == 1 for row in arr):
+            # An evicted pool shard cannot break a prefix already covered by local HBM.
+            if ends[i] <= hbm_hit_tokens or all(row[i] == 1 for row in arr):
                 if ends[i] % cache_transfer_granularity == 0:
                     hits.append(ends[i])
             else:
