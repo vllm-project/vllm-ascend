@@ -24,6 +24,7 @@ silently turn the comparison into apples-to-oranges, so the parity and the
 caching contract are pinned here.
 """
 
+import json
 from fnmatch import fnmatch
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -60,60 +61,39 @@ def _flag_map(args: list[str]) -> dict[str, str | bool]:
     return flags
 
 
-def test_reference_and_lane_differ_only_in_the_load_path():
+@pytest.mark.parametrize(
+    ("backend", "tp", "memory"),
+    [("npu_ipc", 2, 0.45), ("hccl", 1, GPU_MEMORY_UTILIZATION)],
+)
+def test_reference_and_lane_differ_only_in_the_load_path(backend: str, tp: int, memory: float):
     lane = _flag_map(
         live_update_serve_args(
-            QWEN35_CASE,
-            backend="hccl",
-            port=PORT,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+            QWEN35_CASE, backend=backend, port=PORT, gpu_memory_utilization=memory, tensor_parallel_size=tp
         )
     )
     reference = _flag_map(
-        reference_serve_args(
-            QWEN35_CASE,
-            port=PORT,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-        )
+        reference_serve_args(QWEN35_CASE, port=PORT, gpu_memory_utilization=memory, tensor_parallel_size=tp)
     )
 
-    # The lane starts dummy and transfers live; the reference loads W at startup
-    # under the case's own model name and tokenizer.
     assert lane.pop("--load-format") == "dummy"
-    assert lane.pop("--weight-transfer-config") == '{"backend": "hccl"}'
+    assert json.loads(str(lane.pop("--weight-transfer-config"))) == {"backend": backend}
     assert reference.pop("--tokenizer") == QWEN35_CASE.model
     assert reference.pop("--served-model-name") == QWEN35_CASE.model
     assert "--load-format" not in reference
-
     assert lane == reference
 
-
-def test_reference_and_lane_share_the_measurement_conditions():
-    reference = _flag_map(reference_serve_args(QWEN35_CASE, port=PORT, gpu_memory_utilization=0.45))
-    lane = _flag_map(live_update_serve_args(QWEN35_CASE, backend="npu_ipc", port=PORT, gpu_memory_utilization=0.45))
-
-    # Everything that could move a logprob has to match, including the graph
-    # mode and the NZ layout, or the comparison proves nothing.
-    for flag in (
+    # Both servers could silently lose a required flag through their shared builder.
+    assert {
         "--dtype",
-        "--compilation-config",
         "--max-model-len",
-        "--gpu-memory-utilization",
-        "--tensor-parallel-size",
         "--additional-config",
         "--hf-overrides",
         "--distributed-executor-backend",
-    ):
-        assert lane[flag] == reference[flag], flag
-    compilation_config = lane["--compilation-config"]
-    assert isinstance(compilation_config, str)
-    assert compilation_config.startswith('{"cudagraph_mode": "FULL_DECODE_ONLY"')
-    # The one-card lane sleeps level 2 before every transfer, which only hands
-    # HBM back while the engine's weights and KV cache live in the CaMem pool.
-    # Both builders enable it so the reference is a startup load under the very
-    # same allocation pool instead of a differently-allocated one; the reference
-    # itself never sleeps.
-    assert lane["--enable-sleep-mode"] is reference["--enable-sleep-mode"] is True
+    } <= lane.keys()
+    assert lane["--tensor-parallel-size"] == str(tp)
+    assert lane["--gpu-memory-utilization"] == str(memory)
+    assert json.loads(str(lane["--compilation-config"]))["cudagraph_mode"] == "FULL_DECODE_ONLY"
+    assert lane["--enable-sleep-mode"] is True
 
 
 @pytest.fixture
