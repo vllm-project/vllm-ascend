@@ -58,8 +58,10 @@ def _load_production():
         "__name__": __name__,
         "np": np,
         "logger": logging.getLogger(__name__),
+        "Mapping": Mapping,
         "MambaSpec": _MambaSpec,
         "KVCacheGroup": _NativeKVCacheGroup,
+        "KVPPConfig": SimpleNamespace(from_vllm_config=lambda _cfg: SimpleNamespace(size=1)),
         "resolve_dcp_kv_block_size": lambda group, dcp_world_size: (
             group.block_size * (dcp_world_size if group.dcp_sharded else 1)
         ),
@@ -99,7 +101,31 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
-    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
+    tree = ast.parse((_STORE / "backend/layerwise_keys.py").read_text(encoding="utf-8"))
+    constants = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "_SPEC_QUANT_FLAGS" for target in node.targets)
+    ]
+    exec(compile(ast.Module(body=constants, type_ignores=[]), "layerwise_keys_constants", "exec"), namespace)
+    load(
+        "backend/layerwise_keys.py",
+        {
+            "LayerwiseKeyBuilder",
+            "_is_dtype_value",
+            "_iter_group_specs",
+            "_normalize_dtype_name",
+            "_spec_dtype_signature",
+            "group_dtype_signature",
+            "layerwise_cp_layout_digest",
+            "resolved_kv_cache_dtype_signatures",
+        },
+    )
+    load(
+        "backend/mooncake_layerwise.py",
+        {"group_block_size_signature", "hybrid_layout_id", "layerwise_topology_namespace"},
+    )
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
@@ -523,6 +549,142 @@ class TestMemcachePCPDCP(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dcp_rank is required"):
             builder.make_partial_key("model", "r", 0, 1, 20, 0)
         self.assertNotIn("@dcp_rank:", builder.make_full_key(1, "hash", 0, 0, 3))
+
+    def test_layout_digests_isolate_resolved_indexer_dtypes_and_scales(self):
+        cp_digest = self.production["layerwise_cp_layout_digest"]
+        pp_namespace = self.production["layerwise_topology_namespace"]
+        hybrid_id = self.production["hybrid_layout_id"]
+
+        def make_pp_config(indexer_kv_dtype: str = "auto"):
+            cfg = self.config(pp=2, tp=2, pcp=2, dcp=4)
+            cfg.parallel_config.rank = 0
+            cfg.model_config.get_layers_start_end_indices = lambda p: ((0, 8), (8, 16))[
+                p.rank // (p.tensor_parallel_size * p.prefill_context_parallel_size)
+            ]
+            cfg.attention_config = SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype)
+            return cfg
+
+        def make_kv(indexer_spec, *, empty_stage_indexer=False, with_global=True, owner_stages=None):
+            attn_spec = SimpleNamespace(dtype="torch.bfloat16", block_size=16, dcp_sharded=True)
+            attn_group = _NativeKVCacheGroup(
+                kv_cache_specs={"layers.0.attn": attn_spec}, block_size=16, dcp_sharded=True
+            )
+            global_indexer = _NativeKVCacheGroup(
+                kv_cache_specs={"layers.0.indexer": indexer_spec}, block_size=16, dcp_sharded=True
+            )
+            local_indexer = (
+                _NativeKVCacheGroup(kv_cache_specs={}, block_size=16, dcp_sharded=True)
+                if empty_stage_indexer
+                else global_indexer
+            )
+            kv = SimpleNamespace(
+                kv_cache_groups=[attn_group, local_indexer],
+                global_kv_cache_groups=(attn_group, global_indexer) if with_global else (),
+            )
+            if owner_stages is not None:
+                kv.pp_group_owner_stages = owner_stages
+            return kv
+
+        fp8_spec = SimpleNamespace(
+            dtype="torch.float8_e4m3fn", scale_dim=1, scale_dtype="torch.float32", block_size=16, dcp_sharded=True
+        )
+        int8_spec = SimpleNamespace(
+            dtype="torch.int8", scale_dim=1, scale_dtype="torch.float16", block_size=16, dcp_sharded=True
+        )
+        bf16_spec = SimpleNamespace(dtype="torch.bfloat16", scale_dim=0, block_size=16, dcp_sharded=True)
+        c8_fp8_spec = SimpleNamespace(
+            dtype="torch.float8_e4m3fn",
+            scale_dim=1,
+            scale_dtype="torch.float32",
+            cache_sparse_li_c8=True,
+            block_size=16,
+            dcp_sharded=True,
+        )
+
+        # Same-width fp8 vs int8, bf16, and quant-flag variants must all produce distinct digests.
+        cfg_auto = make_pp_config("auto")
+        cfg_fp8 = make_pp_config("fp8")
+        cfg_int8 = make_pp_config("int8")
+        kv_fp8 = make_kv(fp8_spec)
+        kv_int8 = make_kv(int8_spec)
+        kv_bf16 = make_kv(bf16_spec)
+        kv_c8_fp8 = make_kv(c8_fp8_spec)
+
+        cp_digests = [cp_digest(cfg_auto, kv, [128, 128]) for kv in (kv_fp8, kv_int8, kv_bf16, kv_c8_fp8)]
+        self.assertEqual(len(set(cp_digests)), 4)
+
+        pp_namespaces = [pp_namespace(cfg_auto, kv) for kv in (kv_fp8, kv_int8, kv_bf16, kv_c8_fp8)]
+        self.assertEqual(len(set(pp_namespaces)), 4)
+
+        for kv in (kv_fp8, kv_int8, kv_bf16, kv_c8_fp8):
+            for idx, group in enumerate(kv.kv_cache_groups):
+                group.layer_names = list(group.kv_cache_specs)
+        hybrid_ids = [hybrid_id(kv, tp_size=2) for kv in (kv_fp8, kv_int8, kv_bf16, kv_c8_fp8)]
+        self.assertEqual(len(set(hybrid_ids)), 4)
+
+        # "auto" resolved to fp8 on A5 must match explicit "fp8" (no spurious cache miss),
+        # while "auto" resolved to int8 on A3 must never collide with A5 "auto".
+        self.assertEqual(cp_digest(cfg_auto, kv_fp8, [128, 128]), cp_digest(cfg_fp8, kv_fp8, [128, 128]))
+        self.assertEqual(pp_namespace(cfg_auto, kv_fp8), pp_namespace(cfg_fp8, kv_fp8))
+        self.assertEqual(cp_digest(cfg_auto, kv_int8, [128, 128]), cp_digest(cfg_int8, kv_int8, [128, 128]))
+        self.assertNotEqual(cp_digest(cfg_auto, kv_fp8, [128, 128]), cp_digest(cfg_auto, kv_int8, [128, 128]))
+        self.assertNotEqual(pp_namespace(cfg_auto, kv_fp8), pp_namespace(cfg_auto, kv_int8))
+
+        # Empty PP-projected stage agrees with scheduler when global_kv_cache_groups is present.
+        kv_fp8_empty_stage = make_kv(fp8_spec, empty_stage_indexer=True, with_global=True)
+        for group in kv_fp8_empty_stage.kv_cache_groups:
+            group.layer_names = list(group.kv_cache_specs)
+        self.assertEqual(cp_digest(cfg_auto, kv_fp8_empty_stage, [128, 128]), cp_digest(cfg_auto, kv_fp8, [128, 128]))
+        self.assertEqual(pp_namespace(cfg_auto, kv_fp8_empty_stage), pp_namespace(cfg_auto, kv_fp8))
+        self.assertEqual(
+            hybrid_id(kv_fp8_empty_stage, tp_size=2, namespace=pp_namespaces[0]),
+            hybrid_id(kv_fp8, tp_size=2, namespace=pp_namespaces[0]),
+        )
+
+        # Legacy v0.35.0 PP owner map without global_kv_cache_groups stays stage-consistent.
+        owners = {0: (0, 1), 1: (1,)}
+        kv_legacy_stage0 = make_kv(fp8_spec, empty_stage_indexer=True, with_global=False, owner_stages=owners)
+        kv_legacy_stage1 = make_kv(fp8_spec, empty_stage_indexer=False, with_global=False, owner_stages=owners)
+        for kv in (kv_legacy_stage0, kv_legacy_stage1):
+            for group in kv.kv_cache_groups:
+                group.layer_names = list(group.kv_cache_specs)
+        self.assertEqual(
+            cp_digest(cfg_auto, kv_legacy_stage0, [128, 128]), cp_digest(cfg_auto, kv_legacy_stage1, [128, 128])
+        )
+        self.assertEqual(pp_namespace(cfg_auto, kv_legacy_stage0), pp_namespace(cfg_auto, kv_legacy_stage1))
+        self.assertEqual(
+            hybrid_id(kv_legacy_stage0, tp_size=2, namespace="pp"),
+            hybrid_id(kv_legacy_stage1, tp_size=2, namespace="pp"),
+        )
+
+        # Fallback to explicit attention_config.indexer_kv_dtype when kv_cache_config is None.
+        self.assertNotEqual(cp_digest(cfg_fp8, None, [128]), cp_digest(cfg_int8, None, [128]))
+        self.assertNotEqual(cp_digest(cfg_fp8, None, [128]), cp_digest(cfg_auto, None, [128]))
+        self.assertNotEqual(pp_namespace(cfg_fp8, None), pp_namespace(cfg_int8, None))
+        self.assertNotEqual(pp_namespace(cfg_fp8, None), pp_namespace(cfg_auto, None))
+
+        # MambaSpec multi-dtype tuples and UniformType wrappers are handled canonically.
+        mamba_fp32 = SimpleNamespace(dtypes=("torch.float32", "torch.bfloat16"), block_size=32, dcp_sharded=False)
+        mamba_fp16 = SimpleNamespace(dtypes=("torch.float16", "torch.bfloat16"), block_size=32, dcp_sharded=False)
+        self.assertNotEqual(
+            cp_digest(cfg_auto, make_kv(mamba_fp32), [128, 32]),
+            cp_digest(cfg_auto, make_kv(mamba_fp16), [128, 32]),
+        )
+        wrapped = SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(
+                    layer_names=["layers.0.attn"],
+                    kv_cache_spec=SimpleNamespace(kv_cache_specs={"layers.0.attn": SimpleNamespace(dtype="bfloat16")}),
+                    block_size=16,
+                ),
+                SimpleNamespace(
+                    layer_names=["layers.0.indexer"],
+                    kv_cache_spec=SimpleNamespace(kv_cache_specs={"layers.0.indexer": fp8_spec}),
+                    block_size=16,
+                ),
+            ]
+        )
+        self.assertEqual(hybrid_id(wrapped, tp_size=2), hybrid_id(kv_fp8, tp_size=2))
 
 
 if __name__ == "__main__":

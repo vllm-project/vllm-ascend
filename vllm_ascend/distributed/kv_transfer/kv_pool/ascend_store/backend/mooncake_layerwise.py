@@ -17,7 +17,10 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    layerwise_cp_layout_digest,
+    resolved_kv_cache_dtype_signatures,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -104,6 +107,13 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     )
     if kvpp_namespace:
         identity += (kvpp_namespace,)
+    dtype_signatures = resolved_kv_cache_dtype_signatures(
+        vllm_config,
+        kv_cache_config,
+        pp_size=parallel.pipeline_parallel_size,
+    )
+    if dtype_signatures is not None:
+        identity += (dtype_signatures,)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return f"mooncake_pp_v4:{digest}"
 
@@ -199,7 +209,10 @@ def hybrid_layout_id(kv_cache_config, tp_size: int = 1, *, namespace: str = "") 
     # No default= fallback on purpose: anything non-serializable here would have
     # to come from a repr that can differ per process, which is exactly the bug
     # this hash must never reacquire. Fail loudly instead.
-    identity = (namespace, tp_size, groups) if namespace else (tp_size, groups)
+    identity: tuple[Any, ...] = (namespace, tp_size, groups) if namespace else (tp_size, groups)
+    dtype_signatures = resolved_kv_cache_dtype_signatures(None, kv_cache_config)
+    if dtype_signatures is not None:
+        identity += (dtype_signatures,)
     encoded = json.dumps(identity, sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest()
 

@@ -5,7 +5,7 @@
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +15,110 @@ from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
+
+_SPEC_QUANT_FLAGS = (
+    "cache_sparse_li_c8",
+    "cache_sparse_li_c4",
+    "cache_sparse_sfa_c8",
+    "cache_sparse_sfa_turboquant",
+    "cache_sparse_sfa_hif8",
+)
+
+
+def _is_dtype_value(value: Any) -> bool:
+    return isinstance(value, str) or type(value).__name__ == "dtype"
+
+
+def _normalize_dtype_name(dtype: Any) -> str:
+    return str(dtype).removeprefix("torch.")
+
+
+def _iter_group_specs(group: Any) -> list[Any]:
+    specs_map = getattr(group, "kv_cache_specs", None)
+    if isinstance(specs_map, Mapping):
+        raw_specs = list(specs_map.values())
+    else:
+        single = getattr(group, "kv_cache_spec", None)
+        raw_specs = [single] if single is not None else []
+    specs: list[Any] = []
+    for spec in raw_specs:
+        nested = getattr(spec, "kv_cache_specs", None)
+        if isinstance(nested, Mapping):
+            specs.extend(nested.values())
+        elif spec is not None:
+            specs.append(spec)
+    return specs
+
+
+def _spec_dtype_signature(spec: Any) -> tuple[Any, ...] | None:
+    dtypes = getattr(spec, "dtypes", None)
+    dtype = getattr(spec, "dtype", None)
+    if isinstance(dtypes, (tuple, list)) and dtypes and all(_is_dtype_value(d) for d in dtypes):
+        primary: tuple[str, ...] = tuple(_normalize_dtype_name(d) for d in dtypes)
+    elif _is_dtype_value(dtype):
+        primary = (_normalize_dtype_name(dtype),)
+    else:
+        return None
+    raw_scale_dim = getattr(spec, "scale_dim", 0)
+    scale_dim = (
+        raw_scale_dim
+        if isinstance(raw_scale_dim, int) and not isinstance(raw_scale_dim, bool) and raw_scale_dim > 0
+        else 0
+    )
+    raw_scale_dtype = getattr(spec, "scale_dtype", None) if scale_dim else None
+    scale_dtype = _normalize_dtype_name(raw_scale_dtype) if _is_dtype_value(raw_scale_dtype) else ""
+    flags = tuple(flag for flag in _SPEC_QUANT_FLAGS if getattr(spec, flag, False) is True)
+    if not scale_dim and not flags:
+        return (primary,)
+    return (primary, scale_dim, scale_dtype, flags)
+
+
+def group_dtype_signature(group: Any) -> tuple[tuple[Any, ...], ...]:
+    """Canonical per-group dtype and quantization-scale signature."""
+    return tuple(sorted({sig for spec in _iter_group_specs(group) if (sig := _spec_dtype_signature(spec)) is not None}))
+
+
+def resolved_kv_cache_dtype_signatures(
+    vllm_config: Any,
+    kv_cache_config: Any,
+    *,
+    pp_size: int | None = None,
+) -> tuple[Any, ...] | None:
+    """Resolve per-group KV cache dtype signatures consistently across roles.
+
+    Prefer global group specs so the scheduler and every projected PP stage
+    derive the same signature even when a stage owns no layers in a group.
+    Fall back to explicit ``attention_config.indexer_kv_dtype`` only when no
+    resolved cache specs are available.
+    """
+    if kv_cache_config is not None:
+        local_groups = tuple(getattr(kv_cache_config, "kv_cache_groups", None) or ())
+        global_groups = tuple(getattr(kv_cache_config, "global_kv_cache_groups", None) or ())
+        use_global = bool(global_groups) and (not local_groups or len(global_groups) == len(local_groups))
+        source_groups = global_groups if use_global else local_groups
+        owner_stages = None if use_global else getattr(kv_cache_config, "pp_group_owner_stages", None)
+        expected_stages = 0
+        if isinstance(owner_stages, Mapping) and owner_stages:
+            expected_stages = (
+                pp_size if pp_size is not None else max((len(stages) for stages in owner_stages.values()), default=0)
+            )
+        per_group: list[tuple[tuple[Any, ...], ...]] = []
+        for group_id, group in enumerate(source_groups):
+            if (
+                expected_stages > 1
+                and isinstance(owner_stages, Mapping)
+                and len(owner_stages.get(group_id, ())) < expected_stages
+            ):
+                per_group.append(())
+            else:
+                per_group.append(group_dtype_signature(group))
+        if any(per_group):
+            return tuple(per_group)
+    attention_config = getattr(vllm_config, "attention_config", None) if vllm_config is not None else None
+    indexer_kv_dtype = getattr(attention_config, "indexer_kv_dtype", None)
+    if isinstance(indexer_kv_dtype, str) and indexer_kv_dtype and indexer_kv_dtype != "auto":
+        return ("indexer_kv_dtype", indexer_kv_dtype)
+    return None
 
 
 def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
@@ -47,7 +151,7 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
     spec_hash = getattr(speculative, "_ascend_cp_pool_spec_hash", None)
     if speculative is not None and not isinstance(spec_hash, str):
         spec_hash = hash_config(speculative)
-    identity = (
+    identity: tuple[Any, ...] = (
         str(model.model),
         str(getattr(revision, "resolved", revision)),
         str(getattr(model, "code_revision", None)),
@@ -62,6 +166,13 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: Any, block_siz
         partitions,
         block_sizes,
     )
+    dtype_signatures = resolved_kv_cache_dtype_signatures(
+        vllm_config,
+        kv_cache_config,
+        pp_size=parallel.pipeline_parallel_size,
+    )
+    if dtype_signatures is not None:
+        identity += (dtype_signatures,)
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 

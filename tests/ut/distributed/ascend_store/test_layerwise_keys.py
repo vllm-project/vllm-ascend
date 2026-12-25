@@ -539,3 +539,62 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         ]
         self.assertNotEqual(builders[0].make_full_key(0, "hash", 0, 0), builders[0].make_full_key(1, "hash", 0, 0))
         self.assertNotEqual(builders[0].make_full_key(1, "hash", 0, 0), builders[1].make_full_key(1, "hash", 0, 0))
+
+    def test_layerwise_keys_isolate_resolved_indexer_kv_dtypes(self):
+        attn_spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.bfloat16)
+        fp8_indexer = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float8_e4m3fn)
+        int8_indexer = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.int8)
+
+        def make_cache(indexer_spec):
+            groups = [
+                self.make_group(["model.layers.0.kv"], attn_spec),
+                self.make_group(["model.layers.0.indexer"], indexer_spec),
+            ]
+            return SimpleNamespace(pipeline_stages=(), kv_cache_groups=groups, global_kv_cache_groups=tuple(groups))
+
+        fp8_cache = make_cache(fp8_indexer)
+        int8_cache = make_cache(int8_indexer)
+
+        for pp_size, stacked_cp in ((1, False), (2, False), (1, True)):
+            with self.subTest(pp_size=pp_size, stacked_cp=stacked_cp):
+                cfg_auto = self.make_config(pp_size)
+                cfg_auto.attention_config = SimpleNamespace(indexer_kv_dtype="auto")
+                cfg_fp8 = deepcopy(cfg_auto)
+                cfg_fp8.attention_config.indexer_kv_dtype = "fp8"
+                if stacked_cp:
+                    for cfg in (cfg_auto, cfg_fp8):
+                        cfg.model_config.use_mla = True
+                        cfg.parallel_config.prefill_context_parallel_size = 2
+                        cfg.parallel_config.decode_context_parallel_size = 2
+                        cfg.parallel_config.cp_kv_cache_interleave_size = 16
+                sizes = [32, 32] if stacked_cp else [16, 16]
+                b_auto_fp8 = MooncakeBackend.bind_layerwise_keys(
+                    vllm_config=cfg_auto,
+                    kv_cache_config=fp8_cache,
+                    model_name="model",
+                    use_hybrid=True,
+                    grouped_block_size=sizes,
+                )
+                b_explicit_fp8 = MooncakeBackend.bind_layerwise_keys(
+                    vllm_config=cfg_fp8,
+                    kv_cache_config=fp8_cache,
+                    model_name="model",
+                    use_hybrid=True,
+                    grouped_block_size=sizes,
+                )
+                b_auto_int8 = MooncakeBackend.bind_layerwise_keys(
+                    vllm_config=cfg_auto,
+                    kv_cache_config=int8_cache,
+                    model_name="model",
+                    use_hybrid=True,
+                    grouped_block_size=sizes,
+                )
+                self.assertEqual(
+                    b_auto_fp8.make_hit_check_keys(1, "hash", 1),
+                    b_explicit_fp8.make_hit_check_keys(1, "hash", 1),
+                )
+                self.assertTrue(
+                    set(b_auto_fp8.make_hit_check_keys(1, "hash", 1)).isdisjoint(
+                        b_auto_int8.make_hit_check_keys(1, "hash", 1)
+                    )
+                )
