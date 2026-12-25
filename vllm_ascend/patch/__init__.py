@@ -28,6 +28,21 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * worker/patch_encoder_budget.py:
+#   Target: vllm.multimodal.encoder_budget.MultiModalBudget.__init__.
+#   Why: Upstream constructs `tower_modalities` as an unordered set, so
+#        `mm_max_toks_per_item` inherits a per-process PYTHONHASHSEED order.
+#        On TP > 1 multi-modality models, workers can encode modalities in
+#        different orders during `measure_encoder_output_widths()` (EC
+#        producer / `ec_both`) or extra-modality profiling, causing HCCL
+#        AllReduce size mismatch (`EI0005`).
+#   How: Wrap `MultiModalBudget.__init__` in place to sort
+#        `mm_max_toks_per_item`, `mm_max_items_per_prompt`, and
+#        `mm_max_items_per_batch` by modality name after initialization.
+#   Related PR: https://github.com/vllm-project/vllm/pull/77194
+#   Future plan: Remove once both the release and verified-main vLLM pins
+#                include upstream PR #77194.
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.

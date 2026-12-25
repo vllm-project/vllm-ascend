@@ -29,6 +29,7 @@ if HAS_TRITON:
 
 import vllm_ascend.patch.worker.patch_distributed  # noqa
 import vllm_ascend.patch.worker.patch_dummy_weight  # noqa
+import vllm_ascend.patch.worker.patch_encoder_budget  # noqa
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
 
