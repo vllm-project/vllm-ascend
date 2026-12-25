@@ -3,7 +3,6 @@ import functools
 import json
 import os
 import threading
-import time
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -304,56 +303,56 @@ def _inject_store_qos(extra_config: dict[str, Any] | None) -> None:
     )
 
 
-# Mooncake's store client stops waiting for a batch after this many seconds
-# and reports its keys as TRANSFER_FAIL while the native transfer keeps
-# running (mooncake-store/src/transfer_task.cpp, timeout_milliseconds).
-MOONCAKE_STORE_WAIT_TIMEOUT_S = 60.0
-# Mooncake's Ascend direct transport default transfer timeout, in milliseconds,
-# of one attempt (transfer_executor_base.h:55 in the Mooncake source checkout;
-# the ASCEND_TRANSFER_TIMEOUT override is parsed in milliseconds in
-# transfer_executor_base.cpp). The AscendStore connector never exports that
-# variable (only the p2p connectors do), so with the environment unset this is
-# the timeout the pinned transport really honours, and kTransferRetryTimes = 2
-# attempts follow: a timeout-class failure returns to the caller after about
-# 20 s with its native transfer possibly still running (the pinned client has
-# no cancel/join API).
-MOONCAKE_DEFAULT_TRANSFER_TIMEOUT_MS = 10_000.0
+# Mooncake ErrorCode values (mooncake-store/include/types.h at the pinned
+# 0.3.14.post1 source). A GET result carries one integer per key: a
+# non-negative value means the key's transfer completed; a negative value is
+# the ErrorCode of the failure.
+#
+# The pinned client has no per-attempt handle, cancel, join or status API:
+# ``batch_get_into_multi_buffers`` is a blocking call that returns only the
+# per-key result codes (mooncake-integration/store/store_py.cpp:3452,
+# mooncake-store/src/real_client.cpp:8684). The only safe discriminator is the
+# result code itself, never the elapsed time.
+#
+# These codes are returned by the pinned client before a native transfer for
+# that key is submitted: BatchQuery, replica selection or input validation
+# (real_client.cpp:8746 batch_get_into_multi_buffers_internal and
+# client_service.cpp:1781 Client::BatchGet). No writer exists for such a key.
+MOONCAKE_NEVER_SUBMITTED_ERROR_CODES = frozenset({-600, -702, -704, -710})
+# These are reported only after the batch transfer completed and future.get()
+# returned OK (CHECKSUM_MISMATCH) or after a completed transfer/read whose
+# master lease had expired (LEASE_EXPIRED): the writer stopped.
+MOONCAKE_TERMINAL_FAILURE_ERROR_CODES = frozenset({-707, -801})
 
 
-def writer_state_unknown(result: list[int] | None, elapsed_s: float) -> bool:
+def writer_state_unknown(result: list[int] | None) -> bool:
     """Whether a failed GET may still have a native writer running.
 
-    Mooncake reports a timed-out transfer exactly like a missing key, so the
-    duration of the call is the only discriminator: a failure that needed at
-    least the transport's per-attempt timeout (two attempts are made,
-    kTransferRetryTimes = 2) or the store's own wait limit may have left the
-    transfer running. A successful batch is terminal whatever its duration.
+    A non-negative code proves that key's transfer completed. A
+    pre-submission error code proves that key was never submitted. A
+    terminal-failure code is reported after the transfer completed. Any
+    other failure -- notably TRANSFER_FAIL (-800), including the 60 s batch
+    wait timeout (transfer_task.cpp:957) -- may still have a native writer,
+    whatever the duration of the call: the pinned Ascend direct transport has
+    no cancel/join API and can return from a timed-out attempt while the
+    native transfer is still running (transfer_executor_base.cpp:152-192,
+    sync_transfer_executor.cpp:75, kTransferRetryTimes = 2). Treat it as
+    unknown so the caller keeps the destination blocks out of the allocator
+    (permanent quarantine on a contract-present Core, fail closed on a legacy
+    pin). ``None`` means the binding raised, so any submitted transfer's
+    state is unknown. A batch is unknown if any of its keys is unknown.
     """
-    if not any(code < 0 for code in result or ()):
-        return False
-    if elapsed_s >= MOONCAKE_STORE_WAIT_TIMEOUT_S:
+    if result is None:
         return True
-    return elapsed_s >= _transfer_timeout_s()
-
-
-def _transfer_timeout_s() -> float:
-    # Imported here: the helper pulls in the distributed worker state.
-    from vllm_ascend.distributed.kv_transfer.utils.utils import (
-        get_transfer_timeout_value,
-    )
-
-    # A failure that needed at least the transport's per-attempt timeout may
-    # have left a native writer behind, so the classifier bound must never be
-    # above the timeout the pinned transport actually uses. The helper's
-    # HCCL-derived fallback (33064 ms with the default HCCL knobs, see
-    # utils.get_transfer_timeout_value) is larger than the whole two-attempt
-    # transport retry budget, and the AscendStore connector never exports
-    # ASCEND_TRANSFER_TIMEOUT: using it would classify a timed-out GET in the
-    # 10 s..33 s window as terminal and allow its claim to be recycled while
-    # the transport may still write it. A smaller explicit
-    # ASCEND_TRANSFER_TIMEOUT still lowers the bound.
-    configured_s = get_transfer_timeout_value() / 1000.0
-    return min(configured_s, MOONCAKE_DEFAULT_TRANSFER_TIMEOUT_MS / 1000.0)
+    for code in result:
+        if code >= 0:
+            continue
+        if code in MOONCAKE_NEVER_SUBMITTED_ERROR_CODES:
+            continue
+        if code in MOONCAKE_TERMINAL_FAILURE_ERROR_CODES:
+            continue
+        return True
+    return False
 
 
 class MooncakeBackend(Backend):
@@ -959,9 +958,7 @@ class MooncakeBackend(Backend):
         )
         try:
             _emit_whole_key_debug_event("get", len(keys))
-            started = time.perf_counter()
             res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
-            elapsed = time.perf_counter() - started
             res_list = list(res)
             failed_codes = [int(value) for value in res_list if value < 0]
             failed_count = len(failed_codes)
@@ -977,7 +974,7 @@ class MooncakeBackend(Backend):
             for i, value in enumerate(res_list):
                 if value > 0:
                     res_list[i] = 0
-            return res_list, writer_state_unknown(res_list, elapsed)
+            return res_list, writer_state_unknown(res_list)
         except Exception as e:
             logger.error(
                 "Failed to get %d keys out of %d. type=%s, error=%s. Check store state and network.",

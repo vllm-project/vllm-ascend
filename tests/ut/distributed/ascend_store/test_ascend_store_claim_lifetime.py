@@ -9,18 +9,19 @@ store standing in for the Mooncake transport. The scenarios pin the three
 transitions a load failure must keep apart: the request's own disposition,
 ownership of the claim's blocks, and the terminal record that releases them.
 
-A GET that failed without its transport being known to be finished (the
-Mooncake client reports a timed-out transfer exactly like a missing key)
+A GET that failed with a result code which does not prove the native writer
+stopped (TRANSFER_FAIL, an unproven error class, or a binding exception)
 must publish no ``finished_recving``: it states the fact with a
 non-terminal attestation, the scheduler quarantines the claim for the rest
-of the engine's life and holds new async loads. A failure that is known to
-be terminal keeps today's path.
+of the engine's life and holds new async loads. A result code the pinned
+source proves pre-submission or post-completion keeps today's path.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from types import MethodType
 from typing import Any
 
@@ -39,6 +40,7 @@ from tests.ut.distributed.ascend_store.test_ascend_store_async_load_liveness imp
     RequestStatus,
     Scheduler,
     assert_recomputed_locally,
+    block_hash_to_str,
     codes_leaving_unwritten,
     consumer_tokens,
     expected_block_values,
@@ -306,23 +308,21 @@ def test_uncertain_rank_and_healthy_rank_through_the_aggregator(engine_factory, 
     settle(engine, free0 - CLAIM_BLOCKS)
 
 
-def test_default_config_timeout_keeps_the_claim_and_publishes_no_record(engine_factory, monkeypatch, caplog):
-    """One rank's GET fails after 12 s with ASCEND_TRANSFER_TIMEOUT unset: inside
-    the pinned transport's retry budget. Through the REAL default-configuration
-    classifier this is an unknown writer state, so the connector publishes no
-    finished record, the scheduler quarantines the claim permanently, no block
-    of the claim is freed or reused, and later store hits are served locally."""
-    monkeypatch.delenv("ASCEND_TRANSFER_TIMEOUT", raising=False)
+def test_real_classifier_failed_get_keeps_the_claim_and_publishes_no_record(engine_factory, caplog):
+    """Through the REAL backend classifier a FILE_READ_FAIL/TRANSFER_FAIL
+    result is not proof that the transport writer stopped, so the connector
+    publishes no finished record, the scheduler quarantines the claim
+    permanently, no block of the claim is freed or reused, and later store
+    hits are served locally."""
     engine = engine_factory("repair")
     seed_store(engine)
     free0 = engine.free_blocks()
     request = engine.request("consumer-a", consumer_tokens(PREFIX_A, 5))
     engine.store.behaviour = codes_leaving_unwritten(request, 1)
-    elapsed_s = {"value": 12.0}
 
     def get_with_writer_state(self, keys, addrs, sizes, *, memory_location=None):
         codes = self.get(keys, addrs, sizes)
-        return codes, mooncake_backend.writer_state_unknown(codes, elapsed_s["value"])
+        return codes, mooncake_backend.writer_state_unknown(codes)
 
     engine.store.get_with_writer_state = MethodType(get_with_writer_state, engine.store)
 
@@ -330,8 +330,8 @@ def test_default_config_timeout_keeps_the_claim_and_publishes_no_record(engine_f
         engine.step(track=[request])  # the load is admitted and its GET fails
     statement_step = engine.last_connector_output
     assert not statement_step.finished_recving, (
-        "a failed GET inside the pinned transport's timeout window published a "
-        "finished record: its claim may be recycled while the native transfer runs"
+        "a failed GET that may still have a native writer published a finished "
+        "record: its claim may be recycled while the native transfer runs"
     )
     statements = [a for a in statement_step.load_attestations if not a.terminal]
     assert len(statements) == 1 and statements[0].request_id == request.request_id
@@ -358,3 +358,70 @@ def test_default_config_timeout_keeps_the_claim_and_publishes_no_record(engine_f
     assert_recomputed_locally(engine, other)
     assert len(engine.store.get_calls) == gets
     assert parked(engine, request) is claim
+
+
+@pytest.mark.parametrize(
+    "code, terminal, delay, whole",
+    [
+        (-800, False, 0.0, False),
+        (-800, False, 0.05, False),
+        (-800, False, 0.0, True),
+        (-1102, False, 0.0, False),
+        (-704, True, 0.0, False),
+        (-600, True, 0.0, False),
+        (-801, True, 0.0, False),
+        (-707, True, 0.0, False),
+    ],
+    ids=[
+        "quick-partial-transfer-fail",
+        "delayed-partial-transfer-fail",
+        "whole-transfer-fail",
+        "file-read-fail-unproven",
+        "never-submitted-object-not-found",
+        "never-submitted-invalid-params",
+        "terminal-checksum-mismatch",
+        "terminal-lease-expired",
+    ],
+)
+def test_real_classifier_releases_only_after_a_proven_terminal(engine_factory, code, terminal, delay, whole):
+    """The real MooncakeBackend classifier drives the real connector/thread/
+    aggregator. A result code the pinned source proves terminal (success or a
+    pre-submission/terminal-failure code) keeps today's recompute path and
+    frees the claim; an uncertain transfer failure quarantines the claim and
+    never lets a block be reused, regardless of how quickly it returned or
+    whether the failure was partial or whole."""
+    engine = engine_factory("recompute")
+    seed_store(engine)
+    free0 = engine.free_blocks()
+    request = engine.request("consumer-a", consumer_tokens(PREFIX_A, 5))
+    suffix = block_hash_to_str(request.block_hashes[1])
+
+    def behaviour(keys):
+        if delay:
+            time.sleep(delay)
+        if whole:
+            return [code] * len(keys)
+        return [code if key.endswith(suffix) else 0 for key in keys]
+
+    engine.store.behaviour = behaviour
+
+    def get_with_writer_state(self, keys, addrs, sizes, *, memory_location=None):
+        codes = self.get(keys, addrs, sizes)
+        return codes, mooncake_backend.writer_state_unknown(codes)
+
+    engine.store.get_with_writer_state = MethodType(get_with_writer_state, engine.store)
+    engine.step(track=[request])
+
+    if terminal:
+        assert not engine.scheduler._parked_async_claims
+        assert_recomputed_locally(engine, request)
+        assert engine.free_blocks() == free0
+        return
+
+    engine.step(track=[request])
+    claim = parked(engine, request)
+    assert claim.permanent
+    assert len(claim.blocks) == CLAIM_BLOCKS
+    assert engine.free_blocks() == free0 - CLAIM_BLOCKS - live_blocks(engine, request)
+    assert_recomputed_locally(engine, request)
+    settle(engine, free0 - CLAIM_BLOCKS)

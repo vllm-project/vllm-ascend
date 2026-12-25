@@ -10,7 +10,9 @@ module runs on EVERY pin and pins what must hold there:
 
 * the AscendStore modules import and the default fail/recompute paths run;
 * an explicit repair policy without the evidence contract fails closed;
-* the Mooncake writer-state classifier keeps its duration semantics;
+* the Mooncake writer-state classifier releases only on result codes the
+  pinned source proves pre-submission or post-completion, never on elapsed
+  time or on key-not-found alone in a mixed batch;
 * a receive that failed with an unknown transport writer state on a Core
   that cannot express permanent quarantine fails closed: no finished or
   failed receive record is published and the worker stops the engine, so
@@ -151,7 +153,7 @@ def test_async_receive_with_unknown_writer_fails_closed_without_quarantine(engin
     assert engine.free_blocks() == free0 - CLAIM_BLOCKS
 
 
-@pytest.mark.parametrize("codes, uncertain, raises", [([-1102], False, False), (None, True, True)])
+@pytest.mark.parametrize("codes, uncertain, raises", [([-704], False, False), ([-800], True, True), (None, True, True)])
 def test_sync_load_path_fails_the_worker_on_an_unknown_writer_state(engine_factory, codes, uncertain, raises):
     engine = engine_factory("recompute")
     pool = engine.pool
@@ -174,8 +176,7 @@ class _FakeMooncake:
         return self.codes
 
 
-def _backend(monkeypatch, fake):
-    monkeypatch.setattr(mooncake_backend, "_transfer_timeout_s", lambda: 0.05)
+def _backend(fake):
     backend = mooncake_backend.MooncakeBackend.__new__(mooncake_backend.MooncakeBackend)
     backend._lazy_init = False
     backend._store_initialized = True
@@ -186,22 +187,68 @@ def _backend(monkeypatch, fake):
 @pytest.mark.parametrize(
     "fake, expected",
     [
-        (_FakeMooncake([-1102, 4096]), ([-1102, 0], False)),
-        (_FakeMooncake([-1102], sleep_s=0.12), ([-1102], True)),
+        # A fast TRANSFER_FAIL is still a submitted transfer: the pinned
+        # client has no cancel/join API, so duration proves nothing.
+        (_FakeMooncake([-800, 4096]), ([-800, 0], True)),
+        (_FakeMooncake([-800]), ([-800], True)),
+        # Pre-submission failures never started a writer for that key.
+        (_FakeMooncake([-704, 4096]), ([-704, 0], False)),
+        (_FakeMooncake([-600, -702, -704, -710]), ([-600, -702, -704, -710], False)),
+        # Reported only after the transfer completed: writer stopped.
+        (_FakeMooncake([-801, 0]), ([-801, 0], False)),
+        (_FakeMooncake([-707, 0]), ([-707, 0], False)),
+        # An error class the pinned source does not prove pre-submission.
+        (_FakeMooncake([-1102, 4096]), ([-1102, 0], True)),
+        # One uncertain key makes the whole batch uncertain.
+        (_FakeMooncake([-704, -800]), ([-704, -800], True)),
         (_FakeMooncake([8192, 8192], sleep_s=0.12), ([0, 0], False)),
         (_FakeMooncake([], raises=True), (None, True)),
     ],
-    ids=["quick-failure", "slow-failure", "slow-success", "binding-raised"],
+    ids=[
+        "quick-transfer-fail-with-success",
+        "quick-transfer-fail",
+        "never-submitted-with-success",
+        "all-never-submitted",
+        "checksum-mismatch",
+        "lease-expired",
+        "unproven-error-class",
+        "mixed-never-submitted-and-transfer-fail",
+        "slow-success",
+        "binding-raised",
+    ],
 )
-def test_backend_classifies_a_failed_get_by_its_duration(monkeypatch, fake, expected):
-    assert _backend(monkeypatch, fake).get_with_writer_state(["k"], [[1]], [[8]]) == expected
+def test_backend_classifies_a_failed_get_by_result_code_not_duration(fake, expected):
+    assert _backend(fake).get_with_writer_state(["k"], [[1]], [[8]]) == expected
 
 
-def test_backend_treats_the_store_wait_limit_as_uncertain(monkeypatch):
-    monkeypatch.setattr(mooncake_backend, "_transfer_timeout_s", lambda: 3600.0)
-    monkeypatch.setattr(mooncake_backend, "MOONCAKE_STORE_WAIT_TIMEOUT_S", 0.05)
-    backend = _backend(monkeypatch, _FakeMooncake([-1102], sleep_s=0.12))
-    assert backend.get_with_writer_state(["k"], [[1]], [[8]]) == ([-1102], True)
+def test_backend_does_not_release_an_unsubmitted_store_as_a_failure():
+    backend = mooncake_backend.MooncakeBackend.__new__(mooncake_backend.MooncakeBackend)
+    backend._lazy_init = True
+    backend._store_initialized = False
+    backend.store = _FakeMooncake([-800])
+    # Lazy init has not run: the GET never reaches the store, so no writer
+    # can exist. This is the one non-result path that is proven terminal.
+    assert backend.get_with_writer_state(["k"], [[1]], [[8]]) == (None, False)
+
+
+def test_backend_result_classifier_table():
+    unknown = mooncake_backend.writer_state_unknown
+    assert unknown([0, 0]) is False
+    assert unknown([]) is False
+    assert unknown([-600, -702, -704, -710]) is False
+    assert unknown([-801, -707]) is False
+    assert unknown([-800]) is True
+    assert unknown([-1102]) is True
+    assert unknown([-704, -800]) is True
+    assert unknown(None) is True
+
+
+def test_backend_result_classifier_ignores_elapsed_time():
+    # The removed 10 s heuristic must not come back through a duration-based
+    # branch: the same code has the same disposition for any call duration.
+    assert mooncake_backend.writer_state_unknown([-800]) is True
+    assert mooncake_backend.writer_state_unknown([-801]) is False
+    assert mooncake_backend.writer_state_unknown([-704]) is False
 
 
 def test_a_store_double_without_the_classifier_takes_the_plain_get_path():
@@ -233,58 +280,3 @@ def test_a_store_double_without_the_classifier_takes_the_plain_get_path():
             return [0, 0], False
 
     assert writer_state_getter(Declared()) is not None
-
-
-# ---------------------------------------------------------------------------
-# AUD-1 (V5): the default-configuration timeout window of the classifier
-# ---------------------------------------------------------------------------
-# The AscendStore connector never exports ASCEND_TRANSFER_TIMEOUT (only the p2p
-# connectors do), so the pinned Mooncake Ascend direct transport keeps its own
-# per-attempt default (transfer_executor_base.h:55, 10000 ms) and retries
-# kTransferRetryTimes = 2 times: a timeout-class failure returns after about
-# 20 s with its native transfer possibly still running. The classifier's bound
-# must therefore never exceed that transport default, whatever the HCCL-derived
-# fallback of get_transfer_timeout_value() says (33064 ms with default HCCL
-# knobs, i.e. above the whole retry budget).
-PINNED_MOONCAKE_TRANSFER_TIMEOUT_MS = 10_000.0
-PINNED_MOONCAKE_RETRY_ATTEMPTS = 2
-DEFAULT_CONFIG_WINDOW_S = (10.0, 20.0, 32.0)
-
-
-def test_default_configuration_bound_covers_the_transport_timeout_window(monkeypatch):
-    """With ASCEND_TRANSFER_TIMEOUT unset the classifier bound must be <= the
-    transport's real per-attempt timeout (10 s), and a failed GET that took a
-    timeout-window duration must be classified unknown. A definite fast failure
-    stays terminal."""
-    monkeypatch.delenv("ASCEND_TRANSFER_TIMEOUT", raising=False)
-    bound_s = mooncake_backend._transfer_timeout_s()
-    retry_budget_s = PINNED_MOONCAKE_TRANSFER_TIMEOUT_MS / 1000.0 * PINNED_MOONCAKE_RETRY_ATTEMPTS
-    assert bound_s <= PINNED_MOONCAKE_TRANSFER_TIMEOUT_MS / 1000.0, (
-        f"the default classifier bound {bound_s:.3f} s is above the pinned "
-        f"transport's per-attempt timeout {PINNED_MOONCAKE_TRANSFER_TIMEOUT_MS / 1000.0:.3f} s"
-    )
-    for elapsed_s in DEFAULT_CONFIG_WINDOW_S:
-        assert mooncake_backend.writer_state_unknown([-800], elapsed_s) is True, (
-            f"a failed GET of {elapsed_s:.1f} s (inside the {retry_budget_s:.1f} s "
-            "two-attempt transport budget) was classified terminal"
-        )
-    assert mooncake_backend.writer_state_unknown([-800], 0.05) is False
-
-
-def test_backend_classifies_a_default_config_timeout_as_unknown(monkeypatch):
-    """The real backend path with the environment unset: a failed GET whose
-    measured duration is inside the pinned transport's timeout window reports
-    the writer state as unknown."""
-    monkeypatch.delenv("ASCEND_TRANSFER_TIMEOUT", raising=False)
-    backend = mooncake_backend.MooncakeBackend.__new__(mooncake_backend.MooncakeBackend)
-    backend._lazy_init = False
-    backend._store_initialized = True
-    backend.store = _FakeMooncake([-800])
-    calls = {"n": 0}
-
-    def fake_clock():
-        calls["n"] += 1
-        return 100.0 if calls["n"] == 1 else 112.0  # the GET took 12 s
-
-    monkeypatch.setattr(mooncake_backend.time, "perf_counter", fake_clock)
-    assert backend.get_with_writer_state(["k"], [[1]], [[8]]) == ([-800], True)
