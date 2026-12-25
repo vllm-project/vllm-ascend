@@ -45,6 +45,7 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     fa3._initialize_fa3_scheduler(device, specs, 128)
     assert events == ["synchronize", "scheduler", "synchronize"]
     args = scheduler.call_args.kwargs
+    assert args["num_splits"] == 1
     assert args["batch_size"] == 1 and args["page_size"] == 128
     assert args["num_heads_q"] == 32 and args["num_heads_kv"] == 4
     assert args["qkv_dtype"] == dtype
@@ -405,6 +406,7 @@ def test_fa3_pcp_gathers_padded_kv_and_keeps_local_queries(fa3, sharded, replica
     assert inputs[0].shape[0] == 4 and mapping is slots and prefix == replicated
     assert fa3.DeviceOperator.reshape_and_cache.call_args.kwargs["key"] is gathered
     assert fa3.flash_attn_with_kvcache.call_args.args[0] is query
+    assert fa3.flash_attn_with_kvcache.call_args.kwargs["num_splits"] == 1
 
     # A replicated draft on the same worker keeps a local, padded mapping.
     fa3.split_decodes_and_prefills.reset_mock()
@@ -782,6 +784,7 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
         has_softcap,
         num_splits,
     ):
+        assert num_splits == 1
         assert has_softcap is (softcap != 0.0)
         assert window_size == (4095, 0 if causal else 4095)
         assert cache_seqlens.numel() == batch_size
