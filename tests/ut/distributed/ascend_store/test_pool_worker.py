@@ -523,7 +523,8 @@ class TestPCPPoolWorker(unittest.TestCase):
                 request = MagicMock(request_id="decode", block_hashes=[])
                 self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (0, False))
                 scheduler.update_state_after_alloc(request, MagicMock(), 0)
-                self.assertIn("decode", scheduler._unfinished_requests)
+                self.assertFalse(scheduler._unfinished_requests)
+                self.assertFalse(scheduler._newly_allocated_req_ids)
                 scheduled = SimpleNamespace(
                     req_id="decode",
                     num_computed_tokens=0,
@@ -541,15 +542,25 @@ class TestPCPPoolWorker(unittest.TestCase):
                 meta = scheduler.build_connector_meta(output)
                 self.assertEqual(meta.preempted_req_ids, {"old"})
                 self.assertFalse(meta.requests)
+                self.assertFalse(scheduler._unfinished_requests)
+                self.assertFalse(scheduler._request_trackers)
                 connector = AscendStoreConnector.__new__(AscendStoreConnector)
                 connector.connector_worker = worker
                 connector.use_layerwise = False
                 connector.bind_connector_metadata(meta)
                 connector.start_load_kv(SimpleNamespace())
                 self.assertEqual(connector.get_finished({"decode"}), (set(), set()))
-                output.finished_req_ids = {"decode"}
                 output.preempted_req_ids = set()
                 output.scheduled_new_reqs.clear()
+                output.scheduled_cached_reqs.req_ids = ["decode"]
+                cached_meta = scheduler.build_connector_meta(output)
+                self.assertFalse(cached_meta.requests)
+                self.assertFalse(cached_meta.preempted_req_ids)
+                self.assertFalse(scheduler._unfinished_requests)
+                self.assertFalse(scheduler._request_trackers)
+
+                output.finished_req_ids = {"decode"}
+                output.scheduled_cached_reqs.req_ids.clear()
                 output.num_scheduled_tokens.clear()
                 self.assertFalse(scheduler.build_connector_meta(output).requests)
                 self.assertNotIn("decode", scheduler._unfinished_requests)
