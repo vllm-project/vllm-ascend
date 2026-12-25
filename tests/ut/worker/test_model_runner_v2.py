@@ -2639,38 +2639,54 @@ def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
     assert torch.equal(raw, before)
 
 
-@pytest.mark.parametrize("with_dense", [False, True])
-def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages(with_dense):
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages(with_shared):
+    class DedicatedMXFPVScale(MXFPVScale):
+        shared_pages = False
+
     _, views, layer, _, _ = _c8_packet(ratio=1)
     key, value, key_scale, dense = views
     dedicated = torch.zeros_like(dense)
-    owner = torch.nn.Module()
-    owner.attn = layer
-    owner._v_scale_view = lambda cache: cache[3]
-    QSAMXFPVScale.bind(owner, (key, value, key_scale, dedicated))
+    dedicated_layer = torch.nn.Module()
+    dedicated_layer.v_cache_scale = layer.v_cache_scale
+    DedicatedMXFPVScale.bind(dedicated_layer, (key, value, key_scale, dedicated))
     assert torch.equal(dedicated, dense)
     dedicated.fill_(37)
 
-    layers = {"qsa": owner}
-    if with_dense:
+    qsa_scales = torch.zeros_like(dense)
+    owner = torch.nn.Module()
+    owner.attn = layer
+    owner._v_scale_view = lambda cache: cache[3]
+    QSAMXFPVScale.bind(owner, (key, value, key_scale, qsa_scales))
+    assert owner.mxfp_v_scale.shared_pages is True
+    assert torch.equal(qsa_scales, dense)
+
+    layers = {"dedicated": dedicated_layer}
+    if with_shared:
         layers["dense"] = layer
+        layers["qsa"] = owner
     runner = _c8_mxfp_runner(layers)
     delegate = _init_c8_zeroer(runner)
-    if not with_dense:
+    if not with_shared:
         assert runner.kv_block_zeroer is delegate
 
-    expected = dense[1].clone() if with_dense else torch.zeros_like(dense[1])
+    expected = dense[1].clone() if with_shared else torch.zeros_like(dense[1])
     dense.zero_()
+    qsa_scales.zero_()
     runner.kv_block_zeroer.warmup(2)
     delegate.warmup.assert_called_once_with(2)
     runner.kv_block_zeroer.zero_block_ids([1])
     assert torch.equal(dense[1], expected)
+    assert torch.equal(qsa_scales[1], expected)
     assert not dense[0].any()
+    assert not qsa_scales[0].any()
     assert torch.all(dedicated == 37)
     runner._zero_null_block()
     delegate.zero_block_ids.assert_called_with([0])
     assert torch.equal(dense[0], expected)
     assert torch.equal(dense[1], expected)
+    assert torch.equal(qsa_scales[0], expected)
+    assert torch.equal(qsa_scales[1], expected)
     assert torch.all(dedicated == 37)
 
 
