@@ -1,0 +1,5 @@
+pr: 25858
+entries:
+  - category: performance
+    text: Accelerated large-vocabulary top-k/top-p sampling on Atlas A5 by enabling the zero-sort Triton pyramid sampler by default (up to 9.16x single-operator speedup at `V=248320` and +3.78% `Qwen4-35B-A3B` decode throughput at `1k/1k`, concurrency 8); set `VLLM_BATCH_INVARIANT=1` to bypass it.
+    hardware: [A5]
