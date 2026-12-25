@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -43,6 +43,7 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -53,6 +54,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
+from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -92,6 +94,11 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa_mxfp4_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
+from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import (
+    QSAIndexerCacheOutput,
+    QSAIndexerMetadataBatch,
+    build_qsa_indexer_metadata,
+)
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, union_restore
@@ -1985,14 +1992,112 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
 
 qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 
+_QSA_METADATA_HAS_COMMON_SLOT_MAPPING = any(
+    field.name == "common_slot_mapping" for field in fields(qsa_indexer.QSAIndexerMetadata)
+)
 
-class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
+
+class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
+    # The upstream in-place draft updater uses CUDA Triton intrinsics.
+    supports_draft_decode_metadata_update = False
+
+    def build(
+        self, common_prefix_len: int, common_attn_metadata: CommonAttentionMetadata, fast_build: bool = False
+    ) -> qsa_indexer.QSAIndexerMetadata:
+        common = common_attn_metadata
+        # Honor the HiSparse metadata dispatch selected by the model state.
+        _, use_triton_indexer = _qsa_metadata_options.get()
+        if (
+            use_triton_indexer
+            or not HAS_TRITON
+            or common.query_start_loc.device.type != "npu"
+            or common._token_to_req_indices_cache is not None
+        ):
+            return super().build(common_prefix_len, common, fast_build)
+
+        threshold = self.reorder_batch_threshold
+        assert threshold is not None
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
+            common, decode_threshold=threshold, require_uniform=True
+        )
+        assert num_decodes + num_prefills == common.num_reqs
+        assert num_decode_tokens + num_prefill_tokens == common.num_actual_tokens
+        decode_query_len = 0
+        if num_decodes:
+            decode_lens = common.query_start_loc_cpu[: num_decodes + 1].diff()
+            active_lens = decode_lens[decode_lens > 0]
+            if active_lens.numel():
+                decode_query_len = int(active_lens[0])
+                assert torch.all(active_lens == decode_query_len)
+
+        rows = common.num_actual_tokens
+        ring_size = self.kv_cache_spec.block_size if self.is_circular_buffer else 0
+        slot_mapping = (
+            self.slot_mapping_buffer[:rows] if ring_size or self.compress_ratio != 1 else common.slot_mapping[:rows]
+        )
+        output = QSAIndexerCacheOutput(
+            block_table=common.block_table_tensor,
+            common_slots=common.slot_mapping,
+            token_to_req=self.token_to_req_buffer[:rows],
+            logical_positions=self.logical_positions_buffer[:rows],
+            slot_mapping=slot_mapping,
+            ring_size=ring_size,
+            compress_ratio=self.compress_ratio,
+            storage_block_size=self.storage_block_size,
+        )
+        if rows:
+            num_mapped_tokens = getattr(common, "num_mapped_tokens", None)
+            if num_mapped_tokens is None:
+                num_mapped_tokens = int(common.query_start_loc_cpu[-1])
+            finalizers = getattr(common, "step_finalizers", None)
+            batch = finalizers.get_or_create(QSAIndexerMetadataBatch) if finalizers is not None else None
+            if batch is not None:
+                batch.add(common, num_mapped_tokens, output)
+            else:
+                raw, compressed = (output, None) if ring_size else (None, output)
+                build_qsa_indexer_metadata(common, num_mapped_tokens, raw, compressed)
+
+        # Ascend uses per-request LightningIndexer lengths and computes
+        # compression directly from the coordinates and cache slots.
+        # The release metadata ABI predates the common slot mapping field.
+        upstream_fields: dict[str, Any] = (
+            {"common_slot_mapping": common.slot_mapping} if _QSA_METADATA_HAS_COMMON_SLOT_MAPPING else {}
+        )
+        return qsa_indexer.QSAIndexerMetadata(
+            block_table=common.block_table_tensor,
+            slot_mapping=slot_mapping,
+            seq_lens=common.seq_lens,
+            query_start_loc=common.query_start_loc,
+            token_to_req=output.token_to_req,
+            logical_positions=output.logical_positions,
+            visible_blocks=self.visible_blocks_buffer[:0],
+            k_work_metadata=self.k_work_metadata_buffer[:0],
+            num_actual_tokens=rows,
+            num_decodes=num_decodes,
+            num_decode_tokens=num_decode_tokens,
+            num_prefills=num_prefills,
+            num_prefill_tokens=num_prefill_tokens,
+            max_query_len=common.max_query_len,
+            decode_query_len=decode_query_len,
+            max_seq_len=common.max_seq_len,
+            storage_block_size=self.storage_block_size,
+            compress_ratio=self.compress_ratio,
+            **upstream_fields,
+        )
+
+
+# Both the default side-cache backend and the 512-token compressed backend
+# inherit this builder. Keep their backend identities and page geometry.
+QSAIndexerBackend.get_builder_cls = staticmethod(lambda: AscendQSAStateMetadataBuilder)  # type: ignore[method-assign]
+
+
+class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         local_config = copy(vllm_config)
         local_config.scheduler_config = copy(vllm_config.scheduler_config)
         local_config.scheduler_config.max_num_seqs *= 2
         super().__init__(kv_cache_spec, layer_names, local_config, device)
-        self.write_builder = QSAIndexerMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
+        self.write_builder = AscendQSAStateMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         use_dcp, context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
@@ -2005,7 +2110,10 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
                 query_start_loc_cpu=query_start_loc_cpu,
                 _token_to_req_indices_cache=None,
             )
-        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
+        # DCP reads logical positions and rewrites compressed slots in this build.
+        # Use the synchronous builder so no deferred kernel can overwrite them.
+        build = QSAIndexerMetadataBuilder.build if use_dcp else AscendQSAStateMetadataBuilder.build
+        metadata = build(self, common_prefix_len, common_attn_metadata, fast_build)
         write_common = common_attn_metadata
         write = metadata
         if context is not None and (full_pcp_graph or context.local_token_indices is not None):
@@ -2015,6 +2123,7 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
             num_write_reqs = batch.num_reqs_after_padding if full_pcp_graph else batch.num_reqs
             write_common = get_sfa_pcp_global_metadata(common_attn_metadata, context, group).replace(
                 num_actual_tokens=num_write_tokens,
+                num_mapped_tokens=batch.num_tokens,
                 num_input_tokens=num_write_tokens,
                 num_reqs=num_write_reqs,
                 seq_lens=batch.seq_lens[:num_write_reqs],
@@ -2027,7 +2136,7 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
                 _token_to_req_indices_cache=None,
             )
             metadata.pcp_context = context
-            write = metadata.write_metadata = self.write_builder.build(common_prefix_len, write_common, fast_build)
+            write = metadata.write_metadata = build(self.write_builder, common_prefix_len, write_common, fast_build)
         if use_dcp and not self.is_circular_buffer:
             assert self.vllm_config is not None
             parallel = self.vllm_config.parallel_config
