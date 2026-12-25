@@ -78,7 +78,6 @@ class DCPChunkedContextMetadata(ChunkedContextMetadata):
     padded_chunk_seq_lens_npu: torch.Tensor = None
     padded_local_chunk_seq_lens: list[list[int]] | None = None
     local_context_lens_allranks: list[list[int]] | None = None
-    padded_local_cu_seq_lens: torch.Tensor = None
     cu_seq_lens_lst: list[list[int]] | None = None
     local_chunk_starts: list[list[int]] | None = None
     padded_local_cu_seq_lens_lst: list[list[int]] | None = None
@@ -244,6 +243,7 @@ class AscendMlaDCPMetadataBuilder(
             chunk_plan_lens_cpu=gather_lens,
             chunk_workspace_size=chunk_workspace_size,
             chunk_request_indices=local_rows,
+            defer_kv_load_tensors=True,
             chunk_alignment=(
                 lcm(self.block_size, self.cp_virtual_block_size) if chunk_alignment is None else chunk_alignment
             ),
@@ -266,7 +266,6 @@ class AscendMlaDCPMetadataBuilder(
             self.num_chunks,
             num_context_rows + 1,
             dtype=torch.int32,
-            pin_memory=True,
         )
         torch.cumsum(
             padded_local_chunk_seq_lens,
@@ -281,16 +280,12 @@ class AscendMlaDCPMetadataBuilder(
             seq_tot=seq_tot,
             max_seq_lens=chunked_context_metadata.max_seq_lens,
             chunk_seq_lens=self.chunk_seq_lens,
-            chunk_seq_lens_npu=chunked_context_metadata.chunk_seq_lens_npu,
+            chunk_seq_lens_npu=None,
             chunk_actual_seq_lengths_kv_list=chunked_context_metadata.chunk_actual_seq_lengths_kv_list,
             workspace=chunked_context_metadata.workspace,
             padded_chunk_seq_lens_npu=padded_local_chunk_seq_lens.to(self.device, non_blocking=True),
             padded_local_chunk_seq_lens=padded_local_chunk_seq_lens.tolist(),
             local_context_lens_allranks=local_context_lens_allranks.tolist(),
-            padded_local_cu_seq_lens=padded_local_cu_chunk_seq_lens_cpu.pin_memory().to(
-                self.device,
-                non_blocking=True,
-            ),
             cu_seq_lens_lst=self.cu_seq_lens_cpu.tolist(),
             local_chunk_starts=local_chunk_starts.tolist(),
             padded_local_cu_seq_lens_lst=padded_local_cu_chunk_seq_lens_cpu.tolist(),

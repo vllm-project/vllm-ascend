@@ -302,6 +302,26 @@ def _build_chunks(
 
 
 class TestMLAChunkLayout(TestCase):
+    def test_only_upload_consumed_chunk_load_tensors(self):
+        calls = []
+        original_to = torch.Tensor.to
+
+        def track_to(tensor, *args, **kwargs):
+            if args and isinstance(args[0], torch.device):
+                calls.append(tensor.shape)
+            return original_to(tensor, *args, **kwargs)
+
+        with patch.object(torch.Tensor, "to", track_to):
+            meta = _build_chunks([128, 256], 512, dcp_size=2, interleave=128)
+        self.assertCountEqual(calls, [(1, 3), (1, 2), (1, 2)])
+        self.assertIsNone(meta.chunk_seq_lens_npu)
+        self.assertEqual(meta.starts.tolist(), [[0, 0]])
+        self.assertEqual(meta.padded_chunk_seq_lens_npu.tolist(), [[128, 128]])
+        self.assertEqual(meta.padded_local_cu_seq_lens_lst, [[0, 128, 256]])
+        plain = _build_chunks([128, 256], 512)
+        self.assertEqual(plain.starts.tolist(), [[0, 0]])
+        self.assertEqual(plain.chunk_seq_lens_npu.tolist(), [[128, 256]])
+
     def test_explicit_plan_and_workspace_override_default_budget(self):
         for pcp in (False, True):
             with self.subTest(pcp=pcp):

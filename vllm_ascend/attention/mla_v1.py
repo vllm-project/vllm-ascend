@@ -396,12 +396,12 @@ class ChunkedContextMetadata:
     """
 
     cu_seq_lens: torch.Tensor
-    starts: torch.Tensor
+    starts: torch.Tensor | None
     seq_tot: list[int]
     max_seq_lens: list[int]
     workspace: torch.Tensor
     chunk_seq_lens: torch.Tensor
-    chunk_seq_lens_npu: torch.Tensor
+    chunk_seq_lens_npu: torch.Tensor | None
     chunk_actual_seq_lengths_kv_list: list[list[int]]
 
 
@@ -941,6 +941,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         chunk_workspace_size: int | None = None,
         chunk_request_indices: list[int] | None = None,
         chunk_alignment: int | None = None,
+        defer_kv_load_tensors: bool = False,
     ):
         if not self.chunked_prefill_enabled:
             return None
@@ -989,11 +990,12 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         ]
         return ChunkedContextMetadata(
             cu_seq_lens=self.cu_seq_lens_cpu.pin_memory().to(self.device, non_blocking=True),
-            starts=chunk_starts.pin_memory().to(self.device, non_blocking=True),
+            # DCP supplies rank-local starts and padded lengths after planning.
+            starts=None if defer_kv_load_tensors else chunk_starts.pin_memory().to(self.device, non_blocking=True),
             seq_tot=self.chunk_seq_lens.sum(dim=1).tolist(),
             max_seq_lens=self.chunk_seq_lens.max(dim=1).values.tolist(),
             chunk_seq_lens=self.chunk_seq_lens,
-            chunk_seq_lens_npu=self.chunk_seq_lens.npu(),
+            chunk_seq_lens_npu=None if defer_kv_load_tensors else self.chunk_seq_lens.npu(),
             workspace=self.chunked_prefill_workspace,
             chunk_actual_seq_lengths_kv_list=chunk_actual_seq_lengths_kv_list,
         )
@@ -1918,6 +1920,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         if use_quant_flashmla and not (cache_kv_c.dtype == cache_k_pe.dtype == torch.float8_e4m3fn):
             raise ValueError("QuantFlashMLA prefill history requires FP8 latent and positional cache.")
 
+        assert prefill_metadata.chunked_context.starts is not None
         for i in range(iters):
             toks = prefill_metadata.chunked_context.seq_tot[i]
             context_seq_len_npu = self.get_context_seq_len_npu(i, attn_metadata)
