@@ -16,13 +16,16 @@ from tests.e2e.common.rlhf.weight_transfer.npu_ipc import (
 
 
 @pytest.mark.parametrize(
-    ("case", "packed", "reload_mode"),
+    ("case", "packed", "reload_mode", "update_sequence"),
     pytest_model_cases(
         backend="npu_ipc",
         model_cases=(DEEPSEEK_V4_VISION_CASE,),
         packed_modes=(False, True),
         reload_modes=(None,),
+        update_sequence=(0, 0),
     ),
 )
-def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, reload_mode: str | None):
-    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode)
+def test_npu_ipc_weight_transfer_transaction(
+    case: WeightUpdateModelCase, packed: bool, reload_mode: str | None, update_sequence: tuple[int, ...]
+):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode, update_sequence=update_sequence)

@@ -675,8 +675,12 @@ def pytest_model_cases(
     model_cases: tuple[WeightUpdateModelCase, ...],
     packed_modes: tuple[bool, ...],
     reload_modes: tuple[str | None, ...],
+    update_sequence: tuple[int, ...],
 ) -> list[Any]:
-    """Expand one supported group of target cases for a single backend."""
+    """Expand one target group, keeping all update rounds within each test.
+
+    Each offset is relative to the initial seed. For example, (0, 1, 0) sends A, B, then A again.
+    """
     import pytest
 
     if backend not in ("npu_ipc", "hccl"):
@@ -693,7 +697,7 @@ def pytest_model_cases(
         case_id = f"{'packed' if packed else 'unpacked'}-{case.id}"
         if mode is not None:
             case_id += f"-{mode}"
-        parameters.append(pytest.param(case, packed, mode, id=case_id, marks=marks))
+        parameters.append(pytest.param(case, packed, mode, update_sequence, id=case_id, marks=marks))
     return parameters
 
 

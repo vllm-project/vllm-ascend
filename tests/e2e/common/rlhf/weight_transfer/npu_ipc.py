@@ -106,7 +106,7 @@ def _ipc_trainer_peer(
 
 
 def run_npu_ipc_weight_transfer_transaction(
-    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None = None, distinct_updates: bool = False
+    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str | None, update_sequence: tuple[int, ...]
 ):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() < INFERENCE_DEVICE_INDEX + INFERENCE_WORLD_SIZE:
         pytest.skip("NPU IPC weight transfer e2e test requires 2 consecutive NPUs for TP=2.")
@@ -168,7 +168,7 @@ def run_npu_ipc_weight_transfer_transaction(
         backend="npu_ipc",
         packed=packed,
         reload_mode=reload_mode,
-        update_sequence=(0, 1) if distinct_updates else (0, 0),
+        update_sequence=update_sequence,
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,

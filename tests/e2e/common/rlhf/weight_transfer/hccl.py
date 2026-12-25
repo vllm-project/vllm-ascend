@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """HCCL transactions with a TP1 rollout server and a separate trainer NPU.
 
-Direct reload alternates two checkpoints and checks each round against cold loading.
+Target cases choose the sequence of payloads to compare against cold loading.
 Draft coverage updates D1 and restores the initial D0 weights.
 """
 
@@ -43,7 +43,9 @@ TRAINER_DEVICE_INDEX = INFERENCE_DEVICE_INDEX + 1
 GPU_MEMORY_UTILIZATION = 0.75
 
 
-def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, *, reload_mode: str):
+def run_hccl_weight_transfer_transaction(
+    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str, update_sequence: tuple[int, ...]
+):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= TRAINER_DEVICE_INDEX:
         pytest.skip("HCCL weight transfer e2e test requires at least 2 NPUs.")
 
@@ -77,7 +79,7 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         backend="hccl",
         packed=packed,
         reload_mode=reload_mode,
-        update_sequence=(0, 1, 0) if reload_mode == "direct" else (0, 0),
+        update_sequence=update_sequence,
         tensor_parallel_size=INFERENCE_WORLD_SIZE,
         device_index=INFERENCE_DEVICE_INDEX,
         gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
