@@ -24,7 +24,7 @@ Refer to [Feature Guide](https://docs.vllm.ai/projects/ascend/en/latest/user_gui
 
 | Checkpoint | Hardware | Deployment | Download | Notes |
 | --- | --- | --- | --- | --- |
-| `Mistral-Large-4-1T-A52B-W8A8C8` (MXFP8) | 950DT products (96 GB × 8 per node) | 2 nodes for PD colocation or 4 nodes for PD disaggregation | Manually quantized | Use msModelSlim with the [W8A8C8 configuration](https://gitcode.com/A12334A/msmodelslim/blob/feature_mistral_large_4/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml) to convert the native FP8 weights to MXFP8. |
+| `Mistral-Large-4-1T-A52B-W8A8C8` (MXFP8) | 950DT products (96 GB × 8 per node) | 2 nodes for PD colocation or 4 nodes for PD disaggregation | Manually quantized | Use msModelSlim with the [W8A8C8 configuration](https://gitcode.com/Ascend/msmodelslim/blob/master/lab_practice/mistral_large_4/mistral_large_4_w8a8c8.yaml) to convert the native FP8 weights to MXFP8. |
 
 The native FP8 weights are available from [Hugging Face](https://huggingface.co/mistralai/Mistral-Large-4-1T-A52B) and [ModelScope](https://modelscope.cn/models/mistralai/Mistral-Large-4-1T-A52B).
 
