@@ -37,7 +37,7 @@ HELPERS = (
     "large_head_verify_graph_params",
     "large_head_decode_graph_params",
 )
-PROVIDERS = ("LargeHeadPAParamProvider", "LargeHeadFa4ParamProvider")
+PROVIDERS = ("LargeHeadPAParamProvider",)
 BUILDER_METHODS = (
     "_is_large_head",
     "_use_fa4",
@@ -273,33 +273,18 @@ def test_verify_graph_params_pa_rebinds_the_expanded_view(scope):
         pa_seq_lens=context_lens,
     )
 
-    params = scope["large_head_verify_graph_params"]("layer", metadata)
+    params = scope["large_head_verify_graph_params"](metadata)
 
     assert params["block_table"] is block_table
     assert params["context_lens"] is context_lens
 
 
-def test_verify_graph_params_fa4_returns_paged_tensors(scope):
-    block_table = torch.zeros((2, 4), dtype=torch.int32)
-    seqused_k = torch.tensor([3, 4], dtype=torch.int32)
-    cu_seqlens_q = torch.tensor([0, 1, 2], dtype=torch.int32)
-    metadata = _metadata(
-        large_head_strategy="fa4",
-        fa4_block_table=block_table,
-        fa4_seqused_k=seqused_k,
-        fa4_cu_seqlens_q=cu_seqlens_q,
-    )
+def test_verify_graph_params_fa4_has_no_task_to_rebind(scope):
+    # FA4 captures refresh their per-token buffers in place and register no
+    # graph task, so the graph update has nothing to rebind for those layers.
+    metadata = _metadata(large_head_strategy="fa4")
 
-    params = scope["large_head_verify_graph_params"]("layer", metadata)
-
-    assert params["block_table"] is block_table
-    assert params["seqused_k"] is seqused_k
-    assert params["cu_seqlens_q"] is cu_seqlens_q
-
-
-def test_verify_graph_params_reject_incomplete_metadata(scope):
-    with pytest.raises(RuntimeError, match="incomplete metadata"):
-        scope["large_head_verify_graph_params"]("layer", _metadata(large_head_strategy="fa4"))
+    assert scope["large_head_verify_graph_params"](metadata) == {}
 
 
 def test_decode_graph_params_pa_rebuilds_context_lens(scope):
@@ -317,21 +302,10 @@ def test_decode_graph_params_pa_rebuilds_context_lens(scope):
     assert params["context_lens"].tolist() == [5, 6]
 
 
-def test_decode_graph_params_fa4_rebuilds_seqused_k(scope):
-    block_table = torch.zeros((2, 4), dtype=torch.int32)
-    cu_seqlens_q = torch.tensor([0, 1, 2], dtype=torch.int32)
-    metadata = _metadata(
-        large_head_strategy="fa4",
-        fa4_block_table=block_table,
-        fa4_seqused_k=torch.tensor([1, 2], dtype=torch.int32),
-        fa4_cu_seqlens_q=cu_seqlens_q,
-    )
+def test_decode_graph_params_fa4_has_no_task_to_rebind(scope):
+    metadata = _metadata(large_head_strategy="fa4")
 
-    params = scope["large_head_decode_graph_params"](metadata, [7, 8])
-
-    assert params["block_table"] is block_table
-    assert params["cu_seqlens_q"] is cu_seqlens_q
-    assert params["seqused_k"].tolist() == [7, 8]
+    assert scope["large_head_decode_graph_params"](metadata, [7, 8]) == {}
 
 
 def test_param_providers_resolve_the_layer_metadata(scope):
@@ -345,19 +319,6 @@ def test_param_providers_resolve_the_layer_metadata(scope):
     pa_params = scope["LargeHeadPAParamProvider"]("layer").resolve({"layer": pa_metadata})
     assert pa_params["block_table"] is block_table
     assert pa_params["context_lens"] is context_lens
-
-    seqused_k = torch.tensor([3, 4], dtype=torch.int32)
-    cu_seqlens_q = torch.tensor([0, 1, 2], dtype=torch.int32)
-    fa4_metadata = _metadata(
-        large_head_strategy="fa4",
-        fa4_block_table=block_table,
-        fa4_seqused_k=seqused_k,
-        fa4_cu_seqlens_q=cu_seqlens_q,
-    )
-    fa4_params = scope["LargeHeadFa4ParamProvider"]("layer").resolve({"layer": fa4_metadata})
-    assert fa4_params["block_table"] is block_table
-    assert fa4_params["seqused_k"] is seqused_k
-    assert fa4_params["cu_seqlens_q"] is cu_seqlens_q
 
 
 def test_pa_param_provider_expands_a_missing_view_at_replay(scope):
@@ -789,6 +750,25 @@ def test_attach_full_decode_only_binds_pa_for_capture_and_replay(scope, for_capt
     scope["update_fa4_graph_buffers"].assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [{"causal": False}, {"block_tables": None}],
+    ids=["non-causal", "cache-less-prefill"],
+)
+def test_attach_full_decode_only_leaves_unexpandable_steps_to_the_base_backend(scope, overrides):
+    scope["in_full_cudagraph_mode"].return_value = False
+    scope["in_full_decode_only_cudagraph_mode"].return_value = True
+    expand = scope["expand_pa_per_token_rows"]
+    builder = _builder(scope, use_fa4=True)
+    metadata = _metadata(actual_seq_lengths_q=[1, 2], num_prefills=0, num_decodes=2, **overrides)
+
+    scope["_attach_large_head_metadata"](builder, metadata, for_capture=False)
+
+    assert metadata.large_head_strategy == ""
+    assert metadata.b1_pa_graph is False
+    expand.assert_not_called()
+
+
 def test_attach_full_padded_draft_decode_keeps_the_pa_view(scope):
     scope["in_full_cudagraph_mode"].return_value = True
     scope["expand_pa_per_token_rows"].side_effect = scope["real_expand_pa_per_token_rows"]
@@ -1133,6 +1113,11 @@ def test_strategy_prefers_full_fa4_then_fa4_then_pa(scope):
     impl.sliding_window = 128
     assert impl._strategy(_metadata(large_head_strategy="pa")) is None
 
+    # Non-causal (vision/prefix-LM) batches stay on the base backend instead
+    # of running the causal paged view.
+    impl.sliding_window = None
+    assert impl._strategy(_metadata(large_head_strategy="fa4", causal=False)) is None
+
 
 def test_eager_pa_tables_rebuilds_decode_lengths_without_expanding(scope):
     impl = _load_impl(scope)()
@@ -1189,8 +1174,27 @@ def test_eager_pa_tables_expands_multi_query_steps(scope):
 
     assert tables is block_table
     assert lens is context_lens
-    assert metadata.pa_rows_expanded is False
     expand_mock.assert_called_once_with(metadata)
+
+
+def test_expand_pa_per_token_rows_reuses_the_view_for_the_same_layout(scope):
+    expand = scope["real_expand_pa_per_token_rows"]
+    metadata = _metadata(actual_seq_lengths_q=[2, 4], seq_lens_list=[3, 4])
+
+    assert expand(metadata) is True
+    tables, context_lens = metadata.pa_block_tables, metadata.pa_seq_lens
+    assert expand(metadata) is True
+    assert metadata.pa_block_tables is tables
+    assert metadata.pa_seq_lens is context_lens
+
+    # A draft step copy can change the lengths without changing the metadata
+    # object; the view has to be rebuilt for the new layout.
+    metadata.actual_seq_lengths_q = [1, 2]
+    metadata.seq_lens_list = [2, 3]
+    metadata.seq_lens = torch.tensor([2, 3], dtype=torch.int32)
+    assert expand(metadata) is True
+    assert metadata.pa_block_tables.shape[0] == 2
+    assert metadata.pa_seq_lens.tolist() == [2, 3]
 
 
 def test_fa4_kv_caches_transpose_bnsd(scope):
@@ -1400,23 +1404,7 @@ def _fake_module(name, **attrs):
     return module
 
 
-def test_selector_rejects_fa4_with_full_decode_only(monkeypatch):
-    tree = ast.parse(SELECTOR_SOURCE.read_text())
-    node = next(
-        item
-        for item in tree.body
-        if isinstance(item, ast.FunctionDef) and item.name == "_want_large_head_paged_verify"
-    )
-    scope = {"logger": Mock(), "ValueError": ValueError}
-    _exec_nodes([node], scope)
-    backend_config = SimpleNamespace(enabled=True, backend="fa4")
-    scope["get_ascend_config"] = lambda: SimpleNamespace(large_head_paged_verify_config=backend_config)
-
-    vllm_config = SimpleNamespace(
-        use_v2_model_runner=True,
-        speculative_config=SimpleNamespace(uses_dynamic_speculative_decoding=lambda: False),
-    )
-    full_decode_only = [True]
+def _install_selector_fakes(monkeypatch, vllm_config, *, full_decode_only=False, fa4_available=True):
     fakes = {
         "vllm": _fake_module("vllm"),
         "vllm.config": _fake_module(
@@ -1433,14 +1421,33 @@ def test_selector_rejects_fa4_with_full_decode_only(monkeypatch):
         "vllm_ascend.attention.utils": _fake_module(
             "vllm_ascend.attention.utils",
             FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE=512,
-            in_full_decode_only_cudagraph_mode=lambda _config: full_decode_only[0],
+            in_full_decode_only_cudagraph_mode=lambda _config: full_decode_only,
         ),
         "vllm_ascend.attention.flash_attention_v4": _fake_module(
-            "vllm_ascend.attention.flash_attention_v4", fa4_available=lambda: True
+            "vllm_ascend.attention.flash_attention_v4", fa4_available=lambda: fa4_available
         ),
     }
     for name, module in fakes.items():
         monkeypatch.setitem(sys.modules, name, module)
+
+
+def test_selector_rejects_fa4_with_full_decode_only(monkeypatch):
+    tree = ast.parse(SELECTOR_SOURCE.read_text())
+    node = next(
+        item
+        for item in tree.body
+        if isinstance(item, ast.FunctionDef) and item.name == "_want_large_head_paged_verify"
+    )
+    scope = {"logger": Mock(), "ValueError": ValueError}
+    _exec_nodes([node], scope)
+    backend_config = SimpleNamespace(enabled=True, backend="fa4")
+    scope["get_ascend_config"] = lambda: SimpleNamespace(large_head_paged_verify_config=backend_config)
+
+    vllm_config = SimpleNamespace(
+        use_v2_model_runner=True,
+        speculative_config=SimpleNamespace(uses_dynamic_speculative_decoding=lambda: False),
+    )
+    _install_selector_fakes(monkeypatch, vllm_config, full_decode_only=True)
 
     selector_config = SimpleNamespace(
         head_size=512,
@@ -1464,3 +1471,24 @@ def test_selector_rejects_fa4_with_full_decode_only(monkeypatch):
     # auto/pa stay allowed under FULL_DECODE_ONLY.
     backend_config.backend = "auto"
     assert want(selector_config) is True
+
+
+def test_selector_warns_when_v2_model_runner_is_missing(monkeypatch):
+    # Silently returning False here used to leave the 512-dim MTP verify layers
+    # on the shared FIA path, where they fail much later with 561002.
+    tree = ast.parse(SELECTOR_SOURCE.read_text())
+    node = next(
+        item
+        for item in tree.body
+        if isinstance(item, ast.FunctionDef) and item.name == "_want_large_head_paged_verify"
+    )
+    logger = Mock()
+    scope = {"logger": logger, "ValueError": ValueError}
+    _exec_nodes([node], scope)
+    backend_config = SimpleNamespace(enabled=True, backend="auto")
+    scope["get_ascend_config"] = lambda: SimpleNamespace(large_head_paged_verify_config=backend_config)
+    _install_selector_fakes(monkeypatch, SimpleNamespace(speculative_config=None))
+
+    assert scope["_want_large_head_paged_verify"](SimpleNamespace(head_size=512)) is False
+    logger.warning_once.assert_called_once()
+    assert "561002" in logger.warning_once.call_args.args[0]

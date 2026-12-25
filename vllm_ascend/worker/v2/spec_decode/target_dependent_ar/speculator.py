@@ -833,8 +833,9 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
                 if isinstance(metadata, AscendLargeHeadMetadata) and metadata.large_head_strategy:
                     # The large-head layer was captured as PA or FA4 (not the
-                    # shared FIA TND), so bind the strategy-specific args.
-                    layer_params = large_head_verify_graph_params(layer_name, metadata)
+                    # shared FIA TND), so bind the strategy-specific args. FA4
+                    # registers no graph task and returns an empty rebind set.
+                    layer_params = large_head_verify_graph_params(metadata)
                 else:
                     layer_params = {
                         "actual_seq_lengths": prefill_metadata.actual_seq_lengths_q,
@@ -862,7 +863,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 metadata = draft_attn_metadata[layer_name]
                 if isinstance(metadata, AscendLargeHeadMetadata) and metadata.large_head_strategy:
                     # Decode steps run one query per request, so only the
-                    # per-step KV lengths and the block table are rebound.
+                    # per-step KV lengths and the block table are rebound; FA4
+                    # has no graph task and returns an empty rebind set.
                     layer_params = large_head_decode_graph_params(metadata, seq_lens)
                 else:
                     layer_params = {

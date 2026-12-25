@@ -309,7 +309,19 @@ def _want_large_head_paged_verify(attn_selector_config) -> bool:
         return False
 
     vllm_config = get_current_vllm_config_or_none()
-    if vllm_config is None or not bool(getattr(vllm_config, "use_v2_model_runner", False)):
+    if vllm_config is None:
+        return False
+    if not getattr(vllm_config, "use_v2_model_runner", False):
+        # The expanded paged view only exists in the v2 model runner's metadata.
+        # Without it the 512-dim MTP verify layers silently keep the shared FIA
+        # TND path and fail later with 561002, so surface the misconfiguration
+        # instead of returning silently.
+        logger.warning_once(
+            "large_head_paged_verify_config.enabled is ignored: this vLLM build does not "
+            "expose use_v2_model_runner=True, so the head_dim=512 MTP verify layers keep "
+            "the shared FIA TND path and will fail with 561002. Use a vLLM build with the "
+            "v2 model runner, or leave the option disabled."
+        )
         return False
     spec_config = vllm_config.speculative_config
     if spec_config is None:

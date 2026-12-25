@@ -453,7 +453,9 @@ def expand_pa_per_token_rows(metadata) -> bool:
     appends) contribute no PA rows unless every real query is single-token, in
     which case the per-request view already is the one-query-per-row view.
     """
-    if getattr(metadata, "pa_rows_expanded", False):
+    if getattr(metadata, "pa_rows_expanded", False) and getattr(metadata, "pa_view_key", None) is None:
+        # The view was already built by a caller that does not record the raw
+        # query layout; there is nothing to compare, so keep it.
         return True
     block_tables = getattr(metadata, "block_tables", None)
     query_lengths = getattr(metadata, "actual_seq_lengths_q", None)
@@ -470,6 +472,13 @@ def expand_pa_per_token_rows(metadata) -> bool:
     num_tokens = int(query_lengths[-1])
     if sum(query_lens) != num_tokens:
         return False
+    layout_key = (tuple(query_lens), tuple(seq_lens_list))
+    if getattr(metadata, "pa_rows_expanded", False) and getattr(metadata, "pa_view_key", None) == layout_key:
+        # The metadata is shared by every layer of the attention group and the
+        # layout does not change within a step, so the expansion is built once.
+        # A draft step that hands over a copied metadata with different lengths
+        # produces a new key and is rebuilt.
+        return True
     if query_lens and max(query_lens) <= 1:
         # Already one query per row (zero-query rows are padded graph rows that
         # still own a query row); the per-request view is exact, so the PA view
@@ -477,6 +486,7 @@ def expand_pa_per_token_rows(metadata) -> bool:
         metadata.pa_block_tables = block_tables
         metadata.pa_seq_lens = getattr(metadata, "seq_lens", None)
         metadata.pa_rows_expanded = True
+        metadata.pa_view_key = layout_key
         return True
     context_lens: list[int] = []
     for query_len, seq_len in zip(query_lens, seq_lens_list):
@@ -496,6 +506,7 @@ def expand_pa_per_token_rows(metadata) -> bool:
     # device tensor would force a sync at capture and replay time.
     metadata.pa_seq_lens = torch.tensor(context_lens, dtype=torch.int32)
     metadata.pa_rows_expanded = True
+    metadata.pa_view_key = layout_key
     return True
 
 

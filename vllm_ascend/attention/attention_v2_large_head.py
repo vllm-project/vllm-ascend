@@ -114,6 +114,9 @@ class AscendLargeHeadMetadata(AscendMetadata):
     pa_block_tables: torch.Tensor | None = None
     pa_seq_lens: torch.Tensor | None = None
     pa_rows_expanded: bool = False
+    # Layout the expanded view was built from, so the shared metadata expands
+    # once per step instead of once per layer.
+    pa_view_key: tuple | None = None
 
     # ---- flash-attention-npu v4 fields ----
     fa4_block_table: torch.Tensor | None = None
@@ -190,38 +193,36 @@ def _max_query_len(actual_seq_lengths_q: list[int] | None) -> int:
 
 
 def large_head_verify_graph_params(
-    layer_name: str | None,
     metadata: AscendLargeHeadMetadata,
 ) -> dict[str, Any]:
-    """Per-step args for a verify-width draft graph task."""
-    if metadata.large_head_strategy == LARGE_HEAD_STRATEGY_PA:
-        block_table, context_lens = _pa_graph_tables(metadata)
-        return {"block_table": block_table, "context_lens": context_lens}
-    block_table, seqused_k, cu_seqlens_q = _fa4_graph_tensors(metadata, layer_name)
-    return {
-        "block_table": block_table,
-        "seqused_k": seqused_k,
-        "cu_seqlens_q": cu_seqlens_q,
-    }
+    """Per-step args for a verify-width draft graph task.
+
+    FA4 captures bind their per-token buffers at capture time and register no
+    graph task (see ``full_graph_fa4``), so only the PagedAttention strategy
+    has task arguments to rebind.
+    """
+    if metadata.large_head_strategy != LARGE_HEAD_STRATEGY_PA:
+        return {}
+    block_table, context_lens = _pa_graph_tables(metadata)
+    return {"block_table": block_table, "context_lens": context_lens}
 
 
 def large_head_decode_graph_params(
     metadata: AscendLargeHeadMetadata,
     seq_lens: list[int],
 ) -> dict[str, Any]:
-    """Per-step args for a draft one-query graph task."""
+    """Per-step args for a draft one-query graph task.
+
+    As in ``large_head_verify_graph_params``, FA4 has no graph task to update;
+    its replay reads the refreshed capture buffers instead.
+    """
+    if metadata.large_head_strategy != LARGE_HEAD_STRATEGY_PA:
+        return {}
     device = metadata.seq_lens.device
-    if metadata.large_head_strategy == LARGE_HEAD_STRATEGY_PA:
-        block_table, _ = _pa_graph_tables(metadata)
-        return {
-            "block_table": block_table,
-            "context_lens": torch.tensor(seq_lens, dtype=torch.int32, device=device),
-        }
-    block_table, _, cu_seqlens_q = _fa4_graph_tensors(metadata, None)
+    block_table, _ = _pa_graph_tables(metadata)
     return {
         "block_table": block_table,
-        "seqused_k": torch.tensor(seq_lens, dtype=torch.int32, device=device),
-        "cu_seqlens_q": cu_seqlens_q,
+        "context_lens": torch.tensor(seq_lens, dtype=torch.int32, device=device),
     }
 
 
@@ -250,22 +251,6 @@ class LargeHeadPAParamProvider:
         return {
             "block_table": metadata.pa_block_tables,
             "context_lens": metadata.pa_seq_lens,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class LargeHeadFa4ParamProvider:
-    """Provider that rebinds the FA4 dynamic tensors at replay."""
-
-    layer_name: str | None
-
-    def resolve(self, attn_metadata) -> dict[str, Any]:
-        metadata = attn_metadata[self.layer_name]
-        block_table, seqused_k, cu_seqlens_q = _fa4_graph_tensors(metadata, self.layer_name)
-        return {
-            "block_table": block_table,
-            "seqused_k": seqused_k,
-            "cu_seqlens_q": cu_seqlens_q,
         }
 
 
@@ -440,6 +425,10 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         if not self._is_large_head():
             return
         if in_full_decode_only_cudagraph_mode(self.vllm_config):
+            if metadata.block_tables is None or not metadata.causal:
+                # Cache-less prefill and non-causal batches cannot use the
+                # causal one-query-per-row view; the base backend owns them.
+                return
             # FULL_DECODE_ONLY keeps capability parity with the paged-verify
             # backend: the captured decode graphs and their replays both bind
             # the expanded one-query-per-row PagedAttention view. FA4 is not
@@ -599,6 +588,10 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
     def _strategy(self, attn_metadata) -> str | None:
         if not self._is_large_head_layer():
             return None
+        if not getattr(attn_metadata, "causal", True):
+            # Non-causal (vision/prefix-LM) batches cannot be expressed by the
+            # causal paged view; let the base backend own them.
+            return None
         strategy = getattr(attn_metadata, "large_head_strategy", "")
         if strategy == LARGE_HEAD_STRATEGY_FA4 and fa4_available():
             return LARGE_HEAD_STRATEGY_FA4
@@ -621,10 +614,11 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
             # Decode steps keep one query per request (padded rows carry a
             # zero-length query). Keep context_lens on the host like the stock
             # PA path and the expanded PA view: PagedAttention does not need a
-            # device copy here, and ``seq_lens`` can be stale because the draft
-            # speculator refreshes only ``seq_lens_list`` in its step copies.
+            # device copy here. Rebuild it from ``seq_lens_list``, the step's
+            # host mirror, so the values do not depend on when ``seq_lens`` /
+            # ``seq_lens_cpu`` (which the speculator updates in place) was last
+            # written.
             return metadata.block_tables, torch.tensor(metadata.seq_lens_list, dtype=torch.int32)
-        metadata.pa_rows_expanded = False
         if not expand_pa_per_token_rows(metadata):
             raise RuntimeError(
                 "The large-head eager PA step needs the one-query-per-row view, but the metadata "
@@ -855,7 +849,6 @@ __all__ = [
     "AscendLargeHeadAttentionBackendImpl",
     "AscendLargeHeadAttentionMetadataBuilder",
     "AscendLargeHeadMetadata",
-    "LargeHeadFa4ParamProvider",
     "LargeHeadPAParamProvider",
     "large_head_decode_graph_params",
     "large_head_verify_graph_params",

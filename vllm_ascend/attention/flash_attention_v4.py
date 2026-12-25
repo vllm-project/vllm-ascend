@@ -291,6 +291,11 @@ def fa4_varlen_paged_attention(
     )
     if out is None:
         return result
+    # TODO(fa4-out): the public varlen API has no ``out=`` argument, so the
+    # freshly allocated result is copied into the static graph buffer. That is
+    # one device copy of (total_q, num_heads, head_dim) per large-head layer
+    # per step. Dropping it needs an ``out`` kwarg upstream; the internal
+    # ``_flash_attn_forward`` already accepts ``out_``.
     out.copy_(result)
     return out
 
