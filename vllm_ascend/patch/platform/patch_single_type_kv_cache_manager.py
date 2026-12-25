@@ -19,11 +19,9 @@ def _cache_window_blocks(self, request, num_tokens, retention_interval=None, *, 
     if partial and retention_interval is not None:
         # Keep the coordinator's replay points at both fine and fallback alignment.
         hashed = len(request.block_hashes) * unit
-        replay_boundaries = tuple(
-            round_down(min(boundary, hashed), alignment)
-            for boundary in replay_boundaries or (request.num_prompt_tokens,)
-            for alignment in (unit, self.scheduler_block_size)
-        )
+        boundaries = replay_boundaries or (request.num_prompt_tokens,)
+        alignments = (unit, self.scheduler_block_size)
+        replay_boundaries = sorted({round_down(min(b, hashed), step) for b in boundaries for step in alignments})
     _native_cache_blocks(self, request, num_tokens, retention_interval, replay_boundaries=replay_boundaries)
     if partial:
         FullAttentionManager._cache_partial_tail_block(self, request, num_tokens)
@@ -57,9 +55,8 @@ def _find_window_hit(
     end = cdiv(limit, block_size)
     first = min(end, max(0, length - cls.sliding_window_reach(manager_config)) // block_size)
     stride = block_size // alignment_tokens
-    blocks, hit = FullAttentionManager.find_longest_cache_hit(
-        block_hashes[first * stride : end * stride], (end - first) * block_size, *lookup
-    )
+    window_hashes = block_hashes[first * stride : end * stride]
+    blocks, hit = FullAttentionManager.find_longest_cache_hit(window_hashes, (end - first) * block_size, *lookup)
     tables = tuple([block_pool.null_block] * first + group for group in blocks)
     return tables, min(limit, first * block_size + hit)
 

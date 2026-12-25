@@ -571,11 +571,8 @@ class BalanceScheduler(Scheduler):
                         num_external_computed_tokens = ext_tokens
                         if hit_diverged and num_external_computed_tokens == 0:
                             # No external load will supply the missing Mamba state.
-                            (
-                                new_computed_blocks,
-                                num_new_local_computed_tokens,
-                                request.shared_prefix_boundary,
-                            ) = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+                            joint = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
+                            new_computed_blocks, num_new_local_computed_tokens, request.shared_prefix_boundary = joint
 
                         connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                         connector_prefix_cache_hits = num_external_computed_tokens
