@@ -414,7 +414,10 @@ class TestAscendStoreConnector(unittest.TestCase):
             patch.object(module, "get_current_hardware_profile", return_value=profile),
         ):
             local_config = Path(tmp_path) / "mmc-local.conf"
-            with patch.dict("os.environ", {"MMC_LOCAL_CONFIG_PATH": str(local_config)}):
+            with patch.dict(
+                "os.environ",
+                {"MMC_LOCAL_CONFIG_PATH": str(local_config), "MMC_LOCAL_SERVICE_DRAM_SIZE": ""},
+            ):
                 for contents, message in (
                     ("", r"Missing required field ock\.mmc\.local_service\.dram\.size"),
                     ("ock.mmc.local_service.dram.size = 1GB\n", "dram.size"),
@@ -433,6 +436,28 @@ class TestAscendStoreConnector(unittest.TestCase):
                 local_config.write_text(zero_dram, encoding="utf-8")
                 AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
                 worker.assert_called_once()
+
+                shared_dram = "ock.mmc.local_service.dram.size = 600GB\n"
+                for env_dram, contents, message in (
+                    ("0", shared_dram + "ock.mmc.local_service.hbm.size = 1GB\n", "hbm.size"),
+                    ("1GB", zero_dram, "MMC_LOCAL_SERVICE_DRAM_SIZE"),
+                ):
+                    local_config.write_text(contents, encoding="utf-8")
+                    with (
+                        self.subTest(env_dram=env_dram, message=message),
+                        patch.dict("os.environ", {"MMC_LOCAL_SERVICE_DRAM_SIZE": env_dram}),
+                        self.assertRaisesRegex(
+                            ValueError, f"standalone LocalService provides the KV pool capacity.*{message}"
+                        ),
+                    ):
+                        AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
+                local_config.write_text(
+                    shared_dram + "ock.mmc.local_service.storage.enabled = true\n",
+                    encoding="utf-8",
+                )
+                with patch.dict("os.environ", {"MMC_LOCAL_SERVICE_DRAM_SIZE": "0"}):
+                    AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
+                self.assertEqual(worker.call_count, 2)
 
     def test_sleep_wake_reaches_worker_store(self):
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
