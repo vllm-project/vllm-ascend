@@ -145,13 +145,14 @@ def _qfa_prepare_packed_kernel(
 
 @triton.jit(do_not_specialize=["size"])
 def _qfa_sigmoid_mul_kernel(x, gate, out, size, BLOCK: tl.constexpr):
-    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = index < size
-    values = tl.load(x + index, mask=valid, other=0.0)
-    logits = tl.load(gate + index, mask=valid, other=0.0)
-    # Match the original BF16 sigmoid boundary before multiplying.
-    weight = tl.sigmoid(logits.to(tl.float32)).to(logits.dtype)
-    tl.store(out + index, values * weight, mask=valid)
+    for i in range(tl.program_id(0), tl.cdiv(size, BLOCK), tl.num_programs(0)):
+        index = i * BLOCK + tl.arange(0, BLOCK)
+        valid = index < size
+        values = tl.load(x + index, mask=valid, other=0.0)
+        logits = tl.load(gate + index, mask=valid, other=0.0)
+        # Match the original BF16 sigmoid boundary before multiplying.
+        weight = tl.sigmoid(logits.to(tl.float32)).to(logits.dtype)
+        tl.store(out + index, values * weight, mask=valid)
 
 
 def _valid_packet(cache, hk):
@@ -253,6 +254,6 @@ def finish_qwen_qfa(x, gate, out):
         and 0 < x.numel() < 2**31
     ):
         raise ValueError("Expected contiguous BF16 TND output and matching flattened gate")
-    block = 2048
-    _qfa_sigmoid_mul_kernel[(triton.cdiv(x.numel(), block),)](x, gate, out, x.numel(), block)
+    block = 8192
+    _qfa_sigmoid_mul_kernel[(get_vectorcore_num(),)](x, gate, out, x.numel(), block)
     return out
