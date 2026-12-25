@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import ctypes
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
+import numpy as np
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
@@ -14,7 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
-from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingWorker
+from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches, DevicePointers, OffloadingWorker
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -22,12 +25,16 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
+import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu as cpu_npu_mod
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
     NPUOffloadingWorker,
+    SingleDirectionNPUOffloadingHandler,
+    _coalesce_descriptors,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu import (
     NPUOffloadingSpec,
@@ -586,3 +593,273 @@ def test_ascend_offloading_connector_layout_requirement() -> None:
     hisparse_cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
     assert AscendOffloadingConnector.get_required_kvcache_layout(standard_cfg) is None  # type: ignore[arg-type]
     assert AscendOffloadingConnector.get_required_kvcache_layout(hisparse_cfg) == "BLHNC"  # type: ignore[arg-type]
+
+
+def _pattern_int8(shape: tuple[int, ...], offset: int) -> torch.Tensor:
+    total = 1
+    for dim in shape:
+        total *= dim
+    return (((torch.arange(total, dtype=torch.int32) + offset) % 251) - 125).to(torch.int8).view(shape)
+
+
+def _make_fake_npu_view(backing: torch.Tensor) -> SimpleNamespace:
+    return SimpleNamespace(
+        ndim=backing.ndim,
+        dtype=backing.dtype,
+        shape=backing.shape,
+        device=SimpleNamespace(type="npu"),
+    )
+
+
+def _setup_memmove_dma(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[list[int], list[int], list[int], int]]:
+    npu = MagicMock()
+    npu.Stream.side_effect = Mock
+
+    def make_event(**_):
+        event = Mock()
+        event.query.return_value = True
+        event.elapsed_time.return_value = 1.0
+        return event
+
+    npu.Event.side_effect = make_event
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: False)
+    recorded: list[tuple[list[int], list[int], list[int], int]] = []
+
+    def memmove_batch(
+        src_ptrs: torch.Tensor,
+        dst_ptrs: torch.Tensor,
+        sizes: torch.Tensor,
+        direction: int,
+    ) -> None:
+        src_list = src_ptrs.tolist()
+        dst_list = dst_ptrs.tolist()
+        size_list = sizes.tolist()
+        recorded.append((src_list, dst_list, size_list, direction))
+        for src_addr, dst_addr, nbytes in zip(src_list, dst_list, size_list):
+            ctypes.memmove(dst_addr, src_addr, nbytes)
+
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", memmove_batch, raising=False)
+    return recorded
+
+
+@pytest.mark.parametrize("npu_to_cpu", [True, False], ids=["d2h", "h2d"])
+@pytest.mark.parametrize(
+    ("gpu_blocks", "cpu_chunks", "blocks_per_chunk", "block_idx", "expected_sizes_per_ref"),
+    [
+        # Full contiguous span across 4 blocks merges into 1 op per tensor.
+        ([0, 1, 2, 3], [0, 1, 2, 3], 1, 0, [64]),
+        # Mixed contiguous runs + isolated block + reversed pair stay exact.
+        ([0, 1, 2, 5, 7, 6], [0, 1, 2, 4, 6, 7], 1, 0, [48, 16, 16, 16]),
+        # Disjoint / non-contiguous blocks stay separate (fast path).
+        ([0, 2, 4], [0, 2, 4], 1, 0, [16, 16, 16]),
+        # Multi-sub-block chunks coalesce within each chunk even when chunk IDs are fragmented,
+        # and respect partial-chunk skip_count at the leading edge.
+        ([1, 2, 3, 4, 5], [3, 1], 4, 1, [48, 32]),
+    ],
+    ids=["contiguous", "mixed_runs", "disjoint", "chunked_partial_skip"],
+)
+def test_native_handler_coalesces_dma_descriptors_byte_exact(
+    monkeypatch: pytest.MonkeyPatch,
+    npu_to_cpu: bool,
+    gpu_blocks: list[int],
+    cpu_chunks: list[int],
+    blocks_per_chunk: int,
+    block_idx: int,
+    expected_sizes_per_ref: list[int],
+) -> None:
+    recorded = _setup_memmove_dma(monkeypatch)
+    page_bytes = 16
+    num_gpu_blocks = 8
+    num_cpu_chunks = 8
+
+    npu_backings = [_pattern_int8((num_gpu_blocks, page_bytes), 10 + idx * 71) for idx in range(2)]
+    cpu_tensors = [torch.full((num_cpu_chunks, page_bytes * blocks_per_chunk), -7, dtype=torch.int8) for _ in range(2)]
+    if not npu_to_cpu:
+        for idx, cpu_t in enumerate(cpu_tensors):
+            cpu_t.copy_(_pattern_int8(tuple(cpu_t.shape), 40 + idx * 89))
+        for npu_t in npu_backings:
+            npu_t.fill_(-9)
+
+    refs = [CanonicalKVCacheRef(tensor_idx=i, page_size_bytes=page_bytes) for i in range(2)]
+    handler = SingleDirectionNPUOffloadingHandler(
+        npu_tensors=[_make_fake_npu_view(t) for t in npu_backings],  # type: ignore[misc]
+        cpu_tensors=cpu_tensors,
+        blocks_per_chunk=blocks_per_chunk,
+        kv_cache_groups_data_refs=[refs],
+        npu_to_cpu=npu_to_cpu,
+    )
+
+    ptrs = np.concatenate([np.array([t[b].data_ptr() for b in gpu_blocks], dtype=np.uint64) for t in npu_backings])
+    sizes: np.ndarray = np.full(len(ptrs), page_bytes, dtype=np.uint64)
+    device_ptrs = DevicePointers(
+        ptrs=ptrs,
+        sizes=sizes,
+        group_block_counts=(len(gpu_blocks),),
+        group_data_ref_counts=(2,),
+        block_indices=(block_idx,),
+    )
+    cpu_spec = CPULoadStoreSpec(cpu_chunks)
+    src_spec, dst_spec = (device_ptrs, cpu_spec) if npu_to_cpu else (cpu_spec, device_ptrs)
+
+    expected_dst = [t.clone() for t in (cpu_tensors if npu_to_cpu else npu_backings)]
+    skip = block_idx % blocks_per_chunk
+    sub_slots = [(c, s) for c in cpu_chunks for s in range(blocks_per_chunk)][skip : skip + len(gpu_blocks)]
+    for t_idx in range(2):
+        for g_blk, (c_blk, sub) in zip(gpu_blocks, sub_slots):
+            cpu_slice = slice(sub * page_bytes, (sub + 1) * page_bytes)
+            if npu_to_cpu:
+                expected_dst[t_idx][c_blk, cpu_slice].copy_(npu_backings[t_idx][g_blk])
+            else:
+                expected_dst[t_idx][g_blk].copy_(cpu_tensors[t_idx][c_blk, cpu_slice])
+
+    assert handler.transfer_async(1, src_spec, dst_spec)
+    assert len(recorded) == 1
+    assert recorded[0][2] == expected_sizes_per_ref * 2
+
+    (result,) = handler.get_finished()
+    assert result.success
+    assert result.transfer_size == len(gpu_blocks) * page_bytes * 2
+
+    actual_dst = cpu_tensors if npu_to_cpu else npu_backings
+    for actual, expected in zip(actual_dst, expected_dst):
+        assert torch.equal(actual, expected)
+
+
+def test_native_handler_hybrid_groups_and_strided_rows_coalesce_safely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded = _setup_memmove_dma(monkeypatch)
+    # Group 0: contiguous 32-byte rows; Group 1: strided 16-byte payload inside 32-byte rows.
+    g0_npu = _pattern_int8((4, 32), 1)
+    g1_slab = _pattern_int8((4, 32), 131)
+    g1_npu = g1_slab[:, :16]
+    g0_cpu = torch.zeros((4, 32), dtype=torch.int8)
+    g1_cpu = torch.zeros((4, 16), dtype=torch.int8)
+
+    handler = SingleDirectionNPUOffloadingHandler(
+        npu_tensors=[_make_fake_npu_view(g0_npu), _make_fake_npu_view(g1_npu)],  # type: ignore[misc]
+        cpu_tensors=[g0_cpu, g1_cpu],
+        blocks_per_chunk=1,
+        kv_cache_groups_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=32)],
+            [CanonicalKVCacheRef(tensor_idx=1, page_size_bytes=16)],
+        ],
+        npu_to_cpu=True,
+    )
+    ptrs = np.array(
+        [g0_npu[i].data_ptr() for i in range(4)] + [g1_npu[i].data_ptr() for i in range(4)],
+        dtype=np.uint64,
+    )
+    sizes = np.array([32] * 4 + [16] * 4, dtype=np.uint64)
+    device_ptrs = DevicePointers(
+        ptrs=ptrs,
+        sizes=sizes,
+        group_block_counts=(4, 4),
+        group_data_ref_counts=(1, 1),
+        block_indices=(0, 0),
+    )
+    assert handler.transfer_async(7, device_ptrs, CPULoadStoreSpec([0, 1, 2, 3, 0, 1, 2, 3]))
+    # Group 0 merges 4 -> 1 (128B); Group 1 has 32B device stride > 16B size so stays 4 x 16B.
+    assert recorded[0][2] == [128, 16, 16, 16, 16]
+    assert torch.equal(g0_cpu, g0_npu)
+    assert torch.equal(g1_cpu, g1_npu)
+
+
+@pytest.mark.parametrize(
+    ("src_u64", "dst_u64", "sizes_i64", "expected_n", "expected_sizes"),
+    [
+        # Empty and single-element fast paths.
+        ([], [], [], 0, []),
+        ([0x1000], [0x2000], [16], 1, [16]),
+        # Crossing the signed int64 boundary (2^63 - 16 -> 2^63) merges safely via uint64 view.
+        ([(1 << 63) - 16, 1 << 63], [0x2000, 0x2010], [16, 32], 1, [48]),
+        # Uint64 address wraparound (2^64 - 16 -> 0) must never merge.
+        ([(1 << 64) - 16, 0], [0x2000, 0x2010], [16, 16], 2, [16, 16]),
+        # Merged span exceeding int64 max (2^62 + 2^62 = 2^63) bails out without mutation.
+        ([0, 1 << 62], [0, 1 << 62], [1 << 62, 1 << 62], 2, [1 << 62, 1 << 62]),
+        # Zero-sized and negative-sized descriptors must not merge.
+        ([0x1000, 0x1000], [0x2000, 0x2000], [0, 16], 2, [0, 16]),
+        ([0x1000, 0x1000 - 1, 0x2000, 0x2010], [0x3000, 0x3000 - 1, 0x4000, 0x4010], [-1, 16, 16, 16], 3, [-1, 16, 32]),
+    ],
+    ids=[
+        "empty",
+        "single",
+        "cross_int64_sign",
+        "u64_wrap_guard",
+        "int64_sum_overflow_guard",
+        "zero_size_guard",
+        "negative_size_with_valid_run",
+    ],
+)
+def test_coalesce_descriptors_boundary_and_overflow_safety(
+    src_u64: list[int],
+    dst_u64: list[int],
+    sizes_i64: list[int],
+    expected_n: int,
+    expected_sizes: list[int],
+) -> None:
+    src = np.array(src_u64, dtype=np.uint64).view(np.int64)
+    dst = np.array(dst_u64, dtype=np.uint64).view(np.int64)
+    sizes = np.array(sizes_i64, dtype=np.int64)
+    orig_src = src.copy()
+    orig_dst = dst.copy()
+
+    n = _coalesce_descriptors(src, dst, sizes)
+
+    assert n == expected_n
+    assert sizes[:n].tolist() == expected_sizes
+    if n == len(sizes_i64):
+        assert np.array_equal(src, orig_src)
+        assert np.array_equal(dst, orig_dst)
+    else:
+        assert src[0] == orig_src[0]
+        assert dst[0] == orig_dst[0]
+
+
+@pytest.mark.parametrize("npu_to_cpu", [True, False], ids=["d2h", "h2d"])
+def test_native_handler_does_not_coalesce_across_ref_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    npu_to_cpu: bool,
+) -> None:
+    recorded = _setup_memmove_dma(monkeypatch)
+    page_bytes = 16
+    num_blocks = 4
+
+    # Place two distinct refs back-to-back in both NPU and CPU virtual memory.
+    npu_slab = _pattern_int8((num_blocks * 2, page_bytes), 17)
+    cpu_slab = torch.full((num_blocks * 2, page_bytes), -5, dtype=torch.int8)
+    if not npu_to_cpu:
+        cpu_slab.copy_(_pattern_int8((num_blocks * 2, page_bytes), 73))
+        npu_slab.fill_(-9)
+
+    npu_refs = [npu_slab[:num_blocks], npu_slab[num_blocks:]]
+    cpu_refs = [cpu_slab[:num_blocks], cpu_slab[num_blocks:]]
+    assert npu_refs[0][num_blocks - 1].data_ptr() + page_bytes == npu_refs[1][0].data_ptr()
+    assert cpu_refs[0][num_blocks - 1].data_ptr() + page_bytes == cpu_refs[1][0].data_ptr()
+
+    handler = SingleDirectionNPUOffloadingHandler(
+        npu_tensors=[_make_fake_npu_view(t) for t in npu_refs],  # type: ignore[misc]
+        cpu_tensors=cpu_refs,
+        blocks_per_chunk=1,
+        kv_cache_groups_data_refs=[[CanonicalKVCacheRef(tensor_idx=i, page_size_bytes=page_bytes) for i in range(2)]],
+        npu_to_cpu=npu_to_cpu,
+    )
+    ptrs = np.concatenate([np.array([t[i].data_ptr() for i in range(num_blocks)], dtype=np.uint64) for t in npu_refs])
+    sizes: np.ndarray = np.full(len(ptrs), page_bytes, dtype=np.uint64)
+    device_ptrs = DevicePointers(
+        ptrs=ptrs,
+        sizes=sizes,
+        group_block_counts=(num_blocks,),
+        group_data_ref_counts=(2,),
+        block_indices=(0,),
+    )
+    cpu_spec = CPULoadStoreSpec(list(range(num_blocks)))
+    src_spec, dst_spec = (device_ptrs, cpu_spec) if npu_to_cpu else (cpu_spec, device_ptrs)
+
+    assert handler.transfer_async(9, src_spec, dst_spec)
+    # Each ref coalesces its 4 contiguous blocks into 64B, but never merges across ref0 -> ref1.
+    assert recorded[0][2] == [64, 64]
+    assert torch.equal(cpu_slab, npu_slab)

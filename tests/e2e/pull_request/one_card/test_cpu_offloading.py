@@ -25,27 +25,31 @@ from vllm_ascend.utils import enable_custom_op
 def test_partial_cpu_offload_copy(monkeypatch, store):
     assert enable_custom_op()
     page_bytes = 4096
-    host = torch.empty((2, page_bytes), dtype=torch.int8, pin_memory=True)
+    host = torch.empty((3, page_bytes), dtype=torch.int8, pin_memory=True)
     device = torch.empty_like(host, device="npu")
     source, destination = (device, host) if store else (host, device)
-    source.fill_(1)
+    source.zero_()
+    source[0].fill_(1)
+    source[2].fill_(1)
     destination.zero_()
     torch.npu.synchronize()
     handler = SingleDirectionNPUOffloadingHandler(
         [device], [host], 1, [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_bytes)]], npu_to_cpu=store
     )
+    # Use non-contiguous blocks [0, 2] so DMA coalescing preserves two copy descriptors.
     pointers = DevicePointers(
-        ptrs=np.array([row.data_ptr() for row in device], dtype=np.uint64),
+        ptrs=np.array([device[0].data_ptr(), device[2].data_ptr()], dtype=np.uint64),
         sizes=np.full(2, page_bytes, dtype=np.uint64),
         group_block_counts=(2,),
         group_data_ref_counts=(1,),
         block_indices=(0,),
     )
-    blocks = CPULoadStoreSpec([0, 1])
+    blocks = CPULoadStoreSpec([0, 2])
     src, dst = (pointers, blocks) if store else (blocks, pointers)
     swap = torch.ops._C_ascend.swap_blocks_batch
 
     def partial_copy(src_ptrs, dst_ptrs, sizes, direction):
+        assert len(src_ptrs) == 2
         swap(src_ptrs[:1], dst_ptrs[:1], sizes[:1], direction)
         raise RuntimeError("injected failure after first copy")
 
@@ -57,6 +61,7 @@ def test_partial_cpu_offload_copy(monkeypatch, store):
         assert handler.get_finished() == [TransferResult(job_id=1, success=False)]
         assert destination[0].cpu().eq(1).all()
         assert destination[1].cpu().eq(0).all()
+        assert destination[2].cpu().eq(0).all()
 
         assert handler.transfer_async(2, src, dst)
         handler.wait({2})
