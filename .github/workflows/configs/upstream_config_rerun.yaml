@@ -31,5 +31,5 @@ e2e-upstream_a2_2:
   - name: tests/v1/simple_kv_offload/test_scheduler.py
     estimated_time: 20
 e2e-upstream_a2_4:
-  - name: tests/distributed/test_elastic_ep.py
+  - name: tests/lora/test_gemma4_tp.py
     estimated_time: 20
