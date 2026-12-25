@@ -27,7 +27,8 @@ from vllm_ascend.ops.triton.triton_utils import (
     init_device_properties_triton,
 )
 
-# Empirically verified power-of-2 UB ceiling on Ascend 910B/A3 (192 KB VectorCore UB).
+# Empirically verified power-of-2 UB ceiling on Ascend 910B/A3 (192 KB VectorCore UB)
+# across Atlas A3 (48 VC) and Ascend 910B4 (40 VC).
 _MAX_VOCAB_BLOCK_SIZE = 4096
 _MIN_ADAPTIVE_BLOCK_SIZE = 512
 
