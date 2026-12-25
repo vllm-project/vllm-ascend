@@ -47,7 +47,7 @@ The kernel processes one reserved output row per Triton program and scans its vo
 ```text
 logits tile [4096]
     -> finite and active mask [4096]
-    -> compact ID path: where(keep, -token_id, -inf) -> contiguous key writes
+    -> compact ID path: where(keep, -token_id, finite sentinel) -> contiguous key writes
     -> reshape [512, 8]
     -> transpose [8, 512]
     -> multiply by bit weights [8, 1]
@@ -63,16 +63,21 @@ variable shifts.
 
 For compact IDs, the wrapper allocates a float32 `token_id_keys` buffer of shape
 `[num_output_rows, vocab_size]` when `compact_width > 0`. The kernel writes
-`-token_id` for finite entries and `-inf` otherwise to every vocabulary lane of
-the row. Because smaller token IDs produce larger keys, a single
+`-token_id` for finite entries and float32's lowest finite value
+(`-3.4028234663852886e38`) otherwise to every vocabulary lane of the row.
+Because smaller token IDs produce larger keys, a single
 `torch.topk(token_id_keys, compact_width, dim=1, largest=True, sorted=True)`
 returns the first `compact_width` finite token IDs as ascending indices.
-Finite keys are unique; `-inf` ties only affect padding beyond
-`counts[output_row]`, which upstream `tolists()` does not read. Real
-vocabularies are far below float32's exact-integer limit (`2**24`), so
-`-token_id` keys are exact. This avoids the per-block `tl.cumsum` and
-dynamic-index scatter, which are slow in Triton-Ascend. Inactive slots and
-empty batches keep the same masked/zero-count behavior.
+Finite keys are unique; sentinel ties only affect padding beyond
+`counts[output_row]`, which upstream `tolists()` does not read, or inactive
+rows whose counts are zero. The finite sentinel is deliberate: CANN's fused
+TopKV2 can raise ACL 507035 on `-inf` cells at some non-aligned widths. Every
+valid key is a small negative integer, so the sentinel preserves the ranking
+while keeping every TopKV2 input finite. Real vocabularies are far below
+float32's exact-integer limit (`2**24`), so `-token_id` keys are exact. This
+avoids the per-block `tl.cumsum` and dynamic-index scatter, which are slow in
+Triton-Ascend. Inactive slots and empty batches keep the same masked/zero-count
+behavior.
 
 The 4096-element block size also limits temporary storage. The original
 8192-element implementation can exceed Ascend UB capacity for a large
@@ -172,8 +177,9 @@ inputs are passed through without a copy.
 - **Performance adaptation**: replaces per-element variable shifts and a
   scalar-heavy `[512, 8]` axis-1 reduction with an `[8, 512]` vector reduction
   using compile-time bit weights. Compact IDs use full-vocabulary `-token_id`
-  keys and one `torch.topk` per call instead of Triton-Ascend's slow per-block
-  `tl.cumsum` and dynamic-index scatter.
+  keys with a finite sentinel for invalid lanes, and one `torch.topk` per call
+  instead of Triton-Ascend's slow per-block `tl.cumsum` and dynamic-index
+  scatter.
 - The packed bit order, finite-support counts and final decoded token IDs are
   unchanged. Request-major row mapping additionally supports multiple committed
   tokens. Compact token IDs are restored with the bounded width, while wide rows
@@ -189,7 +195,9 @@ stride-2 UB-overflow regression, adds NaN and positive infinity exclusions,
 checks the bounded compact shape and stored compact ID prefixes for both
 compact and overflow rows, and verifies exact counts, packed masks, and full
 decoded token IDs. It also checks that the caller's non-contiguous `logits`
-view is unchanged and verifies its compact ID prefix.
+view is unchanged and verifies its compact ID prefix. A 32-row `vocab_size=16385`
+regression with mixed active and inactive rows guards the finite invalid-key
+sentinel against CANN TopKV2's `-inf` fault.
 Request-major cases also cover ragged offsets, inactive slots, empty batches,
 concatenation/slicing and graph replay with updated device metadata.
 

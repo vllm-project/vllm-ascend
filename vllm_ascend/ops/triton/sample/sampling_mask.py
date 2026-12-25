@@ -53,7 +53,11 @@ def _pack_sampling_mask_kernel_ascend(
             # (2**24), so -token_id keys are unique and exact.
             # Every lane in the logical row must be initialized, even for
             # inactive slots. Only the first min(count, width) IDs are valid.
-            key = tl.where(keep, -offsets.to(tl.float32), -float("inf"))
+            # Use float32's lowest finite value instead of -inf for invalid lanes:
+            # CANN's fused TopKV2 can fault (ACL 507035) on -inf keys at some
+            # non-aligned widths. Every valid -token_id key is far above this
+            # sentinel, so invalid lanes still rank below every finite token ID.
+            key = tl.where(keep, -offsets.to(tl.float32), -3.4028234663852886e38)
             tl.store(
                 token_id_keys_ptr + output_row * token_id_keys_stride + offsets,
                 key,
@@ -131,7 +135,7 @@ def sampling_mask_from_logits_npu(
         )
 
     if write_keys:
-        # Finite keys are unique. Ties at -inf affect only the unused tail.
+        # Finite keys are unique. Sentinel ties affect only the unused tail.
         token_ids = torch.topk(
             token_id_keys,
             compact_width,
