@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -268,3 +270,74 @@ def apply_kvpp_kv_cache_plan(config: KVCacheConfig, plan: KVPPPhysicalCachePlan)
     worker_config.kv_cache_tensors = list(build_kvpp_kv_cache_tensors(plan, config.num_blocks))
     setattr(worker_config, _KVPP_ALLOCATION_PLAN_ATTR, plan)
     return worker_config
+
+
+@contextmanager
+def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, device: Any):
+    """Inject transfer buffer alignment and bind split component views before connector registration."""
+    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
+    from vllm_ascend.distributed.kv_transfer.utils.utils import allocate_transfer_buffer
+    from vllm_ascend.utils import is_hisparse_ascendstore_enabled
+
+    needs_aligned_transfer = vllm_config.kv_transfer_config is not None and not is_hisparse_ascendstore_enabled(
+        vllm_config, kv_cache_config
+    )
+    original_init = vllm_model_runner.init_kv_cache
+
+    def _init_and_bind(forward_context, cfg, dev, kernel_block_sizes, vcfg, *args, allocate=None, **kwargs):
+        if needs_aligned_transfer and allocate is None:
+            allocate = lambda size: allocate_transfer_buffer(size, KV_CACHE_BUFFER_ALIGNMENT, device)
+        kv_caches_dict = original_init(
+            forward_context,
+            cfg,
+            dev,
+            kernel_block_sizes,
+            vcfg,
+            *args,
+            allocate=allocate,
+            **kwargs,
+        )
+        # Split 4D pages into backend component views once here so layers,
+        # kv_block_zeroer, and get_kv_connector all see the same tuples,
+        # regardless of any custom ModelState override.
+        return bind_ascend_kv_caches(kv_caches_dict, forward_context, cfg, vllm_config=vcfg)
+
+    vllm_model_runner.init_kv_cache = _init_and_bind
+    try:
+        yield
+    finally:
+        vllm_model_runner.init_kv_cache = original_init
+
+
+def sync_contiguous_plane_copy_views(runner: Any) -> None:
+    """Replace flat pages in runner.kv_caches with device-resident contiguous component views."""
+    if not (hasattr(runner, "kv_caches") and hasattr(runner, "kv_caches_by_layer")):
+        return
+    context = runner.compilation_config.static_forward_context
+    num_blocks = getattr(getattr(runner, "kv_cache_config", None), "num_blocks", 0)
+    by_id: dict[int, tuple[torch.Tensor, ...]] = {}
+    for name, page in runner.kv_caches_by_layer.items():
+        bound = getattr(context.get(name), "kv_cache", None)
+        if not (isinstance(bound, tuple) and len(bound) > 1 and isinstance(page, torch.Tensor)):
+            continue
+        # Keep only device-resident, block-indexed KV views; never pull CPU
+        # host mirrors, topk scratch buffers, or None entries from offload
+        # tuples into runner.kv_caches.
+        device_views = tuple(
+            t
+            for t in bound
+            if isinstance(t, torch.Tensor)
+            and t.device == page.device
+            and t.is_contiguous()
+            and t.ndim >= 1
+            and num_blocks > 0
+            and t.shape[0] % num_blocks == 0
+        )
+        if (
+            len(device_views) > 1
+            and device_views[0].stride(0) * device_views[0].element_size() < page.stride(0) * page.element_size()
+        ):
+            by_id[id(page)] = device_views
+    if by_id:
+        runner.kv_caches = [t for page in runner.kv_caches for t in by_id.get(id(page), (page,))]
