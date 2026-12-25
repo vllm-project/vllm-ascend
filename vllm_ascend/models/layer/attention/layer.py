@@ -26,7 +26,7 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSAC128Backend,
     AscendDSASWABackend,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, KVCacheViewMixin
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.quantization.methods.kv_cache.turboquant import SLOT_BYTES, is_turboquant
 
@@ -213,8 +213,11 @@ class DSAAttention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
 
+    bind_kv_cache = KVCacheViewMixin.bind_kv_cache
+
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)
+        self.cache_spec = spec
         if spec is None:
             return None
         return FullAttentionManager.layer_config(spec)

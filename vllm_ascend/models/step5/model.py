@@ -462,6 +462,8 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AscendStep5DSABackend]:
         return self.attn_backend
 
+    bind_kv_cache = AscendStep5DSABackend.bind_kv_cache
+
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         spec = AttentionSpec(
             block_size=vllm_config.cache_config.block_size,
@@ -470,6 +472,7 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
             head_size_v=self.head_dim,
             dtype=self.kv_cache_torch_dtype,
         )
+        self.cache_spec = spec
         return FullAttentionManager.layer_config(spec)
 
     def _finish_indexer(

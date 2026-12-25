@@ -106,6 +106,8 @@ class MXFPVScale:
     @classmethod
     def bind(cls, layer: Any, kv_cache: tuple[torch.Tensor, ...] | torch.Tensor) -> None:
         """Keep the previous binding intact until the new V-scale pages are filled."""
+        if cls is MXFPVScale and isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
+            kv_cache = layer.get_attn_backend().packet_views(kv_cache, layer.head_size, layer.head_size_v)
         if not _is_mxfp_cache(kv_cache):
             raise ValueError("MXFP requires K/V and two scale caches")
         # Only the owner snapshots calibration and writes shared pages.

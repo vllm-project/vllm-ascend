@@ -54,7 +54,7 @@ from vllm_ascend.attention.flashmla import (
     get_flashmla_ops,
     split_flashmla_requests,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, KVCacheViewMixin
 from vllm_ascend.attention.mla_draft_window import MLADraftWindow
 from vllm_ascend.attention.utils import (
     ATTENTION_UPDATE_MAX_INPUTS,
@@ -131,7 +131,7 @@ def _quantize_flashmla_kv_rows(pages, num_tokens, scale):
     return torch_npu.npu_quantize(rows.flatten(1).float(), scale, None, torch.float8_e4m3fn, -1, False).view_as(rows)
 
 
-class AscendMLABackend(AttentionBackend):
+class AscendMLABackend(KVCacheViewMixin, AttentionBackend):
     accept_output_buffer: bool = True
 
     @staticmethod
@@ -209,6 +209,12 @@ class AscendMLAAttention(MLAAttention):
     binds_materialized_kv_cache: ClassVar[bool] = True
 
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+        if (
+            isinstance(kv_cache, torch.Tensor)
+            and kv_cache.ndim == 4
+            and isinstance(getattr(self, "cache_spec", None), AscendMLAAttentionSpec)
+        ):
+            kv_cache = self.get_attn_backend().get_kv_cache_view(self.cache_spec, kv_cache)
         # TODO(#23913): Move tuple unpacking to the dedicated FlashMLA backend.
         # FlashMLA consumes the fused tensor directly. Packed SFA keeps its one-element tuple.
         if isinstance(kv_cache, tuple) and len(kv_cache) == 1 and getattr(self.impl, "use_flashmla", False):
@@ -236,6 +242,7 @@ class AscendMLAAttention(MLAAttention):
             ):
                 # DFlash precomputes every context row. Its attention kernel applies the window.
                 manager_config = FullAttentionManager.config()
+        self.cache_spec = spec
         return replace(config, spec=spec, manager_config=manager_config, is_draft=is_draft)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MLAAttentionSpec:
@@ -252,7 +259,11 @@ class AscendMLAAttention(MLAAttention):
         query_heads = spec.num_heads if is_kimi else self.num_heads
         # Only dense MLA declares a FlashMLA/FIA choice. Paired SFA sets its own page layout.
         use_flashmla = getattr(self.impl, "use_flashmla", None)
-        if use_flashmla is not None and not getattr(self.impl, "enable_kv_nz", False):
+        if getattr(self.impl, "enable_kv_nz", False):
+            # The NZ kernel tiles each dense component after binding.
+            if use_flashmla is not None and getattr(vllm_config, "kv_transfer_config", None) is None:
+                values.update(mla_cache_layout="component_major", contiguous_cache_components=True)
+        elif use_flashmla is not None:
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
             # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.
             values["contiguous_cache_components"] = not use_flashmla and not is_kimi

@@ -33,7 +33,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import (
     is_a5_bf16_kv_enabled,
     write_dsa_cache,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, KVCacheViewMixin
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
     mixed_quant_sparse_flash_mla_metadata_turboquant,
@@ -255,7 +255,7 @@ def _dsa_swa_only_cmp_ratio(compress_ratio: int, vllm_config: VllmConfig) -> int
     return max(compress_ratio, 1)
 
 
-class AscendDSABackend(AttentionBackend):
+class AscendDSABackend(KVCacheViewMixin, AttentionBackend):
     accept_output_buffer: bool = True
     # What the two Ascend parts can store between them; which one applies is decided
     # per device in ``supports_kv_cache_dtype``. Everything else -- fp8_e4m3,

@@ -124,7 +124,7 @@ from .c8_formats import (
     uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
-from .cache_config import is_qsa_hisparse_enabled
+from .cache_config import bind_qsa_cache, is_qsa_hisparse_enabled, qsa_cache_view
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
@@ -2108,10 +2108,12 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
     return bool(cache_config is not None and getattr(cache_config, "user_specified_block_size", False))
 
 
-class _QSAIndexerCacheBinding:
-    """Expose Ascend's indexer backend and unwrap single-component runtime tuples on bind."""
+class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
+    bind_kv_cache = bind_qsa_cache
 
-    binds_materialized_kv_cache = True
+    def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
+        self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
+        super().__init__(vllm_config=vllm_config, **kwargs)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return AscendQSAIndexerBackend
@@ -2293,7 +2295,9 @@ class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
         return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
 
 
-class AscendPCPQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompressedKeyCache):
+class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
+    bind_kv_cache = bind_qsa_cache
+
     supports_dcp = True
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
@@ -2749,6 +2753,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
+        kv_cache = qsa_cache_view(self, kv_cache)
         if layer_kv_format(self).is_mx:
             QSAMXFPVScale.bind(self, kv_cache)
             return

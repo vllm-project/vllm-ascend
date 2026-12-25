@@ -25,8 +25,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCacheSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
 
@@ -47,10 +46,9 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, SFACacheBackendMixin
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    KVCacheRuntimeShapes,
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
 )
@@ -269,13 +267,18 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         spec = self.get_kv_cache_spec(vllm_config)
-        return None if spec is None else FullAttentionManager.layer_config(spec)
+        if spec is None:
+            return None
+        self.cache_spec = spec
+        return FullAttentionManager.layer_config(spec)
+
+    bind_kv_cache = SFACacheBackendMixin.bind_kv_cache
 
     def get_attn_backend(self):
         return self.backend_cls
 
 
-class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
+class AscendSFAIndexerBackend(nn.Module, SFACacheBackendMixin, AttentionBackend):
     """Backend and impl for split SFA indexer cache layers - one class per
     indexer family, two interfaces:
 
@@ -305,23 +308,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     """
 
     accept_output_buffer: bool = True
-
-    @classmethod
-    def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
-        return getattr(spec, "contiguous_cache_components", True)
-
-    # Keep AttentionBackend.supported_kv_cache_layouts() as None because
-    # AscendHiSparseIndexerBackend inherits from this class for HiSparse (BLHNC)
-    # and SFA indexers coexist with heterogeneous DCP and KpoolTail (BLHNC).
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AscendSFAIndexerCacheSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe typed SFA indexer components in physical [B, N, H, ...] order."""
-        return spec.get_runtime_shapes_and_dtypes(num_blocks, kernel_block_size)
 
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``

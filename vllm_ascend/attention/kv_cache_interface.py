@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     compute_layer_kv_cache_shape_bytes,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
@@ -291,6 +292,69 @@ class AscendCacheComponents(ABC):
         if contiguous is None:
             contiguous = getattr(self, "contiguous_cache_components", False) and len(shapes) > 1
         return split_cache_pages(raw, shapes, dtypes, blocks, pitch, self.page_size_bytes, contiguous)
+
+
+def uses_contiguous_cache_components(backend, spec: KVCacheSpec) -> bool:
+    hook = getattr(backend, "uses_contiguous_cache_components", False)
+    return bool(hook(spec) if callable(hook) else hook)
+
+
+class KVCacheViewMixin:
+    """Interpret Core pages at binding time without changing the manager tensors."""
+
+    def bind_kv_cache(self: Any, page):
+        """AttentionLayerBase hook for layers consuming a tuple of physical components."""
+        if isinstance(page, torch.Tensor) and page.ndim == 4:
+            # Core's logical axes are [block, head, token, content].
+            layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
+            page = self.get_attn_backend().get_kv_cache_view(self.cache_spec, page, layout=layout)
+        self.kv_cache = page
+
+    @classmethod
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+        if config is None:
+            # Core has already split the manager page into physical kernel slots.
+            ratio, rem = divmod(spec.num_states, page.shape[2])
+            if rem or not ratio or page.shape[0] % ratio:
+                raise ValueError("Cache rows do not form whole manager pages.")
+            blocks, size = page.shape[0] // ratio, spec.block_size // ratio
+        else:
+            blocks = config.num_blocks
+        # The logical block can span several indexer CP ranks.
+        if isinstance(spec, AscendSFAIndexerCacheSpec):
+            size = min(size, spec.num_states)
+        planes = False
+        if transfer:
+            dense = getattr(cls, "get_dense_kv_cache_layout", None)
+            planes = uses_contiguous_cache_components(cls, spec) or (
+                len(config.kv_cache_groups) == 1 and dense is not None and dense(spec, layout) == "planes"
+            )
+        if isinstance(spec, (AscendPackedAttentionSpec, AscendSFAIndexerCacheSpec)):
+            shapes, dtypes = spec.get_runtime_shapes_and_dtypes(blocks, size)
+        else:
+            shapes, dtypes = cls.get_runtime_shapes_and_dtypes(spec, blocks, layout=layout, kernel_block_size=size)
+        if config is None and shapes[0][0] == page.shape[0]:
+            return create_cache_component_views(page, shapes, dtypes, page.stride(0) * page.element_size())
+        # Core can already expose several kernel blocks per manager page.
+        ratio, remainder = divmod(page.shape[0], blocks)
+        if remainder or not ratio:
+            raise ValueError("Core views must contain whole manager pages.")
+        pitch = page.stride(0) * page.element_size() * ratio
+        span = (blocks - 1) * pitch + spec.page_size_bytes
+        raw = page.view(torch.int8).as_strided((span,), (1,))
+        return split_cache_pages(raw, shapes, dtypes, blocks, pitch, spec.page_size_bytes, planes)
+
+
+class SFACacheBackendMixin(KVCacheViewMixin):
+    """SFA and its indexer describe physical components in the cache spec."""
+
+    @staticmethod
+    def uses_contiguous_cache_components(spec):
+        return getattr(spec, "contiguous_cache_components", True)
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(spec, num_blocks, layout=None, kernel_block_size=None):
+        return spec.get_runtime_shapes_and_dtypes(num_blocks, kernel_block_size)
 
 
 def split_cache_pages(
@@ -568,7 +632,10 @@ def create_cache_component_views(
     size = sum(widths)
     if size > block_stride:
         raise ValueError("Cache components do not fit in a physical slot.")
-    if (blocks - 1) * block_stride + size > raw_tensor.nbytes:
+    if raw_tensor.ndim == 4:
+        if blocks != raw_tensor.shape[0] or size > raw_tensor.nbytes // blocks:
+            raise ValueError("Cache components exceed the Core page.")
+    elif (blocks - 1) * block_stride + size > raw_tensor.nbytes:
         raise ValueError("Cache view exceeds the backing allocation")
     # Each kernel slot contains dense byte ranges in backend order. Keep
     # the physical pitch, including padding, outside the component payloads.
@@ -662,11 +729,16 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec, AscendCacheComponents):
 
     block_table_block_size: int | None = None
 
+    def get_num_kernel_states(self, kernel_block_size: int) -> int:
+        # Core divides a manager page into kernel slots before the backend
+        # regroups the local rows. Only this rank's rows occupy the page.
+        return kernel_block_size // self.indexer_cp_size
+
     def get_runtime_shapes_and_dtypes(
         self, num_blocks: int, kernel_block_size: int | None = None
     ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
         """Describe local Indexer keys and scales for both shared and separate storage."""
-        local_tokens = self.block_size // self.indexer_cp_size
+        local_tokens = self.num_states
         tokens = kernel_block_size or local_tokens
         if tokens <= 0 or local_tokens % tokens:
             raise ValueError("Indexer kernel block size must divide the local block size.")
@@ -704,8 +776,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec, AscendCacheComponents):
 
     @property
     def real_page_size_bytes(self) -> int:
-        num_heads_per_page = (self.block_size // self.indexer_cp_size) * self.num_kv_heads
-        return num_heads_per_page * self.state_content_size_bytes
+        return self.num_states * self.num_kv_heads * self.state_content_size_bytes
 
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:

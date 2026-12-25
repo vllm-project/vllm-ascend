@@ -41,6 +41,7 @@ from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata, Compressor
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -129,6 +130,8 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
 
 
 class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
+    bind_kv_cache = KVCacheViewMixin.bind_kv_cache
+
     def __init__(
         self,
         head_dim: int,
@@ -141,6 +144,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)
+        self.cache_spec = spec
         return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:

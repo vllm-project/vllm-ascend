@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from vllm.config import (
@@ -67,8 +67,7 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     create_cache_component_views,
     get_shared_backing_layers,
-    is_dense_kv_spec,
-    split_cache_pages,
+    uses_contiguous_cache_components,
 )
 from vllm_ascend.attention.utils import (
     requires_contiguous_pa_kv_cache,
@@ -159,6 +158,7 @@ def adapt_kv_cache_layer_configs(
             layout = replace(layout, contiguous_cache_components=True)
         if layout is not configs[name].spec:
             configs[name] = replace(config, spec=layout)
+
     return configs
 
 
@@ -261,42 +261,6 @@ def _uses_single_raw_mla_cache(
         # DCP. Native FIA continues to follow the dependency's exclusions.
         return True
     return not enable_sfa(vllm_config) and supports_strided_mla_cache(vllm_config, attn_module, kv_cache_spec)
-
-
-def _dense_kv_layout(backend, spec, layout, *, shared=False):
-    describe = getattr(backend, "get_dense_kv_cache_layout", None)
-    kind = describe(spec, layout, shared=shared) if callable(describe) else None
-    return kind if kind in ("page", "planes") else None
-
-
-def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, owners: Iterable[tuple[KVCacheSpec, Any]]) -> bool:
-    """Check that all owners agree on a single physical page size and layout."""
-    owners = tuple(owners)
-    if {type(spec) for spec, _ in owners} != {FullAttentionSpec, SlidingWindowSpec}:
-        return False
-    cache_config = getattr(vllm_config, "cache_config", None)
-    if getattr(cache_config, "cache_dtype", None) not in ("auto", "float16", "bfloat16"):
-        return False
-    if vllm_config.kv_transfer_config is not None:
-        return False
-    parallel_config = vllm_config.parallel_config
-    if parallel_config.decode_context_parallel_size != 1 or parallel_config.prefill_context_parallel_size != 1:
-        return False
-    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    if not (layout.is_layer_compact and layout.is_block_compact):
-        return False
-    return len({spec.page_size_bytes for spec, _ in owners}) == 1 and all(
-        _dense_kv_layout(backend, spec, layout, shared=True) == "planes" for spec, backend in owners
-    )
-
-
-def _cache_owners(config, attn_groups):
-    if len(config.kv_cache_groups) < 2:
-        return
-    backends = {name: group.backend for group in attn_groups for name in group.layer_names}
-    for group in config.kv_cache_groups:
-        for name in group.layer_names:
-            yield group.kv_cache_specs[name], backends.get(name)
 
 
 def _allocate_kv_cache(
@@ -457,8 +421,7 @@ def _allocate_kv_cache(
 
     for name, owner in aliases.items():
         kv_cache_raw_tensors[name] = kv_cache_raw_tensors[owner]
-    layer_names = {layer_name for group in kv_cache_config.kv_cache_groups for layer_name in group.layer_names}
-    assert layer_names == (kv_cache_raw_tensors.keys() | shared_layers.keys()), (
+    assert _get_layer_kv_cache_specs(kv_cache_config).keys() == (kv_cache_raw_tensors.keys() | shared_layers.keys()), (
         "Some layers are not correctly initialized"
     )
     return kv_cache_raw_tensors
@@ -474,11 +437,6 @@ def _runtime_cache_groups(
             yield group, group.kernel_block_size or kernel_block_sizes[group.kv_cache_group_id]
 
 
-def _uses_contiguous_cache_components(backend: Any, layer_spec: KVCacheSpec) -> bool:
-    hook = getattr(backend, "uses_contiguous_cache_components", None)
-    return bool(hook(layer_spec)) if callable(hook) else bool(hook)
-
-
 def _uses_upstream_cache_view(backend: Any, spec: KVCacheSpec) -> bool:
     return (
         isinstance(spec, CircularBufferSpec)
@@ -487,88 +445,17 @@ def _uses_upstream_cache_view(backend: Any, spec: KVCacheSpec) -> bool:
     )
 
 
-def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec) -> bool:
-    return (
-        hasattr(backend, "get_runtime_shapes_and_dtypes")
-        or isinstance(layer_spec, (MambaSpec, AscendPackedAttentionSpec, AscendSFAIndexerCacheSpec))
-        or _uses_upstream_cache_view(backend, layer_spec)
-    )
-
-
-def _has_contiguous_cache_in_cross_group_slot(
-    kv_cache_config: KVCacheConfig,
-    attn_groups: Sequence[AttentionGroup],
-) -> bool:
-    if len(kv_cache_config.kv_cache_groups) <= 1:
-        return False
-    group_by_layer = {
-        name: group_id for group_id, group in enumerate(kv_cache_config.kv_cache_groups) for name in group.layer_names
-    }
-    layers_by_slot: dict[int, list[str]] = {}
-    for d in kv_cache_config.kv_cache_tensors:
-        for idx, name in enumerate(d.layers):
-            layers_by_slot.setdefault(d.offset + idx * d.layer_stride, []).append(name)
-    shared_layers = {
-        name
-        for names in layers_by_slot.values()
-        if len({group_by_layer.get(name) for name in names} - {None}) > 1
-        for name in names
-    }
-    return bool(shared_layers) and any(
-        name in shared_layers
-        and _uses_contiguous_cache_components(
-            group.backend, kv_cache_config.kv_cache_groups[group_by_layer[name]].kv_cache_specs[name]
-        )
-        for group in attn_groups
-        for name in group.layer_names
-    )
-
-
-def _ascend_cache_view(
-    page: torch.Tensor,
-    spec: KVCacheSpec,
-    backend: Any,
-    layout: KVCacheLayout,
-    num_blocks: int,
-    kernel_block_size: int,
-    *,
-    single_group: bool = False,
-    shared_planes: bool = False,
-) -> Any:
-    """Interpret Core's layer view without looking up the layer or its placement."""
-    if isinstance(spec, MambaSpec):
-        return _split_mamba_states(page, spec)
-    if not hasattr(backend, "get_runtime_shapes_and_dtypes") and _uses_upstream_cache_view(backend, spec):
-        return page
-    # Core may already have split manager pages. Recover the byte pitch from
-    # the view once, then apply the backend's (possibly finer) split once.
-    blocks_per_page, remainder = divmod(page.shape[0], num_blocks)
-    if remainder or not blocks_per_page:
-        raise ValueError("Core views must contain whole manager pages.")
-    block_stride = page.stride(0) * page.element_size() * blocks_per_page
-    span = (num_blocks - 1) * block_stride + spec.page_size_bytes
-    raw = page.view(torch.int8).as_strided((span,), (1,))
-    if isinstance(spec, (AscendPackedAttentionSpec, AscendSFAIndexerCacheSpec)):
-        return spec.split(
-            raw, kernel_block_size, block_stride, contiguous=_uses_contiguous_cache_components(backend, spec)
-        )
-    if hasattr(backend, "get_runtime_shapes_and_dtypes"):
-        shapes, dtypes = backend.get_runtime_shapes_and_dtypes(
-            spec, num_blocks, layout=layout, kernel_block_size=kernel_block_size
-        )
-    else:
-        raise NotImplementedError(f"{backend.__name__} does not implement get_runtime_shapes_and_dtypes.")
-    return split_cache_pages(
-        raw,
-        shapes,
-        dtypes,
-        num_blocks,
-        block_stride,
-        spec.page_size_bytes,
-        shared_planes
-        or _uses_contiguous_cache_components(backend, spec)
-        or (single_group and _dense_kv_layout(backend, spec, layout) == "planes"),
-    )
+def shared_cache_slots(config: KVCacheConfig) -> set[str]:
+    """Layers in different groups may own different block IDs in the same slot."""
+    if len(config.kv_cache_groups) <= 1:
+        return set()
+    groups = {name: i for i, group in enumerate(config.kv_cache_groups) for name in group.layer_names}
+    slots: dict[int, set[str]] = {}
+    for tensor in config.kv_cache_tensors:
+        for index, name in enumerate(tensor.layers):
+            if name in groups:
+                slots.setdefault(tensor.offset + index * tensor.layer_stride, set()).add(name)
+    return {name for names in slots.values() if len({groups[n] for n in names}) > 1 for name in names}
 
 
 if not vllm_version_is("0.35.0"):
@@ -618,112 +505,63 @@ def can_use_unified_kv_cache(
     if getattr(vllm_config, "compilation_config", None) is None:
         return False
     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
-    owners = []
-    for group in kv_cache_groups:
-        for name in group.layer_names:
-            layer = attn_layers.get(name)
-            if layer is None:
-                return False
-            owners.append((group.kv_cache_specs[name], layer.get_attn_backend()))
-    if not owners:
-        return False
-    return all(getattr(backend, "supports_unified_kv_cache", False) is True for _, backend in owners) or (
-        can_share_full_and_sliding_kv_cache(vllm_config, owners)
+    names = {name for group in kv_cache_groups for name in group.layer_names}
+    return bool(names) and all(
+        name in attn_layers
+        and getattr(attn_layers[name].get_attn_backend(), "supports_unified_kv_cache", False) is True
+        for name in names
     )
 
 
-def _can_use_unified_kv_cache(
-    vllm_config: VllmConfig,
-    kv_cache_config: KVCacheConfig,
-    layout: KVCacheLayout,
-    attn_groups: Sequence[AttentionGroup],
-) -> bool:
-    """Check that every owner can use the shared backing layout."""
-    groups = kv_cache_config.kv_cache_groups
+def select_kv_cache_layout(
+    vllm_config: VllmConfig, config: KVCacheConfig, layout: KVCacheLayout, attn_groups: Sequence[AttentionGroup]
+) -> Literal["page"] | None:
+    """Only transfer connectors may require independent device buffers."""
+    groups = config.kv_cache_groups
+    transfer = getattr(vllm_config, "kv_transfer_config", None) is not None
+    if not transfer:
+        return "page"
+    backends = {name: g.backend for g in attn_groups for name in g.layer_names}
+    owners = {name: (spec, backends.get(name)) for name, spec in _get_layer_kv_cache_specs(config).items()}
     if not attn_groups or not _has_compatible_unified_cache_layout(groups, layout):
-        return False
-
-    if can_share_full_and_sliding_kv_cache(vllm_config, _cache_owners(kv_cache_config, attn_groups)):
-        # Contiguous K/V planes cannot consume padding between layers or blocks.
-        page_size = next(spec.page_size_bytes for group in groups for spec in group.kv_cache_specs.values())
-        if (
-            kv_cache_config.num_blocks <= 0
-            or not kv_cache_config.kv_cache_tensors
-            or any(
-                d.layer_stride != kv_cache_config.num_blocks * page_size or d.block_stride != page_size
-                for d in kv_cache_config.kv_cache_tensors
-            )
-        ):
-            raise ValueError("Invalid shared attention KV cache descriptor.")
-        return True
-
-    kvpp = get_kvpp_allocation_plan(kv_cache_config) is not None
+        return None
+    kvpp = get_kvpp_allocation_plan(config) is not None
     declarations = [getattr(g.backend, "supports_unified_kv_cache", None) for g in attn_groups]
     if not kvpp and any(value is True or value is False for value in declarations):
-        return all(value is True for value in declarations)
+        return "page" if all(value is True for value in declarations) else None
 
     # Disjoint allocations and rotating layerwise buffers have their own placement.
     if not kvpp and (
         not groups
-        or len({tensor.size for tensor in kv_cache_config.kv_cache_tensors}) > 1
+        or len({tensor.size for tensor in config.kv_cache_tensors}) > 1
         or layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-        or get_layerwise_reuse_layout(kv_cache_config) is not None
+        or get_layerwise_reuse_layout(config) is not None
         or get_shared_backing_layers(groups)
     ):
-        return False
+        return None
     # Compressed backends declare their supported page orders. MLA records
     # component order on its spec. Check every owner before sharing the pool.
     explicit_layout = kvpp
-    auxiliary = False
     for group in attn_groups:
         backend, spec = group.backend, group.kv_cache_spec
-        if not _supports_kv_cache_runtime_views(backend, spec):
-            return False
+        if not (
+            isinstance(spec, MambaSpec)
+            or hasattr(backend, "get_kv_cache_view")
+            or _uses_upstream_cache_view(backend, spec)
+        ):
+            return None
         supported = getattr(backend, "supported_kv_cache_layouts", None)
         layouts = supported() if supported is not None else None
         if layouts is not None and layout not in layouts:
-            return False
+            return None
         explicit_layout |= layouts is not None or (
             isinstance(spec, AscendMLAAttentionSpec) and spec.mla_cache_layout is not None
         )
-        auxiliary |= isinstance(spec, CircularBufferSpec) or getattr(backend, "uses_upstream_cache_view", False) is True
-    if not explicit_layout and getattr(vllm_config, "kv_transfer_config", None) is not None:
-        return False
-    if explicit_layout or (auxiliary and layout == KVCacheLayout.LBNHC):
-        return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
-    if len(groups) > 1:
-        # Only dense attention and recurrent states can share arbitrary block IDs
-        # here. Hidden-state dumps and compressed layouts have separate lifetimes.
-        return (
-            kv_cache_config.has_mamba_layers
-            and any(isinstance(g.kv_cache_spec, AttentionSpec) for g in attn_groups)
-            and all(
-                isinstance(s, (MambaSpec, AscendPackedAttentionSpec)) or is_dense_kv_spec(s)
-                for g in groups
-                for s in g.kv_cache_specs.values()
-            )
-            and all(
-                isinstance(g.kv_cache_spec, (MambaSpec, AscendPackedAttentionSpec))
-                or _dense_kv_layout(g.backend, g.kv_cache_spec, layout) is not None
-                for g in attn_groups
-            )
-        )
-    specs = groups[0].kv_cache_specs
-    if not specs:
-        return False
-    if all(isinstance(spec, (MambaSpec, AscendPackedAttentionSpec)) for spec in specs.values()):
-        return True
-    if enable_sfa(vllm_config):
-        return False
-    for group in attn_groups:
-        for name in group.layer_names:
-            # Group specs may have been resized for metadata builders.
-            spec = specs.get(name, group.kv_cache_spec)
-            if isinstance(spec, AscendPackedAttentionSpec):
-                continue
-            if _dense_kv_layout(group.backend, spec, layout) is None:
-                return False
-    return True
+    if not explicit_layout or any(
+        uses_contiguous_cache_components(backends.get(name), owners[name][0]) for name in shared_cache_slots(config)
+    ):
+        return None
+    return "page"
 
 
 def allocate_split_kv_cache(
@@ -733,7 +571,7 @@ def allocate_split_kv_cache(
     attn_groups: Sequence[AttentionGroup],
     shared_layers: dict[str, str],
 ) -> dict[str, Any]:
-    """Keep disjoint storage for backends without a shared Core placement."""
+    """Allocate independent buffers only for transfer connectors that register them separately."""
     if get_kvpp_allocation_plan(kv_cache_config) is not None:
         raise ValueError("KVPP requires unified KV cache allocation.")
 

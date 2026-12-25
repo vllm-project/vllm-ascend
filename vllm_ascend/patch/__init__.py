@@ -736,13 +736,8 @@
 #
 # ** 18. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
-#   `worker/patch_attn_utils.py` calls it from
-#   `vllm.v1.worker.gpu.attn_utils.bind_kv_caches` (see entry 4 under
-#   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
-#   directly. Core binds tensors and layers that accept component views.
-#   Other layers use a registered `kv_cache_adapter` or receive the views
-#   by direct assignment.
+#   Only split transfer buffers and the 310P runner need the legacy
+#   materialized-state helper. Colocated MRV2 uses Core layer binding.
 #
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -839,20 +834,7 @@
 #    Future Plan:
 #       Remove this patch once upstream stops treating alias layouts as packed.
 #
-#   4. `vllm.v1.worker.gpu.attn_utils.bind_kv_caches` and `bind_kv_cache_to_layers`
-#    Why:
-#       HiSparse prepares Ascend Indexer tuples before Core binds the layers.
-#       The default Indexer hook expects a single tensor and calls squeeze().
-#    How:
-#       Split Core pages once at binding so layers and connectors see the same
-#       components. Core handles aliases, context filtering and HiSparse mapping.
-#       The final layer hook accepts materialized tuples and layer adapters.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/53781
-#    Future Plan:
-#       Remove once Indexer layers can bind the backend's component views.
-#
-#   5. `vllm.v1.worker.utils.AttentionGroup._with_kernel_block_table`
+#   4. `vllm.v1.worker.utils.AttentionGroup._with_kernel_block_table`
 #    Why:
 #       310P V2 already supplies kernel block IDs.
 #    How:
@@ -1030,8 +1012,7 @@
 #    How:
 #       Adapt the upstream initializer to flatten only the runner's cache list
 #       before device filtering. Preserve the original dictionary and container
-#       types for model bindings and connector registration; remove the old
-#       first-tensor wrapper in patch_attn_utils.py.
+#       types for model bindings and connector registration.
 #       Preserve #55688's ReplaySSM tracker collection for inherited scheduler
 #       block copies when the supported upstream exports that collector.
 #    Related PR (if no, explain why):

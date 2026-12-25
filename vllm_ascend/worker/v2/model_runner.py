@@ -737,7 +737,10 @@ class NPUModelRunner(GPUModelRunner):
         manager = self.sparse_kv_offload_manager
         if manager is None:
             return
-        manager.register_kv_caches(kv_caches)
+        context = self.compilation_config.static_forward_context
+        manager.register_kv_caches(
+            {name: getattr(context.get(name), "kv_cache", page) for name, page in kv_caches.items()}
+        )
         if not self.ascend_config.sparse_kv_offload_config.use_fused_copy_sfa:
             return
 

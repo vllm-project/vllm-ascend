@@ -47,6 +47,7 @@ from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_t
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
+    KVCacheViewMixin,
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.attention.utils import (
@@ -780,10 +781,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         return self.build(0, common_attn_metadata, fast_build=True, **kwargs)
 
 
-_SUPPORTED_KV_CACHE_LAYOUTS = (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
-
-
-class AscendIndexerKPoolBackend(AttentionBackend):
+class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend for the compressed indexer keys."""
 
     @staticmethod
@@ -1002,7 +1000,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         return self.build(0, common_attn_metadata, fast_build=True, draft_index=draft_index, **kwargs)
 
 
-class AscendIndexerKPoolTailBackend(AttentionBackend):
+class AscendIndexerKPoolTailBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend for the GLM-Next compressor tail."""
 
     @staticmethod

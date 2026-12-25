@@ -28,7 +28,6 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -44,10 +43,10 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    KVCacheViewMixin,
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.attention.utils import (
-    KVCacheRuntimeShapes,
     is_dcp_enabled,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -2136,7 +2135,7 @@ def _get_v41_role_builder(role: str):
     }[role]
 
 
-class DeepseekV41CacheBackend(AttentionBackend):
+class DeepseekV41CacheBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend: supplies layout and metadata, not an AttentionImpl."""
 
     @staticmethod
@@ -2173,17 +2172,7 @@ class DeepseekV41CacheBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return SUPPORTED_KV_CACHE_LAYOUTS
 
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Expose NHD data/scale pages, including packed A5 byte widths."""
-        return AscendDSABackend.get_runtime_shapes_and_dtypes(
-            spec, num_blocks, layout=layout, kernel_block_size=kernel_block_size
-        )
+    get_runtime_shapes_and_dtypes = staticmethod(AscendDSABackend.get_runtime_shapes_and_dtypes)
 
 
 class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):
@@ -2235,6 +2224,8 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
 
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
         """Bind a single cache view or a tuple of component views."""
+        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4 and not isinstance(self.spec, CircularBufferSpec):
+            kv_cache = self.get_attn_backend().get_kv_cache_view(self.spec, kv_cache)
         if isinstance(kv_cache, tuple) and len(kv_cache) == 1:
             kv_cache = kv_cache[0]
         self.kv_cache = kv_cache

@@ -112,6 +112,21 @@ class TestAttentionGraphHelpers(TestBase):
             self.assertTrue(using_paged_attention(None, vllm_config, head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE))
 
 
+@pytest.mark.parametrize("hnd", [False, True])
+@pytest.mark.parametrize("blocks", [1, 2, 4])
+def test_split_padded_kv_page(blocks, hnd):
+    storage = torch.zeros(blocks, 42)
+    page = storage.as_strided((blocks, 2, 3, 6), (42, 18, 6, 1), 2)
+    key, value = AscendAttentionBackend.split_kv_cache(page, 4, hnd)
+    shape = (blocks, 2, 3) if hnd else (blocks, 3, 2)
+    assert key.shape == (*shape, 4) and value.shape == (*shape, 2)
+    assert key.stride(0) == value.stride(0) == 42
+    key.fill_(3)
+    value.fill_(7)
+    assert storage[:, 2:26].eq(3).all() and storage[:, 26:38].eq(7).all()
+    assert not storage[:, :2].any() and not storage[:, 38:].any()
+
+
 class TestAscendAttentionBackend(TestBase):
     def test_get_name(self):
         self.assertEqual(AscendAttentionBackend.get_name(), "CUSTOM")

@@ -13,11 +13,7 @@ def bind_kv_cache_to_layers(
     bindable = {}
     for name, cache in kv_caches.items():
         layer = forward_context[name]
-        if getattr(layer, "binds_materialized_kv_cache", False) is True:
-            bindable[name] = cache
-        elif (adapter := getattr(layer, "kv_cache_adapter", None)) is not None:
-            adapter(layer, cache)
-        elif (
+        if getattr(layer, "binds_materialized_kv_cache", False) is True or (
             isinstance(cache, torch.Tensor)
             and hasattr(layer, "bind_kv_cache")
             or getattr(type(layer), "bind_kv_cache", None) is AttentionLayerBase.bind_kv_cache

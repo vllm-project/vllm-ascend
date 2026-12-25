@@ -6,12 +6,15 @@ from copy import copy
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as core_attn
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin, is_dense_kv_spec
+from vllm_ascend.models.qwen4_exp.cache_config import bind_qsa_cache
 from vllm_ascend.patch.worker.patch_model_runner import _init_kv_cache
-from vllm_ascend.worker.kv_cache_placement import prepare_kv_cache_placement
 from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
@@ -66,8 +69,12 @@ def patch_cache_allocator(monkeypatch, allocate):
     )
 
 
-def allocate_cache(config, device, layout, kernel_block_sizes, *, attn_groups=None, shared_layers=None, context=None):
-    runtime = copy(cache_storage.get_current_vllm_config())
+def allocate_cache(
+    config, device, layout, kernel_block_sizes, *, attn_groups=None, shared_layers=None, context=None, allocate=None
+):
+    runtime = (
+        copy(cache_storage.get_current_vllm_config()) if allocate is None else SimpleNamespace(kv_transfer_config=None)
+    )
     if shared_layers is None:
         shared_layers = (
             core_attn.get_shared_kv_cache_layers(runtime)
@@ -80,6 +87,13 @@ def allocate_cache(config, device, layout, kernel_block_sizes, *, attn_groups=No
     runtime.cache_config = copy(getattr(runtime, "cache_config", None)) or SimpleNamespace()
     runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
     runtime.attention_config = SimpleNamespace(hisparse_config=None)
+    if context is None:
+        context = {}
+        for group in config.kv_cache_groups:
+            for name in group.layer_names:
+                layer = SimpleNamespace()
+                layer.bind_kv_cache = cache_storage.AttentionLayerBase.bind_kv_cache.__get__(layer)
+                context[name] = layer
     runner = SimpleNamespace(
         vllm_config=runtime,
         cache_config=runtime.cache_config,
@@ -90,23 +104,52 @@ def allocate_cache(config, device, layout, kernel_block_sizes, *, attn_groups=No
         attn_groups=[list(_selected_groups(attn_groups, kernel_block_sizes))],
         block_tables=None,
     )
+    # Supply the real backend hooks on the lightweight layer doubles.
+    for group in runner.attn_groups[0]:
+        backend, spec = group.backend, group.kv_cache_spec
+        for name in group.layer_names:
+            layer = context.get(name)
+            if (
+                getattr(getattr(layer, "bind_kv_cache", None), "__func__", None)
+                is not cache_storage.AttentionLayerBase.bind_kv_cache
+            ):
+                continue
+            if getattr(config, "qsa_layout", None) is not None:
+                layer.bind_kv_cache = bind_qsa_cache.__get__(layer)
+            elif isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):
+                if backend is AscendAttentionBackend and is_dense_kv_spec(spec):
+                    continue
+                layer.cache_spec = spec
+                layer.get_attn_backend = lambda backend=backend: backend
+                layer.bind_kv_cache = backend.bind_kv_cache.__get__(layer)
     with patch.object(core_attn, "get_shared_kv_cache_layers", return_value=shared_layers):
-        return _init_kv_cache(runner, None)
+        caches = _init_kv_cache(runner, allocate=allocate)
+    bound = {name: layer.kv_cache for name, layer in context.items() if name in caches and hasattr(layer, "kv_cache")}
+    # Layout tests inspect the kernel inputs, while Core binds the original page.
+    for group in runner.attn_groups[0]:
+        if group.backend is AscendAttentionBackend and is_dense_kv_spec(group.kv_cache_spec):
+            for name in group.layer_names:
+                page = bound.get(name)
+                if isinstance(page, torch.Tensor) and page.ndim == 4:
+                    bound[name] = group.backend.split_kv_cache(
+                        page, group.kv_cache_spec.head_size, layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
+                    )
+    for name, target in shared_layers.items():
+        if target in bound:
+            bound[name] = bound[target]
+    views = copy(caches)
+    views.update(bound)
+    return views
 
 
 def create_kv_cache_runtime_views(config, backing, groups, kernel_block_sizes, shared, layout=KVCacheLayout.LBNHC):
-    """Exercise the Core allocator and the installed binding hook with guard-filled storage."""
-    runtime = SimpleNamespace(
-        attention_config=SimpleNamespace(hisparse_config=None),
-        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout),
+    """Exercise the runner with guard-filled storage."""
+    return allocate_cache(
+        config,
+        backing.device,
+        layout,
+        kernel_block_sizes,
+        attn_groups=groups,
+        shared_layers=shared,
+        allocate=lambda size: backing[:size],
     )
-    with patch.object(core_attn, "get_shared_kv_cache_layers", return_value=shared):
-        return core_attn.init_kv_cache(
-            {},
-            prepare_kv_cache_placement(config),
-            backing.device,
-            kernel_block_sizes,
-            runtime,
-            attn_groups=_selected_groups(groups, kernel_block_sizes),
-            allocate=lambda size: backing[:size],
-        )

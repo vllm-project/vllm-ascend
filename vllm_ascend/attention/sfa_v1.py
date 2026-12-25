@@ -23,7 +23,6 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec, SparseCacheRole
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -34,7 +33,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import SFACacheBackendMixin
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -46,7 +45,6 @@ from vllm_ascend.attention.sparse_flash_mla import (
 from vllm_ascend.attention.utils import (
     SFA_QSFA_TILE_SIZE,
     AscendCommonAttentionMetadata,
-    KVCacheRuntimeShapes,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
     get_sfa_qsfa_packed_head_dim,
@@ -62,6 +60,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
@@ -69,6 +68,8 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     OFFLOAD_K_CACHE_NPU_INDEX,
     OFFLOAD_KV_CACHE_TUPLE_LEN,
     OFFLOAD_V_CACHE_NPU_INDEX,
+    allocate_kv_offload_topk_buffer_pair,
+    empty_aligned_int8_cpu_tensors,
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
@@ -468,27 +469,23 @@ def _get_config_bool(configs: tuple[Any, ...], attr: str) -> bool:
     return False
 
 
-class AscendSFABackend(AttentionBackend):
+class AscendSFABackend(SFACacheBackendMixin, AttentionBackend):
     accept_output_buffer: bool = True
 
-    @staticmethod
-    def uses_contiguous_cache_components(spec: AscendMLAAttentionSpec) -> bool:
-        return spec.contiguous_cache_components
-
-    # Keep AttentionBackend.supported_kv_cache_layouts() as None so SFA does not
-    # strip block-outermost layouts required by HiSparse (BLHNC), heterogeneous
-    # DCP targets with replicated drafts (BLNHC/BLHNC), or GLM-5.3 KpoolTail
-    # (BLHNC); unified allocation still gates unsupported layouts separately.
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AscendMLAAttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe the main SFA cache in physical [B, N, H, C] order."""
-        del layout
-        return spec.get_runtime_shapes_and_dtypes(num_blocks, kernel_block_size)
+    @classmethod
+    def get_kv_cache_view(cls, spec, page, **kwargs):
+        """Colocated offload keeps Core's device pages and adds pinned host mirrors."""
+        device_views = super().get_kv_cache_view(spec, page, **kwargs)
+        if not getattr(spec, "store_on_host", False):
+            return device_views
+        host: tuple[torch.Tensor | None, ...] = (None, None)
+        if get_tp_group().rank_in_group == 0:
+            buffers = empty_aligned_int8_cpu_tensors([v.nbytes for v in device_views], KV_CACHE_BUFFER_ALIGNMENT)
+            host = tuple(buf.view(v.dtype).view(v.shape) for buf, v in zip(buffers, device_views, strict=True))
+        topk = allocate_kv_offload_topk_buffer_pair(
+            get_current_vllm_config(), get_ascend_config().sparse_kv_offload_config
+        )
+        return (*device_views, *host, *topk)
 
     @staticmethod
     def get_name() -> str:

@@ -107,11 +107,14 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
 
 
 def test_hisparse_maps_target_and_draft_once_and_preserves_indexer_tuple():
+    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.v1.worker.gpu import attn_utils as core_attn
 
     from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     layers = {name: SimpleNamespace() for name in ("target", "draft", "indexer")}
+    for layer in layers.values():
+        layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
     pages = {"target": torch.zeros(2), "draft": torch.zeros(3), "indexer": (torch.zeros(4),)}
     target, draft, indexer = MagicMock(), MagicMock(), MagicMock()
     for name, group in zip(layers, (target, draft, indexer), strict=True):

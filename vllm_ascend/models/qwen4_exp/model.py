@@ -43,6 +43,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.models.qwen4_exp.cache_config import bind_qsa_cache
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -194,6 +195,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
+                # QSA lays the GDN states out in separate regions of its shared slot.
+                if getattr(vllm_config.attention_config, "hisparse_config", None) is None:
+                    layer.linear_attn.bind_kv_cache = bind_qsa_cache.__get__(layer.linear_attn)
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 

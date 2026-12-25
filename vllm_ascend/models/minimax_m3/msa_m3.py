@@ -47,7 +47,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, KVCacheViewMixin
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -279,6 +279,9 @@ def _is_minimax_m3_fp8_kv_cache(vllm_config: VllmConfig | None) -> bool:
 
 
 class AscendMiniMaxM3DenseBackend(AscendAttentionBackend):
+    get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
+    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
         if _is_minimax_m3_fp8_kv_cache(get_current_vllm_config_or_none()):
@@ -297,7 +300,8 @@ def _get_minimax_m3_dense_backend(backend: type[AttentionBackend]) -> type[Atten
     return backend
 
 
-class AscendMiniMaxM3IndexerBackend(AttentionBackend):
+class AscendMiniMaxM3IndexerBackend(KVCacheViewMixin, AttentionBackend):
+    uses_contiguous_cache_components = True
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -385,8 +389,11 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+    bind_kv_cache = KVCacheViewMixin.bind_kv_cache
+
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)
+        self.cache_spec = spec
         return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
@@ -967,7 +974,9 @@ class AscendMiniMaxM3Indexer(nn.Module):
         return self.impl(index_query, packed_query)
 
 
-class AscendMiniMaxM3SparseBackend(AttentionBackend):
+class AscendMiniMaxM3SparseBackend(KVCacheViewMixin, AttentionBackend):
+    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
+    uses_contiguous_cache_components = True
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",

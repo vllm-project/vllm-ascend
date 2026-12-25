@@ -1,3 +1,5 @@
+from functools import partial
+
 import torch
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
@@ -86,7 +88,8 @@ class AscendC8MXFPKVCacheAttentionMethod(AscendAttentionScheme):
             # initialize the state the impl relies on here.
             layer.impl.enable_hamming_sparse = False
             # The upstream hook only assigns the cache. Dense C8 also needs to seed the V-scale pages.
-            layer.kv_cache_adapter = MXFPVScale.bind
+            layer.bind_kv_cache = partial(MXFPVScale.bind, layer)
+            layer.binds_materialized_kv_cache = True
 
         # The checkpoint supplies the static V-cache scale in the fourth cache component.
         layer.static_kv_cache_components = (3,)
