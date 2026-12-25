@@ -195,6 +195,42 @@ def _resolve_vocab_parallel_plan(
     )
 
 
+class AscendUnquantizedEmbeddingMethod(UnquantizedEmbeddingMethod):
+    """Unquantized embedding method with fused Ascend Triton TP lookup."""
+
+    def supports_fused_vocab_parallel_embedding(
+        self,
+        layer: "AscendVocabParallelEmbedding",
+        input_: torch.Tensor,
+    ) -> bool:
+        return (
+            layer.tp_size > 1
+            and HAS_TRITON
+            and not get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS)
+            and input_.device.type == "npu"
+            and layer.weight.device == input_.device
+            and input_.dtype in (torch.int32, torch.int64)
+            and layer.weight.ndim == 2
+            and layer.weight.is_contiguous()
+            and layer.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        )
+
+    def fused_embedding(
+        self,
+        layer: "AscendVocabParallelEmbedding",
+        input_: torch.Tensor,
+    ) -> torch.Tensor:
+        return fused_vocab_parallel_embedding(
+            input_,
+            layer.weight,
+            layer.shard_indices.org_vocab_start_index,
+            layer.shard_indices.org_vocab_end_index,
+            layer.shard_indices.num_org_vocab_padding,
+            layer.shard_indices.added_vocab_start_index,
+            layer.shard_indices.added_vocab_end_index,
+        )
+
+
 class AscendVocabParallelEmbedding(VocabParallelEmbedding):
     """
     Register VocabParallelEmbedding as a custom op for Ascend.
@@ -259,10 +295,11 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.tp_size,
         )
         self.embedding_dim = embedding_dim
-        if quant_method is None and quant_config is not None:
-            quant_method = quant_config.get_quant_method(self, prefix=prefix)
         if quant_method is None:
-            quant_method = UnquantizedEmbeddingMethod()
+            if quant_config is not None:
+                quant_method = quant_config.get_quant_method(self, prefix=prefix)
+            if quant_method is None or type(quant_method) is UnquantizedEmbeddingMethod:
+                quant_method = AscendUnquantizedEmbeddingMethod()
 
         # If we are making an embedding layer, then our quantization linear
         # method must implement the embedding operation. If we are another
@@ -435,28 +472,10 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         return output
 
     def _forward_standard(self, input_):
-        if (
-            self.tp_size > 1
-            and HAS_TRITON
-            and type(self.quant_method) is UnquantizedEmbeddingMethod
-            and "embedding" not in vars(self.quant_method)
-            and not get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS)
-            and input_.device.type == "npu"
-            and self.weight.device == input_.device
-            and input_.dtype in (torch.int32, torch.int64)
-            and self.weight.ndim == 2
-            and self.weight.is_contiguous()
-            and self.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        ):
-            output_parallel = fused_vocab_parallel_embedding(
-                input_,
-                self.weight,
-                self.shard_indices.org_vocab_start_index,
-                self.shard_indices.org_vocab_end_index,
-                self.shard_indices.num_org_vocab_padding,
-                self.shard_indices.added_vocab_start_index,
-                self.shard_indices.added_vocab_end_index,
-            )
+        if isinstance(
+            self.quant_method, AscendUnquantizedEmbeddingMethod
+        ) and self.quant_method.supports_fused_vocab_parallel_embedding(self, input_):
+            output_parallel = self.quant_method.fused_embedding(self, input_)
         else:
             if self.tp_size > 1:
                 # Build the mask.
