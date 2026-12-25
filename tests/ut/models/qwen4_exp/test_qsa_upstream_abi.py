@@ -612,6 +612,28 @@ def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch, non_
     assert common._token_to_req_indices_cache is local_mapping
 
 
+def test_pcp_indexer_builder_forces_torch_fallback_outside_scope(monkeypatch) -> None:
+    observed = {}
+
+    def build_super(_self, common_prefix_len, common_attn_metadata, fast_build):
+        observed["use_triton_indexer"] = qsa._qsa_use_triton_indexer.get()
+        return SimpleNamespace()
+
+    monkeypatch.setattr(qsa.QSAIndexerMetadataBuilder, "build", build_super)
+    builder = qsa.AscendPCPQSAIndexerMetadataBuilder.__new__(qsa.AscendPCPQSAIndexerMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1)
+    )
+    builder.write_builder = Mock()
+    common = SimpleNamespace(pcp_context=None)
+
+    assert qsa._qsa_use_triton_indexer.get() is True
+    builder.build(0, common)
+
+    assert observed["use_triton_indexer"] is False
+    assert qsa._qsa_use_triton_indexer.get() is True
+
+
 @pytest.fixture
 def cpu_token_to_req(monkeypatch):
     def token_to_req(query_starts, out, num_mapped, num_tokens):

@@ -1464,6 +1464,16 @@ def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = Tru
         _qsa_use_triton_indexer.reset(use_triton_token)
 
 
+@contextmanager
+def _qsa_torch_indexer_metadata_scope() -> Iterator[None]:
+    """Force the Torch indexer metadata fallback for direct PCP builder calls."""
+    token = _qsa_use_triton_indexer.set(False)
+    try:
+        yield
+    finally:
+        _qsa_use_triton_indexer.reset(token)
+
+
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
     supports_idle_dp_metadata = True
 
@@ -1973,6 +1983,10 @@ class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
         self.write_builder = QSAIndexerMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        with _qsa_torch_indexer_metadata_scope():
+            return self._build_pcp_metadata(common_prefix_len, common_attn_metadata, fast_build)
+
+    def _build_pcp_metadata(self, common_prefix_len, common_attn_metadata, fast_build=False):
         use_dcp, context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
