@@ -138,7 +138,6 @@ from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
-    _get_layer_kv_cache_specs,
     build_attn_state,
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
@@ -603,8 +602,12 @@ class NPUModelRunner(GPUModelRunner):
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
-        layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
-        if any(is_circular_kv_cache_spec(spec) for spec in layer_specs.values()):
+        if any(
+            is_circular_kv_cache_spec(group.kv_cache_spec)
+            and any(name not in shared_layers for name in group.layer_names)
+            for groups in metadata_groups
+            for group in groups
+        ):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
             for module in self.model.modules():

@@ -33,7 +33,6 @@ from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import is_hidden_state_cache_spec
-from vllm_ascend.worker.v2.attn_utils import _get_layer_kv_cache_specs
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.xlite.xlite import XliteWrapper
 
@@ -162,7 +161,8 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
             if layer.is_draft_layer or layer.kv_sharing_target_layer_name is not None
         } | {
             name
-            for name, spec in _get_layer_kv_cache_specs(kv_cache_config).items()
+            for group in kv_cache_config.kv_cache_groups
+            for name, spec in group.kv_cache_specs.items()
             if is_hidden_state_cache_spec(spec)
         }
         by_layer: defaultdict[int, dict[str, Any]] = defaultdict(dict)
