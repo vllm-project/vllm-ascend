@@ -1,0 +1,9 @@
+pr: 28464
+entries:
+  - category: bugfix
+    text: >-
+      Added `additional_config.enable_mmrs_fusion` (default `true`). Set it to
+      `false` if startup crashes with `aclnnMatmulReduceScatterV2` error 507018
+      (`HcclAllocComResourceByTiling ret=15`) when FlashComm SP is enabled —
+      the attention o_proj then runs plain matmul + reduce-scatter instead of
+      the fused op, and the service starts normally.
