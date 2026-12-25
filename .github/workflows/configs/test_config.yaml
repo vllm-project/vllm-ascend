@@ -142,7 +142,7 @@ accuracy_tests:
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
   # Inkling 2 paged short convolution runs on Ascend 950.
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_inkling2_cache[.]py$:
+  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_inkling2_cache.py$:
     default: a5-4
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.
