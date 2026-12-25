@@ -135,9 +135,6 @@ def load_backend() -> Callable:
 
     if get_ascend_device_type() != AscendDeviceType.A3:
         raise UnsupportedQwenMoE("unsupported_soc")
-    get_queue_mode = getattr(torch.npu, "get_task_queue_enable", None)
-    if get_queue_mode is None or get_queue_mode() != 0:
-        raise UnsupportedQwenMoE("task_queue_requires_zero")
     from flashinfer.fused_moe import add_rms_norm_moe
     from flashinfer.runtime import GraphCapability, get_global_registry
 
@@ -308,6 +305,9 @@ class ExpertCarriers(torch.nn.Module):
 
 def prepare_expert_carriers(layer, config) -> None:
     """Called after logical weight processing, BEFORE the existing NZ cast."""
+    # A failed reload must not reuse the previous weights' verified aliases.
+    if hasattr(layer, "_qwen_moe_carriers"):
+        del layer._qwen_moe_carriers
     if configuration_reason(config) is not None:
         return
     try:
@@ -562,7 +562,15 @@ def initialize_qwen_moe_adapters(model, config) -> None:
             continue
         layer_name = f"{name}._qwen_moe_boundary"
         if layer_name in context:
-            continue
+            # The model hook also runs on reload. Restore the original callables
+            # before rebuilding derived weights or falling back for this layer.
+            previous = getattr(decoder, "_qwen_moe_adapter", None)
+            if context[layer_name] is not decoder or previous is None:
+                continue
+            decoder.post_attention_layernorm.forward = previous.original_norm
+            decoder.mlp.forward = previous.original_mlp
+            del decoder._qwen_moe_adapter
+            del context[layer_name]
         try:
             reason = layer_reason(decoder)
             if reason:

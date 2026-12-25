@@ -227,7 +227,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
         registry = Mock()
         capability = NS(CAPTURE_SAFE="capture_safe")
         with (
-            patch.object(torch, "npu", NS(get_task_queue_enable=lambda: 0), create=True),
+            patch.object(torch, "npu", NS(get_task_queue_enable=lambda: 1), create=True),
             patch.dict(
                 sys.modules,
                 {
@@ -254,21 +254,6 @@ class TestQwenMoEAdapter(unittest.TestCase):
             for error in (KeyError("unknown kernel"), AttributeError("missing graph_requirements")):
                 registry.graph_requirements.side_effect = error
                 with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "graph requirements"):
-                    self.op.load_backend()
-
-    def test_backend_requires_synchronous_submission(self):
-        with patch.dict(
-            sys.modules,
-            {
-                "vllm_ascend.device.device_config": NS(get_ascend_device_type=lambda: "A3"),
-                "vllm_ascend.device.hardware": NS(AscendDeviceType=NS(A3="A3")),
-            },
-        ):
-            for npu in (NS(), NS(get_task_queue_enable=lambda: 1), NS(get_task_queue_enable=lambda: 2)):
-                with (
-                    patch.object(torch, "npu", npu, create=True),
-                    self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "task_queue_requires_zero"),
-                ):
                     self.op.load_backend()
 
     def test_capture_boundary_selects_fusion_or_original(self):
@@ -556,6 +541,38 @@ class TestQwenMoEAdapter(unittest.TestCase):
         ):
             self.op.initialize_qwen_moe_adapters(model, make_config())
             backend.assert_not_called()
+
+    def test_reload_refreshes_weights_and_restores_forward_on_failure(self):
+        layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
+        layer = layer_type(**make_decoder().__dict__)
+        model = NS(named_modules=lambda: [("language_model.model.layers.0", layer)])
+        config = make_config()
+        context = config.compilation_config.static_forward_context
+        norm, mlp = layer.post_attention_layernorm.forward, layer.mlp.forward
+        routed = layer.mlp.experts.routed_experts
+        routed.moe_config = layer.mlp.experts.moe_config
+        with (
+            patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}),
+            patch.object(self.op, "load_backend", return_value=Mock()) as backend,
+        ):
+            self.op.initialize_qwen_moe_adapters(model, config)
+            name = layer._qwen_moe_adapter.layer_name
+            routed._qwen_moe_carriers = make_decoder().mlp.experts.routed_experts._qwen_moe_carriers
+            self.op.initialize_qwen_moe_adapters(model, config)
+            adapter = layer._qwen_moe_adapter
+            self.assertIs(adapter._carrier_storage, routed._qwen_moe_carriers)
+            self.assertIs(adapter.original_norm, norm)
+            self.assertIs(adapter.original_mlp, mlp)
+            self.assertEqual(context, {name: layer})
+
+            backend.side_effect = self.op.UnsupportedQwenMoE("missing CAPTURE_SAFE")
+            self.op.prepare_expert_carriers(routed, config)
+            self.assertFalse(hasattr(routed, "_qwen_moe_carriers"))
+            self.op.initialize_qwen_moe_adapters(model, config)
+            self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
+            self.assertIs(layer.post_attention_layernorm.forward, norm)
+            self.assertIs(layer.mlp.forward, mlp)
+            self.assertNotIn(name, context)
 
     def test_automatic_binding_and_missing_backend(self):
         layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
