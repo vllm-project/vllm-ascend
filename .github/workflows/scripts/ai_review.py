@@ -155,8 +155,11 @@ def remove_labels(repo, pr, labels, *names):
             gh(f"{repo}/issues/{pr}/labels/{name}", "--method", "DELETE", missing_ok=True)
 
 
-def commit_status(repo, head, status):
-    gh(f"{repo}/statuses/{head}", payload={"state": status, "context": "ai-review", "target_url": actions_run_url()})
+def commit_status(repo, head, status, description):
+    gh(
+        f"{repo}/statuses/{head}",
+        payload={"state": status, "context": "ai-review", "description": description, "target_url": actions_run_url()},
+    )
 
 
 def comments(repo, resource, pr):
@@ -274,8 +277,8 @@ def empty_state():
     }
 
 
-def review_passed(state):
-    return not any(f["severity"] == "MUST-FIX" and f["status"] == "open" for f in state["findings"])
+def open_must_fix_count(state):
+    return sum(f["severity"] == "MUST-FIX" and f["status"] == "open" for f in state["findings"])
 
 
 def badge(severity):
@@ -361,7 +364,7 @@ def summary_body(state):
         url = by_id[fid].get("url")
         return f"[{fid}]({url})" if url else fid
 
-    status = "Review passed" if review_passed(state) else "Changes needed"
+    status = "Changes needed" if open_must_fix_count(state) else "Review passed"
     last = state["last_review"] or {}
     elapsed = f" · {last['elapsed']}s" if "elapsed" in last else ""
     lines = [
@@ -485,11 +488,13 @@ def round_changes(state, before, label, comment_url):
 
 def publish_gate(repo, pr, state):
     """Apply the pass label and commit status for the reviewed head."""
-    if review_passed(state):
-        gh(f"{repo}/issues/{pr}/labels", payload={"labels": [AI_REVIEW_PASSED_LABEL]})
-        commit_status(repo, state["head"], "success")
+    count = open_must_fix_count(state)
+    if count:
+        commit_status(repo, state["head"], "failure", f"Changes needed · {count} open MUST-FIX")
+        write_output("open_must_fix_count", count)
     else:
-        commit_status(repo, state["head"], "failure")
+        gh(f"{repo}/issues/{pr}/labels", payload={"labels": [AI_REVIEW_PASSED_LABEL]})
+        commit_status(repo, state["head"], "success", "Review passed")
 
 
 # =========================================================================================
@@ -2709,7 +2714,7 @@ def review(repo, request, event, workspace, output):
             summary_banner(repo, summary_id, "NOTE", f"Reviewing `{pr_head[:12]}` · {run_link}")
         state["head"] = pr_head
         remove_labels(repo, pr, labels, AI_REVIEW_PASSED_LABEL)
-        commit_status(repo, pr_head, "pending")
+        commit_status(repo, pr_head, "pending", "Review in progress")
         note = None
         if request["argument"]:
             note = {"actor": request["actor"], "body": request["argument"], "url": request["comment_url"]}
@@ -2731,7 +2736,7 @@ def review(repo, request, event, workspace, output):
                     "WARNING",
                     f"Round on `{pr_head[:12]}` discarded · the PR changed during review · {run_link}",
                 )
-            commit_status(repo, pr_head, "error")
+            commit_status(repo, pr_head, "error", "Review discarded · PR changed during review")
             command_feedback(
                 repo,
                 comment_id,
@@ -2773,7 +2778,7 @@ def review(repo, request, event, workspace, output):
             summary=result["summary"],
         )
     except Exception:
-        commit_status(repo, pr_head, "error")
+        commit_status(repo, pr_head, "error", "Review execution failed")
         # Publishing can add the label before the status or final receipt fails.
         latest = gh(f"{repo}/pulls/{pr}")
         remove_labels(repo, pr, {label["name"] for label in latest["labels"]}, AI_REVIEW_PASSED_LABEL)

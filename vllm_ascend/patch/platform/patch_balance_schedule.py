@@ -113,6 +113,7 @@ class BalanceScheduler(Scheduler):
                 self,
                 threshold=short_request_first_config.threshold,
                 long_max_wait_ms=short_request_first_config.long_max_wait_ms,
+                short_queue_policy=short_request_first_config.short_queue_policy,
             )
         self._balance_enabled = _balance_scheduling_enabled(vllm_config)
         # Injected by BalanceDPEngineCoreProc._has_global_unfinished_reqs
@@ -522,6 +523,16 @@ class BalanceScheduler(Scheduler):
                     _skip_request(request_queue)
                     continue
 
+                if (
+                    not vllm_version_is("0.35.0")
+                    and request_queue is self.kv_holding_waiting
+                    and not self._holds_kv_blocks(request)
+                ):
+                    # Its async KV load failed with no valid prefix, so
+                    # _update_waiting_for_remote_kv freed its blocks.
+                    self.waiting.prepend_request(request_queue.pop_request())
+                    continue
+
                 # Check that adding the request still respects the max_loras
                 # constraint.
                 if (
@@ -587,6 +598,8 @@ class BalanceScheduler(Scheduler):
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
                             request, num_new_local_computed_tokens
                         )
+                        if not vllm_version_is("0.35.0") and request.skip_reading_external_kv:
+                            ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because
@@ -762,6 +775,11 @@ class BalanceScheduler(Scheduler):
                 if self.is_encoder_decoder and request.has_encoder_inputs and encoder_inputs_to_schedule:
                     num_encoder_tokens = sum(request.get_num_encoder_embeds(i) for i in encoder_inputs_to_schedule)
 
+                num_recyclable_hit_blocks = 0
+                if not vllm_version_is("0.35.0"):
+                    num_recyclable_hit_blocks = self.kv_cache_manager.num_recyclable_hit_blocks(  # type: ignore[attr-defined]
+                        new_computed_blocks
+                    )
                 reserved_blocks = 0
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
@@ -769,25 +787,30 @@ class BalanceScheduler(Scheduler):
                     # only if it fits in (free - other in-flight reservations), to
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
+                    if not vllm_version_is("0.35.0"):
+                        reserved_blocks += num_recyclable_hit_blocks
 
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_new_tokens,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids_for_prefix(request, num_computed_tokens)
-                        if load_kv_async and self.connector is not None and not vllm_version_is("0.35.0")
-                        else ()
-                    ),
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
+                skip_zeroing_group_ids = (
+                    self.connector.get_loaded_kv_cache_group_ids_for_prefix(request, num_computed_tokens)
+                    if load_kv_async and self.connector is not None and not vllm_version_is("0.35.0")
+                    else ()
                 )
+                allocate_kwargs: dict[str, Any] = {
+                    "num_new_computed_tokens": num_new_local_computed_tokens,
+                    "new_computed_blocks": new_computed_blocks,
+                    "num_lookahead_tokens": effective_lookahead_tokens,
+                    "num_external_computed_tokens": num_external_computed_tokens,
+                    "delay_cache_blocks": load_kv_async,
+                    "skip_zeroing_group_ids": skip_zeroing_group_ids,
+                    "num_encoder_tokens": num_encoder_tokens,
+                    "full_sequence_must_fit": self.scheduler_reserve_full_isl,
+                    "reserved_blocks": reserved_blocks,
+                    "has_scheduled_reqs": bool(self.running),
+                }
+                if not vllm_version_is("0.35.0"):
+                    allocate_kwargs["full_sequence_must_fit"] = self.scheduler_reserve_full_isl or load_kv_async
+                    allocate_kwargs["num_decode_step_tokens"] = self._decode_step_tokens
+                new_blocks = self.kv_cache_manager.allocate_slots(request, num_new_tokens, **allocate_kwargs)
 
                 if new_blocks is None:
                     stopped_on_kv = True
@@ -797,6 +820,10 @@ class BalanceScheduler(Scheduler):
                     if request.has_encoder_inputs and (not self.is_encoder_decoder or vllm_version_is("0.35.0")):
                         self.encoder_cache_manager.free(request)
                     break
+
+                if num_recyclable_hit_blocks:
+                    for parked in self._parked_reservations:
+                        self._reserve_parked(parked)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -850,6 +877,10 @@ class BalanceScheduler(Scheduler):
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
+                    if not vllm_version_is("0.35.0"):
+                        self._sync_kv_load_blocks[request.request_id] = self.kv_cache_manager.get_block_ids_from_token(
+                            request.request_id, num_new_local_computed_tokens
+                        )
                 if self.collect_stats:
                     request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
                 if request.status == RequestStatus.WAITING:

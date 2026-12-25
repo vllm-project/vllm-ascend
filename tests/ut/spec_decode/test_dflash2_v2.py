@@ -98,6 +98,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as loader
 
     from vllm_ascend import platform
+    from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
@@ -142,9 +143,11 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
     monkeypatch.setattr(loader, "maybe_share_target_embed", lambda *_: None)
     monkeypatch.setattr(loader, "get_target_lm_head", lambda *_: None)
     profile = get_hardware_profile(AscendDeviceType[device])
-    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None))
-    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(
+        backend_selector, "util", SimpleNamespace(find_spec=lambda _: object() if fa3_installed else None)
+    )
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
     monkeypatch.setattr("vllm.platforms.current_platform", platform.NPUPlatform)
     monkeypatch.setattr(selector_module, "resolve_obj_by_qualname", lambda path: path)
     select = selector_module._cached_get_attn_backend
@@ -185,6 +188,57 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
 
 
 if not vllm_version_is("0.35.0"):
+
+    @pytest.mark.parametrize(
+        "source,layers,expected",
+        [
+            ("hc_mean", (0,), [1.0]),
+            ("hc_mean", (1,), [7.0]),
+            ("hc_mix", (1,), [15.0]),
+            ("hc_mean", (0, 1, 2), [1.0, 7.0, 4.0]),
+            ("hc_mix", (0, 1, 2), [11.0, 15.0, 13.0]),
+        ],
+    )
+    def test_qwen4_exp_dflash2_aux_hidden_states(monkeypatch, source, layers, expected):
+        from vllm_ascend.models.qwen4_exp import model
+
+        group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        monkeypatch.setattr(model, "get_pp_group", lambda: group)
+        monkeypatch.setattr(model.upstream_model, "get_pp_group", lambda: group)
+        net = object.__new__(model.AscendQwen4ExpModel)
+        torch.nn.Module.__init__(net)
+        net.config = SimpleNamespace(hc_count=2, hidden_size=1, num_hidden_layers=2)
+        net.use_hc_sequence_parallel = False
+        net._mtp_hidden_buffer = None
+        net.start_layer, net.end_layer = 0, 2
+
+        # DeepStack adds 3 to both streams before the second layer.
+        # Its mean is 7, while the mixed input is (2 + 3) + 10 = 15.
+        streams = torch.tensor([[2.0, 6.0]])
+
+        def decode(*, hidden_states, return_aux_hidden_state=False, **kwargs):
+            result = (streams, torch.ones(1, 1), torch.ones(1, 1))
+            return (*result, hidden_states[:, :1] + 10) if return_aux_hidden_state else result
+
+        layer = MagicMock(side_effect=decode)
+        layer.mlp_hyper_connection.combine.return_value = streams
+        net.layers = [layer, layer]
+        net.hyper_connection_mixer = MagicMock()
+        net.hyper_connection_mixer.mix.return_value = (streams, torch.tensor([[13.0]]), None)
+        net.hyper_connection_mixer.combine_and_mix.return_value = net.hyper_connection_mixer.mix.return_value
+        net._aux_hidden_state_source = source
+        net.aux_hidden_state_layers = layers
+        result = net.forward(
+            None,
+            torch.arange(1),
+            inputs_embeds=torch.ones(1, 1),
+            deepstack_input_embeds={"deepstack_input_embeds_0": torch.tensor([[3.0]])},
+        )
+        assert isinstance(result, tuple)
+        output, aux = result
+        torch.testing.assert_close(output, torch.tensor([[13.0]]))
+        assert isinstance(aux, list)
+        torch.testing.assert_close(aux, [torch.tensor([[value]]) for value in expected])
 
     def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
         from vllm.config import AttentionConfig
@@ -368,9 +422,9 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
     from vllm.model_executor.models import registry as registry_mod
     from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 
+    from vllm_ascend.feature_validation import _validate_speculative_watermarking
     from vllm_ascend.models import register_model
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
-    from vllm_ascend.platform import _validate_speculative_watermarking
 
     monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))

@@ -202,6 +202,7 @@ def set_ascend_forward_context(
             vllm_config,
             is_draft_model=is_draft_model,
             draft_moe_quant_type=draft_moe_quant_type,
+            cudagraph_runtime_mode=aclgraph_runtime_mode,
         )
 
         forward_context.moe_comm_type = moe_comm_type
@@ -479,6 +480,7 @@ def select_moe_comm_method(
     vllm_config: VllmConfig,
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
+    cudagraph_runtime_mode: CUDAGraphMode | None = None,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -488,6 +490,7 @@ def select_moe_comm_method(
         vllm_config (VllmConfig): Runtime configuration for the model.
         is_draft_model (bool): Whether the model runs in MTP mode.
         draft_moe_quant_type (QuantType): Quantization type of the draft MoE experts.
+        cudagraph_runtime_mode: Graph mode for this forward, or None for an out-of-forward policy query.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -504,12 +507,14 @@ def select_moe_comm_method(
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
-    elif lora_config is not None and vllm_config.parallel_config.enable_expert_parallel:
-        # LoRA + EP requires AlltoAll because the MC2/FusedMC2 paths
-        # Ascend MoE LoRA cannot patch FusedMC2 path for dispatch_ffn_combine/mega_moe
-        # is a single fused C++ op. This covers both normal model
-        # forward and _dummy_run during profile_run.
-        moe_comm_type = MoECommType.ALLTOALL
+    elif lora_config is not None:
+        # vLLM 0.34 and draft multi-step decode pass NONE while recording
+        # FULL graphs. Only the recording stream captures AlltoAllV's host wait.
+        full_graph = cudagraph_runtime_mode == CUDAGraphMode.FULL or (
+            cudagraph_runtime_mode == CUDAGraphMode.NONE and torch.npu.is_current_stream_capturing()
+        )
+        # MC2 and FusedMC2 lack the routed expert LoRA hooks.
+        moe_comm_type = MoECommType.ALLGATHER if full_graph else MoECommType.ALLTOALL
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:
@@ -534,7 +539,7 @@ def select_moe_comm_method(
 
 
 def select_draft_moe_comm_routes(
-    num_tokens: int, vllm_config: VllmConfig
+    num_tokens: int, vllm_config: VllmConfig, cudagraph_runtime_mode: CUDAGraphMode | None = None
 ) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
     """Select the batch and layer routes from the loaded draft's quantization types."""
     speculative_config = getattr(vllm_config, "speculative_config", None)
@@ -549,14 +554,22 @@ def select_draft_moe_comm_routes(
     if quant_types:
         default_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
     default_route = select_moe_comm_method(
-        num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=default_quant_type
+        num_tokens,
+        vllm_config,
+        is_draft_model=True,
+        draft_moe_quant_type=default_quant_type,
+        cudagraph_runtime_mode=cudagraph_runtime_mode,
     )
     if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
         return default_route, {}
 
     routes = {
         quant_type: select_moe_comm_method(
-            num_tokens, vllm_config, is_draft_model=True, draft_moe_quant_type=quant_type
+            num_tokens,
+            vllm_config,
+            is_draft_model=True,
+            draft_moe_quant_type=quant_type,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
         )
         for quant_type in quant_types
     }

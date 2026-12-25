@@ -120,6 +120,26 @@ def _make_owner(impl, backend, rope_dim=64):
     return layer
 
 
+def test_windowed_mla_owner_preserves_window_and_non_causal_flag(monkeypatch):
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+    layer = _make_owner(AscendMLAImpl.__new__(AscendMLAImpl), AscendMLABackend)
+    layer.non_causal_multi_token_decode = True
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="mistral_large4")),
+    )
+    source_config = SlidingWindowManager.layer_config(
+        MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16),
+        sliding_window=2051,
+    )
+    monkeypatch.setattr(MLAAttention, "get_kv_cache_config", lambda *_: source_config)
+
+    cache_config = layer.get_kv_cache_config(config)
+    assert cache_config.manager_config == source_config.manager_config
+    assert isinstance(cache_config.spec, AscendMLAAttentionSpec)
+    assert cache_config.spec.non_causal_multi_token_decode
+
+
 def _get_owner_spec(monkeypatch, layer, *, model_type="glm_moe_dsa", is_draft=False):
     source = LegacyMLAAttentionSpec(
         block_size=128,
