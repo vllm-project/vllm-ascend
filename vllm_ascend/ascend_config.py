@@ -1141,6 +1141,13 @@ class AscendConfig:
             "MiniMax M3 does not support enable_fused_mc2=1 (dispatch_ffn_combine). "
             "Set additional_config.enable_fused_mc2 to 2 to enable MegaMoe, or 0 to disable fused MC2."
         )
+        # enable_fused_mc2 only drives MoE execution paths; warn instead of
+        # silently ignoring it when a dense model is configured.
+        if self.enable_fused_mc2 and getattr(vc.model_config, "is_moe", None) is False:
+            logger.warning_once(
+                "additional_config.enable_fused_mc2 is only supported for MoE models; "
+                "it will be ignored for the current dense model."
+            )
         # Use regular MoE for per-layer post-SiLU limits. Fall back before the
         # shared-expert overlap check so the requested overlap is preserved.
         fallback_for_swiglu_limits = self.enable_fused_mc2 == 1 and self._has_per_layer_swiglu_limit(vc)
