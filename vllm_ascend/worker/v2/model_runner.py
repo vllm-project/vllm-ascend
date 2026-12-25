@@ -44,6 +44,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
+from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
@@ -73,8 +74,9 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_tokens_capacity,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_schedules
+from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -117,7 +119,6 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.platform import QWEN_FA3_TARGETS
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_sharded_indexer,
@@ -128,6 +129,7 @@ from vllm_ascend.utils import (
     lmhead_tp_enable,
     lmhead_tp_max_num_logits,
     lmhead_tp_pad_rows,
+    requires_collective_draft_step,
     requires_lmhead_dp_sync,
     should_skip_allreduce_across_dp_group,
     vllm_version_is,
@@ -145,6 +147,7 @@ from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
+from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
@@ -158,6 +161,19 @@ from vllm_ascend.worker.v2.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
+
+
+def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
+    if collective_draft:
+        spec = config.speculative_config
+        assert spec is not None
+        if spec.method != "dspark" or spec.uses_dynamic_speculative_decoding():
+            return False
+        if not should_skip_allreduce_across_dp_group(config, is_draft_model=True, require_fused_mc2_for_decode=True):
+            return False
+    if not should_skip_allreduce_across_dp_group(config, require_fused_mc2_for_decode=collective_draft):
+        return False
+    return not requires_lmhead_dp_sync(config)
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -181,19 +197,7 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
-        model_config = getattr(vllm_config, "model_config", None)
-        self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
-        if self._is_diffusion_gemma:
-            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
-                raise ValueError(
-                    "DiffusionGemma on Ascend does not support prefill context parallelism. "
-                    "Set --prefill-context-parallel-size to 1."
-                )
-            if self.ascend_config.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
-                raise ValueError(
-                    "DiffusionGemma on Ascend does not support fine-grained LM-head tensor parallelism. "
-                    "Set finegrained_tp_config.lmhead_tensor_parallel_size to 1 or omit it."
-                )
+        state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
         self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
@@ -289,12 +293,8 @@ class NPUModelRunner(GPUModelRunner):
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=self.device,
+            use_upstream_inputs=getattr(state_cls, "use_upstream_inputs", False),
         )
-        if self._is_diffusion_gemma:
-            # Diffusion uses upstream input preparation rather than the FIA
-            # synthetic-request padding path.
-            # TODO: Remove this slice once the FIA synthetic-request padding path is retired.
-            self.input_buffers.query_start_loc = self.input_buffers.query_start_loc[: self.max_num_reqs + 1]
 
         # Pinned D2H staging for corrected device state after spec rejection.
         # RequestState.num_computed_tokens_np holds the host counts used by PCP.
@@ -308,15 +308,10 @@ class NPUModelRunner(GPUModelRunner):
         )
 
         # Ascend initializes MC2 before the upstream load_model sets decode_query_len.
-        bonus_tokens = 1
-        if self._is_diffusion_gemma:
-            from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
-
-            bonus_tokens = DiffusionGemmaModelState.num_new_sampled_tokens_per_step
         verification_width = (
             self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
         )
-        self.decode_query_len = verification_width + bonus_tokens
+        self.decode_query_len = verification_width + state_cls.num_new_sampled_tokens_per_step
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
         set_cos_and_sin(vllm_config, self.max_num_reqs, self.decode_query_len, self.dtype, self.device)
@@ -607,7 +602,9 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state._offload_draft_attn_groups = (
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
-        if any(is_circular_kv_cache_spec(spec) for spec in _get_layer_kv_cache_specs(self.kv_cache_config).values()):
+        shared_layers = get_shared_kv_cache_layers(self.vllm_config)
+        layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
+        if any(is_circular_kv_cache_spec(spec) for spec in layer_specs.values()):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
             for module in self.model.modules():
@@ -665,7 +662,7 @@ class NPUModelRunner(GPUModelRunner):
         # The speculator owns separate builders and graph buffers for these
         # layers. Building them with target lengths submits unused schedules.
         if draft_layer_names:
-            self.attn_groups = target_attn_groups_without_draft_schedules(self.attn_groups, draft_layer_names)
+            self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
         self.use_fia = any(
             (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
             and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
@@ -768,6 +765,27 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
+    def profile_adaptive_verification(self) -> None:
+        # Scope writable state to Core's timing loop, after graph capture.
+        from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
+
+        calibration = C2Calibration.for_runner(self)
+        if calibration is None:
+            return super().profile_adaptive_verification()
+
+        manager = self.adaptive_verification
+        assert manager is not None and self.cudagraph_manager is not None
+        self.model_state.c2_calibration = calibration
+        try:
+            # Run every step on every rank. Only filter once Core resolves
+            # timings with the actual (unpadded) request count for each step.
+            with self.step_timing.collect() as timings:
+                for batch in manager.batches_to_profile(self.cudagraph_manager.captured_token_counts()):
+                    self._dummy_run(**batch, skip_eplb=True)
+        finally:
+            self.model_state.c2_calibration = None
+        manager.set_initial_cost_curves([sample for sample in timings if calibration.fits(sample.num_reqs)])
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
@@ -803,6 +821,7 @@ class NPUModelRunner(GPUModelRunner):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
@@ -824,16 +843,15 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
-        # Reduced LMHead padding needs synchronized token buckets for V2,
-        # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
-        # DCP>1 retains full capacity and the original coordination policy.
-        # TODO: Merge the requires_lmhead_dp_sync interface into
-        # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
-            self.vllm_config, includes_draft_vote=True
-        ) and not requires_lmhead_dp_sync(self.vllm_config)
+        collective_draft = requires_collective_draft_step(self.vllm_config)
+        skip_dp_metadata_sync = _should_skip_dp_metadata_sync(self.vllm_config, collective_draft)
+        self.model_state.force_draft = collective_draft and skip_dp_metadata_sync and not is_profile
+        if dummy_run and self.model_state.force_draft:
+            scheduler_output.skip_drafts = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
-        profile_kwargs = {"randomize_inputs": randomize_inputs}
+        profile_kwargs: dict[str, Any] = {"randomize_inputs": randomize_inputs}
+        if not vllm_version_is("0.35.0"):
+            profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
@@ -1346,8 +1364,7 @@ class NPUModelRunner(GPUModelRunner):
     ) -> AscendInputBatch | InputBatch:
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
-        if self._is_diffusion_gemma:
-            # Preserve upstream canvas allocation and its zero bonus tokens.
+        if self.input_buffers.use_upstream_inputs:
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 

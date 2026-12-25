@@ -6,12 +6,15 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
+from vllm.compilation import backends
 from vllm.config import CUDAGraphMode
+from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend import ascend_config
+from vllm_ascend.attention.backend_selector import _load_dflash_fa3
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.platform import _load_dflash_fa3
 from vllm_ascend.utils import enable_custom_op
 
 
@@ -22,9 +25,9 @@ from vllm_ascend.utils import enable_custom_op
     + [(8, 1, torch.float16, (None, 2048, 4096))],
 )
 @torch.inference_mode()
-def test_graph_dynamic_lengths(width, kv_heads, dtype, windows):
+def test_graph_dynamic_lengths(width, kv_heads, dtype, windows, monkeypatch):
     try:
-        DFlashFA3Backend = _load_dflash_fa3()
+        backend = _load_dflash_fa3()
     except (ImportError, OSError) as exc:
         pytest.skip(f"Optional flash_attn_npu_3 extension unavailable: {exc}")
 
@@ -39,25 +42,35 @@ def test_graph_dynamic_lengths(width, kv_heads, dtype, windows):
     rows = [(65530, 0), (65530, 131060), (65544, 101431), (131072, 65536), (65530, 0)]
     layers = {}
     for i, window in enumerate(windows):
-        impl = DFlashFA3Backend.get_impl_cls()(query_heads, dim, scale, kv_heads, sliding_window=window)
-        layers[str(i)] = NS(impl=impl, layer_name=str(i), _k_scale_float=1.0, _v_scale_float=1.0)
+        impl = backend.get_impl_cls()(query_heads, dim, scale, kv_heads, sliding_window=window)
+        name = f"model.layers.{i}.self_attn.attn"
+        layers[name] = NS(impl=impl, layer_name=name, _k_scale_float=1.0, _v_scale_float=1.0)
+    spec = NS(
+        num_speculative_tokens=width - 1,
+        draft_model_config=NS(
+            hf_config=NS(layer_types=["sliding_attention" if w else "full_attention" for w in windows])
+        ),
+    )
+    spec.speculator_config = DFlashSpeculatorConfig(spec)
     config = NS(
+        model_config=NS(get_total_num_hidden_layers=lambda: 0),
         compilation_config=NS(
             cudagraph_capture_sizes=[2 * width],
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
             static_forward_context=layers,
         ),
-        speculative_config=NS(num_speculative_tokens=width - 1),
+        speculative_config=spec,
         scheduler_config=NS(max_num_seqs=2),
         parallel_config=NS(prefill_context_parallel_size=1, decode_context_parallel_size=1),
         cache_config=NS(kv_cache_layout="LBHNC", get_resolved_kv_cache_layout=lambda: NS(name="LBHNC")),
     )
-    group = AttentionGroup(DFlashFA3Backend, list(layers), NS(block_size=manager_page), 0)
+    group = AttentionGroup(backend, list(layers), NS(block_size=manager_page), 0)
     group.kernel_block_size = page
     group.kernel_block_offsets = torch.arange(manager_page // page, dtype=torch.int32, device=device)
     group.kernel_block_table = torch.empty(1, 2, capacity // page, device=device, dtype=torch.int32)
-    builder = group.backend.get_builder_cls()(NS(block_size=page, dtype=dtype), group.layer_names, config, device)
-    builder.set_draft_layer_causality({str(i): window is not None for i, window in enumerate(windows)})
+    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", NS(enable_dflash_fa3=True))
+    with backends.set_model_tag("dflash_head"):
+        builder = group.backend.get_builder_cls()(NS(block_size=page, dtype=dtype), group.layer_names, config, device)
     group.metadata_builders = [builder]
     assert group.supports_draft_decode_metadata_update
     assert len(builder.scheduler_specs) == len(set(windows))
@@ -70,6 +83,8 @@ def test_graph_dynamic_lengths(width, kv_heads, dtype, windows):
         num_reqs=2,
         max_query_len=width,
         num_actual_tokens=2 * width,
+        num_input_tokens=2 * width,
+        pcp_partitioned=False,
         seq_lens=live,
         causal=True,
         block_table_tensor=group.map_to_kernel_block_table(tables),
@@ -117,13 +132,18 @@ def test_graph_dynamic_lengths(width, kv_heads, dtype, windows):
         for _ in range(3):
             step(meta, by_layer)
         graph = torch.npu.NPUGraph()
+        tiling = dict(meta.scheduler_metadata)
         with torch.npu.graph(graph):
             step(meta, by_layer)
+        assert all(meta.scheduler_metadata[k] is buf for k, buf in tiling.items())
+        del tiling
         # The manager discards the capture closure when it moves to the
         # next graph bucket. Both graphs must keep reading stable constants.
-        smaller = builder.build_for_cudagraph_capture(NS(**{**vars(common), "num_reqs": 1, "num_actual_tokens": width}))
+        smaller = builder.build_for_cudagraph_capture(
+            NS(**{**vars(common), "num_reqs": 1, "num_actual_tokens": width, "num_input_tokens": width})
+        )
         assert smaller.query_start_loc.data_ptr() == meta.query_start_loc.data_ptr()
-        assert smaller.columns.data_ptr() == meta.columns.data_ptr()
+        assert smaller.block_tables.data_ptr() != meta.block_tables.data_ptr()
         del smaller, step, by_layer, meta
         saved = []
         for index in range(len(rows)):

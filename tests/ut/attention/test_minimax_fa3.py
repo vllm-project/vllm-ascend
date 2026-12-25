@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[3]
 @pytest.mark.parametrize("softcap,sliding_window", [(0.0, None), (30.0, 2048)])
 def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, dtype, softcap, sliding_window):
     device = NS(type="npu", index=0)
-    specs = {(32, 4, 128, dtype, 0.1, softcap, sliding_window)}
+    specs = {(32, 4, 128, dtype, 0.1, softcap, sliding_window, None)}
     events = []
 
     def scheduler_metadata(**kwargs):
@@ -75,7 +75,7 @@ def test_fa3_initialization_failure_is_not_cached(fa3, monkeypatch):
     )
     monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
     monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
-    spec = {(16, 1, 128, torch.bfloat16, 0.1, 0.0, None)}
+    spec = {(16, 1, 128, torch.bfloat16, 0.1, 0.0, None, None)}
     device = NS(type="npu", index=0)
     with pytest.raises(RuntimeError, match="registration failed"):
         fa3._initialize_fa3_scheduler(device, spec, 128)
@@ -143,11 +143,11 @@ def selection(monkeypatch, profiles):
             {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
         ),
         "QWEN_FA3_TARGETS": frozenset(),
+        "is_dflash_fa3_enabled": lambda config: False,
         "_validate_fa3_backend": lambda *args: False,
-        "_select_dflash_fa3": lambda _: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
-    path = ROOT / "vllm_ascend/platform.py"
+    path = ROOT / "vllm_ascend/attention/backend_selector.py"
     execute_nodes(
         path,
         {
@@ -158,14 +158,11 @@ def selection(monkeypatch, profiles):
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
             "_is_supported_flash_attn_draft",
+            "_select_attn_backend_cls",
         },
         namespace,
     )
-    cls = next(n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "NPUPlatform")
-    method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_select_attn_backend_cls")
-    method.decorator_list = []
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
-    runtime.select = lambda: namespace["_select_attn_backend_cls"](None, runtime.selector)
+    runtime.select = lambda: namespace["_select_attn_backend_cls"](runtime.selector)
     runtime.profiles = profiles
     return runtime
 
@@ -293,6 +290,7 @@ def fa3(monkeypatch):
         "CUDAGraphMode": NS(FULL_DECODE_ONLY="full_decode_only"),
         "logger": NS(info_once=lambda *args, **kwargs: None),
         "get_scheduler_metadata": Mock(),
+        "is_dflash_fa3_enabled": lambda config: False,
         "get_current_vllm_config_or_none": lambda: None,
         "_FA3_WARMUP_KEYS": set(),
         "flash_attn_with_kvcache": Mock(),
@@ -355,6 +353,7 @@ def test_fa3_pcp_reorder_threshold(fa3, pcp_size, expected):
     )
     builder = fa3.AscendFlashAttentionMetadataBuilder(NS(block_size=128), [], config, torch.device("cpu"))
     assert builder.reorder_batch_threshold == expected
+    assert builder.supports_draft_decode_metadata_update is True
 
 
 @pytest.mark.parametrize("sharded, replicated", [(False, 1), (True, 0)])
@@ -453,7 +452,8 @@ def test_cache_write_precedes_attention_and_transfer_completion(fa3):
         query_start_loc=torch.tensor([0, 2]),
         max_query_len=2,
         causal=False,
-        scheduler_metadata={(4, 1, 128, torch.bfloat16, 0.1, 0.0, 8): torch.tensor([1])},
+        draft_inputs=None,
+        scheduler_metadata={(4, 1, 128, torch.bfloat16, 0.1, 0.0, 8, None): torch.tensor([1])},
     )
     layer = NS(layer_name="draft", _k_scale_float=1.0, _v_scale_float=1.0)
     cache = torch.zeros(2, 1, 128, 1, 128, dtype=torch.bfloat16)
@@ -642,7 +642,8 @@ def _check_cache_layout(fa3, monkeypatch, layout, heads, layout_source, runtime_
         query_start_loc=torch.tensor([0, 1, 2]),
         max_query_len=1,
         causal=False,
-        scheduler_metadata={(heads, heads, 16, torch.bfloat16, 0.1, 0.0, None): torch.tensor([1])},
+        draft_inputs=None,
+        scheduler_metadata={(heads, heads, 16, torch.bfloat16, 0.1, 0.0, None, None): torch.tensor([1])},
     )
     layer = NS(layer_name="draft", _k_scale_float=1.0, _v_scale_float=1.0)
     output = torch.empty_like(query)
@@ -705,7 +706,7 @@ def test_prefill_bounds_causal_storage_and_oversized_tiling(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.capture_sizes, builder.capture_query_len = {16}, 8
     builder.max_num_reqs, builder.block_size = 2, 128
-    spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None)
+    spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None, None)
     builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
     common = NS(
         pcp_partitioned=False,
@@ -750,7 +751,7 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     builder.block_size = 128
     builder.max_num_reqs = 3
     scale = 0.123
-    spec = (16, 1, 128, torch.bfloat16, scale, softcap, 4096)
+    spec = (16, 1, 128, torch.bfloat16, scale, softcap, 4096, None)
     builder.scheduler_specs = {spec}
     builder.scheduler_buffers = {}
     offsets = torch.tensor([0, 8, 8] if padded else [0, 8, 11], dtype=torch.int32)
@@ -799,6 +800,41 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     assert metadata.block_tables.shape[0] == (1 if padded else 2)
 
 
+def test_fa3_draft_decode_updates_captured_tiling_in_place(fa3):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.block_size = 128
+    spec = (4, 1, 128, torch.bfloat16, 0.1, 30.0, 4096, None)
+    captured = torch.zeros(1, dtype=torch.int32)
+    metadata = NS(
+        scheduler_metadata={spec: captured},
+        draft_inputs=None,
+        seq_lens=torch.tensor([127], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        block_tables=torch.zeros((1, 2), dtype=torch.int32),
+        max_query_len=1,
+        causal=True,
+    )
+
+    def scheduler(**kwargs):
+        assert kwargs["cache_seqlens"] is metadata.seq_lens
+        assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
+        assert kwargs["batch_size"] == 1
+        assert kwargs["max_seqlen_q"] == 1
+        assert kwargs["max_seqlen_k"] == 256
+        assert kwargs["page_size"] == 128
+        assert kwargs["causal"] is True
+        assert kwargs["has_softcap"] is True
+        assert kwargs["window_size"] == (4095, 0)
+        return kwargs["cache_seqlens"].clone()
+
+    fa3.get_scheduler_metadata.side_effect = scheduler
+    for length in (128, 129):
+        metadata.seq_lens.fill_(length)
+        builder.update_draft_decode_metadata(metadata)
+        assert metadata.scheduler_metadata[spec] is captured
+        assert captured.item() == length
+
+
 def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.device = torch.device("cpu")
@@ -807,7 +843,7 @@ def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
     builder.capture_sizes = {1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64}
     builder.capture_query_len = 8
     builder.max_num_reqs, builder.block_size = 4, 128
-    spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, 4096)
+    spec = (16, 1, 128, torch.bfloat16, 0.1, 0.0, 4096, None)
     builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
     offsets = torch.arange(5, dtype=torch.int32) * 7
     common = NS(
@@ -846,7 +882,7 @@ def test_minimax_fa3_graph_metadata_keeps_storage_across_batch_sizes(fa3):
     builder.capture_query_len = 8
     builder.max_num_reqs = 3
     builder.block_size = 128
-    spec = (16, 1, 128, torch.bfloat16, 0.123, 0.0, 4096)
+    spec = (16, 1, 128, torch.bfloat16, 0.123, 0.0, 4096, None)
     builder.scheduler_specs = {spec}
     builder.scheduler_buffers = {}
     offsets = torch.tensor([0, 8, 16, 16], dtype=torch.int32)
@@ -924,7 +960,7 @@ def test_scheduler_warmup_precedes_metadata_builder(
     )
     monkeypatch.setitem(namespace, "get_current_vllm_config_or_none", lambda: config if has_config else None)
     impl = fa3.AscendFlashAttentionImpl(4, 128, 0.1, num_kv_heads=1)
-    expected_specs = {(4, 1, 128, torch.float16, 0.1, 0.0, None)}
+    expected_specs = {(4, 1, 128, torch.float16, 0.1, 0.0, None, None)}
     if has_config and npu_available:
         warmup.assert_called_once_with(device, expected_specs, block_size or 128)
         current_device.assert_called_once()

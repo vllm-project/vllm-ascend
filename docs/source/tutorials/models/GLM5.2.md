@@ -12,7 +12,7 @@
 
 This document shows the verification steps for both models, including supported features, environment preparation, single-node and multi-node deployment, Prefill-Decode disaggregation, MemCache KV pooling, 1M DCP, accuracy, and performance evaluation. Shared deployment settings follow the GLM-5.3 configurations. Checkpoint identity and measured results remain model-specific.
 
-`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for Prefill-Decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
+`GLM-5.3` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** on A3 series and 950DT&950PR products for Prefill-Decode (PD) disaggregation, 1M-token contexts, and KV cache pooling.
 
 The A2 examples for [200K PD](#glm53-pd-a2), [200K PD with MemCache](#glm53-pool-a2), and [1M PD](#glm52-53-5-2-a2) target vLLM Ascend v0.34.0 and `main`.
 
@@ -26,14 +26,14 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the fea
 
 ### 3.1 Model Weight
 
-Download the checkpoint from ModelScope for the hardware shown below. A3 and 950PR&950DT products checkpoints use different quantization formats; do not interchange them. The scripts use `/root/.cache/modelscope/hub/models/vllm-ascend/<checkpoint-name>` as a local mount path, not as a download source. Preserve the exact case of the repository name when naming the local directory.
+Download the checkpoint from ModelScope for the hardware shown below. Checkpoints for A3 series and 950DT&950PR products use different quantization formats. Use the checkpoint for your hardware. The scripts use `/root/.cache/modelscope/hub/models/vllm-ascend/<checkpoint-name>` as a local mount path, not as a download source. Preserve the exact case of the repository name when naming the local directory.
 
 |  Weight Version          | Hardware Requirements                                             | Download Links |
 |--------------------------|-------------------------------------------------------------------|----------------|
 |  `GLM-5.2-w8a8c8`        | 2 A3 series (64GB × 16) nodes or 4 A2 series (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w8a8c8) |
 |  `GLM-5.2-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-W8A8C8-mxfp8) |
 |  `GLM-5.3-w8a8c8`        | 2 A3 series (64GB × 16) nodes or 4 A2 series (64GB × 8) nodes | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w8a8c8) |
-|  `GLM-5.3-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) |
+|  `GLM-5.3-W8A8C8-mxfp8` | 2 950DT products (96GB × 8) nodes for colocated deployment. For [PD](#513-prefill-decode-disaggregation), use 950DT&950PR products. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-W8A8C8-mxfp8) |
 |  `GLM-5.3-w4a4c8-mxfp4` | 1 950DT products (96GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-w4a4c8-mxfp4) |
 |  `GLM-5.2-w4a4c8-mxfp4` | 1 950DT products (96GB × 8) node | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.2-w4a4c8-mxfp4) |
 
@@ -69,9 +69,12 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 Select an image for your hardware and start a container on each node.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
-For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL configuration at `/etc/hccl_rootinfo.json` and `/etc/hixlep/` before mounting it into the containers.
+For PD deployment on 950DT&950PR products, prepare the platform-generated HCCL/HIXL configuration at `/etc/hccl_rootinfo.json` and `/etc/hixlep/` before mounting it into the containers.
 
-=== "950DT products"
+=== "950DT&950PR products"
+
+    For GLM-5.3, use the same container command and PD scripts on both products.
+    The single-node and multi-node colocated examples cover 950DT only.
 
     Start the Docker container on each node.
 
@@ -175,14 +178,11 @@ are not interchangeable.
 | `--tool-call-parser glm47`, `--enable-auto-tool-choice` | Parse tool calls and allow automatic tool selection. Configure them on both API-serving roles in a PD deployment. |
 | `--reasoning-parser` | Separates reasoning from the final answer. Use the parser in the selected example (`glm47` or `glm45`); do not infer it from the tool-call parser name. |
 
-All serving examples below explicitly use Model Runner V2 with
-`VLLM_USE_V2_MODEL_RUNNER=1`.
-
 ### 5.1 Context Below 1M
 
 <a id="glm-950-preparation"></a>
 
-**950DT products Preparation**
+**Preparation for 950DT&950PR products**
 
 Each node exposes eight devices. Install `fastokens` before enabling
 `VLLM_USE_FASTOKENS=1`.
@@ -212,14 +212,11 @@ variable in the selected script. Use the same checkpoint path on all nodes.
     ```shell
 
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_BUFFSIZE=400
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export TASK_QUEUE_ENABLE=1
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w4a4c8-mxfp4 \
       --host 0.0.0.0 \
@@ -269,10 +266,8 @@ variable in the selected script. Use the same checkpoint path on all nodes.
     # MODEL_PATH=/root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.2-w8a8c8
 
     export HCCL_BUFFSIZE=200
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -369,7 +364,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=1200
 
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -386,7 +380,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export VLLM_USE_FASTOKENS=1
 
     export VLLM_DISABLE_COMPILE_CACHE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -456,7 +449,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=1200
 
     export VLLM_ASCEND_ENABLE_FLASHCOMM1=1
-    export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
 
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
@@ -473,7 +465,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export VLLM_USE_FASTOKENS=1
 
     export VLLM_DISABLE_COMPILE_CACHE=1
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -553,7 +544,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xxxx"
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -566,7 +556,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=400
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w8a8c8 \
@@ -612,7 +601,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xxxx"
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -625,7 +613,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export HCCL_BUFFSIZE=400
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w8a8c8 \
@@ -680,7 +667,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xxx"
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -695,7 +681,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export ACL_OP_INIT_MODE=1
     export CPU_AFFINITY_CONF=1
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w8a8c8 \
@@ -746,7 +731,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     # node1: dp_start_rank=1, node2: dp_start_rank=2, node3: dp_start_rank=3
     dp_start_rank=1
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -761,7 +745,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     export ACL_OP_INIT_MODE=1
     export CPU_AFFINITY_CONF=1
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
-    export VLLM_USE_V2_MODEL_RUNNER=1
 
     # Ensure the model path matches the directory recorded during download
     vllm serve /root/.cache/modelscope/hub/models/vllm-ascend/GLM-5.3-w8a8c8 \
@@ -852,7 +835,6 @@ change throughput, TTFT, and TPOT; remeasure them for your workload. See
 - `CPU_AFFINITY_CONF=1`: Enables CPU core affinity binding for worker processes.
 - `ACL_OP_INIT_MODE=1`: ACL operator initialization mode to speed up operator compilation.
 - `VLLM_RPC_TIMEOUT=360000` / `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000` / `HCCL_EXEC_TIMEOUT=3600` / `HCCL_CONNECT_TIMEOUT=120` / `VLLM_ENGINE_READY_TIMEOUT_S=1200`: Timeout settings for multi-node startup and model execution on the slower A2 platform. Increase them if the engine fails to become ready in time.
-- `VLLM_USE_V2_MODEL_RUNNER=1`: Selects Model Runner V2 for all serving examples on this page.
 
 **KV cache configuration:**
 
@@ -881,13 +863,13 @@ hardware tabs combine Mooncake P-to-D transfer with an AscendStore
 connector backed by MemCache. Follow each tab's connector version,
 layerwise setting and topology.
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    ##### 950DT products {: #glm52-53-5-1-3-950dt }
+    ##### 950DT&950PR products {: #glm52-53-5-1-3-950dt }
 
     ###### Topology and Prerequisites
 
-    See [950DT preparation](#glm-950-preparation) for checkpoint, environment and PP-node settings.
+    See [preparation for 950DT&950PR products](#glm-950-preparation) for checkpoint, environment and PP-node settings.
 
     This GLM-5.3 2P1D service layout has two independent Prefill instances and one Decode group. Each Prefill instance uses PP2/TP1/PCP8 across two eight-device nodes: P0/P1 form the first instance, and P2/P3 form the second. P0 and P2 expose the two Prefill API endpoints; P1 and P3 run headless. Decode uses DP16/TP1 across D0/D1, with eight local ranks per node (global ranks 0-15). Both roles declare DP16/TP1 in MooncakeConnectorV2. Prefill uses one MTP token; Decode uses five MTP tokens, a 360-token batch budget, and at most 60 sequences per rank.
 
@@ -933,7 +915,7 @@ layerwise setting and topology.
             if args.dp_rank_start < 0 or args.dp_rank_start + args.dp_size_local > args.dp_size:
                 parser.error("Local ranks must be within the global DP group")
             if args.dp_size_local * args.tp_size > 8:
-                parser.error("This 950DT configuration exposes eight devices per node")
+                parser.error("PD on 950DT&950PR products requires eight visible devices per node")
             processes = []
             for local_rank in range(args.dp_size_local):
                 process = multiprocessing.Process(target=run_command, args=(args, local_rank))
@@ -987,8 +969,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1005,7 +985,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_KV_CACHE_LAYOUT=HND
 
@@ -1095,8 +1074,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1113,7 +1090,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_KV_CACHE_LAYOUT=HND
 
@@ -1204,8 +1180,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1222,7 +1196,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_KV_CACHE_LAYOUT=HND
 
@@ -1312,8 +1285,6 @@ layerwise setting and topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -1330,7 +1301,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_KV_CACHE_LAYOUT=HND
 
@@ -1399,7 +1369,6 @@ layerwise setting and topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -1434,7 +1403,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             export VLLM_KV_CACHE_LAYOUT=HND
@@ -1501,7 +1469,6 @@ layerwise setting and topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -1536,7 +1503,6 @@ layerwise setting and topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             export VLLM_KV_CACHE_LAYOUT=HND
@@ -1684,9 +1650,9 @@ layerwise setting and topology.
     reuse. Validate long-context capacity and accuracy on the exact model/build
     before increasing concurrency. No new measured results accompany these scripts.
 
-    **Key Parameter Descriptions — 950DT products**
+    **Key Parameter Descriptions — 950DT&950PR products**
 
-    The following settings apply only to this 950DT products tab; use the
+    The following settings apply only to this 950DT&950PR products tab; use the
     topology and scripts in the other tabs for A3 or A2 series.
 
     - `--pipeline-parallel-size 2`, `--tensor-parallel-size 1`, and
@@ -1863,11 +1829,9 @@ layerwise setting and topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -1968,11 +1932,9 @@ layerwise setting and topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -2071,11 +2033,9 @@ layerwise setting and topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -2156,11 +2116,9 @@ layerwise setting and topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -2434,7 +2392,6 @@ layerwise setting and topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -2448,7 +2405,6 @@ layerwise setting and topology.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -2548,7 +2504,6 @@ layerwise setting and topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -2562,7 +2517,6 @@ layerwise setting and topology.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -2788,13 +2742,13 @@ hardware tab; apply only the settings for the selected platform.
 
 Select the tab that matches the deployment hardware and its Prefill topology.
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    ##### 950DT products {: #glm52-53-5-1-4-950dt }
+    ##### 950DT&950PR products {: #glm52-53-5-1-4-950dt }
 
     ###### Topology and Prerequisites
 
-    See [950DT preparation](#glm-950-preparation) for checkpoint, environment and PP-node settings.
+    See [preparation for 950DT&950PR products](#glm-950-preparation) for checkpoint, environment and PP-node settings.
 
     This GLM-5.3 W8A8C8 MXFP8 example uses PP2/TP1/PCP8 on P0/P1
     and DP16/TP1 Decode on D0/D1. Only P0 serves Prefill requests.
@@ -2880,7 +2834,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     1. prepare the script `launch_online_dp.py` on each Decode node:
 
-        Use the [950DT DP launcher](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
+        Use the [DP launcher for 950DT&950PR products](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
 
     2. prepare the script `run_dp_template.sh` on each node.
 
@@ -2925,8 +2879,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -2941,7 +2893,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_PP_LAYER_PARTITION="42,36"
 
@@ -3062,8 +3013,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -3078,7 +3027,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
             export VLLM_PP_LAYER_PARTITION="42,36"
 
@@ -3174,7 +3122,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -3213,7 +3160,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -3314,7 +3260,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -3353,7 +3298,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
             export VLLM_DISABLE_COMPILE_CACHE=1
             export VLLM_KV_CACHE_LAYOUT=HND
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -3506,9 +3450,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
         --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
     ```
 
-    **Key Parameter Descriptions — 950DT products**
+    **Key Parameter Descriptions — 950DT&950PR products**
 
-    The following settings apply only to this 950DT products tab; use the
+    The following settings apply only to this 950DT&950PR products tab; use the
     topology and scripts in the other tabs for A3 or A2 series.
 
     - Prefill uses PP2/TP1/PCP8 across two nodes with partition `42,36`.
@@ -3542,7 +3486,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     Decode uses shared-expert DP with TP2.
     `MultiConnector` combines layerwise `MooncakeConnectorV2` with
     `AscendStoreConnector`: Prefill uses layerwise pooling with four-layer
-    prefetch; Decode uses non-layerwise pooling.
+    prefetch and scheduler-side lookup. Decode uses non-layerwise pooling.
+    Synchronize the clocks on all four nodes before starting the services.
 
     ###### Prepare MemCache
 
@@ -3565,6 +3510,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     ock.mmc.local_service.dram.size = 0GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
+    ock.mmc.client.batch_option.chunk.size = 16MB
+    ock.mmc.client.aggregate.num = 2048
     ```
 
     Standalone pool `mmc-standalone.conf`:
@@ -3637,11 +3584,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -3652,6 +3597,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
             export LD_LIBRARY_PATH="${MEMFABRIC_LIB_DIR}:${LD_LIBRARY_PATH}"
 
+            export ASCEND_ENABLE_USE_FABRIC_MEM=1
             export MMC_LOCAL_CONFIG_PATH="<MMC_LOCAL_CONFIG_PATH>"
 
             exec vllm serve "${MODEL_PATH}" \
@@ -3720,6 +3666,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                                 "kv_connector_extra_config": {
                                     "backend": "memcache",
                                     "use_layerwise": true,
+                                    "use_scheduler_lookup": true,
                                     "layerwise_prefetch_layers": 4
                                 }
                             }
@@ -3765,11 +3712,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -3780,6 +3725,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
             export LD_LIBRARY_PATH="${MEMFABRIC_LIB_DIR}:${LD_LIBRARY_PATH}"
 
+            export ASCEND_ENABLE_USE_FABRIC_MEM=1
             export MMC_LOCAL_CONFIG_PATH="<MMC_LOCAL_CONFIG_PATH>"
 
             exec vllm serve "${MODEL_PATH}" \
@@ -3848,6 +3794,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                                 "kv_connector_extra_config": {
                                     "backend": "memcache",
                                     "use_layerwise": true,
+                                    "use_scheduler_lookup": true,
                                     "layerwise_prefetch_layers": 4
                                 }
                             }
@@ -3892,17 +3839,16 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
 
             export LD_LIBRARY_PATH="${MEMFABRIC_LIB_DIR}:${LD_LIBRARY_PATH}"
 
+            export ASCEND_ENABLE_USE_FABRIC_MEM=1
             export MMC_LOCAL_CONFIG_PATH="<MMC_LOCAL_CONFIG_PATH>"
 
             exec vllm serve "${MODEL_PATH}" \
@@ -4002,17 +3948,16 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
 
             export LD_LIBRARY_PATH="${MEMFABRIC_LIB_DIR}:${LD_LIBRARY_PATH}"
 
+            export ASCEND_ENABLE_USE_FABRIC_MEM=1
             export MMC_LOCAL_CONFIG_PATH="<MMC_LOCAL_CONFIG_PATH>"
 
             exec vllm serve "${MODEL_PATH}" \
@@ -4298,7 +4243,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -4312,7 +4256,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -4420,7 +4363,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -4434,7 +4376,6 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -4631,16 +4572,16 @@ hardware tab; apply only the settings for the selected platform.
 
 Select the tab that matches your deployment hardware.
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    #### 950DT products {: #glm52-53-5-2-950dt }
+    #### 950DT&950PR products {: #glm52-53-5-2-950dt }
 
     Use DP2/TP8/DCP8 for ordinary PD or [DP16/TP1 with HiSparse](#glm53-950-1m-pool)
     for pooled PD. Use a fresh shell for each deployment.
 
     ##### 1M PD without pooling
 
-    See [950DT preparation](#glm-950-preparation) for checkpoint, environment and PP-node settings.
+    See [preparation for 950DT&950PR products](#glm-950-preparation) for checkpoint, environment and PP-node settings.
 
     This GLM-5.3 FP8 example uses one PP2/TP1/PCP8 Prefill instance across
     P0/P1 and a DP2/TP8/DCP8 Decode group across D0/D1. Prefill enables KVPP;
@@ -4652,7 +4593,7 @@ Select the tab that matches your deployment hardware.
 
     1. prepare the script `launch_online_dp.py` on each Decode node:
 
-        Use the [950DT DP launcher](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
+        Use the [DP launcher for 950DT&950PR products](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
 
     2. prepare the script `run_dp_template.sh` on each node.
 
@@ -4693,8 +4634,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -4712,7 +4651,6 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_KV_CACHE_LAYOUT=HND
             export PYTHONHASHSEED=0
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             export VLLM_PP_LAYER_PARTITION="42,36"
@@ -4816,8 +4754,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
 
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
-
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -4835,7 +4771,6 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_KV_CACHE_LAYOUT=HND
             export PYTHONHASHSEED=0
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             export VLLM_PP_LAYER_PARTITION="42,36"
@@ -4918,7 +4853,6 @@ Select the tab that matches your deployment hardware.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -4956,7 +4890,6 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_KV_CACHE_LAYOUT=HND
             export PYTHONHASHSEED=0
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -4993,7 +4926,7 @@ Select the tab that matches your deployment hardware.
                 }' \
             --trust-remote-code \
             --max-num-seqs 40 \
-            --gpu-memory-utilization 0.95 \
+            --gpu-memory-utilization 0.92 \
             --async-scheduling \
             --enable-prefix-caching \
             --quantization ascend \
@@ -5041,7 +4974,6 @@ Select the tab that matches your deployment hardware.
 
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics && mkdir -p $PROMETHEUS_MULTIPROC_DIR
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
             unset ftp_proxy
             unset https_proxy
@@ -5079,7 +5011,6 @@ Select the tab that matches your deployment hardware.
 
             export VLLM_KV_CACHE_LAYOUT=HND
             export PYTHONHASHSEED=0
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5116,7 +5047,7 @@ Select the tab that matches your deployment hardware.
                 }' \
             --trust-remote-code \
             --max-num-seqs 40 \
-            --gpu-memory-utilization 0.95 \
+            --gpu-memory-utilization 0.92 \
             --async-scheduling \
             --enable-prefix-caching \
             --quantization ascend \
@@ -5207,7 +5138,7 @@ Select the tab that matches your deployment hardware.
         --decode "${D0_IP}:8000;${D1_IP}:8000"
     ```
 
-    **Key Parameter Descriptions — 950DT products**
+    **Key Parameter Descriptions — 950DT&950PR products**
 
     - Prefill uses PP2/TP1/PCP8 across P0/P1, with partition `42,36`.
       P0 is the PP master and serves the Prefill API. P1 runs with `--headless`.
@@ -5216,7 +5147,7 @@ Select the tab that matches your deployment hardware.
     - Prefill enables KVPP. Decode uses block size and CP KV interleave
       size `128`. Both roles use a `1048576` model length.
     - Prefill sets 500 sequences and 16384 batched tokens with memory
-      utilization `0.83`; Decode sets 40 and 240 with utilization `0.95`.
+      utilization `0.83`; Decode sets 40 and 240 with utilization `0.92`.
     - MTP uses one speculative token on Prefill and five on Decode,
       with an eager draft. Prefill is eager; Decode uses `FULL_DECODE_ONLY`.
     - `MooncakeConnectorV2` uses pull mode (`use_layerwise: false`).
@@ -5237,13 +5168,13 @@ Select the tab that matches your deployment hardware.
     Both roles use 128-token blocks and layerwise Mooncake transfer over
     MemFabric. On Decode, keep `HiSparseConnector` before `MooncakeConnectorV2`.
     Set `MODEL_PATH`, `LOCAL_IP` and `NIC_NAME` as in
-    [950DT preparation](#glm-950-preparation).
+    [preparation for 950DT&950PR products](#glm-950-preparation).
 
     ###### Prepare the Scripts
 
     1. prepare the script `launch_online_dp.py` on each Decode node:
 
-        Use the [950DT DP launcher](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
+        Use the [DP launcher for 950DT&950PR products](#glm-950-dp-launcher) from [Section 5.1.3](#513-prefill-decode-disaggregation).
 
     2. prepare the script `run_dp_template.sh` on each node.
 
@@ -5272,7 +5203,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -5281,7 +5211,6 @@ Select the tab that matches your deployment hardware.
             export VLLM_PP_LAYER_PARTITION="42,36"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5303,7 +5232,7 @@ Select the tab that matches your deployment hardware.
               --max-model-len 1048576 \
               --max-num-batched-tokens 16384 \
               --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
+              --gpu-memory-utilization 0.92 \
               --max-num-seqs 500 \
               --trust-remote-code \
               --enforce-eager \
@@ -5397,7 +5326,6 @@ Select the tab that matches your deployment hardware.
             export HCCL_EXEC_TIMEOUT=1800
             export HCCL_CONNECT_TIMEOUT=1800
             export HCCL_BUFFSIZE=1200
-            export VLLM_ASCEND_ENABLE_PREFETCH_MLP=1
             export OMP_PROC_BIND=false
             export OMP_NUM_THREADS=10
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -5406,7 +5334,6 @@ Select the tab that matches your deployment hardware.
             export VLLM_PP_LAYER_PARTITION="42,36"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5429,7 +5356,7 @@ Select the tab that matches your deployment hardware.
               --max-model-len 1048576 \
               --max-num-batched-tokens 16384 \
               --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
+              --gpu-memory-utilization 0.92 \
               --max-num-seqs 500 \
               --trust-remote-code \
               --enforce-eager \
@@ -5510,7 +5437,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
             unset HCCL_INTRA_ROCE_ENABLE
             export HCCL_IF_IP="$LOCAL_IP"
             export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -5529,7 +5455,6 @@ Select the tab that matches your deployment hardware.
             export ASCEND_RT_VISIBLE_DEVICES="$1"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5548,7 +5473,7 @@ Select the tab that matches your deployment hardware.
               --max-model-len 1048576 \
               --max-num-batched-tokens 240 \
               --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
+              --gpu-memory-utilization 0.92 \
               --max-num-seqs 40 \
               --trust-remote-code \
               --quantization ascend \
@@ -5638,7 +5563,6 @@ Select the tab that matches your deployment hardware.
             export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
             mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
             export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
-            export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
             unset HCCL_INTRA_ROCE_ENABLE
             export HCCL_IF_IP="$LOCAL_IP"
             export GLOO_SOCKET_IFNAME="$NIC_NAME"
@@ -5657,7 +5581,6 @@ Select the tab that matches your deployment hardware.
             export ASCEND_RT_VISIBLE_DEVICES="$1"
             export VLLM_USE_FASTOKENS=1
             export VLLM_DISABLE_COMPILE_CACHE=1
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
 
             vllm serve "$MODEL_PATH" \
@@ -5676,7 +5599,7 @@ Select the tab that matches your deployment hardware.
               --max-model-len 1048576 \
               --max-num-batched-tokens 240 \
               --served-model-name glm \
-              --gpu-memory-utilization 0.95 \
+              --gpu-memory-utilization 0.92 \
               --max-num-seqs 40 \
               --trust-remote-code \
               --quantization ascend \
@@ -5884,11 +5807,9 @@ Select the tab that matches your deployment hardware.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -5984,11 +5905,9 @@ Select the tab that matches your deployment hardware.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=512
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
 
@@ -6082,11 +6001,9 @@ Select the tab that matches your deployment hardware.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -6170,11 +6087,9 @@ Select the tab that matches your deployment hardware.
             export LD_LIBRARY_PATH="${PYTHON_LIB_DIR}:/usr/local/lib:${LD_LIBRARY_PATH:-}"
 
             export HCCL_BUFFSIZE=1024
-            export HCCL_OP_EXPANSION_MODE="AIV"
 
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export PYTHONHASHSEED=0
             export ACL_OP_INIT_MODE=1
             export ASCEND_RT_VISIBLE_DEVICES=$1
@@ -6378,7 +6293,6 @@ Select the tab that matches your deployment hardware.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -6392,7 +6306,6 @@ Select the tab that matches your deployment hardware.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -6496,7 +6409,6 @@ Select the tab that matches your deployment hardware.
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export TP_SOCKET_IFNAME="$NIC_NAME"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=2048
     export HCCL_CONNECT_TIMEOUT=7200
@@ -6510,7 +6422,6 @@ Select the tab that matches your deployment hardware.
     export ACL_OP_INIT_MODE=1
     export OMP_PROC_BIND=false
     export OMP_NUM_THREADS=10
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
     export VLLM_RPC_TIMEOUT=360000
     export VLLM_ENGINE_READY_TIMEOUT_S=1200
@@ -6770,7 +6681,7 @@ Sections 5.1 and 5.2. Global DP includes all nodes within one DP group;
 independent instances are listed per instance. Local DP is the number of
 ranks on one node. Scheduler limits are per engine.
 
-For 950DT ordinary PD, the two independent PP2/TP1/PCP8 Prefill instances use
+For ordinary PD on 950DT&950PR products, the two independent PP2/TP1/PCP8 Prefill instances use
 four Prefill nodes in total (P0/P1 and P2/P3). The Prefill row below gives
 DP1 and scheduler limits per instance; it does not combine them into a DP2
 group. The single DP16/TP1 Decode group spans D0/D1. Pooling and 1M rows
@@ -6786,14 +6697,14 @@ scheduler limits; do not apply the multi-node rows to those examples.
 | Scenario | Hardware | Role | TP | PCP | Global DP | Local DP | PP | DCP | Max Num Seqs | Max Num Batched Tokens | Max Model Len | Speculative Tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Colocated | 950DT | Shared | 8 | 1 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 5 |
-| Ordinary PD | 950DT | Prefill (2 instances) | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
-| Ordinary PD | 950DT | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
-| Pooled PD | 950DT | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
-| Pooled PD | 950DT | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
-| 1M PD | 950DT | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
-| 1M PD | 950DT | Decode | 8 | 1 | 2 | 1 | 1 | 8 | 40 | 240 | 1048576 | 5 |
-| 1M pooled PD | 950DT | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
-| 1M pooled PD | 950DT | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 40 | 240 | 1048576 | 5 |
+| Ordinary PD | 950DT&950PR products | Prefill (2 instances) | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
+| Ordinary PD | 950DT&950PR products | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
+| Pooled PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 135000 | 1 |
+| Pooled PD | 950DT&950PR products | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 60 | 360 | 135000 | 5 |
+| 1M PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
+| 1M PD | 950DT&950PR products | Decode | 8 | 1 | 2 | 1 | 1 | 8 | 40 | 240 | 1048576 | 5 |
+| 1M pooled PD | 950DT&950PR products | Prefill | 1 | 8 | 1 | 1 | 2 | 1 | 500 | 16384 | 1048576 | 1 |
+| 1M pooled PD | 950DT&950PR products | Decode | 1 | 1 | 16 | 8 | 1 | 1 | 40 | 240 | 1048576 | 5 |
 | Colocated | A3 | Shared | 4 | 1 | 8 | 4 | 1 | 1 | 6 | 4096 | 202752 | 3 |
 | Ordinary PD | A3 | Prefill | 1 | 16 | 1 | 1 | 2 | 1 | 64 | 16384 | 135000 | 1 |
 | Pooled PD | A3 | Prefill | 1 | 16 | 1 | 1 | 2 | 1 | 64 | 16384 | 135000 | 1 |
@@ -6838,8 +6749,7 @@ and apply these changes to **both Prefill nodes**. Keep the Decode scripts uncha
 ### 9.3 TurboQuant KV Cache for GLM-5.2 and GLM-5.3
 
 Use a build of the selected vLLM Ascend version containing packed
-SFA TurboQuant support for Model Runner V2. Keep
-`VLLM_USE_V2_MODEL_RUNNER=1` when enabling this cache format.
+SFA TurboQuant support for Model Runner V2.
 Use `--dtype bfloat16` on A2/A3 and disable xLite graph mode.
 
 `--kv-cache-dtype turboquant_4bit_nc` replaces the int8 attention KV cache
@@ -6848,7 +6758,7 @@ It does not support context parallelism (DCP/PCP), so it must not be
 enabled in the DCP-enabled 1M reference deployment in [Section 5.2](#52-1m-context-configuration).
 In PD deployments, use the same KV cache format on Prefill and Decode.
 Revalidate capacity and accuracy after changing the format.
-This option does not apply to the 950DT products FP8 examples or GLM-5.3-Flash.
+This option does not apply to the 950DT&950PR products FP8 examples or GLM-5.3-Flash.
 
 ## 10 FAQ
 

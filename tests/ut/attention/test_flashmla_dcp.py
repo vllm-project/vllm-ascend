@@ -147,6 +147,7 @@ def runtime(monkeypatch):
         return install(name, **runpy.run_path(str(ROOT / relative), run_name=name))
 
     install("vllm_ascend")
+    install("vllm.triton_utils", HAS_TRITON=False)
     utils = install(
         "vllm_ascend.attention.utils",
         get_flashmla_ops=lambda: None,
@@ -177,7 +178,11 @@ def runtime(monkeypatch):
         values = positions[:, None, None, None].expand(-1, 1, 1, 64).to(torch.bfloat16)
         return values, -values
 
-    install("vllm_ascend.ops.rotary_embedding", get_cos_and_sin_mla=rope)
+    def gather_rope(cache, positions):
+        cos, sin = cache.index_select(0, positions).chunk(2, dim=-1)
+        return cos.repeat(1, 2)[:, None, None, :], sin.repeat(1, 2)[:, None, None, :]
+
+    install("vllm_ascend.ops.rotary_embedding", get_cos_and_sin_mla=rope, gather_mla_rope=gather_rope)
     load("vllm_ascend.attention.a3_mla_sink", "vllm_ascend/attention/a3_mla_sink.py")
     api = load("vllm_ascend.attention.flashmla", "vllm_ascend/attention/flashmla.py")
 
@@ -207,6 +212,8 @@ def runtime(monkeypatch):
         dtype=torch.float16,
         use_rope=False,
         speculative=True,
+        window=None,
+        rope_source=None,
         quantized=False,
         query_capacity=None,
         max_requests=8,
@@ -220,15 +227,18 @@ def runtime(monkeypatch):
             scale=0.125,
             dtype=dtype,
             use_mla_rope=use_rope,
+            rope_metadata_source=rope_source,
             use_quant_flashmla=quantized,
-            sliding_window=sliding_window,
+            sliding_window=window if window is not None else sliding_window,
             dcp_size=size,
             dcp_rank=rank,
             pcp_group=SimpleNamespace(world_size=pcp_size),
             vllm_config=SimpleNamespace(
                 parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=interleave),
                 model_config=SimpleNamespace(max_model_len=140000),
-                speculative_config=SimpleNamespace(method="dspark") if speculative else None,
+                speculative_config=SimpleNamespace(method="dflash" if sliding_window is not None else "dspark")
+                if speculative
+                else None,
             ),
         )
         adapter = None
@@ -404,7 +414,7 @@ def test_dspark_full_graph_refreshes_schedules_once_per_round(runtime, monkeypat
     )
     target = SimpleNamespace(layer_names=["target.0"], get_metadata_builder=lambda _: object())
     groups = [[target], [draft]]
-    filtered = runtime.api.target_attn_groups_without_draft_schedules(groups, {"draft.0"})
+    filtered = runtime.api.target_attn_groups_without_draft_flashmla(groups, {"draft.0"})
     assert filtered == [[target], []] and groups == [[target], [draft]]
 
     class Parent(DraftMetadataParent):
@@ -476,11 +486,9 @@ def test_dspark_metadata_dispatch_preserves_non_full_and_fia(provider, mode):
 
 
 def test_target_group_filter_keeps_other_backends_mixed_and_empty_groups(runtime):
-    def group(names, backend=None, **builder_flags):
+    def group(names, **builder_flags):
         builder = SimpleNamespace(**builder_flags)
-        return SimpleNamespace(
-            backend=backend, layer_names=names, metadata_builders=[builder], get_metadata_builder=lambda _: builder
-        )
+        return SimpleNamespace(layer_names=names, metadata_builders=[builder], get_metadata_builder=lambda _: builder)
 
     fia = group(["draft.fia"])
     a5 = group(["draft.a5"], use_a3_mla_sink=False, flashmla_state=object())
@@ -489,16 +497,7 @@ def test_target_group_filter_keeps_other_backends_mixed_and_empty_groups(runtime
     builderless = SimpleNamespace(layer_names=["draft.kv"], metadata_builders=[])
     groups = [[fia, builderless, a5, mixed], [], [empty]]
     draft_names = {"draft.fia", "draft.kv", "draft.a5", "draft.mixed"}
-    select = runtime.api.target_attn_groups_without_draft_schedules
-    assert select(groups, draft_names) is groups
-
-    backend = SimpleNamespace(dflash_device_schedule=True)
-    draft = group(["draft.swa", "draft.full"], backend)
-    target = group(["target"])
-    source = [[target, draft], [], [draft]]
-    assert select(source, {"draft.swa"}) is source
-    assert select(source, set(draft.layer_names)) == [[target], [], []]
-    assert source == [[target, draft], [], [draft]]
+    assert runtime.api.target_attn_groups_without_draft_flashmla(groups, draft_names) is groups
 
 
 def common(lengths, queries, *, tokens=None, causal=True):
@@ -1093,6 +1092,70 @@ def test_causal_target_and_noncausal_draft_do_not_share_schedules(runtime):
     assert target.schedule.data_ptr() != draft.schedule.data_ptr()
     assert target.current is not None and draft.current is None
     assert target.cache_lens[0] == 1 and draft.cache_lens[0] == 2
+
+
+def test_a_windowed_dspark_draft_is_refused_under_dcp(runtime):
+    with pytest.raises(NotImplementedError, match="decode context parallelism"):
+        runtime.builder(size=8, window=512)
+
+
+def test_a_windowed_dspark_draft_is_kept_without_dcp(runtime):
+    assert runtime.builder(size=1, window=512).window_size == 512
+    assert runtime.builder(size=8, window=512, speculative=False).window_size is None
+
+
+def test_draft_window_and_local_rope_refresh_on_replay(runtime):
+    cache = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64)
+    builder = runtime.builder(
+        size=1, window=135, use_rope=True, dtype=torch.float32, rope_source=SimpleNamespace(cos_sin_cache=cache)
+    )
+    batch = common([277, 0, 17], [2, 0, 1], tokens=8, causal=False)
+    flash = builder.build(batch, 3, 3, False, retain_for_graph=True)
+    window = flash.draft_window
+    assert flash.adapter.config.mask_mode == 4
+    assert flash.adapter.config.window_kwargs() == {"win_left": 134, "win_right": 0}
+    assert window.cu.tolist() == list(range(9))
+    assert window.used_q.tolist() == [1, 1, 1, 0, 0, 0, 0, 0]
+    assert window.cache_lens.tolist() == [149, 149, 17, 0, 0, 0, 0, 0]
+    assert window.block_table[0].tolist() == [1, 2, 2]
+    assert flash.cos[2, 0, 0, 0] == cache[2, 0]
+    assert flash.sin[2, 0, 0, 0] == cache[2, 32]
+    addresses = (window.used_q.data_ptr(), window.cache_lens.data_ptr(), window.block_table.data_ptr())
+
+    batch.seq_lens[0] = 0
+    batch.positions += 7
+    replay = builder.build(batch, 3, 3, False)
+    assert replay is flash and replay.draft_window is window
+    assert (window.used_q.data_ptr(), window.cache_lens.data_ptr(), window.block_table.data_ptr()) == addresses
+    assert window.used_q.tolist() == [0, 0, 1, 0, 0, 0, 0, 0]
+    assert window.cache_lens.tolist() == [0, 0, 17, 0, 0, 0, 0, 0]
+    assert flash.slots[:2].tolist() == [-1, -1]
+    assert flash.cos[2, 0, 0, 0] == cache[9, 0]
+
+
+def test_draft_window_graph_provider_refreshes_the_visible_tail():
+    window_cls = runpy.run_path(str(ROOT / "vllm_ascend/attention/mla_draft_window.py"))["MLADraftWindow"]
+    resolve = load_method("vllm_ascend/attention/mla_v1.py", "MLAParamProvider", "resolve", {"Any": object})
+    window = window_cls(window_size=7, block_size=4, query_width=3)
+    provider = SimpleNamespace(layer_name="draft", is_draft_model=True, draft_window=window)
+    table = torch.tensor([[5, 7, 11, 13, 17]], dtype=torch.int32)
+    decode = SimpleNamespace(actual_seq_lengths_q=[3], seq_lens_list=[16], block_table=table)
+    metadata = {"draft": SimpleNamespace(decode=decode)}
+
+    params = resolve(provider, metadata)
+    torch.testing.assert_close(params["block_table"], table[:, 2:5])
+    assert params["actual_seq_qlen"] == [3]
+    assert params["actual_seq_kvlen"] == [8]
+    assert params["atten_mask"][0, :, 0].all()
+    addresses = (params["block_table"].data_ptr(), params["atten_mask"].data_ptr())
+
+    decode.seq_lens_list = [4]
+    updated = resolve(provider, metadata)
+    assert (updated["block_table"].data_ptr(), updated["atten_mask"].data_ptr()) == addresses
+    torch.testing.assert_close(updated["block_table"], table[:, :3])
+    assert updated["actual_seq_kvlen"] == [4]
+    assert not updated["atten_mask"].any()
+    assert decode.seq_lens_list == [4]
 
 
 def test_band_replay_refreshes_valid_query_prefix_and_write_slots(runtime):

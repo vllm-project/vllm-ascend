@@ -2,7 +2,12 @@ pr: 27476
 entries:
   - category: performance
     text: >-
-      On A3 with `flash_attn_npu_3` installed, compatible DFlash drafts now
-      schedule attention on the device by default during full-graph replay.
-      The target model keeps its usual backend. Set `enable_dflash_fa3` to
-      `false` in `--additional-config` to restore normal draft backend selection.
+      On A3, DFlash drafts using FlashAttention 3 now update attention
+      scheduling on the device during full-graph replay, avoiding per-step
+      host updates when every draft layer supports graph replay.
+  - category: config
+    text: >-
+      Compatible DFlash drafts on A3 now select FlashAttention 3 by default
+      when `flash_attn_npu_3` is available. The target model keeps its existing
+      backend. Set `enable_dflash_fa3` to `false` in `--additional-config` to
+      restore the previous draft backend selection.

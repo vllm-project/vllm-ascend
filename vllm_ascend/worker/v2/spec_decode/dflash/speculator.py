@@ -281,12 +281,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         get_causal = getattr(self.model, "get_draft_attn_causal", None)
         # Causality belongs to the model layer even when several layers share a KV group.
         draft_causal = dict(zip(get_layer_names(), get_causal())) if get_layer_names and get_causal else {}
-        for groups in self.attn_groups:
-            for group in groups:
-                for builder in group.metadata_builders:
-                    bind_masks = getattr(builder, "set_draft_layer_causality", None)
-                    if bind_masks is not None:
-                        bind_masks(draft_causal)
         windowed_fia_layers: list[str] = []
         windowed_flashmla_layers: set[str] = set()
         active_layer_names = self.draft_attn_layer_names

@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-def draft_fia_read_views(key, value, block_table):
+import torch
+
+
+def draft_kv_read_views(key: torch.Tensor, value: torch.Tensor, block_table: torch.Tensor):
     """Map packed or padded K/V storage to two contiguous read views.
 
     K starts at the original base and V starts one page later. A logical

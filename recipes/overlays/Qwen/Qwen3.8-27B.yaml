@@ -8,7 +8,7 @@ meta:
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
     ascend_950dt: ascend_w8a8c8_mxfp8
-  date_updated: 2026-12-19
+  date_updated: 2026-12-24
   hardware:
     ascend_910b: verified
     ascend_910c: supported
@@ -393,40 +393,6 @@ presets:
     default: true
     select:
       frontend: python
-  ascend_910b_short:
-    label: A2 W8A8 (133120 tokens)
-    hardware: ascend_910b
-    variants:
-    - ascend_w8a8
-    select:
-      frontend: python
-    args:
-    - --max-model-len
-    - '133120'
-  ascend_910c_python:
-    label: A3 Python frontend
-    hardware: ascend_910c
-    default: true
-    select:
-      frontend: python
-  ascend_950pr_python:
-    label: 950PR Python frontend
-    hardware: ascend_950pr
-    default: true
-    select:
-      frontend: python
-  ascend_950pr_8x_python:
-    label: 950PR 8x Python frontend
-    hardware: ascend_950pr_8x
-    default: true
-    select:
-      frontend: python
-  ascend_950dt_python:
-    label: 950DT Python frontend
-    hardware: ascend_950dt
-    default: true
-    select:
-      frontend: python
   ascend_a2_w8a8c8:
     label: A2 W8A8C8 · TP2 with INT8 KV cache
     hardware: ascend_910b
@@ -494,8 +460,8 @@ presets:
     shared_node: false
     router_port: 8199
     source:
-      label: Qwen3.8-27B, section 5.2
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation-atlas-800i-a3
+      label: Qwen3.8-27B, section 5.2 Atlas 800I A3 tab
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation
     select:
       frontend: python
       pd_router: ascend
@@ -504,6 +470,7 @@ presets:
       features:
         reasoning: false
         encoder_parallel: false
+        tool_calling: true
     remove_args:
     - --enable-prefix-caching
     - --mm-processor-cache-gb
@@ -531,19 +498,20 @@ presets:
           TASK_QUEUE_ENABLE: '2'
         remove_args:
         - --compilation-config
+        - --dtype
         args:
         - --max-num-batched-tokens
-        - '66000'
+        - '16384'
         - --max-num-seqs
-        - '8'
+        - '32'
         - --enforce-eager
         - --gpu-memory-utilization
         - '0.9'
         json_args:
           --additional-config:
             enable_flashcomm1: true
-          --kv-transfer-config: &mooncake_v1
-            kv_connector: MooncakeConnectorV1
+          --kv-transfer-config: &mooncake_v2
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_connector_extra_config: &id013
               prefill:
@@ -595,7 +563,7 @@ presets:
           --compilation-config:
             cudagraph_mode: FULL_DECODE_ONLY
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_connector_extra_config: *id013
             kv_port: '58080'
@@ -604,7 +572,7 @@ presets:
       Run all workers and the Pull proxy on one A3 host. In Endpoints, set
       `PREFILL_NODE_1` through `PREFILL_NODE_3` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
-      Follow section 5.2 for host tuning. In each worker shell, run
+      Follow the Atlas 800I A3 tab of section 5.2 for host tuning. In each worker shell, run
       `unset ftp_proxy http_proxy https_proxy` and load Mooncake.
 
       ```bash
@@ -635,8 +603,8 @@ presets:
     shared_node: false
     router_port: 8090
     source: &id016
-      label: Qwen3.8-27B, section 5.3
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#53-prefill-decode-disaggregation-950pr950dt-products
+      label: Qwen3.8-27B, section 5.2 950PR&950DT tab
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation
     select: &id017
       frontend: python
       pd_router: ascend
@@ -644,6 +612,7 @@ presets:
       kv_offload: 'off'
       features:
         encoder_parallel: true
+        tool_calling: true
     remove_args: &id018
     - --enable-prefix-caching
     args: &id019
@@ -676,7 +645,9 @@ presets:
         args:
         - --enforce-eager
         json_args:
-          --kv-transfer-config: *mooncake_v1
+          --additional-config:
+            enable_flashcomm1: true
+          --kv-transfer-config: *mooncake_v2
         instances:
         - engine_id: '3'
           args:
@@ -714,81 +685,18 @@ presets:
         args:
         - --port
         - '10000'
+        - --max-num-batched-tokens
+        - '512'
         - --max-num-seqs
-        - '64'
+        - '32'
         json_args:
           --additional-config:
             scheduler_config:
               recompute_scheduler_enable: true
           --compilation-config:
             cudagraph_mode: FULL_DECODE_ONLY
-            cudagraph_capture_sizes:
-            - 4
-            - 8
-            - 12
-            - 16
-            - 20
-            - 24
-            - 28
-            - 32
-            - 36
-            - 40
-            - 44
-            - 48
-            - 52
-            - 56
-            - 60
-            - 64
-            - 68
-            - 72
-            - 76
-            - 80
-            - 84
-            - 88
-            - 92
-            - 96
-            - 100
-            - 104
-            - 108
-            - 112
-            - 116
-            - 120
-            - 124
-            - 128
-            - 132
-            - 136
-            - 140
-            - 144
-            - 148
-            - 152
-            - 156
-            - 160
-            - 164
-            - 168
-            - 172
-            - 176
-            - 180
-            - 184
-            - 188
-            - 192
-            - 196
-            - 200
-            - 204
-            - 208
-            - 212
-            - 216
-            - 220
-            - 224
-            - 228
-            - 232
-            - 236
-            - 240
-            - 244
-            - 248
-            - 252
-            - 256
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_connector_extra_config: *id013
             kv_port: '58080'
@@ -800,7 +708,7 @@ presets:
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Run `unset ftp_proxy http_proxy https_proxy` in each shell and load
-      Mooncake. Follow section 5.3 for host tuning. Add
+      Mooncake. Follow the 950PR&950DT tab of section 5.2 for host tuning. Add
       `-v /usr/lib64:/usr/lib64` before the image in every worker's Docker
       command as in section 4.1.
 
@@ -851,7 +759,7 @@ presets:
       set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
       `127.0.0.1`. Set `IFACE_NAME` to the active service NIC, never `lo`.
       Run `unset ftp_proxy http_proxy https_proxy` in each shell and load
-      Mooncake. Follow section 5.3 for host tuning. Add
+      Mooncake. Follow the 950PR&950DT tab of section 5.2 for host tuning. Add
       `-v /usr/lib64:/usr/lib64` before the image in every worker's Docker
       command as in section 4.1.
 
@@ -893,10 +801,12 @@ presets:
     select:
       pd_connector: mooncake_ascend
       pd_router: ascend
+      features:
+        tool_calling: true
     router_port: 8080
     description: >-
       Measured 1P1D on one A2 host (2026-12-19): Prefill TP2 on NPU 0-1 (port 18081),
-      Decode TP2 on NPU 4-5 (port 18188); MooncakeConnectorV1 kv ports 58010/58180 with
+      Decode TP2 on NPU 4-5 (port 18188); MooncakeConnectorV2 kv ports 58010/58180 with
       engine_id 0/100; both roles keep prefix caching and qwen3_5_mtp x4 MTP.
       Run both roles on the same host: set PREFILL_NODE_1 and DECODE_NODE_1 to
       that host's service IP.
@@ -935,6 +845,7 @@ presets:
         parallelism: tp
         remove_args:
         - --compilation-config
+        - --dtype
         remove_env:
         - HCCL_OP_EXPANSION_MODE
         env:
@@ -945,9 +856,9 @@ presets:
         - --max-model-len
         - '131072'
         - --max-num-batched-tokens
-        - '262144'
+        - '16384'
         - --max-num-seqs
-        - '1'
+        - '32'
         - --gpu-memory-utilization
         - '0.90'
         - --enforce-eager
@@ -956,7 +867,7 @@ presets:
             enable_cpu_binding: true
             gdn_prefill_backend: fla_npu
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_producer
             kv_port: '58010'
@@ -994,7 +905,7 @@ presets:
             enable_cpu_binding: true
             recompute_scheduler_enable: true
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV1
+            kv_connector: MooncakeConnectorV2
             kv_buffer_device: npu
             kv_role: kv_consumer
             kv_port: '58180'
@@ -1043,8 +954,8 @@ guide_sections:
       --data-parallel-size 1 \
       --tensor-parallel-size 2 \
       --max-model-len 131072 \
-      --max-num-batched-tokens 262144 \
-      --max-num-seqs 1 \
+      --max-num-batched-tokens 16384 \
+      --max-num-seqs 32 \
       --gpu-memory-utilization 0.90 \
       --enforce-eager \
       --enable-prefix-caching \
@@ -1053,14 +964,13 @@ guide_sections:
       --async-scheduling \
       --allowed-local-media-path / \
       --quantization ascend \
-      --dtype bfloat16 \
       --mm-processor-cache-gb 0 \
       --mm-encoder-tp-mode data \
       --mm-processor-cache-type shm \
       --additional-config '{"enable_cpu_binding":true,"gdn_prefill_backend":"fla_npu"}' \
       --distributed-executor-backend mp \
       --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV1", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "0", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
+      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "0", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
     ```
 
     #### Decode role — run on every decode node
@@ -1106,7 +1016,7 @@ guide_sections:
       --additional-config '{"enable_cpu_binding":true,"recompute_scheduler_enable":true}' \
       --distributed-executor-backend mp \
       --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV1", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58180", "engine_id": "100", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
+      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58180", "engine_id": "100", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
     ```
 
     #### Router — single client entry in front of the pools
@@ -1125,8 +1035,7 @@ guide_sections:
     ### Single-node serving with vLLM Ascend 0.34
 
     Follow the [container and checkpoint setup](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html).
-    The examples serve `qwen3.8` with a 262144-token window. On A2, choose
-    the 133120-token preset if the longer window exceeds your KV budget.
+    The examples serve `qwen3.8` with a 262144-token window.
     For local media, mount a trusted directory and set `--allowed-local-media-path`
     to that directory only.
 
@@ -1156,18 +1065,18 @@ guide_sections:
 
     ### Single-host disaggregation
 
-    Choose the named preset with Ascend Router and MooncakeConnectorV1.
+    Choose the named preset with Ascend Router and MooncakeConnectorV2.
     The page counts each worker as a node. Run all workers on one host,
     set all proxy backend addresses to `127.0.0.1` and unset `ftp_proxy`,
     `http_proxy` and `https_proxy` in each shell. Follow the runbook to
     export a different `ASCEND_RT_VISIBLE_DEVICES` for each Prefill.
     Each instance has its own HTTP port, KV port and engine ID.
 
-    - [A3 3P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation-atlas-800i-a3)
+    - [A3 3P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation)
       uses `ascend_a3_3p1d` with TP2 per instance. Assign devices 8–9,
       10–11 and 12–13 to Prefill and 14–15 to Decode. Send requests to
       the proxy on port 8199.
-    - [950DT and 950PR 8x 4P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#53-prefill-decode-disaggregation-950pr950dt-products)
+    - [950DT and 950PR 8x 4P1D](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.8-27B.html#52-prefill-decode-disaggregation)
       use `ascend_950dt_4p1d` or `ascend_950pr_4p1d` with TP1 per instance.
       Select the eight-NPU profile for 950PR (128 GB per NPU). Assign devices
       0 through 3 to four Prefill instances and device 4 to Decode. Use proxy
