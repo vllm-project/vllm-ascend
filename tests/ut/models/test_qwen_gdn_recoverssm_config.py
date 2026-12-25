@@ -163,9 +163,9 @@ def test_pd_configuration_preserves_the_same_state_layout(connector, role, metho
     ],
 )
 def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type):
-    def validate(**store):
+    def validate(*, prefix_caching=True, **store):
         config = make_config()
-        config.cache_config.enable_prefix_caching = True
+        config.cache_config.enable_prefix_caching = prefix_caching
         config.model_config.hf_config = NS(architectures=[architecture])
         config.model_config.hf_text_config.model_type = model_type
         children = [
@@ -177,7 +177,15 @@ def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type)
         )
         helpers["validate_qwen_gdn_recoverssm"](config)
 
-    if role == "kv_producer":
+    is_prefill = role == "kv_producer"
+    validate(
+        prefix_caching=is_prefill,
+        backend="memcache",
+        use_layerwise=is_prefill,
+        enable_lookup=is_prefill,
+        save_decode_cache=False,
+    )
+    if is_prefill:
         validate(backend="MemCache", enable_lookup=False)
         with pytest.raises(ValueError, match="MemCache backend"):
             validate(backend="mooncake", enable_lookup=False)

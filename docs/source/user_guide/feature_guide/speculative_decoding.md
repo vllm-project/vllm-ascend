@@ -965,9 +965,16 @@ For MemCache pooling on Qwen3.8-Flash-Next and Qwen4-35B-A3B, enable
 `--use-replayssm` on both roles with PP, PCP and DCP set to 1. Use the built-in
 `MultiConnector` with `MooncakeConnectorV2` and `AscendStoreConnector`
 (`backend="memcache"`). Match both child roles to the parent and leave
-`store_tp_size` unset. On Qwen4 with Ascend 950DT, we verified layerwise
-Prefill reads and writes with Decode contributing pool capacity and receiving
-state via Mooncake (`enable_lookup=false`, `save_decode_cache=false` on Decode).
+`store_tp_size` unset.
+
+In the Qwen4 setup tested on Ascend 950DT, Prefill reads from and writes to
+the pool layer by layer. Decode contributes pool capacity and receives state
+via Mooncake. The last three settings belong to `AscendStoreConnector`.
+
+| Role | Server flag | `use_layerwise` | `enable_lookup` | `save_decode_cache` |
+| --- | --- | --- | --- | --- |
+| Prefill | `--enable-prefix-caching` | `true` | `true` | `false` |
+| Decode | `--no-enable-prefix-caching` | `false` | `false` | `false` |
 
 #### Dynamic Speculative Decoding
 
