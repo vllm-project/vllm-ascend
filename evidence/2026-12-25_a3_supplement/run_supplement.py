@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """T3 IQuest-Coder-V1-40B-Instruct 补跑：采样两轮自一致 / alias 对照 / ≥8K 长输入。
-口径：vllm 0.26.0 + vllm-ascend 0.30.0.post2，TP2 双卡，bf16，enforce_eager。
+口径：vllm 0.26.0 + vllm-ascend 0.26.0rc1（宿主机系统环境 0.30，venv 隔离改造），TP2 双卡，bf16，enforce_eager。
 原始 stdout 全量归档，本脚本另出结构化 result.json。
 """
 import json
