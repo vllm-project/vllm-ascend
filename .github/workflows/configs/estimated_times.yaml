@@ -9,8 +9,6 @@
 # do not trigger the full CI suite.
 
 estimated_times:
-  tests/e2e/pull_request/one_card/test_qwen_fused_moe.py: 2400
-  tests/e2e/pull_request/two_card/test_qwen_fused_moe_fallback.py: 1200
   tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_glm5next_adaptive_graph.py: 60
