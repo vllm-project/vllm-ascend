@@ -510,7 +510,6 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     groups = group_layer_configs(configs)
     planned = place_deepseek_v41_cache(runtime, groups, num_blocks=2)
     layer_configs = _layer_configs_from_groups(planned.kv_cache_groups)
-    layer_specs = attn_utils._get_layer_kv_cache_specs(planned)
     layers = {name: DeepseekV41CacheLayer(runtime, name, lc, _cache_backend(lc)) for name, lc in layer_configs.items()}
     runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
@@ -542,9 +541,9 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}
     for name, cache in caches.items():
         assert isinstance(cache, tuple)
-        assert len(cache) == (2 if getattr(layer_specs[name], "scale_dim", 0) else 1)
+        assert len(cache) == (2 if getattr(layer_configs[name].spec, "scale_dim", 0) else 1)
         layers[name].bind_kv_cache(cache)
-        expected_type = tuple if getattr(layer_specs[name], "scale_dim", 0) else torch.Tensor
+        expected_type = tuple if getattr(layer_configs[name].spec, "scale_dim", 0) else torch.Tensor
         assert isinstance(layers[name].kv_cache, expected_type)
         first = cache[0]
         assert first.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
@@ -556,7 +555,7 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     assert all(torch.count_nonzero(part) == 0 for part in views[index])
     expected = torch.zeros_like(backing)
     start = placements[folded].offset + placements[folded].block_stride
-    expected[start : start + layer_specs[folded].unpadded_page_size_bytes].fill_(7)
+    expected[start : start + layer_configs[folded].spec.unpadded_page_size_bytes].fill_(7)
     torch.testing.assert_close(backing, expected)
     data, scales = views[index]
     assert data.dtype == (torch.uint8 if packed else torch.int8)

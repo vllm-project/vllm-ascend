@@ -19,7 +19,7 @@
 
 
 import math
-from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
@@ -46,6 +46,7 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -75,7 +76,6 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
-    UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_interface import (
@@ -585,17 +585,6 @@ def build_attn_state(
     return attn_state
 
 
-def _get_layer_kv_cache_specs(
-    kv_cache_config: KVCacheConfig,
-    shared_layers: Collection[str] = (),
-) -> dict[str, KVCacheSpec]:
-    return {
-        name: spec
-        for group in kv_cache_config.kv_cache_groups
-        for name, spec in get_group_layer_layouts(group, excluded_layers=shared_layers).items()
-    }
-
-
 def _get_attention_kv_cache_dims(
     layer_name: str,
     kv_cache_spec: AttentionSpec,
@@ -829,7 +818,9 @@ def _allocate_kv_cache(
     kv_cache_raw_tensors: dict[str, Any] = {}
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_layers)
+    layer_kv_cache_spec: dict[str, KVCacheSpec] = {}
+    for group in kv_cache_config.kv_cache_groups:
+        layer_kv_cache_spec.update(get_group_layer_layouts(group, excluded_layers=shared_layers))
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
         if any(not getattr(spec, "supports_layerwise_reuse", True) for spec in layer_kv_cache_spec.values()):
@@ -1155,10 +1146,6 @@ def _runtime_cache_groups(
             yield group, group.kernel_block_size or kernel_block_sizes[group.kv_cache_group_id]
 
 
-def _get_layer_kv_cache_spec(group_spec: KVCacheSpec, layer_name: str) -> KVCacheSpec:
-    return group_spec.kv_cache_specs[layer_name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
-
-
 def _uses_contiguous_cache_components(backend: Any, layer_spec: KVCacheSpec) -> bool:
     hook = getattr(backend, "uses_contiguous_cache_components", None)
     return bool(hook(layer_spec)) if callable(hook) else bool(hook)
@@ -1200,7 +1187,7 @@ def _has_contiguous_cache_in_cross_group_slot(
             group = group_by_layer.get(name)
             if group is None:
                 continue
-            spec = _get_layer_kv_cache_spec(group.kv_cache_spec, name)
+            spec = group.kv_cache_spec
             if not _uses_contiguous_cache_components(group.backend, spec):
                 continue
             get_shapes = getattr(group.backend, "get_runtime_shapes_and_dtypes", None)
@@ -1249,11 +1236,10 @@ def create_kv_cache_runtime_views(
 
     caches: dict[str, Any] = {}
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
-        spec = group.kv_cache_spec
+        layer_spec = group.kv_cache_spec
         backend = group.backend
         get_shapes_and_dtypes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
         for name in group.layer_names:
-            layer_spec = _get_layer_kv_cache_spec(spec, name)
             descriptor, num_blocks, start, raw = _slice_layer(name, layer_spec)
             if get_shapes_and_dtypes is not None:
                 cache_shapes, dtypes = get_shapes_and_dtypes(
@@ -1392,8 +1378,7 @@ def unified_allocate_kv_cache(
     if kv_cache_config.num_blocks <= 0 or backing_size <= 0:
         raise ValueError("Unified KV cache requires positive block count and backing size.")
     if get_layerwise_reuse_layout(kv_cache_config) is not None and any(
-        not getattr(spec, "supports_layerwise_reuse", True)
-        for spec in _get_layer_kv_cache_specs(kv_cache_config).values()
+        not getattr(group.kv_cache_spec, "supports_layerwise_reuse", True) for group in attn_groups
     ):
         raise ValueError("The requested cache layout does not support layerwise cache reuse.")
 
@@ -1486,13 +1471,12 @@ def _can_use_unified_kv_cache(
         ):
             return False
     for attn_group in attn_groups:
-        for name in attn_group.layer_names:
-            spec = _get_layer_kv_cache_spec(attn_group.kv_cache_spec, name)
-            if not _supports_kv_cache_runtime_views(attn_group.backend, spec):
-                return False
-            # Interleaved layers cannot provide contiguous component planes across blocks.
-            if layout.is_block_outermost and _uses_contiguous_cache_components(attn_group.backend, spec):
-                return False
+        spec = attn_group.kv_cache_spec
+        if not _supports_kv_cache_runtime_views(attn_group.backend, spec):
+            return False
+        # Interleaved layers cannot provide contiguous component planes across blocks.
+        if layout.is_block_outermost and _uses_contiguous_cache_components(attn_group.backend, spec):
+            return False
     return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout, kernel_block_sizes)
 
 
@@ -1587,10 +1571,16 @@ def _reshape_kv_cache_v2(
         raise ValueError("Reshape KV cache requires KVCacheConfig.")
 
     vllm_config = get_current_vllm_config()
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_kv_cache_layers)
     kv_caches: dict[str, Any] = {}
+    specs_by_group = [
+        group.kv_cache_specs
+        if isinstance(group, KVCacheGroup)
+        else get_group_layer_layouts(group, excluded_layers=shared_kv_cache_layers)
+        for group in kv_cache_config.kv_cache_groups
+    ]
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
+        layer_specs = specs_by_group[group.kv_cache_group_id]
         kernel_block_size = selected_kernel_block_size
         if isinstance(group_spec, AttentionSpec) and group_spec.num_states != group_spec.block_size:
             kernel_block_size = (
@@ -1603,7 +1593,7 @@ def _reshape_kv_cache_v2(
             if layer_name in shared_kv_cache_layers:
                 continue
 
-            kv_cache_spec = layer_kv_cache_spec[layer_name]
+            kv_cache_spec = layer_specs[layer_name]
 
             if (
                 type(kv_cache_spec) is FullAttentionSpec
