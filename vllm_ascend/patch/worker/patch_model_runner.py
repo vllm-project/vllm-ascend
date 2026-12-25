@@ -8,6 +8,7 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.utils import pad_num_tokens
+from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -32,4 +33,5 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
 
+upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
 upstream.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp

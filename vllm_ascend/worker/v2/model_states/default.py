@@ -54,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     update_sparse_kv_offload_metadata,
 )
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group
+from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches
 from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -121,16 +122,10 @@ class AscendModelState(DefaultModelState):
     slot_mappings: torch.Tensor
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
-        # Core has mapped kernel pages and resolved shared readers to their owner's spec.
+        # NPUModelRunner already splits pages before get_kv_connector runs;
+        # keep this as a no-op fallback for direct unit-test callers.
         layers = self.vllm_config.compilation_config.static_forward_context
-        for group in kv_cache_config.kv_cache_groups:
-            for name, spec in group.kv_cache_specs.items():
-                layer = layers.get(name)
-                page = getattr(layer, "kv_cache", None)
-                if isinstance(page, torch.Tensor) and page.ndim == 4:
-                    bind = getattr(layer.get_attn_backend(), "bind_kv_cache", None)
-                    if bind is not None:
-                        bind(layer, page, spec, kv_cache_config)
+        bind_ascend_kv_caches({}, layers, kv_cache_config)
 
     def runner_plan_launch_d2h(self, **kwargs) -> None:
         """Runner-assigned hook: plan and launch the delayed D2H batch."""

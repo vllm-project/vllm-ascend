@@ -77,7 +77,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
-from vllm_ascend.attention.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches, is_circular_kv_cache_spec
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
@@ -504,20 +504,32 @@ class NPUModelRunner(GPUModelRunner):
         self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
 
     @contextmanager
-    def _transfer_buffer_allocator(self, kv_cache_config: KVCacheConfig):
-        if self.vllm_config.kv_transfer_config is None or is_hisparse_ascendstore_enabled(
+    def _ascend_kv_cache_init(self, kv_cache_config: KVCacheConfig):
+        """Inject transfer buffer alignment and bind split component views before connector registration."""
+        needs_aligned_transfer = self.vllm_config.kv_transfer_config is not None and not is_hisparse_ascendstore_enabled(
             self.vllm_config, kv_cache_config
-        ):
-            yield
-            return
+        )
         original_init = vllm_model_runner.init_kv_cache
 
-        def _init_with_aligned_buffer(*args, allocate=None, **kwargs):
-            if allocate is None:
+        def _init_and_bind(forward_context, cfg, device, kernel_block_sizes, vllm_config, *args, allocate=None, **kwargs):
+            if needs_aligned_transfer and allocate is None:
                 allocate = lambda size: allocate_transfer_buffer(size, KV_CACHE_BUFFER_ALIGNMENT, self.device)
-            return original_init(*args, allocate=allocate, **kwargs)
+            kv_caches_dict = original_init(
+                forward_context,
+                cfg,
+                device,
+                kernel_block_sizes,
+                vllm_config,
+                *args,
+                allocate=allocate,
+                **kwargs,
+            )
+            # Split 4D pages into backend component views once here so layers,
+            # kv_block_zeroer, and get_kv_connector all see the same tuples,
+            # regardless of any custom ModelState override.
+            return bind_ascend_kv_caches(kv_caches_dict, forward_context, cfg)
 
-        vllm_model_runner.init_kv_cache = _init_with_aligned_buffer
+        vllm_model_runner.init_kv_cache = _init_and_bind
         try:
             yield
         finally:
@@ -527,17 +539,30 @@ class NPUModelRunner(GPUModelRunner):
         if not (hasattr(self, "kv_caches") and hasattr(self, "kv_caches_by_layer")):
             return
         context = self.compilation_config.static_forward_context
+        num_blocks = getattr(getattr(self, "kv_cache_config", None), "num_blocks", 0)
         by_id: dict[int, tuple[torch.Tensor, ...]] = {}
         for name, page in self.kv_caches_by_layer.items():
             bound = getattr(context.get(name), "kv_cache", None)
+            if not (isinstance(bound, tuple) and len(bound) > 1 and isinstance(page, torch.Tensor)):
+                continue
+            # Keep only device-resident, block-indexed KV views; never pull CPU
+            # host mirrors, topk scratch buffers, or None entries from offload
+            # tuples into self.kv_caches.
+            device_views = tuple(
+                t
+                for t in bound
+                if isinstance(t, torch.Tensor)
+                and t.device == page.device
+                and t.is_contiguous()
+                and t.ndim >= 1
+                and num_blocks > 0
+                and t.shape[0] % num_blocks == 0
+            )
             if (
-                isinstance(bound, tuple)
-                and len(bound) > 1
-                and all(isinstance(t, torch.Tensor) and t.is_contiguous() for t in bound)
-                and isinstance(page, torch.Tensor)
-                and bound[0].stride(0) * bound[0].element_size() < page.stride(0) * page.element_size()
+                len(device_views) > 1
+                and device_views[0].stride(0) * device_views[0].element_size() < page.stride(0) * page.element_size()
             ):
-                by_id[id(page)] = bound
+                by_id[id(page)] = device_views
         if by_id:
             self.kv_caches = [t for page in self.kv_caches for t in by_id.get(id(page), (page,))]
 
@@ -557,7 +582,7 @@ class NPUModelRunner(GPUModelRunner):
         window = registry.activate() if registry is not None else nullcontext()
         if getattr(self, "speculator", None) is not None:
             self.speculator.pcp_manager = self.pcp_manager
-        with window, self._transfer_buffer_allocator(kv_cache_config):
+        with window, self._ascend_kv_cache_init(kv_cache_config):
             super().initialize_kv_cache(
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,

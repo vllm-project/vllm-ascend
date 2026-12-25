@@ -60,7 +60,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
 from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
-from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin, _resolve_page_layout
 from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
@@ -1851,7 +1851,7 @@ class AscendQSABackend(KVCacheViewMixin, UpstreamQSABackend):  # type: ignore[va
     def bind_kv_cache(cls, layer, page, spec, config=None):
         if getattr(layer, "hisparse_cache", None) is not None:
             return
-        layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
+        layout = _resolve_page_layout(page, config)
         views = cls.get_kv_cache_view(spec, page, layout=layout, config=config, size=GBSA_PAGE_SIZE)
         if isinstance(spec, QSAMXSpec):
             QSAMXFPVScale.bind(layer, views)

@@ -13,10 +13,9 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as core_attn
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin, bind_ascend_kv_caches
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
-from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 def get_kv_cache_layer_configs(config):
@@ -96,7 +95,6 @@ def allocate_cache(
                 layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
                 context[name] = layer
     groups = list(_selected_groups(attn_groups, kernel_block_sizes))
-    backend_layers = {}
     # Supply the real backend hooks on the lightweight layer doubles.
     for group in groups:
         backend, spec = group.backend, group.kv_cache_spec
@@ -112,22 +110,15 @@ def allocate_cache(
                 layer.bind_kv_cache = MambaBase.bind_kv_cache.__get__(layer)
             elif isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):
                 layer.get_attn_backend = lambda backend=backend: backend
-                backend_layers[name] = layer
     if allocate is None and getattr(runtime, "kv_transfer_config", None) is not None:
         allocate = lambda size: transfer_utils.allocate_transfer_buffer(size, 2 * 1024 * 1024, device)
     with patch.object(core_attn, "get_shared_kv_cache_layers", return_value=shared_layers):
         caches = core_attn.init_kv_cache(
             context, config, device, kernel_block_sizes, runtime, attn_groups=groups, allocate=allocate
         )
-    runtime.compilation_config = SimpleNamespace(static_forward_context=backend_layers)
-    AscendModelState.initialize_kv_cache(SimpleNamespace(vllm_config=runtime), config, None)
-    bound = {name: layer.kv_cache for name, layer in context.items() if name in caches and hasattr(layer, "kv_cache")}
-    for name, target in shared_layers.items():
-        if target in bound:
-            bound[name] = bound[target]
-    views = copy(caches)
-    views.update(bound)
-    return views
+    # Match NPUModelRunner._ascend_kv_cache_init: split once into both layers
+    # and the returned dict so tests catch any runner/connector mismatch.
+    return bind_ascend_kv_caches(caches, context, config)
 
 
 def create_kv_cache_runtime_views(config, backing, groups, kernel_block_sizes, shared, layout=KVCacheLayout.LBNHC):
