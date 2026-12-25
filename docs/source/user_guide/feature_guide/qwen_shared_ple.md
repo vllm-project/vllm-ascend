@@ -98,6 +98,8 @@ Merge `shared_engram` into any existing `--additional-config`; keep the model's 
 
 #### A2 HIXL
 
+The owner and reader default to device RoCE even in the same pod. Install matching images or rebuild `libengram_hixl.so` on both sides. The default transport requires the `engram_hixl_create_roce` entry point. See [Shared host Engram over HIXL](shared_engram_rdma.md) for the build command and explicit resource options.
+
 ```sh
 python -m vllm_ascend.shared_engram \
   --backend a2 \
@@ -177,7 +179,8 @@ vllm serve /path/to/checkpoint \
 | `shared_engram.capacity` | HIXL selected-row capacity; must cover the largest layer batch per rank. |
 | `shared_engram.library_path` | HIXL native library path for A2/A5. |
 | `shared_engram.listen_port` | HIXL listener; mutually exclusive with `local_comm_res`. |
-| `shared_engram.local_comm_res` | A5 UB resource JSON. |
+| `shared_engram.local_comm_res` | Explicit device resource JSON for A2 RoCE or A5 UB. |
+| `shared_engram.timeout_seconds` | Timeout for each HIXL reader control socket operation, including close acknowledgement. Defaults to 120 seconds. |
 | `engram_config.cpu_offload` | Must be `true`; enables host PLE storage. |
 
 ## Tuning Suggestions

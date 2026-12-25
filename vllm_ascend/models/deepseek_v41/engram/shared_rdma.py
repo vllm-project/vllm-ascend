@@ -5,6 +5,7 @@ Control messages carry IDs; registered staging buffers carry packed rows.
 This protocol is for a trusted serving network, not an exposed storage API.
 """
 
+import atexit
 import ctypes
 import functools
 import hashlib
@@ -16,13 +17,16 @@ import socketserver
 import struct
 import threading
 import uuid
-from contextlib import suppress
+from abc import ABC, abstractmethod
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import cast
 
 import numpy as np
 import torch
 from safetensors import safe_open
+
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 from .partition import partition_units
 
@@ -39,7 +43,7 @@ _held_owners_lock = threading.Lock()
 
 
 class EngramCapacityError(ValueError):
-    """A local lookup exceeds capacity before any transport operation."""
+    """A lookup exceeds one owner's buffer capacity. The reader remains reusable."""
 
 
 def capacity_for_batch(configured, max_tokens, layer_head_counts, tp_size):
@@ -63,14 +67,17 @@ def _reader_operation(function):
     @functools.wraps(function)
     def run(self, *args, **kwargs):
         with self._operation_lock:
-            if self.failed or self.closed:
-                raise RuntimeError("remote Engram reader is failed or closed")
+            self._ensure_open()
             try:
                 return function(self, *args, **kwargs)
             except EngramCapacityError:
                 raise
             except BaseException:
-                _hold_reader(self)
+                try:
+                    atexit.unregister(self._close_at_exit)
+                    self._close(lookup_error=True)
+                except Exception:
+                    logging.getLogger(__name__).exception("Failed to close shared Engram reader after lookup")
                 raise
 
     return run
@@ -232,7 +239,76 @@ def _physical_device_id(device):
     return NPUPlatform.visible_device_id_to_physical_device_id(device)
 
 
-class RemoteReader:
+class _ReaderLifecycle(ABC):
+    """A single reader or a set of shards owns one receive buffer and one HIXL engine."""
+
+    def __init__(self):
+        self._operation_lock = threading.Lock()
+        self._last_use = None
+
+    @abstractmethod
+    def _leases(self): ...
+
+    def _ensure_open(self):
+        readers = self._leases()
+        if not readers or any(reader.closed or reader.failed for reader in readers):
+            raise RuntimeError("remote Engram reader is failed or closed")
+
+    def _register_shutdown(self):
+        # A worker can fail during weight loading before its model is published.
+        # Only the group can close a shared engine, and only in the attaching process.
+        atexit.register(self._close_at_exit, os.getpid())
+
+    def _close_at_exit(self, pid):
+        # A daemon thread can still own the lock during interpreter shutdown.
+        if os.getpid() == pid and self._operation_lock.acquire(blocking=False):
+            try:
+                self._close()
+            finally:
+                self._operation_lock.release()
+
+    def close(self):
+        with self._operation_lock:
+            atexit.unregister(self._close_at_exit)
+            self._close()
+
+    close_host_offload = close
+
+    def _close(self, *, lookup_error=False):
+        readers = self._leases()
+        if all(reader.closed for reader in readers):
+            return
+        if any(reader.failed for reader in readers):
+            if lookup_error:
+                # A failed READ may still write the shared registration.
+                for reader in readers:
+                    _hold_reader(reader)
+                return
+            raise RuntimeError("failed remote Engram reader requires external recovery")
+        try:
+            if self._last_use is not None:
+                self._last_use.synchronize()
+            engine = readers[0].engine
+            if engine is not None:
+                engine.close()
+        except BaseException:
+            for reader in readers:
+                _hold_reader(reader)
+            raise
+        error = None
+        for reader in readers:
+            try:
+                reader._retire_lease()
+            except BaseException as exc:
+                # A worker can receive SystemExit while waiting for a close ACK.
+                # Retire every other shard before propagating shutdown.
+                if error is None or not isinstance(exc, Exception):
+                    error = exc
+        if error is not None:
+            raise error
+
+
+class RemoteReader(_ReaderLifecycle):
     """One rank's reusable connection and finite HBM receive buffer."""
 
     def __init__(
@@ -250,10 +326,9 @@ class RemoteReader:
     ):
         if not 0 < capacity <= MAX_ROWS:
             raise ValueError("invalid remote Engram row capacity")
+        super().__init__()
         self.closed = False
         self.failed = False
-        self._operation_lock = threading.Lock()
-        self._last_use = None
         self.engine = None
         self.buffer = None
         self.generation = None
@@ -288,6 +363,8 @@ class RemoteReader:
             # The group owns every attached lease, including the shard whose Connect fails.
             if _shards is not None:
                 _shards.append(self)
+            elif self.shard != {"index": 0, "count": 1}:
+                raise ValueError("single-owner Engram endpoint points to a sharded owner")
             self.remote_address = ready["address"]
             self.peer = ready["engine"].encode()
             if transport is None:
@@ -303,13 +380,17 @@ class RemoteReader:
                     library_path,
                     listen_port=listen_port,
                     local_comm_res=local_comm_res,
+                    # HIXL registers every candidate transport before it connects to the owner.
+                    device_roce=not local_comm_res and get_current_hardware_profile().hixl_reader_requires_device_roce,
                 )
-                self.registration = self.engine.register(self.buffer)
+                self.engine.register(self.buffer)
             else:
-                self.engine, self.buffer, self.registration = transport.engine, transport.buffer, transport.registration
+                self.engine, self.buffer = transport.engine, transport.buffer
 
             assert self.engine is not None
             self.engine.check(self.engine.lib.engram_hixl_connect(self.engine.handle, self.peer))
+            if _shards is None:
+                self._register_shutdown()
         except BaseException:
             if self.generation is None:
                 self.wire.close()
@@ -320,6 +401,9 @@ class RemoteReader:
                 except Exception:
                     logging.getLogger(__name__).exception("Failed to close shared Engram reader after attach")
             raise
+
+    def _leases(self):
+        return (self,)
 
     @staticmethod
     def copy_hashes(indices, head_start, local_heads):
@@ -332,8 +416,6 @@ class RemoteReader:
         )
 
     def _lookup_ids(self, table, indices, cpu_ids):
-        if self.closed:
-            raise RuntimeError("lookup on closed remote Engram reader")
         layer = str(table._checkpoint_key.split(".")[1])
         spec = self.metadata["tables"][layer]
         if table.num_embeddings != spec["rows"]:
@@ -347,40 +429,67 @@ class RemoteReader:
         ids = np.where(owned, cpu_ids, -1).astype(np.int64, copy=False).reshape(-1)
         return layer, spec, ids
 
-    def _transfer_rows(self, request, ids, byte_count):
+    @contextmanager
+    def _read_rows(self, request, ids, byte_count, *, group=None):
         if len(ids) > self.capacity:
             raise EngramCapacityError("Engram batch exceeds configured remote capacity")
-        if self._last_use is not None:
-            self._last_use.synchronize()
-        _send(self.wire, dict(request, generation=self.generation))
-        self.wire.sendall(ids.astype("<i8", copy=False).tobytes())
+        # Shards overwrite one shared registration. The group owns its completion event.
+        owner = self if group is None else group
+        if owner._last_use is not None:
+            try:
+                owner._last_use.synchronize()
+            except BaseException:
+                _hold_reader(self)
+                raise
+            owner._last_use = None
+        self._transfer_rows(request, ids, byte_count)
+        # A local error can interrupt a batch after a kernel was queued but before
+        # recording the event. Fence that stream on rollback, never the whole NPU.
+        stream = torch.npu.current_stream()
+        owner._last_use = stream
+        yield self.buffer
+        done = torch.npu.Event()
+        done.record(stream)
+        owner._last_use = done
+
+    def _transfer_rows(self, request, ids, byte_count):
+        try:
+            _send(self.wire, dict(request, generation=self.generation))
+            self.wire.sendall(ids.astype("<i8", copy=False).tobytes())
+        except BaseException:
+            # A partial frame cannot be followed by a close request.
+            self.wire.close()
+            raise
         ready = _receive(self.wire)
         if ready != {"ready": len(ids), "generation": self.generation}:
             raise RuntimeError(f"remote Engram lookup failed: {ready}")
         if len(ids):
             assert self.engine is not None and self.buffer is not None
-            self.engine.check(
-                self.engine.lib.engram_hixl_read(
-                    self.engine.handle,
-                    self.peer,
-                    self.buffer.data_ptr(),
-                    self.remote_address,
-                    byte_count,
+            try:
+                self.engine.check(
+                    self.engine.lib.engram_hixl_read(
+                        self.engine.handle,
+                        self.peer,
+                        self.buffer.data_ptr(),
+                        self.remote_address,
+                        byte_count,
+                    )
                 )
-            )
+            except BaseException:
+                _hold_reader(self)
+                raise
 
     @_reader_operation
     def lookup(self, table, indices, out, *, cpu_ids=None):
         layer, spec, ids = self._lookup_ids(table, indices, cpu_ids)
-        self._transfer_rows(dict(op="lookup", layer=layer, count=len(ids)), ids, len(ids) * spec["row_bytes"])
-        if len(ids):
-            from vllm_ascend.ops.triton.engram_lookup import dequantize_packed_engram
+        request = dict(op="lookup", layer=layer, count=len(ids))
+        with self._read_rows(request, ids, len(ids) * spec["row_bytes"]) as buffer:
+            if len(ids):
+                from vllm_ascend.ops.triton.engram_lookup import dequantize_packed_engram
 
-            dequantize_packed_engram(
-                self.buffer, out, len(ids), spec["row_bytes"], spec["scale_dtype"], spec.get("code_dtype", "I8")
-            )
-        self._last_use = torch.npu.Event()
-        self._last_use.record(torch.npu.current_stream())
+                dequantize_packed_engram(
+                    buffer, out, len(ids), spec["row_bytes"], spec["scale_dtype"], spec.get("code_dtype", "I8")
+                )
 
     @_reader_operation
     def lookup_layers(self, tables, gathered, cpu_hashes):
@@ -393,55 +502,37 @@ class RemoteReader:
         ids = np.concatenate([entry[2] for entry in entries])
         byte_count = sum(len(rows) * spec["row_bytes"] for _, spec, rows in entries)
         request = dict(op="lookup_batch", lookups=[dict(layer=layer, count=len(rows)) for layer, _, rows in entries])
-        self._transfer_rows(request, ids, byte_count)
-        from vllm_ascend.ops.triton.engram_lookup import dequantize_packed_engram
+        with self._read_rows(request, ids, byte_count) as buffer:
+            from vllm_ascend.ops.triton.engram_lookup import dequantize_packed_engram
 
-        outputs = []
-        offset = 0
-        assert self.buffer is not None
-        for table, (_, spec, rows) in zip(tables, entries):
-            output = torch.empty(
-                (gathered.shape[0], table.part_n_hash_cols, table.dim),
-                dtype=torch.bfloat16,
-                device=gathered.device,
-            )
-            size = len(rows) * spec["row_bytes"]
-            if len(rows):
-                dequantize_packed_engram(
-                    self.buffer[offset : offset + size],
-                    output,
-                    len(rows),
-                    spec["row_bytes"],
-                    spec["scale_dtype"],
-                    spec.get("code_dtype", "I8"),
+            outputs = []
+            offset = 0
+            for table, (_, spec, rows) in zip(tables, entries):
+                output = torch.empty(
+                    (gathered.shape[0], table.part_n_hash_cols, table.dim),
+                    dtype=torch.bfloat16,
+                    device=gathered.device,
                 )
-            offset += size
-            outputs.append(output)
-        self._last_use = torch.npu.Event()
-        self._last_use.record(torch.npu.current_stream())
+                size = len(rows) * spec["row_bytes"]
+                if len(rows):
+                    dequantize_packed_engram(
+                        buffer[offset : offset + size],
+                        output,
+                        len(rows),
+                        spec["row_bytes"],
+                        spec["scale_dtype"],
+                        spec.get("code_dtype", "I8"),
+                    )
+                offset += size
+                outputs.append(output)
         return outputs
-
-    def close(self):
-        with self._operation_lock:
-            if self.closed:
-                return
-            if self.failed:
-                raise RuntimeError("failed remote Engram reader requires external recovery")
-            try:
-                # Only dequantization consumes this registered buffer.
-                if self._last_use is not None:
-                    self._last_use.synchronize()
-                if self.engine is not None:
-                    self.engine.close()
-            except BaseException:
-                _hold_reader(self)
-                raise
-            self._retire_lease()
 
     def _retire_lease(self):
         # No local consumer or HIXL registration remains, even if the owner never replies.
         self.buffer = None
         try:
+            if self.wire.fileno() < 0:
+                return
             _send(self.wire, dict(op="close", generation=self.generation))
             if _receive(self.wire) != {"closed": True}:
                 raise RuntimeError("owner did not retire remote Engram lease")
@@ -451,7 +542,7 @@ class RemoteReader:
             self.wire.close()
 
 
-class ShardedRemoteReader:
+class ShardedRemoteReader(_ReaderLifecycle):
     """Route selected rows to immutable HIXL owners and restore their order."""
 
     copy_hashes = staticmethod(RemoteReader.copy_hashes)
@@ -469,11 +560,9 @@ class ShardedRemoteReader:
     ):
         if len(endpoints) < 2:
             raise ValueError("sharded Engram requires at least two owners")
+        super().__init__()
         self.readers: list[RemoteReader] = []
-        self._closing = False
         self.capacity = capacity
-        self._last_use = None
-        self._operation_lock = threading.Lock()
         try:
             for index, endpoint in enumerate(endpoints):
                 reader = RemoteReader(
@@ -490,6 +579,7 @@ class ShardedRemoteReader:
                     raise ValueError("remote Engram owner shard layout mismatch")
                 if not reader.supports_batch:
                     raise ValueError("sharded Engram requires batch lookup support")
+            self._register_shutdown()
         except BaseException:
             try:
                 self.close()
@@ -497,16 +587,11 @@ class ShardedRemoteReader:
                 logging.getLogger(__name__).exception("Failed to close sharded Engram reader after attach")
             raise
 
-    def _ensure_open(self):
-        if self._closing or not self.readers or any(reader.closed or reader.failed for reader in self.readers):
-            raise RuntimeError("remote Engram reader is failed or closed")
+    def _leases(self):
+        return self.readers
 
+    @_reader_operation
     def _lookup(self, tables, indices, cpu_hashes, outputs):
-        with self._operation_lock:
-            self._ensure_open()
-            return self._lookup_locked(tables, indices, cpu_hashes, outputs)
-
-    def _lookup_locked(self, tables, indices, cpu_hashes, outputs):
         from vllm_ascend.ops.triton.engram_lookup import dequantize_packed_engram
 
         entries = [
@@ -524,45 +609,28 @@ class ShardedRemoteReader:
             count = sum(len(ids) for _, _, _, ids in selected)
             if not count:
                 continue
-            if count > reader.capacity:
-                raise ValueError("Engram batch exceeds configured remote capacity")
             request = dict(
                 op="lookup_batch", lookups=[dict(layer=layer, count=len(ids)) for layer, _, _, ids in selected]
             )
             packed_ids = np.concatenate([ids for _, _, _, ids in selected])
             byte_count = sum(len(ids) * spec["row_bytes"] for _, spec, _, ids in selected)
-            with reader._operation_lock:
-                if reader.failed or reader.closed:
-                    raise RuntimeError("remote Engram reader is failed or closed")
-                try:
-                    if self._last_use is not None:
-                        self._last_use.synchronize()
-                    reader._transfer_rows(request, packed_ids, byte_count)
-                    offset = 0
-                    for (_, spec, positions, ids), output in zip(selected, outputs, strict=True):
-                        size = len(ids) * spec["row_bytes"]
-                        if size:
-                            values = torch.empty((len(ids), output.shape[-1]), dtype=output.dtype, device=output.device)
-                            assert reader.buffer is not None
-                            dequantize_packed_engram(
-                                reader.buffer[offset : offset + size],
-                                values,
-                                len(ids),
-                                spec["row_bytes"],
-                                spec["scale_dtype"],
-                                spec.get("code_dtype", "I8"),
-                            )
-                            positions_npu = torch.as_tensor(positions, dtype=torch.int64, device=output.device)
-                            output.view(-1, output.shape[-1]).index_copy_(0, positions_npu, values)
-                        offset += size
-                    # All owners write the same receive buffer; only the wrapper
-                    # tracks completion of the latest overwrite.
-                    self._last_use = torch.npu.Event()
-                    self._last_use.record(torch.npu.current_stream())
-                except BaseException:
-                    for active_reader in self.readers:
-                        _hold_reader(active_reader)
-                    raise
+            with reader._operation_lock, reader._read_rows(request, packed_ids, byte_count, group=self) as buffer:
+                offset = 0
+                for (_, spec, positions, ids), output in zip(selected, outputs, strict=True):
+                    size = len(ids) * spec["row_bytes"]
+                    if size:
+                        values = torch.empty((len(ids), output.shape[-1]), dtype=output.dtype, device=output.device)
+                        dequantize_packed_engram(
+                            buffer[offset : offset + size],
+                            values,
+                            len(ids),
+                            spec["row_bytes"],
+                            spec["scale_dtype"],
+                            spec.get("code_dtype", "I8"),
+                        )
+                        positions_npu = torch.as_tensor(positions, dtype=torch.int64, device=output.device)
+                        output.view(-1, output.shape[-1]).index_copy_(0, positions_npu, values)
+                    offset += size
 
     def lookup(self, table, indices, out, *, cpu_ids=None):
         self._lookup([table], [indices], [cpu_ids], [out])
@@ -584,34 +652,6 @@ class ShardedRemoteReader:
             outputs,
         )
         return outputs
-
-    def close(self):
-        with self._operation_lock:
-            self._close()
-
-    def _close(self):
-        self._closing = True
-        if not self.readers or all(reader.closed for reader in self.readers):
-            return
-        if any(reader.failed for reader in self.readers):
-            raise RuntimeError("failed remote Engram reader requires external recovery")
-        try:
-            if self._last_use is not None:
-                self._last_use.synchronize()
-            if self.readers[0].engine is not None:
-                self.readers[0].engine.close()
-        except BaseException:
-            for reader in self.readers:
-                _hold_reader(reader)
-            raise
-        error = None
-        for reader in self.readers:
-            try:
-                reader._retire_lease()
-            except Exception as exc:
-                error = error or exc
-        if error is not None:
-            raise error
 
 
 def _lookup_plan(request, tables, capacity):
@@ -762,8 +802,8 @@ class SharedOwner(socketserver.ThreadingTCPServer):
             raise
 
     def engine_for_reader(self, address, physical_device):
-        # A2 Device RoCE cannot connect a NIC to itself. Reuse the same DRAM
-        # through another owner device only for the colocated same-device rank.
+        # Use another owner device for a colocated same-device rank to avoid
+        # relying on device RoCE loopback.
         if self.fabric == "ub":
             return self.engine, self.engine_endpoint
         if address != self.server_address[0] or physical_device != self.physical_device:

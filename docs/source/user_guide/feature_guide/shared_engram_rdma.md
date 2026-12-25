@@ -18,7 +18,7 @@ Owner ordinary DRAM table
 
 This is explicit selected-row transfer. The NPU does not dereference a remote DRAM pointer. The owner does not stage the entire table into HBM. TP/DP collectives, selected-row HBM storage and graph-input copies remain. Engram lookup runs before decode graph replay; the decoder graph mode does not need to be disabled. KVPool storage and Mooncake P/D KV transfer retain their existing connectors.
 
-On 910B, the standalone Engram owner (`--backend a2`) selects device RoCE by default, including when the reader runs in the same pod. The owner stages rows in pinned host memory, which the local HCCS path cannot read on 910B. Configure the device RoCE interfaces on both sides. You can keep `--listen-port` without supplying a resource file. If you provide `--local-comm-res`, the owner uses those resources instead.
+On 910B, the standalone owner (`--backend a2`) and reader use device RoCE by default for both DeepSeek Engram and Qwen PLE, including within the same pod. HCCS can reject the reader's HBM suballocation during registration and cannot read the owner's pinned host stage on this path. Configure device RoCE on both sides. You can keep `--listen-port` without a resource file. Explicit `--local-comm-res` (owner) or `local_comm_res` (reader) takes precedence on that endpoint.
 
 On 950DT/950PR configure HIXL device UB/URMA endpoints. HIXL selects the transport from the communication resources. 950DT/950PR small-table FP8 lookup has been exercised across two nodes. Full-model and multi-reader qualification remain separate.
 
@@ -74,7 +74,9 @@ For A5, use `--backend a5` for the owner; consumers detect the device automatica
 
 Owner `--listen-port` and `--local-comm-res` are mutually exclusive. Consumers may set `listen_port` or `local_comm_res` in `engram_config.standalone_pool`. These options are mutually exclusive and omitted by default.
 
-If you supply a custom `--library-path`, rebuild `libengram_hixl.so` from the same revision as the owner. The default A2 Engram owner requires the `engram_hixl_create_roce` entry point.
+Upgrade both the owner and consumer images with the matching `libengram_hixl.so`. The A2 default transport requires the `engram_hixl_create_roce` entry point. Updating only Python files leaves an older image without that symbol. If you supply `--library-path` or `library_path`, rebuild the custom library from the same revision.
+
+Set `engram_config.standalone_pool.timeout_seconds` to bound individual control socket operations, including the wait for a close acknowledgement. The default is 120 seconds. This setting does not bound HIXL transfers.
 
 `capacity` is a minimum number of selected rows in one lookup, not a token count. The consumer chooses the larger of 65536, configured capacity, and the maximum batch or graph size multiplied by the largest per-TP single-layer head count, then sends that capacity to the owner on attach. The supported limit is 262144 rows; configurations requiring more fail at startup. Two-layer batches may fall back to per-layer lookup. A single-layer lookup exceeding the negotiated capacity fails locally without retiring the reader and is not split automatically. The consumer allocates a bounded packed-row HBM buffer; the owner allocates a pinned stage of the same capacity per connected consumer. Other Engram result/exchange buffers remain additional allocations.
 
@@ -87,7 +89,13 @@ The owner runs as a separate process and needs an NPU for HIXL even though its p
 Readers compare checkpoint metadata and sampled boundary weights before attaching. Each owner has a generation; mismatched generations and invalid lookup shapes fail explicitly. Sampling is a compatibility check, not a full checkpoint checksum or a model-quality evaluation.
 Owner and readers must use matching protocol versions: attachment includes the physical device ID as well as row dtype and index metadata, so mixed old and new versions reject attachment.
 
-On normal shutdown, the reader synchronizes NPU use, disconnects/deregisters its local transport, and asks the owner to retire its leased stage. Set a positive `--shutdown-timeout` on every consumer so its worker processes have time to run this cleanup; the default immediate shutdown can force-kill workers and leave retained leases. An unexpected socket EOF does not prove outstanding RDMA has retired, so the owner retains that stage conservatively. Automatic reclamation after consumer crashes and transparent owner failover are not implemented. Owner shutdown drains normal leases; a retained failed lease can keep it draining.
+Set a positive `--shutdown-timeout` on every consumer. On normal shutdown, the reader waits for its NPU work, disconnects and deregisters the local transport, then asks each owner to retire its stage. Call `close()` explicitly when using a reader directly. The interpreter exit hook cannot run after a forced kill.
+
+A local lookup error, such as an invalid output shape after a successful READ, closes the reader after pending buffer users finish. Create a new reader to retry. Capacity errors are recoverable on the same reader with a smaller batch.
+
+If a READ, NPU synchronization or transport teardown fails, the buffer may still be in use. The reader retains it and refuses further lookups. An unexpected socket EOF also leaves the owner's stage reserved.
+
+If one rank fails, peers can remain blocked in a collective after the API returns an error. Check the workers and the owner's `POOL_CLIENTS` or `POOL_DRAINING` logs. A nonzero `retained` count prevents shutdown even when `sessions` and `pending` reach zero. Stop all consumers using that owner and confirm that their transfers have stopped before replacing it. Automatic reclamation after crashes and transparent owner failover are not implemented.
 
 Set `VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` high enough for readers to close; the shared backend defaults it to 120 seconds if unset.
 
