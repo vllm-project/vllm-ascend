@@ -97,6 +97,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec, allocate_glm54_cache, is_glm54_model
 from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -257,6 +258,7 @@ def build_attn_metadata(
     # extra attributes for ascend npus.
     parallel_config: ParallelConfig | None = None,
     seq_lens_np: np.ndarray | None = None,
+    seq_lens_cpu_is_exact: bool = False,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     num_computed_tokens_cpu: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
@@ -290,6 +292,7 @@ def build_attn_metadata(
     attn_groups = [groups_with_metadata_builders(groups) for groups in attn_groups]
 
     if seq_lens_np is None:
+        seq_lens_cpu_is_exact = False
         if seq_lens_cpu_upper_bound is not None:
             # FIA needs a CPU-side seq_lens upper bound for each request when
             # speculative decoding does not provide exact CPU sequence lengths.
@@ -416,6 +419,7 @@ def build_attn_metadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
+            seq_lens_cpu_is_exact=seq_lens_cpu_is_exact,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=active_seq_lens,
             num_reqs=num_reqs,
@@ -549,6 +553,15 @@ def build_attn_metadata(
                         common_attn_metadata=variant_common,
                         **attn_metadata_extra_kwargs,
                     )
+                if (
+                    is_sfa_builder
+                    and (for_cudagraph_capture or full_graph_mode)
+                    and variant_common.copy_sfa_draft_index is None
+                    and is_glm54_model(attn_metadata_builder.vllm_config)
+                ):
+                    from vllm_ascend.models.glm54.acl_graph import refresh_decode_buffers
+
+                    refresh_decode_buffers(attn_metadata_builder, metadata)
                 if is_dsa_builder:
                     # Preserve sharing even if a builder replaces one of the
                     # dictionaries while constructing its metadata.
@@ -623,7 +636,7 @@ def _get_attention_kv_cache_dims(
     layer_name: str,
     kv_cache_spec: AttentionSpec,
 ) -> tuple[int, int]:
-    if isinstance(kv_cache_spec, AscendMLAAttentionSpec):
+    if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, Glm54WindowCacheSpec)):
         attn_layers = get_layers_from_vllm_config(get_current_vllm_config(), AttentionLayerBase, [layer_name])
         attn_layer = attn_layers[layer_name]
         if not isinstance(attn_layer, MLAAttention):
@@ -926,6 +939,15 @@ def _allocate_kv_cache(
     """
     vllm_config = get_current_vllm_config()
     # init kv cache tensors
+    if (
+        is_glm54_model(vllm_config)
+        and getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is None
+    ):
+        return allocate_glm54_cache(
+            vllm_config,
+            kv_cache_config,
+            lambda size: _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device),
+        )
     kv_cache_raw_tensors: dict[str, Any] = {}
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
@@ -1761,7 +1783,17 @@ def _reshape_kv_cache_v2(
         raise ValueError("Reshape KV cache requires KVCacheConfig.")
 
     vllm_config = get_current_vllm_config()
+    from vllm_ascend.models.glm54_spec_decode import SharedDraftKV
+
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_kv_cache_layers)
+    glm_drafts = set()
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    if is_glm54_model(vllm_config) and getattr(spec_config, "method", None) in ("dflash", "dspark"):
+        glm_drafts = {
+            name
+            for name, spec in layer_kv_cache_spec.items()
+            if getattr(spec, "is_draft", False) or type(spec) in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec)
+        }
     kv_caches: dict[str, Any] = {}
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
@@ -1999,7 +2031,11 @@ def _reshape_kv_cache_v2(
             if not isinstance(kv_cache_spec, AttentionSpec):
                 raise TypeError(f"Unsupported KV cache spec: {type(kv_cache_spec).__name__}.")
 
-            if isinstance(raw_cache, tuple):
+            if isinstance(raw_cache, SharedDraftKV):
+                page_stride_bytes = raw_cache.stride
+                raw_cache = raw_cache.raw
+                total_bytes = raw_cache.numel()
+            elif isinstance(raw_cache, tuple):
                 raw_k_tensor, raw_v_tensor = raw_cache
                 total_bytes = raw_k_tensor.numel() + raw_v_tensor.numel()
                 page_stride_bytes = kv_cache_spec.page_size_bytes
@@ -2018,7 +2054,7 @@ def _reshape_kv_cache_v2(
             num_blocks = total_bytes // page_stride_bytes
             num_blocks_per_kv_block = kv_cache_spec.num_states // kernel_block_size
             kernel_num_blocks = num_blocks * num_blocks_per_kv_block
-            is_draft = getattr(kv_cache_spec, "is_draft", False)
+            is_draft = layer_name in glm_drafts or getattr(kv_cache_spec, "is_draft", False)
             kv_cache_shape = group.backend.get_kv_cache_shape(
                 kernel_num_blocks,
                 kernel_block_size,
@@ -2026,8 +2062,12 @@ def _reshape_kv_cache_v2(
                 kv_cache_spec.head_size,
                 (getattr(kv_cache_spec, "cache_dtype_str", None) or "auto") if is_draft else cache_dtype,
             )
-            packed_sfa_main_cache = enable_sfa(vllm_config) and kv_cache_spec_uses_packed_sfa_main_cache(kv_cache_spec)
-            if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
+            packed_sfa_main_cache = enable_sfa(vllm_config) and (
+                kv_cache_spec_uses_packed_sfa_main_cache(kv_cache_spec)
+                or isinstance(kv_cache_spec, Glm54WindowCacheSpec)
+                and kv_cache_spec.uses_packed_sfa_main_cache
+            )
+            if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec, Glm54WindowCacheSpec)):
                 num_blocks_, block_size_, num_kv_heads, _ = kv_cache_shape
                 k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
                 k_shape: tuple[int, ...] = (num_blocks_, block_size_, num_kv_heads, k_dim)
@@ -2046,6 +2086,7 @@ def _reshape_kv_cache_v2(
             if (
                 isinstance(kv_cache_spec, AscendMLAAttentionSpec)
                 and not enable_sfa(vllm_config)
+                and layer_name not in glm_drafts
                 and enable_fa_quant(vllm_config)
             ):
                 k_dtype, v_dtype = vllm_config.quant_config.get_kv_quant_dtype(
@@ -2068,7 +2109,7 @@ def _reshape_kv_cache_v2(
             else:
                 if k_dtype != v_dtype:
                     raise ValueError("Combined hybrid K/V cache requires matching K/V dtypes.")
-                if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec)):
+                if isinstance(kv_cache_spec, (AscendMLAAttentionSpec, MLAAttentionSpec, Glm54WindowCacheSpec)):
                     k_cache, v_cache = _reshape_combined_mla_kv_cache(
                         raw_cache, k_shape, v_shape, k_dtype, page_stride_bytes, num_blocks_per_kv_block
                     )

@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import _DRAFT_NOISE_SALT, _log1p_neg_stable, spec_step_seed, tl_rand32
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
@@ -22,6 +23,13 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
+
+try:
+    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import _concat_columns
+except ImportError:
+    # vLLM 0.35 predates the zero-copy path for adjacent column views.
+    def _concat_columns(parts: list[torch.Tensor]) -> torch.Tensor:
+        return torch.cat(parts, dim=-1)
 
 
 @triton.jit
@@ -126,3 +134,43 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     # The model's compute_candidates aligns DP rows and exchanges TopK
     # candidates directly, without going through sample_draft.
     _lmhead_tp_sample_draft_supported = True
+
+    # GLM-5.4 concatenates five 6144-wide BF16 features (60 KiB/token).
+    # Limit each temporary to 120 MiB even for a 16K replicated prefill.
+    _GLM_LOOP_CHUNK_TOKENS = 2048
+
+    def set_attn(self, model_state, kv_cache_config, *args, **kwargs):
+        super().set_attn(model_state, kv_cache_config, *args, **kwargs)
+        if self.vllm_config.model_config.hf_text_config.model_type != "glm_loop_text":
+            return
+        from vllm_ascend.models.glm54_spec_decode import check_dflash2_runtime, draft_group_layouts
+
+        check_dflash2_runtime(self, draft_group_layouts(self, kv_cache_config))
+
+    def _store_hidden_states(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_graph_tokens: int = 0,
+    ) -> None:
+        chunk = self._GLM_LOOP_CHUNK_TOKENS
+        if (
+            num_tokens <= chunk
+            or not aux_hidden_states
+            or self.vllm_config.model_config.hf_text_config.model_type != "glm_loop_text"
+            or self.dtype != torch.bfloat16
+            or any(h.dtype != self.dtype for h in aux_hidden_states)
+        ):
+            return super()._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states, num_graph_tokens)
+
+        # FULL replay projects its staged prefix inside the graph. Let the
+        # upstream path stage it once and project the first eager chunk.
+        staged = num_graph_tokens if self._aux_staging is not None else 0
+        first_end = min(num_tokens, staged + chunk)
+        super()._store_hidden_states(first_end, last_hidden_states, aux_hidden_states, num_graph_tokens)
+        for start in range(first_end, num_tokens, chunk):
+            end = min(start + chunk, num_tokens)
+            self.hidden_states[start:end].copy_(
+                self.model.combine_hidden_states(_concat_columns([h[start:end] for h in aux_hidden_states]))
+            )

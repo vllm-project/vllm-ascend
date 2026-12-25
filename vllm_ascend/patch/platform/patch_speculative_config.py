@@ -214,6 +214,11 @@ def _normalize_glm_mla_dspark(self):
     if draft is None or not isinstance(config, SpeculatorsConfig):
         return
     source, _ = SpeculatorsConfig.get_config_dict(draft.model, revision=getattr(draft, "revision", None))
+    # The pinned Speculators converter drops top-level feature selection.
+    target = getattr(self, "target_model_config", None)
+    if getattr(getattr(target, "hf_text_config", None), "model_type", None) == "glm_loop_text":
+        if source.get("aux_hidden_state") is not None:
+            config.aux_hidden_state = source["aux_hidden_state"]
     if "Glm5DSparkForCausalLM" not in (source.get("architectures") or ()):
         return
     mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")

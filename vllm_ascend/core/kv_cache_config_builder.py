@@ -89,6 +89,13 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
+from vllm_ascend.models.glm54.cache_config import (
+    glm54_cache_config,
+    glm54_cache_groups,
+    glm54_pool_bytes,
+    is_glm54_cache_groups,
+    is_glm54_model,
+)
 from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
 from vllm_ascend.models.kimi_k3.cache_config import (
     _get_kimi_k3_dspark_mixed_kv_cache_groups,
@@ -238,7 +245,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     ) -> list[KVCacheGroup]:
         """Group layers, preferring the Ascend layout when one applies.
 
-        Precedence: Kimi-K3.1, GLM-Next, Qwen4-Exp MTP, then DSV4.1 /
+        Precedence: Core HiSparse, GLM-5.4, Kimi-K3.1, GLM-Next, Qwen4-Exp MTP, then DSV4.1 /
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
@@ -248,7 +255,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         else:
             groups = self._get_native_groups(vllm_config, kv_cache_spec)
             speculative = getattr(vllm_config, "speculative_config", None)
-            if speculative is not None and speculative.method == "dspark":
+            if speculative is not None and (
+                speculative.method == "dspark"
+                or (
+                    speculative.method == "dflash" and is_glm54_model(vllm_config) and _is_hisparse_enabled(vllm_config)
+                )
+            ):
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
@@ -257,6 +269,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     def _get_native_groups(self, vllm_config, configs):
         if _is_hisparse_enabled(vllm_config):
+            if is_glm54_model(vllm_config):
+                from vllm_ascend.models.glm54_spec_decode import check_c8_draft_cache
+
+                check_c8_draft_cache(
+                    vllm_config,
+                    {name: layer.spec for name, layer in configs.items()},
+                    [name for name, layer in configs.items() if layer.is_draft],
+                )
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
                 hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
@@ -276,7 +296,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             )
             return [legacy_group_view(group) for group in native]
 
-        if is_step5_kv_cache_spec(specs):
+        if is_glm54_model(vllm_config):
+            groups = glm54_cache_groups(vllm_config, specs, layer_configs=configs)
+        elif is_step5_kv_cache_spec(specs):
             groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)
         elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
             groups = paired_sfa_cache_groups(vllm_config, specs, layer_configs=configs)
@@ -292,9 +314,16 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     groups = get_qwen4_exp_kv_cache_groups(vllm_config, specs, default_groups)
         if groups is None:
             return super().get_kv_cache_groups(vllm_config, configs)
+
+        def layer_config(name, layout, group):
+            layer = configs[name]
+            if is_glm54_model(vllm_config) and group.is_eagle_group:
+                return replace(layer, spec=layout, is_draft=True)
+            return replace(layer, spec=layout)
+
         return [
             KVCacheGroup.from_layers(
-                {name: replace(configs[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},
+                {name: layer_config(name, layout, group) for name, layout in get_group_layer_layouts(group).items()},
                 host_resident=group.host_resident,
                 enable_kv_transfer=group.enable_kv_transfer,
                 role=group.role,
@@ -329,6 +358,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config = None
             if is_deepseek_v41_cache(kv_cache_groups):
                 config = place_deepseek_v41_cache(vllm_config, kv_cache_groups, num_blocks)
+            elif is_glm54_cache_groups(legacy_groups, vllm_config):
+                config = glm54_cache_config(vllm_config, legacy_groups, num_blocks)
             elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
                 config = paired_sfa_cache_config(vllm_config, legacy_groups, num_blocks)
             elif _get_glm5_next_cache_layout(legacy_groups) is not None:
@@ -390,6 +421,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return _upstream_pool_bytes_per_block(vllm_config, kv_cache_groups[:1])
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
+        if is_glm54_cache_groups(kv_cache_groups, vllm_config):
+            return glm54_pool_bytes(kv_cache_groups)
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
         if is_step5_groups(kv_cache_groups):
@@ -453,7 +486,7 @@ def _annotate_dspark_groups(groups, layer_configs):
     return [
         _DSparkKVCacheGroup(
             **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
-            draft_prefix_only=all(layer_configs[name].is_draft for name in group.layer_names),
+            draft_prefix_only=all(name in layer_configs and layer_configs[name].is_draft for name in group.layer_names),
             resident_context=i in resident_groups,
         )
         for i, group in enumerate(groups)
@@ -597,6 +630,8 @@ def get_ascend_kv_cache_config_from_groups(
         kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, num_blocks
         )
+    elif is_glm54_cache_groups(kv_cache_groups, vllm_config):
+        kv_cache_config = glm54_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
         kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif is_step5_groups(kv_cache_groups):

@@ -17,6 +17,7 @@ from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.models.utils import WeightsMapper
 
 from tests.ut.base import TestBase
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs.modelslim_config import (
     MODELSLIM_CONFIG_FILENAME,
@@ -1216,6 +1217,40 @@ class TestQuantPrefixMapper(TestBase):
 
         self.assertEqual(prefix, quant_prefix)
 
+    def test_glm54_multimodal_quant_prefix_matches_modelslim_checkpoint(self):
+        quant_description = {
+            "model.language_model.layers.0.self_attn.q_a_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.0.self_attn.kv_b_proj.weight": "FLOAT",
+            "model.language_model.layers.0.mlp.gate_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.0.mlp.up_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.3.mlp.experts.0.gate_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.3.mlp.experts.0.up_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.3.mlp.experts.0.down_proj.weight": "W8A8_DYNAMIC",
+            "lm_head.weight": "FLOAT",
+        }
+        for model_type in ("glm_loop", "glm_loop_text"):
+            config = AscendModelSlimConfig(quant_description)
+            config._update_packed_modules_mapping(model_type)
+
+            for runtime_prefix, expected in (
+                ("language_model.model.layers.0.self_attn.fused_qkv_a_proj", "W8A8_DYNAMIC"),
+                ("language_model.model.layers.0.self_attn.kv_b_proj", None),
+                ("language_model.model.layers.0.mlp.gate_up_proj", "W8A8_DYNAMIC"),
+                ("language_model.model.layers.3.mlp.experts", "W8A8_DYNAMIC"),
+                ("language_model.lm_head", None),
+                ("model.layers.0.mlp.gate_up_proj", "W8A8_DYNAMIC"),
+            ):
+                self.assertEqual(
+                    get_quant_type_for_layer(
+                        quant_description,
+                        runtime_prefix,
+                        config.packed_modules_mapping,
+                        prefix_mapper=lambda name, mt=model_type, cfg=config: cfg.quant_prefix_mapper(mt, name),
+                    ),
+                    expected,
+                )
+
     def test_non_gemma4_moe_experts_prefix_is_not_rewritten(self):
         config = AscendModelSlimConfig()
 
@@ -1225,26 +1260,32 @@ class TestQuantPrefixMapper(TestBase):
 
 
 class TestGetKvQuantDtype(TestBase):
-    def test_enable_fa_quant(self):
+    @patch("vllm_ascend.quantization.configs.modelslim_config.get_current_hardware_profile")
+    def test_enable_fa_quant(self, mock_get_profile):
         config = AscendModelSlimConfig(
             {
                 "fa_quant_type": "C8",
                 "layers.1.fa_k.scale": "C8",
             }
         )
-        mock_model_config = MagicMock()
-        mock_model_config.dtype = torch.float16
-        # test mla
-        mock_model_config.use_mla = True
-        k_dtype, v_dtype = config.get_kv_quant_dtype("layers.1.attn", torch.float16, mock_model_config)
-        self.assertEqual(k_dtype, torch.int8)
-        self.assertEqual(v_dtype, torch.float16)
+        model_config = MagicMock(dtype=torch.float16)
+        supports = mock_get_profile.return_value.supports
 
-        # test gqa
-        mock_model_config.use_mla = False
-        k_dtype, v_dtype = config.get_kv_quant_dtype("layers.1.attn", torch.float16, mock_model_config)
-        self.assertEqual(k_dtype, torch.int8)
-        self.assertEqual(v_dtype, torch.int8)
+        for fp8_supported, expected_dtype in [(False, torch.int8), (True, torch.float8_e4m3fn)]:
+            with self.subTest(fp8_supported=fp8_supported):
+                supports.return_value = fp8_supported
+                model_config.use_mla = True
+                self.assertEqual(
+                    config.get_kv_quant_dtype("layers.1.attn", torch.float16, model_config),
+                    (expected_dtype, torch.float16),
+                )
+
+                model_config.use_mla = False
+                self.assertEqual(
+                    config.get_kv_quant_dtype("layers.1.attn", torch.float16, model_config),
+                    (expected_dtype, expected_dtype),
+                )
+                supports.assert_called_with(HardwareCapability.FP8_ATTENTION)
 
     def test_enable_fa_quant_false(self):
         config = AscendModelSlimConfig({})

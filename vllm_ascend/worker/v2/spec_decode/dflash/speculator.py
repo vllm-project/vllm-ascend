@@ -129,7 +129,23 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         target_model: torch.nn.Module,
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
-        model = super().load_draft_model(target_model, target_attn_layer_names)
+        with ExitStack() as stack:
+            if self.vllm_config.parallel_config.pipeline_parallel_size == 4:
+                from vllm_ascend.models.glm54.cache_config import is_glm54_model
+
+                if is_glm54_model(self.vllm_config):
+                    from unittest.mock import patch
+
+                    from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
+
+                    from vllm_ascend.patch.worker.patch_dspark import _pp_safe_maybe_share_target_embed
+
+                    # The target embedding belongs to rank zero. post_process
+                    # materializes this TP lane's shard on the final rank.
+                    stack.enter_context(
+                        patch.object(dflash_utils, "maybe_share_target_embed", _pp_safe_maybe_share_target_embed)
+                    )
+            model = super().load_draft_model(target_model, target_attn_layer_names)
         # QuaRot targets require draft weights to be aligned after sharing
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
@@ -242,7 +258,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
-        super().init_cudagraph_manager(cudagraph_mode)
+        from vllm_ascend.models.glm54.acl_graph import init_replicated_draft_graph
+
+        if not init_replicated_draft_graph(self, cudagraph_mode):
+            super().init_cudagraph_manager(cudagraph_mode)
         # The Ascend graph manager is patched onto the upstream module and
         # created by super().init_cudagraph_manager without a speculator ref.
         # It needs this speculator to update full-graph params, so set it here.

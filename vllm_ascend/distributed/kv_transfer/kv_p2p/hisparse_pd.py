@@ -759,8 +759,12 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
     @staticmethod
     def _bind_indexer_caches(caches, device_groups, context) -> None:
+        from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+
         for group in device_groups:
-            if group.role != "hisparse_indexer":
+            if group.role != "hisparse_indexer" and not all(
+                isinstance(spec, Glm54WindowCacheSpec) for spec in get_group_layer_layouts(group).values()
+            ):
                 continue
             for name in group.layer_names:
                 stride = getattr(context[name], "hisparse_block_stride", 1)
@@ -1039,15 +1043,33 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig, *, qsa
     if kv_cache_config.hisparse_host_num_blocks is None:
         raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
     transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-    if (
-        len(transferable) < 2
-        or not transferable[0].host_resident
-        or transferable[1].role != "hisparse_indexer"
-        or (not qsa and len(transferable) != 2)
-    ):
+    if len(transferable) < 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
         raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
     if qsa:
         _validate_qsa_state_transfer(kv_cache_config)
+    elif len(transferable) > 2:
+        from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+
+        # Only GLM Loop adds a second target bank after Source and Indexer.
+        # Keep the standard device-to-device writer for it and draft pages.
+        extras = transferable[2:]
+        if not any(
+            isinstance(spec, Glm54WindowCacheSpec)
+            for group in extras
+            for spec in get_group_layer_layouts(group).values()
+        ):
+            raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
+        for group in extras:
+            specs = get_group_layer_layouts(group).values()
+            if group.host_resident or not specs:
+                raise ValueError("GLM-5.4 window and draft pages must be device resident")
+            if getattr(group, "draft_prefix_only", False):
+                if any(
+                    spec.dtype != torch.bfloat16 or getattr(spec, "uses_packed_sfa_main_cache", False) for spec in specs
+                ):
+                    raise ValueError("GLM-5.4 PD requires BF16 draft pages")
+            elif not all(isinstance(spec, Glm54WindowCacheSpec) and spec.uses_packed_sfa_main_cache for spec in specs):
+                raise ValueError("GLM-5.4 PD requires packed window pages")
 
 
 def _validate_qsa_state_transfer(kv_cache_config: KVCacheConfig) -> None:

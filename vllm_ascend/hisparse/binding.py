@@ -114,10 +114,48 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
+    _bind_glm54_window_views(kv_cache_config, prepared_caches, forward_context)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
         tensor.size = tensor.logical_size
+
+
+def _bind_glm54_window_views(kv_cache_config, kv_caches, forward_context) -> None:
+    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+    from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+
+    for group in kv_cache_config.kv_cache_groups:
+        layouts = group.kv_cache_specs
+        for name, spec in layouts.items():
+            if not isinstance(spec, Glm54WindowCacheSpec):
+                continue
+            cache = kv_caches[name]
+            page_bytes = spec.block_size * C8_ROW_BYTES
+            if (
+                not spec.uses_packed_sfa_main_cache
+                or cache.dtype not in (torch.int8, torch.float8_e4m3fn)
+                or cache.ndim != 4
+                or cache.shape[1:] != (1, spec.block_size, C8_ROW_BYTES)
+                or cache.stride()[2:] != (C8_ROW_BYTES, 1)
+                or cache.stride(0) < page_bytes
+                or cache.stride(0) % page_bytes
+            ):
+                raise ValueError(
+                    "HiSparse Loop Window requires packed C8 pages with a whole-page stride: "
+                    f"shape={tuple(cache.shape)}, stride={cache.stride()}, dtype={cache.dtype}, spec={spec}"
+                )
+            stride = cache.stride(0) // page_bytes
+            pages = (cache.shape[0] - 1) * stride + 1
+            kv_caches[name] = (
+                torch.as_strided(
+                    cache,
+                    (pages, spec.block_size, 1, C8_ROW_BYTES),
+                    (page_bytes, C8_ROW_BYTES, C8_ROW_BYTES, 1),
+                ),
+            )
+            layer = forward_context[name]
+            layer.hisparse_block_stride = stride
 
 
 def align_hisparse_indexer_specs(

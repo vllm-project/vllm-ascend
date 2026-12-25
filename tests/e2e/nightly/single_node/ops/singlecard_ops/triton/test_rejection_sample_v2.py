@@ -727,3 +727,61 @@ def test_entropy_verify_reduces_all_vocab_blocks(has_draft_logits):
     assert (sampled[counts == 2, 0] == 0).all()
     # Ensure these draws would expose a reduction that uses only the first block.
     assert np.any(expected != reference(_entropy_thresholds(p[:, :1], 1.0, 1.0)))
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
+def test_glm54_dflash2_selector_to_block_verification(monkeypatch):
+    """Exercise the actual top-16 proposal cache across two seven-token walks."""
+    from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+
+    from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import _selector_walk_kernel_ascend
+
+    monkeypatch.setattr(speculator, "_selector_walk_kernel", _selector_walk_kernel_ascend)
+    device = torch.device("npu")
+    batch, steps, topk = 2, 7, 16
+    sampler = speculator.CandidateSampler(batch, steps, topk, device)
+    cache = DraftLogitsCache(batch, steps, VOCAB_SIZE, dtype=torch.float32, fill=-torch.inf, device=device)
+    scores = torch.arange(topk, dtype=torch.float32, device=device) / topk
+    edges = scores.expand(batch, steps, topk, topk).contiguous()
+    tokens = torch.empty((batch, steps), device=device, dtype=torch.int64)
+    positions = torch.arange(1, steps + 1, device=device).repeat(batch)
+    for offset in (32, 96):
+        ids = torch.arange(offset, offset + topk, device=device)
+        logits = torch.full((VOCAB_SIZE,), -torch.inf, device=device)
+        logits[ids] = scores
+        inputs = _build_rejection_sample_inputs(logits, logits, steps, 1.0, batch)
+        sampler.sample(
+            ids.expand(batch, steps, topk),
+            edges,
+            batch,
+            positions,
+            inputs["idx_mapping"].repeat_interleave(steps),
+            inputs["temperature"],
+            inputs["seed"],
+            tokens,
+            cache,
+            False,
+        )
+        # Every old candidate must be cleared when a request row is reused.
+        torch.testing.assert_close(cache.values.cpu(), logits.cpu().expand(batch, steps, -1))
+        inputs["draft_logits_cache"] = cache
+        inputs["draft_sampled"].view(batch, -1)[:, 1:] = tokens
+        sampled, counts = rejection_sample(
+            **inputs, num_speculative_steps=steps, use_block_verification=True, use_entropy_verify=False
+        )
+        assert counts.cpu().tolist() == [steps + 1] * batch
+        assert torch.equal(sampled[:, :steps].cpu(), tokens.cpu())
+
+    # A target with disjoint support must recover on the very first step.
+    inputs["target_logits"].fill_(-torch.inf)
+    inputs["target_logits"][:, 1] = 0
+    sampled, counts = rejection_sample(
+        **inputs, num_speculative_steps=steps, use_block_verification=True, use_entropy_verify=False
+    )
+    assert counts.cpu().tolist() == [1] * batch
+    assert sampled[:, 0].cpu().tolist() == [1] * batch

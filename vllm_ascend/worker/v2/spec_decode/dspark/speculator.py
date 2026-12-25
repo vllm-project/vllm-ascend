@@ -148,7 +148,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
             cudagraph_mode = CUDAGraphMode.NONE
-        super().init_cudagraph_manager(cudagraph_mode)
+        from vllm_ascend.models.glm54.acl_graph import init_replicated_draft_graph
+
+        if not init_replicated_draft_graph(self, cudagraph_mode):
+            super().init_cudagraph_manager(cudagraph_mode)
         # The Ascend graph manager is patched onto the upstream module and
         # created by super().init_cudagraph_manager without a speculator ref.
         # It needs this speculator to update full-graph params, so set it here.
@@ -241,6 +244,11 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                     kernel_block_sizes=kernel_block_sizes,
                 )
             self._context_slot_mappings = self._context_slot_mappings.to(torch.int32)  # type: ignore[has-type]
+            text = getattr(self.vllm_config.model_config, "hf_text_config", None)
+            if getattr(text, "model_type", None) == "glm_loop_text":
+                from vllm_ascend.models.glm54_spec_decode import check_draft_bindings, draft_group_layouts
+
+                check_draft_bindings(self, draft_group_layouts(self, kv_cache_config))
             # npu needs attn_backends to update full graph params in run_fullgraph.
             attn_backends: dict[str, type[AttentionBackend]] = {}
             active_layer_names = self.draft_attn_layer_names

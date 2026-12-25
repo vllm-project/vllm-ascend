@@ -270,8 +270,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         self.ascend_hisparse_cache_handle = None
+        self.on_hisparse_decode_selected = None
         eligible = (
-            self.enable_sparse_sfa_c8
+            # A later loop pass rereads the same Hot rows. Complete refills
+            # before publishing their physical indices to the window owner.
+            getattr(getattr(self.vllm_config.model_config, "hf_text_config", None), "model_type", None)
+            != "glm_loop_text"
+            and self.enable_sparse_sfa_c8
             and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
             and self.topk <= 2048
             and self.num_heads <= 64
@@ -558,6 +563,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         indices_are_mapped=False,
         lengths=None,
         overlap_inputs=None,
+        return_lse=False,
     ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
@@ -618,9 +624,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=64,
-            return_softmax_lse=False,
+            return_softmax_lse=return_lse,
         )
-        if isinstance(result, tuple):
+        if isinstance(result, tuple) and not return_lse:
             result = result[0]
         # Native C8 clears empty query/head ranges, including graph padding.
         # Avoid rescanning indices and allocating a second masked output.
@@ -777,6 +783,23 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         return output
 
+    def _stage_prefill_rows(self, metadata):
+        cache = self.hisparse_cache
+        host = cache.runtime.host_cache
+        host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
+        staged, staged_table, req_ids = self.index_group.stage_prefill_rows(self.index_group_index, host, metadata)
+        return staged, staged_table, req_ids
+
+    @staticmethod
+    def _map_prefill_rows(selected, metadata, staged_table, req_ids):
+        nonnegative = selected.clamp_min(0)
+        block_ids = nonnegative.to(torch.int64) // metadata.block_size
+        request_tables = staged_table[req_ids.to(torch.int64)]
+        physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
+        physical = physical + nonnegative % metadata.block_size
+        physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
+        return physical
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -847,6 +870,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 )
                 if overlap is not None:
                     overlap_inputs = overlap.all_hit_inputs(num_decode)
+            if getattr(self, "on_hisparse_decode_selected", None) is not None:
+                self.on_hisparse_decode_selected(physical, cache.runtime.cache_ops.attention_capacity > 0)
             output = self._attention_physical(
                 decode_query,
                 decode_rope,
@@ -864,11 +889,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             prefill_args = (query, query_rope, selected, metadata, actual_seq_lengths_query, actual_seq_lengths_key)
             prefill_output = self._try_c8_resident_prefill(*prefill_args)
             if prefill_output is None:
-                host = cache.runtime.host_cache
-                host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
-                staged, staged_table, req_ids = self.index_group.stage_prefill_rows(
-                    self.index_group_index, host, metadata
-                )
+                staged, staged_table, req_ids = self._stage_prefill_rows(metadata)
                 if (
                     (self.enable_sparse_sfa_c8 or self.qk_rope_head_dim)
                     and staged.shape[1] % PA_BLOCK_ALIGNMENT == 0
@@ -881,12 +902,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                         staged_kv = (latent.contiguous(), rope.contiguous())
                     prefill_output = self._run_paged_prefill(*prefill_args, staged_kv, staged_table)
                 else:
-                    nonnegative = selected.clamp_min(0)
-                    block_ids = nonnegative.to(torch.int64) // metadata.block_size
-                    request_tables = staged_table[req_ids.to(torch.int64)]
-                    physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
-                    physical = physical + nonnegative % metadata.block_size
-                    physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
+                    physical = self._map_prefill_rows(selected, metadata, staged_table, req_ids)
                     prefill_output = self._attention_physical(query, query_rope, staged, physical)
             outputs.append(prefill_output)
         if not outputs:

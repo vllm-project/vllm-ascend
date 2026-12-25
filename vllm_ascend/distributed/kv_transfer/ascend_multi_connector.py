@@ -130,6 +130,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
+        from vllm_ascend.models.glm54.pd import mooncake_child
+
+        self._glm54_pd_reader_index = mooncake_child(vllm_config)
         children = transfer.kv_connector_extra_config.get("connectors", ())
         names = {child.get("kv_connector") for child in children}
         colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
@@ -478,6 +481,11 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if getattr(self, "_requires_full_dspark_prompt", False):
             return 0, False
         provider_index = getattr(self, "_dspark_prefix_provider_index", None)
+        pd_index = getattr(self, "_glm54_pd_reader_index", None)
+        if pd_index is not None and (request.kv_transfer_params or {}).get("do_remote_prefill"):
+            # The remote producer needs an acknowledgement even on a local hit.
+            self._requests_to_connector.pop(request.request_id, None)
+            provider_index = pd_index
         if provider_index is not None:
             tokens, load_async = self._connectors[provider_index].get_num_new_matched_tokens(
                 request, num_computed_tokens

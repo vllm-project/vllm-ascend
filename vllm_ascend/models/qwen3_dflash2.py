@@ -425,7 +425,14 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         dflash_config = getattr(draft_hf_config, "dflash_config", None) or {}
         if dflash_config.get("attention_mode") == "mla":
             self.model_cls = DFlash2Qwen3MLAModel
+        copies = 1
+        target = getattr(speculative_config, "target_model_config", None) or vllm_config.model_config
+        if getattr(getattr(target, "hf_text_config", None), "model_type", None) == "glm_loop_text":
+            from vllm_ascend.models.glm54_spec_decode import shard_dflash2_config
+
+            vllm_config, copies = shard_dflash2_config(vllm_config, get_tensor_model_parallel_world_size())
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._glm_kv_copies = copies
 
         draft_config = self.config.dflash_config
         self.output_multiplier = float(draft_config.get("output_multiplier", 1.0))
@@ -434,6 +441,13 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         self.lmhead_tp_candidate_capacity = (
             vllm_config.scheduler_config.max_num_seqs * vllm_config.speculative_config.num_speculative_tokens
         )
+
+    def load_weights(self, weights):
+        if self._glm_kv_copies > 1:
+            from vllm_ascend.models.glm54_spec_decode import expand_dflash2_weights
+
+            weights = expand_dflash2_weights(weights, self._glm_kv_copies, self.config)
+        return super().load_weights(weights)
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         names = []
@@ -445,7 +459,11 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
 
     def post_process(self, vllm_config: VllmConfig) -> None:
         if get_rotation_path(vllm_config) is None:
-            return
+            parallel = getattr(vllm_config, "parallel_config", None)
+            if getattr(parallel, "pipeline_parallel_size", 1) != 4:
+                return
+            if getattr(vllm_config.model_config.hf_text_config, "model_type", None) != "glm_loop_text":
+                return
         if not hasattr(self.model, "fc"):
             raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
         align_draft_weights(self, self.model.fc, vllm_config)

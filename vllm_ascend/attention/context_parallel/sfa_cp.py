@@ -91,6 +91,11 @@ class AscendSFADCPMetadata(AscendSFAMetadata):
 M = TypeVar("M", bound=AscendSFAMetadata)
 
 
+def sfa_softmax_lse(softmax_max: torch.Tensor, softmax_sum: torch.Tensor) -> torch.Tensor:
+    lse = softmax_max.float() + softmax_sum.float().log()
+    return lse.masked_fill(softmax_sum <= 0, -torch.inf).transpose(0, 1).flatten(1).unsqueeze(-1)
+
+
 def _get_sfa_indexer_output_width(
     vllm_config: VllmConfig | None, topk_indices_buffer: torch.Tensor | None = None
 ) -> int:
@@ -595,14 +600,20 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         *,
         defer_wait: bool = False,
     ) -> tuple | Callable[[], tuple]:
-        if attn_metadata.pcp_partitioned and self._has_prefill(attn_metadata):
-            assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        # Replicated window writes share this implementation but already carry
+        # their own PCP slots. Only the sharded main cache needs DCP addresses.
+        if (
+            attn_metadata.pcp_partitioned
+            and isinstance(attn_metadata, AscendSFADCPMetadata)
+            and self._has_prefill(attn_metadata)
+        ):
             assert attn_metadata.dcp_context is not None
             slots = attn_metadata.dcp_context.slot_mapping
         return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
 
     def _get_sfa_kv_slot_mapping(self, attn_metadata: M) -> torch.Tensor:
-        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        if not isinstance(attn_metadata, AscendSFADCPMetadata):
+            return super()._get_sfa_kv_slot_mapping(attn_metadata)
         assert attn_metadata.dcp_context is not None
         slots = attn_metadata.dcp_context.slot_mapping
         if attn_metadata.pcp_partitioned and self._has_prefill(attn_metadata):
@@ -805,7 +816,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         sfa_output: torch.Tensor,
         softmax_lse: torch.Tensor,
         softmax_sum: torch.Tensor | None = None,
+        *,
+        return_lse: bool = False,
     ) -> torch.Tensor:
+        options = {"return_lse": True} if return_lse else {}
         # The replicated MTP draft disables logical PCP, but still shares the
         # target's physical PCP ranks and DCP-sharded KV cache.
         if get_pcp_group().world_size > 1:
@@ -820,6 +834,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 tp_group.unique_name,
                 pcp_group.unique_name,
                 softmax_sum=softmax_sum,
+                **options,
             )
 
         assert self.dcp_group is not None, "DCP output All2All requires dcp_group when dcp_size > 1."
@@ -830,6 +845,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             1,
             self.dcp_group.unique_name,
             softmax_sum=softmax_sum,
+            **options,
         )
 
     def _start_dcp_query_gather(
@@ -949,6 +965,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         actual_seq_lengths_query,
         actual_seq_lengths_key,
         block_table=None,
+        *,
+        return_lse=False,
     ):
         assert attn_metadata.dcp_context is not None, "DCP SFA requires attn_metadata.dcp_context."
         assert self.dcp_group is not None, "DCP SFA requires dcp_group when dcp_size > 1."
@@ -958,6 +976,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             if q_pe is None and self.enable_sparse_sfa_turboquant:
                 q_pe = ql_nope[..., :0]
         if self.enable_sparse_sfa_turboquant:
+            if return_lse:
+                raise ValueError("Returning merged SFA LSE is unavailable with TurboQuant KV")
             return self._execute_tq_dcp_sfa(
                 ql_nope,
                 q_pe,
@@ -993,8 +1013,14 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 actual_seq_lengths_key,
                 block_table=block_table,
                 sparse_mode=3,
-                return_lse=False,
+                return_lse=return_lse,
             )
+            if return_lse:
+                output, softmax_max, softmax_sum = attn_output
+                output, softmax_max, softmax_sum = self._mask_nope_dcp_padding(
+                    output, actual_seq_lengths_query, softmax_max, softmax_sum
+                )
+                return output, sfa_softmax_lse(softmax_max, softmax_sum)
             return self._mask_nope_dcp_padding(attn_output, actual_seq_lengths_query)[0]
 
         gather_context = dcp_context.gather_context
@@ -1067,6 +1093,9 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         softmax_lse = softmax_max
         sum_for_pack = softmax_sum.permute(1, 0, 2).reshape(softmax_sum.shape[1], -1, 1)
         softmax_lse = softmax_lse.permute(1, 0, 2).reshape(softmax_lse.shape[1], -1, 1)
+        if return_lse:
+            merged = self._merge_dcp_outputs(sfa_output.float(), softmax_lse, softmax_sum=sum_for_pack, return_lse=True)
+            return merged[..., :-1], merged[..., -1:]
         output_dtype = sfa_output.dtype
         output = self._merge_dcp_outputs(
             sfa_output,
