@@ -1,0 +1,19 @@
+pr: 22651
+entries:
+  - category: feature
+    text: >-
+      AscendStore now produces the structured load-failure reports and per-rank
+      terminal attestations consumed by kv_load_failure_policy="repair" for
+      token-major layouts (LBNHC or NHD), graph modes NONE/FULL, one
+      full-attention KV cache group, and TP-only blockwise transfers against a
+      vLLM build that ships the v1 load-evidence contract. Head-major HND/LBHNC
+      and BLHNC are refused at startup by the companion repair-layout gate; the
+      default fail/recompute policies are unchanged, and an explicit repair
+      policy without the evidence contract fails closed.
+  - category: config
+    text: >-
+      New kv_connector_extra_config key evidence_certification selects the
+      content-verification claim of the repair evidence: Mooncake defaults to
+      "content" (set "none" to opt out), memcache and yuanrong are forced to
+      "none" (repair then behaves as the recompute fallback), and "sha256" is
+      rejected.
