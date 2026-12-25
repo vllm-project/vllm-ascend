@@ -101,6 +101,8 @@ class HardwareCapability(Enum):
     DISTRIBUTED_COMMUNICATION_ADAPTATION = auto()
     # Use DSA C128-state kernel block sizes ``[4, 8, 16]`` instead of ``[8, 16, 32]``.
     DSA_C128_STATE_SMALL_BLOCK_SIZES = auto()
+    # Pack flat DSA cache slots into block/offset pairs with Triton.
+    DSA_FUSED_SLOT_FORMAT = auto()
     # Use the DeepSeek-V4/DSA compressed-KV-cache layout and compressor/indexer flow.
     DSV4_COMPRESSED_CACHE = auto()
     # Use the DeepSeek-V4.1 mixed-quant cache and packaged QLI/QSMLA ABI.
@@ -480,6 +482,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_STANDARD_CAPABILITIES
             | {
+                HardwareCapability.DSA_FUSED_SLOT_FORMAT,
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,

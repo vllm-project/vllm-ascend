@@ -64,6 +64,7 @@ from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, Indexe
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa
+from vllm_ascend.ops.triton.block_table.format_dsa_slots import DSA_SLOT_BLOCK_SIZES, DSA_SLOT_FORMAT_KERNEL
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.kv_cache.turboquant import is_turboquant
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
@@ -840,6 +841,14 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.dspark_swa_indices_buffer: torch.Tensor | None = None
         self._dspark_num_query_per_req = 0
         kv_plan = get_dsa_attn_kv_plan(vllm_config)
+        if (
+            HAS_TRITON
+            and device.type == "npu"
+            and kv_plan.requires_block_offset_slots
+            and self.storage_block_size in DSA_SLOT_BLOCK_SIZES
+            and get_current_hardware_profile().supports(HardwareCapability.DSA_FUSED_SLOT_FORMAT)
+        ):
+            DSA_SLOT_FORMAT_KERNEL.register_warmup(self.storage_block_size)
         max_num_batched_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.slot_mapping_shape = (
             (max_num_batched_tokens, 2) if kv_plan.requires_block_offset_slots else (max_num_batched_tokens,)

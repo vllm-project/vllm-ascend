@@ -1,0 +1,5 @@
+pr: 26154
+entries:
+  - category: performance
+    text: Reduced DSA cache-write preparation overhead for DeepSeek V4 on Atlas A2.
+    hardware: [A2]
