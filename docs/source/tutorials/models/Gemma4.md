@@ -16,7 +16,7 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get feature
 
 Gemma4 supports both eager execution and ACLGraph execution on Atlas A2, Atlas A3, and 950PR&950DT Products. For graph execution, `FULL_DECODE_ONLY` can reduce decode-phase dispatch overhead, while `PIECEWISE` is also supported. MXFP4 quantization is supported on 950PR&950DT Products.
 
-Speculative decoding with the Gemma4 MTP draft requires the opt-in large-head paged-verify backend. Enable it with `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'`. The backend uses flash-attention-npu v4 for `FULL` cudagraph capture/replay and eager prefill/mixed steps, and in the other graph modes; single-query decode steps and the fallback keep expanded PagedAttention. Set `"backend": "pa"` to use the PagedAttention path for every step when flash-attention-npu v4 is not installed. See [Additional Configuration](../configuration/additional_config.md) for the full option list.
+Speculative decoding with the Gemma4 MTP draft requires the opt-in large-head paged-verify backend. Enable it with `--additional-config '{"large_head_paged_verify_config": {"enabled": true}}'`. The backend uses flash-attention-npu v4 for `FULL` cudagraph capture/replay and eager prefill/mixed steps, and in the other graph modes; single-query decode steps and the fallback keep expanded PagedAttention. Under `FULL_DECODE_ONLY`, both graph capture and replay use the expanded PagedAttention view, and `"backend": "fa4"` is rejected at startup. Set `"backend": "pa"` to use the PagedAttention path for every step when flash-attention-npu v4 is not installed. See [Additional Configuration](../../user_guide/configuration/additional_config.md) for the full option list.
 
 ## 3 Prerequisites
 

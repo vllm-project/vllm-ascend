@@ -29,6 +29,10 @@ Two strategies serve the group, chosen per step by the metadata builder:
   without flash-attention-npu v4: the stock PagedAttention op over the same
   one-query-per-row view. Replay re-binds the expanded block table and context
   lengths through the graph tasks.
+* FULL_DECODE_ONLY cudagraph capture, warm-up and replay: the stock
+  PagedAttention op over the expanded one-query-per-row view. The builder sets
+  ``b1_pa_graph`` so the capture warm-up stays on the captured PA task, and
+  ``"fa4"`` is rejected at backend selection for this mode.
 * Other graph modes and eager: flash-attention-npu v4 varlen paged attention.
   Replay re-binds the block table, ``seqused_k`` and ``cu_seqlens_q``.
 
