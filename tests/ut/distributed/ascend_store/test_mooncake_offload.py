@@ -15,9 +15,11 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+from vllm.v1.kv_cache_interface import AttentionSpec
+
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker, start_patch
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import _LayerRevokeTask
@@ -41,7 +43,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 class TestMooncakeOffload(unittest.TestCase):
     def make_ring(self, buffers=1, hybrid=False, block_size=16, num_blocks=9, native_mtp=False, *, store=None, **ranks):
         names = [f"model.layers.{layer}.kv" for layer in range(4)]
-        spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype="uint8")
+        spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype="uint8")
         if native_mtp:
             names.append("model.layers.4.kv")
         config = SimpleNamespace(

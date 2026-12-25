@@ -8,7 +8,8 @@ import pytest
 import torch
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -51,7 +52,7 @@ def test_mla_indexer_groups_publish_tp_replicas(tp_size, main_layers, indexer_la
     assert kv_cache_groups_tp_replicas(groups, tp_size) == tp_size
     assert kv_cache_groups_tp_replicas(groups, tp_size, dcp_size=2) == 1
 
-    sharded = FullAttentionSpec(
+    sharded = AttentionSpec(
         block_size=16,
         num_kv_heads=1,
         head_size=128,

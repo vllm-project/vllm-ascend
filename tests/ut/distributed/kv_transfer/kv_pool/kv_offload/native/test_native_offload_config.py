@@ -11,7 +11,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import build
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.utils import refresh_block_size, vllm_version_is
 
 UPSTREAM_BLOCK_SIZE = 16

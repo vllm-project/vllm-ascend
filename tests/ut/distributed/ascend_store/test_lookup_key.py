@@ -6,7 +6,8 @@ from unittest.mock import MagicMock, patch
 import torch
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
     LookupKeyClient,
@@ -31,7 +32,7 @@ class TestBoundedLookup(unittest.TestCase):
                 groups = [
                     KVCacheGroupSpec(
                         ["layer.0"],
-                        FullAttentionSpec(
+                        AttentionSpec(
                             block_size=16,
                             num_kv_heads=1,
                             head_size=1,
