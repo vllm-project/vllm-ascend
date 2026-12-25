@@ -1226,7 +1226,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         for your server model. On supported UBoE systems, use `device_uboe` with
         MemFabric 1.3.x starting at 1.3.1. With MemFabric 1.5.0 or later, keep
         `device_urma` and run `export MF_DEVICE_URMA_ENABLE_UBOE=1` before
-        starting vLLM on both Prefill and Decode nodes.
+        starting both Prefill and Decode processes on the same node.
 
         Both roles must connect to the same MetaService and ConfigStore. `world_size` is the maximum number of LocalServices supported by the pool; it is not the number of NPUs used by this example.
 

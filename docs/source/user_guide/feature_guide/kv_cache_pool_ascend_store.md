@@ -96,7 +96,8 @@ Keep `"protocol": "ascend"` in the Mooncake Store configuration. HIXL can discov
 | A3 within a SuperPoD | `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Use FabricMem for pooled host DRAM over HCCS. The `hccs:device` descriptor alone does not enable FabricMem. |
 | A5 (950PR/950DT) with UB | `ub_ctp:device` | For native device and host UB endpoints, specify both `ub_ctp:device` and `ub_ctp:host`. |
 | A5 (950PR/950DT) with UBoE | `uboe:device` | Use the device bond IP on a UBoE network. |
-| A5 (950PR/950DT) with UB-RTP or host RoCE | `ub_rtp:device` or `roce:host` | For host RoCE, also set `"roce_config.hixl_backend": true` in the same JSON object. |
+| A5 (950PR/950DT) with UB-RTP | `ub_rtp:device` | Requires CANN 9.2.0 or later and HDK 25.6.rc1 or later. |
+| A5 (950PR/950DT) with host RoCE | `roce:host` | With CANN 9.3.0 or later, set `"roce_config.hixl_backend": true` alongside `"comm_resource_config.protocol_desc": ["roce:host"]` to generate endpoints automatically. Earlier versions require a manual `endpoint_list` on both sides. |
 
 For example, to select UBoE explicitly on both ends of the transfer:
 
@@ -1803,6 +1804,7 @@ Existing configurations must replace `consumer_is_to_load` with `enable_lookup` 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `comm_resource_config.protocol_desc` | Array of strings | No default | No | e.g., `["hccs:device"]`, `["roce:device"]`, `["uboe:device"]` | Protocol descriptor for the top-level Mooncake transfer engine. In PD disaggregation, this controls the `MooncakeConnectorV1` PD transfer path. |
 | `store.comm_resource_config.protocol_desc` | Array of strings | No default | No | e.g., `["roce:device"]` | Protocol descriptor for Mooncake Store traffic used by `AscendStoreConnector`. On A3, this can be set to `["roce:device"]` while PD transfer uses HCCS. |
+| `roce_config.hixl_backend` | bool | Unspecified | For automatic host RoCE endpoint generation | `true` | Enable the HIXL backend for `roce:host` on CANN 9.3.0 or later. See the [Mooncake deployment guide](https://gitcode.com/cann/hixl/wiki/Mooncake%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97.md) for manual endpoint configuration. |
 | `comm_resource_config.listen_port` | int | 16666 | No | Port number | One-sided communication listen port. Use a different port for standalone `mooncake_client` processes to avoid conflicts with embedded clients. |
 | `fabric_memory.max_capacity` | int | No default | Only when fabric mem budget is insufficient | Integer (GB per process) | Fabric memory quota. |
 
