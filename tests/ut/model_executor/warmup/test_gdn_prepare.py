@@ -329,8 +329,13 @@ def test_packed_prepare_warmup_uses_runtime_kernel(monkeypatch, max_tokens):
     assert kernel.warmup.call_args.args[6:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
 
 
-@pytest.mark.parametrize("tp,pcp,model_type", [(1, 2, "qwen4_exp"), (2, 4, "qwen4_exp_text")])
-def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, model_type, monkeypatch):
+@pytest.mark.parametrize(
+    "tp,pcp,tp_rank,pcp_rank,head_rank,model_type",
+    [(1, 2, 0, 1, 1, "qwen4_exp"), (2, 4, 1, 0, 4, "qwen4_exp_text")],
+)
+def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(
+    tp, pcp, tp_rank, pcp_rank, head_rank, model_type, monkeypatch
+):
     model = layer(tp=tp, maximum=4096)
     model.vllm_config.model_config.hf_text_config.model_type = model_type
     parallel = model.vllm_config.parallel_config
@@ -348,25 +353,29 @@ def test_qwen4_pcp_registers_final_layout_and_matches_runtime_launches(tp, pcp, 
     owner = ops.GdnPrepareKernel()
     worker, registry = worker_for_layers(model)
 
+    tp_group = SimpleNamespace(world_size=tp, rank_in_group=tp_rank)
+    pcp_group = SimpleNamespace(world_size=pcp, rank_in_group=pcp_rank)
+
     def projection(*args, **kwargs):
         return SimpleNamespace(
             weight=SimpleNamespace(data=torch.empty(1, 1)),
             params_dtype=torch.bfloat16,
-            pcp_group=SimpleNamespace(world_size=pcp),
+            pcp_group=pcp_group,
         )
 
-    head_rank = tp * pcp - 1
-    monkeypatch.setattr(head_parallel, "get_head_parallel_size", lambda _: tp * pcp)
-    monkeypatch.setattr(head_parallel, "get_head_parallel_rank", lambda: head_rank)
+    monkeypatch.setattr(head_parallel, "get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(head_parallel, "get_pcp_group", lambda: pcp_group)
     for name in ("HeadParallelColumnLinear", "HeadParallelMergedColumnLinear", "HeadParallelRowLinear"):
         monkeypatch.setattr(head_parallel, name, projection)
     monkeypatch.setattr(gdn, "initialize_packed_conv_weight", Mock())
     monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
-    monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=pcp - 1))
+    monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: pcp_group)
     with registry.activate():
         assert len(registry) == 0
         gdn.shard_gdn_heads_over_pcp(model, parallel)
         assert len(registry) == 0
+    assert model.tp_size == tp * pcp
+    assert model.tp_rank == head_rank
     checkpoint = torch.arange(model.num_v_heads, dtype=torch.float32)
     for param, weight in ((model.dt_bias, checkpoint), (model.A_log, checkpoint[:, None])):
         param.weight_loader(param, weight)

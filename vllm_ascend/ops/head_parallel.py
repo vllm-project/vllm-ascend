@@ -9,13 +9,12 @@ from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, init_model_parallel_group
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.model_executor.utils import set_weight_attrs
 
 
 def create_head_parallel_group() -> GroupCoordinator:
     """Create the model-owned PCP x TP group in the same order on every rank."""
-    size = get_tp_group().world_size * get_pcp_group().world_size
+    size = get_projection_parallel_size()
     world = torch.distributed.get_world_size()
     if world % size:
         raise ValueError(f"World size {world} is not divisible by head-parallel size {size}")
@@ -31,6 +30,12 @@ def create_head_parallel_group() -> GroupCoordinator:
 
 def get_head_parallel_size(parallel_config) -> int:
     return parallel_config.tensor_parallel_size * parallel_config.prefill_context_parallel_size
+
+
+def get_projection_parallel_size(tp_group: GroupCoordinator | None = None) -> int:
+    if tp_group is not None:
+        return tp_group.world_size
+    return get_tp_group().world_size * get_pcp_group().world_size
 
 
 def get_head_parallel_rank() -> int:
@@ -87,64 +92,25 @@ class HeadParallelColumnLinear(ColumnParallelLinear):
         return output, self.bias if self.skip_bias_add else None
 
 
-class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelColumnLinear):
-    def __init__(
-        self, input_size: int, output_sizes: list[int], *, padding_size: int = 0, tp_group=None, **kwargs
-    ) -> None:
-        # #66784 moves padding ownership to the merged layer, but this class
-        # bypasses MergedColumnParallelLinear.__init__ (see below), so it must
-        # append and zero the padding rows on every supported vLLM revision.
-        # Recover the padding budget when the wrapper stored it on the instance.
-        padding_size = padding_size or getattr(self, "padding_size", 0)
-        self.padding_size = padding_size
-        self.output_sizes = output_sizes.copy()
-        self.shard_ids = tuple(range(len(output_sizes)))
-        if padding_size:
-            parallel_size = (
-                tp_group.world_size
-                if tp_group is not None
-                else (get_tp_group().world_size * get_pcp_group().world_size)
-            )
-            self.output_sizes.append(padding_size * parallel_size)
-        # Keep the merged checkpoint loaders, but allocate with explicit ranks.
-        HeadParallelColumnLinear.__init__(self, input_size, sum(self.output_sizes), tp_group=tp_group, **kwargs)
-        # vLLM #63752: custom allocation bypasses the stacked initializer.
-        self.loaded_shard_ids: dict[str, set[str | int]] = {}
-        if padding_size:
-            for param in (self.weight, self.bias):
-                if param is None:
-                    continue
-                self._zero_output_padding(param)
-                set_weight_attrs(param, {"weight_loader_numel": param[:-padding_size].numel(), "fill_on_reload": True})
-
-
 class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
-    """Replicate selected checkpoint shards across the effective projection group.
-
-    With ``replicate_small_block_scales``, match upstream Kimi by loading rank 0's
-    scale slice when there are fewer output scale blocks than projection ranks.
-    """
+    """Load selected checkpoint shards in full on each projection rank."""
 
     tp_rank: int
 
     def __init__(
-        self,
-        input_size: int,
-        output_sizes: list[int],
-        *,
-        replicated_shard_ids: tuple[int, ...],
-        tp_size: int,
-        replicate_small_block_scales: bool = False,
-        **kwargs,
+        self, input_size: int, output_sizes: list[int], *, replicated_shard_ids: tuple[int, ...], **kwargs
     ) -> None:
+        sizes = self._replicated_output_sizes(output_sizes, replicated_shard_ids, get_tp_group().world_size)
+        super().__init__(input_size, sizes, **kwargs)
+
+    def _replicated_output_sizes(
+        self, output_sizes: list[int], replicated_shard_ids: tuple[int, ...], parallel_size: int
+    ) -> list[int]:
         self.replicated_shard_ids = frozenset(replicated_shard_ids)
-        self.replicate_small_block_scales = replicate_small_block_scales
-        output_sizes = output_sizes.copy()
+        sizes = output_sizes.copy()
         for shard_id in self.replicated_shard_ids:
-            output_sizes[shard_id] *= tp_size
-        super().__init__(input_size, output_sizes, **kwargs)
-        if tp_size != self.tp_size:
-            raise ValueError(f"Replicated shard TP size {tp_size} does not match projection group size {self.tp_size}")
+            sizes[shard_id] *= parallel_size
+        return sizes
 
     def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
         self._load_replicated_shard(super().weight_loader, param, loaded_weight, loaded_shard_id)
@@ -153,12 +119,7 @@ class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
         self._load_replicated_shard(super().weight_loader_v2, param, loaded_weight, loaded_shard_id)
 
     def _load_replicated_shard(self, loader, param, loaded_weight, shard_id) -> None:
-        replicate_block_scale = (
-            self.replicate_small_block_scales
-            and isinstance(param, BlockQuantScaleParameter)
-            and loaded_weight.shape[param.output_dim] < self.tp_size
-        )
-        if shard_id not in self.replicated_shard_ids and not replicate_block_scale:
+        if shard_id not in self.replicated_shard_ids or self.tp_rank == 0:
             loader(param, loaded_weight, shard_id)
             return
 
@@ -176,8 +137,38 @@ class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
                 param.tp_rank = param_rank
 
 
-class HeadParallelReplicatedMergedColumnLinear(ReplicatedMergedColumnLinear, HeadParallelMergedColumnLinear):
-    """Allocate replicated and sharded outputs with the effective projection group."""
+class HeadParallelMergedColumnLinear(ReplicatedMergedColumnLinear, HeadParallelColumnLinear):
+    def __init__(
+        self,
+        input_size: int,
+        output_sizes: list[int],
+        *,
+        padding_size: int = 0,
+        tp_group=None,
+        replicated_shard_ids: tuple[int, ...] = (),
+        **kwargs,
+    ) -> None:
+        # #66784 moves padding ownership to the merged layer, but this class
+        # bypasses MergedColumnParallelLinear.__init__ (see below), so it must
+        # append and zero the padding rows on every supported vLLM revision.
+        # Recover the padding budget when the wrapper stored it on the instance.
+        padding_size = padding_size or getattr(self, "padding_size", 0)
+        self.padding_size = padding_size
+        parallel_size = get_projection_parallel_size(tp_group)
+        self.output_sizes = self._replicated_output_sizes(output_sizes, replicated_shard_ids, parallel_size)
+        self.shard_ids = tuple(range(len(output_sizes)))
+        if padding_size:
+            self.output_sizes.append(padding_size * parallel_size)
+        # Keep the merged checkpoint loaders, but allocate with explicit ranks.
+        HeadParallelColumnLinear.__init__(self, input_size, sum(self.output_sizes), tp_group=tp_group, **kwargs)
+        # vLLM #63752: custom allocation bypasses the stacked initializer.
+        self.loaded_shard_ids: dict[str, set[str | int]] = {}
+        if padding_size:
+            for param in (self.weight, self.bias):
+                if param is None:
+                    continue
+                self._zero_output_padding(param)
+                set_weight_attrs(param, {"weight_loader_numel": param[:-padding_size].numel(), "fill_on_reload": True})
 
 
 class HeadParallelRowLinear(RowParallelLinear):
@@ -186,14 +177,12 @@ class HeadParallelRowLinear(RowParallelLinear):
         input_size: int,
         output_size: int,
         *,
-        tp_group=None,
         head_parallel_group: GroupCoordinator | None = None,
         **kwargs,
     ) -> None:
-        self.pcp_group = get_pcp_group() if tp_group is None else None
-        self.tp_group = get_tp_group() if tp_group is None else tp_group
-        pcp_size = self.pcp_group.world_size if self.pcp_group is not None else 1
-        size = self.tp_group.world_size * pcp_size
+        self.pcp_group = get_pcp_group()
+        self.tp_group = get_tp_group()
+        size = self.tp_group.world_size * self.pcp_group.world_size
         # The release RowParallelLinear has no explicit rank/size arguments.
         super().__init__(divide(input_size, size), output_size, disable_tp=True, **kwargs)
         self.input_size = input_size
@@ -240,16 +229,13 @@ class HeadParallelRowLinear(RowParallelLinear):
 
         # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
         # It does not reduce over PCP, so always combine those shards here.
-        if self.pcp_group is not None and self.pcp_group.world_size > 1:
+        if self.pcp_group.world_size > 1:
             if pcp_output_indices is not None:
                 output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
             else:
                 output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
-            if self.pcp_group is None and pcp_output_indices is not None:
-                output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-            else:
-                output = self.tp_group.all_reduce(output)
+            output = self.tp_group.all_reduce(output)
         return output
 
     def forward(
