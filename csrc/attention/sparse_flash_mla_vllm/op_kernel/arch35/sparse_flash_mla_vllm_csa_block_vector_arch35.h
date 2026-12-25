@@ -432,6 +432,8 @@ CSABlockVec<TEMPLATE_ARGS>::GetSparseTile(const RunInfo &runInfo, const ConstInf
     if constexpr (IS_VEC_S2PHYADDR) {
         const uint64_t pitch = isCmp ? constInfo.alignedCmpSparseBlockCount : constInfo.alignedOriSparseBlockCount;
         auto &offsets = isCmp ? cmpKvPhyAddrGm : oriKvPhyAddrGm;
+        // Each packed 128-row tile still occupies 128 int64_t slots: 64 pair descriptors
+        // followed by 64 second-row offsets for fallback. Row pitch and tile stride are unchanged.
         tileStart = row * pitch + start;
         return offsets.template ReinterpretCast<int64_t>()[tileStart];
     } else {

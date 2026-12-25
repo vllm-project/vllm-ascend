@@ -451,7 +451,8 @@ __aicore__ inline void CSABlockCube<TEMPLATE_ARGS>::IterateLoadQK(
             v0ResGm.WaitCrossCore();
         }
         GlobalTensor<Q_T> v0ResGmTensor = v0ResGm.template GetTensor<Q_T>();
-        if (TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && runInfo.isCmp && runInfo.s2RealSize == 128 && constInfo.dSize == 512 && runInfo.s2RealSize == 128 && constInfo.dSize == 512) {
+        if (TEMPLATE_MODE == SMLATemplateMode::CSA_TEMPLATE_MODE && runInfo.isCmp &&
+            runInfo.s2RealSize == 128 && constInfo.dSize == 512) {
             CopyToL1Nd2Nz<Q_T>(dst[128 * 0], v0ResGmTensor[0], 128, 256, constInfo.mm1Kb);
             SetFlag<HardEvent::MTE2_MTE1>(6 + runInfo.taskIdMod2);
             CopyToL1Nd2Nz<Q_T>(dst[128 * 256], v0ResGmTensor[256], 128, 256, constInfo.mm1Kb);
