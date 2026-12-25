@@ -1,8 +1,8 @@
 # Selective test routing configuration.
 #
 # This file no longer maps source code paths to test modules. Test
-# recommendation is produced by the coverage/AST based precision testing
-# pipeline (``test_selector.py``) and consumed by ``select_tests.py`` through
+# recommendation is produced by the precision-test plugin and consumed by
+# ``select_tests.py`` through
 # ``--test-list-file``. Slash-command flows use ``--explicit-e2e-tests``,
 # full-suite runs use ``--all-tests``, and curated suites use ``--curated``.
 #
@@ -66,6 +66,7 @@ curated_tests:
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_pd.py
     - tests/e2e/pull_request/four_card/test_muse_glimmer.py
+    - tests/e2e/pull_request/one_card/test_mla_empty_context.py
     - tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py
     - tests/e2e/pull_request/one_card/test_flash_attn_precision.py
     - tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py
@@ -74,6 +75,7 @@ curated_tests:
     - tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py
     - tests/e2e/pull_request/one_card/test_mistral_large4.py
     - tests/e2e/pull_request/two_card/test_mistral_large4.py
+    - tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py
 
 # === Skipped Tests ===
 # Removed from any selection after directory scanning, so they are never
@@ -142,6 +144,9 @@ runner_mapping:
   # TP2 uses two devices on the smallest available A5 runner.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
     default: a5-4
+  # BF16 DeepSeek-V4 Direct Reload is validated on the Ascend 950.
+  tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_deepseek_v4_ipc\.py$:
+    default: a5-4
   # The A5 AllGather EPLB regression in this file requires Ascend 950.
   tests/e2e/pull_request/four_card/test_data_parallel_tp2\.py$:
     default: a5-4
@@ -179,6 +184,9 @@ runner_mapping:
     default: a2-1
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_layerwise_tier3_a2\.py$:
     default: a2-1
+  # Exercise the 12-head concatenated Q/K FIA path that leaves empty KV rows unwritten on A5.
+  tests/e2e/pull_request/one_card/test_mla_empty_context\.py$:
+    default: a5-4
   # Native padded-head Q_B packing regressed on A3; keep its numerical test there.
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding\.py$:
     default: a3-2
@@ -205,6 +213,9 @@ runner_mapping:
     310p: 310p-2
   tests/e2e/pull_request/four_card/test_engram_registration_performance\.py$:
     default: a5-4
+  # A5 Qwen3.8-27B mooncake pool case is TP1, so a 2-die A5 runner is enough.
+  tests/e2e/pull_request/four_card_a5:
+    default: a5-2
   tests/e2e/pull_request/four_card:
     default: a3-4
     310p: 310p-4
@@ -214,9 +225,10 @@ runner_mapping:
 # how many load-balanced groups are created for each bucket.
 partition:
   a5-4:
-    # The dedicated A5 pool (linux-aarch64-a5-4) was retired; route the logical
-    # a5-4 bucket to the 4-card a5-fed runner that now backs A5 testing.
-    runner_label: linux-aarch64-a5-fed-4
+    runner_label: linux-a5-4
+    count: 1
+  a5-2:
+    runner_label: linux-a5-2
     count: 1
   310p-1:
     runner_label: linux-aarch64-310p-1
@@ -228,7 +240,7 @@ partition:
     runner_label: linux-aarch64-310p-4
     count: 1
   a2-1:
-    runner_label: linux-aarch64-a2b1b3-1-hk-001
+    runner_label: linux-aarch64-a2-1
     count: 7
   a3-2:
     runner_label: linux-aarch64-a3-800i-2
@@ -241,5 +253,5 @@ partition:
     runner_label: linux-aarch64-a3-800i-4
     count: 5
   cpu-0:
-    runner_label: linux-amd64-cpu-8-hk
+    runner_label: linux-cpu-8
     count: 1

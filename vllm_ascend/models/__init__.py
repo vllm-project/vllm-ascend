@@ -1,7 +1,5 @@
 from importlib import import_module
 
-from vllm import ModelRegistry
-
 # Keep scheduler-side layout selection independent of the model's device code.
 _KV_TRANSFER_ADAPTERS = {
     "MiniMaxM3SparseForCausalLM": ".minimax_m3.fp8_wire_cache",
@@ -23,11 +21,15 @@ def configure_kv_transfer(config) -> None:
 
 
 def register_model():
+    from vllm import ModelRegistry
+
     # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
     if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
         from .mistral5.config import register_mistral5_config
 
         register_mistral5_config()
+        if "Mistral5MTP" in ModelRegistry.get_supported_archs():
+            ModelRegistry.register_model("Mistral5MTP", "vllm_ascend.models.mistral5.mtp:AscendMistral5NanoMTP")
         # The upstream Pixtral wrapper resolves its text decoder through ModelRegistry.
         ModelRegistry.register_model(
             "Mistral5ForCausalLM", "vllm_ascend.models.mistral5.model:AscendMistral5NanoForCausalLM"
@@ -145,6 +147,10 @@ def register_model():
     )
     for architecture in ("Qwen3XPressModel", "DFlashQwen3XPressModel"):
         ModelRegistry.register_model(architecture, "vllm_ascend.models.qwen3_xpress:AscendQwen3XPressForCausalLM")
+    ModelRegistry.register_model(
+        "DFlashDraftModel",
+        "vllm_ascend.models.qwen3_dflash:AscendDFlashQwen3ForCausalLM",
+    )
     ModelRegistry.register_model(
         "DFlash2DraftModel",
         "vllm_ascend.models.qwen3_dflash2:DFlash2Qwen3ForCausalLM",

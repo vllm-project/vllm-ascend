@@ -69,6 +69,21 @@ domains:
       - "vllm_ascend/_310p/**"
       - "vllm_ascend/attention/**"
       - "vllm_ascend/compilation/**"
+  - name: graph-mode
+    description: ACL Graph dispatch, capture and replay, Breakable ACLGraph and static kernel compilation
+    paths:
+      - "vllm_ascend/compilation/**"
+      - "vllm_ascend/platform.py"
+      - "vllm_ascend/models/__init__.py"
+      - "vllm_ascend/worker/worker.py"
+      - "vllm_ascend/*worker/v2/model_runner.py"
+      - "vllm_ascend/*aclgraph*.py"
+      - "vllm_ascend/*acl_graph*.py"
+      - "vllm_ascend/worker/sentinel/graph_recovery.py"
+      - "tests/ut/compilation/**"
+      - "tests/*aclgraph*.py"
+      - "tests/*acl_graph*.py"
+      - "tests/e2e/*/test_graph_mode.py"
   - name: speculative-decoding
     description: draft dispatch, target verification, and speculative state and parallelism
     paths:

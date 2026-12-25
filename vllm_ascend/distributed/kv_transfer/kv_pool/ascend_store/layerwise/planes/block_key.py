@@ -78,6 +78,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 return False
         return True
 
+    def group_object_layout(self, group_id: int) -> tuple[int, int]:
+        return sum(self._worker.group_block_len[group_id]), 0
+
     # --- step entry points -----------------------------------------------------
 
     def prepare_sessions(
