@@ -302,8 +302,8 @@ def test_npu_worker_supports_shared_region_view_apis(
     )
 
     assert created_page_sizes == [8]
-    assert len(captured_cpu_tensors) == 2
-    assert captured_cpu_tensors[0][0] is captured_cpu_tensors[1][0]
+    assert len(captured_cpu_tensors) == 3
+    assert captured_cpu_tensors[0][0] is captured_cpu_tensors[1][0] is captured_cpu_tensors[2][0]
     assert captured_cpu_tensors[0][0].shape == (3, 8)
     worker.shutdown()
 
