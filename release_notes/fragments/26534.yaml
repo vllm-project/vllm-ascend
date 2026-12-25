@@ -1,0 +1,12 @@
+pr: 26534
+entries:
+  - category: performance
+    text: >-
+      Reduced Prefill Context Parallel (PCP) communication and per-step host
+      overhead for Qwen4Exp linear-attention layers across multi-request
+      batches. Input activation gathering now skips separate row-reordering
+      passes and shares pre-quantized activations across input projections,
+      output reductions use reduce-scatter for both pure-PCP and Ascend A5
+      combined TP x PCP paths, and fused prefill builds host-only step metadata.
+    model: Qwen4Exp
+    hardware: [A2, A3, A5]

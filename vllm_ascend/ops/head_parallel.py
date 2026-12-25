@@ -123,34 +123,43 @@ class HeadParallelRowLinear(RowParallelLinear):
         group = self.head_parallel_group
         return group is not None and num_rows % group.world_size == 0
 
+    def can_reduce_scatter_pcp_rows(self, num_rows: int) -> bool:
+        """Whether the PCP group alone can reduce-scatter this row extent."""
+        return self.pcp_group.world_size > 1 and num_rows % self.pcp_group.world_size == 0
+
     def _reduce_output(
         self,
         output: torch.Tensor,
         scatter_idx: torch.Tensor | None,
         scatter_mask: torch.Tensor | None,
         input_is_scatter_ordered: bool,
+        pcp_only_scatter: bool = False,
     ) -> torch.Tensor:
         if input_is_scatter_ordered or scatter_idx is not None:
-            group = self.head_parallel_group
-            if group is None:
+            group = self.pcp_group if pcp_only_scatter else self.head_parallel_group
+            can_scatter = self.can_reduce_scatter_pcp_rows if pcp_only_scatter else self.can_reduce_scatter_rows
+            if group is None or (pcp_only_scatter and group.world_size <= 1):
                 raise ValueError("Head-parallel reduce-scatter requires a configured group")
             if scatter_idx is not None:
                 if scatter_mask is None:
                     raise ValueError("Head-parallel reduce-scatter requires a validity mask")
                 from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
 
-                if not self.can_reduce_scatter_rows(scatter_idx.numel()):
+                if not can_scatter(scatter_idx.numel()):
                     raise ValueError(
                         "Head-parallel reduce-scatter token count must be divisible "
-                        f"by the combined group size: {scatter_idx.numel()} vs {group.world_size}"
+                        f"by the group size: {scatter_idx.numel()} vs {group.world_size}"
                     )
                 output = pcp_index_mask(output, scatter_idx, scatter_mask)
-            elif not self.can_reduce_scatter_rows(output.shape[0]):
+            elif not can_scatter(output.shape[0]):
                 raise ValueError(
                     "Pre-scattered head-parallel token count must be divisible "
-                    f"by the combined group size: {output.shape[0]} vs {group.world_size}"
+                    f"by the group size: {output.shape[0]} vs {group.world_size}"
                 )
-            return group.reduce_scatter(output, dim=0)
+            output = group.reduce_scatter(output, dim=0)
+            if pcp_only_scatter and self.reduce_results and self.tp_group.world_size > 1:
+                output = self.tp_group.all_reduce(output)
+            return output
 
         # Sequence parallelism defers only TP reduction to the decoder.
         if self.pcp_group.world_size > 1:
@@ -159,14 +168,23 @@ class HeadParallelRowLinear(RowParallelLinear):
             output = self.tp_group.all_reduce(output)
         return output
 
-    def forward(self, input_, scatter_idx=None, scatter_mask=None, input_is_scatter_ordered: bool = False):
+    def forward(
+        self,
+        input_,
+        scatter_idx=None,
+        scatter_mask=None,
+        input_is_scatter_ordered: bool = False,
+        pcp_only_scatter: bool = False,
+        skip_reduce: bool = False,
+    ):
         if not self.input_is_parallel:
             input_ = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
         if input_is_scatter_ordered and scatter_idx is not None:
             raise ValueError("Pre-scattered head-parallel input must not provide scatter metadata")
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
-        output = self._reduce_output(output, scatter_idx, scatter_mask, input_is_scatter_ordered)
+        if not skip_reduce:
+            output = self._reduce_output(output, scatter_idx, scatter_mask, input_is_scatter_ordered, pcp_only_scatter)
         if not self.return_bias:
             return output
         return output, self.bias if self.skip_bias_add else None

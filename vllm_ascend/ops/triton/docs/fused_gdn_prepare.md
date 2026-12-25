@@ -7,9 +7,15 @@ same projection preparation with different launchers.
 ## Description
 
 - **Function**: Materialize dense QKV, B and A, and zero the complete GDN
-  output buffer in one launch. Z remains a view of the input.
-- **Formula**: `QKV = QKVZ[:, :Q]`, `Z = QKVZ[:, Q:].reshape(T, H, D)`,
-  `B = BA[:, :H]`, `A = BA[:, H:]`, `core = zeros(T, H, D)`.
+  output buffer in one launch. Z remains a view of the input. When Qwen4Exp
+  supplies PCP `restore_idx`, QKV, B and A are gathered into logical token
+  order during the split while Z remains a zero-copy view in gathered
+  rank-major order for downstream gated RMSNorm indexing.
+- **Formula**: Without `restore_idx`, `QKV = QKVZ[:, :Q]`,
+  `Z = QKVZ[:, Q:].reshape(T, H, D)`, `B = BA[:, :H]`, `A = BA[:, H:]`,
+  `core = zeros(T, H, D)`. With `restore_idx`, `QKV[t] = QKVZ[restore_idx[t], :Q]`,
+  `B[t] = BA[restore_idx[t], :H]`, `A[t] = BA[restore_idx[t], H:]`, while `Z`
+  still aliases `QKVZ[:, Q:].reshape(T, H, D)`.
 - **Algorithm flow**: The shared `fused_gdn_prepare_kernel` uses compile-time tiles
   of one, two or four token rows. It copies QKV and B/A and initializes core
   with masks for row and column tails. Only column block zero copies B/A;
@@ -42,6 +48,7 @@ existing preparation. Qwen4Exp explicitly opts into the packed launcher.
 | num_v_heads | Attribute | Local V heads H (shared FLA accepts at most 1024) | Positive integer | Scalar |
 | head_v_dim | Attribute | V head dimension D | Positive integer | Scalar |
 | core_attn_out | Input/output (optional, Qwen4Exp only) | Caller-owned core buffer, shape `[T,H,D]` | QKVZ dtype | Contiguous; on the input device |
+| restore_idx | Input (optional, Qwen4Exp PCP only) | Logical-to-gathered row map, shape `[T]` | INT64 | Contiguous; on the input device |
 | mixed_qkv | Output | Dense QKV `[T,Q]` | QKVZ dtype | Contiguous |
 | z | Output | Z suffix `[T,H,D]`, aliases QKVZ | QKVZ dtype | View |
 | b, a | Output | Dense B and A, each `[T,H]` | BA dtype | Contiguous |
@@ -81,7 +88,8 @@ Shared FLA callers check `supports_gdn_prepare` before dispatch. Tile widths and
 input strides are compile-time constants. Token count is a runtime argument in
 both kernels; shared FLA can still select a different tile family at a dispatch
 threshold. For Qwen4Exp, task count is also a runtime argument. Its compile-only
-warmup uses one token representative per registered shape and dtype combination.
+warmup uses one token representative per registered shape and dtype combination,
+and PCP builders also warm the `restore_idx` specialization.
 
 ## Origin and Differences
 

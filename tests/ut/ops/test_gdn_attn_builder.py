@@ -29,6 +29,9 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNFusedAttentionBackend,
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
+    AscendGDNPCPBackend,
+    AscendGDNPCPHostMetadataBuilder,
+    AscendGDNPCPMetadataBuilder,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
@@ -1304,6 +1307,27 @@ def test_fused_backend_selects_host_metadata_only_when_supported(monkeypatch):
         lambda: SimpleNamespace(world_size=1),
     )
     assert AscendGDNFusedAttentionBackend.get_builder_cls() is AscendGDNAttentionMetadataBuilder
+
+
+def test_pcp_backend_selects_host_metadata_only_when_supported(monkeypatch):
+    from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+
+    monkeypatch.setattr(AscendGatedDeltaNetAttention, "_supports_host_metadata_prefill", lambda: True)
+    builder_cls = AscendGDNPCPBackend.get_builder_cls()
+    assert builder_cls is AscendGDNPCPHostMetadataBuilder
+    assert issubclass(builder_cls, (PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder))
+    assert builder_cls.build_device_chunk_metadata is False
+
+    chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
+        builder_cls.__new__(builder_cls),
+        torch.tensor([0, 4, 9], dtype=torch.int32),
+        torch.device("cpu"),
+        build_device_metadata=False,
+    )
+    assert chunk_meta.chunk_indices_chunk64 is None and chunk_meta.block_indices_cumsum is None
+
+    monkeypatch.setattr(AscendGatedDeltaNetAttention, "_supports_host_metadata_prefill", lambda: False)
+    assert AscendGDNPCPBackend.get_builder_cls() is AscendGDNPCPMetadataBuilder
 
 
 def test_fla_prefill_supports_host_metadata(monkeypatch):

@@ -4,6 +4,8 @@
 import torch
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
 _ACTIVATION_SWISH = 0
 _ACTIVATION_SIGMOID = 1
 
@@ -16,7 +18,17 @@ def _activation_id(activation: str) -> int:
     raise ValueError(f"Unsupported activation: {activation}")
 
 
-@triton.jit(do_not_specialize=["stride_x_token", "stride_x_head"])
+@triton.jit(
+    do_not_specialize=[
+        "output_rows",
+        "stride_x_token",
+        "stride_x_head",
+        "stride_z_token",
+        "stride_z_head",
+        "stride_y_token",
+        "stride_y_head",
+    ]
+)
 def _gdn_layer_norm_scatter_kernel(
     X,
     Y,
@@ -24,6 +36,8 @@ def _gdn_layer_norm_scatter_kernel(
     Z,
     indices,
     valid,
+    restore_idx,
+    output_rows,
     stride_x_token,
     stride_x_head,
     stride_z_token,
@@ -33,37 +47,65 @@ def _gdn_layer_norm_scatter_kernel(
     eps,
     HEADS: tl.constexpr,
     N: tl.constexpr,
+    BLOCK_T: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ACTIVATION: tl.constexpr,
 ):
-    """Apply gated RMSNorm while writing PCP scatter-ordered token rows."""
-    dst_token = tl.program_id(0)
+    """Apply gated RMSNorm in logical or PCP scatter order across vector cores."""
+    program = tl.program_id(0)
+    programs = tl.num_programs(0)
+    total_blocks = tl.cdiv(output_rows, BLOCK_T)
+    blocks_per_program = total_blocks // programs
+    remainder = total_blocks % programs
+    first_block = program * blocks_per_program + tl.minimum(program, remainder)
+    last_block = first_block + blocks_per_program + (program < remainder)
+
+    t_offs = tl.arange(0, BLOCK_T)
     head = tl.arange(0, BLOCK_H)
     cols = tl.arange(0, BLOCK_N)
-    token_valid = tl.load(valid + dst_token).to(tl.int1)
-    src_token = tl.load(indices + dst_token)
-    value_mask = token_valid & (head[:, None] < HEADS) & (cols[None, :] < N)
-
-    x_ptrs = X + src_token[:, None] * stride_x_token + head[:, None] * stride_x_head + cols[None, :]
-    z_ptrs = Z + src_token[:, None] * stride_z_token + head[:, None] * stride_z_head + cols[None, :]
-    x = tl.load(x_ptrs, mask=value_mask, other=0.0).to(tl.float32)
-    z = tl.load(z_ptrs, mask=value_mask, other=0.0).to(tl.float32)
     w = tl.load(W + cols, mask=cols < N, other=0.0).to(tl.float32)
 
-    xbar = tl.where(cols[None, :] < N, x, 0.0)
-    rstd = 1.0 / tl.sqrt(tl.sum(xbar * xbar, axis=1) / N + eps)
-    y = x * rstd[:, None] * w[None, :]
-    # Keep the comparison literal inside JIT code. Newer Triton rejects
-    # ordinary Python globals even when the launch argument is constexpr.
-    if ACTIVATION == 0:
-        y *= z * tl.sigmoid(z)
-    else:
-        y *= tl.sigmoid(z)
-    y = tl.where(token_valid, y, 0.0)
+    for block in tl.range(first_block, last_block):
+        # The gate aliases packed QKVZ, so its row offset can exceed int32 before X or Y does.
+        dst_token = (block * BLOCK_T + t_offs).to(tl.int64)
+        in_bounds = dst_token < output_rows
+        if indices is None:
+            # Logical output reads gates from the original rank-ordered projection.
+            src_token = dst_token
+            z_token = tl.load(restore_idx + dst_token, mask=in_bounds, other=0).to(tl.int64)
+            token_valid = in_bounds
+        else:
+            token_valid = in_bounds & tl.load(valid + dst_token, mask=in_bounds, other=0).to(tl.int1)
+            src_token = tl.load(indices + dst_token, mask=in_bounds, other=0).to(tl.int64)
+            # A rank-ordered packed projection already stores each gate at its scatter destination.
+            z_token = dst_token if restore_idx is not None else src_token
 
-    y_ptrs = Y + dst_token[:, None] * stride_y_token + head[:, None] * stride_y_head + cols[None, :]
-    tl.store(y_ptrs, y, mask=(head[:, None] < HEADS) & (cols[None, :] < N))
+        element_mask = in_bounds[:, None, None] & (head[None, :, None] < HEADS) & (cols[None, None, :] < N)
+        value_mask = token_valid[:, None, None] & (head[None, :, None] < HEADS) & (cols[None, None, :] < N)
+        x_ptrs = (
+            X + src_token[:, None, None] * stride_x_token + head[None, :, None] * stride_x_head + cols[None, None, :]
+        )
+        z_ptrs = Z + z_token[:, None, None] * stride_z_token + head[None, :, None] * stride_z_head + cols[None, None, :]
+        x = tl.load(x_ptrs, mask=value_mask, other=0.0).to(tl.float32)
+        z = tl.load(z_ptrs, mask=value_mask, other=0.0).to(tl.float32)
+
+        xbar = tl.where(cols[None, None, :] < N, x, 0.0)
+        rstd = 1.0 / tl.sqrt(tl.sum(xbar * xbar, axis=2) / N + eps)
+        y = x * rstd[:, :, None] * w[None, None, :]
+        # Keep the comparison literal inside JIT code. Newer Triton rejects
+        # ordinary Python globals even when the launch argument is constexpr.
+        if ACTIVATION == 0:
+            y *= z * tl.sigmoid(z)
+        else:
+            y *= tl.sigmoid(z)
+        if indices is not None:
+            y = tl.where(token_valid[:, None, None], y, 0.0)
+
+        y_ptrs = (
+            Y + dst_token[:, None, None] * stride_y_token + head[None, :, None] * stride_y_head + cols[None, None, :]
+        )
+        tl.store(y_ptrs, y, mask=element_mask)
 
 
 def gdn_layer_norm_scatter_npu(
@@ -71,24 +113,50 @@ def gdn_layer_norm_scatter_npu(
     z: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    indices: torch.Tensor,
-    valid: torch.Tensor,
+    indices: torch.Tensor | None,
+    valid: torch.Tensor | None,
     *,
     activation: str = "swish",
     out: torch.Tensor | None = None,
+    restore_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Fused GDN gated RMSNorm and logical-to-PCP row permutation."""
+    """Apply gated RMSNorm with optional PCP scatter and rank-ordered gate indexing.
+
+    When ``indices`` and ``valid`` are provided, logical rows of ``x`` are scattered
+    into PCP rank-major order with invalid padding slots zeroed; if ``restore_idx``
+    is also supplied, ``z`` is read directly in rank-major order at each scatter
+    destination. When ``indices`` and ``valid`` are ``None``, ``restore_idx`` is
+    required and logical output rows read rank-ordered ``z`` via ``restore_idx``.
+    """
     if x.ndim != 3 or z.ndim != 3:
         raise ValueError("GDN norm-scatter expects [tokens, heads, dim] inputs")
     if x.shape[1:] != z.shape[1:]:
         raise ValueError("GDN norm-scatter input and gate head shapes must match")
-    if indices.ndim != 1 or valid.ndim != 1 or indices.shape != valid.shape:
-        raise ValueError("GDN norm-scatter metadata must be equal-length vectors")
+    if (indices is None) != (valid is None):
+        raise ValueError("GDN norm-scatter indices and validity mask must be provided together")
+    if restore_idx is not None and (
+        restore_idx.ndim != 1
+        or restore_idx.dtype != torch.int64
+        or restore_idx.device != x.device
+        or not restore_idx.is_contiguous()
+    ):
+        raise ValueError("GDN norm-scatter restore_idx must be a contiguous int64 vector on the input device")
+    if indices is None:
+        if restore_idx is None or restore_idx.shape != (x.shape[0],):
+            raise ValueError("GDN norm-scatter without scatter metadata requires restore_idx matching x rows")
+        output_rows = x.shape[0]
+    else:
+        assert valid is not None
+        if indices.ndim != 1 or valid.ndim != 1 or indices.shape != valid.shape:
+            raise ValueError("GDN norm-scatter metadata must be equal-length vectors")
+        if restore_idx is not None and z.shape[0] < x.shape[0]:
+            raise ValueError("Rank-ordered GDN gate tensor must cover every logical row")
+        output_rows = indices.numel()
     if x.stride(-1) != 1 or z.stride(-1) != 1:
         raise ValueError("GDN norm-scatter feature dimensions must be contiguous")
     if weight.shape != (x.shape[-1],) or weight.stride(-1) != 1:
         raise ValueError("GDN norm-scatter weight must match the head dimension")
-    output_shape = (indices.numel(), x.shape[1], x.shape[2])
+    output_shape = (output_rows, x.shape[1], x.shape[2])
     if out is None:
         out = torch.empty(output_shape, dtype=x.dtype, device=x.device)
     elif out.shape != output_shape or out.dtype != x.dtype or out.device != x.device or not out.is_contiguous():
@@ -96,7 +164,9 @@ def gdn_layer_norm_scatter_npu(
     if out.numel() == 0:
         return out
 
-    grid = (indices.numel(),)
+    init_device_properties_triton()
+    block_t = 8 if output_rows >= 512 else 1
+    grid = (min(get_vectorcore_num(), triton.cdiv(output_rows, block_t)),)
     _gdn_layer_norm_scatter_kernel[grid](
         x,
         out,
@@ -104,6 +174,8 @@ def gdn_layer_norm_scatter_npu(
         z,
         indices,
         valid,
+        restore_idx,
+        output_rows,
         x.stride(0),
         x.stride(1),
         z.stride(0),
@@ -113,6 +185,7 @@ def gdn_layer_norm_scatter_npu(
         eps,
         HEADS=x.shape[1],
         N=x.shape[2],
+        BLOCK_T=block_t,
         BLOCK_H=triton.next_power_of_2(x.shape[1]),
         BLOCK_N=triton.next_power_of_2(x.shape[-1]),
         ACTIVATION=_activation_id(activation),

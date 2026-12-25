@@ -297,37 +297,58 @@ def assert_compile_metadata_matches_runtime_launches(owner, keys, tokens_to_chec
         assert launch["num_tokens"] == tokens
 
 
-def test_builder_registers_packed_prepare_for_opted_in_layer():
+@pytest.mark.parametrize("pcp", [False, True])
+def test_builder_registers_packed_prepare_for_opted_in_layer(pcp, monkeypatch):
     model = layer()
     model.use_packed_gdn = True
+    builder_cls = builders.AscendGDNAttentionMetadataBuilder
+    if pcp:
+        model.vllm_config.parallel_config.prefill_context_parallel_size = 2
+        model.out_proj.pcp_group = SimpleNamespace(world_size=2)
+        builder_cls = builders.AscendGDNPCPHostMetadataBuilder
+        monkeypatch.setattr("vllm_ascend.ops.recurrent_pcp.get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     worker, registry = worker_for_layers(model)
     with (
         patch.object(ops, "register_gdn_prepare_warmup") as shared_register,
         patch.object(packed_ops, "register_packed_gdn_prepare_warmup") as packed_register,
         registry.activate(),
     ):
-        build_metadata(worker.vllm_config, ["0"])
-    packed_register.assert_called_once_with(descriptor())
+        build_metadata(worker.vllm_config, ["0"], builder_cls)
+    if pcp:
+        packed_register.assert_called_once_with(descriptor(maximum=8192), pcp=True)
+    else:
+        packed_register.assert_called_once_with(descriptor())
     shared_register.assert_not_called()
 
 
 @pytest.mark.parametrize("max_tokens", [31, 32, 3584])
-def test_packed_prepare_warmup_uses_runtime_kernel(monkeypatch, max_tokens):
+@pytest.mark.parametrize("pcp", [False, True])
+def test_packed_prepare_warmup_uses_runtime_kernel(monkeypatch, max_tokens, pcp):
     owner = packed_ops.PackedGdnPrepareKernel()
     kernel = Mock()
     monkeypatch.setattr(owner, "kernel", kernel)
     monkeypatch.setattr(packed_ops, "init_device_properties_triton", Mock())
     monkeypatch.setattr(packed_ops, "get_vectorcore_num", lambda: 48)
     keys = owner.get_warmup_keys(
-        ops.GdnPrepareWarmupDescriptor(5120, 24, 128, torch.bfloat16, torch.float32, max_tokens)
+        ops.GdnPrepareWarmupDescriptor(5120, 24, 128, torch.bfloat16, torch.float32, max_tokens),
+        pcp=pcp,
     )
-    assert len(keys) == 1
+    assert len(keys) == (2 if pcp else 1)
     with patch.object(torch, "empty", side_effect=AssertionError("warmup must not allocate payloads")):
         for key in keys:
             owner.compile(key)
-    kernel.warmup.assert_called_once()
-    assert kernel.warmup.call_args.kwargs["grid"] == (5,)
-    assert kernel.warmup.call_args.args[6:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
+    assert kernel.warmup.call_count == len(keys)
+    first_call = kernel.warmup.call_args_list[0]
+    assert first_call.kwargs["grid"] == (5,)
+    assert first_call.args[6] is None
+    assert first_call.args[7:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
+    if pcp:
+        second_call = kernel.warmup.call_args_list[1]
+        assert second_call.kwargs["grid"] == (5,)
+        assert isinstance(second_call.args[6], TritonWarmupTensor)
+        assert second_call.args[6].dtype == torch.int64
+        assert second_call.args[6].shape == (1,)
+        assert second_call.args[7:] == (1, 5, 8192, 48, 5120, 24, 3072, 5, 8, 1024)
 
 
 @pytest.mark.parametrize("tp,pcp,model_type", [(1, 2, "qwen4_exp"), (2, 4, "qwen4_exp_text")])

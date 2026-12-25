@@ -94,3 +94,54 @@ def test_gdn_layer_norm_scatter(dtype, tol, activation):
     actual = gdn_layer_norm_scatter_npu(x, z, weight, eps, indices, valid, activation=activation, out=out)
     assert actual is out
     torch.testing.assert_close(actual.cpu(), expected, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_fused_gdn_prepare_with_pcp_restore_idx(dtype):
+    torch.manual_seed(2)
+    device, num_tokens, qkv_width, num_v_heads, head_v_dim = "npu", 12, 5120, 24, 128
+    mixed_qkvz = torch.randn((num_tokens, qkv_width + num_v_heads * head_v_dim), dtype=dtype, device=device)
+    mixed_ba = torch.randn((num_tokens, 2 * num_v_heads), dtype=torch.float32, device=device)
+    restore_idx = torch.tensor([0, 6, 1, 7, 2, 8, 3, 9, 4, 0, 0, 0], dtype=torch.int64, device=device)
+
+    mixed_qkv, z, b, a, core = fused_gdn_prepare(
+        mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim, restore_idx=restore_idx
+    )
+    torch.testing.assert_close(mixed_qkv, mixed_qkvz.index_select(0, restore_idx)[:, :qkv_width], rtol=0, atol=0)
+    torch.testing.assert_close(b, mixed_ba.index_select(0, restore_idx)[:, :num_v_heads], rtol=0, atol=0)
+    torch.testing.assert_close(a, mixed_ba.index_select(0, restore_idx)[:, num_v_heads:], rtol=0, atol=0)
+    torch.testing.assert_close(z, mixed_qkvz[:, qkv_width:].reshape_as(z), rtol=0, atol=0)
+    assert z.untyped_storage().data_ptr() == mixed_qkvz.untyped_storage().data_ptr()
+    torch.testing.assert_close(core, torch.zeros_like(core), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype,tol", [(torch.float16, 2**-9), (torch.bfloat16, 2**-6)])
+@pytest.mark.parametrize("activation", ["swish", "sigmoid"])
+@pytest.mark.parametrize("scatter_output", [True, False])
+def test_gdn_layer_norm_scatter_rank_ordered_z(dtype, tol, activation, scatter_output):
+    torch.manual_seed(3)
+    device, eps = "npu", 1e-6
+    restore_idx = torch.tensor([0, 3, 1, 4, 5], dtype=torch.int64, device=device)
+    scatter_idx = torch.tensor([0, 2, 0, 1, 3, 4], dtype=torch.int64, device=device)
+    scatter_valid = torch.tensor([True, True, False, True, True, True], device=device)
+    x = torch.randn(5, 3, 128, device=device, dtype=dtype)
+    z_rank_major = torch.randn(6, 4, 128, device=device, dtype=dtype)[:, 1:]
+    weight = torch.randn(128, device=device, dtype=dtype)
+
+    xf, zf = x.cpu().float(), z_rank_major.cpu().index_select(0, restore_idx.cpu()).float()
+    norm = xf * (xf.square().mean(dim=-1, keepdim=True) + eps).rsqrt() * weight.cpu().float()
+    gate = zf.sigmoid() if activation == "sigmoid" else torch.nn.functional.silu(zf)
+    logical = (norm * gate).to(dtype)
+
+    if scatter_output:
+        expected = torch.zeros(6, 3, 128, dtype=dtype)
+        expected[scatter_valid.cpu()] = logical[scatter_idx.cpu()[scatter_valid.cpu()]]
+        actual = gdn_layer_norm_scatter_npu(
+            x, z_rank_major, weight, eps, scatter_idx, scatter_valid, activation=activation, restore_idx=restore_idx
+        )
+    else:
+        expected = logical
+        actual = gdn_layer_norm_scatter_npu(
+            x, z_rank_major, weight, eps, None, None, activation=activation, restore_idx=restore_idx
+        )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=tol, atol=tol)

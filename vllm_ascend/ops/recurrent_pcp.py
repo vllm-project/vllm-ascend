@@ -104,12 +104,27 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
             indices = torch.arange(start, start + local_tokens, device=local_idx.device)
         local_idx[: indices.numel()].copy_(indices)
         local_mask[: indices.numel()].fill_(True)
+        segments = getattr(context, "segments_by_rank", None)
+        if segments is not None:
+            # Every scheduled token appears once across ranks iff no token is replicated.
+            total_assigned = sum(seg.num_tokens for chunks in segments for seg in chunks)
+            has_unique_rows = total_assigned == context.global_batch.num_tokens
+        elif getattr(context.global_batch, "is_dummy", False):
+            # Replicated dummy batches either share global rows or index a rank-private
+            # slice, so one inverse scatter map cannot distribute partial sums across peers.
+            has_unique_rows = (
+                getattr(context, "local_to_global_req_indices", None) is None
+                and context.global_batch.num_tokens > local_tokens
+            )
+        else:
+            has_unique_rows = True
         metadata.pcp_restore_idx = restore_idx
         metadata.pcp_restore_mask = restore_mask
         metadata.pcp_local_idx = local_idx
         metadata.pcp_local_mask = local_mask
         metadata.pcp_scatter_idx = scatter_idx
         metadata.pcp_scatter_mask = scatter_mask
+        metadata.pcp_has_unique_rows = has_unique_rows
         return metadata
 
     def build(self, common_prefix_len, common_attn_metadata, *args, **kwargs):
@@ -144,6 +159,33 @@ def pcp_scatter_tokens_fake(output: torch.Tensor, pcp_size: int, layer_name: str
     return output.new_empty((output.shape[0] // pcp_size, output.shape[1]))
 
 
+def pcp_reduce_scatter_or_select(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    """Reduce-scatter rank-ordered PCP rows or fall back to AllReduce + local selection."""
+    context = get_forward_context()
+    metadata = (context.attn_metadata or {}).get(layer_name)
+    if metadata is None:
+        return output[: output.shape[0] // pcp_size].clone()
+    layer = context.no_compile_layers.get(layer_name)
+    out_proj = getattr(layer, "out_proj", None)
+    pcp_group = getattr(out_proj, "pcp_group", None) or get_pcp_group()
+    tp_group = (
+        out_proj.tp_group
+        if out_proj is not None and out_proj.reduce_results and out_proj.tp_group.world_size > 1
+        else None
+    )
+    if getattr(metadata, "pcp_has_unique_rows", True) and output.shape[0] % pcp_group.world_size == 0:
+        reduced = pcp_group.reduce_scatter(output.contiguous(), dim=0)
+        return tp_group.all_reduce(reduced) if tp_group is not None else reduced
+    reduced = pcp_group.all_reduce(output)
+    if tp_group is not None:
+        reduced = tp_group.all_reduce(reduced)
+    return pcp_index_mask(reduced, metadata.pcp_local_idx, metadata.pcp_local_mask)
+
+
+def pcp_reduce_scatter_or_select_fake(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
+    return output.new_empty((output.shape[0] // pcp_size, output.shape[1]))
+
+
 # Fake shapes depend only on input shapes and configured parallel size. Python
 # request metadata stays outside Dynamo; tensor permutations and collectives
 # remain capturable in PIECEWISE/FULL graphs. Builders refresh stable buffers.
@@ -158,4 +200,10 @@ direct_register_custom_op(
     op_func=pcp_scatter_tokens,
     mutates_args=[],
     fake_impl=pcp_scatter_tokens_fake,
+)
+direct_register_custom_op(
+    op_name="pcp_reduce_scatter_or_select",
+    op_func=pcp_reduce_scatter_or_select,
+    mutates_args=[],
+    fake_impl=pcp_reduce_scatter_or_select_fake,
 )

@@ -301,7 +301,7 @@ def _build_non_spec_chunked_prefill_metadata(
     build_device_metadata: bool = True,
 ) -> GDNChunkedPrefillMetadata:
     chunk_indices_chunk64 = prepare_chunk_indices(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
-    head_sharded_pcp = isinstance(builder, AscendGDNPCPMetadataBuilder)
+    head_sharded_pcp = isinstance(builder, PCPRecurrentMetadataBuilderMixin)
     if build_device_metadata:
         parallel = builder.vllm_config.parallel_config
         head_shards = parallel.tensor_parallel_size
@@ -556,7 +556,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 if getattr(layer, "use_packed_gdn", False):
                     from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import register_packed_gdn_prepare_warmup
 
-                    register_packed_gdn_prepare_warmup(descriptor)
+                    if pcp is not None:
+                        register_packed_gdn_prepare_warmup(descriptor, pcp=True)
+                    else:
+                        register_packed_gdn_prepare_warmup(descriptor)
                 else:
                     register_gdn_prepare_warmup(descriptor)
 
@@ -1684,7 +1687,11 @@ class AscendGDNPCPBackend(AscendGDNAttentionBackend):
         return True
 
     @staticmethod
-    def get_builder_cls() -> type[AscendGDNPCPMetadataBuilder]:
+    def get_builder_cls() -> type[AscendGDNAttentionMetadataBuilder]:
+        from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+
+        if AscendGatedDeltaNetAttention._supports_host_metadata_prefill():
+            return AscendGDNPCPHostMetadataBuilder
         return AscendGDNPCPMetadataBuilder
 
 
@@ -1990,6 +1997,12 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             for conv in conv_metadata:
                 conv.cache_indices = prepared[: conv.cache_indices.shape[0]]
         return metadata
+
+
+class AscendGDNPCPHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
+    """Build host-only GDN descriptors and PCP permutations for fused prefill."""
+
+    pass
 
 
 class AscendGDNHostMetadataBackend(AscendGDNAttentionBackend):
