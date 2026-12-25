@@ -184,7 +184,7 @@ class TestH2DCompletionOwnership(unittest.TestCase):
         with patch.object(Base, "_send_done_recv_signal") as notify:
             obj._send_done_signal_to_free_remote_port("P-request", "P-host", ports)
             obj._send_done_recv_signal("P-request", "P-host", 47010, ports)
-        notify.assert_called_once_with("P-request", "P-other", 47011, ports)
+        notify.assert_called_once_with("P-request", "P-other", 47011, ports, participant=None)
 
     def test_single_peer_without_port_counts_does_not_notify_again(self):
         obj = self.make_receiver()

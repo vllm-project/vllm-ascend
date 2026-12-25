@@ -28,6 +28,10 @@ fake_uvloop = types.ModuleType("uvloop")
 fake_uvloop.__spec__ = importlib.util.spec_from_loader("uvloop", loader=None)
 sys.modules.setdefault("uvloop", fake_uvloop)
 
+# Load the shared runner before importing an isolated connector, so later
+# tests see the same base class as the rest of the vLLM package.
+from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin  # noqa: E402
+
 # Clean up stale mock modules installed by other test files
 # (e.g., ascend_store/_mock_deps.py) that replace real kv_transfer
 # subpackages with MagicMock/fake modules, breaking our imports.
@@ -46,8 +50,6 @@ for k in list(sys.modules):
         _to_remove.append(k)
 for _m in _to_remove:
     _saved_modules[_m] = sys.modules.pop(_m)
-
-from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin  # noqa: E402
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (  # noqa: E402
@@ -1335,6 +1337,8 @@ def test_layerwise_reuse_wait_propagates_mooncake_error():
 
 def _make_worker_for_cache_write_event_test():
     worker = MooncakeLayerwiseConnectorWorker.__new__(MooncakeLayerwiseConnectorWorker)
+    worker.layerwise_host_prefill = False
+    worker.layerwise_host_offload = False
     worker.vllm_config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_producer=True, is_kv_consumer=False),
     )

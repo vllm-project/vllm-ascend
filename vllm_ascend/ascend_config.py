@@ -23,7 +23,7 @@ import os
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import ConfigDict, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, TypeAdapter, ValidationInfo, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -1693,6 +1693,33 @@ class SparseKVOffloadConfig:
     keep_device_kv_cache: bool = False
     topk: int = dataclasses.field(default=0, init=False)
     use_fused_overlap: bool = False
+    host_backend: str = "memfabric"
+    lru_max_threads: int = 8
+
+    @field_validator("enabled", "keep_device_kv_cache", "use_fused_overlap", mode="before")
+    @classmethod
+    def _parse_bool_option(cls, value: Any, info: ValidationInfo):
+        # Accept JSON-style booleans from additional_config and reject
+        # anything else with a config-scoped message (matches the UX of the
+        # upstream sparse-KV-offload option parser).
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"1", "true", "yes", "on"}:
+                return True
+            if normalized in {"0", "false", "no", "off"}:
+                return False
+        if isinstance(value, int) and value in {0, 1}:
+            return bool(value)
+        raise ValueError(f"sparse_kv_offload_config.{info.field_name} must be a boolean")
+
+    @field_validator("lru_max_threads", mode="before")
+    @classmethod
+    def _validate_lru_max_threads(cls, value: Any) -> int:
+        if type(value) is not int or value <= 0:
+            raise ValueError("sparse_kv_offload_config.lru_max_threads must be a positive integer")
+        return value
 
     @property
     def use_fused_copy_sfa(self) -> bool:
@@ -1705,6 +1732,17 @@ class SparseKVOffloadConfig:
             raise ValueError("sparse_kv_offload_config.topk_buffer_size must be -1 or positive")
         if self.dram_size_per_dp_GB <= 0:
             raise ValueError("sparse_kv_offload_config.dram_size_per_dp_GB must be positive")
+        if self.host_backend not in {"memfabric", "mooncake"}:
+            raise ValueError("sparse_kv_offload_config.host_backend must be 'memfabric' or 'mooncake'")
+        if self.enabled and self.host_backend == "mooncake":
+            if not self.use_fused_overlap:
+                raise ValueError("sparse_kv_offload_config.host_backend='mooncake' requires use_fused_overlap=true")
+            if self.keep_device_kv_cache:
+                raise ValueError(
+                    "sparse_kv_offload_config.host_backend='mooncake' is "
+                    "only supported for PD-disaggregated decode; "
+                    "keep_device_kv_cache must be false"
+                )
         return self
 
     @classmethod
