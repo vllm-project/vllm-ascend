@@ -16,6 +16,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     resolve_backend,
 )
@@ -26,6 +27,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
     uses_hybrid_kv_cache,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
+    terminal_identity_contract_available,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence import contract_available, evidence_enabled
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import has_hisparse_cache_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
@@ -143,6 +147,13 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         )
         self.tp_mismatch = tp_mismatch_info.enabled
         self.shared_pool_enabled = "store_tp_size" in extra_config
+        self.use_kvpp = KVPPConfig.from_vllm_config(vllm_config).size > 1
+        # The terminal receive attempt-identity contract is independent of the
+        # repair policy: when the Core echoes finished_recving_generations the
+        # connector opts in and must carry every attempt's identity, including
+        # the legacy fail/recompute loads. On pins without the contract this
+        # stays False and no identity is captured.
+        self._terminal_identity_enabled = terminal_identity_contract_available()
 
         # Hole-repair evidence contract (kv_load_failure_policy="repair"):
         # the scheduler-side half only captures the transfer identity the
@@ -159,6 +170,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             use_hybrid=self.use_hybrid,
             use_layerwise=use_layerwise,
             tp_mismatch=self.tp_mismatch,
+            use_kvpp=self.use_kvpp,
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
             pp_size=vllm_config.parallel_config.pipeline_parallel_size,
@@ -244,11 +256,13 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         """Record the identity the v1 scheduler assigned to a newly admitted
         external load attempt.
 
-        No-op unless the hole-repair evidence path is active: under the
-        fail/recompute policies (and every layout the gate refuses) nothing
-        is stored and the request metadata is built exactly as before.
+        Stored whenever the terminal-identity contract is present (the
+        connector opts in and must echo the generation for every attempt,
+        whatever the failure policy) or the hole-repair evidence path is
+        active. On a Core without the contract the scheduler never calls
+        this hook, so the request metadata is built exactly as before.
         """
-        if self._evidence_enabled:
+        if self._terminal_identity_enabled or self._evidence_enabled:
             self._transfer_generations[request.request_id] = transfer_generation
 
     def _attach_transfer_generation(self, req_id: str, load_spec: LoadSpec | None) -> None:
@@ -260,9 +274,16 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         note_transfer_attempt, so a stale metadata build cannot attach an
         old attempt's identity to a new one.
         """
-        if load_spec is None or not self._evidence_enabled:
+        if load_spec is None or not (self._terminal_identity_enabled or self._evidence_enabled):
             return
         load_spec.transfer_generation = self._transfer_generations.pop(req_id, None)
+
+    def _discard_transfer_generation(self, req_id: str) -> int | None:
+        """Drop a captured attempt identity that will never build metadata."""
+        generations = getattr(self, "_transfer_generations", None)
+        if generations is None:
+            return None
+        return generations.pop(req_id, None)
 
     @property
     def _requires_aligned_state(self) -> bool:
@@ -721,18 +742,30 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         force_skip_save = self.kv_role == "kv_consumer"
 
         cancelled_load_req_ids = set()
+        cancelled_load_generations: dict[str, int] = {}
         for finished_req_id in scheduler_output.finished_req_ids:
             load_spec = self.load_specs.pop(finished_req_id, None)
             if load_spec is not None and load_spec.can_load and finished_req_id in self._async_loading_req_ids:
                 # Core is waiting for receive completion once it hands us the
                 # destination pages. A spec still present here was never sent.
                 cancelled_load_req_ids.add(finished_req_id)
+                generation = self._discard_transfer_generation(finished_req_id)
+                if generation is not None:
+                    cancelled_load_generations[finished_req_id] = generation
+            # A finished request never builds its load metadata again: drop
+            # any captured attempt identity so an aborted admission cannot
+            # accumulate state or leak into a later request reusing the ID.
+            self._discard_transfer_generation(finished_req_id)
             self._request_trackers.pop(finished_req_id, None)
             self._unfinished_requests.pop(finished_req_id, None)
             self._preempted_req_ids.discard(finished_req_id)
 
         for req_id in scheduler_output.preempted_req_ids:
             self._preempted_req_ids.add(req_id)
+            # A preempted request's captured identity belongs to the attempt
+            # that was superseded: the next external load admission receives a
+            # new generation from note_transfer_attempt.
+            self._discard_transfer_generation(req_id)
             self._request_trackers.pop(req_id, None)
             # Preserve new allocations, including loads not yet scheduled for compute.
             if req_id not in self._newly_allocated_req_ids:
@@ -744,6 +777,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             scheduler_output.preempted_req_ids,
             self._async_loading_req_ids.copy(),
             cancelled_load_req_ids=cancelled_load_req_ids,
+            cancelled_load_generations=cancelled_load_generations,
         )
 
         writeback_starts = writeback_starts or {}

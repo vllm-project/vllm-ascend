@@ -437,11 +437,17 @@ class AscendConnectorMetadata(KVConnectorMetadata):
         loading_req_ids: set[str] | None = None,
         *,
         cancelled_load_req_ids: set[str] | None = None,
+        cancelled_load_generations: dict[str, int] | None = None,
     ):
         self.requests: list[ReqMeta] = []
         self.preempted_req_ids = preempted_req_ids
         self.loading_req_ids = loading_req_ids or set()
         self.cancelled_load_req_ids = cancelled_load_req_ids if cancelled_load_req_ids is not None else set()
+        # The transfer-attempt identity of each cancelled load the worker must
+        # acknowledge (the scheduler role consumed the attempt's identity when
+        # it admitted the load). Additive: empty on cores without the
+        # terminal-identity contract.
+        self.cancelled_load_generations = cancelled_load_generations if cancelled_load_generations is not None else {}
         self.scheduler_gva_read_lease: SchedulerGvaReadLease | None = None
         self.snapshot_batch_id: str | None = None
 
