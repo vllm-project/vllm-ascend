@@ -305,6 +305,9 @@ def test_single_lora_triton_v2_aclgraph_alternating_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Alternating LoRA-active and base-only batches under V2 + torch.compile."""
+    # Bound OpenMP threads in spawned engine workers, matching the vllm-ascend
+    # images' default on CI hosts where CPU quota can otherwise be throttled.
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1")
 
