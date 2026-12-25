@@ -181,6 +181,7 @@ def _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled):
         ("sparse", True),
         ("full_sparse", True),
         ("c8", True),
+        ("c8_int8", True),
     ],
 )
 def test_main_allocator_attention_layout(
@@ -194,7 +195,7 @@ def test_main_allocator_attention_layout(
         block_size=block_size,
         num_kv_heads=2,
         head_size=64,
-        dtype=torch.float16,
+        dtype=torch.int8 if cache_kind == "c8_int8" else torch.float16,
         **extra_args,
     )
     num_blocks = 3
@@ -213,6 +214,7 @@ def test_main_allocator_attention_layout(
     )
     impl_cls = {
         "c8": AscendC8AttentionBackendImpl,
+        "c8_int8": AscendC8AttentionBackendImpl,
     }.get(cache_kind, AscendAttentionBackendImpl)
     impl = impl_cls.__new__(impl_cls)
     impl.sliding_window = extra_args.get("sliding_window")
@@ -4747,7 +4749,8 @@ def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():
     )["layer.0"]
     assert k.shape == (2, 2, 128, 64) and v.shape == (2, 2, 128, 64)
     assert k.data_ptr() == quant_backing.data_ptr()
-    assert v.data_ptr() == quant_backing.data_ptr() + k[0].nbytes
+    assert k.is_contiguous() and v.is_contiguous()
+    assert v.data_ptr() == quant_backing.data_ptr() + k.nbytes
     _assert_runtime_views_isolated(quant_backing, (k, v))
 
     padded_spec = FullAttentionSpec(

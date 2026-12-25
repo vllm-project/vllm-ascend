@@ -403,6 +403,19 @@ class TestExtensibleViews(unittest.TestCase):
             self.assertTrue(k.is_contiguous() and v.is_contiguous())
             self.assertEqual(v.data_ptr() - k.data_ptr(), 6 * self.page)
 
+    def test_dense_c8_uses_separate_contiguous_planes(self):
+        spec = replace(self.spec, dtype=torch.int8)
+        page = spec.page_size_bytes
+        group = replace(self.group, kv_cache_spec=spec)
+        tensor = KVCacheTensor(16 * page, self.names, 8 * page, page)
+        config = replace(self.config, kv_cache_tensors=[tensor])
+        placement = attn_utils.plan_extensible_segments(config, self.layout, [group], [16], page)
+        backing = torch.empty(placement.kv_cache_tensors[0].size, dtype=torch.uint8)
+        views = attn_utils.create_kv_cache_runtime_views(placement, backing, [group], [16], {}, self.layout)
+        for key, value in views.values():
+            self.assertTrue(key.is_contiguous() and value.is_contiguous())
+            self.assertEqual(value.data_ptr() - key.data_ptr(), 4 * page)
+
     def test_component_aliases_must_share_boundaries(self):
         spec = AscendSFAIndexerCacheSpec(
             block_size=16, num_kv_heads=1, head_size=8, dtype=torch.int8, scale_dim=2, scale_dtype=torch.float16

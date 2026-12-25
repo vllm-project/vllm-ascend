@@ -1173,6 +1173,7 @@ def _allocate_kv_cache(
                 if (
                     (backend is None or not backend.is_sparse())
                     and not dense_hnd
+                    and not (backend is AscendAttentionBackend and backend.uses_contiguous_cache_components(layer_spec))
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
                 ):

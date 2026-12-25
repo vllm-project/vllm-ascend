@@ -31,6 +31,19 @@ LARGE_HEAD_PREFILL_PATH = "vllm_ascend.device.utils.npu_large_head_prefill_atten
 
 
 class TestAttentionGraphHelpers(TestBase):
+    def test_scalar_c8_scales_cover_all_decode_channels(self):
+        impl = object.__new__(AscendC8AttentionBackendImpl)
+        impl.num_kv_heads, impl.head_size = 2, 128
+        layer = SimpleNamespace(
+            k_cache_scale=torch.tensor([2.0]),
+            v_cache_scale=torch.tensor([4.0]),
+            k_cache_offset=torch.zeros(1),
+            v_cache_offset=torch.zeros(1),
+        )
+        impl._prepare_c8_scales(layer, torch.device("cpu"))
+        torch.testing.assert_close(layer._c8_k_aq_scale_nz_bnsd, torch.full((2, 1, 128), 2.0))
+        torch.testing.assert_close(layer._c8_v_aq_scale_nz_bnsd, torch.full((2, 1, 128), 4.0))
+
     @patch("vllm_ascend.attention.utils.using_paged_attention", return_value=True)
     def test_pa_contiguous_cache_requirement_is_limited_to_normal_impl(self, mock_using_pa):
         config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))

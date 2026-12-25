@@ -84,6 +84,13 @@ def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
 
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: AttentionSpec) -> bool:
+        # Dense C8 uses PA_NZ. Strided K/V can trigger a copy of the entire
+        # virtual capacity during warmup, and FIA rejects it during capture.
+        # QFA INT8 has a separate packet layout with an embedded K descale.
+        return cls is AscendAttentionBackend and spec.dtype == torch.int8 and spec.state_content_bytes is None
+
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so GQA (and its
     # fa_v1.AscendFlashAttentionBackend subclass) stays compatible with
     # heterogeneous DCP/DSpark drafts, Kimi K3.1 BLHNC caches, and Qwen4 QSA /
@@ -1630,7 +1637,7 @@ class AscendC8AttentionBackendImpl(AscendAttentionBackendImpl):
 
         def _shard_and_reshape(raw: torch.Tensor) -> torch.Tensor:
             if raw.numel() == 1:
-                return raw.to(device=device)
+                return raw.to(device=device).expand(1, self.num_kv_heads, self.head_size).contiguous()
             expected = self.num_kv_heads * self.head_size
             if raw.numel() != expected:
                 total_kv_heads = raw.numel() // self.head_size
