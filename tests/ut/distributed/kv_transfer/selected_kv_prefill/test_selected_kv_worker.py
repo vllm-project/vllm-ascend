@@ -850,13 +850,13 @@ def test_ineligible_step_loads_only_valid_request_after_preparation_error(patche
     rt.close()
 
 
-@P("sel,hist,expired", [(False, 128, False), (True, 128, False), (True, 129, False), (True, 129, True)])
-def test_registered_c8_queues_keep_indexer_scale_tail_and_writes(monkeypatch, patched_npu_env, sel, hist, expired):
+@P("sel,hist,expire_layer", [(False, 128, None), (True, 128, None), (True, 129, None), (True, 129, 0), (True, 129, 1)])
+def test_registered_c8_queues_keep_indexer_scale_tail_and_writes(monkeypatch, patched_npu_env, sel, hist, expire_layer):
     monkeypatch.setattr(attention_fence, "_attention_load_gate", None)
     case = ct.registered_sfa(selected=sel)
     worker, cache, be = case.worker, case.worker.kv_cache_config, case.worker.m_store
     if sel:
-        monkeypatch.setattr("torch.ops._C_ascend_selected_kv_v1", MagicMock(), raising=False)
+        monkeypatch.setattr("torch.ops._C_ascend_selected_kv_v1", ops := MagicMock(), raising=False)
         extra = cache.kv_transfer_config.kv_connector_extra_config
         extra[ct.layerwise_cache_layout.LAYERWISE_REUSE_BACKING_BYTES] = cache.kv_cache_tensors[0].size
     with patch.object(worker.layerwise_backend, "create_scheduler_client"):
@@ -891,10 +891,11 @@ def test_registered_c8_queues_keep_indexer_scale_tail_and_writes(monkeypatch, pa
         if hist == 129:
             reads.extend((ptr + 2 * size, size, tail + offset) for ptr, size, offset in columns)
         writes = [(ptr + 3 * size, size, dst + offset) for ptr, size, offset in columns]
-        with _drive_queues(worker, meta, layer, reads, [] if expired else writes):
+        if layer == expire_layer:
+            worker._step_lease_deadline = 0.0
+        skip_put = expire_layer is not None and layer >= expire_layer
+        with _drive_queues(worker, meta, layer, reads, [] if skip_put else writes):
             if sel:
-                if expired and layer == 0:
-                    worker._step_lease_deadline = 0.0
                 e = rt.entries[layer]
                 rt.before_attention(e.layer_name, topk, e.caches, **bkw, page_rows=e.page_rows)
                 rt.after_attention(e.layer_name)
@@ -905,9 +906,11 @@ def test_registered_c8_queues_keep_indexer_scale_tail_and_writes(monkeypatch, pa
         worker.wait_for_previous_save()
     assert worker.get_finished(set(), meta) == (set(), set())
     # Expiry prevents the direct load of block 1 and publication of block 3.
-    assert worker.get_block_ids_with_load_errors() == ({1, 3} if expired else set())
+    assert worker.get_block_ids_with_load_errors() == ({1, 3} if expire_layer is not None else set())
     worker.shutdown()
-    if expired:
+    if expire_layer is not None:
+        assert ops.selected_kv_inplace_copy.call_count == expire_layer
+        assert not worker.kv_send_thread.write_results
         be.batch_write_finish.assert_not_called()
         be.batch_remove_lease.assert_not_called()
         return
@@ -983,11 +986,16 @@ def test_shutdown_retains_owners_until_join_and_sync(monkeypatch, patched_npu_en
     assert order == (["join"] if case == "timeout" else ["join", "sync"])
 
 
-@P("cancelled", [False, True])
-def test_wait_for_previous_save_distinguishes_soft_load_errors_from_cancellation(cancelled):
+@P("signal", ["failed_request", "load_aborted", "cancelled"])
+def test_wait_for_previous_save_distinguishes_soft_load_errors_from_cancellation(signal):
     worker = ct.make_pool_worker()
-    signal = worker._step_cancelled if cancelled else worker._layer_load_aborted
-    signal.set()
+    cancelled = signal == "cancelled"
+    if signal == "failed_request":
+        worker._failed_requests.add("bad")
+    elif cancelled:
+        worker._step_cancelled.set()
+    else:
+        worker._layer_load_aborted.set()
     assert worker._has_unretired_step() is cancelled
     assert worker.has_preparation_load_errors() is not cancelled
     worker.wait_for_previous_save()

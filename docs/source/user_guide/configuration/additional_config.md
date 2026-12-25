@@ -519,9 +519,10 @@ return status even after the local deadline.
 Without a live lease, the worker falls back to full SDMA before publishing
 the plan. After publication, the worker checks the lease before each new
 direct read. If a check detects expiry, the worker skips the remaining
-direct reads and disables further saves for that step. It still waits for
-reads already submitted and reports load failures for blocks missing a
-direct read.
+direct reads and disables further saves on that worker for the current
+step. Other ranks can still write, and PUTs already in progress can
+complete. The worker waits for reads already submitted and reports load
+failures for blocks missing a direct read.
 
 Native GET or snapshot save failures can also affect other requests in the
 batch. With multiple KV cache groups, block IDs can repeat across groups.
