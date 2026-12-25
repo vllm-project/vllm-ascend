@@ -79,6 +79,10 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Defer asynchronous Mamba state alignment synchronization and postprocess
+    # staging until after model forward on steady-state decode steps.
+    # Default: 0 (disabled). Valid values: 0 or 1. This configuration is not sensitive.
+    "VLLM_ASCEND_ASYNC_MAMBA_DEFER": lambda: _strict_binary_env("VLLM_ASCEND_ASYNC_MAMBA_DEFER", "0"),
     # Emit per-layer KVPool ranged transfer audit events. Default: 0 (disabled).
     # Valid values: 0 or 1. This configuration is not sensitive.
     "VLLM_ASCEND_KVPOOL_RANGE_DEBUG": lambda: _strict_binary_env("VLLM_ASCEND_KVPOOL_RANGE_DEBUG"),
