@@ -181,15 +181,12 @@ class TestFLAImportBoundaries(unittest.TestCase):
 
             def check_module(self, node, module):
                 # Importing a Kimi or GLM5Next submodule also loads its model package and FLA.
-                if (
-                    module.startswith(
-                        (
-                            "vllm.third_party.flash_linear_attention",
-                            "vllm.models.kimi_k3",
-                            "vllm.models.glm5next",
-                        )
+                if module.startswith(
+                    (
+                        "vllm.third_party.flash_linear_attention",
+                        "vllm.models.kimi_k3",
+                        "vllm.models.glm5next",
                     )
-                    or module.rsplit(".", 1)[-1] == "kda_projection"
                 ):
                     raise AssertionError(f"eager FLA import at line {node.lineno}: {module}")
 

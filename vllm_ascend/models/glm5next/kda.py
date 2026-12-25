@@ -3,6 +3,7 @@
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
 from dataclasses import replace
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -11,6 +12,7 @@ from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide, get_pcp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import (
@@ -39,9 +41,11 @@ from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
+    HeadParallelMergedColumnLinear,
     HeadParallelRowLinear,
     get_head_parallel_rank,
     get_head_parallel_size,
+    get_projection_parallel_size,
     load_head_shard,
 )
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
@@ -49,6 +53,7 @@ from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
+    from vllm.models.glm5next.common.kda import _Glm5NextMergedColumnParallelLinear
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
 
     from vllm_ascend.attention.gdn_attn_builder import (
@@ -122,7 +127,24 @@ class Glm5NextPCPMetadataMixin:
         return metadata
 
 
+@cache
+def _get_kda_projection_cls(use_head_parallel: bool) -> type["_Glm5NextMergedColumnParallelLinear"]:
+    # Upstream GLM imports FLA. Wait until the worker has selected its device.
+    from vllm.models.glm5next.common.kda import _Glm5NextMergedColumnParallelLinear
+
+    if not use_head_parallel:
+        return _Glm5NextMergedColumnParallelLinear
+
+    class _GlmHeadParallelLinear(_Glm5NextMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
+        # Pickle resolves this name through the module's __getattr__ in a fresh worker.
+        __qualname__ = "_GlmHeadParallelLinear"
+
+    return _GlmHeadParallelLinear
+
+
 def __getattr__(name: str):
+    if name == "_GlmHeadParallelLinear":
+        return _get_kda_projection_cls(True)
     # vLLM's GDN backend imports FLA through the FlashInfer KDA checkpoint
     # module. Defer the existing metadata exports until the caller needs them.
     if name == "GDNAttentionMetadata":
@@ -138,6 +160,27 @@ def __getattr__(name: str):
 
         return getattr(gdn_metadata, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _make_kda_input_projection(
+    input_size: int,
+    output_sizes: list[int],
+    *,
+    use_pcp_head_sharding: bool,
+    tp_group: GroupCoordinator | None = None,
+    **kwargs,
+) -> "_Glm5NextMergedColumnParallelLinear":
+    use_head_parallel = use_pcp_head_sharding or tp_group is not None
+    projection = _get_kda_projection_cls(use_head_parallel)
+    if use_head_parallel:
+        kwargs["tp_group"] = tp_group
+    return projection(
+        input_size,
+        output_sizes,
+        replicated_shard_ids=(4, 5),
+        tp_size=get_projection_parallel_size(tp_group),
+        **kwargs,
+    )
 
 
 def _fused_qkv_conv1d(
@@ -277,10 +320,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             iproj_group = get_qkv_iproj_tp_group()
             self.projection_tp = KDAInputProjectionTP(iproj_group, self.num_heads, self.head_dim)
 
-        # Upstream GLM imports FLA, so defer it until the worker has selected its device.
-        from vllm_ascend.models.glm5next.kda_projection import make_kda_input_projection
-
-        self.in_proj_qkvbfg_a = make_kda_input_projection(
+        self.in_proj_qkvbfg_a = _make_kda_input_projection(
             self.hidden_size,
             [
                 projection_size,  # q (shard 0)
