@@ -150,7 +150,17 @@ def build_fused_experts_input(
     use_expert_range_mask = (
         isinstance(thresholds, MoERangeMaskThresholds)
         and expert_map is not None
-        and topk_ids.numel() >= (thresholds.unquantized if quant_type == QuantType.NONE else thresholds.quantized)
+        and (
+            topk_ids.numel() >= (thresholds.unquantized if quant_type == QuantType.NONE else thresholds.quantized)
+            or (
+                0 < topk_ids.numel() <= thresholds.small_bf16_ep2_max
+                and quant_type == QuantType.NONE
+                and hidden_states.dtype == torch.bfloat16
+                and topk_weights.dtype == torch.float32
+                and not apply_router_weight_on_input
+                and layer.moe_config.ep_size == 2
+            )
+        )
         and layer.expert_placement_strategy == "linear"
         and not layer.moe_config.moe_parallel_config.enable_eplb
         and not layer.expert_map_manager.num_fused_shared_experts
@@ -176,6 +186,7 @@ def build_fused_experts_input(
         routing=MoeRouterInput(
             expert_map=expert_map,
             use_expert_range_mask=use_expert_range_mask,
+            router_ids_in_range=use_expert_range_mask and getattr(layer, "router_ids_in_range", False) is True,
             global_redundant_expert_num=global_redundant_expert_num,
             mc2_mask=mc2_mask,
             apply_router_weight_on_input=apply_router_weight_on_input,

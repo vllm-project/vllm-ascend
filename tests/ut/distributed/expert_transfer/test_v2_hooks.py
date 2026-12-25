@@ -263,7 +263,9 @@ def quant_methods(monkeypatch, request):
         routed_experts,
         "get_ascend_config",
         lambda: SimpleNamespace(
-            expert_offload_config=state.config, ascend_compilation_config=SimpleNamespace(enable_static_kernel=False)
+            enable_moe_range_mask=False,
+            expert_offload_config=state.config,
+            ascend_compilation_config=SimpleNamespace(enable_static_kernel=False),
         ),
     )
     monkeypatch.setattr(

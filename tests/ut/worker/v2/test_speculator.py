@@ -250,7 +250,9 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
         scheme.process_weights_after_loading(layer)
 
     ascend_config = SimpleNamespace(
-        enable_fused_mc2=1, ascend_compilation_config=SimpleNamespace(enable_static_kernel=False)
+        enable_moe_range_mask=False,
+        enable_fused_mc2=1,
+        ascend_compilation_config=SimpleNamespace(enable_static_kernel=False),
     )
     monkeypatch.setattr(model_loader, "get_model_loader", lambda _: TinyCheckpointLoader(load_config))
     monkeypatch.setattr("vllm.model_executor.model_loader.base_loader.process_weights_after_loading", process_weights)

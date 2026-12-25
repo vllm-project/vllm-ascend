@@ -529,6 +529,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             quant_type = getattr(method, "quant_type", QuantType.NONE)
         return quant_type
 
+    @property
+    def router_ids_in_range(self) -> bool:
+        """Only native top-k routers guarantee IDs without out-of-domain sentinels."""
+        return type(self.router) in (AscendFusedTopKRouter, AscendGroupedTopKRouter) and (
+            getattr(self.router, "custom_routing_function", None) is None
+        )
+
     def _select_experts(
         self,
         hidden_states: torch.Tensor,

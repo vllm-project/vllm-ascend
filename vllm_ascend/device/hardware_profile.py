@@ -324,10 +324,11 @@ class WeightLayoutPolicy(Enum):
 
 @dataclass(frozen=True, slots=True)
 class MoERangeMaskThresholds:
-    """Minimum routed ID counts for opt-in AllGather range masking."""
+    """Routed ID cutoffs for opt-in AllGather range masking."""
 
     quantized: int
     unquantized: int
+    small_bf16_ep2_max: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,7 +460,10 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             _device_type=AscendDeviceType.A2,
             # 910B3 eager dispatch benefits at 8192 rows for INT8 activations
             # and 16384 rows for BF16, both at top-k 6.
-            moe_range_mask_thresholds=MoERangeMaskThresholds(quantized=49_152, unquantized=98_304),
+            # 910B2 EP2 also benefits at decode and prefill sizes up to 4096 x top-k 8.
+            moe_range_mask_thresholds=MoERangeMaskThresholds(
+                quantized=49_152, unquantized=98_304, small_bf16_ep2_max=32_768
+            ),
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,

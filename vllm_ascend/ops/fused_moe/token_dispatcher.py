@@ -376,7 +376,9 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         )
         self._range_mask_bounds: tuple[torch.device, int, torch.Tensor, torch.Tensor] | None = None
 
-    def _expert_range_mask(self, topk_ids: torch.Tensor, first_expert_idx: int) -> torch.Tensor:
+    def _expert_range_mask(
+        self, topk_ids: torch.Tensor, first_expert_idx: int, global_num_experts: int | None = None
+    ) -> torch.Tensor:
         bounds = self._range_mask_bounds
         device = topk_ids.device
         if bounds is None or bounds[0] != device or bounds[1] != first_expert_idx:
@@ -385,6 +387,12 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             upper = topk_ids.new_full((), first_expert_idx + self.num_experts_local)
             bounds = self._range_mask_bounds = (device, first_expert_idx, lower, upper)
         _, _, lower, upper = bounds
+        # Only omit the outer bound when the router guarantees IDs in [0, E).
+        if global_num_experts is not None:
+            if first_expert_idx == 0:
+                return topk_ids < upper
+            if first_expert_idx + self.num_experts_local == global_num_experts:
+                return topk_ids >= lower
         return (topk_ids >= lower) & (topk_ids < upper)
 
     def token_dispatch(
@@ -456,7 +464,11 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 and global_redundant_expert_num == 0
                 and global_num_experts == ep_group.world_size * self.num_experts_local
             ):
-                mask = self._expert_range_mask(topk_ids, first_expert_idx)
+                mask = self._expert_range_mask(
+                    topk_ids,
+                    first_expert_idx,
+                    global_num_experts if token_dispatch_input.routing.router_ids_in_range else None,
+                )
             else:
                 mask = expert_map[topk_ids] != -1
             topk_weights = topk_weights * mask

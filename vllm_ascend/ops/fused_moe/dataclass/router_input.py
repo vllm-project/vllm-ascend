@@ -37,3 +37,4 @@ class MoeRouterInput:
     apply_router_weight_on_input: bool
     pertoken_scale: torch.Tensor | None = None
     use_expert_range_mask: bool = False
+    router_ids_in_range: bool = False
