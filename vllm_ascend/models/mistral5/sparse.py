@@ -139,6 +139,18 @@ def page_maps(table, slots, block):
     return kv_table, index_table, kv_slots, index_slots
 
 
+def _page_maps_for_forward(context, meta, table, slots, block):
+    if meta is None:
+        return page_maps(table, slots, block)
+
+    # Keep one graph-captured mapping per metadata object and cache block size.
+    cache = context.additional_kwargs.setdefault("mistral5_sparse_page_maps", {})
+    key = (id(meta), block)
+    if key not in cache:
+        cache[key] = page_maps(table, slots, block)
+    return cache[key]
+
+
 def native_attention(q, iq, weights, packed, index, kv_table, index_table, cu_q, lens, topk):
     # LightningIndexer requires eight heads. Only Nano needs zero-weight padding.
     padding = 8 - iq.size(1)
@@ -179,7 +191,8 @@ def native_attention(q, iq, weights, packed, index, kv_table, index_table, cu_q,
 
 def sparse_mqa(layer, indexer, x, q, k, v):
     iq, ik, w = indexer(x)
-    metadata = get_forward_context().attn_metadata
+    context = get_forward_context()
+    metadata = context.attn_metadata
     meta = None if metadata is None else metadata[layer.layer_name]
     n = len(q) if meta is None else meta.num_actual_tokens
     if not n:
@@ -206,7 +219,8 @@ def sparse_mqa(layer, indexer, x, q, k, v):
         table = meta.block_tables[: len(lens)]
     packed = cache.view(-1, block // _KV_SUBBLOCKS, 1, _KV_WIDTH)
     index = cache.view(-1, block, 1, _INDEX_WIDTH)
-    kv_table, index_table, kv_slots, index_slots = page_maps(table, slots, block)
+    maps = _page_maps_for_forward(context, meta, table, slots, block)
+    kv_table, index_table, kv_slots, index_slots = maps
     DeviceOperator.scatter_cache(packed.view(-1, _KV_WIDTH), kv_slots.view(-1, 1), torch.cat((k[:n], v[:n]), -1))
     DeviceOperator.scatter_cache(index.view(-1, _INDEX_WIDTH), index_slots.view(-1, 1), ik[:n])
     out = native_attention(
