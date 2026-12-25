@@ -1,0 +1,40 @@
+OUTPUT: 
+
+```python
+class ListNode:
+    def __init__(self, val=0, next=None):
+        self.val = val
+        self.next = next
+
+def reverse_linked_list(head):
+    """
+    Reverse a singly linked list.
+    
+    Args:
+        head: The head node of the linked list.
+        
+    Returns:
+        The new head of the reversed linked list.
+    """
+    # Initialize pointers
+    prev = None
+    current = head
+    
+    # Traverse the list and reverse the links
+    while current:
+        # Store the next node
+        next_node = current.next
+        
+        # Reverse the link
+        current.next = prev
+T3_SMOKE_OK
+(EngineCore pid=5316) INFO 12-23 14:45:04 [core.py:1313] [shutdown] EngineCore: trigger received signal=SIGTERM
+(EngineCore pid=5316) INFO 12-23 14:45:04 [core.py:1432] [shutdown] EngineCore: start mode=abort timeout=0s
+(EngineCore pid=5316) INFO 12-23 14:45:04 [core.py:1463] [shutdown] EngineCore: request processing complete; starting resource teardown
+(EngineCore pid=5316) INFO 12-23 14:45:04 [core.py:1326] [shutdown] EngineCore: exiting busy loop
+(EngineCore pid=5316) INFO 12-23 14:45:04 [multiproc_executor.py:429] [shutdown] Executor: waiting for worker exit count=2
+(Worker_TP0 pid=5323) INFO 12-23 14:45:04 [multiproc_executor.py:793] Parent process exited, terminating worker queues
+(EngineCore pid=5316) INFO 12-23 14:45:05 [multiproc_executor.py:436] [shutdown] Executor: all workers exited gracefully
+(EngineCore pid=5316) WARNING 12-23 14:45:06 [parallel_state.py:2142] torch._C._host_emptyCache() only available in Pytorch >=2.5
+WARNING 12-23 14:45:06 [utils.py:626] [shutdown] Process manager: force killing remaining processes count=1
+WARNING 12-23 14:45:06 [core_client.py:702] [shutdown] MPClient: engine core exited unexpectedly; starting cleanup
