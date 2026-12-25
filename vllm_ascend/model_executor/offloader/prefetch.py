@@ -20,7 +20,9 @@ from vllm.model_executor.offloader.prefetch import (
     _ModuleOffloader as VllmModuleOffloader,
 )
 
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
+from vllm_ascend.quantization.nz import NzCastSpec, fp4_nz_for_dtype, mxfp8_nz
+from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, is_internal_npu_format
 
 # mark
 _ASCEND_PREFETCH_NZ_WEIGHT_ATTR = "_vllm_ascend_prefetch_offload_nz_weight"
@@ -46,6 +48,29 @@ def _is_using_nz_weight(param: nn.Parameter) -> bool:
 
 def _is_prefetch_offload_nz_weight(param: nn.Parameter) -> bool:
     return bool(getattr(param, _ASCEND_PREFETCH_NZ_WEIGHT_ATTR, False))
+
+
+@dataclass(frozen=True)
+class _MxLayout:
+    shape: torch.Size
+    dtype: torch.dtype
+    spec: NzCastSpec
+    transposed: bool
+
+    def allocate(self, slot: torch.Tensor) -> torch.Tensor:
+        # Recreate the physical layout before restoring the logical GMM view.
+        source = slot[: self.shape.numel()].view(self.dtype).view(self.shape)
+        nz = self.spec.cast(source)
+        return nz.transpose(1, 2) if self.transposed else nz
+
+
+def _native_bytes(weight: torch.Tensor) -> torch.Tensor:
+    """Expose the complete NZ allocation, including padding, through an ND descriptor."""
+    storage = weight.untyped_storage()
+    size = int(torch_npu.get_storage_size(weight)) * weight.element_size()
+    if weight.storage_offset() != 0 or not 0 < size <= storage.nbytes():
+        raise ValueError("MXFP prefetch requires a complete zero-offset NZ allocation")
+    return torch.empty(0, device=weight.device, dtype=torch.uint8).set_(storage[:size], 0, (size,), (1,))
 
 
 @dataclass
@@ -208,21 +233,67 @@ class _ModuleOffloader(VllmModuleOffloader):
             whitelist_param_names=whitelist_param_names,
             layer_idx=layer_idx,
         )
+        self._mx_layouts: dict[str, _MxLayout] = {}
         self._wrap_process_weights_for_format_detection()
 
+    def _capture_mx_layout(self, name: str, param: nn.Parameter) -> _MxLayout | None:
+        path, _, weight_name = name.rpartition(".")
+        if weight_name not in ("w13_weight", "w2_weight") or param.ndim != 3 or not is_internal_npu_format(param):
+            return None
+
+        layer = self.module.get_submodule(path)
+        quant_type = getattr(layer, "quant_type", None)
+        if quant_type == QuantType.W4A8MXFP:
+            spec = fp4_nz_for_dtype(param.dtype)
+        elif quant_type == QuantType.W8A8MXFP:
+            spec = mxfp8_nz()
+            # The reload cache would otherwise keep each offloaded NZ allocation alive.
+            layer._mxfp8_moe_buffers.pop(weight_name, None)
+        else:
+            return None
+
+        # Packed FP4 can expose a transposed GMM view of the original NZ tensor.
+        transposed = not param.is_contiguous()
+        storage_view = param.transpose(1, 2) if transposed else param
+        if not storage_view.is_contiguous():
+            raise ValueError(f"Unsupported NZ weight strides for {name}")
+        return _MxLayout(storage_view.shape, param.dtype, spec, transposed)
+
     def _capture_static_buffer_formats_from_npu_params(self) -> None:
-        """
-        This function should be invoked during the `process_weights_after_loading`.
-        And during `process_weights_after_loading`, the weights would be loaded to NPU
-        for quantization and transformation of NPU formats.
-        So the format of weights could be figured out during the `process_weights_after_loading`.
-        This function is for checking the format of the weights,
-        and set a mark to param if its weights is in NZ format.
-        """
-        for param_offloader in self._param_offloaders.values():
+        """Capture the native layout before device_loading_context restores CPU storage."""
+        for name, param_offloader in self._param_offloaders.items():
             param = param_offloader._param
-            if _is_using_nz_weight(param):
+            if name in self._mx_layouts:
+                continue
+            layout = self._capture_mx_layout(name, param)
+            if layout is not None:
+                # Ascend 950 cannot copy CPU weights directly into an NZ destination.
+                self._mx_layouts[name] = layout
+                param.data = _native_bytes(param)
+            elif _is_using_nz_weight(param):
                 mark_prefetch_offload_nz_weight(param)
+
+    def assign_buffer_slot(self, pool: StaticBufferPool, slot_idx: int) -> None:
+        super().assign_buffer_slot(pool, slot_idx)
+        for name, layout in self._mx_layouts.items():
+            offloader = self._param_offloaders[name]
+            slot = offloader._gpu_buffer
+            assert slot is not None
+            # Each shared slot owns one native tensor. The upstream copy stream
+            # writes its bytes directly, while GMM consumes the NZ descriptor.
+            cached = getattr(slot, "_mx_slot", None)
+            if cached is None:
+                nz = layout.allocate(slot)
+                raw = _native_bytes(nz)
+                if raw.shape != slot.shape:
+                    raise ValueError(f"MXFP prefetch storage size mismatch for {name}")
+                slot.data = raw
+                slot._mx_slot = (layout, nz)
+            else:
+                saved_layout, nz = cached
+                if layout != saved_layout:
+                    raise ValueError(f"Conflicting MXFP layouts for prefetch slot {name}")
+            offloader._param.data = nz
 
     def _wrap_process_weights_for_format_detection(self) -> None:
         """maybe_trans_nz was called only in quantization scenario"""
