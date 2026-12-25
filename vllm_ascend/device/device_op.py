@@ -806,7 +806,7 @@ class BaseDeviceAdaptor:
         query = (
             packed_query
             if packed_query is not None
-            else (ql_nope.contiguous() if q_pe is None else torch.cat([ql_nope, q_pe], dim=-1))
+            else (ql_nope if q_pe is None or q_pe.shape[-1] == 0 else torch.cat([ql_nope, q_pe], dim=-1))
         )
         rope_head_dim = (
             sfa_impl.qk_rope_head_dim

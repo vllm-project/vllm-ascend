@@ -807,7 +807,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             pcp_has_global_prefill = has_requests_to_run_as_prefill(common_attn_metadata.pcp_context.global_batch)
         pcp_slot_mapping = common_attn_metadata.slot_mapping
         slot_mapping = pcp_slot_mapping[:num_input_tokens]
-        input_positions = common_attn_metadata.positions[:num_input_tokens].long()
+        input_positions = common_attn_metadata.positions[:num_input_tokens]
 
         block_size = self.kernel_block_size
 
@@ -830,6 +830,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         if self.nope:
             cos, sin = None, None
         else:
+            input_positions = input_positions.long()
             cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None), use_rope=self.use_rope)
 
         metadata = self.metadata_cls(  # type: ignore

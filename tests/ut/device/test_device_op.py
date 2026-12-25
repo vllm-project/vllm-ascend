@@ -695,3 +695,32 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+
+
+@pytest.mark.parametrize("q_pe_dim,contiguous", [(None, True), (0, True), (0, False), (8, True)])
+def test_kv_quant_sfa_skips_cat_for_empty_q_pe(q_pe_dim, contiguous):
+    ql_nope = torch.randn(2, 3, 16).transpose(0, 1)
+    if contiguous:
+        ql_nope = ql_nope.contiguous()
+    q_pe = None if q_pe_dim is None else torch.randn(3, 2, q_pe_dim)
+    rope_dim = 0 if q_pe_dim is None else q_pe_dim
+    sfa_impl = SimpleNamespace(scale=0.125, qk_rope_head_dim=rope_dim, is_kimi_k31=True)
+    stub = object()
+
+    with (
+        mock.patch("vllm_ascend.device.device_op.torch.cat", wraps=torch.cat) as mock_cat,
+        mock.patch.object(torch.ops._C_ascend, "npu_kv_quant_sparse_flash_attention_vllm", create=True) as mock_op,
+    ):
+        BaseDeviceAdaptor._execute_kv_quant_sparse_flash_attention_vllm(
+            sfa_impl, ql_nope, q_pe, stub, stub, stub, stub, stub
+        )
+
+    actual = mock_op.call_args.kwargs["query"]
+    assert actual.is_contiguous()
+    if rope_dim == 0:
+        mock_cat.assert_not_called()
+        torch.testing.assert_close(actual, ql_nope)
+        assert (actual is ql_nope) if contiguous else (actual.data_ptr() != ql_nope.data_ptr())
+    else:
+        mock_cat.assert_called_once()
+        torch.testing.assert_close(actual, torch.cat([ql_nope, q_pe], dim=-1))
