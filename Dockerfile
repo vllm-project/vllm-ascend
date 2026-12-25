@@ -14,7 +14,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-910b-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261222201300-910b-ubuntu22.04-py3.12
 
 WORKDIR /workspace
 
@@ -23,9 +23,9 @@ ARG TARGETPLATFORM
 RUN ARCH=${TARGETPLATFORM:-$(uname -m)}; \
     case "$ARCH" in \
         "linux/arm64"|"aarch64") \
-            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261214/aarch64/cann-910b-ops-transformer_9.3.0_linux-aarch64.run" ;; \
+            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261224/aarch64/cann-910b-ops-transformer_9.3.0_linux-aarch64.run" ;; \
         "linux/amd64"|"x86_64") \
-            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261214/x86_64/cann-910b-ops-transformer_9.3.0_linux-x86_64.run" ;; \
+            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261224/x86_64/cann-910b-ops-transformer_9.3.0_linux-x86_64.run" ;; \
         *) echo "Skipping unsupported architecture: $ARCH" && exit 0 ;; \
     esac && \
     wget --quiet "$OPS_TRANSFORMER_URL" -O /tmp/cann-910b-ops-transformer.run && \
