@@ -204,6 +204,14 @@ def register_model():
         "vllm_ascend.models.mistral_large4:AscendMistralLarge4ForCausalLM",
     )
     ModelRegistry.register_model(
+        "MuseGlimmerForCausalLM",
+        "vllm_ascend.models.muse_glimmer:AscendMuseGlimmerForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "MuseGlimmerForConditionalGeneration",
+        "vllm_ascend.models.muse_glimmer:AscendMuseGlimmerForCausalLM",
+    )
+    ModelRegistry.register_model(
         "MistralLarge4DSparkModel",
         "vllm_ascend.models.mistral_large4:AscendMistralLarge4DSparkForCausalLM",
     )
