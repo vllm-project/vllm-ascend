@@ -30,7 +30,8 @@ from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
 
 if TYPE_CHECKING:
     import torch
-    from vllm.distributed.weight_transfer.base import WeightSource
+
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import SyntheticWeightSource
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class WeightUpdateModelCase:
     # DeepSeek-V4.1 overrides it: Transformers has no ``deepseek_v41``, so its
     # layout comes from the published checkpoint's safetensors headers
     # (``DeepseekV41WeightSource`` in ``weight_source``).
-    weight_source_factory: Callable[[Any, torch.device], WeightSource] | None = None
+    weight_source_factory: Callable[[WeightUpdateModelCase, torch.device], SyntheticWeightSource] | None = None
     meta_config_attribute: str | None = None
     meta_model_builder: Callable[[Any], torch.nn.Module] | None = None
     checkpoint_model_prefix: str | None = None
@@ -93,7 +94,7 @@ class WeightUpdateModelCase:
         ]
 
 
-def _step5_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+def _step5_weight_source(case: WeightUpdateModelCase, device: torch.device) -> SyntheticWeightSource:
     from tests.e2e.common.rlhf.weight_transfer.weight_source import Step5WeightSource
 
     return Step5WeightSource(case, device)
@@ -162,7 +163,7 @@ QWEN35_CASE = WeightUpdateModelCase(
 )
 
 
-def _qwen38_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+def _qwen38_weight_source(case: WeightUpdateModelCase, device: torch.device) -> SyntheticWeightSource:
     """Payload source for Qwen3.8-Flash-Next with initialized PLE hash buffers."""
     # Imported lazily: ``weight_source`` imports this module.
     from tests.e2e.common.rlhf.weight_transfer.weight_source import Qwen38WeightSource
@@ -247,7 +248,7 @@ DEEPSEEK_V4_CASE = WeightUpdateModelCase(
 )
 
 
-def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+def _deepseek_v41_weight_source(case: WeightUpdateModelCase, device: torch.device) -> SyntheticWeightSource:
     """Payload source for DeepSeek-V4.1, which has no Transformers meta model."""
     # Imported lazily: ``weight_source`` imports this module, and the header
     # reader it needs is not part of every lane's import path.

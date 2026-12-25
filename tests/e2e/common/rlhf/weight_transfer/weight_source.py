@@ -27,6 +27,7 @@ import shutil
 import struct
 import sys
 import tempfile
+from abc import abstractmethod
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from functools import cache, cached_property
@@ -174,7 +175,7 @@ def _parameter_seed(name: str, payload_seed: int) -> int:
     return int.from_bytes(digest[:8], "little") % (2**63 - 1)
 
 
-class _SyntheticWeightSource(WeightSource):
+class SyntheticWeightSource(WeightSource):
     """Cache the layout, but generate fresh tensors for each checkpoint or update."""
 
     _metadata: list[ParamMeta]
@@ -248,6 +249,10 @@ class _SyntheticWeightSource(WeightSource):
             tensor = tensor.uniform_(-0.02, 0.02, generator=generator)
         return tensor.to(device=device, dtype=dtype)
 
+    @abstractmethod
+    def write_checkpoint(self, directory: str | Path) -> None:
+        """Write a cold-load checkpoint for the currently selected seed."""
+
     def _prepare_checkpoint_dir(self, directory: str | Path, *, asset_dir: Path | None = None) -> Path:
         """Copy the published config and tokenizer assets before any model-specific overrides."""
         target = Path(directory)
@@ -278,7 +283,7 @@ class _SyntheticWeightSource(WeightSource):
             yield name, tensor.to(self._transfer_device)
 
 
-class FixedRandomWeightSource(_SyntheticWeightSource):
+class FixedRandomWeightSource(SyntheticWeightSource):
     """Generate every reduced-model parameter deterministically on demand.
 
     A Transformers meta model or a shape adapter provides the checkpoint
@@ -791,7 +796,7 @@ def _dsv41_fetch_header(shard: str, model: str) -> dict:
     return header
 
 
-class DeepseekV41WeightSource(_SyntheticWeightSource):
+class DeepseekV41WeightSource(SyntheticWeightSource):
     """Generate the reduced V4.1 payload's tensors deterministically on demand.
 
     Checkpoint headers supply names and shapes. The case limits layer and
@@ -952,7 +957,7 @@ def _step5_meta_layout(backbone_dir: Path, reduced_config: dict) -> list[tuple[s
     return [(name, tuple(t.shape), str(t.dtype).removeprefix("torch.")) for name, t in sorted(state.items())]
 
 
-class Step5WeightSource(_SyntheticWeightSource):
+class Step5WeightSource(SyntheticWeightSource):
     """Generate identical CPU-sampled weights for startup loading and IPC."""
 
     _sample_on_cpu = True
@@ -994,7 +999,7 @@ def packed_buffer_size_for(source: WeightSource) -> int:
     return max(max_tensor_bytes + 128 * 2**20, 2**30)
 
 
-def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
+def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> SyntheticWeightSource:
     """Build the payload source a case declares, or the default random one.
 
     All sources expose an ordered list of ``ParamMeta`` objects through the
@@ -1006,7 +1011,7 @@ def make_weight_source(case: WeightUpdateModelCase, device: torch.device) -> Wei
 
 
 @contextlib.contextmanager
-def fixed_startup_checkpoint(source: WeightSource) -> Iterator[str]:
+def fixed_startup_checkpoint(source: SyntheticWeightSource) -> Iterator[str]:
     """Expose the source's payload as a throwaway startup-load checkpoint."""
     with tempfile.TemporaryDirectory(prefix=f"fixed-startup-{source.case_id}-") as directory:
         source.write_checkpoint(directory)
