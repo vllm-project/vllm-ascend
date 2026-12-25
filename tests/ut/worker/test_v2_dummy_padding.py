@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -7,7 +8,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
-from vllm.v1.worker.gpu.input_batch import set_dummy_context
+from vllm.v1.worker.gpu.input_batch import InputBatch, set_dummy_context
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
@@ -120,6 +121,23 @@ def test_partitioned_profile_dummy_is_a_fresh_prefill(buffers):
     assert batch.is_prefilling_np.all()
     np.testing.assert_array_equal(batch.prefill_len_np, batch.num_scheduled_tokens)
     assert not batch.num_computed_tokens_np.any()
+
+
+@pytest.mark.skipif(
+    "num_reqs_after_padding" not in signature(InputBatch.make_dummy).parameters, reason="Requires vLLM #77311"
+)
+def test_dummy_batch_clears_inactive_verification_rows(buffers):
+    buffers.seq_lens_np.fill(9)
+    buffers.seq_lens.fill_(9)
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(2, 6, buffers, uniform_token_count=3, num_reqs_after_padding=4)
+
+    assert batch.num_reqs == 2
+    assert batch.num_reqs_after_padding == 4
+    np.testing.assert_array_equal(batch.seq_lens_np, [3, 3, 0, 0])
+    np.testing.assert_array_equal(batch.seq_lens.numpy(), batch.seq_lens_np)
+    np.testing.assert_array_equal(batch.query_start_loc_np, [0, 3, 6, 6, 6])
+    assert not buffers.seq_lens_np[2:].any()
 
 
 def test_capture_without_dummy_scope_keeps_existing_layout(buffers):

@@ -113,6 +113,7 @@ class AscendInputBatch(InputBatch):
         is_padding: bool = True,
         uniform_token_count: int | None = None,
         is_prefill: bool = False,
+        num_reqs_after_padding: int | None = None,
     ) -> "AscendInputBatch":
         """Override the make_dummy method to calculate seq_lens_np."""
         # The incoming count includes graph padding. Save it for the model input
@@ -131,6 +132,7 @@ class AscendInputBatch(InputBatch):
             input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
+            **({"num_reqs_after_padding": num_reqs_after_padding} if num_reqs_after_padding is not None else {}),
             **(
                 {}
                 if vllm_version_is("0.35.0")

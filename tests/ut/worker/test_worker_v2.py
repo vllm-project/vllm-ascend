@@ -399,19 +399,21 @@ class TestNPUWorkerV2(TestBase):
         runner = worker.model_runner
         runner.supports_v2_triton_warmup.return_value = True
         runner.max_num_tokens = 8192
-        runner.req_states.req_id_to_index = requests = {"real": 1}
+        runner.req_states.req_id_to_index = requests = {}
         runner.req_states.remove_request.side_effect = requests.pop
         cache = runner.extensible_kv_cache
         cache.min_committed_blocks = 1
         events = []
         warmup.side_effect = lambda *args: events.append(runner.max_num_tokens)
         cache.commit.side_effect = lambda count, shrink: events.append(("commit", count, shrink))
-        runner.block_tables.clear_input_block_tables.side_effect = lambda: events.append("clear")
+        runner._remove_request.side_effect = requests.pop
+        runner.block_tables.redirect_writes_to_null_block = False
         cache.record_transient_peak.side_effect = lambda: events.append("peak")
         runner.capture_model.side_effect = lambda: events.append("capture")
         worker._warm_up_atb.side_effect = lambda: events.append("atb")
 
         def size(*args):
+            self.assertIs(runner.block_tables.redirect_writes_to_null_block, True)
             requests["_v2_mixed_warmup_0"] = 2
             events.append("size")
 
@@ -431,10 +433,11 @@ class TestNPUWorkerV2(TestBase):
             result = worker.compile_or_warm_up_model()
         reduce.assert_called_once_with(world.return_value.cpu_group, 8)
         self.assertEqual(result.num_kv_blocks, 7)
-        self.assertEqual(requests, {"real": 1})
+        self.assertEqual(requests, {})
+        self.assertIs(runner.block_tables.redirect_writes_to_null_block, False)
         self.assertEqual(
             events,
-            [8192, ("commit", 1, True), "clear", "size", "peak", ("commit", 1, True), "capture", "atb", "measure"],
+            [8192, ("commit", 1, True), "size", "peak", ("commit", 1, True), "capture", "atb", "measure"],
         )
 
     def test_compile_or_warm_up_model_skips_v2_warmup(self):

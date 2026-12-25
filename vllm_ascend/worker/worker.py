@@ -1290,21 +1290,18 @@ class NPUWorker(GPUWorker):
                     _release_warmup_requests(self.model_runner)
 
                 if extensible:
-                    from vllm.v1.worker.gpu.warmup import run_kv_cache_sizing_warmup
+                    from vllm.v1.worker.gpu.warmup import preserve_serving_state, run_kv_cache_sizing_warmup
 
                     cache = self.model_runner.extensible_kv_cache
                     cache.commit(cache.min_committed_blocks, shrink=True)
-                    self.model_runner.block_tables.clear_input_block_tables()
-                    try:
-                        with (
-                            eplb.suppress() if eplb is not None else nullcontext(),
-                            offload_manager.suppress_cache_observation()
-                            if offload_manager is not None
-                            else nullcontext(),
-                        ):
-                            run_kv_cache_sizing_warmup(self.model_runner, self.execute_model, self.sample_tokens)
-                    finally:
-                        _release_warmup_requests(self.model_runner)
+                    # The sizing steps run with only the null block mapped.
+                    # Redirect synthetic writes and restore the request pool before capture.
+                    with (
+                        preserve_serving_state(self.model_runner),
+                        eplb.suppress() if eplb is not None else nullcontext(),
+                        offload_manager.suppress_cache_observation() if offload_manager is not None else nullcontext(),
+                    ):
+                        run_kv_cache_sizing_warmup(self.model_runner, self.execute_model, self.sample_tokens)
                     cache.record_transient_peak()
                     if not self.model_config.enforce_eager:
                         cache.commit(cache.min_committed_blocks, shrink=True)
