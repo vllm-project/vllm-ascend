@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import torch
+import torch_npu
 
 # ``swap_blocks_batch`` direction code for device-to-device.
 _D2D = 2
@@ -47,6 +48,35 @@ def _rows_are_physically_packed(view: torch.Tensor) -> bool:
     return view[1].data_ptr() - view[0].data_ptr() == view[0].nbytes
 
 
+def _storage_matches_logical(tensor: torch.Tensor) -> bool:
+    """Whether an NPU tensor's storage is exactly its logical elements.
+
+    A FRACTAL_NZ tensor whose dimensions do not align to the fractal tile
+    carries padding in its storage: ``torch_npu.get_storage_size`` then reports
+    more elements than ``numel``. ``data_ptr``/``nbytes`` still follow the
+    logical view, so a raw ``nbytes`` copy truncates the trailing fractal tile
+    and misplaces stacked rows; such a tensor must fall back to ``copy_``.
+    Non-NPU tensors have no padded storage and always pass.
+    """
+    if tensor.device.type != "npu":
+        return True
+    return int(torch_npu.get_storage_size(tensor)) == tensor.numel()
+
+
+def _npu_format(tensor: torch.Tensor) -> int | None:
+    """Return the NPU storage format of a tensor, or ``None`` outside the NPU."""
+    if tensor.device.type != "npu":
+        return None
+    return int(torch_npu.get_npu_format(tensor))
+
+
+def _view_npu_format(view: Any) -> int | None:
+    """NPU storage format of one weight view, sampled from its first tensor."""
+    if isinstance(view, torch.Tensor):
+        return _npu_format(view)
+    return _npu_format(view[0]) if len(view) else None
+
+
 def _view_supports_raw_copy(view: Any) -> bool:
     """Whether one weight view exposes self-contained rows.
 
@@ -57,8 +87,11 @@ def _view_supports_raw_copy(view: Any) -> bool:
     commit.
     """
     if isinstance(view, torch.Tensor):
-        return _rows_are_physically_packed(view)
-    return len(view) == 0 or _rows_are_physically_packed(view[0])
+        return _storage_matches_logical(view) and _rows_are_physically_packed(view)
+    if len(view) == 0:
+        return True
+    first = view[0]
+    return _storage_matches_logical(first) and _rows_are_physically_packed(first)
 
 
 def _is_raw_copy_row_pair(dst_row: torch.Tensor, src_row: torch.Tensor) -> bool:
@@ -82,8 +115,9 @@ def copy_rows_swap_blocks(
     """Copy every ``dst[i] <- src[j]`` pair with one D2D batch memcpy.
 
     Returns ``False`` when the pair set needs the format-aware ``copy_`` path
-    (strided rows, mismatched schema, or a parameterized NZ cast); the caller
-    must then run that path instead. Row pairs that alias are skipped, and an
+    (strided rows, mismatched schema, a parameterized NZ cast, padded NZ
+    storage, or a source/destination NPU format mismatch); the caller must
+    then run that path instead. Row pairs that alias are skipped, and an
     empty selection succeeds without touching the device.
     """
     if not dst_rows:
@@ -94,6 +128,11 @@ def copy_rows_swap_blocks(
         return False
     for weights, buffers in zip(dst, src):
         if not _view_supports_raw_copy(weights) or not _view_supports_raw_copy(buffers):
+            return False
+        # A raw copy moves the bytes without going through the format-aware
+        # ``copy_``; a source and destination in different NPU formats (e.g.
+        # ND vs FRACTAL_NZ) must take the format-aware path instead.
+        if _view_npu_format(weights) != _view_npu_format(buffers):
             return False
 
     src_ptrs: list[int] = []

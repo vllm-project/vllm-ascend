@@ -132,6 +132,20 @@ class CopyRowsSwapBlocksTest(unittest.TestCase):
 
         self.op.assert_not_called()
 
+    def test_mismatched_npu_format_falls_back(self):
+        # ND destination vs FRACTAL_NZ source: a raw byte copy would be wrong.
+        dst, src = _views(1, 2)
+        formats = {id(dst[0]): 2, id(src[0]): 29}
+
+        with (
+            patch.object(torch.Tensor, "device", MagicMock(type="npu")),
+            patch.object(workspace_copy.torch_npu, "get_storage_size", side_effect=lambda t: t.numel(), create=True),
+            patch.object(workspace_copy.torch_npu, "get_npu_format", side_effect=lambda t: formats[id(t)], create=True),
+        ):
+            self.assertFalse(self._copy(dst, src, [0], [0]))
+
+        self.op.assert_not_called()
+
 
 class PhysicallyPackedRowsTest(unittest.TestCase):
     """The packing probe decides whether a row may move as one raw block."""
@@ -157,6 +171,25 @@ class PhysicallyPackedRowsTest(unittest.TestCase):
 
     def test_empty_list_is_accepted(self):
         self.assertTrue(workspace_copy._view_supports_raw_copy([]))
+
+    def test_npu_storage_size_must_match_numel(self):
+        # A FRACTAL_NZ weight whose dims are not tile-aligned carries padding:
+        # get_storage_size reports more elements than numel, even though
+        # data_ptr()/nbytes follow the logical view.
+        tensor = torch.zeros(2, 8)  # 16 elements
+        with patch.object(torch.Tensor, "device", MagicMock(type="npu")):
+            with patch.object(workspace_copy.torch_npu, "get_storage_size", return_value=24, create=True):
+                self.assertFalse(workspace_copy._storage_matches_logical(tensor))
+            with patch.object(workspace_copy.torch_npu, "get_storage_size", return_value=16, create=True):
+                self.assertTrue(workspace_copy._storage_matches_logical(tensor))
+
+    def test_padded_npu_view_falls_back_to_copy_(self):
+        view = torch.zeros(2, 8)  # 16 elements, padded storage would be 24
+        with (
+            patch.object(torch.Tensor, "device", MagicMock(type="npu")),
+            patch.object(workspace_copy.torch_npu, "get_storage_size", return_value=24, create=True),
+        ):
+            self.assertFalse(workspace_copy._view_supports_raw_copy(view))
 
 
 if __name__ == "__main__":

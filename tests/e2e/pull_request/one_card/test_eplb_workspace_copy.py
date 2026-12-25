@@ -126,6 +126,26 @@ def test_nz_expert_list_uses_batch_copy(internal_format_enabled):
         torch.testing.assert_close(got, want, rtol=0, atol=0)
 
 
+def test_padded_nz_falls_back_to_copy(internal_format_enabled):
+    """FRACTAL_NZ storage whose dims are not tile-aligned carries padding.
+
+    ``get_storage_size`` then exceeds ``numel`` while ``data_ptr``/``nbytes``
+    still follow the logical shape, so such weights must take the serial
+    ``copy_`` path instead of a raw ``nbytes`` memcpy.
+    """
+    shape = (2, 2048, 176)  # 176 is not a multiple of the int8 N1 tile (32)
+    dst = _nz(shape, 0)
+    src = _nz(shape, 7, seed=1)
+    assert int(torch_npu.get_storage_size(dst)) > dst.numel()
+    assert dst[1].data_ptr() - dst[0].data_ptr() == dst[0].nbytes  # the gap probe alone misses it
+
+    assert copy_rows_swap_blocks([dst], list(range(shape[0])), [src], list(range(shape[0]))) is False
+
+    _serial([dst], list(range(shape[0])), [src], list(range(shape[0])))
+    torch.npu.synchronize()
+    assert torch.equal(torch_npu.npu_format_cast(dst, 2), torch_npu.npu_format_cast(src, 2))
+
+
 def test_self_copy_is_a_no_op():
     dst, _ = _stacked(1, 4)
     before = [d.clone() for d in dst]
