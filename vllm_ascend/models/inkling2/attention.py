@@ -145,3 +145,4 @@ class AscendInkling2Attention(nn.Module):
             result = probs.reshape(kv_heads, -1, right - left) @ values[:, span]
             output[start:stop] = result.view(heads, stop - start, dim).transpose(0, 1)
         return output
+
