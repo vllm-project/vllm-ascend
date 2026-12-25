@@ -26,7 +26,7 @@ Convention:
 import torch
 
 T_MAX = 16  # Ascend TND fused-attention per-request query limit
-D_MAX = 6  # Default root plus draft levels (callers pass max_depth=... for deeper drafters)
+D_MAX = 6  # Default root plus draft levels (6 for MTP-5; callers pass max_depth explicitly for deeper trees)
 
 
 def chain(n: int) -> list[int]:
@@ -92,14 +92,14 @@ def ancestor_table(
     """Compute per-token root-first ancestor paths and depths.
 
     Returns:
-        ``(ancestors, depth)`` where ``ancestors`` has shape ``[T, max_depth]`` (``int32``,
-        padded with ``-1``, with ``ancestors[t, depth[t]] == local_pos``) and
+        ``(anc, depth)`` where ``anc`` has shape ``[T, max_depth]`` (``int32``,
+        padded with ``-1``, with ``anc[t, depth[t]] == local_pos``) and
         ``depth`` has shape ``[T]`` (``int32``).
     """
     total = parent.numel()
     if total == 0:
         return torch.empty((0, max_depth), dtype=torch.int32), torch.empty((0,), dtype=torch.int32)
-    ancestors_list = [[-1] * max_depth for _ in range(total)]
+    anc_list = [[-1] * max_depth for _ in range(total)]
     depth_list = [0] * total
     p = parent.tolist()
     for bos, eos in _requests(query_start_loc):
@@ -108,5 +108,5 @@ def ancestor_table(
             path = [0] if i == 0 else paths[p[bos + i]] + [i]
             paths.append(path)
             depth_list[bos + i] = len(path) - 1
-            ancestors_list[bos + i][: len(path)] = path
-    return torch.tensor(ancestors_list, dtype=torch.int32), torch.tensor(depth_list, dtype=torch.int32)
+            anc_list[bos + i][: len(path)] = path
+    return torch.tensor(anc_list, dtype=torch.int32), torch.tensor(depth_list, dtype=torch.int32)
