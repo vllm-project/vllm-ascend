@@ -1,15 +1,12 @@
 # HiSparse on Ascend
 
-This guide explains how to configure and verify HiSparse for sparse MLA (SFA)
-and QSA on Ascend.
+This document introduces HiSparse on Ascend, which keeps a Host mirror of sparse MLA KV rows and refills only the missing rows selected by attention to reduce the NPU cache capacity needed for long contexts, and describes how to configure, verify, and tune it for sparse RoPE MLA/SFA models served by Model Runner V2 on A3 and 950PR&950DT Products.
 
 ## Feature Introduction
 
 HiSparse keeps a Host mirror of KV rows and refills only the missing
 rows selected by attention. This reduces the NPU cache capacity needed for long
-contexts. The Ascend backend is experimental. Build the arch22 custom operators
-for A3. On 950PR&950DT Products, build the SIMT operators with a SIMT-capable
-CANN 9.2 toolchain.
+contexts. The Ascend backend is experimental.
 
 ### Working Principle
 
