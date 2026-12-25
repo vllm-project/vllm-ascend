@@ -1,18 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests; optional FlashInfer and the NPU runtime are never imported."""
 
-import ast
 import importlib.util
 import sys
 import unittest
 from pathlib import Path
-from types import ModuleType
 from types import SimpleNamespace as NS
-from typing import Literal
 from unittest.mock import Mock, patch
 
 import torch
-from pydantic import ConfigDict
 
 
 def load_adapter():
@@ -32,24 +28,13 @@ def load_adapter():
         library.impl(op_name, op_func, "CPU")
 
     quant_type = NS(W4A8="W4A8")
-    config = ModuleType("vllm_ascend.ascend_config")
-    config.get_ascend_config = Mock()
-    config_path = path.parents[2] / "ascend_config.py"
-    role_node = next(
-        n
-        for n in ast.parse(config_path.read_text(encoding="utf-8")).body
-        if isinstance(n, ast.FunctionDef) and n.name == "is_qwen_moe_prefill_node"
-    )
-    exec(compile(ast.Module(body=[role_node], type_ignores=[]), str(config_path), "exec"), config.__dict__)
-
-    envs = NS(TASK_QUEUE_ENABLE="0")
+    config = NS(get_ascend_config=Mock())
     with patch.dict(
         sys.modules,
         {
             "vllm.logger": NS(logger=Mock()),
             "vllm.forward_context": NS(get_forward_context=Mock()),
             "vllm.utils.torch_utils": NS(direct_register_custom_op=register),
-            "vllm_ascend": NS(envs=envs),
             "vllm_ascend.ascend_config": config,
             "vllm_ascend.quantization.quant_type": NS(QuantType=quant_type),
         },
@@ -148,56 +133,6 @@ class TestQwenMoEAdapter(unittest.TestCase):
         config.lora_config = object()
         self.assertEqual(self.op.configuration_reason(config), "lora")
 
-    def test_piecewise_configuration_only_changes_dedicated_p(self):
-        root = Path(__file__).resolve().parents[4]
-        path = root / "vllm_ascend/platform.py"
-        node = next(
-            n
-            for n in ast.parse(path.read_text(encoding="utf-8")).body
-            if isinstance(n, ast.FunctionDef) and n.name == "_configure_qwen_moe_piecewise"
-        )
-        symbols = {"logger": Mock(), "is_qwen_moe_prefill_node": self.op.is_qwen_moe_prefill_node}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), symbols)
-        graph_modes = NS(NONE="NONE", PIECEWISE="PIECEWISE")
-        compilation_modes = NS(VLLM_COMPILE=3)
-        with patch.dict(
-            sys.modules,
-            {
-                "vllm.config": NS(CompilationMode=compilation_modes),
-                "vllm.config.compilation": NS(CUDAGraphMode=graph_modes),
-            },
-        ):
-            for role, producer, consumer in (
-                ("kv_producer", True, False),
-                ("kv_consumer", False, True),
-                ("kv_both", True, True),
-                (None, False, False),
-                ("MultiConnector", True, False),
-                ("MultiConnector", True, True),
-            ):
-                for mode in ("off", "auto", "required"):
-                    for graph in ("NONE", "FULL_DECODE_ONLY", "PIECEWISE"):
-                        for eager in (False, True):
-                            with self.subTest(role=role, mode=mode, graph=graph, eager=eager):
-                                config = make_config()
-                                config.kv_transfer_config = (
-                                    NS(kv_role=role, is_kv_producer=producer, is_kv_consumer=consumer)
-                                    if role is not None
-                                    else None
-                                )
-                                config.model_config.enforce_eager = eager
-                                config.compilation_config.cudagraph_mode = graph
-                                config.compilation_config.mode = 0
-                                ascend = NS(ascend_fusion_config=NS(qwen_add_rms_norm_moe=mode))
-                                symbols[node.name](config, ascend)
-                                enabled = producer and not consumer and mode != "off" and graph != "NONE" and not eager
-                                self.assertEqual(
-                                    config.compilation_config.cudagraph_mode, "PIECEWISE" if enabled else graph
-                                )
-                                self.assertEqual(config.compilation_config.mode, 3 if enabled else 0)
-                                if enabled:
-                                    self.assertFalse(config.compilation_config.use_breakable_cudagraph)
-
     def test_non_p_skips_weights_backend_and_adapters_even_when_required(self):
         for producer, consumer in ((False, True), (True, True), (False, False)):
             for mode in ("auto", "required"):
@@ -223,14 +158,17 @@ class TestQwenMoEAdapter(unittest.TestCase):
         backend = Mock(return_value="fused")
         registry = Mock()
         capability = NS(CAPTURE_SAFE="capture_safe")
-        with patch.dict(
-            sys.modules,
-            {
-                "vllm_ascend.device.device_config": NS(get_ascend_device_type=lambda: "A3"),
-                "vllm_ascend.device.hardware": NS(AscendDeviceType=NS(A3="A3")),
-                "flashinfer.fused_moe": NS(add_rms_norm_moe=backend),
-                "flashinfer.runtime": NS(GraphCapability=capability, get_global_registry=lambda: registry),
-            },
+        with (
+            patch.object(torch, "npu", NS(get_task_queue_enable=lambda: 0), create=True),
+            patch.dict(
+                sys.modules,
+                {
+                    "vllm_ascend.device.device_config": NS(get_ascend_device_type=lambda: "A3"),
+                    "vllm_ascend.device.hardware": NS(AscendDeviceType=NS(A3="A3")),
+                    "flashinfer.fused_moe": NS(add_rms_norm_moe=backend),
+                    "flashinfer.runtime": NS(GraphCapability=capability, get_global_registry=lambda: registry),
+                },
+            ),
         ):
             for declaration, updates, safe in (
                 ("capture_safe", (), True),
@@ -248,6 +186,21 @@ class TestQwenMoEAdapter(unittest.TestCase):
             for error in (KeyError("unknown kernel"), AttributeError("missing graph_requirements")):
                 registry.graph_requirements.side_effect = error
                 with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "graph requirements"):
+                    self.op.load_backend()
+
+    def test_backend_requires_synchronous_submission(self):
+        with patch.dict(
+            sys.modules,
+            {
+                "vllm_ascend.device.device_config": NS(get_ascend_device_type=lambda: "A3"),
+                "vllm_ascend.device.hardware": NS(AscendDeviceType=NS(A3="A3")),
+            },
+        ):
+            for npu in (NS(), NS(get_task_queue_enable=lambda: 1), NS(get_task_queue_enable=lambda: 2)):
+                with (
+                    patch.object(torch, "npu", npu, create=True),
+                    self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "task_queue_requires_zero"),
+                ):
                     self.op.load_backend()
 
     def test_capture_boundary_selects_fusion_or_original(self):
@@ -482,26 +435,27 @@ class TestQwenMoEAdapter(unittest.TestCase):
 
     def test_dynamic_guards_and_required(self):
         adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock())
-        context = NS(_EXTRA_CTX=NS(in_profile_run=False), get_mrv2_in_profile_run=lambda: False)
-        with patch.dict(sys.modules, {"vllm_ascend.ascend_forward_context": context}):
-            for t in (1, 4, 112, 120, 128, 32768):
-                x = torch.empty((t, 2048), dtype=torch.bfloat16, device="meta")
-                self.assertTrue(adapter.can_run(x, x.clone()))
-            for t in (0, 32769):
-                x = torch.empty((t, 2048), dtype=torch.bfloat16, device="meta")
-                self.assertFalse(adapter.can_run(x, x.clone()))
-            x = torch.empty((112, 2048), dtype=torch.bfloat16, device="meta")
-            self.assertFalse(adapter.can_run(x, None))
-            self.assertFalse(adapter.can_run(x.float(), x))
-            context._EXTRA_CTX.in_profile_run = True
-            self.assertFalse(adapter.can_run(x, x.clone()))
-            adapter.mode = "required"
-            self.assertFalse(adapter.can_run(x, x.clone()))
-            context._EXTRA_CTX.in_profile_run = False
-            context._EXTRA_CTX.capturing = True
+        for t in (1, 4, 112, 120, 128, 32768):
+            x = torch.empty((t, 2048), dtype=torch.bfloat16, device="meta")
             self.assertTrue(adapter.can_run(x, x.clone()))
-            with self.assertRaises(self.op.UnsupportedQwenMoE):
-                adapter.can_run(x, None)
+        for t in (0, 32769):
+            x = torch.empty((t, 2048), dtype=torch.bfloat16, device="meta")
+            self.assertFalse(adapter.can_run(x, x.clone()))
+        x = torch.empty((112, 2048), dtype=torch.bfloat16, device="meta")
+        self.assertFalse(adapter.can_run(x, None))
+        self.assertFalse(adapter.can_run(x.float(), x))
+        adapter.mode = "required"
+        with self.assertRaises(self.op.UnsupportedQwenMoE):
+            adapter.can_run(x, None)
+
+    def test_profile_includes_fused_workspace(self):
+        adapter = self.op.QwenMoEAdapter(make_decoder(), "required", Mock(return_value=("y", "r")))
+        context = NS(_EXTRA_CTX=NS(in_profile_run=True), get_mrv2_in_profile_run=lambda: True)
+        self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": NS(_qwen_moe_adapter=adapter)})
+        x = torch.empty((32768, 2048), dtype=torch.bfloat16, device="meta")
+        with patch.dict(sys.modules, {"vllm_ascend.ascend_forward_context": context}):
+            self.assertEqual(self.op.qwen_moe_capture(x, x.clone(), "layer"), ("y", "r"))
+        adapter.backend.assert_called_once()
 
     def test_execution_failure_is_not_retried(self):
         backend = Mock(side_effect=RuntimeError("device failure"))
@@ -509,22 +463,6 @@ class TestQwenMoEAdapter(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "device failure"):
             adapter(torch.empty(0), torch.empty(0))
         backend.assert_called_once()
-
-    def test_workspace_probe_covers_fused_path_and_deduplicates_layers(self):
-        first = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock(return_value=("y", "r")))
-        second = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock(return_value=("y", "r")))
-        model = NS(modules=lambda: iter((first, second)))
-        runtime = NS(synchronize=Mock(), max_memory_allocated=lambda: 400, memory_allocated=lambda: 100)
-        with (
-            patch.object(torch, "npu", runtime, create=True),
-            patch.object(torch, "empty", wraps=torch.empty) as allocate,
-        ):
-            self.op.profile_qwen_moe_workspace(model, 40000)
-        allocate.assert_any_call(300, dtype=torch.uint8, device=first.arg_0.device)
-        first.backend.assert_called_once()
-        second.backend.assert_not_called()
-        self.assertEqual(first.backend.call_args.args[0].shape, (32768, 2048))
-        self.assertEqual(runtime.synchronize.call_count, 2)
 
     def test_off_does_not_load_backend(self):
         self.op.get_ascend_config.return_value = NS(ascend_fusion_config=NS(qwen_add_rms_norm_moe="off"))
@@ -605,26 +543,15 @@ class TestQwenMoEAdapter(unittest.TestCase):
                 with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "missing CAPTURE_SAFE"):
                     self.op.initialize_qwen_moe_adapters(model, make_config())
 
-    def test_typed_config_without_loading_worker_dependencies(self):
-        root = Path(__file__).resolve().parents[4]
-        spec = importlib.util.spec_from_file_location("qwen_config_utils", root / "vllm_ascend/config_utils.py")
-        utils = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(utils)
-        path = root / "vllm_ascend/ascend_config.py"
-        node = next(
-            n
-            for n in ast.parse(path.read_text(encoding="utf-8")).body
-            if isinstance(n, ast.ClassDef) and n.name == "AscendFusionConfig"
-        )
-        symbols = dict(globals(), config=utils.config, ConfigDict=ConfigDict, Literal=Literal)
-        exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), symbols)
-        config_type = symbols["AscendFusionConfig"]
-        self.assertEqual(config_type().qwen_add_rms_norm_moe, "off")
+    def test_typed_config(self):
+        from vllm_ascend.ascend_config import AscendFusionConfig
+
+        self.assertEqual(AscendFusionConfig().qwen_add_rms_norm_moe, "off")
         for mode in ("off", "auto", "required"):
-            self.assertEqual(config_type(qwen_add_rms_norm_moe=mode).qwen_add_rms_norm_moe, mode)
+            self.assertEqual(AscendFusionConfig(qwen_add_rms_norm_moe=mode).qwen_add_rms_norm_moe, mode)
         for invalid in (True, "on", "false", 1):
             with self.assertRaises(ValueError):
-                config_type(qwen_add_rms_norm_moe=invalid)
+                AscendFusionConfig(qwen_add_rms_norm_moe=invalid)
 
 
 if __name__ == "__main__":

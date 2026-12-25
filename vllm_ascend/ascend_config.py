@@ -67,20 +67,6 @@ class EngramOffloadConfig:
         return self
 
 
-def is_qwen_moe_prefill_node(vllm_config) -> bool:
-    """Only dedicated KV producers may use the optional complete Qwen MoE.
-
-    Use resolved connector roles so MultiConnector consumers and mixed-role
-    engines cannot accidentally enable the P-only backend.
-    """
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
-    return (
-        transfer is not None
-        and getattr(transfer, "is_kv_producer", False)
-        and not getattr(transfer, "is_kv_consumer", False)
-    )
-
-
 def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none

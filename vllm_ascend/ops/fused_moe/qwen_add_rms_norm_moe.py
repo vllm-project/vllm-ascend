@@ -18,8 +18,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend import envs
-from vllm_ascend.ascend_config import get_ascend_config, is_qwen_moe_prefill_node
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.quantization.quant_type import QuantType
 
 MAX_TOKENS = 32768
@@ -45,6 +44,20 @@ def norm_gamma(norm) -> torch.Tensor:
 
 class UnsupportedQwenMoE(ValueError):
     """An unsupported input detected before submitting the fused operator."""
+
+
+def is_qwen_moe_prefill_node(vllm_config) -> bool:
+    """Only dedicated KV producers may use the optional complete Qwen MoE.
+
+    Use resolved connector roles so MultiConnector consumers and mixed-role
+    engines cannot accidentally enable the P-only backend.
+    """
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    return (
+        transfer is not None
+        and getattr(transfer, "is_kv_producer", False)
+        and not getattr(transfer, "is_kv_consumer", False)
+    )
 
 
 def configuration_reason(config) -> str | None:
@@ -109,7 +122,8 @@ def load_backend() -> Callable:
 
     if get_ascend_device_type() != AscendDeviceType.A3:
         raise UnsupportedQwenMoE("unsupported_soc")
-    if envs.TASK_QUEUE_ENABLE != "0":
+    get_queue_mode = getattr(torch.npu, "get_task_queue_enable", None)
+    if get_queue_mode is None or get_queue_mode() != 0:
         raise UnsupportedQwenMoE("task_queue_requires_zero")
     from flashinfer.fused_moe import add_rms_norm_moe
     from flashinfer.runtime import GraphCapability, get_global_registry
@@ -475,20 +489,16 @@ class QwenMoEAdapter(torch.nn.Module):
         ):
             reason = "call_layout"
         else:
-            # The existing profile/dummy path can request forced balanced routing.
-            from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_mrv2_in_profile_run
-
-            reason = "diagnostic_routing" if _EXTRA_CTX.in_profile_run or get_mrv2_in_profile_run() else None
-            if reason is None and attention.device.type == "npu":
+            # This path is single-device only. Profile the fused operation with
+            # the same inputs as inference so vLLM measures its workspace.
+            reason = None
+            if attention.device.type == "npu":
                 import torch_npu
 
                 if torch_npu.get_npu_format(attention) != 2 or torch_npu.get_npu_format(residual) != 2:
                     reason = "call_storage_format"
         if reason is not None and self.mode == "required":
-            # Memory profiling may intentionally use diagnostic routing. It must
-            # retain its original semantics, even under required mode.
-            if reason != "diagnostic_routing":
-                raise UnsupportedQwenMoE(reason)
+            raise UnsupportedQwenMoE(reason)
         if reason is not None and reason not in self._fallback_reasons:
             self._fallback_reasons.add(reason)
             logger.info("Qwen fused MoE call uses original path: %s", reason)
@@ -574,31 +584,3 @@ def initialize_qwen_moe_adapters(model, config) -> None:
         bind_qwen_moe_adapter(decoder, adapter)
         context[layer_name] = decoder
         logger.info("Qwen fused MoE prepared for %s (top_k=%d, CAPTURE_SAFE)", name, adapter.top_k)
-
-
-def profile_qwen_moe_workspace(model, max_tokens: int) -> None:
-    """Include fused temporary allocations even when dummy routing falls back.
-
-    Keep the original forward's activation high-water mark alive as a guard
-    while probing one layer per signature. This deliberately overestimates
-    the peak instead of allocating the KV cache from fallback-only evidence.
-    """
-    adapters = [module for module in model.modules() if isinstance(module, QwenMoEAdapter)]
-    if not adapters:
-        return
-    torch.npu.synchronize()
-    guard_bytes = max(0, torch.npu.max_memory_allocated() - torch.npu.memory_allocated())
-    guard = torch.empty(guard_bytes, dtype=torch.uint8, device=adapters[0].arg_0.device)
-    seen = set()
-    for adapter in adapters:
-        signature = (tuple(adapter.arg_2.shape), adapter.top_k)
-        if signature in seen:
-            continue
-        seen.add(signature)
-        attention = torch.zeros(
-            (min(max_tokens, MAX_TOKENS), adapter.hidden_size), dtype=torch.bfloat16, device=adapter.arg_0.device
-        )
-        outputs = adapter(attention, torch.zeros_like(attention))
-        torch.npu.synchronize()
-        del outputs, attention
-    del guard
