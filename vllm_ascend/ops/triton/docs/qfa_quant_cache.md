@@ -1,0 +1,93 @@
+# qfa_quant_cache
+
+## Description
+
+`vllm_ascend.ops.triton.qfa_quant_cache.qfa_quant_cache` prepares INT8 grouped-query
+attention inputs on Ascend A3. The wrapper returns quantized Q and its FP32
+descales. It mutates the caller's K, K descale and V packet views in place.
+
+For each Q or K row, compute `peak = max(abs(row))` in FP32. Store
+`peak * (1 / 127)` as its descale. Multiply the row by
+`127 / max(peak, 1e-30)` and round to nearest even. For V, divide by the
+calibrated per-head scale in FP32, clamp to [-128, 127] and round to nearest even.
+
+One launch distributes two kinds of work across the available vector cores.
+Each task processes one head. The wrapper estimates row storage from the
+padded head width, input element size, FP32 intermediates and output casts.
+It rounds the number of rows that fit the cached UB capacity down to a power
+of two. KV tiles share the budget between K and V and fit within a page.
+For example, a 192 KiB UB, 128 slots per page and BF16 inputs yield 64 Q
+and 32 KV rows at D=128, or 32 Q and 16 KV rows at D=256.
+
+After quantization, the kernel checks
+whether all slots form a consecutive run within one valid page. In that
+case it packs K and V into PA_NZ on chip and writes a run per fragment,
+plus the K descales. Otherwise it checks and writes individual slots.
+A partial tile masks its reads and uses an invalid page for padding.
+Short inputs, strided channels and padded widths use single-slot KV tasks and smaller Q tiles.
+
+For T tokens and tile heights Rq and Rkv, launch at most
+`ceil(T / Rq) * H + ceil(T / Rkv) * K` programs, capped at the device's
+vector core count. Each program processes a consecutive range of KV tiles
+to spread page crossings across cores. A second loop in the same kernel
+assigns Q tile j to program `(nk + j) % grid`, where nk is the KV task count.
+This keeps small batches from starting both loops on the same cores. Slot checks run on device on every replay.
+
+## Parameters
+
+| Parameter | Direction | Description | Data type | Shape |
+| --- | --- | --- | --- | --- |
+| q | Input | Query | BF16 or FP16 | [T, H, D] |
+| k, v | Input | Key and value | BF16 or FP16 | [T, K, D] |
+| v_scale | Input | Positive calibrated divisor | FP32 | [K] |
+| pages, offsets | Input | Page number and position | INT64 | [T] |
+| kc, vc | In-place | Paged K and V payloads | INT8 | [P, K, D/32, B, 32] |
+| kd | In-place | Paged K descales | FP32 | [P, K, B, 1] |
+| qo | Output | Query payload | INT8 | [T, H, D] |
+| qs | Output | Contiguous query descales | FP32 | [H, T] |
+
+## Constraints
+
+The worker initializes Triton device properties before execution. Use the
+three views from `qfa_int8_paged_cache_views` on the same device as the inputs.
+P is the page count and B is the number of slots per page. Pages may have
+padding. The payloads and descales share the same byte pitch. D is divisible
+by 32. The kernel uses the actual input strides, including split QKV views.
+
+Live slots must be unique. Out-of-range destinations skip the KV writes.
+The caller maps negative padding slots to reserved slot zero. Empty steps
+launch no kernel. Warm up the input dtypes, head geometry, strides and packet
+layout before graph capture. Token count, task counts and number of pages are
+runtime values. A2 retains split preparation. KV-sharing consumers skip writes.
+
+## Origin and Differences
+
+This kernel combines native Q/K dynamic quantization, per-head V quantization,
+[packet scatter](qfa_kv_scatter.md) and the Q descale transpose. Compared with
+the Ascend C implementation in [FlashInfer Ascend PR 156](https://gitcode.com/Ascend/flashinfer-ascend/pull/156/discuss),
+K and V share a task. FlashInfer still supplies attention and its metadata.
+A successful producer call notifies the transfer layer exactly once.
+
+## Test Cases
+
+Run on one A3 device with the repository's vLLM dependencies installed.
+
+```bash
+python -m pytest -q tests/e2e/pull_request/one_card/test_qfa_quant_cache.py
+python -m pytest -q tests/ut/attention/test_qfa_impl_guards.py
+```
+
+The device test compares both outputs and every packet byte with native
+quantization and CPU indexing. Replay changes the data and slots and checks
+that invalid destinations leave the packet untouched.
+
+## Example
+
+```python
+from vllm_ascend.ops.triton.qfa_quant_cache import qfa_quant_cache
+
+# Inside a cache-producing step, with indices from _step_slot_index.
+q_int8, q_descale_nt = qfa_quant_cache(
+    q, k, v, v_scale, pages, offsets, k_nz, k_descale, v_nz
+)
+```
