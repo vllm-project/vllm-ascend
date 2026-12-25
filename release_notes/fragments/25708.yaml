@@ -1,0 +1,10 @@
+pr: 25708
+entries:
+  - category: performance
+    text: >-
+      Improved DeepSeek-V4.1-Flash sparse-attention indexing for large eager
+      batches on Atlas A2 and A3, including initial prefill chunks. At 16,384
+      tokens and Top-K 512, index postprocessing was 3.55x faster on A2 and
+      3.43x faster on A3.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2, A3]
