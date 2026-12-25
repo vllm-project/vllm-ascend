@@ -1249,3 +1249,37 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
         loader_utils.initialize_model = saved_utils_init
         base_loader.initialize_model = saved_base_init
         ACTIVE_STATIC_CONTROLLER.reset(ctrl_token)
+
+
+def test_upstream_eplb_state_creates_default_stair_policy(monkeypatch):
+    from vllm.distributed.eplb.eplb_state import EplbState
+
+    from vllm_ascend import ascend_config
+    from vllm_ascend.ascend_config import StairConfig
+    from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
+
+    with _npu_parallel_config_platform():
+        parallel_config = ParallelConfig(
+            tensor_parallel_size=2,
+            distributed_executor_backend="mp",
+            enable_expert_parallel=True,
+            enable_eplb=True,
+            eplb_config=EPLBConfig(communicator="torch_gloo"),
+        )
+
+    assert parallel_config.eplb_config.policy == "stair"
+
+    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", None)
+    default_state = EplbState(parallel_config, torch.device("cpu"))
+    assert isinstance(default_state.policy, StairEplbPolicy)
+    assert default_state.policy.config == StairConfig()
+
+    custom_stair = StairConfig(load_window_bins=32)
+    monkeypatch.setattr(
+        ascend_config,
+        "_ASCEND_CONFIG",
+        SimpleNamespace(eplb_config=SimpleNamespace(stair_config=custom_stair)),
+    )
+    configured_state = EplbState(parallel_config, torch.device("cpu"))
+    assert isinstance(configured_state.policy, StairEplbPolicy)
+    assert configured_state.policy.config is custom_stair

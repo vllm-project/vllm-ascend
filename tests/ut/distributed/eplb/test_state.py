@@ -92,11 +92,13 @@ def test_result_readiness_defers_incomplete_transfer(monkeypatch):
 
 
 def test_configured_policy_keeps_upstream_registry_unchanged():
+    before = dict(upstream_eplb_state.EPLB_POLICIES)
     policy = StairEplbPolicy(StairConfig())
     state = AscendEplbState.__new__(AscendEplbState)
     state._configured_policy = policy
     assert state.create_policy() is policy
-    assert "stair" not in upstream_eplb_state.EPLB_POLICIES
+    assert before == upstream_eplb_state.EPLB_POLICIES
+    assert upstream_eplb_state.EPLB_POLICIES.get("stair") is not policy
 
 
 def test_drain_async_accepts_last_changed_layer_before_model_end():
