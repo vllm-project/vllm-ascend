@@ -2,5 +2,9 @@ pr: 22014
 entries:
   - category: performance
     text: >-
-      Added persistent compilation caching for the FX fusion backend to reduce
-      repeated compilation during warm restarts with enable_npugraph_ex=false.
+      Restarting a server with
+      ascend_compilation_config.enable_npugraph_ex=false now reuses FX fusion
+      graphs compiled by the previous process instead of recompiling them. On
+      Qwen3-0.6B BF16 TP=1 on Ascend 910B3, warm startup dropped from 101.29 s
+      to 86.10 s and fusion compilation dropped from 16.02 s to 1.70 s.
+      Sequence-parallel deployments keep the standard compilation path.

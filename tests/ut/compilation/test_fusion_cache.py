@@ -198,6 +198,7 @@ def test_cache_respects_disable_and_sequence_parallel(isolated_cache, disable_ca
         "passes/muls_add_pass.py",
         "passes/mm_reduce_scatter_fusion_pass.py",
         "passes/utils/npugraph_ex_utils_check.py",
+        "../ops/triton/linearnorm/split_qkv_rmsnorm_rope_vnorm.py",
     ],
 )
 def test_fusion_dependency_changes_invalidate_compile_factors(tmp_path, monkeypatch, relative):

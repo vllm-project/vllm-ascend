@@ -44,8 +44,9 @@ from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runti
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.utils import COMPILATION_PASS_KEY, enable_sp
 
-# Fixed transitive dependencies of GraphFusionPassManager; unrelated modules
-# must not invalidate the fusion cache. Update this list when adding a pass.
+# Fixed transitive dependencies of GraphFusionPassManager, including modules
+# that determine whether a fusion pattern is eligible. Update this list when
+# adding a pass or changing one of its imported eligibility dependencies.
 FUSION_CACHE_SOURCE_FILES = (
     "compiler_interface.py",
     "fusion_cache.py",
@@ -56,6 +57,7 @@ FUSION_CACHE_SOURCE_FILES = (
     "passes/muls_add_pass.py",
     "passes/mm_reduce_scatter_fusion_pass.py",
     "passes/utils/npugraph_ex_utils_check.py",
+    "../ops/triton/linearnorm/split_qkv_rmsnorm_rope_vnorm.py",
     "../ascend_config.py",
     "../device/hardware_profile.py",
     "../device/device_op.py",
