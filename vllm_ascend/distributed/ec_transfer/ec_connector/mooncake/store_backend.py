@@ -10,7 +10,7 @@ import traceback
 from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.distributed.mooncake_store import DEFAULT_TENANT_ID, MooncakeStoreConfig
@@ -22,23 +22,23 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_client impo
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import AscendMooncakeTransfer
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.35.0"):
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.backend import (
-        MooncakeEmbeddingStoreBackend,
-        _StoreSave,
-    )
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
-        EmbeddingStoreError,
-        EmbeddingStoreOperationError,
-    )
-else:
+if TYPE_CHECKING or not vllm_version_is("0.35.0"):
     from vllm.distributed.ec_transfer.ec_connector.mooncake.store.backend import (
         MooncakeEmbeddingStoreBackend,
         _StoreSave,
     )
     from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
     from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
+        EmbeddingStoreError,
+        EmbeddingStoreOperationError,
+    )
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.backend import (
+        MooncakeEmbeddingStoreBackend,
+        _StoreSave,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
         EmbeddingStoreError,
         EmbeddingStoreOperationError,
     )
