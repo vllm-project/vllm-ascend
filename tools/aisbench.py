@@ -54,6 +54,19 @@ class AisbenchCleanupError(RuntimeError):
     """A failed cleanup must stop scheduling further benchmark cases."""
 
 
+def build_qwen4_synthetic_dataset(**kwargs):
+    """Adapt AISBench's CPU token tensors to the sequences required by Qwen4's tiktoken decoder."""
+    from ais_bench.benchmark.datasets import SyntheticDataset
+
+    class Qwen4SyntheticDataset(SyntheticDataset):
+        @staticmethod
+        def generate_valid_random_ids(valid_indices, request_size):
+            ids = SyntheticDataset.generate_valid_random_ids(valid_indices, request_size)
+            return ids.tolist() if hasattr(ids, "tolist") else ids
+
+    return Qwen4SyntheticDataset(**kwargs)
+
+
 class AisbenchRunner:
     RESULT_MSG = {
         "performance": "Performance Result files located in ",
@@ -91,10 +104,11 @@ class AisbenchRunner:
         print(f"running aisbench cmd: {aisbench_cmd}")
         print(f"AISBench log: {self.stdout_file}", flush=True)
         env = None
-        if self.profile_marker is not None:
+        if self.profile_marker is not None or self._uses_qwen4_token_ids():
             env = os.environ.copy()
             repo_root = str(Path(__file__).resolve().parents[1])
             env["PYTHONPATH"] = os.pathsep.join(filter(None, (repo_root, env.get("PYTHONPATH", ""))))
+        if self.profile_marker is not None:
             env["ASCEND_PROFILE_REQUEST_MARKER"] = str(self.profile_marker)
             env["ASCEND_PROFILE_ENABLED"] = str(bool(self.profile_targets)).lower()
         self._process_cleaned_up = False
@@ -261,6 +275,11 @@ class AisbenchRunner:
     def _is_synthetic_dataset(self) -> bool:
         return isinstance(self.dataset_conf, str) and self.dataset_conf.startswith("synthetic/")
 
+    def _uses_qwen4_token_ids(self) -> bool:
+        return self.dataset_conf == "synthetic/synthetic_gen_tokenid" and Path(self.model).name.lower().startswith(
+            "qwen4-"
+        )
+
     def _render_synthetic_dataset_conf(self, content: str) -> str:
         """Replace the inline tokenid template config with values from the SIT YAML."""
         config = self.synthetic_config
@@ -311,6 +330,18 @@ class AisbenchRunner:
         )
         if count != 1:
             raise ValueError(f"Could not find synthetic_config in AISBench dataset config: {self.dataset_conf}")
+        if self._uses_qwen4_token_ids():
+            # AISBench only fills the tokenizer settings automatically for its built-in dataset type.
+            content, count = re.subn(
+                r"\btype\s*=\s*SyntheticDataset\b",
+                lambda _: (
+                    "type='tools.aisbench.build_qwen4_synthetic_dataset', "
+                    f"model_path={str(self.model_path)!r}, trust_remote_code={self.trust_remote_code!r}"
+                ),
+                content,
+            )
+            if count != 1:
+                raise ValueError("Expected one SyntheticDataset in the AISBench token ID template")
         return content
 
     def _init_dataset_conf(self):
