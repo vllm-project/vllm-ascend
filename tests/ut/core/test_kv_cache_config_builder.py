@@ -681,3 +681,58 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     replanned = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     assert replanned.num_blocks == 3
     assert {tensor.size for tensor in replanned.kv_cache_tensors} == {3 * p}
+
+
+@pytest.mark.parametrize(
+    "method, cache_dtype, page_bytes, match_unit, consumer, expected",
+    [
+        ("dflash", "mxfp8", 540672, None, False, [1024, 1024, 1024]),
+        ("dflash", "mxfp8", 65536, None, False, [1024, 1024, 128]),
+        ("dflash", "mxfp8", 540672, 128, False, [1024, 1024, 128]),
+        ("dflash", "mxfp8", 540672, None, True, [1024, 1024, 128]),
+        ("dflash", "auto", 540672, None, False, [1024, 128]),
+        ("mtp", "mxfp8", 540672, None, False, [1024, 128]),
+    ],
+)
+def test_mxfp8_dflash_group_planning(monkeypatch, method, cache_dtype, page_bytes, match_unit, consumer, expected):
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+    config = make_runtime()
+    config.model_config.is_hybrid = True
+    config.speculative_config = SimpleNamespace(method=method, prefill_context_kv_only=True)
+    config.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2", is_kv_producer=True, is_kv_consumer=consumer
+    )
+    config.parallel_config = SimpleNamespace(
+        pipeline_parallel_size=1, decode_context_parallel_size=1, prefill_context_parallel_size=1
+    )
+    # The scheduler has yet to resolve its final block size.
+    config.cache_config = SimpleNamespace(
+        cache_dtype=cache_dtype, block_size=128, enable_prefix_caching=True, prefix_match_unit=match_unit
+    )
+    target = AttentionSpec(block_size=1024, num_kv_heads=1, head_size=256, dtype=torch.float8_e4m3fn)
+    dense = replace(target, head_size=128, head_size_v=128, dtype=torch.bfloat16)
+    window = replace(dense, block_size=128, page_size_padded=page_bytes)
+    full = {
+        "target": FullAttentionManager.layer_config(target),
+        "draft": replace(FullAttentionManager.layer_config(dense), is_draft=True),
+    }
+    sw = {"window": replace(DFlashSlidingWindowManager.layer_config(window, sliding_window=4096), is_draft=True)}
+    native = [KVCacheGroup.from_layers(full), KVCacheGroup.from_layers(sw)]
+    builder = AscendKVCacheConfigBuilder()
+    monkeypatch.setattr(builder, "_get_native_groups", lambda *_: native)
+
+    groups = builder.get_kv_cache_groups(config, full | sw, resolve_dcp_interleave=False)
+
+    assert [g.block_size for g in groups] == expected
+    if len(expected) == 3:
+        assert groups[0].kv_cache_specs == {"target": target}
+        assert groups[1].kv_cache_specs == {"draft": dense}
+    else:
+        assert groups == native
+    planned = groups[-1].kv_cache_specs["window"]
+    assert planned.block_size == expected[-1]
+    assert planned.page_size_bytes == page_bytes
+    assert planned.real_page_size_bytes <= page_bytes
+    assert native[-1].block_size == 128
