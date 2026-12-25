@@ -1,0 +1,8 @@
+pr: 28476
+entries:
+  - category: bugfix
+    text: >-
+      Fixed intermittent startup failures (HCCL `Invalid_Argument(EI0005)`)
+      when launching multi-modality models with tensor parallelism (`TP > 1`)
+      as an encoder-cache producer (`ec_role=ec_producer` or `ec_both`)
+      without a fixed `PYTHONHASHSEED`. No configuration change is required.
