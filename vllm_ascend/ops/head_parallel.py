@@ -92,61 +92,9 @@ class HeadParallelColumnLinear(ColumnParallelLinear):
         return output, self.bias if self.skip_bias_add else None
 
 
-class ReplicatedMergedColumnLinear(MergedColumnParallelLinear):
-    """Load selected checkpoint shards in full on each projection rank."""
-
-    tp_rank: int
-
+class HeadParallelMergedColumnLinear(MergedColumnParallelLinear, HeadParallelColumnLinear):
     def __init__(
-        self, input_size: int, output_sizes: list[int], *, replicated_shard_ids: tuple[int, ...], **kwargs
-    ) -> None:
-        sizes = self._replicated_output_sizes(output_sizes, replicated_shard_ids, get_tp_group().world_size)
-        super().__init__(input_size, sizes, **kwargs)
-
-    def _replicated_output_sizes(
-        self, output_sizes: list[int], replicated_shard_ids: tuple[int, ...], parallel_size: int
-    ) -> list[int]:
-        self.replicated_shard_ids = frozenset(replicated_shard_ids)
-        sizes = output_sizes.copy()
-        for shard_id in self.replicated_shard_ids:
-            sizes[shard_id] *= parallel_size
-        return sizes
-
-    def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
-        self._load_replicated_shard(super().weight_loader, param, loaded_weight, loaded_shard_id)
-
-    def weight_loader_v2(self, param, loaded_weight, loaded_shard_id=None):
-        self._load_replicated_shard(super().weight_loader_v2, param, loaded_weight, loaded_shard_id)
-
-    def _load_replicated_shard(self, loader, param, loaded_weight, shard_id) -> None:
-        if shard_id not in self.replicated_shard_ids or self.tp_rank == 0:
-            loader(param, loaded_weight, shard_id)
-            return
-
-        # Read the shared checkpoint slice into the current rank's parameter.
-        rank = self.tp_rank
-        param_rank = getattr(param, "tp_rank", None)
-        self.tp_rank = 0
-        if param_rank is not None:
-            param.tp_rank = 0
-        try:
-            loader(param, loaded_weight, shard_id)
-        finally:
-            self.tp_rank = rank
-            if param_rank is not None:
-                param.tp_rank = param_rank
-
-
-class HeadParallelMergedColumnLinear(ReplicatedMergedColumnLinear, HeadParallelColumnLinear):
-    def __init__(
-        self,
-        input_size: int,
-        output_sizes: list[int],
-        *,
-        padding_size: int = 0,
-        tp_group=None,
-        replicated_shard_ids: tuple[int, ...] = (),
-        **kwargs,
+        self, input_size: int, output_sizes: list[int], *, padding_size: int = 0, tp_group=None, **kwargs
     ) -> None:
         # #66784 moves padding ownership to the merged layer, but this class
         # bypasses MergedColumnParallelLinear.__init__ (see below), so it must
@@ -154,11 +102,10 @@ class HeadParallelMergedColumnLinear(ReplicatedMergedColumnLinear, HeadParallelC
         # Recover the padding budget when the wrapper stored it on the instance.
         padding_size = padding_size or getattr(self, "padding_size", 0)
         self.padding_size = padding_size
-        parallel_size = get_projection_parallel_size(tp_group)
-        self.output_sizes = self._replicated_output_sizes(output_sizes, replicated_shard_ids, parallel_size)
+        self.output_sizes = output_sizes.copy()
         self.shard_ids = tuple(range(len(output_sizes)))
         if padding_size:
-            self.output_sizes.append(padding_size * parallel_size)
+            self.output_sizes.append(padding_size * get_projection_parallel_size(tp_group))
         # Keep the merged checkpoint loaders, but allocate with explicit ranks.
         HeadParallelColumnLinear.__init__(self, input_size, sum(self.output_sizes), tp_group=tp_group, **kwargs)
         # vLLM #63752: custom allocation bypasses the stacked initializer.

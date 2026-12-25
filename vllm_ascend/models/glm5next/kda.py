@@ -39,9 +39,7 @@ from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
-    HeadParallelMergedColumnLinear,
     HeadParallelRowLinear,
-    ReplicatedMergedColumnLinear,
     get_head_parallel_rank,
     get_head_parallel_size,
     load_head_shard,
@@ -254,13 +252,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.use_pcp_head_sharding = self.pcp_size > 1
         column_linear = ColumnParallelLinear
-        merged_linear = ReplicatedMergedColumnLinear
         row_linear = RowParallelLinear
         if self.use_pcp_head_sharding:
             self.tp_size = get_head_parallel_size(vllm_config.parallel_config)
             self.tp_rank = get_head_parallel_rank()
             column_linear = HeadParallelColumnLinear
-            merged_linear = HeadParallelMergedColumnLinear
             row_linear = HeadParallelRowLinear
 
         self.head_dim = config.linear_head_dim
@@ -274,19 +270,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
-        merged_linear_kwargs = {}
+        iproj_group = None
         self.projection_tp: KDAInputProjectionTP | None = None
         qkv_iproj_tp_size = get_ascend_config().finegrained_tp_config.qkv_iproj_tensor_parallel_size
         if qkv_iproj_tp_size > 1:
-            group = get_qkv_iproj_tp_group()
-            self.projection_tp = KDAInputProjectionTP(group, self.num_heads, self.head_dim)
-            merged_linear = HeadParallelMergedColumnLinear
-            merged_linear_kwargs["tp_group"] = group
+            iproj_group = get_qkv_iproj_tp_group()
+            self.projection_tp = KDAInputProjectionTP(iproj_group, self.num_heads, self.head_dim)
 
-        # Merge q, k, v, b, f_a, g_a projections into one GEMM (6→1 launches).
-        # Order matches checkpoint's fused_qkvbfg_a_proj convention.
-        # Shards 4 (f_a) and 5 (g_a) are replicated across head-sharding ranks.
-        self.in_proj_qkvbfg_a = merged_linear(
+        # Upstream GLM imports FLA, so defer it until the worker has selected its device.
+        from vllm_ascend.models.glm5next.kda_projection import make_kda_input_projection
+
+        self.in_proj_qkvbfg_a = make_kda_input_projection(
             self.hidden_size,
             [
                 projection_size,  # q (shard 0)
@@ -296,11 +290,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.head_dim,  # f_a (shard 4, replicated)
                 self.head_dim,  # g_a (shard 5, replicated)
             ],
-            replicated_shard_ids=(4, 5),
+            use_pcp_head_sharding=self.use_pcp_head_sharding,
+            tp_group=iproj_group,
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvbfg_a",
-            **merged_linear_kwargs,
         )
 
         self.f_b_proj = column_linear(
