@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config, is_dflash_fa3_enabled
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     FlashAttentionNpu3Model,
@@ -20,8 +20,6 @@ from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
     from vllm.v1.attention.selector import AttentionSelectorConfig
-
-    from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
 
 _STEP3P5_ARCHITECTURES = frozenset(
     {
@@ -195,33 +193,40 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool
     )
 
 
-def _load_dflash_fa3() -> type[AscendFlashAttentionBackend]:
-    # Some FA3 wheels require the Python symbols of the already-loaded PyTorch.
-    import ctypes
-    from pathlib import Path
+def is_dflash_fa3_enabled(config: VllmConfig | None = None) -> bool:
+    """Match the draft role during backend selection and metadata builder creation."""
+    from vllm.compilation import backends
+    from vllm.config import get_current_vllm_config_or_none
 
-    if not hasattr(ctypes.CDLL(None), "THPDtypeType"):
-        ctypes.CDLL(str(Path(torch.__file__).parent / "lib/libtorch_python.so"), mode=ctypes.RTLD_GLOBAL)
-    from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
+    if getattr(backends, "model_tag", None) != "dflash_head":
+        return False
+    # DFlash2 shares the tag and method. Use vLLM's speculator dispatch key.
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
-    return AscendFlashAttentionBackend
+    config = config or get_current_vllm_config_or_none()
+    speculator = getattr(config.speculative_config, "speculator_config", None) if config else None
+    return (
+        speculator is not None
+        and speculator.speculator_class == DFlashSpeculatorConfig.speculator_class
+        and FlashAttentionNpu3Model.DFLASH in get_current_hardware_profile().flash_attn_npu_3_models
+        and get_ascend_config().enable_dflash_fa3
+    )
 
 
 def _validate_dflash_fa3(config: VllmConfig, selector: AttentionSelectorConfig) -> bool:
-    """Check the local draft layer independently of the target's cache."""
     from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
-    if selector.use_pcp or selector.head_size != 128 or not _validate_fa3_common_constraints(config, selector):
+    if selector.head_size != 128 or not _validate_fa3_common_constraints(config, selector):
         return False
-    kv_dtype = kv_cache_dtype_str_to_dtype(selector.kv_cache_dtype or "auto", config.model_config)
-    if kv_dtype != selector.dtype:
+    # The draft can have a different cache dtype from the target.
+    if kv_cache_dtype_str_to_dtype(selector.kv_cache_dtype or "auto", config.model_config) != selector.dtype:
         return False
     try:
-        backend = _load_dflash_fa3()
+        from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
     except (ImportError, OSError) as exc:
         logger.warning_once("DFlash FA3 unavailable, keeping the default backend: %s", exc)
         return False
-    return backend.supports_block_size(config.cache_config.block_size)
+    return AscendFlashAttentionBackend.supports_block_size(config.cache_config.block_size)
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:

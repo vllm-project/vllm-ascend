@@ -5,11 +5,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
-from vllm.compilation import backends
-from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 
-from vllm_ascend import ascend_config
-from vllm_ascend.attention.backend_selector import _load_dflash_fa3
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.utils import enable_custom_op
@@ -19,29 +15,24 @@ from vllm_ascend.utils import enable_custom_op
 @pytest.mark.parametrize("pitch,dtype", [(2, torch.float16), (3, torch.bfloat16)])
 @torch.inference_mode()
 def test_dflash_window_replay(monkeypatch, pitch, dtype):
-    try:
-        backend = _load_dflash_fa3()
-    except (ImportError, OSError) as exc:
-        pytest.skip(f"Optional flash_attn_npu_3 extension unavailable: {exc}")
+    pytest.importorskip("flash_attn_npu_3")
+    from vllm_ascend.attention import flash_attention_v3 as fa3
 
+    monkeypatch.setattr(fa3, "is_dflash_fa3_enabled", lambda _: True)
     enable_custom_op()
     device = torch.device("npu")
     width, page, window, boundary = 8, 128, 4096, 65536
     name = "model.layers.0.attn"
-    impl = backend.get_impl_cls()(8, 128, 128**-0.5, 2, sliding_window=window)
+    impl = fa3.AscendFlashAttentionImpl(8, 128, 128**-0.5, 2, sliding_window=window)
     layer = NS(impl=impl, layer_name=name, _k_scale_float=1.0, _v_scale_float=1.0)
-    spec = NS(draft_model_config=NS(hf_config=NS()))
-    spec.speculator_config = DFlashSpeculatorConfig(spec)
     config = NS(
-        speculative_config=spec,
+        speculative_config=NS(draft_model_config=NS(hf_config=NS())),
         compilation_config=NS(cudagraph_capture_sizes=[], cudagraph_mode=None, static_forward_context={name: layer}),
         scheduler_config=NS(max_num_seqs=1),
         parallel_config=NS(prefill_context_parallel_size=1, decode_context_parallel_size=1),
         cache_config=NS(kv_cache_layout="LBHNC", get_resolved_kv_cache_layout=lambda: NS(name="LBHNC")),
     )
-    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", NS(enable_dflash_fa3=True))
-    with backends.set_model_tag("dflash_head"):
-        builder = backend.get_builder_cls()(NS(block_size=page, dtype=dtype), [name], config, device)
+    builder = fa3.AscendFlashAttentionMetadataBuilder(NS(block_size=page, dtype=dtype), [name], config, device)
 
     last = boundary // page
     common = NS(
@@ -51,6 +42,8 @@ def test_dflash_window_replay(monkeypatch, pitch, dtype):
         num_input_tokens=width,
         causal=True,
         pcp_partitioned=False,
+        query_start_loc=torch.tensor([0, width], device=device, dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, width], dtype=torch.int32),
         seq_lens=torch.tensor([boundary], device=device, dtype=torch.int32),
         block_table_tensor=torch.arange(last + 1, device=device, dtype=torch.int32)[None, :],
         slot_mapping=torch.full((width,), -1, device=device, dtype=torch.int32),

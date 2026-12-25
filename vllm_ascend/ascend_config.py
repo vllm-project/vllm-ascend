@@ -34,12 +34,7 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
-from vllm_ascend.device.hardware_profile import (
-    DeviceAdaptorFamily,
-    FlashAttentionNpu3Model,
-    HardwareCapability,
-    get_current_hardware_profile,
-)
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
 if TYPE_CHECKING:
@@ -858,7 +853,6 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
-    # Only compatible DFlash drafts on A3 use this backend.
     enable_dflash_fa3: bool = True
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
@@ -2241,28 +2235,6 @@ _DRAFT_CONFIG_CONTEXT: ContextVar[bool] = ContextVar("ascend_draft_config", defa
 
 def is_draft_config_context() -> bool:
     return _DRAFT_CONFIG_CONTEXT.get()
-
-
-def is_dflash_fa3_enabled(config: VllmConfig | None = None) -> bool:
-    """Identify the DFlash load during backend selection and builder creation."""
-    if _ASCEND_CONFIG is None or not _ASCEND_CONFIG.enable_dflash_fa3:
-        return False
-    from vllm.compilation import backends
-    from vllm.config import get_current_vllm_config_or_none
-
-    if getattr(backends, "model_tag", None) != "dflash_head":
-        return False
-    if FlashAttentionNpu3Model.DFLASH not in get_current_hardware_profile().flash_attn_npu_3_models:
-        return False
-    if config is None:
-        config = get_current_vllm_config_or_none()
-    if config is None or config.speculative_config is None:
-        return False
-    # DFlash2 shares the loader tag. Use the same dispatch key as init_speculator.
-    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
-
-    speculator = getattr(config.speculative_config, "speculator_config", None)
-    return speculator is not None and speculator.speculator_class == DFlashSpeculatorConfig.speculator_class
 
 
 @contextmanager

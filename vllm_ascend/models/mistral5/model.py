@@ -13,6 +13,8 @@ from vllm.models.mistral.common.layer_pattern import blocks_of_sublayers  # type
 from vllm.models.mistral.mistral5.nvidia import model as mistral5  # type: ignore[import-not-found]
 from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-found]
 
+from vllm_ascend.utils import vllm_version_is
+
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
@@ -26,6 +28,9 @@ class NanoMoE(moe.MistralLatentMoE):
 
     def __init__(self, config, prefix, *, wide_residual=True):
         nn.Module.__init__(self)
+        if not vllm_version_is("0.35.0"):
+            # MistralLatentMoE.forward reads this on main; NanoExperts all-reduces internally.
+            self.fuse_routed_ar_norm = False
         hidden, latent = config.hidden_size, config.moe_latent_size
         self.shortcut_wide_residual = (
             mistral5.WideResidualReadout(config.num_residual_streams) if wide_residual else None
