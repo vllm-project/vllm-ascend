@@ -1,0 +1,7 @@
+pr: 28425
+entries:
+  - category: performance
+    text: >-
+      Decode nodes that only contribute storage to AscendStore now avoid
+      retaining request block IDs and scanning unfinished requests on each
+      scheduling step. No configuration change is required.
