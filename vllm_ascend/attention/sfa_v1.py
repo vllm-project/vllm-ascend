@@ -1338,7 +1338,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             reasons.append("NoPE PROLOG_V3 does not support PCP/DCP.")
         return reasons
 
-    def _process_weights_for_fused_prolog_v3(self) -> None:
+    def _process_weights_for_fused_prolog_v3(self, *, keep_native: bool = False) -> None:
         assert self.fused_qkv_a_proj is not None
         assert self.q_proj is not None
 
@@ -1356,12 +1356,16 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.fused_qkv_a_proj.weight.data = self.fused_qkv_a_proj.weight.data.T
 
         fused_weight = self.fused_qkv_a_proj.weight.data
-        if qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8:
-            # Slice logical ND weights to avoid unsupported INT8 NZ TransData.
+        if keep_native or (
+            qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8
+        ):
+            # Native matmuls can retain NZ weights. Slice the logical ND matrix for Prolog.
             fused_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND)
         weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
         weight_dkv_kr = fused_weight[..., self.q_lora_rank :].contiguous()
-        if qt is not None:
+        if keep_native:
+            weight_uq_qr = torch_npu.npu_format_cast(self.q_proj.weight.data, ACL_FORMAT_FRACTAL_ND)
+        elif qt is not None:
             weight_uq_qr = self.q_proj.weight.data.contiguous()
         else:
             weight_uq_qr = self.q_proj.weight.data.T.contiguous()
@@ -1397,6 +1401,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # breaks the next layerwise reload, so RL keeps them.
         if (
             self.is_kv_consumer
+            and not keep_native
             and not self.rl_weight_update_enabled
             and not getattr(self, "_nope_native_indexer_query", False)
         ):

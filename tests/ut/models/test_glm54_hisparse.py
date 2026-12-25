@@ -271,7 +271,10 @@ def test_window_forward_uses_scaled_local_slots_and_saved_selection(monkeypatch,
     rope = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
     indices = torch.tensor([[1], [0]], dtype=torch.int32)
     impl = Mock(c8_cache_dtype=dtype, scale=0.0625, sfa_qsfa_tile_size=128)
-    impl._project_native_qkv.return_value = (q, None)
+    impl.q_lora_rank, impl.kv_lora_rank, impl.qk_rope_head_dim = 512, 512, 64
+    impl.fused_qkv_a_proj.return_value = (torch.cat((q, q, rope), dim=-1).squeeze(1),)
+    impl.q_a_layernorm = torch.nn.Identity()
+    impl._project_native_qkv = AscendHiSparseImpl._project_native_qkv.__get__(impl)
     impl._q_proj_and_k_up_proj.return_value = (q, rope)
     impl.rope_single.return_value = rope
     impl._v_up_proj.side_effect = lambda result: result.squeeze(1)

@@ -44,7 +44,7 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, legac
     impl.enable_sparse_sfa_c8 = False
     impl.index_group_index = 0
     cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
-    impl.index_group = Mock()
+    impl.index_group = Mock(spec=["physical_kv_cache", "set_logical_topk_ready"])
     impl.index_group.physical_kv_cache.return_value = cache
     table = torch.tensor([[0]])
     resolver = Mock(return_value=physical)

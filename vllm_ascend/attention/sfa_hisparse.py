@@ -315,6 +315,18 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
 
+    def _project_native_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
+        assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
+        q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split(
+            (self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim), dim=-1
+        )
+        return self.q_a_layernorm(q_c), kv
+
+    def _process_weights_for_fused_prolog_v3(self, *, keep_native: bool = False) -> None:
+        # A later GLM loop pass can still project Q and KV through the native layers.
+        super()._process_weights_for_fused_prolog_v3(keep_native=keep_native or self.has_kv_reuse_cache)
+
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
         # handle supplies the final Resident cache and current write mapping.
