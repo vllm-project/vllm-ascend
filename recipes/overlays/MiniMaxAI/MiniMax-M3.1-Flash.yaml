@@ -169,10 +169,10 @@ variants:
     install:
       pip: false
       docker:
-        command: "docker pull quay.io/ascend/vllm-ascend:minimax-m3.1-flash"
+        command: "docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-openeuler"
     hardware_overrides:
       ascend_910b:
-        docker_image: quay.io/ascend/vllm-ascend:minimax-m3.1-flash
+        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-openeuler
         docker_shm_size: 100g
         docker_serve_command: "vllm serve"
         install:
@@ -1328,7 +1328,7 @@ presets:
       key: minimax-m3.1-flash-a2-w4a8-multinode-dep
       revision: '2026-12-22'
     image:
-      vllm: quay.io/ascend/vllm-ascend:minimax-m3.1-flash
+      vllm: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-openeuler
     select:
       # Co-located multi-node pool, not PD disaggregation: node count comes from
       # select.nodes, and pd_router / pd_connector only apply to pd_cluster.
@@ -1438,26 +1438,28 @@ presets:
       pd_connector: mooncake_ascend
       frontend: python
       features:
-        # The A2 PD scripts pass no tool-call flags and both roles load text only.
+        # The A2 PD scripts pass no tool-call flags; both roles serve
+        # multimodal input with up to eight images per prompt.
         tool_calling: false
-        text_only: true
+        text_only: false
     source:
       label: vLLM Ascend MiniMax-M3.1-Flash tutorial, six-host PD on A2
-      href: https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L666
+      href: https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L675
       key: minimax-m3.1-flash-a2-w4a8-pd
-      revision: '2026-12-22'
+      revision: '2026-12-25'
     image:
-      vllm: quay.io/ascend/vllm-ascend:minimax-m3.1-flash
+      vllm: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-openeuler
     router_port: 1999
     args:
-      - '--hf-overrides'
-      - '{"architectures":["MiniMaxM3SparseForCausalLM"]}'
+      - '--limit-mm-per-prompt'
+      - '{"image":8,"video":0}'
+      - '--enable-request-id-headers'
       - '--dtype'
       - bfloat16
       - '--seed'
       - '1024'
       - '--kv-cache-dtype'
-      - bfloat16
+      - int8
       - '--enable-chunked-prefill'
     env:
       ASCEND_LOCAL_COMM_RES: '{"version":"1.2"}'
@@ -1474,6 +1476,13 @@ presets:
         args:
           - '--port'
           - '8000'
+          - '--kv-cache-dtype-skip-layers'
+          - '0'
+          - '1'
+          - '2'
+          - '57'
+          - '58'
+          - '59'
           - '--master-port'
           - '29501'
           - '--data-parallel-size'
@@ -1482,11 +1491,11 @@ presets:
           - '--max-num-seqs'
           - '16'
           - '--max-num-batched-tokens'
-          - '32768'
+          - '16384'
           - '--max-num-scheduled-tokens'
-          - '32768'
+          - '16384'
           - '--long-prefill-token-threshold'
-          - '32768'
+          - '16384'
           - '--gpu-memory-utilization'
           - '0.86'
           - '--additional-config'
@@ -1515,16 +1524,28 @@ presets:
         args:
           - '--port'
           - '8000'
+          - '--kv-cache-dtype-skip-layers'
+          - '0'
+          - '1'
+          - '2'
+          - '57'
+          - '58'
+          - '59'
           - '--data-parallel-rpc-port'
           - '12321'
           - '--max-num-seqs'
-          - '128'
+          - '64'
           - '--max-num-batched-tokens'
-          - '2048'
+          - '1024'
           - '--gpu-memory-utilization'
-          - '0.92'
+          - '0.94'
           - '--compilation-config'
-          - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+          - '{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}'
+          - '--attention-config'
+          - '{"indexer_decode_cp":true}'
+          - '--cp-kv-cache-interleave-size'
+          - '128'
+          - '--no-enable-batch-sharded-sampling'
           - '--additional-config'
           - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":false,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":2}'
         env:
@@ -1533,6 +1554,12 @@ presets:
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
         json_args:
+          '--speculative-config':
+            enforce_eager: false
+          '--additional-config':
+            finegrained_tp_config:
+              lmhead_tensor_parallel_size: 4
+              embedding_tensor_parallel_size: 4
           '--kv-transfer-config':
             kv_port: 36200
             kv_connector_extra_config:
@@ -1563,7 +1590,7 @@ presets:
       and all Decode hosts print `Application startup complete`. P2 is headless
       and does not print that HTTP readiness line.
 
-      For the [per-rank launch](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L774-L867), run `run_decode.sh` twice
+      For the [per-rank launch](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L787-L876), run `run_decode.sh` twice
       on each host with `LOCAL_RANK=0` and `LOCAL_RANK=1`. Set `HOST_INDEX`
       to 0–3 for D1–D4 and `DECODE_HEAD_IP` to D1's IP.
       Each rank uses four NPUs and a unique `m31flash-d-dp<RANK>` engine ID.
@@ -1588,7 +1615,9 @@ presets:
       MooncakeConnectorV2. The tutorial starts one per-rank Decode process per
       local rank with `--data-parallel-rank`; this preset uses the multi-port
       external load balancer supervisor with the same DP and TP topology, ports
-      and KV layout. The router port is pinned to the tutorial's 1999.
+      and KV layout. Both roles use INT8 KV with layers 0 1 2 57 58 59 kept in
+      BF16; Decode enables Indexer DCP and fine-grained TP4 for lmhead and
+      embedding. The router port is pinned to the tutorial's 1999.
 hardware_notes:
   ascend_910c:
     title: Atlas 800I A3 uses W4A8 on 16 NPUs
@@ -1607,7 +1636,7 @@ hardware_notes:
     body: >-
       Runs the `Eco-Tech/MiniMax-M3.1-Flash-w4a8c8` ModelScope build on Atlas
       800I A2 (8 x Ascend 910B4, 64 GB HBM per NPU) with
-      quay.io/ascend/vllm-ascend:minimax-m3.1-flash. The
+      quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-openeuler. The
       `ascend_a2_w4a8_multinode_dep` preset reproduces the tutorial's two-node
       colocation layout — node 0 serves the API, node 1 is headless. The
       `ascend_a2_w4a8_pd` preset reproduces the six-host 1P1D PD disaggregation
@@ -1960,5 +1989,7 @@ guide_sections:
     Start all hosts together. D1 coordinates DP on 12321. Start the
     router on 1999 after P1 and all eight Decode endpoints are healthy.
     The KV bases are 24000 on Prefill and 36200 on Decode.
-    Both roles use BF16 KV. See the [per-rank Decode script](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L774-L867)
-    and the [proxy or Motor configuration](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L870-L921) for the tutorial launch.
+    Both roles use INT8 KV with layers 0 1 2 57 58 59 kept in BF16; Decode also
+    enables Indexer DCP with interleave size 128 and fine-grained TP4 for lmhead
+    and embedding. See the [per-rank Decode script](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L787-L876)
+    and the [proxy or Motor configuration](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L890-L938) for the tutorial launch.
