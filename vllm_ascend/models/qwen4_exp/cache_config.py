@@ -912,7 +912,7 @@ def get_qwen4_exp_kv_cache_groups(
     if owners is None:
         return None
 
-    # Platform._align_hybrid_block_size only aligns the main FullAttentionSpec
+    # Platform._align_hybrid_block_size only aligns the main AttentionSpec
     # with MambaSpec. Upstream QSA side caches (CircularBufferSpec and
     # QSACompressedKeyCache's MLAAttentionSpec) and quantized MX/GDN layers can
     # be smaller than a skipped BF16 target layer; temporarily pad each bucket

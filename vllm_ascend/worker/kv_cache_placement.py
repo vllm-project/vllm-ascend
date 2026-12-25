@@ -188,8 +188,8 @@ def create_kvpp_cache_allocation_plan(
     """Keep upstream's logical group while budgeting actual allocations."""
     logical_spec = {name: config.spec for name, config in worker_configs.items()}
 
-    def is_full_layout(spec: KVCacheSpec) -> bool:
-        return type(spec) is AttentionSpec or isinstance(spec, (AscendGQASpec, FullAttentionSpec, MLAAttentionSpec))
+    def is_full_layout(config: KVCacheLayerConfig) -> bool:
+        return config.manager_cls is FullAttentionManager and isinstance(config.spec, AttentionSpec)
 
     if (
         any(not is_full_layout(config) for config in worker_configs.values())
