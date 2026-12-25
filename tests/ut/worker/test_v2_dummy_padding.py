@@ -141,6 +141,15 @@ def test_dummy_batch_uses_upstream_active_rows_and_preserves_padding(buffers):
     np.testing.assert_array_equal(batch.seq_lens.numpy(), expected_seq_lens)
     np.testing.assert_array_equal(batch.num_scheduled_tokens, expected_seq_lens[: batch.num_reqs])
 
+    if not vllm_version_is("0.35.0"):
+        # A smaller profile can reuse a graph after a full batch. Clear its stale rows.
+        buffers.seq_lens.fill_(7)
+        with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+            batch = AscendInputBatch.make_dummy(2, 4, buffers, num_reqs_after_padding=4)
+        assert (batch.num_reqs, batch.num_reqs_after_padding) == (2, 4)
+        np.testing.assert_array_equal(batch.seq_lens_np, [2, 2, 0, 0])
+        np.testing.assert_array_equal(batch.query_start_loc.numpy(), [0, 2, 4, 4, 4])
+
 
 @pytest.mark.parametrize("is_hybrid", [False, True])
 @pytest.mark.parametrize("draft_mode", [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE])
@@ -281,8 +290,13 @@ def test_piecewise_dummy_uses_upstream_draft_budget(buffers, runner, fail, neste
         patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
         pytest.raises(RuntimeError, match="dummy forward failed") if fail else nullcontext(),
     ):
-        runner._dummy_run(64, is_idle_dp=True)
+        if vllm_version_is("0.35.0"):
+            runner._dummy_run(64, is_idle_dp=True)
+        else:
+            runner._dummy_run(64, is_idle_dp=True, num_reqs=16)
     forward.assert_called_once()
+    if not vllm_version_is("0.35.0"):
+        assert forward.call_args.kwargs["num_dummy_reqs"] == 16
     assert buffers.dummy_batch_shape == previous_shape
     assert not runner.model_state.is_runtime_idle_dp_run
     assert not recording
