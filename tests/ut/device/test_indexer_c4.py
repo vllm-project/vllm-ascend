@@ -120,6 +120,31 @@ def test_scatter_writes_the_hifloat4_scale_plane(monkeypatch: MonkeyPatch) -> No
     assert int(scale_cache[BLOCKS - 1, BLOCK_SIZE - 1].sum()) == 0
 
 
+def test_scatter_writes_the_mxfp4_e8m0_scale_plane(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda vllm_config=None: False)
+    scales_per_row = indexer_c4.scale_dim(HEAD_DIM)
+    values = _paged(torch.uint8, VALUES_PER_ROW)
+    scale_cache = _paged(torch.float8_e8m0fnu, scales_per_row)
+    slots = torch.tensor([BLOCK_SIZE + 2, indexer_c4.PAD_SLOT_ID, 3 * BLOCK_SIZE + 5])
+    rows = _rows(slots.numel())
+    raw_scales = torch.tensor(
+        [
+            [[0x1A, 0x2B, 0x3C, 0x4D]],
+            [[0x5E, 0x6F, 0x70, 0x01]],
+            [[0x82, 0x93, 0xA4, 0xB5]],
+        ],
+        dtype=torch.uint8,
+    )
+    scales = raw_scales.view(torch.float8_e8m0fnu)
+
+    indexer_c4.scatter_rows(values, scale_cache, slots, rows, scales)
+
+    assert torch.equal(scale_cache[1, 2, 0].view(torch.uint8), raw_scales[0, 0])
+    assert torch.equal(scale_cache[3, 5, 0].view(torch.uint8), raw_scales[2, 0])
+    assert int(scale_cache[BLOCKS - 1, BLOCK_SIZE - 1].view(torch.uint8).sum()) == 0
+    assert int(scale_cache[0, 0, 0].view(torch.uint8).sum()) == 0
+
+
 def _fake_hif4_quant(calls: list[tuple[tuple[int, ...], int]]):
     """Stand-in for ``hif4_dynamic_quant``: records the call, packs HiFloat4 bytes."""
 
@@ -247,3 +272,14 @@ def test_enabled_reads_the_indexer_kv_dtype_from_the_config(
     vllm_config = SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype))
 
     assert indexer_c4.enabled(vllm_config) is expected
+
+
+@pytest.mark.parametrize(("indexer_kv_dtype", "expected"), [("hif4", 6), ("mxfp4", 5)])
+def test_quant_mode_reads_explicit_config_without_current_context(
+    indexer_kv_dtype: str, expected: int, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr(indexer_c4, "_current_indexer_kv_dtype", lambda: None)
+    vllm_config = SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype))
+
+    assert indexer_c4.enabled(vllm_config) is True
+    assert indexer_c4.quant_mode(vllm_config) == expected

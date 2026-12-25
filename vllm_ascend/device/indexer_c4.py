@@ -90,9 +90,9 @@ def cache_format(vllm_config=None) -> str:
     return "hif4" if hif4_enabled(vllm_config) else "mxfp4"
 
 
-def quant_mode() -> int:
+def quant_mode(vllm_config=None) -> int:
     """The ``quant_lightning_indexer_v2`` quant mode of the live cache format."""
-    return HIF4_QUANT_MODE if cache_format() == "hif4" else MXFP4_QUANT_MODE
+    return HIF4_QUANT_MODE if cache_format(vllm_config) == "hif4" else MXFP4_QUANT_MODE
 
 
 def enabled(vllm_config=None) -> bool:
@@ -172,10 +172,10 @@ def _scatter(rows: torch.Tensor, slot_mapping: torch.Tensor, flat: torch.Tensor)
 
     The packed DeepSeek-V4 cache planes are views with a page offset, so they
     are not contiguous and cannot be flattened with ``view(-1, width)``; the
-    two paged dimensions are addressed directly instead. Byte-typed planes are
-    written through a uint8 view (E8M0 has no index kernel); float32 scale
-    planes are written directly. Both go through indexed assignment instead of
-    ``index_copy_``.
+    two paged dimensions are addressed directly instead. Byte-typed planes
+    (packed uint8 values and E8M0 scales) are written through a uint8 view
+    because E8M0 has no index kernel; float32 scale planes are written
+    directly. Both go through indexed assignment instead of ``index_copy_``.
 
     ``PAD_SLOT_ID`` (-1) rows are redirected, not wrapped: torch floor-divides
     -1 into block -1, offset ``block_size - 1``, which silently overwrites a
@@ -193,8 +193,11 @@ def _scatter(rows: torch.Tensor, slot_mapping: torch.Tensor, flat: torch.Tensor)
     """
     slots = slot_mapping.reshape(-1).to(torch.int64)
     source = flat.reshape(-1, *rows.shape[2:])
-    if rows.dtype == torch.uint8:
-        source = source.view(torch.uint8) if source.dtype != torch.uint8 else source
+    if rows.dtype in (torch.uint8, torch.float8_e8m0fnu):
+        if rows.dtype != torch.uint8:
+            rows = rows.view(torch.uint8)
+        if source.dtype != torch.uint8:
+            source = source.view(torch.uint8)
     else:
         source = source.to(rows.dtype)
     valid = slots >= 0
