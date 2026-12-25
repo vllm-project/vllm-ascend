@@ -1,0 +1,9 @@
+pr: 28545
+entries:
+  - category: config
+    text: >-
+      With --block-size omitted and decode context parallelism disabled,
+      Qwen4 INT8 QSA now uses 128 keys per page for its 4× compressed index
+      instead of allowing 32-key pages. This can change prefill chunk sizes
+      and KV cache capacity. Upgrade prefill and decode together or set
+      --block-size explicitly on both sides to retain the previous selection rules.
