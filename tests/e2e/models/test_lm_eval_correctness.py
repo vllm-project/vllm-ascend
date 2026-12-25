@@ -126,8 +126,11 @@ def test_lm_eval_correctness_param(config_filename, tp_size, report_dir, env_con
         "limit": eval_config.get("limit", None),
         "batch_size": eval_config.get("batch_size", "auto"),
         # humaneval/mbpp metric (code_eval) executes model-generated code;
-        # the nightly harness runs in a controlled environment on purpose.
-        "confirm_run_unsafe_code": True,
+        # only enable for code-eval tasks, keep the default (False) elsewhere
+        # so the flag does not leak to non-code tasks through this harness.
+        "confirm_run_unsafe_code": any(
+            t["name"] in ("humaneval", "mbpp") for t in eval_config["tasks"]
+        ),
     }
     for s in ["num_fewshot", "fewshot_as_multiturn", "apply_chat_template"]:
         val = eval_config.get(s, None)
@@ -147,12 +150,20 @@ def test_lm_eval_correctness_param(config_filename, tp_size, report_dir, env_con
             ground_truth = metric["value"]
             if metric_name not in task_result:
                 # lm_eval metric keys differ across versions (pass@1 vs
-                # pass_at_1); fall back to a notation-normalized match.
+                # pass_at_1) and suffixes (,none / ,create_test). Normalize
+                # notation and match on the metric stem only, so that any
+                # suffix variant of the same metric is accepted.
                 print(f"WARNING: metric {metric_name!r} not in results keys {sorted(task_result)!r}")
                 stem = metric_name.split(",")[0].replace("_at_", "@")
                 matched = [k for k in task_result if k.split(",")[0].replace("_at_", "@") == stem]
                 if not matched:
                     raise KeyError(f"metric {metric_name!r} not found; have {sorted(task_result)!r}")
+                if len(matched) > 1:
+                    # Prefer the exact suffix from the config if present,
+                    # otherwise take the first (deterministic: sorted keys).
+                    exact_suffix = metric_name.split(",", 1)[1] if "," in metric_name else None
+                    preferred = [k for k in matched if exact_suffix and k.split(",", 1)[1] == exact_suffix]
+                    matched = preferred or sorted(matched)
                 metric_name = matched[0]
             measured_value = round(task_result[metric_name], 4)
             task_success = bool(np.isclose(ground_truth, measured_value, rtol=RTOL))
