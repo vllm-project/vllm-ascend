@@ -67,12 +67,10 @@ is the TP size with EP enabled and one with EP disabled.
 
 ## JIT specialization and validation
 
-The existing two Triton kernels are reused. Expert count, strides, E, Top-K and
-routing scale participate in specialization; tensor contents, role values and
-peer vote values do not. The reduction adds an HCCL operation between kernels.
-This change adds no warmup registry or private compiler cache. Cold startup,
-Graph capture and serving-time compilation counts for the integrated TP8 path
-remain to be measured on hardware.
+The two Triton kernels specialize on expert count, strides, suffix candidate
+count, Top-K, scoring function, normalization and routing scale. Tensor contents,
+role values and peer votes do not trigger recompilation. When TP ranks process
+different token shards, HCCL reduces their votes between the two kernels.
 
 Run the CPU checks for configuration, verification roles and vote reduction.
 
@@ -95,9 +93,3 @@ Multi-NPU eager and Graph checks with HCCL and replicated TP inputs:
 torchrun --nproc-per-node=2 -m pytest --noconftest -q \
   tests/e2e/nightly/single_node/ops/multicard_ops_a3/test_center_expert_pool_tp.py
 ```
-
-Before merge, run eight-rank eager and Graph verification, role refresh across
-mixed/short requests, the native and draft fallbacks, and paired model accuracy
-and performance on the final revision. Historical experimental P1E1 evaluations
-used a different frozen implementation, including a specialized C32 Ascend C
-path. Their accuracy or speedup is not validation of this integrated revision.

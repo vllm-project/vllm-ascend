@@ -17,7 +17,6 @@ import torch
 
 @pytest.fixture
 def pool_module():
-    # This metadata module has no vLLM/NPU runtime dependencies.
     path = Path(__file__).resolve().parents[4] / "vllm_ascend/worker/v2/center_expert_pool.py"
     spec = importlib.util.spec_from_file_location("center_expert_pool_under_test", path)
     assert spec is not None and spec.loader is not None
@@ -462,6 +461,67 @@ def test_replicated_tp_without_triton_uses_local_sigmoid_pool(monkeypatch, pool_
     assert ids.sort(dim=1).values.tolist() == [[0, 1]] * 4
     _, native_ids = routers[1]._compute_routing(logits, logits, None)
     assert native_ids[1:].sort(dim=1).values.tolist() == [[2, 3]] * 3
+
+
+@pytest.mark.parametrize("renormalize", [False, True])
+@pytest.mark.parametrize(
+    "suffix,peer_ids,expected_ids",
+    [
+        pytest.param(1, [1, 4], [0, 1], id="exclude-masked-peer"),
+        pytest.param(1, [4, 6], [0, 2], id="too-few-eligible-use-native"),
+        pytest.param(0, [1, 3], [1, 3], id="peer-votes-only"),
+    ],
+)
+def test_grouped_sigmoid_pool_across_tp_shards(monkeypatch, pool_module, suffix, peer_ids, expected_ids, renormalize):
+    from vllm import distributed
+
+    from vllm_ascend import ascend_forward_context as ctx
+    from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithMC2
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+    from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+
+    # Rank 0 owns the anchor. Rank 1 must reduce even when its suffix casts no votes.
+    prepare = Mock(spec=PrepareAndFinalizeWithMC2, replace_allreduce=False, tp_rank=1)
+    context = SimpleNamespace(
+        is_draft_model=False,
+        in_profile_run=False,
+        moe_comm_type=ctx.MoECommType.MC2,
+        moe_comm_method=SimpleNamespace(prepare_finalize=prepare),
+    )
+    monkeypatch.setattr(ctx, "_EXTRA_CTX", context)
+
+    def reduce_votes(votes):
+        assert votes.tolist() == [suffix] + [0] * 7
+        combined = votes.clone()
+        combined[peer_ids] += 1
+        return combined
+
+    monkeypatch.setattr(distributed, "tensor_model_parallel_all_reduce", reduce_votes)
+    # Bias puts expert 0 ahead of 2. Only groups {0, 1} and {2, 3} are eligible.
+    scores = torch.tensor([[0.62, 0.31, 0.87, 0.41, 0.75, 0.14, 0.57, 0.11]])
+    router = AscendGroupedTopKRouter(
+        top_k=2,
+        global_num_experts=8,
+        num_expert_group=4,
+        topk_group=2,
+        use_grouped_topk=True,
+        scoring_func="sigmoid",
+        renormalize=renormalize,
+        e_score_correction_bias=torch.tensor([0.3] + [0.0] * 7),
+        routed_scaling_factor=1.5,
+    )
+    pool = pool_module.CenterExpertPool("cpu", 2, 2, token_shards=2, protected_positions=1, suffix_experts=suffix)
+    layer = Mock(spec=AscendRoutedExperts, mix_placement=False, router=router)
+    assert pool.bind(SimpleNamespace(modules=lambda: [layer])) == 1
+    pool.prepare(batch([0, 2], [1]))
+
+    weights, ids = router._compute_routing(torch.zeros(1, 16), scores.logit(), None)
+    ids, order = ids.sort(dim=1)
+    assert ids.tolist() == [expected_ids]
+    expected = scores[:, expected_ids]
+    if renormalize:
+        expected = expected / expected.sum(dim=1, keepdim=True)
+    torch.testing.assert_close(weights.gather(1, order), expected * router.routed_scaling_factor)
 
 
 def test_deepgemm_without_mega_gate_keeps_native_routes(monkeypatch, pool_module):

@@ -2,8 +2,9 @@ pr: 25096
 entries:
   - category: feature
     text: >-
-      On Ascend A3, expert pooling can improve speculative decoding throughput
-      for DeepSeek-V4.1-Flash and GLM-5.3 when expert weights are resident on the NPUs.
-      For P1E1, set `protected_positions` and `suffix_experts` to `1` under
+      On Ascend A3, expert pooling can reduce the number of distinct experts activated
+      during speculative decoding for DeepSeek-V4.1-Flash and GLM-5.3 when expert
+      weights stay on the NPUs.
+      To enable pooling, set `protected_positions` and `suffix_experts` to `1` under
       `expert_pool_config` in `--additional-config`.
       Pooling is off by default and can change generated outputs and task accuracy.

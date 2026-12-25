@@ -982,7 +982,7 @@ def test_routed_experts_delivers_mhc_buffers_to_megamoe(draft_route, rows_change
     layer.enable_npugraph_ex_static_kernel = False
     object.__setattr__(layer, "quant_method", SimpleNamespace())
     layer.moe_config = SimpleNamespace(is_sequence_parallel=False, deepgemm_mega_moe=True)
-    layer.router = SimpleNamespace(eplb_state=None, center_expert_pool=MagicMock())
+    layer.router = SimpleNamespace(eplb_state=None)
     layer.return_with_event = False
     layer._deepgemm_mega_moe = MagicMock()
 
@@ -994,7 +994,6 @@ def test_routed_experts_delivers_mhc_buffers_to_megamoe(draft_route, rows_change
     )
 
     assert out is comm.finalize.return_value
-    layer.router.center_expert_pool.select.assert_not_called()
     layer._deepgemm_mega_moe.apply.assert_called_once()
     args, kwargs = layer._deepgemm_mega_moe.apply.call_args
     assert args[0] is layer and args[1] is prepared and args[2:] == (None, None)
