@@ -221,13 +221,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         self, x: torch.Tensor, *, token_indices: torch.Tensor | slice | None = None
     ) -> bool:
         """Check whether the selected PCP rows can use the fused projection."""
-        metadata = self._get_attention_metadata()
-        batch = getattr(getattr(metadata, "pcp_context", None), "global_batch", None)
-        # Dummy profiling or capture batches can have a valid PCP token map.
-        # Keep their output projection on the unfused path.
-        if batch is not None and batch.is_dummy:
-            return False
-        if not self._can_fuse(x, metadata=metadata) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
+        if not self._can_fuse(x) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
             return False
         if isinstance(token_indices, torch.Tensor):
             if token_indices.ndim != 1 or token_indices.dtype not in (torch.int32, torch.int64):
@@ -245,13 +239,11 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         metadata = get_forward_context().attn_metadata
         return metadata.get(self.attention_layer_name) if isinstance(metadata, dict) else metadata
 
-    def _can_fuse(self, x: torch.Tensor, *, metadata=None) -> bool:
+    def _can_fuse(self, x: torch.Tensor) -> bool:
         # Unsupported hardware or projection configurations always use the fallback.
         if not self.enabled:
             return False
-        # PCP already looked up metadata to check its batch-specific conditions.
-        if self._pcp_group is None:
-            metadata = self._get_attention_metadata()
+        metadata = self._get_attention_metadata()
         # Fusion is restricted to pure prefills with attention metadata.
         # GDN counts speculative decodes separately, so num_decodes can be zero
         # even when prefill and speculative decode share a batch.
