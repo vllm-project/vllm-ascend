@@ -64,6 +64,8 @@ def state(monkeypatch):
         use_pcp=False,
         is_pcp_decode_sharded=False,
         use_rope=True,
+        force_native_preprocess=False,
+        position_rope=None,
         qk_nope_head_dim=256,
         q_lora_rank=1536,
         kv_lora_rank=512,
