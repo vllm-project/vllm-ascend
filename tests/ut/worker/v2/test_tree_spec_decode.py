@@ -69,22 +69,25 @@ def test_tree_validation_and_error_paths():
 
 
 def test_comb_tree_shapes_and_ancestors():
+    # Strict DFS pre-order: side branches emitted from deepest spine node back to root.
+    assert comb_tree(2, (1, 1)) == [-1, 0, 1, 1, 0]
+
     c11 = comb_tree(5, (2, 2, 1, 0))
     assert len(c11) == 11
     validate_tree(torch.tensor(c11, dtype=torch.int32), torch.tensor([0, 11], dtype=torch.int32))
-    assert c11 == [-1, 0, 1, 2, 3, 4, 0, 6, 1, 8, 2]
+    assert c11 == [-1, 0, 1, 2, 3, 4, 2, 1, 7, 0, 9]
 
     c16 = comb_tree(5, (3, 3, 2, 2))
     assert len(c16) == 16
     p16 = torch.tensor(c16, dtype=torch.int32)
     q16 = torch.tensor([0, 16], dtype=torch.int32)
     validate_tree(p16, q16)
-    assert c16[6] == 0 and c16[9] == 1 and c16[12] == 2 and c16[14] == 3
+    assert c16[6] == 3 and c16[8] == 2 and c16[10] == 1 and c16[13] == 0
 
     anc, depth = ancestor_table(p16, q16)
-    assert depth.tolist() == [0, 1, 2, 3, 4, 5, 1, 2, 3, 2, 3, 4, 3, 4, 4, 5]
-    # Node 15 is the 2nd token of the depth-3 side branch: 0 -> 1 -> 2 -> 3 -> 14 -> 15
-    assert anc[15].tolist() == [0, 1, 2, 3, 14, 15]
+    assert depth.tolist() == [0, 1, 2, 3, 4, 5, 4, 5, 3, 4, 2, 3, 4, 1, 2, 3]
+    # Node 7 is the 2nd token of the depth-3 side branch: 0 -> 1 -> 2 -> 3 -> 6 -> 7
+    assert anc[7].tolist() == [0, 1, 2, 3, 6, 7]
 
     with pytest.raises(ValueError, match="t_max"):
         comb_tree(5, (4, 4, 4, 4))
@@ -231,3 +234,41 @@ def test_batch_global_zero_extra_token_reallocation_and_errors():
     assert n_d.tolist() == [4, 3]
     assert pos_d[0, :4].tolist() == [0, 6, 7, 8]
     assert bon_d.tolist() == [999, 888]
+
+
+def test_custom_max_depth_and_duplicate_cand_ids():
+    # Custom max_depth=3 plan passed directly into greedy_accept_tree_device
+    plan3 = plan_batch_trees(
+        [100],
+        [[(0.9, 10, 1, 0), (0.8, 11, 2, 1)]],
+        m_budget=3,
+        max_depth=3,
+    )
+    assert plan3.anc.shape == (3, 3)
+    tgt3 = torch.tensor([10, 11, 777], dtype=torch.long)
+    pos_d, n_d, bon_d = greedy_accept_tree_device(
+        plan3.draft_tokens,
+        plan3.parent,
+        tgt3,
+        plan3.query_start_loc,
+        anc=plan3.anc,
+        depth=plan3.depth,
+    )
+    pos_r, n_r, bon_r = greedy_accept_tree(
+        plan3.draft_tokens,
+        plan3.parent,
+        tgt3,
+        plan3.query_start_loc,
+        max_depth=3,
+    )
+    assert pos_d.shape == (1, 3)
+    assert torch.equal(pos_d, pos_r) and torch.equal(n_d, n_r) and torch.equal(bon_d, bon_r)
+    assert n_d.tolist() == [3] and bon_d.tolist() == [777]
+
+    # Duplicate candidate IDs within a request must be rejected before packing
+    with pytest.raises(ValueError, match="duplicate cand_id"):
+        plan_batch_trees(
+            [100],
+            [[(0.9, 10, 1, 0), (0.8, 11, 1, 0), (0.7, 12, 2, 1)]],
+            m_budget=4,
+        )
