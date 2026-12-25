@@ -309,6 +309,37 @@ def test_packed_broadcast_consumer_multiple_tensors_one_buffer():
     assert torch.equal(received[1][1].cpu(), b)
 
 
+def test_packed_consumer_borrows_only_aligned_planned_inputs():
+    """Fallback loaders may keep tensors even after the receive slot is overwritten."""
+    packed = torch.arange(17, dtype=torch.uint8)
+    inputs = {"direct": packed[:4], "fallback": packed[4:8], "skip": packed[8:12], "unaligned": packed[13:]}
+    plan = MagicMock()
+    plan.get_dest.side_effect = {
+        "direct": [object()],
+        "fallback": None,
+        "skip": [],
+        "unaligned": [object()],
+    }.__getitem__
+    retained = []
+
+    def unpack(iterator, group, src, callback, *args, **kwargs):
+        callback([(name, inputs[name]) for name, _ in iterator])
+        packed.zero_()
+
+    def load(weights):
+        for name, tensor in weights:
+            assert (tensor.data_ptr() == inputs[name].data_ptr()) == (name in {"direct", "skip"})
+            assert torch.equal(tensor.view(torch.uint8), inputs[name])
+            if name == "fallback":
+                retained.append(tensor)
+
+    with patch(f"{_MODULE}.upstream.packed_nccl_broadcast_consumer", side_effect=unpack):
+        packed_broadcast_consumer(
+            iter((name, ([1], torch.float32)) for name in inputs), _make_group_mock(), 0, load, load_plan=plan
+        )
+    assert torch.equal(retained[0].view(torch.uint8), torch.arange(4, 8, dtype=torch.uint8))
+
+
 def test_packed_broadcast_consumer_empty_iterator():
     """Consumer with an empty iterator triggers no broadcasts."""
     group = _make_group_mock()

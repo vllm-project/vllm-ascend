@@ -158,7 +158,8 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         key = (model, update_info.src)
         info = update_info if update_info.names else self._last_update_info.get(key, update_info)
         load_weights = model.load_weights
-        if self._plan is not None and model is self._default_model:
+        plan = self._plan if model is self._default_model else None
+        if plan is not None:
             from vllm.model_executor.model_loader.reload import load_planned
 
             assert self._plan_manifest is not None
@@ -169,7 +170,7 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
                     for name, dtype, shape in zip(info.names, info.dtype_names, info.shapes)
                 ),
             )
-            load_weights = partial(load_planned, model, self._plan)
+            load_weights = partial(load_planned, model, plan)
         if update_info.names:
             self._last_update_info[key] = update_info
 
@@ -185,6 +186,7 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
                     post_unpack_func=load_weights,
                     buffer_size_bytes=params["packed_buffer_size_bytes"],
                     num_buffers=params["packed_num_buffers"],
+                    load_plan=plan,
                 )
             else:
                 for name, shape, dtype in metadata:

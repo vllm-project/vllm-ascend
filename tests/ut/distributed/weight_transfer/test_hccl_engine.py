@@ -552,6 +552,7 @@ def test_worker_reuses_target_plan_across_draft_and_cached_updates(plan_worker, 
 
         def receive(**kwargs):
             [(key, _)] = kwargs["iterator"]
+            assert kwargs["load_plan"] is (engine._plan if engine.model is target else None)
             kwargs["post_unpack_func"]([(key, expected)])
 
         engine.model_update_group.broadcast.side_effect = lambda tensor, **kw: tensor.copy_(expected)
