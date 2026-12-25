@@ -26,16 +26,15 @@ from tests.ut.distributed.ascend_store.test_ascend_store_async_load_liveness imp
     BLOCK,
     PREFIX_A,
     PREFIX_B,
-    Request,
     RequestStatus,
-    assert_recomputed_locally,
     blocked_get,
     consumer_tokens,
-    engine_factory,
     finish,
     healthy_get,
-    run,
     seed_store,
+)
+from tests.ut.distributed.ascend_store.test_ascend_store_async_load_liveness import (
+    engine_factory as _engine_factory,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
@@ -50,6 +49,9 @@ pytestmark = [
         reason="requires the vLLM v1 evidence and terminal-identity contracts",
     ),
 ]
+
+# Re-export the liveness harness fixture (ruff cannot see fixture injection).
+engine_factory = _engine_factory
 
 CLAIM_BLOCKS = len(PREFIX_A) // BLOCK
 
@@ -192,7 +194,7 @@ def test_deferred_dispatch_cancelled_before_writer_starts(engine_factory):
     engine.scheduler.sched_step_seq += 1
     free0 = engine.free_blocks()
     request = engine.request("X", consumer_tokens(PREFIX_A, 9001))
-    out = engine.scheduler.schedule()
+    engine.scheduler.schedule()
     assert "X" in engine.scheduler.deferred_loads
     connector_scheduler = engine.scheduler.connector.connector_scheduler
     assert "X" in connector_scheduler._transfer_generations

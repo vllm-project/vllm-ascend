@@ -211,7 +211,9 @@ def test_late_peer_rank_releases_the_bound_expired_claim_through_the_connector(e
     late["output"] = ModelRunnerOutput.with_kv_conn_output_only(
         KVConnectorOutput(
             finished_recving={request.request_id},
-            finished_recving_generations={request.request_id: engine.scheduler._req_transfer_generation[request.request_id]},
+            finished_recving_generations={
+                request.request_id: engine.scheduler._req_transfer_generation[request.request_id]
+            },
         )
     )
     engine.step(track=[request])

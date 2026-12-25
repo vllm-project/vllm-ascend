@@ -1376,8 +1376,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         # the allocator.
         restart_error = getattr(self.kv_recv_thread, "restart_required_error", None)
         if restart_error is not None:
-            error = restart_error()
-            if error is not None:
+            error = restart_error() if callable(restart_error) else None
+            if isinstance(error, BaseException):
                 raise error
         return done_sending, done_recving
 
