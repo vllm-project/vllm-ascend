@@ -21,6 +21,11 @@
   AddRmsNormBias 等 custom op 在 A3 上无 vendor 配置（pip 包仅带 ascend910b），
   补跑经 VLLM_BATCH_INVARIANT=1 走非 custom-op 标准算子路径。
   本批数据仅用于补充 pending 项覆盖，不替代 12-23 A3 批次与 10-22 A2 批次已归档的正式验收证据。
+- **加载路径口径差异（如实披露）**：正式验收批次（10-22 A2 标定 / 12-22 A3 复标）使用
+  `hf_overrides '{"architectures":["LlamaForCausalLM"]}'` 显式映射；本补跑未带该参数，
+  由 trust_remote_code 直接解析为 `IQuestCoderForCausalLM`（stdout.log 第 17 行可证）。
+  两条路径权重布局逐键一致（q_proj/k_proj/v_proj…/lm_head，见主仓 SKILL.md 经验 2），
+  补跑结果仅用于行为冒烟（采样自一致/路由可区分/长输入），不用于精度判定，口径差异不影响结论有效性。
 
 ## 文件清单
 
