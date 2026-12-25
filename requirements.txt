@@ -14,7 +14,7 @@ psutil
 setuptools>=64
 setuptools-scm>=8
 torch==2.13.0+cpu
-torch-npu==2.13.0.post1+dev20261216
+torch-npu==2.13.0.post2
 torchvision==0.28.0
 torchaudio==2.11.0
 triton-ascend===3.6.0+dev20261215

@@ -1,0 +1,6 @@
+pr: 28453
+entries:
+  - category: dependency
+    text: >-
+      Building or installing vLLM Ascend now requires torch-npu
+      2.13.0.post2 in place of 2.13.0.post1+dev20261216.
