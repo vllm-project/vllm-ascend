@@ -110,8 +110,9 @@ def test_selected_ops_file_also_runs_on_a5_single_card():
             "--explicit-e2e-tests",
             "tests/e2e/pull_request/two_card/ops/test_bgmv_expand.py",
             "--runner-label-override",
-            "linux-a5-1",
+            "linux-a5-4",
         ]
     )
     assert sum(group["tests"].split().count(ops_target) for group in overridden) == 1
     assert len(overridden) == 1
+    assert overridden[0]["runner"] == "linux-a5-4"

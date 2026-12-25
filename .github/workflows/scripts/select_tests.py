@@ -135,11 +135,8 @@ _OPS_TEST_PREFIX = "tests/e2e/pull_request/two_card/ops/"
 _OPS_ESTIMATED_SECONDS = 45.0
 
 # Populated by _load_runner_mapping(). Ordered list of
-# (regex, {variant: logical partition key}).
-_RUNNER_MAPPING: list[tuple[re.Pattern, dict[str, PartitionKey]]] = []
-# Same order as ``_RUNNER_MAPPING``. Each entry lists extra partitions that
-# receive a copy of the matched files after the global dedup pass.
-_RUNNER_ALSO: list[tuple[re.Pattern, tuple[PartitionKey, ...]]] = []
+# (regex, {variant: logical partition key}, extra partitions copied after dedup).
+_RUNNER_MAPPING: list[tuple[re.Pattern, dict[str, PartitionKey], tuple[PartitionKey, ...]]] = []
 
 
 def _parse_also_partitions(pattern_str: str, raw_also: object) -> tuple[PartitionKey, ...]:
@@ -168,9 +165,8 @@ def _load_runner_mapping(meta: dict) -> None:
     ``also`` is applied after skip filtering and dedup so the extra group
     keeps the same targets without being collapsed by the global dedup pass.
     """
-    global _RUNNER_MAPPING, _RUNNER_ALSO
+    global _RUNNER_MAPPING
     _RUNNER_MAPPING = []
-    _RUNNER_ALSO = []
     raw = list((meta.get("runner_mapping", {}) or {}).items())
     raw.sort(key=lambda x: -len(x[0]))
     for pattern_str, runner_config in raw:
@@ -182,8 +178,8 @@ def _load_runner_mapping(meta: dict) -> None:
                 continue
             runners[key] = str(val)
         pattern = re.compile(pattern_str)
-        _RUNNER_MAPPING.append((pattern, runners))
-        _RUNNER_ALSO.append((pattern, _parse_also_partitions(pattern_str, runner_config.get("also"))))
+        also = _parse_also_partitions(pattern_str, runner_config.get("also"))
+        _RUNNER_MAPPING.append((pattern, runners, also))
 
 
 def _resolve_partition(file_path: str) -> PartitionKey | None:
@@ -194,7 +190,7 @@ def _resolve_partition(file_path: str) -> PartitionKey | None:
     a ``"310p"`` entry, that entry is returned instead.
     """
     route_path = _as_posix_path(_pytest_node_file_path(file_path))
-    for pattern, runners in _RUNNER_MAPPING:
+    for pattern, runners, _also in _RUNNER_MAPPING:
         if pattern.search(route_path):
             if "_310p" in Path(route_path).name and "310p" in runners:
                 return runners["310p"]
@@ -409,7 +405,7 @@ def _route_explicit_test_target(
 def _also_partitions_for(target: str) -> tuple[PartitionKey, ...]:
     """Return the extra partitions declared by the first matching mapping rule."""
     route_path = _as_posix_path(_pytest_node_file_path(target))
-    for pattern, also in _RUNNER_ALSO:
+    for pattern, _runners, also in _RUNNER_MAPPING:
         if pattern.search(route_path):
             return also
     return ()
@@ -554,8 +550,10 @@ def _validate_runner_config(
     if unknown_labels:
         raise ValueError("Partition configuration references unknown runner label(s): " + ", ".join(unknown_labels))
 
-    referenced_partitions = {partition_key for _, variants in _RUNNER_MAPPING for partition_key in variants.values()}
-    referenced_partitions.update(partition_key for _, also in _RUNNER_ALSO for partition_key in also)
+    referenced_partitions = {
+        partition_key for _, variants, _also in _RUNNER_MAPPING for partition_key in variants.values()
+    }
+    referenced_partitions.update(partition_key for _, _variants, also in _RUNNER_MAPPING for partition_key in also)
     unknown_partitions = sorted(referenced_partitions - partition_config.keys())
     if unknown_partitions:
         raise ValueError(
