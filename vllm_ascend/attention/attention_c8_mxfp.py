@@ -45,6 +45,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
@@ -395,6 +396,10 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     hybrid BF16 models (e.g. Qwen3.5/3.6 linear-attention mixes) use its
     128-token logical block layout when reshaping their KV cache.
     """
+
+    @classmethod
+    def bind_kv_cache(cls, layer, page, spec):
+        MXFPVScale.bind(layer, cls.get_kv_cache_view(spec, page))
 
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":

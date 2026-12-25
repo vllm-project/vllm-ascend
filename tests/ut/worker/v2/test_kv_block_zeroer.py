@@ -11,7 +11,7 @@ import torch
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.worker.v2 import utils as v2_utils
 
 
@@ -69,7 +69,8 @@ def test_mixed_cache_zeroing_skips_only_static_v_scales(zeroer_factory):
     caches = (torch.ones(4), torch.ones(4), torch.ones(4), torch.empty(4, 2, 4, 1, 16, 2, dtype=torch.uint8))
     other = SimpleNamespace(kv_cache=tuple(torch.ones(4) for _ in range(4)))
     context = {"target": target, "alias": alias, "other": other}
-    bind_kv_cache_to_layers({"target": caches, "alias": caches}, context)
+    MXFPVScale.bind(target, caches)
+    MXFPVScale.bind(alias, caches)
     excluded = {("other", 1)}
     cls(torch.device("cpu"), [_group(list(context))], [1], context, 4, excluded_cache_components=excluded)
     assert excluded == {("other", 1)}
