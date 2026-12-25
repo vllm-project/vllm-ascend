@@ -47,7 +47,6 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
-from vllm_ascend.attention.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.attention.kv_cache_interface import (
     AscendGQASpec,
     AscendPackedAttentionSpec,
@@ -102,7 +101,7 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
         """Describe how the kernel reads K/V within the span assigned by Core."""
         if cls is not AscendAttentionBackend or not is_dense_kv_spec(spec):
             return None
-        if not isinstance(spec, SlidingWindowSpec) and not getattr(spec, "contiguous_cache_components", False):
+        if getattr(spec, "sliding_window", None) is None and not getattr(spec, "contiguous_cache_components", False):
             return "page"
         if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
             return None
