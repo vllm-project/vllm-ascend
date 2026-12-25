@@ -2,4 +2,6 @@ pr: 27476
 entries:
   - category: performance
     text: >-
-      On A3, users with a compatible Qwen3.5 MoE DFlash draft can enable device-side FA3 scheduling with the enable_dflash_fa3 additional configuration option.
+      On A3, set `enable_dflash_fa3` to `true` in `--additional-config` to schedule
+      compatible DFlash draft attention on the device during full-graph replay.
+      The option is off by default and leaves the target model's backend unchanged.

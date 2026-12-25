@@ -368,7 +368,6 @@ def build_attn_metadata(
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
     draft_index: int = 0,
-    target_forward: bool = False,
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
@@ -540,15 +539,6 @@ def build_attn_metadata(
             common_metadata_callback(i, common_attn_metadata)
 
         for attn_group in attn_groups[i]:
-            # The target forward shares KV groups with DFlash but never issues
-            # draft queries. Only the proposer owns the fixed-width FA3 schedule.
-            backend = getattr(attn_group, "backend", None)
-            if target_forward and getattr(backend, "dflash_device_schedule", False) is True:
-                # RecoverSSMState.record_step indexes every group by layer name.
-                # Draft layers have no target-side state to commit.
-                for layer_name in attn_group.layer_names:
-                    attn_metadata[layer_name] = None
-                continue
             attn_metadata_builder = attn_group.get_metadata_builder(0)
             if callable(getattr(attn_metadata_builder, "prepare_step_metadata", None)):
                 step_metadata_builders.append((attn_group.layer_names, attn_metadata_builder))
@@ -564,6 +554,7 @@ def build_attn_metadata(
                 layer_common = layer_common.replace(
                     query_start_loc_cpu=layer_common.query_start_loc_cpu[: num_actual_reqs + 1],
                 )
+            backend = getattr(attn_group, "backend", None)
             is_qsa_group = is_qsa_indexer or getattr(backend, "uses_qsa_page_major_kv_view", False)
             if is_qsa_group:
                 if pcp_context is not None and (full_graph_mode or for_cudagraph_capture):

@@ -61,6 +61,7 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
 
 class AscendFlashAttentionBackend(AttentionBackend):
     accept_output_buffer = True
+    kernel_block_size = 128
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
     forward_includes_kv_cache_update = True
@@ -102,9 +103,9 @@ class AscendFlashAttentionBackend(AttentionBackend):
             return (2, num_blocks, num_kv_heads, block_size, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)
 
-    @staticmethod
-    def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
-        return [128]
+    @classmethod
+    def get_supported_kernel_block_sizes(cls, kv_cache_spec=None) -> list[int]:
+        return [cls.kernel_block_size]
 
     @staticmethod
     def get_impl_cls() -> type["AscendFlashAttentionImpl"]:
@@ -235,6 +236,35 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
     def get_cudagraph_support(cls, vllm_config: VllmConfig, kv_cache_spec: AttentionSpec) -> AttentionCGSupport:
         return AttentionCGSupport.ALWAYS
 
+    def _schedule(
+        self,
+        spec: tuple,
+        *,
+        seq_lens: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        max_query_len: int,
+        num_pages: int,
+        causal: bool,
+    ) -> torch.Tensor:
+        """Use the same FA3 tiling arguments for eager and graph-resident scheduling."""
+        heads, kv_heads, dim, dtype, _, softcap, window = spec
+        return get_scheduler_metadata(
+            batch_size=seq_lens.shape[0],
+            max_seqlen_q=max_query_len,
+            max_seqlen_k=num_pages * self.block_size,
+            num_heads_q=heads,
+            num_heads_kv=kv_heads,
+            headdim=dim,
+            cache_seqlens=seq_lens,
+            qkv_dtype=dtype,
+            cu_seqlens_q=query_start_loc,
+            page_size=self.block_size,
+            causal=causal,
+            window_size=_get_window_size(window, causal),
+            has_softcap=softcap != 0.0,
+            num_splits=0,
+        )
+
     def build(
         self,
         common_prefix_len: int,
@@ -283,30 +313,17 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         else:
             scheduler_metadata = {}
         for spec in self.scheduler_specs:
-            # Match the layer configuration used by forward. Causality is a
-            # runtime property and is also part of the graph storage key.
-            num_heads, num_kv_heads, head_size, dtype, scale, softcap, sliding_window = spec
             # AICPU tiling runs once per layout, before entering the model graph.
             # The operator's auxiliary-stream events cannot themselves be
             # captured on all CANN releases. This still consumes device lengths
             # asynchronously and requires no host-side per-layer graph updates.
-            tiling = get_scheduler_metadata(
-                # Inactive slots must not participate in FlashDecode's
-                # min-Q/task count, even when runner buffers include padding.
-                batch_size=active_reqs,
-                max_seqlen_q=max_query_len,
-                max_seqlen_k=block_tables.shape[1] * self.block_size,
-                num_heads_q=num_heads,
-                num_heads_kv=num_kv_heads,
-                headdim=head_size,
-                cache_seqlens=seq_lens,
-                qkv_dtype=dtype,
-                cu_seqlens_q=query_start_loc,
-                page_size=self.block_size,
+            tiling = self._schedule(
+                spec,
+                seq_lens=seq_lens,
+                query_start_loc=query_start_loc,
+                max_query_len=max_query_len,
+                num_pages=block_tables.shape[1],
                 causal=common.causal,
-                window_size=_get_window_size(sliding_window, common.causal),
-                has_softcap=softcap != 0.0,
-                num_splits=0,
             )
             if spec in scheduler_metadata:
                 buffer = scheduler_metadata[spec]
@@ -357,6 +374,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
 
 class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
     supports_pcp: ClassVar[bool] = True
+    scheduler_page_size: ClassVar[int | None] = None
 
     def __init__(
         self,
@@ -405,7 +423,9 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
             _initialize_fa3_scheduler(
                 torch.device("npu", torch.npu.current_device()),
                 {spec},
-                getattr(self, "scheduler_page_size", None) or config.cache_config.block_size or 128,
+                self.scheduler_page_size
+                or config.cache_config.block_size
+                or AscendFlashAttentionBackend.kernel_block_size,
             )
 
     @property

@@ -142,6 +142,9 @@ runner_mapping:
   # The A5 AllGather EPLB regression in this file requires Ascend 950.
   tests/e2e/pull_request/four_card/test_data_parallel_tp2\.py$:
     default: a5-4
+  # The DFlash FA3 graph replay test requires A3 and skips on the one-card A2 default.
+  tests/e2e/pull_request/one_card/aclgraph/test_dflash_fa3\.py$:
+    default: a3-2
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
     default: a5-4

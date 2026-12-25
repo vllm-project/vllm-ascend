@@ -56,7 +56,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `multistream_overlap_shared_expert` | bool | `False` | Whether to enable multi-stream shared expert. This option only takes effect on MoE models with shared experts. |
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
-| `enable_dflash_fa3` | bool | `False` | Schedule attention on the device for supported A3 Qwen3.5 MoE DFlash drafts. |
+| `enable_dflash_fa3` | bool | `False` | Schedule attention on the device for compatible dense DFlash drafts on A3. |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
@@ -577,11 +577,20 @@ Pass `--additional-config '{"enable_dflash_fa3": true}'` to opt in. Merge the ke
 into the existing JSON object when using other options. Install the optional
 `flash_attn_npu_3` extension for the same PyTorch and CANN versions as the worker.
 
-The selector applies only to the BF16 six-layer Qwen3 DFlash draft for
-Qwen3.5 MoE with five 4096-token sliding layers followed by one full layer.
-It supports three or five speculative tokens, matching target and draft TP
-of 2, 4 or 8, 128-dimensional heads and 128- or 4608-token manager blocks.
-Pipeline and context parallelism must both be disabled. Each DP rank owns its
-own sequence lengths and tables. During full-graph replay the draft updates its
-scheduler metadata from these device buffers. The target retains its backend.
-Unsupported layouts and missing extensions fall back to normal backend selection.
+Only dense layers loaded by the DFlash speculator use this backend.
+The target and DFlash2 keep their usual attention backends.
+During full-graph replay each data-parallel rank reads its
+current sequence lengths and page tables on the device. Sliding-window layers
+share a read table per window size. Full attention retains the original pages.
+
+The draft requires uniform query rows, 128-dimensional heads and FP16 or BF16
+attention with matching, unquantized KV cache. The manager block size must be a
+positive multiple of 128 tokens. The scheduler uses each layer's local Q and KV
+head counts after vLLM partitions or replicates the heads. The draft must have
+its full sequence available locally. Partitioned draft attention uses the normal
+backend selection path.
+
+The selector does not require a specific target model, layer count, window size
+or proposal length. The installed FA3 extension must support the selected shapes.
+If the extension is missing or the configuration fails the selection checks,
+vLLM Ascend continues with normal backend selection.

@@ -34,7 +34,12 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    FlashAttentionNpu3Model,
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
 if TYPE_CHECKING:
@@ -2222,6 +2227,27 @@ _DRAFT_CONFIG_CONTEXT: ContextVar[bool] = ContextVar("ascend_draft_config", defa
 
 def is_draft_config_context() -> bool:
     return _DRAFT_CONFIG_CONTEXT.get()
+
+
+def get_dflash_fa3_config() -> VllmConfig | None:
+    """Identify the load that needs role-specific routing before the vLLM cache lookup."""
+    if _ASCEND_CONFIG is None or not _ASCEND_CONFIG.enable_dflash_fa3:
+        return None
+    from vllm.compilation import backends
+    from vllm.config import get_current_vllm_config_or_none
+
+    if backends.model_tag != "dflash_head":
+        return None
+    if FlashAttentionNpu3Model.DFLASH not in get_current_hardware_profile().flash_attn_npu_3_models:
+        return None
+    config = get_current_vllm_config_or_none()
+    if config is None or config.speculative_config is None:
+        return None
+    # DFlash2 shares the loader tag. Use the same dispatch key as init_speculator.
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+
+    speculator = config.speculative_config.speculator_config
+    return config if speculator.speculator_class == DFlashSpeculatorConfig.speculator_class else None
 
 
 @contextmanager

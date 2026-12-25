@@ -641,7 +641,6 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         decoder_replay = getattr(self, "decoder_replay", None)
         return build_attn_metadata(
             attn_groups=build_groups,
-            target_forward=True,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
             num_tokens=num_tokens,

@@ -32,7 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, get_dflash_fa3_config, init_ascend_config
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     ProducerDCPValidator,
     get_producer_dcp_validator,
@@ -79,8 +79,10 @@ if TYPE_CHECKING:
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
+    from vllm.v1.attention.selector import AttentionSelectorConfig
     from vllm.v1.kv_cache_interface import KVCacheGroup
     from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.attention.dflash_fa3 import DFlashFA3Backend
 else:
     ModelConfig = None
     SpeculativeConfig = None
@@ -2425,71 +2427,32 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     )
 
 
-def _select_dflash_fa3(selector) -> bool:
-    """Select A3 DFlash by local KV layout and layer masks on each DP rank."""
-    from vllm.compilation import backends
-    from vllm.config import get_current_vllm_config_or_none
-
-    from vllm_ascend.device.device_config import get_ascend_device_type
-    from vllm_ascend.device.hardware import AscendDeviceType
-
-    if getattr(backends, "model_tag", None) != "dflash_head" or get_ascend_device_type() != AscendDeviceType.A3:
-        return False
-    config = get_current_vllm_config_or_none()
-    spec = getattr(config, "speculative_config", None)
-    if spec is None or spec.method != "dflash" or spec.num_speculative_tokens not in (3, 5):
-        return False
-    if getattr(get_ascend_config(), "enable_dflash_fa3", False) is not True:
-        return False
-    draft = spec.draft_model_config
-    hf = getattr(draft, "hf_text_config", None) or getattr(draft, "hf_config", None)
-    options = getattr(hf, "dflash_config", None) or {}
-    parallel = config.parallel_config
-    target = getattr(spec.target_model_config, "hf_text_config", None)
-    if not (
-        getattr(target, "model_type", None) == "qwen3_5_moe_text"
-        and "DFlashDraftModel" in (getattr(draft, "architectures", None) or ())
-        and getattr(hf, "head_dim", None) == 128
-        and getattr(hf, "num_attention_heads", None) == 32
-        and getattr(hf, "num_key_value_heads", None) == 8
-        and getattr(hf, "num_hidden_layers", None) == 6
-        and getattr(hf, "sliding_window", None) == 4096
-        and tuple(getattr(hf, "layer_types", None) or ()) == ("sliding_attention",) * 5 + ("full_attention",)
-        and getattr(hf, "is_causal", None) is None
-        and options.get("causal") is None
-        and not options.get("use_swa")
-        and parallel.tensor_parallel_size in (2, 4, 8)
-        and parallel.pipeline_parallel_size == 1
-        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
-        and parallel.tensor_parallel_size == spec.draft_tensor_parallel_size
-        # The draft KV planner supports one, two or four unreplicated heads
-        # per shard. Each DP rank owns its own lengths and page tables.
-        and hf.num_key_value_heads % parallel.tensor_parallel_size == 0
-        and hf.num_key_value_heads // parallel.tensor_parallel_size in (1, 2, 4)
-        and selector.head_size == 128
-        and selector.dtype == torch.bfloat16
-        and selector.kv_cache_dtype in ("auto", "bfloat16")
-        and config.cache_config.block_size in (128, 4608)
-        and _validate_fa3_common_constraints(config, selector)
-    ):
+def _select_dflash_fa3(selector: AttentionSelectorConfig) -> bool:
+    """Only the opt-in draft may replace the normal backend selection."""
+    config = get_dflash_fa3_config()
+    if config is None or not _validate_fa3_common_constraints(config, selector):
         return False
     try:
-        _load_dflash_fa3()
+        backend = _load_dflash_fa3()
     except (ImportError, OSError) as exc:
         logger.warning_once("DFlash FA3 unavailable, keeping the default backend: %s", exc)
+        return False
+    if not backend.supports_layer(config, selector):
         return False
     logger.info_once("Using A3 DFlash FA3 with device-side scheduler metadata.")
     return True
 
 
-def _load_dflash_fa3() -> None:
+def _load_dflash_fa3() -> type[DFlashFA3Backend]:
     # Some FA3 wheels require the Python symbols of the already-loaded PyTorch.
     import ctypes
     from pathlib import Path
 
     if not hasattr(ctypes.CDLL(None), "THPDtypeType"):
         ctypes.CDLL(str(Path(torch.__file__).parent / "lib/libtorch_python.so"), mode=ctypes.RTLD_GLOBAL)
-    import_module("vllm_ascend.attention.dflash_fa3")
+    from vllm_ascend.attention.dflash_fa3 import DFlashFA3Backend
+
+    return DFlashFA3Backend
 
 
 def _validate_fa3_backend(key, _attn_selector_config):

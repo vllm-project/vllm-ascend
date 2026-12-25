@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline A3 test for Qwen3 DFlash without model weights or a server."""
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Offline A3 test for DFlash without model weights or a server."""
 
 from types import SimpleNamespace as NS
 
@@ -15,20 +16,21 @@ from vllm_ascend.utils import enable_custom_op
 
 
 @pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 DFlash draft")
-@pytest.mark.parametrize("width", [4, 6])
-@pytest.mark.parametrize("kv_heads", [1, 2, 4])
+@pytest.mark.parametrize(
+    "width,kv_heads,dtype,windows",
+    [(width, heads, torch.bfloat16, (4096,) * 5 + (None,)) for width in (4, 6) for heads in (1, 2, 4)]
+    + [(8, 1, torch.float16, (None, 2048, 4096))],
+)
 @torch.inference_mode()
-def test_graph_dynamic_lengths(width, kv_heads):
+def test_graph_dynamic_lengths(width, kv_heads, dtype, windows):
     try:
-        _load_dflash_fa3()
+        DFlashFA3Backend = _load_dflash_fa3()
     except (ImportError, OSError) as exc:
         pytest.skip(f"Optional flash_attn_npu_3 extension unavailable: {exc}")
-    from vllm_ascend.attention.dflash_fa3 import DFlashFA3Backend
 
     enable_custom_op()
     torch.manual_seed(91)
     device = torch.device("npu")
-    dtype = torch.bfloat16
     manager_page, page, dim = 4608 // kv_heads, 128, 128
     blocks = 29 * kv_heads
     query_heads = 4 * kv_heads
@@ -36,10 +38,8 @@ def test_graph_dynamic_lengths(width, kv_heads):
     scale = dim**-0.5
     rows = [(65530, 0), (65530, 131060), (65544, 101431), (131072, 65536), (65530, 0)]
     layers = {}
-    for i in range(6):
-        impl = DFlashFA3Backend.get_impl_cls()(
-            query_heads, dim, scale, kv_heads, sliding_window=4096 if i < 5 else None
-        )
+    for i, window in enumerate(windows):
+        impl = DFlashFA3Backend.get_impl_cls()(query_heads, dim, scale, kv_heads, sliding_window=window)
         layers[str(i)] = NS(impl=impl, layer_name=str(i), _k_scale_float=1.0, _v_scale_float=1.0)
     config = NS(
         compilation_config=NS(
@@ -57,9 +57,10 @@ def test_graph_dynamic_lengths(width, kv_heads):
     group.kernel_block_offsets = torch.arange(manager_page // page, dtype=torch.int32, device=device)
     group.kernel_block_table = torch.empty(1, 2, capacity // page, device=device, dtype=torch.int32)
     builder = group.backend.get_builder_cls()(NS(block_size=page, dtype=dtype), group.layer_names, config, device)
+    builder.set_draft_layer_causality({str(i): window is not None for i, window in enumerate(windows)})
     group.metadata_builders = [builder]
     assert group.supports_draft_decode_metadata_update
-    assert len(builder.scheduler_specs) == 2
+    assert len(builder.scheduler_specs) == len(set(windows))
     tables = torch.arange(2 * blocks, dtype=torch.int32, device=device).view(2, -1)
     swap = tables.flip(0)
     lengths = torch.tensor(rows, device=device, dtype=torch.int32)
@@ -76,7 +77,7 @@ def test_graph_dynamic_lengths(width, kv_heads):
     )
     meta = builder.build_for_cudagraph_capture(common)
     by_layer = dict.fromkeys(layers, meta)
-    q = torch.randn(6, 2 * width, query_heads, dim, dtype=dtype)
+    q = torch.randn(len(layers), 2 * width, query_heads, dim, dtype=dtype)
     data = torch.randn(2, capacity, 2, kv_heads, dim, dtype=dtype)
     data[:, :, 1, :, :4] = torch.linspace(-2, 2, capacity)[None, :, None, None]
     data[0, :, 1, :, 4:8] = 1
@@ -85,12 +86,13 @@ def test_graph_dynamic_lengths(width, kv_heads):
     pages = data.view(-1, page, 2, kv_heads, dim).permute(0, 2, 3, 1, 4)
     storage = torch.empty(len(pages), 3, kv_heads, page, dim, dtype=dtype, device=device)
     storage[:, :2].copy_(pages)
-    cache = [(b[:, 0], b[:, 1]) for b in [storage] + [storage.clone() for _ in range(5)]]
+    cache = [(b[:, 0], b[:, 1]) for b in [storage] + [storage.clone() for _ in windows[1:]]]
     # Poison complete SWA pages preceding the first live window. A full
     # attention layer must still read its own unaffected historical pages.
-    retired = (65530 - width - 4095) // page
-    for key, value in cache[:5]:
-        value[:retired].fill_(float("nan"))
+    for window, (_, value) in zip(windows, cache):
+        if window is not None:
+            retired = (rows[0][0] - width - (window - 1)) // page
+            value[:retired].fill_(float("nan"))
     # Write one live query row through the same scatter used for draft inserts.
     # Other slots stay padded. Write the original values back so reference
     # attention stays identical even when page rows are subsequently swapped.
@@ -141,13 +143,13 @@ def test_graph_dynamic_lengths(width, kv_heads):
                 continue
             source = 1 - row if index == 2 else row
             sl = slice(row * width, (row + 1) * width)
-            for layer in range(6):
-                start = max(0, end - width - 4095) if layer < 5 else 0
+            for layer, window in enumerate(windows):
+                start = max(0, end - width - (window - 1)) if window is not None else 0
                 key, value = data[source, start:end].float().unbind(1)
                 query = q[layer, sl].float().view(width, kv_heads, 4, dim)
                 scores = torch.einsum("qhgd,khd->qhgk", query, key) * scale
-                if layer < 5:
+                if window is not None:
                     distance = torch.arange(end - width, end)[:, None] - torch.arange(start, end)
-                    scores.masked_fill_(((distance < 0) | (distance >= 4096))[:, None, None], -torch.inf)
+                    scores.masked_fill_(((distance < 0) | (distance >= window))[:, None, None], -torch.inf)
                 ref = torch.einsum("qhgk,khd->qhgd", scores.softmax(-1), value).reshape(width, query_heads, dim)
                 torch.testing.assert_close(observed[layer, sl], ref, atol=0.003, rtol=0.015)

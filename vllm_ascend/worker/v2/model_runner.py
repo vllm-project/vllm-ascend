@@ -74,7 +74,7 @@ from vllm_ascend.ascend_forward_context import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_schedules
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
@@ -665,7 +665,7 @@ class NPUModelRunner(GPUModelRunner):
         # The speculator owns separate builders and graph buffers for these
         # layers. Building them with target lengths submits unused schedules.
         if draft_layer_names:
-            self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
+            self.attn_groups = target_attn_groups_without_draft_schedules(self.attn_groups, draft_layer_names)
         self.use_fia = any(
             (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
             and any(layer_name not in draft_layer_names for layer_name in group.layer_names)

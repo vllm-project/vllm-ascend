@@ -45,13 +45,13 @@ FLASHMLA_KV_LAYOUT = "PA_BBND"
 FLASHMLA_MAX_BATCH_SIZE = 65535
 
 
-def target_attn_groups_without_draft_flashmla(
+def target_attn_groups_without_draft_schedules(
     attn_groups: list[list["AttentionGroup"]], draft_layer_names: set[str]
 ) -> list[list["AttentionGroup"]]:
     """Keep cache-group indices while leaving draft metadata to its own runner.
 
-    Only dedicated A3 MLA draft groups are removed. Other backends and
-    mixed target/draft groups retain their existing metadata preparation.
+    A3 MLA and DFlash FA3 schedule their own draft attention. Keep mixed
+    groups intact so the target and its state trackers see the same layers.
     """
     target_groups = attn_groups
     for index, groups in enumerate(attn_groups):
@@ -62,7 +62,10 @@ def target_attn_groups_without_draft_flashmla(
                 group.layer_names
                 and all(name in draft_layer_names for name in group.layer_names)
                 and group.metadata_builders
-                and getattr(group.get_metadata_builder(0), "use_a3_mla_sink", False)
+                and (
+                    getattr(group.get_metadata_builder(0), "use_a3_mla_sink", False)
+                    or getattr(group.backend, "dflash_device_schedule", False) is True
+                )
             )
         ]
         if len(kept) != len(groups):

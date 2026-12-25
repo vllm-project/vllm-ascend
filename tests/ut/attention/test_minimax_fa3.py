@@ -144,6 +144,7 @@ def selection(monkeypatch, profiles):
         ),
         "QWEN_FA3_TARGETS": frozenset(),
         "_validate_fa3_backend": lambda *args: False,
+        "_select_dflash_fa3": lambda _: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
     path = ROOT / "vllm_ascend/platform.py"

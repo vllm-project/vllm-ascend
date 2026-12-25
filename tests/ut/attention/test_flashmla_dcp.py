@@ -404,7 +404,7 @@ def test_dspark_full_graph_refreshes_schedules_once_per_round(runtime, monkeypat
     )
     target = SimpleNamespace(layer_names=["target.0"], get_metadata_builder=lambda _: object())
     groups = [[target], [draft]]
-    filtered = runtime.api.target_attn_groups_without_draft_flashmla(groups, {"draft.0"})
+    filtered = runtime.api.target_attn_groups_without_draft_schedules(groups, {"draft.0"})
     assert filtered == [[target], []] and groups == [[target], [draft]]
 
     class Parent(DraftMetadataParent):
@@ -476,9 +476,11 @@ def test_dspark_metadata_dispatch_preserves_non_full_and_fia(provider, mode):
 
 
 def test_target_group_filter_keeps_other_backends_mixed_and_empty_groups(runtime):
-    def group(names, **builder_flags):
+    def group(names, backend=None, **builder_flags):
         builder = SimpleNamespace(**builder_flags)
-        return SimpleNamespace(layer_names=names, metadata_builders=[builder], get_metadata_builder=lambda _: builder)
+        return SimpleNamespace(
+            backend=backend, layer_names=names, metadata_builders=[builder], get_metadata_builder=lambda _: builder
+        )
 
     fia = group(["draft.fia"])
     a5 = group(["draft.a5"], use_a3_mla_sink=False, flashmla_state=object())
@@ -487,7 +489,16 @@ def test_target_group_filter_keeps_other_backends_mixed_and_empty_groups(runtime
     builderless = SimpleNamespace(layer_names=["draft.kv"], metadata_builders=[])
     groups = [[fia, builderless, a5, mixed], [], [empty]]
     draft_names = {"draft.fia", "draft.kv", "draft.a5", "draft.mixed"}
-    assert runtime.api.target_attn_groups_without_draft_flashmla(groups, draft_names) is groups
+    select = runtime.api.target_attn_groups_without_draft_schedules
+    assert select(groups, draft_names) is groups
+
+    backend = SimpleNamespace(dflash_device_schedule=True)
+    draft = group(["draft.swa", "draft.full"], backend)
+    target = group(["target"])
+    source = [[target, draft], [], [draft]]
+    assert select(source, {"draft.swa"}) is source
+    assert select(source, set(draft.layer_names)) == [[target], [], []]
+    assert source == [[target, draft], [], [draft]]
 
 
 def common(lengths, queries, *, tokens=None, causal=True):
