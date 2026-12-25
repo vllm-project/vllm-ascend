@@ -518,6 +518,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     """
 
     decode_metadata_cls: type[AscendMLADecodeMetadata] = AscendMLADecodeMetadata
+    _defer_kv_load_tensors = False
 
     def __init__(
         self,
@@ -941,7 +942,6 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         chunk_workspace_size: int | None = None,
         chunk_request_indices: list[int] | None = None,
         chunk_alignment: int | None = None,
-        defer_kv_load_tensors: bool = False,
     ):
         if not self.chunked_prefill_enabled:
             return None
@@ -991,11 +991,13 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         return ChunkedContextMetadata(
             cu_seq_lens=self.cu_seq_lens_cpu.pin_memory().to(self.device, non_blocking=True),
             # DCP supplies rank-local starts and padded lengths after planning.
-            starts=None if defer_kv_load_tensors else chunk_starts.pin_memory().to(self.device, non_blocking=True),
+            starts=None
+            if self._defer_kv_load_tensors
+            else chunk_starts.pin_memory().to(self.device, non_blocking=True),
             seq_tot=self.chunk_seq_lens.sum(dim=1).tolist(),
             max_seq_lens=self.chunk_seq_lens.max(dim=1).values.tolist(),
             chunk_seq_lens=self.chunk_seq_lens,
-            chunk_seq_lens_npu=None if defer_kv_load_tensors else self.chunk_seq_lens.npu(),
+            chunk_seq_lens_npu=None if self._defer_kv_load_tensors else self.chunk_seq_lens.npu(),
             workspace=self.chunked_prefill_workspace,
             chunk_actual_seq_lengths_kv_list=chunk_actual_seq_lengths_kv_list,
         )

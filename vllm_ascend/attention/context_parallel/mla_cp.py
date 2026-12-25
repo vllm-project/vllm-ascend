@@ -125,6 +125,7 @@ class AscendMlaDCPMetadataBuilder(
     """Build MLA metadata for decode context parallelism."""
 
     decode_metadata_cls = AscendMLADCPDecodeMetadata
+    _defer_kv_load_tensors = True
     # Non-causal block drafters (e.g. DSpark) attend to all DCP-local KV.
     # Causal multi-token queries still need history/current split attention.
     supports_non_causal_multi_token_dcp = True
@@ -243,7 +244,6 @@ class AscendMlaDCPMetadataBuilder(
             chunk_plan_lens_cpu=gather_lens,
             chunk_workspace_size=chunk_workspace_size,
             chunk_request_indices=local_rows,
-            defer_kv_load_tensors=True,
             chunk_alignment=(
                 lcm(self.block_size, self.cp_virtual_block_size) if chunk_alignment is None else chunk_alignment
             ),
