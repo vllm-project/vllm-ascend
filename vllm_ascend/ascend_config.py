@@ -27,6 +27,7 @@ from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
+import torch
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
@@ -838,6 +839,7 @@ class AscendConfig:
     model_config = ConfigDict(extra="forbid")
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
+    mxfp4_gqa: Literal["disabled", "plain", "hadamard", "hadamard_windows"] = "disabled"
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
@@ -992,6 +994,13 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.mxfp4_gqa != "disabled":
+            if not is_950() or vc.cache_config.cache_dtype != "mxfp4" or vc.model_config.quantization != "ascend":
+                raise ValueError("mxfp4_gqa requires Ascend 950, --quantization ascend and --kv-cache-dtype mxfp4")
+            if vc.model_config.hf_config.model_type not in ("qwen3_5_moe", "qwen3_5_moe_text", "qwen3_5_mtp"):
+                raise ValueError("mxfp4_gqa is limited to Qwen3.5/3.6 MoE")
+            if vc.parallel_config.tensor_parallel_size != 1 or vc.model_config.dtype != torch.bfloat16:
+                raise ValueError("mxfp4_gqa requires TP=1 and BF16")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

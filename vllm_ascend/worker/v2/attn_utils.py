@@ -1145,7 +1145,11 @@ def _allocate_kv_cache(
                 if type(layer_spec) is not FullAttentionSpec:
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
-                if is_c8_mxfp_kv_quant(vllm_config):
+                if is_c8_mxfp_kv_quant(vllm_config) or (
+                    vllm_config.cache_config.cache_dtype == "mxfp4"
+                    and layer_spec.dtype == torch.uint8
+                    and get_ascend_config().mxfp4_gqa != "disabled"
+                ):
                     # One packet-backed allocation holds K, V and both scales.
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1791,6 +1795,19 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
+            if cache_dtype == "mxfp4" and getattr(group.backend, "is_c4_gqa", False) is True:
+                raw = kv_cache_raw_tensors[layer_name]
+                if not isinstance(raw, torch.Tensor):
+                    raise ValueError("C4 requires a single packet allocation")
+                ratio = kv_cache_spec.block_size // kernel_block_size
+                pitch, rem = divmod(kv_cache_spec.page_size_bytes, ratio)
+                if rem or raw.numel() % kv_cache_spec.page_size_bytes:
+                    raise ValueError("C4 page contains a partial kernel packet")
+                shapes, dtypes = group.backend.get_runtime_shapes_and_dtypes(
+                    kv_cache_spec, raw.numel() // kv_cache_spec.page_size_bytes, kernel_block_size=kernel_block_size
+                )
+                kv_caches[layer_name] = create_cache_component_views(raw, shapes, dtypes, pitch)
+                continue
             if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
                 kv_caches[layer_name] = _reshape_packed_attention_cache(
                     kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
