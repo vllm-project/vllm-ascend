@@ -644,6 +644,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # RFC #21732: how ``--kv-cache-dtype int8`` is honored for this checkpoint.
         # "static"   -> the checkpoint carries recipe-calibrated C8 scales; the
         #               existing AscendC8AttentionBackendImpl path is unchanged.
+        #               Deprecated under RFC #28249 (removed next release); use
+        #               the QK_INT8_DYNAMIC_V_INT8 recipe to resolve to qfa_int8.
         # "qfa_int8" -> the checkpoint declares QK_INT8_DYNAMIC_V_INT8 per layer;
         #               served by AscendQFA3Int8Impl (attention_int8_gqa.py).
         # "dynamic"  -> plain checkpoint; K/V are quantized at runtime with

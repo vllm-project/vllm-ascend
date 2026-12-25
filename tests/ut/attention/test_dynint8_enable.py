@@ -10,6 +10,7 @@ new switch, environment variable, or checkpoint regeneration.
 """
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from vllm_ascend.utils import resolve_kv_cache_int8_mode
 
@@ -55,6 +56,25 @@ def test_int8_plain_checkpoint_is_dynamic():
     assert resolve_kv_cache_int8_mode(_cfg("int8", has_quant_config=False)) == "dynamic"
     # Quant config present but neither C8 nor QFA INT8 enabled by the recipe.
     assert resolve_kv_cache_int8_mode(_cfg("int8")) == "dynamic"
+
+
+def test_static_mode_logs_deprecation_notice():
+    # RFC #28249 deprecates the legacy INT8 C8 path; resolving to it must tell
+    # the user what to migrate to, without changing the runtime behavior.
+    with patch("vllm_ascend.utils.logger") as mock_logger:
+        assert resolve_kv_cache_int8_mode(_cfg("int8", enable_c8_quant=True)) == "static"
+    mock_logger.warning_once.assert_called_once()
+    message = mock_logger.warning_once.call_args[0][0]
+    assert "28249" in message
+    assert "QK_INT8_DYNAMIC_V_INT8" in message
+
+
+def test_supported_modes_do_not_warn():
+    with patch("vllm_ascend.utils.logger") as mock_logger:
+        assert resolve_kv_cache_int8_mode(_cfg("int8", enable_qfa_int8_quant=True)) == "qfa_int8"
+        assert resolve_kv_cache_int8_mode(_cfg("int8")) == "dynamic"
+        assert resolve_kv_cache_int8_mode(_cfg("bfloat16")) is None
+    mock_logger.warning_once.assert_not_called()
 
 
 def test_partially_constructed_config_is_tolerated():

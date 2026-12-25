@@ -1874,7 +1874,11 @@ def resolve_kv_cache_int8_mode(vllm_config) -> str | None:
     carries:
 
     * ``"static"``   -- recipe-calibrated C8 scales shipped in the checkpoint;
-      the existing static C8 attention path is kept byte-for-byte.
+      the existing static C8 attention path is kept byte-for-byte. This legacy
+      ModelSlim INT8 C8 path (GQA C8 pseudo-quantization, FIA antiquant) is
+      deprecated under RFC https://github.com/vllm-project/vllm-ascend/issues/28249
+      and will be removed in the next release; resolving to it logs a
+      migration notice. Nothing changes at runtime in this release.
     * ``"qfa_int8"`` -- the ModelSlim recipe declares ``QK_INT8_DYNAMIC_V_INT8``
       per layer, so the QFA INT8-GQA backend takes over.
     * ``"dynamic"``  -- plain checkpoint without C8 scales or per-layer
@@ -1891,6 +1895,18 @@ def resolve_kv_cache_int8_mode(vllm_config) -> str | None:
     if quant_config is None:
         return "dynamic"
     if getattr(quant_config, "enable_c8_quant", False):
+        # The C8 recipe is a ModelSlim INT8 C8 pseudo-quantization that relies on
+        # FIA antiquant. It is superseded by the A8C8 full-quantization path and
+        # deprecated under RFC #28249; keep the runtime byte-for-byte until the
+        # removal PR lands, but tell the user what to migrate to.
+        logger.warning_once(
+            "The checkpoint carries recipe-calibrated C8 scales, so --kv-cache-dtype int8 "
+            "resolves to the legacy static INT8 C8 path (GQA C8 pseudo-quantization with FIA "
+            "antiquant). That path is deprecated and will be removed in the next vLLM Ascend "
+            "release (RFC https://github.com/vllm-project/vllm-ascend/issues/28249). Repack the "
+            "checkpoint with the ModelSlim QK_INT8_DYNAMIC_V_INT8 recipe to move to the "
+            "supported A8C8 path; --kv-cache-dtype int8 then resolves to qfa_int8 (QFA INT8-GQA)."
+        )
         return "static"
     if getattr(quant_config, "enable_qfa_int8_quant", False):
         return "qfa_int8"

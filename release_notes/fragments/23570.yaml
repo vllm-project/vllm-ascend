@@ -10,3 +10,11 @@ entries:
       NotImplementedError that names the mode and points at the RFC, instead of the
       previous misleading "quantized weights are required" error. The dynamic runtime
       quantization path is not enabled in this build yet.
+  - category: other
+    text: >-
+      Serving a checkpoint whose ModelSlim recipe carries C8 scales with
+      --kv-cache-dtype int8 now logs a deprecation notice: the legacy static
+      INT8 C8 path (GQA C8 pseudo-quantization with FIA antiquant) keeps working
+      in this release and will be removed in the next one. Repack the checkpoint
+      with the QK_INT8_DYNAMIC_V_INT8 recipe to move to the A8C8 QFA INT8-GQA
+      path, where the same flag resolves to qfa_int8.
