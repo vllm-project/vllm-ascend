@@ -18,6 +18,30 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 
 _OPERATOR_PACKAGE = "vllm_ascend_kernels"
 _PACKAGED_DEEPGEMM = f"{_OPERATOR_PACKAGE}.deep_gemm"
+_SUPPORTED_MEGA_MHC_CUBE_COUNTS = (28, 32, 36)
+
+
+def get_npu_cube_core_num() -> int | None:
+    """Return the current NPU device's Cube core count, or None when unavailable."""
+    try:
+        properties = torch.npu.get_device_properties(torch.npu.current_device())
+    except (AttributeError, RuntimeError):
+        return None
+    cube_cores = getattr(properties, "cube_core_num", None)
+    if isinstance(cube_cores, int) and not isinstance(cube_cores, bool):
+        return cube_cores
+    return None
+
+
+@cache
+def supports_flashinfer_mega_mhc() -> bool:
+    """Return True when FlashInfer Ascend's DeepSeek V4.1 MegaMHC extension is available."""
+    try:
+        if find_spec("flashinfer") is None:
+            return False
+        return find_spec("flashinfer.ascendc.models.deepseek_v4_1.mega_mhc.shape_jit") is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
 
 
 @cache
@@ -58,11 +82,26 @@ def _get_deepgemm() -> ModuleType | None:
     return module
 
 
+def is_deepgemm_mega_mhc_supported_for_device(cube_core_num: int | None = None) -> bool:
+    """Return True when the installed DeepGEMM extension supports MegaMHC on this NPU."""
+    if cube_core_num is None:
+        cube_core_num = get_npu_cube_core_num()
+    if cube_core_num not in _SUPPORTED_MEGA_MHC_CUBE_COUNTS:
+        return False
+    module = _get_deepgemm()
+    if module is None:
+        return False
+    supported = getattr(getattr(module, "_C", None), "_mega_mhc_supported_ai_cores", _SUPPORTED_MEGA_MHC_CUBE_COUNTS)
+    return cube_core_num in supported
+
+
 def supports_deepgemm_mega_mhc() -> bool:
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
         return False
-    properties = torch.npu.get_device_properties(torch.npu.current_device())
-    return getattr(properties, "cube_core_num", None) in (32, 36) and _get_deepgemm() is not None
+    cube_core_num = get_npu_cube_core_num()
+    if cube_core_num not in _SUPPORTED_MEGA_MHC_CUBE_COUNTS:
+        return False
+    return is_deepgemm_mega_mhc_supported_for_device(cube_core_num) or supports_flashinfer_mega_mhc()
 
 
 def load_deepgemm() -> ModuleType:

@@ -448,6 +448,85 @@ def test_flashmla_forward_uses_wo_layout_for_the_worker(monkeypatch, fused, num_
     assert impl._prefill.call_count == int(not fused and num_prefills)
 
 
+@pytest.mark.parametrize(
+    ("cube_cores", "supported_cores", "has_fi3op", "expected_deepgemm", "expected_fused"),
+    [
+        (28, (32,), False, False, False),
+        (28, (32,), True, False, True),
+        (28, (28, 32), False, True, True),
+        (32, (32,), False, True, True),
+    ],
+)
+def test_flashmla_fused_wo_28core_guard_and_flashinfer_fallback(
+    monkeypatch, cube_cores, supported_cores, has_fi3op, expected_deepgemm, expected_fused
+):
+    dg = SimpleNamespace(
+        experimental=SimpleNamespace(v41f_wv_o_proj=lambda *a: None, _wv_o_supported_ai_cores=supported_cores)
+    )
+    monkeypatch.setattr(dsa_v41_flashmla, "get_npu_cube_core_num", lambda: cube_cores)
+    monkeypatch.setattr(dsa_v41_flashmla, "load_deepgemm", lambda: dg)
+    monkeypatch.setattr(
+        dsa_v41_flashmla,
+        "should_use_flashinfer_mla_3op",
+        lambda *, deepgemm_fused_wo_supported=None: has_fi3op and (cube_cores == 28 or not deepgemm_fused_wo_supported),
+    )
+    assert dsa_v41_flashmla._supports_deepgemm_fused_wo() is expected_deepgemm
+    assert dsa_v41_flashmla._supports_flashmla_fused_wo() is expected_fused
+
+
+def test_flashmla_forward_routes_decode_to_flashinfer_3op(monkeypatch):
+    impl = object.__new__(dsa_v41_flashmla.AscendDSAV41FlashMLAImpl)
+    impl.use_flashinfer_3op = True
+    context = SimpleNamespace(attn_metadata=object(), cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    monkeypatch.setattr(dsa_v41_flashmla, "get_forward_context", lambda: context)
+    monkeypatch.setattr(dsa_v41_flashmla, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr(dsa_v41_flashmla, "maybe_save_kv_layer_to_connector", Mock())
+    fi_attn = Mock(return_value=torch.ones((1, 64, 512), dtype=torch.bfloat16))
+    fi_wo = Mock()
+    dg_wo = Mock()
+    monkeypatch.setattr(dsa_v41_flashmla, "flashinfer_decode_attention", fi_attn)
+    monkeypatch.setattr(dsa_v41_flashmla, "flashinfer_project_wo", fi_wo)
+    monkeypatch.setattr(dsa_v41_flashmla, "project_wo", dg_wo)
+
+    swa = SimpleNamespace(
+        num_actual_tokens=1,
+        num_actual_reqs=1,
+        num_prefills=0,
+        num_decodes=1,
+        is_runtime_idle_dp=False,
+    )
+    cos = torch.ones((1, 64), dtype=torch.float32)
+    sin = torch.zeros((1, 64), dtype=torch.float32)
+    metadata = SimpleNamespace(swa=swa, positions=torch.arange(1), rope=Mock(return_value=(cos, sin)))
+    impl._get_layer_metadata = Mock(return_value=metadata)
+    impl.kv_ops = SimpleNamespace()
+    impl.role = SimpleNamespace(has_long_context=False)
+    q = torch.ones((1, 64, 512), dtype=torch.bfloat16)
+    impl._prepare_inputs_and_caches = Mock(return_value=(q, None))
+    impl._select_sparse_indices = Mock(return_value=None)
+    impl._decode = Mock()
+    projector = SimpleNamespace(
+        wo_a=SimpleNamespace(_flashmla_fused_wo=True, _fi3op_wo_scale=torch.empty(1)),
+        wo_b=SimpleNamespace(_fi3op_wo_scale=torch.empty(1)),
+    )
+    attn = SimpleNamespace(
+        v41_layer_name="layer",
+        _fi3op_wqa=torch.empty(1),
+        rotary_emb=SimpleNamespace(layername="rope"),
+        dsa_attn=SimpleNamespace(
+            dsa_attn=SimpleNamespace(impl=projector), swa_cache_layer=SimpleNamespace(kv_cache=None)
+        ),
+    )
+
+    hidden = torch.zeros((1, 8), dtype=torch.bfloat16)
+    impl.forward(attn, None, hidden)
+
+    fi_attn.assert_called_once()
+    fi_wo.assert_called_once()
+    impl._decode.assert_not_called()
+    dg_wo.assert_not_called()
+
+
 @pytest.mark.parametrize("ratio, rows", [(1, 128), (2, 64)])
 def test_flashmla_cache_specs_keep_storage_rows(monkeypatch, ratio, rows):
     monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
