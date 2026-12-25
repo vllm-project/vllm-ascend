@@ -187,6 +187,7 @@ class AscendFlashAttentionBackend(AscendAttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec):
+        spec = super().customize_spec(spec)
         head_size = cls.get_padded_head_size(spec.head_size)
         head_size_v = cls.get_padded_head_size(spec.head_size_v)
         if (head_size, head_size_v) == (spec.head_size, spec.head_size_v):

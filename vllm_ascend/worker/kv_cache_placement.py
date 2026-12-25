@@ -19,6 +19,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.attention.kv_cache_interface import (
+    AscendGQASpec,
     AscendSFAIndexerCacheSpec,
 )
 from vllm_ascend.utils import (
@@ -185,9 +186,8 @@ def create_kvpp_cache_allocation_plan(
     """Keep upstream's logical group while budgeting actual allocations."""
     logical_spec = {name: config.spec for name, config in worker_configs.items()}
 
-    def is_full_layout(config: KVCacheLayerConfig) -> bool:
-        # Accept bridged FullAttentionSpec subclasses until bridge_attention_layout() is removed.
-        return config.manager_cls is FullAttentionManager and isinstance(config.spec, AttentionSpec)
+    def is_full_layout(spec: KVCacheSpec) -> bool:
+        return type(spec) is AttentionSpec or isinstance(spec, (AscendGQASpec, FullAttentionSpec, MLAAttentionSpec))
 
     if (
         any(not is_full_layout(config) for config in worker_configs.values())

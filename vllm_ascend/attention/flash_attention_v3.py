@@ -28,7 +28,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
-from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, KVCacheViewMixin
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     is_pcp_enabled,
@@ -69,6 +69,7 @@ class AscendFlashAttentionBackend(KVCacheViewMixin, AttentionBackend):
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so FA3 drafts
     # remain compatible with heterogeneous DCP/DSpark and BLHNC layouts.
+    customize_spec = staticmethod(AscendAttentionBackend.customize_spec)
     get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
     get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
 
@@ -448,7 +449,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         if self.kv_sharing_target_layer_name is not None:
             return
         if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
-            kv_cache = AscendAttentionBackend.split_kv_cache(kv_cache, self.head_size, self.use_hnd_kv_cache)
+            kv_cache = AscendGQASpec.kernel_views(kv_cache, self.head_size, self.use_hnd_kv_cache)
         DeviceOperator.reshape_and_cache(
             key=key,
             value=value,
@@ -479,7 +480,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         if attn_metadata is None:
             return output.fill_(0)
         if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
-            kv_cache = AscendAttentionBackend.split_kv_cache(kv_cache, self.head_size, self.use_hnd_kv_cache)
+            kv_cache = AscendGQASpec.kernel_views(kv_cache, self.head_size, self.use_hnd_kv_cache)
         if key is not None and value is not None:
             slot_mapping = attn_metadata.slot_mapping
             if attn_metadata.pcp_partitioned:

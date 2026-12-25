@@ -282,7 +282,7 @@ def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     assert caches[INDEXER] is indexer_view
     expected = torch.zeros_like(slab.view(torch.bfloat16))
     for layer_index, name in enumerate(draft_names):
-        key, value = AscendFlashAttentionBackend.split_kv_cache(caches[name], 64, False)
+        key, value = AscendFlashAttentionBackend.get_kv_cache_view(draft, caches[name], layout=KVCacheLayout.LBNHC)
         assert key.shape == value.shape == (2, 128, 8, 64)
         assert key.dtype == value.dtype == torch.bfloat16
         assert key.stride() == value.stride() == (stride_bytes // 2, 512, 64, 1)
