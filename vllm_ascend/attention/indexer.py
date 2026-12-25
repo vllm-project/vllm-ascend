@@ -272,7 +272,8 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         self.cache_spec = spec
         return FullAttentionManager.layer_config(spec)
 
-    bind_kv_cache = SFACacheBackendMixin.bind_kv_cache
+    def bind_kv_cache(self, page):
+        self.backend_cls.bind_kv_cache(self, page)
 
     def get_attn_backend(self):
         return self.backend_cls
@@ -1311,6 +1312,28 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
     @staticmethod
     def get_builder_cls():
         return AscendHiSparseIndexerMetadataBuilder
+
+    @staticmethod
+    def bind_kv_cache(layer, page):
+        spec = layer.cache_spec
+        if page.ndim != 4 or page.shape[1] != spec.num_kv_heads:
+            raise ValueError(f"Unexpected HiSparse indexer cache shape: {tuple(page.shape)}")
+        if spec.cache_sparse_li_c8:
+            from vllm_ascend.hisparse.binding import _quantized_indexer_views
+
+            layer.kv_cache = _quantized_indexer_views(page, spec)
+            layer.hisparse_block_stride = 1
+            return
+        # The indexer addresses dense physical pages using scaled block IDs.
+        blocks, heads, tokens, width = page.shape
+        elements = tokens * heads * width
+        stride, remainder = divmod(page.stride(0), elements)
+        if remainder:
+            raise ValueError("HiSparse indexer slab stride must be a whole number of indexer pages.")
+        layer.hisparse_block_stride = stride
+        layer.kv_cache = (
+            page.as_strided(((blocks - 1) * stride + 1, tokens, heads, width), (elements, heads * width, width, 1)),
+        )
 
     def write_cache(
         self,

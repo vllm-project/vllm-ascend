@@ -10,9 +10,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
@@ -109,15 +107,11 @@ def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[s
 def prepare_hisparse_cache_views(
     kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any], forward_context: dict[str, Any]
 ) -> None:
-    """Replace the view objects before Core binds them to layers or registers them with connectors.
-
-    Callers that retain individual tensors before this hook would keep the original views.
-    """
-    prepared_caches = kv_caches.copy()
-    reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
-    _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
-    _bind_indexer_views(prepared_caches, _get_indexer_view_specs(kv_cache_config), forward_context)
-    kv_caches.update(prepared_caches)
+    """Keep Core pages intact for kernel-block mapping and device enumeration."""
+    aligned = kv_caches.copy()
+    reserved = _align_hisparse_slab_views(kv_cache_config, aligned)
+    if reserved:
+        kv_caches.update(aligned)
     for tensor in reserved:
         tensor.size = tensor.logical_size
 
@@ -306,89 +300,3 @@ def write_hisparse_indexer_c8(key, scale, values, scales, slots) -> None:
         key_block_stride=key.stride(0),
         scale_block_stride=scale.stride(0),
     )
-
-
-def _bind_indexer_views(
-    kv_caches: dict[str, Any],
-    indexer_specs: Mapping[str, KVCacheSpec],
-    forward_context: dict[str, Any],
-) -> None:
-    block_strides = []
-    for name, spec in indexer_specs.items():
-        cache = kv_caches[name]
-        if is_pooled_hisparse_indexer(spec):
-            kv_caches[name] = _quantized_indexer_views(cache, spec)
-            continue
-        if isinstance(spec, AscendIndexerKPoolTailSpec):
-            kv_caches[name] = (cache.squeeze(1),)
-            continue
-        assert isinstance(spec, AscendSFAIndexerCacheSpec)
-        # The indexer kernels address dense pages. Expand the view over the
-        # shared slab and let the layer scale its block IDs and write slots.
-        if cache.ndim != 4 or cache.shape[1] != spec.num_kv_heads:
-            raise ValueError(f"Unexpected HiSparse indexer cache shape for {name}: {tuple(cache.shape)}")
-        if spec.cache_sparse_li_c8:
-            kv_caches[name] = _quantized_indexer_views(cache, spec)
-            block_strides.append((forward_context[name], 1))
-            continue
-        block_size = cache.shape[2]
-        page_elements = block_size * spec.num_kv_heads * spec.head_size
-        if cache.stride(0) % page_elements:
-            raise ValueError("HiSparse indexer slab stride must be a whole number of indexer pages.")
-        block_stride = cache.stride(0) // page_elements
-        physical_blocks = (cache.shape[0] - 1) * block_stride + 1
-        indexer_cache = torch.as_strided(
-            cache,
-            size=(physical_blocks, block_size, spec.num_kv_heads, spec.head_size),
-            stride=(page_elements, spec.num_kv_heads * spec.head_size, spec.head_size, 1),
-        )
-        block_strides.append((forward_context[name], block_stride))
-        kv_caches[name] = (indexer_cache,)
-    for layer, block_stride in block_strides:
-        layer.hisparse_block_stride = block_stride
-
-
-def _bind_dspark_views(
-    kv_cache_config: KVCacheConfig,
-    kv_caches: dict[str, Any],
-    forward_context: dict[str, Any],
-) -> None:
-    """Expose separate BF16 K/V planes for device-resident DSpark caches."""
-    # TODO: Adapt view binding here if future models use non-BF16/non-SWA draft
-    # specs (e.g. MLA/C8) or non-BLHNC block-outermost layouts.
-    from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
-
-    for group in kv_cache_config.kv_cache_groups:
-        if (
-            not getattr(group, "draft_prefix_only", False)
-            or group.host_resident
-            or not issubclass(group.manager_cls, SlidingWindowManager)
-        ):
-            continue
-        for name, spec in group.kv_cache_specs.items():
-            if not isinstance(spec, AttentionSpec) or spec.dtype != torch.bfloat16:
-                continue
-            layer = forward_context.get(name)
-            backend = layer.get_attn_backend() if layer is not None else None
-            if backend is not None and getattr(backend, "get_runtime_shapes_and_dtypes", None) is None:
-                continue
-            cache = kv_caches[name]
-            blocks, heads, tokens, width = cache.shape
-            block_stride = cache.stride(0)
-            span = (blocks - 1) * block_stride + heads * tokens * width
-            # Reinterpret the original slab at the same offset and page stride.
-            raw = cache.as_strided((span,), (1,)).view(torch.int8)
-            head_sizes = (spec.head_size, spec.head_size_v)
-            shapes = (
-                tuple((blocks, tokens, heads, head_size) for head_size in head_sizes)
-                if backend is None
-                else tuple(backend.get_kv_cache_shape(blocks, tokens, heads, head_size)[1:] for head_size in head_sizes)
-            )
-            kv_caches[name] = tuple(
-                create_cache_component_views(
-                    raw,
-                    shapes,
-                    (spec.dtype, spec.dtype),
-                    block_stride * cache.element_size(),
-                )
-            )

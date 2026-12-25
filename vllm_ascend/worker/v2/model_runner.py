@@ -145,7 +145,7 @@ from vllm_ascend.worker.v2.attn_metadata import (
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
-from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, kv_cache_runner, needs_mamba_state_copy_after_load
+from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -513,7 +513,7 @@ class NPUModelRunner(GPUModelRunner):
         window = registry.activate() if registry is not None else nullcontext()
         if getattr(self, "speculator", None) is not None:
             self.speculator.pcp_manager = self.pcp_manager
-        with window, kv_cache_runner(self):
+        with window:
             super().initialize_kv_cache(
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
@@ -574,6 +574,8 @@ class NPUModelRunner(GPUModelRunner):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            if sparse_cfg.enabled:
+                self._register_sparse_kv_caches(self.kv_caches_by_layer)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
@@ -737,7 +739,7 @@ class NPUModelRunner(GPUModelRunner):
                 raise EngramSharedReleaseError("; ".join(errors))
 
     def _register_sparse_kv_caches(self, kv_caches: dict[str, Any]) -> None:
-        """Bind host pools before the V2 KV connector registers its destinations."""
+        """Register the bound layer views with the sparse offload manager."""
         manager = self.sparse_kv_offload_manager
         if manager is None:
             return

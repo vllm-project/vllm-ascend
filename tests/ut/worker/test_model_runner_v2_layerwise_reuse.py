@@ -8,12 +8,11 @@ from vllm.v1.worker import utils as worker_utils
 
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
-from vllm_ascend.worker.kv_cache_placement import prepare_kv_cache_placement
 
 
-@pytest.mark.parametrize("zero_stride", [False, True])
+@pytest.mark.parametrize("shared_slot", [False, True])
 @pytest.mark.parametrize("cache_kind", ["full", "sfa_c8", "indexer", "indexer_scale", "indexer_mixed"])
-def test_real_allocator_aliases_only_planned_slots(monkeypatch, zero_stride, cache_kind):
+def test_real_allocator_aliases_only_planned_slots(monkeypatch, shared_slot, cache_kind):
     spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float16)
     if cache_kind == "sfa_c8":
         spec = AscendMLAAttentionSpec(
@@ -49,7 +48,7 @@ def test_real_allocator_aliases_only_planned_slots(monkeypatch, zero_stride, cac
             scale_dtype=torch.float16,
             cache_sparse_li_c8=True,
         )
-        if not (zero_stride):
+        if not (shared_slot):
             pytest.skip("Mixed private layers are covered by the per-spec allocator tests")
     max_page_size = max(s.page_size_bytes for s in specs.values())
     size = 3 * max_page_size
@@ -57,12 +56,13 @@ def test_real_allocator_aliases_only_planned_slots(monkeypatch, zero_stride, cac
         num_blocks=3,
         kv_cache_tensors=[
             KVCacheTensor(
-                size=size if zero_stride else 2 * size,
-                layers=names,
-                layer_stride=0 if zero_stride else size,
+                size=size if shared_slot else 2 * size,
+                layers=[name],
+                layer_stride=size,
                 block_stride=max_page_size,
-                offset=0,
+                offset=0 if shared_slot else index * size,
             )
+            for index, name in enumerate(names)
         ],
         kv_cache_groups=[
             KVCacheGroupSpec(
@@ -78,10 +78,10 @@ def test_real_allocator_aliases_only_planned_slots(monkeypatch, zero_stride, cac
         return torch.zeros(size, dtype=torch.int8, device=device)
 
     monkeypatch.setattr(worker_utils, "_allocate_kv_cache_buffer", allocate)
-    raw = worker_utils.allocate_kv_cache(prepare_kv_cache_placement(config), torch.device("cpu"), KVCacheLayout.LBNHC)
+    raw = worker_utils.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC)
     assert allocations == [config.kv_cache_tensors[0].size]
     first, second = (raw[name].view(torch.int8) for name in names)
-    assert (first.data_ptr() == second.data_ptr()) == zero_stride
+    assert (first.data_ptr() == second.data_ptr()) == shared_slot
     first.fill_(7)
-    assert torch.all(second == (7 if zero_stride else 0))
-    assert config.kv_cache_tensors[0].layers == names
+    assert torch.all(second == (7 if shared_slot else 0))
+    assert [t.layers[0] for t in config.kv_cache_tensors] == names

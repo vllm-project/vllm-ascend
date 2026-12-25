@@ -35,7 +35,6 @@ from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.kv_transfer.utils.utils import allocate_transfer_buffer
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config, paired_sfa_cache_groups
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
-from vllm_ascend.worker.kv_cache_placement import prepare_kv_cache_placement
 
 NUM_BLOCKS = 4
 BLOCK_SIZE = 128
@@ -276,7 +275,7 @@ def test_paired_cache_allocates_one_backing(
     monkeypatch.setattr(torch, "zeros", allocate)
 
     caches = worker_utils.allocate_kv_cache(
-        prepare_kv_cache_placement(plan),
+        plan,
         torch.device("cpu"),
         KVCacheLayout.LBNHC,
         allocate=(lambda size: allocate_transfer_buffer(size, ALIGNMENT, torch.device("cpu"))) if kv_transfer else None,
@@ -356,7 +355,7 @@ def test_draft_fia_reshape_uses_draft_cache_dtype_in_packed_target_group(monkeyp
 @pytest.mark.parametrize("dcp_size", [1, 8])
 def test_paired_indexer_and_mamba_writes_stay_in_their_pages(vllm_config, scale_dtype, kernel_block_size, dcp_size):
     plan, specs = make_paired_cache(vllm_config, scale_dtype, dcp_size=dcp_size)
-    caches = worker_utils.allocate_kv_cache(prepare_kv_cache_placement(plan), torch.device("cpu"), KVCacheLayout.LBNHC)
+    caches = worker_utils.allocate_kv_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC)
     indexer_name = "model.layers.7.indexer.k_cache"
     indexer_spec = specs[indexer_name]
     raw_indexer = caches[indexer_name].view(torch.int8).flatten()

@@ -17,6 +17,7 @@ import torch
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
+from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
 
 pytest.importorskip("vllm.v1.hisparse.backend")
 from vllm.v1.attention.backend import MultipleOf
@@ -36,7 +37,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention import sfa_hisparse
-from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
 from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.sfa_hisparse import (
@@ -49,7 +49,6 @@ from vllm_ascend.hisparse import cache_ops as hisparse_ops
 from vllm_ascend.hisparse import host_pool
 from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
 from vllm_ascend.hisparse.binding import (
-    _bind_indexer_views,
     align_hisparse_indexer_specs,
 )
 from vllm_ascend.hisparse.c8 import (
@@ -640,8 +639,9 @@ def test_expanded_indexer_alias_preserves_shared_slab_offsets(indexer_spec, bloc
     original = backing.as_strided((blocks, 1, 4, 4), (stride * page, page, 4, 1), storage_offset=page)
     layer = NS()
     caches = {"indexer": original}
-    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
-    view = caches["indexer"][0]
+    layer.cache_spec = spec
+    AscendHiSparseIndexerBackend.bind_kv_cache(layer, caches["indexer"])
+    view = layer.kv_cache[0]
     assert view.data_ptr() == original.data_ptr()
     assert view.storage_offset() == original.storage_offset()
     assert view.untyped_storage().data_ptr() == backing.data_ptr()
@@ -1532,8 +1532,9 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     assert cache.shape == (pages, 1, 128, 128 + scale_size)
     layer = NS()
     caches = {"indexer": cache}
-    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
-    key, scale = caches["indexer"]
+    layer.cache_spec = spec
+    AscendHiSparseIndexerBackend.bind_kv_cache(layer, caches["indexer"])
+    key, scale = layer.kv_cache
     assert key.untyped_storage().data_ptr() == scale.untyped_storage().data_ptr() == raw.data_ptr()
     assert layer.hisparse_block_stride == 1
     slots = torch.tensor([127, 0, 128, 383, -1, 256], dtype=torch.int32)

@@ -341,6 +341,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config = _get_kv_cache_config_deepseek_v4_main(vllm_config, legacy_groups, num_blocks)
             else:
                 config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, 0, num_blocks=num_blocks)
+                if config is not None:
+                    return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             config.kv_cache_groups = kv_cache_groups

@@ -12,9 +12,9 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 
+from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
 from vllm_ascend.patch.worker import patch_model_runner
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.kv_connector import INITIALIZING_RUNNER, kv_cache_runner
 
 
 @pytest.mark.parametrize("mode", ["no-draft", "decode", "context-only", "skip-verify"])
@@ -115,7 +115,7 @@ def test_hisparse_maps_target_and_draft_once_and_preserves_indexer_tuple():
     layers = {name: SimpleNamespace() for name in ("target", "draft", "indexer")}
     for layer in layers.values():
         layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
-    pages = {"target": torch.zeros(2), "draft": torch.zeros(3), "indexer": (torch.zeros(4),)}
+    pages = {"target": torch.zeros(2), "draft": torch.zeros(3), "indexer": torch.zeros(2, 1, 128, 64, dtype=torch.int8)}
     target, draft, indexer = MagicMock(), MagicMock(), MagicMock()
     for name, group in zip(layers, (target, draft, indexer), strict=True):
         group.layer_names = [name]
@@ -129,27 +129,26 @@ def test_hisparse_maps_target_and_draft_once_and_preserves_indexer_tuple():
         patch.object(core_attn, "init_hisparse_kv_cache", return_value=pages),
         patch.object(core_attn, "get_shared_kv_cache_layers", return_value={}),
     ):
-        caches = patch_model_runner._init_kv_cache(runner, None)
+        layers["indexer"].cache_spec = indexer.kv_cache_spec
+        layers["indexer"].bind_kv_cache = AscendHiSparseIndexerBackend.bind_kv_cache.__get__(layers["indexer"])
+        indexer.map_kv_cache_to_kernel_blocks.side_effect = lambda page: page
+        caches = core_attn.init_kv_cache(
+            layers,
+            runner.kv_cache_config,
+            torch.device("cpu"),
+            [128],
+            runner.vllm_config,
+            block_tables=runner.block_tables,
+            attn_groups=[target, indexer, draft],
+        )
 
     for name, group in (("target", target), ("draft", draft)):
         group.map_kv_cache_to_kernel_blocks.assert_called_once_with(pages[name])
         assert layers[name].kv_cache is group.map_kv_cache_to_kernel_blocks.return_value
-    indexer.map_kv_cache_to_kernel_blocks.assert_not_called()
-    assert layers["indexer"].kv_cache is pages["indexer"]
+    indexer.map_kv_cache_to_kernel_blocks.assert_called_once_with(pages["indexer"])
+    assert layers["indexer"].kv_cache[0].data_ptr() == pages["indexer"].data_ptr()
+    assert all(isinstance(t, torch.Tensor) for t in caches.values())
     assert caches is pages
-
-
-def test_nested_cache_initialization_restores_runner_after_failure():
-    outer, inner = MagicMock(), MagicMock()
-    with kv_cache_runner(outer):
-        with pytest.raises(RuntimeError, match="allocation failed"), kv_cache_runner(inner):
-            assert INITIALIZING_RUNNER.get() is inner
-            raise RuntimeError("allocation failed")
-        assert INITIALIZING_RUNNER.get() is outer
-        with patch.object(patch_model_runner.core_attn, "init_kv_cache") as allocate:
-            upstream.init_kv_cache({}, inner.kv_cache_config, inner.device, [], inner.vllm_config)
-            allocate.assert_called_once_with({}, inner.kv_cache_config, inner.device, [], inner.vllm_config)
-    assert INITIALIZING_RUNNER.get() is None
 
 
 def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
@@ -216,16 +215,15 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
         )
 
     def bind_caches(*, kv_caches, **_kwargs):
-        (indexer_view,) = kv_caches["indexer"]
+        indexer_view = kv_caches["indexer"]
         assert indexer_view.untyped_storage().data_ptr() % alignment == 0
         return []
 
     def initialize_upstream(runner_config, allocation_context):
         assert runner_config is not config
-        with kv_cache_runner(runner):
-            upstream.GPUModelRunner.initialize_kv_cache(
-                runner, runner_config, kv_cache_allocation_context=allocation_context
-            )
+        upstream.GPUModelRunner.initialize_kv_cache(
+            runner, runner_config, kv_cache_allocation_context=allocation_context
+        )
         assert runner.kv_cache_config is not runner_config
 
     runner._initialize_kv_cache_upstream.side_effect = initialize_upstream
@@ -242,9 +240,9 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
         patch.object(upstream, "initialize_mamba_ssu_backend"),
         patch.object(upstream, "has_compiled_submodule", return_value=False),
         patch.object(upstream, "check_attention_cp_compatibility"),
-        patch.object(patch_model_runner.core_attn, "init_kv_cache", side_effect=init_cache),
+        patch.object(upstream, "init_kv_cache", side_effect=init_cache),
         patch.object(upstream, "get_replayssm_block_copy_tensors", create=True),
-        patch.object(patch_model_runner.kv_connector, "get_kv_connector") as register,
+        patch.object(upstream, "get_kv_connector") as register,
         patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager"),
         patch("vllm_ascend.worker.v2.model_runner.prepare_v41_source_rope"),
         patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache"),
@@ -262,7 +260,9 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     if not vllm_version_is("0.35.0"):
         assert views.memory.registration_tensors[1][0] is host
     assert views["source"].shape == (3, 1, 128, 128)
-    (view,) = views["indexer"]
+    context["indexer"].cache_spec = indexer
+    AscendHiSparseIndexerBackend.bind_kv_cache(context["indexer"], views["indexer"])
+    (view,) = context["indexer"].kv_cache
     base = backing.data_ptr() + (-backing.data_ptr() % alignment)
     assert view.untyped_storage().data_ptr() == base
     assert view.data_ptr() == base + page
@@ -327,14 +327,10 @@ def test_dispatch_preserves_sharded_pcp_request_count():
 
 @pytest.mark.parametrize("is_profiling", [False, True])
 @pytest.mark.parametrize("has_trackers", [False, True])
-def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_profiling, has_trackers):
-    k, v, conv, ssm, single = [torch.empty(3, 4) for _ in range(5)]
+def test_initialize_keeps_core_tensors_for_runner_and_connector(is_profiling, has_trackers):
     other = torch.empty(3, 4, device="meta")
-    mamba_states = [conv, ssm]
-    if has_trackers and not vllm_version_is("0.35.0"):
-        mamba_states.append(torch.zeros((3, 2), dtype=torch.int32))
-    caches = {"attention": (k, None, v), "mamba": mamba_states, "single": single, "other": other}
-    expected_runner_cache_ids = [id(tensor) for tensor in (k, v, *mamba_states, single)]
+    caches = {"attention": torch.empty(3, 4), "mamba": torch.empty(3, 4), "other": other}
+    expected_runner_cache_ids = [id(caches["attention"]), id(caches["mamba"])]
     runner = MagicMock()
     runner.device = torch.device("cpu")
     runner.is_encoder_decoder = False
@@ -352,7 +348,6 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
     persistent_tables = MagicMock(name="persistent_block_tables")
     registration_order = []
-    runner._register_sparse_kv_caches.side_effect = lambda _: registration_order.append("offload")
 
     def allocate_caches(*_args, **_kwargs):
         registration_order.append("allocate")
@@ -394,10 +389,9 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         patch.object(upstream, "has_compiled_submodule", return_value=False),
         patch.object(upstream, "ModelCudaGraphManager"),
         patch.object(upstream, "check_attention_cp_compatibility"),
-        patch.object(patch_model_runner.core_attn, "init_kv_cache", side_effect=allocate_caches),
+        patch.object(upstream, "init_kv_cache", side_effect=allocate_caches),
         tracker_context as collect_trackers,
-        patch.object(patch_model_runner.kv_connector, "get_kv_connector", side_effect=register_connector) as connector,
-        kv_cache_runner(runner),
+        patch.object(upstream, "get_kv_connector", side_effect=register_connector) as connector,
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
 
@@ -409,14 +403,13 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     else:
         collect_trackers.assert_not_called()
         assert "replayssm_block_copy_tensors" not in vars(runner)
-    runner._register_sparse_kv_caches.assert_called_once_with(caches)
     runner.model_state.initialize_kv_cache.assert_called_once_with(runner.kv_cache_config, persistent_tables)
     if is_profiling:
-        assert registration_order == ["allocate", "offload", "model_state"]
+        assert registration_order == ["allocate", "model_state"]
         connector.assert_not_called()
         assert runner.kv_connector is upstream.NO_OP_KV_CONNECTOR
     else:
-        assert registration_order == ["allocate", "offload", "model_state", "connector"]
+        assert registration_order == ["allocate", "model_state", "connector"]
         if vllm_version_is("0.35.0"):
             connector.assert_called_once_with(runner.vllm_config, caches)
         else:
@@ -425,10 +418,6 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
             )
         assert connector.call_args.args[1 if vllm_version_is("0.35.0") else 2] is caches
         assert runner.kv_caches_by_layer is caches
-        assert type(caches["attention"]) is tuple
-        assert type(caches["mamba"]) is list
-        assert caches["attention"][2] is v
-        assert caches["mamba"][1] is ssm
         assert caches["other"] is other
 
 
@@ -459,10 +448,9 @@ def test_initialize_builds_aux_output_connector_when_enabled():
         patch.object(upstream, "has_compiled_submodule", return_value=False),
         patch.object(upstream, "ModelCudaGraphManager"),
         patch.object(upstream, "check_attention_cp_compatibility"),
-        patch.object(patch_model_runner.core_attn, "init_kv_cache", return_value=caches),
-        patch.object(patch_model_runner.kv_connector, "get_kv_connector"),
+        patch.object(upstream, "init_kv_cache", return_value=caches),
+        patch.object(upstream, "get_kv_connector"),
         patch.object(upstream, "get_aux_output_connector", return_value=connector) as get_aux,
-        kv_cache_runner(runner),
     ):
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=False)
 

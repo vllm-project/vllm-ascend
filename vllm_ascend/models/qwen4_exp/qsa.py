@@ -124,7 +124,7 @@ from .c8_formats import (
     uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
-from .cache_config import bind_qsa_cache, is_qsa_hisparse_enabled, qsa_cache_view
+from .cache_config import is_qsa_hisparse_enabled, make_qsa_indexer_views, use_hnd_kv_cache_layout
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
@@ -2109,7 +2109,8 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
 
 
 class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
-    bind_kv_cache = bind_qsa_cache
+    def bind_kv_cache(self, page):
+        self.kv_cache = make_qsa_indexer_views(page)
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
@@ -2295,18 +2296,8 @@ class AscendPCPQSACompressedKeyBackend(AscendPCPQSAIndexerBackend):
         return [QSA_INDEXER_KERNEL_BLOCK_SIZE]
 
 
-class AscendPCPQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
-    bind_kv_cache = bind_qsa_cache
-
+class AscendPCPQSACompressedKeyCache(AscendQSACompressedKeyCache):
     supports_dcp = True
-
-    def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
-        self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
-        self._aligned_block_size: int | None = None
-        super().__init__(vllm_config=vllm_config, **kwargs)
-
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
-        return _align_compressed_key_kv_cache_config(self, super().get_kv_cache_config(vllm_config), vllm_config)
 
     def get_attn_backend(self) -> type[AscendPCPQSAIndexerBackend]:
         block_size = self._aligned_block_size or self.cache_config.block_size
@@ -2753,7 +2744,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
-        kv_cache = qsa_cache_view(self, kv_cache)
+        # Quantized scale regions are resolved with the model's shared slab.
+        if (
+            isinstance(kv_cache, torch.Tensor)
+            and kv_cache.ndim == 4
+            and layer_kv_format(self) is not QSAKVCacheFormat.BF16
+        ):
+            self.kv_cache = kv_cache
+            return
         if layer_kv_format(self).is_mx:
             QSAMXFPVScale.bind(self, kv_cache)
             return
@@ -2766,6 +2764,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 (2, num_blocks, block_size, self.num_kv_heads, self.head_dim),
                 (block_size * head_width, kv_cache.stride(0), head_width, self.head_dim, 1),
             )
+            if use_hnd_kv_cache_layout():
+                pages = pages.transpose(2, 3)
             key, value = pages.unbind()
             kv_cache = key, value
         self.kv_cache = kv_cache

@@ -27,7 +27,6 @@ from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention
 from vllm_ascend.models.minimax_m3.msa_m3 import get_indexer_cp_size
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import get_kv_cache_coordinator
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.kv_cache_placement import prepare_kv_cache_placement
 
 
 @pytest.mark.parametrize(
@@ -175,7 +174,7 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
     assert config.kv_transfer_config is runtime.kv_transfer_config
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {})
-    raw = worker_utils.allocate_kv_cache(prepare_kv_cache_placement(config), torch.device("cpu"), KVCacheLayout.LBNHC)
+    raw = worker_utils.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC)
     assert all(raw[name].data_ptr() == raw[owner].data_ptr() for name, owner in pairs.items())
     assert len({t.data_ptr() for t in raw.values()}) == len(specs) - len(pairs)
 
@@ -257,9 +256,7 @@ def test_minimax_dcp_physical_page_budget(tp, enabled, layout, monkeypatch):
         assert resolve_kv_cache_block_sizes(scheduler_cache, config) == (128 * shards, 128 * shards)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {})
-    for name, tensors in worker_utils.allocate_kv_cache(
-        prepare_kv_cache_placement(built), torch.device("meta"), KVCacheLayout.LBNHC
-    ).items():
+    for name, tensors in worker_utils.allocate_kv_cache(built, torch.device("meta"), KVCacheLayout.LBNHC).items():
         tensors = (tensors,) if isinstance(tensors, torch.Tensor) else tensors
         assert sum(t.nbytes for t in tensors) == 5 * layouts[name].page_size_bytes
     assert config.parallel_config.decode_context_parallel_size == 1

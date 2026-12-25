@@ -238,20 +238,10 @@ def test_group_descriptors_with_multiple_layers(monkeypatch):
     assert raw[first][0].data_ptr() == raw[cache.kv_cache_groups[-1].layer_names[0]][0].data_ptr()
 
 
-@pytest.mark.parametrize("invalid", ["size", "layer_stride", "block_stride", "zero"])
-def test_invalid_descriptors_fail_before_allocating(monkeypatch, invalid):
+def test_core_rejects_inconsistent_pool_sizes_before_allocating(monkeypatch):
     cache = _cache_config()
-    descriptor = cache.kv_cache_tensors[0]
-    if invalid == "size":
-        descriptor.size += 1
-    elif invalid == "layer_stride":
-        descriptor.layers = cache.kv_cache_groups[0].layer_names
-        descriptor.layer_stride = 1
-    elif invalid == "block_stride":
-        descriptor.block_stride = 1
-    else:
-        cache.num_blocks = 0
+    cache.kv_cache_tensors[0].size += 1
     allocate = Mock()
-    with pytest.raises(ValueError, match="Unified KV cache|KV cache placement"):
+    with pytest.raises(AssertionError, match="share one backing allocation"):
         _allocate_shared(monkeypatch, cache, allocate)
     allocate.assert_not_called()

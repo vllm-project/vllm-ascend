@@ -32,12 +32,9 @@ from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
 from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, TargetDeviceMetadata
-from vllm_ascend.worker.kv_cache_placement import prepare_kv_cache_placement
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states import init_asecnd_model_state
 from vllm_ascend.worker.v2.model_states import mamba_hybrid as mamba_hybrid_module
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
@@ -905,10 +902,7 @@ def test_mamba_cache_reshape_uses_page_strided_state_tensors(mock_config, kv_tra
         attn_groups=[_group(spec)],
         shared_layers={},
     )["linear_attn"]
-    if kv_transfer:
-        assert raw_cache.data_ptr() % KV_CACHE_BUFFER_ALIGNMENT == 0
-    else:
-        assert raw_cache.untyped_storage().nbytes() == raw_cache.nbytes
+    assert raw_cache.untyped_storage().nbytes() == raw_cache.nbytes
     state_tensors = spec.split_states(raw_cache)
     assert isinstance(state_tensors, tuple)
     assert len(state_tensors) == len(spec.shapes)
@@ -980,9 +974,7 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
             ),
         ],
     )
-    raw_caches = worker_utils.allocate_kv_cache(
-        prepare_kv_cache_placement(kv_cache_config), torch.device("cpu"), KVCacheLayout.LBNHC
-    )
+    raw_caches = worker_utils.allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
     raw_cache = raw_caches["linear_attn"]
     assert isinstance(raw_cache, torch.Tensor)
     full_attn_raw = raw_caches["full_attn"]

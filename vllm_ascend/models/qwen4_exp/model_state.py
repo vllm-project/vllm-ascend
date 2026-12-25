@@ -137,6 +137,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
+        elif (plan := getattr(kv_cache_config, "qsa_layout", None)) is not None:
+            plan.bind_layer_views(
+                self.vllm_config.compilation_config.static_forward_context,
+                self.vllm_config.cache_config.get_resolved_kv_cache_layout(),
+            )
         super().initialize_kv_cache(kv_cache_config, block_tables)
         if self.recoverssm is not None:
             from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
