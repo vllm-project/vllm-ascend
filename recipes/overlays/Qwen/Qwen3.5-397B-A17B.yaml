@@ -1981,7 +1981,6 @@ presets:
           - '12321'
           - '--max-num-batched-tokens'
           - '4096'
-          - '--no-enable-prefix-caching'
           - '--compilation-config'
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - '--additional-config'
