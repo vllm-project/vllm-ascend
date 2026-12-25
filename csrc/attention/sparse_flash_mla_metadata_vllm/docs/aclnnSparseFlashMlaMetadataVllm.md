@@ -1,4 +1,4 @@
-# aclnnSparseFlashMlaMetadata
+# aclnnSparseFlashMlaMetadataVllm
 
 ## 产品支持情况
 
@@ -23,7 +23,7 @@
 
 ## 功能说明
 
-- 算子功能：`aclnnSparseFlashMlaMetadata`是`aclnnSparseFlashMlaVllm`算子的前置算子，用于后续Attention计算生成负载均衡的任务划分方案。本算子不执行实际的Attention计算，而是根据输入参数在AI CPU计算出每个AI Core应处理的Attention计算起止范围，从而最大化计算资源的利用率，避免各Core间负载不均衡的问题。
+- 算子功能：`aclnnSparseFlashMlaMetadataVllm`是`aclnnSparseFlashMlaVllm`算子的前置算子，用于后续Attention计算生成负载均衡的任务划分方案。本算子不执行实际的Attention计算，而是根据输入参数在AI CPU计算出每个AI Core应处理的Attention计算起止范围，从而最大化计算资源的利用率，避免各Core间负载不均衡的问题。
 
   **该算子不建议单独使用，建议与aclnnSparseFlashMlaVllm算子配合使用，形成完整的工作流。**
 - 场景简称：SWA（Sliding Window Attention）、CSA（Compressed Sparse Attention）、HCA（Heavily Compressed Attention）。
@@ -74,10 +74,10 @@
 
 ## 函数原型
 
-每个算子分为[两段式接口](https://gitcode.com/cann/ops-transformer/blob/master/docs/zh/context/two_phase_api.md)，必须先调用`aclnnSparseFlashMlaMetadataGetWorkspaceSize`接口获取计算所需workspace大小以及包含了算子计算流程的执行器，再调用`aclnnSparseFlashMlaMetadata`执行实际计算。
+每个算子分为[两段式接口](https://gitcode.com/cann/ops-transformer/blob/master/docs/zh/context/two_phase_api.md)，必须先调用`aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize`接口获取计算所需workspace大小以及包含了算子计算流程的执行器，再调用`aclnnSparseFlashMlaMetadataVllm`执行实际计算。
 
 ```c++
-aclnnStatus aclnnSparseFlashMlaMetadataGetWorkspaceSize(
+aclnnStatus aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize(
     const aclTensor *cuSeqlensQOptional,
     const aclTensor *cuSeqlensOriKvOptional,
     const aclTensor *cuSeqlensCmpKvOptional,
@@ -111,14 +111,14 @@ aclnnStatus aclnnSparseFlashMlaMetadataGetWorkspaceSize(
 ```
 
 ```c++
-aclnnStatus aclnnSparseFlashMlaMetadata(
+aclnnStatus aclnnSparseFlashMlaMetadataVllm(
     void          *workspace,
     uint64_t       workspaceSize,
     aclOpExecutor *executor,
     aclrtStream    stream)
 ```
 
-## aclnnSparseFlashMlaMetadataGetWorkspaceSize
+## aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize
 
 - **参数说明**
 
@@ -486,7 +486,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
       <tr>
         <td>ACLNN_ERR_INNER_NULLPTR</td>
         <td>561103</td>
-        <td>workspaceSize或executor为空指针；可选输入做连续化处理后为空指针；或添加SparseFlashMlaMetadata AICPU任务失败。</td>
+        <td>workspaceSize或executor为空指针；可选输入做连续化处理后为空指针；或添加SparseFlashMlaMetadataVllm AICPU任务失败。</td>
       </tr>
       <tr>
         <td rowspan="8">ACLNN_ERR_PARAM_INVALID</td>
@@ -541,7 +541,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
       <tr>
         <td>ACLNN_ERR_INNER_NULLPTR</td>
         <td>561103</td>
-        <td>workspaceSize或executor为空指针；可选输入做连续化处理后为空指针；或添加SparseFlashMlaMetadata AICPU任务失败。</td>
+        <td>workspaceSize或executor为空指针；可选输入做连续化处理后为空指针；或添加SparseFlashMlaMetadataVllm AICPU任务失败。</td>
       </tr>
       <tr>
         <td rowspan="9">ACLNN_ERR_PARAM_INVALID</td>
@@ -599,7 +599,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
       <tr>
         <td>ACLNN_ERR_INNER_NULLPTR</td>
         <td>561103</td>
-        <td>workspaceSize或executor为空指针；可选输入做连续化处理后为空指针；或添加SparseFlashMlaMetadata AICPU任务失败。</td>
+        <td>workspaceSize或executor为空指针；可选输入做连续化处理后为空指针；或添加SparseFlashMlaMetadataVllm AICPU任务失败。</td>
       </tr>
       <tr>
         <td rowspan="9">ACLNN_ERR_PARAM_INVALID</td>
@@ -634,7 +634,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
     </table>
   <!-- end id11 -->
 
-## aclnnSparseFlashMlaMetadata
+## aclnnSparseFlashMlaMetadataVllm
 
 - **参数说明**
 
@@ -658,7 +658,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
     <tr>
       <td>workspaceSize</td>
       <td>输入</td>
-      <td>在Device侧申请的workspace大小，由第一段接口aclnnSparseFlashMlaMetadataGetWorkspaceSize获取。</td>
+      <td>在Device侧申请的workspace大小，由第一段接口aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize获取。</td>
     </tr>
     <tr>
       <td>executor</td>
@@ -681,7 +681,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
 
 - 确定性计算
 
-    - aclnnSparseFlashMlaMetadata默认采用确定性实现，相同输入多次调用结果一致。
+    - aclnnSparseFlashMlaMetadataVllm默认采用确定性实现，相同输入多次调用结果一致。
 
 - 通用规格约束
     - B（Batch）表示输入样本批量大小，q、oriKvOptional、cmpKvOptional为配套的aclnnSparseFlashMlaVllm算子的入参，S1表示layoutQOptional=BSND时，q shape中的S轴的大小，T1表示layoutQOptional=TND时，q shape中的T轴的大小，S2表示layoutKvOptional=BSND时，oriKvOptional shape中的S轴的大小，S3表示layoutKvOptional=BSND时，cmpKvOptional shape中的S轴的大小，N2表示oriKvOptional、cmpKvOptional shape中的N轴的大小。
@@ -730,7 +730,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
     - layoutKvOptional为PA_BBND时，`sequsedOriKvOptional`必须传入。BSND场景可选传入`sequsedOriKvOptional`覆盖每个batch的oriKv有效长度；TND场景使用`cuSeqlensOriKvOptional`表达oriKv序列边界。
     - layoutKvOptional为TND时，`cuSeqlensOriKvOptional`必须传入；若hasCmpKv为true，`cuSeqlensCmpKvOptional`也必须传入。
     - `sequsedCmpKvOptional`为所有layoutKvOptional下的可选输入，显式传入时用于覆盖cmp侧逻辑有效长度。
-    - `cmpResidualKvOptional`为`aclnnSparseFlashMlaMetadata`和`aclnnSparseFlashMlaVllm`的可选输入，在CSA、HCA、cmpRatio不等于1且cmpMaskMode为3场景必传，用于恢复cmp侧mask使用的压缩前长度。
+    - `cmpResidualKvOptional`为`aclnnSparseFlashMlaMetadataVllm`和`aclnnSparseFlashMlaVllm`的可选输入，在CSA、HCA、cmpRatio不等于1且cmpMaskMode为3场景必传，用于恢复cmp侧mask使用的压缩前长度。
 <!-- end id13 -->
 <!-- npu="910b" id14 -->
 - Atlas A2 系列产品约束：
@@ -739,7 +739,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
     - layoutKvOptional为PA_BBND时，`sequsedOriKvOptional`必须传入。BSND场景可选传入`sequsedOriKvOptional`覆盖每个batch的oriKv有效长度；TND场景使用`cuSeqlensOriKvOptional`表达oriKv序列边界。
     - layoutKvOptional为TND时，`cuSeqlensOriKvOptional`必须传入；若hasCmpKv为true，`cuSeqlensCmpKvOptional`也必须传入。
     - `sequsedCmpKvOptional`为所有layoutKvOptional下的可选输入，显式传入时用于覆盖cmp侧逻辑有效长度。
-    - `cmpResidualKvOptional`为`aclnnSparseFlashMlaMetadata`和`aclnnSparseFlashMlaVllm`的可选输入，在CSA、HCA、cmpRatio不等于1且cmpMaskMode为3场景必传，用于恢复cmp侧mask使用的压缩前长度。
+    - `cmpResidualKvOptional`为`aclnnSparseFlashMlaMetadataVllm`和`aclnnSparseFlashMlaVllm`的可选输入，在CSA、HCA、cmpRatio不等于1且cmpMaskMode为3场景必传，用于恢复cmp侧mask使用的压缩前长度。
 <!-- end id14 -->
 
 ## 调用示例
@@ -758,7 +758,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
 #include <functional>
 #include <utility>
 #include "acl/acl.h"
-#include "aclnnop/aclnn_sparse_flash_mla_metadata.h"
+#include "aclnnop/aclnn_sparse_flash_mla_metadata_vllm.h"
 
 #define CHECK_LOG_RET(cond, ret_val, fmt, ...)      \
     do {                                            \
@@ -768,7 +768,7 @@ aclnnStatus aclnnSparseFlashMlaMetadata(
         }                                           \
     } while (0)
 
-// 参考 sparse_flash_mla_metadata.h
+// 参考 sparse_flash_mla_metadata_vllm.h
 constexpr uint32_t AIC_CORE_MAX_NUM = 36;
 constexpr uint32_t AIV_CORE_MAX_NUM = 72;
 constexpr uint32_t SMLA_METADATA_TOTAL_SIZE = 1024;
@@ -1036,11 +1036,11 @@ int main() {
     ScopeGuard argsGuard([&] { DestroyArgs(context); });
 
     // 3. 调用CANN算子库API，需要修改为具体的API
-    // 调用aclnnSparseFlashMlaMetadata第一段接口
+    // 调用aclnnSparseFlashMlaMetadataVllm第一段接口
     uint64_t workspaceSize = 0;
     aclOpExecutor *executor = nullptr;
     void *workspaceAddr = nullptr;
-    ret = aclnnSparseFlashMlaMetadataGetWorkspaceSize(
+    ret = aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize(
         context.cuSeqlensQOptional.data, context.cuSeqlensOriKvOptional.data, context.cuSeqlensCmpKvOptional.data,
         context.sequsedQOptional.data, context.sequsedOriKvOptional.data, context.sequsedCmpKvOptional.data,
         context.cmpResidualKvOptional.data, context.oriTopkLengthOptional.data, context.cmpTopkLengthOptional.data,
@@ -1049,7 +1049,7 @@ int main() {
         context.oriMaskMode, context.cmpMaskMode, context.oriWinLeft, context.oriWinRight, context.layoutQOptional,
         context.layoutKvOptional, context.hasOriKv, context.hasCmpKv, context.metadata.data, &workspaceSize, &executor);
     CHECK_LOG_RET(ret == ACL_SUCCESS, ret,
-        "aclnnSparseFlashMlaMetadataGetWorkspaceSize failed. ERROR: %d\n", ret);
+        "aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize failed. ERROR: %d\n", ret);
 
     if (workspaceSize > static_cast<uint64_t>(0)) {
         ret = aclrtMalloc(&workspaceAddr, workspaceSize, ACL_MEM_MALLOC_HUGE_FIRST);
@@ -1062,9 +1062,9 @@ int main() {
         }
     });
 
-    // 调用aclnnSparseFlashMlaMetadata第二段接口
-    ret = aclnnSparseFlashMlaMetadata(workspaceAddr, workspaceSize, executor, stream);
-    CHECK_LOG_RET(ret == ACL_SUCCESS, ret, "aclnnSparseFlashMlaMetadata failed. ERROR: %d\n", ret);
+    // 调用aclnnSparseFlashMlaMetadataVllm第二段接口
+    ret = aclnnSparseFlashMlaMetadataVllm(workspaceAddr, workspaceSize, executor, stream);
+    CHECK_LOG_RET(ret == ACL_SUCCESS, ret, "aclnnSparseFlashMlaMetadataVllm failed. ERROR: %d\n", ret);
 
     // 4. （固定写法）同步等待任务执行结束
     ret = aclrtSynchronizeStream(stream);

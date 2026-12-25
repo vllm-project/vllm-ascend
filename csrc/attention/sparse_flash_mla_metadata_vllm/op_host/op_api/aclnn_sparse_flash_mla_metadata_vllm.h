@@ -8,8 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  */
 
-#ifndef ACLNN_SPARSE_FLASH_MLA_METADATA_H
-#define ACLNN_SPARSE_FLASH_MLA_METADATA_H
+#ifndef ACLNN_SPARSE_FLASH_MLA_METADATA_VLLM_H
+#define ACLNN_SPARSE_FLASH_MLA_METADATA_VLLM_H
 
 #include "aclnn/aclnn_base.h"
 
@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-__attribute__((visibility("default"))) aclnnStatus aclnnSparseFlashMlaMetadataGetWorkspaceSize(
+__attribute__((visibility("default"))) aclnnStatus aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize(
     const aclTensor *cuSeqlensQOptional, const aclTensor *cuSeqlensOriKvOptional,
     const aclTensor *cuSeqlensCmpKvOptional, const aclTensor *sequsedQOptional, const aclTensor *sequsedOriKvOptional,
     const aclTensor *sequsedCmpKvOptional, const aclTensor *cmpResidualKvOptional,
@@ -28,11 +28,11 @@ __attribute__((visibility("default"))) aclnnStatus aclnnSparseFlashMlaMetadataGe
     const char *layoutKvOptional, bool hasOriKv, bool hasCmpKv, const aclTensor *metaData, uint64_t *workspaceSize,
     aclOpExecutor **executor);
 
-__attribute__((visibility("default"))) aclnnStatus aclnnSparseFlashMlaMetadata(
+__attribute__((visibility("default"))) aclnnStatus aclnnSparseFlashMlaMetadataVllm(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor, aclrtStream stream);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif // ACLNN_SPARSE_FLASH_MLA_METADATA_H
+#endif // ACLNN_SPARSE_FLASH_MLA_METADATA_VLLM_H
