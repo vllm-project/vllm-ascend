@@ -239,15 +239,6 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         raise ValueError("EPLB is not supported with elastic EP on Ascend.")
 
 
-def _validate_sparse_kv_offload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
-    attention_config = getattr(vllm_config, "attention_config", None)
-    if (
-        getattr(attention_config, "hisparse_config", None) is not None
-        and ascend_config.sparse_kv_offload_config.enabled
-    ):
-        raise ValueError("Sparse KV offload cannot be combined with HiSparse")
-
-
 def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     from vllm_ascend.hisparse.utils import is_hisparse_enabled
 
@@ -259,16 +250,17 @@ def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConf
     pool_size = getattr(text_config, "index_kpool", None)
     if not isinstance(pool_size, int) or pool_size <= 1:
         return
-    supported_indexer_dtypes = {
-        (DeviceAdaptorFamily.FP8_OPTIMIZED, "fp8"): ("fp8", "fp8_e4m3"),
-        (DeviceAdaptorFamily.STANDARD, "int8"): ("int8",),
+    expected_indexer_dtype = {
+        (DeviceAdaptorFamily.FP8_OPTIMIZED, "fp8"): "fp8",
+        (DeviceAdaptorFamily.STANDARD, "int8"): "int8",
     }
     family = get_current_hardware_profile().device_adaptor_family
     cache_dtype = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None)
     indexer_dtype = getattr(getattr(vllm_config, "attention_config", None), "indexer_kv_dtype", None)
-    indexer_dtypes = supported_indexer_dtypes.get((family, cache_dtype), ())
+    expected_dtype = expected_indexer_dtype.get((family, cache_dtype))
     if (
-        indexer_dtype not in indexer_dtypes
+        expected_dtype is None
+        or indexer_dtype != expected_dtype
         or pool_size != 4
         or getattr(text_config, "qk_rope_head_dim", None) != 0
         or getattr(getattr(vllm_config, "scheduler_config", None), "disable_hybrid_kv_cache_manager", False)
@@ -313,7 +305,6 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_direct_reload_config(vllm_config, ascend_config)
     _validate_kv_load_failure_policy(vllm_config)
     _validate_mooncake_connector_v1_role(vllm_config)
-    _validate_sparse_kv_offload_config(vllm_config, ascend_config)
     _validate_hisparse_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)
 

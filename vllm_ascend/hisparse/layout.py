@@ -170,7 +170,6 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         return specs
 
 
-_POOLED_HISPARSE_MAX_RECURRENT_LAYERS = 2
 _CANN_KPOOL_MAX_POOLED_ROWS = 2048
 
 
@@ -195,9 +194,11 @@ class PooledSFAHiSparseLayout(HybridSFAHiSparseLayout):
         ):
             raise ValueError("Pooled HiSparse requires FP8/FP32 or INT8/FP16 pooled indexer scales.")
 
-        # Bucket recurrent (KDA) layers by spec first, then slice each bucket into
-        # 2-layer groups so the shared device-pool stride stays compact (~1.1 MiB)
-        # while Core's _fill_hisparse_groups packs pooled Indexer pages to fill it.
+        # Pack recurrent (KDA) layers to fill the device block floor already set
+        # by sparse Host pages and other non-Mamba groups without inflating the
+        # shared pool stride. Small per-layer states (e.g. A3 TP16 BF16 SSM) pack
+        # densely (5 layers/group), while larger states (A5 TP8 or TP1 pure DP)
+        # stay at 1 layer/group to avoid bloating Resident/Hot and KPool blocks.
         other_layers = {
             name: lc
             for name, lc in layers.items()
@@ -209,14 +210,18 @@ class PooledSFAHiSparseLayout(HybridSFAHiSparseLayout):
         regular_groups: list[KVCacheGroup] = (
             kv_cache_planning.get_kv_cache_groups(vllm_config, non_mamba_other) if non_mamba_other else []
         )
+        host_page_bytes = sum(spec.page_size_bytes for spec in host_specs.values())
+        target_bytes = max(host_page_bytes, max((g.page_size_bytes for g in regular_groups), default=0))
         for bucket in kv_cache_planning._bucket_layers(mamba_layers):
             names = list(bucket)
-            for start in range(0, len(names), _POOLED_HISPARSE_MAX_RECURRENT_LAYERS):
-                chunk = {name: bucket[name] for name in names[start : start + _POOLED_HISPARSE_MAX_RECURRENT_LAYERS]}
+            layer_bytes = next(iter(bucket.values())).spec.page_size_bytes
+            max_layers = max(1, target_bytes // layer_bytes)
+            num_groups = cdiv(len(names), max_layers)
+            for idx in range(num_groups):
+                chunk = {name: bucket[name] for name in names[idx::num_groups]}
                 regular_groups.append(KVCacheGroup.from_layers(chunk))
 
-        host_page_bytes = sum(spec.page_size_bytes for spec in host_specs.values())
-        block_bytes = max(host_page_bytes, max((g.page_size_bytes for g in regular_groups), default=0))
+        block_bytes = max(target_bytes, max((g.page_size_bytes for g in regular_groups), default=0))
         groups = _fill_hisparse_groups(
             vllm_config,
             sparse_layers,

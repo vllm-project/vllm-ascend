@@ -393,7 +393,8 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         self.kernel_row_block_size = self.kernel_block_size // self.compress_ratio
         if use_hisparse and (not 0 < self.kernel_row_block_size <= 2048 or self.kernel_row_block_size % 16):
             raise ValueError(
-                f"HiSparse KPool needs 16-2048 pooled rows per page in multiples of 16, got {self.kernel_row_block_size}."
+                "HiSparse KPool needs 16-2048 pooled rows per page in multiples of 16, "
+                f"got {self.kernel_row_block_size}."
             )
         # MTP tables count expanded kernel pages.
         self.kernel_blocks_per_logical_block = self.logical_block_size // self.kernel_block_size

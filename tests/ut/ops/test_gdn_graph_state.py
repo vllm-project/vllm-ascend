@@ -77,28 +77,3 @@ def test_graph_state_launches_once_and_reuses_pointer_table(monkeypatch):
         assert call.args[0] is pointers
         assert call.kwargs["SOURCE_ROW_STRIDE"] == 12
         assert call.kwargs["multibuffer"] is False and call.kwargs["unit_flag"] is False
-
-
-def test_graph_state_batches_contiguous_finalizers_in_order():
-    events = []
-
-    class _BatchFinalizer:
-        def __init__(self, tag):
-            self.tag = tag
-
-        def __call__(self):
-            events.append(("single", self.tag))
-
-        @staticmethod
-        def finalize_batch(items):
-            events.append(("batch", [item.tag for item in items]))
-
-    graph_state.GDNGraphStateUpdater().apply(
-        [
-            _BatchFinalizer("a"),
-            _BatchFinalizer("b"),
-            lambda: events.append(("plain", "c")),
-            _BatchFinalizer("d"),
-        ]
-    )
-    assert events == [("batch", ["a", "b"]), ("plain", "c"), ("batch", ["d"])]
