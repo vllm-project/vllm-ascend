@@ -213,7 +213,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Replay the draft ACL graph and update its attention parameters."""
-        if self._step0 is not None and not self.speculator._eplb_dummy_run:
+        if self._step0 is not None and not getattr(self.speculator, "_eplb_dummy_run", False):
             return self._step0.replay(desc, self.speculator.input_batch, self._replay_graph)
         return self._replay_graph(desc)
 

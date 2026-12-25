@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import partial
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -14,24 +15,28 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import mtp_step0
 
 class TestMTPStep0(TestCase):
     def setUp(self):
-        self.block = SimpleNamespace(self_attn=torch.nn.Identity(), mlp=torch.nn.Identity())
+        self.block = torch.nn.Module()
+        self.block.self_attn = torch.nn.Identity()
+        self.block.mlp = torch.nn.Identity()
         self.predictor = SimpleNamespace(_mtp_layers=[SimpleNamespace(mtp_block=self.block)])
         self.stats = mtp_step0.MTPStep0Diagnostics(self.predictor)
         self.desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=6, num_reqs=1)
 
     def test_capture_requires_selection_and_reduced_moe_input(self):
-        def run():
+        def forward(mtp_rows):
             hidden = self.block.self_attn(torch.zeros(6, 4))
-            self.block.mlp(hidden[:size])
+            return self.block.mlp(hidden[:size])
 
+        self.block.forward = forward
         for size, selected, active in [(6, None, False), (1, None, False), (6, [0], False), (1, [0], True)]:
-            self.predictor.active_prefill_rows = selected
-            self.stats.capture(self.desc, run)
+            result = self.stats.capture(self.desc, partial(self.block, mtp_rows=selected))
+            self.assertEqual(result.shape, (size, 4))
             self.assertEqual(self.stats.shapes[self.desc], (6, size, active))
 
     def test_capture_removes_hooks_on_error(self):
         with self.assertRaisesRegex(RuntimeError, "capture failed"):
             self.stats.capture(self.desc, MagicMock(side_effect=RuntimeError("capture failed")))
+        self.assertFalse(self.block._forward_pre_hooks)
         self.assertFalse(self.block.self_attn._forward_hooks)
         self.assertFalse(self.block.mlp._forward_pre_hooks)
 

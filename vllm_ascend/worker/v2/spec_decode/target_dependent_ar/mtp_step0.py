@@ -25,7 +25,7 @@ class MTPStep0Diagnostics:
 
     @classmethod
     def for_prefill(cls, speculator):
-        if not logger.isEnabledFor(logging.DEBUG):
+        if speculator is None or not logger.isEnabledFor(logging.DEBUG):
             return None
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() != 0:
             return None
@@ -45,29 +45,33 @@ class MTPStep0Diagnostics:
         self.pending: deque[tuple[tuple, Any, Any]] = deque()
         self.free: list[tuple[Any, Any]] = []
 
-    def capture(self, desc: BatchExecutionDescriptor, forward: Callable[[], None]) -> None:
+    def capture(self, desc: BatchExecutionDescriptor, forward: Callable[[], Any]) -> Any:
         # Hooks exist only while recording this descriptor. No device tensor is retained.
         block = self.predictor._mtp_layers[0].mtp_block
         rows = {}
+
+        def before_block(module, args, kwargs):
+            rows["selected"] = kwargs.get("mtp_rows") is not None
 
         def after_attention(module, args, output):
             rows["attention"] = output.shape[0]
 
         def before_moe(module, args):
             rows["moe"] = args[0].shape[0]
-            rows["selected"] = getattr(self.predictor, "active_prefill_rows", None) is not None
 
+        selection = block.register_forward_pre_hook(before_block, with_kwargs=True)
         attention = block.self_attn.register_forward_hook(after_attention)
         moe = block.mlp.register_forward_pre_hook(before_moe)
         try:
-            forward()
+            result = forward()
         finally:
+            selection.remove()
             moe.remove()
             attention.remove()
         if "attention" not in rows or "moe" not in rows:
             logger.warning("MTP Step 0 capture: unavailable row counts for %s.", desc)
-            return
-        pruned = rows["selected"] and rows["moe"] < rows["attention"]
+            return result
+        pruned = rows.get("selected", False) and rows["moe"] < rows["attention"]
         self.shapes[desc] = (rows["attention"], rows["moe"], pruned)
         logger.info(
             "MTP Step 0 capture: graph_tokens=%d graph_requests=%s attention_rows=%d moe_rows=%d pruning=%s",
@@ -77,6 +81,7 @@ class MTPStep0Diagnostics:
             rows["moe"],
             "active" if pruned else "inactive",
         )
+        return result
 
     def _collect(self) -> None:
         # Never block the worker waiting for an in-flight event.
