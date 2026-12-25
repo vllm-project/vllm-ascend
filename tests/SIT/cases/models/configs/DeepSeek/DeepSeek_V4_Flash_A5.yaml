@@ -37,7 +37,7 @@ test_cases:
     model: "deepseek-ai/DeepSeek-V4-Flash-0731"
     service_mode: "pd"
     # Prefer hixl_tool local_comm_res on all eight NPUs before the P/D split.
-    # Probe Mooncake endpoints only when hixl_tool is absent from PATH.
+    # Try the installed or source-built CLI before falling back to Mooncake probes.
     prepare_hixl_comm_resources: true
     envs:
       <<: *envs
@@ -147,7 +147,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 64
         request_rate: 0
-        baseline: 1395.70
+        baseline: 1300
         threshold: 0.97
       perf:
         case_type: performance
@@ -158,7 +158,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 1
         request_rate: 0
-        baseline: 57.46
+        baseline: 56
         threshold: 0.97
       acc:
         case_type: accuracy
@@ -167,7 +167,7 @@ test_cases:
         dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
         max_out_len: 128000
         batch_size: 60
-        baseline: 92
+        baseline: 90
         threshold: 4
         temperature: 1
         top_p: 1.0

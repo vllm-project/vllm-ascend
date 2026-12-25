@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Discover DeepSeek A5 P/D endpoints on runners without the HIXL CLI."""
+"""Discover DeepSeek A5 P/D endpoints when HIXL CLI table generation fails."""
 
 import gzip
 import json
@@ -44,8 +44,7 @@ def _read_table(logs: Path) -> dict:
     for path in logs.rglob("*"):
         if not path.is_file() or path.suffix not in (".log", ".gz"):
             continue
-        opener = gzip.open if path.suffix == ".gz" else open
-        with opener(path, "rt", errors="replace") as stream:
+        with gzip.open(path, "rt", errors="replace") if path.suffix == ".gz" else path.open(errors="replace") as stream:
             for line in stream:
                 # HIXL also logs summaries from a separate [EndpointGenerator] logger.
                 if "LogEndpointList:" not in line or "[EndpointGenerator]" in line:

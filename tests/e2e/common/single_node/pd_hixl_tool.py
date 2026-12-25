@@ -3,13 +3,95 @@
 
 import json
 import os
+import platform
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import regex as re
 
 from tests.e2e.common.single_node.deepseek_hixl_probe import generate_probe_tables
+from tests.e2e.common.single_node.hixl_diagnostics import SYSTEMD_DETECT_VIRT, run_hixl_tool
+
+# Pin the official 9.3.0 branch. Older CLIs lack --comm_resource_config.
+_HIXL_REVISION = "cb1fa44a67dbb15526bcb5a3ed2a267e2b65d15a"
+
+
+def _ensure_hixl_dependencies(env: dict[str, str], *, build: bool) -> None:
+    # DCMI forks and execs this absolute path during container detection. If exec fails,
+    # the child can hang in CANN teardown while the parent waits for it to exit.
+    tools = {"pkg-config": "pkg-config", "unzip": "unzip"} if build else {}
+    tools["systemd"] = SYSTEMD_DETECT_VIRT
+    path = env.get("PATH")
+    missing = [package for package, command in tools.items() if not shutil.which(command, path=path)]
+    if not missing:
+        return
+
+    print(f"Installing missing HIXL dependencies: {' '.join(missing)}", flush=True)
+    subprocess.run(["apt-get", "update"], env=env, check=True, timeout=300)
+    subprocess.run(["apt-get", "install", "-y", "--no-install-recommends", *missing], env=env, check=True, timeout=300)
+    for package in missing:
+        command = tools[package]
+        if not shutil.which(command, path=path):
+            raise FileNotFoundError(f"{command} is missing or not executable after installing {package}")
+
+
+@contextmanager
+def _hixl_tool(env: dict[str, str]) -> Iterator[str]:
+    """Use the runner's CLI or build a matching CLI/library pair for this invocation."""
+    tool = shutil.which("hixl_tool", path=env.get("PATH"))
+    if tool:
+        _ensure_hixl_dependencies(env, build=False)
+        yield tool
+        return
+
+    home = Path(env.get("ASCEND_HOME_PATH") or "/usr/local/Ascend/ascend-toolkit/latest")
+    info = home / f"{platform.machine()}-linux/ascend_toolkit_install.info"
+    if not info.is_file():
+        raise FileNotFoundError(f"hixl_tool missing and no CANN Toolkit version file at {info}")
+    version = re.search(r"^version=(\S+)", info.read_text(), re.MULTILINE)
+    if not version or not re.fullmatch(r"9\.3\.0(?:\.P\d+)?", version[1]):
+        raise RuntimeError(f"Expected CANN 9.3.0 or a 9.3.0 patch in {info} to build hixl_tool. Provide a matching CLI")
+
+    print(f"No hixl_tool on PATH. Building HIXL {_HIXL_REVISION} for CANN {version[1]}", flush=True)
+    with TemporaryDirectory(prefix="deepseek-hixl-") as tmp:
+        source = Path(tmp)
+        build_env = {**env, "ASCEND_HOME_PATH": str(home), "GIT_TERMINAL_PROMPT": "0"}
+        for args in (
+            ["init", "--quiet"],
+            ["fetch", "--depth=1", "--no-tags", "https://gitcode.com/cann/hixl.git", _HIXL_REVISION],
+            ["checkout", "--quiet", "--detach", _HIXL_REVISION],
+        ):
+            subprocess.run(["git", *args], cwd=source, env=build_env, check=True, timeout=180)
+
+        _ensure_hixl_dependencies(build_env, build=True)
+
+        # The nightly runs with CANN loaded. Also support a bare Toolkit installation.
+        build = ["bash", "build.sh", "--examples"]
+        setup = home / "set_env.sh"
+        if not setup.is_file() and home.name == "latest":
+            setup = home.parent / "set_env.sh"
+        if setup.is_file():
+            build = ["bash", "-c", 'source "$1" && exec bash build.sh --examples', "bash", str(setup)]
+        subprocess.run(build, cwd=source, env=build_env, check=True, timeout=1800)
+
+        binary = source / "build/scripts/tools/hixl_tool/hixl_tool"
+        library = source / "build/src/hixl/libcann_hixl.so"
+        if not binary.is_file() or not os.access(binary, os.X_OK) or not library.is_file():
+            raise FileNotFoundError(f"Expected an executable {binary} and its matching {library}")
+        # Only the CLI needs this library. Keep the serving processes on their original CANN stack.
+        paths = [str(library.parent), str(home / "lib64"), env.get("LD_LIBRARY_PATH", "")]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, paths))
+        result = subprocess.run(
+            [str(binary), "local_comm_res", "--help"], env=env, stdout=subprocess.PIPE, text=True, timeout=30
+        )
+        # HIXL 9.3.0 prints usage and returns 1 for --help.
+        if result.returncode not in (0, 1) or "--comm_resource_config" not in result.stdout:
+            raise RuntimeError(f"hixl_tool local_comm_res --help failed ({result.returncode}): {result.stdout}")
+        yield str(binary)
 
 
 def _install_tables(directory: Path, device_count: int) -> None:
@@ -71,10 +153,50 @@ def _install_tables(directory: Path, device_count: int) -> None:
         path.rename(directory / f"ub_endpoint_npu_{physical}.json")
 
 
+def _generate_cli_tables(directory: Path, env: dict[str, str], device_count: int) -> None:
+    with _hixl_tool(env) as tool:
+        print(f"Running {tool} local_comm_res for NPUs {env['ASCEND_RT_VISIBLE_DEVICES']} in {directory}", flush=True)
+        run_hixl_tool(
+            [
+                tool,
+                "local_comm_res",
+                "--protocol_desc",
+                "ub_ctp:device",
+                "--comm_resource_config",
+                '{"link_priority":"PEER2PEER"}',
+                "--output",
+                str(directory),
+            ],
+            directory=directory,
+            env=env,
+            timeout=180 * device_count,
+        )
+
+
+def _prepare_tables(directory: Path, env: dict[str, str], device_count: int) -> None:
+    """Publish one complete mesh. Never reuse partial CLI output or its temporary library path."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    if directory.exists():
+        raise FileExistsError(directory)
+    with TemporaryDirectory(dir=directory.parent, prefix="hixl-") as tmp:
+        tables = Path(tmp) / "cli"
+        tables.mkdir()
+        try:
+            _generate_cli_tables(tables, env.copy(), device_count)
+            _install_tables(tables, device_count)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
+            print(f"[HIXL] CLI preparation failed ({error}). Falling back to Mooncake probes.", flush=True)
+            tables = Path(tmp) / "probes"
+            tables.mkdir()
+            generate_probe_tables(tables, env, device_count)
+            _install_tables(tables, device_count)
+        tables.rename(directory)
+
+
 def prepare_pd_commands(
     directory: Path, commands: list[list[str]], serving_env: dict[str, str], device_count: int
 ) -> list[list[str]]:
-    """Prefer the official tool. Only a missing executable permits probe-based discovery."""
+    """Validate the shared P/D configuration before trying either discovery path."""
     env = {**os.environ, **serving_env}
     if env.get("MC_ASCEND_LOCAL_COMM_RES") or env.get("MC_ASCEND_GLOBAL_RESOURCE_CONFIG"):
         raise ValueError("Mooncake resource overrides conflict with the generated HIXL configuration")
@@ -101,29 +223,5 @@ def prepare_pd_commands(
         extra["ascend_local_comm_res_path"] = str(directory)
         cmd[index] = json.dumps(config, separators=(",", ":"))
 
-    tool = shutil.which("hixl_tool", path=env.get("PATH"))
-    directory.mkdir(parents=True, exist_ok=False)
-    if tool:
-        print(f"Running {tool} local_comm_res for NPUs {devices} in {directory}", flush=True)
-        subprocess.run(
-            [
-                tool,
-                "local_comm_res",
-                "--protocol_desc",
-                "ub_ctp:device",
-                "--comm_resource_config",
-                '{"link_priority":"PEER2PEER"}',
-                "--output",
-                str(directory),
-            ],
-            env=env,
-            check=True,
-            timeout=180 * device_count,
-        )
-    else:
-        if shutil.which("hixl_tool", mode=os.F_OK, path=env.get("PATH")):
-            raise PermissionError("hixl_tool is on PATH but is not executable")
-        print(f"hixl_tool absent from PATH, probing DeepSeek P/D endpoints for NPUs {devices}", flush=True)
-        generate_probe_tables(directory, env, device_count)
-    _install_tables(directory, device_count)
+    _prepare_tables(directory, env, device_count)
     return prepared
