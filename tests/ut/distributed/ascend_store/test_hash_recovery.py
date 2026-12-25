@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
@@ -343,6 +344,13 @@ def test_pcp_checkpoint_saves_each_packed_subpage_once(finishing_tail):
     chunks = db.process_token_key_strings_with_block_ids(40, request.block_hashes, blocks[-2:])
     values = [db.prepare_value(start, end, [], block_id=bid) for start, end, _, _, bid in chunks]
     assert values == [([1080], [4], 5), ([1084], [4], 5), ([1088], [4], 5), ([1032], [4], 2)]
+
+    # A hole skips all three pages without shifting the following hashes or PCP owners.
+    for rank, indices in enumerate(([0, 2, 6, 8], [1, 7])):
+        chunks = db.process_token_key_strings_with_block_ids(
+            36, request.block_hashes, [1, NULL_BLOCK_ID, 5], shard_rank=rank, shard_size=2
+        )
+        assert [(start // 4, h) for start, _, _, h, _ in chunks] == [(i, request.block_hashes[i]) for i in indices]
 
     # The checkpoint spans pages 8 to 10 across the same two blocks.
     for rank, addresses in enumerate(([[1088], [1036], [2800]], [[1032]])):

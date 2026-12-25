@@ -406,6 +406,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             self.dcp_size,
             self.cache_transfer_granularity,
             group_sharding=self._hisparse_pcp_group_sharding(),
+            pages_per_block=self.pages_per_block,
         )
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):

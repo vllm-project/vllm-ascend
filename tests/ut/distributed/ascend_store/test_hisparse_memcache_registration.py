@@ -1024,6 +1024,8 @@ def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
     legacy = key()
     assert legacy == "hisparse-ascendstore-v1:a0f2221f77f31e551d92afee"
 
+    assert build_pool_key_namespace(config, cache, 1, 128, pages_per_block={0: 9}) != legacy
+
     parallel.prefill_context_parallel_size = 2
     groups = ((0, 1), (1, 2))
     original = key(groups)
@@ -1034,23 +1036,33 @@ def test_pcp_pool_keys_preserve_legacy_and_distinguish_topologies():
     assert key(groups) != original
 
 
-@pytest.mark.parametrize("source, pages", [(AttentionSpec, 9), (MLAAttentionSpec, 1)])
-def test_packed_indexer_pool_pages_follow_source_layout(source, pages):
+@pytest.mark.parametrize(
+    "source, size, tokens_per_state, pages",
+    [
+        (AttentionSpec, 1152, 4, 9),
+        (MLAAttentionSpec, 1152, 4, 1),
+        (AttentionSpec, 192, 4, 1),
+        (AttentionSpec, 1152, 1, 1),
+    ],
+)
+def test_packed_indexer_pool_pages_follow_source_layout(source, size, tokens_per_state, pages):
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 
     dims = dict(num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     host = source(block_size=128, cache_role=SparseCacheRole.SPARSE, **dims)
-    indexer = MLAAttentionSpec(block_size=1152, tokens_per_state=4, cache_role=SparseCacheRole.INDEXER, **dims)
+    indexer = MLAAttentionSpec(
+        block_size=size, tokens_per_state=tokens_per_state, cache_role=SparseCacheRole.INDEXER, **dims
+    )
     groups = [
         KVCacheGroupSpec(["idx"], indexer, role=KVCacheGroupRole.HISPARSE_INDEXER),
         KVCacheGroupSpec(["source"], host, host_resident=True),
     ]
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.use_layerwise = False
-    worker._init_cache_blocks(KVCacheConfig(2, [], groups, hash_block_size=128), 128, 1, hisparse=True)
-    assert worker.grouped_block_size == [1152 // pages, 128]
-    assert worker.pages_per_block.get(0, 1) == pages
-    assert groups[0].block_size == 1152
+    worker._init_cache_blocks(KVCacheConfig(2, [], groups, hash_block_size=64), 128, 1, hisparse=True)
+    assert worker.grouped_block_size == [size // pages, 128]
+    assert worker.pages_per_block == ({0: pages} if pages > 1 else {})
+    assert groups[0].block_size == size
 
 
 def test_pcp_sharding_uses_cacheable_groups(monkeypatch):
