@@ -279,6 +279,24 @@ class TestAttemptEvidenceAccounting(unittest.TestCase):
         self.assertEqual(att.expected_objects, 0)
         self.assertFalse(att.certifies_content())
 
+    def test_unattempted_tail_is_expected_and_failed(self):
+        # The attempt promised blocks 0..3 but only blocks 0..2 produced a
+        # GET (the tail key was not attempted). The expected set still covers
+        # the promise, the tail is failed (never silently dropped from the
+        # expected set), and no report is invented for a block with no
+        # captured physical id -- the scheduler fails the delivery closed.
+        ev = make_attempt()
+        fill_attempt(ev, n=3)
+        ev.note_promised_range(0, 4)
+        ev.finalize()
+        att = ev.to_attestation()
+        self.assertTrue(att.well_formed())
+        self.assertEqual(att.expected_objects, 4 * LAYERS)
+        self.assertEqual(att.loaded_objects, 3 * LAYERS)
+        self.assertEqual(att.failed_objects, LAYERS)
+        self.assertIsNone(ev.to_failure_report())
+
+
 class TestEvidenceBufferGenerations(unittest.TestCase):
     """Generation isolation and cleanup."""
 
@@ -633,6 +651,25 @@ class TestSyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         self.assertEqual(att.loaded_objects, 0)
         self.assertTrue(att.well_formed())
         self.assertEqual(worker.get_block_ids_with_load_errors(), set())
+
+    def test_sync_unattempted_tail_fails_closed(self):
+        # A claimed tail block with no hashed key is not attempted: it stays
+        # in the expected set as failed, so the attestation cannot look
+        # healthy and no report is invented for it.
+        worker = self._make_evidence_worker()
+        worker.m_store.get = MagicMock(return_value=[0] * (N_BLOCKS - 1))
+        worker.token_database.set_group_buffers({0: [1000]}, {0: [BLOCK]})
+        req = self._req()
+        req.block_hashes = req.block_hashes[:-1]
+        worker.start_load_kv(self._meta([req]))
+        self.assertEqual(worker.get_block_ids_with_load_errors(), set())
+        self.assertEqual(worker.get_load_failure_reports(), [])
+        (att,) = worker.get_load_attestations()
+        self.assertTrue(att.well_formed())
+        self.assertEqual(att.expected_objects, N_BLOCKS * LAYERS)
+        self.assertEqual(att.loaded_objects, (N_BLOCKS - 1) * LAYERS)
+        self.assertEqual(att.failed_objects, LAYERS)
+
     def test_whole_batch_exception_with_partial_hash_hits_keeps_the_evidence_fold(self):
         # [3'] main's fine-grained prefix matching (#21167) turns on
         # enable_partial_hash_hits and widens the flat whole-batch predicate;
@@ -895,6 +932,24 @@ class TestAsyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         att = ev.to_attestation()
         self.assertEqual(att.failed_objects, N_BLOCKS * LAYERS)
         self.assertEqual(att.loaded_objects, 0)
+
+    def test_async_unattempted_tail_fails_closed(self):
+        # The async path accounts for the same complete promise: an
+        # unattempted tail block is expected-and-failed, not omitted.
+        store = RcStore([0] * (N_BLOCKS - 1))
+        thread, buf = self._make_thread(store)
+        req = self._req()
+        req.block_hashes = req.block_hashes[:-1]
+        thread.request_queue.put(req)
+        thread._handle_request(req)
+        (ev,) = buf.drain_terminal()
+        att = ev.to_attestation()
+        self.assertTrue(att.well_formed())
+        self.assertEqual(att.expected_objects, N_BLOCKS * LAYERS)
+        self.assertEqual(att.loaded_objects, (N_BLOCKS - 1) * LAYERS)
+        self.assertEqual(att.failed_objects, LAYERS)
+        self.assertIsNone(ev.to_failure_report())
+
     def test_async_exception_handler_drops_identity_matched_evidence(self):
         # [3/4] exception during cleanup: the crashed attempt's entry is
         # dropped; the delivery later fails closed on the missing
