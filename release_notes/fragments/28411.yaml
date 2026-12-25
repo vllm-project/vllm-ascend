@@ -1,0 +1,6 @@
+pr: 28411
+entries:
+  - category: performance
+    text: >-
+      Head-sharded GDN prefill with BF16 fused kernels now reuses host chunk
+      descriptors across identical request layouts and skips six device transfers.
