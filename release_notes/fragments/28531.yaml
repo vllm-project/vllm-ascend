@@ -1,0 +1,12 @@
+pr: 28531
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue where deployments sharing a layerwise KV pool with
+      different `attention_config.indexer_kv_dtype` settings or hardware-default
+      indexer cache formats (such as FP8, INT8, BF16, or MXFP4) could hit
+      incompatible cached objects and produce corrupted outputs or payload-size
+      mismatches. Deployments with matching resolved cache formats (including
+      `auto` and its resolved dtype) continue to share pool entries, while
+      existing warm caches under affected layerwise namespaces will repopulate
+      automatically.
