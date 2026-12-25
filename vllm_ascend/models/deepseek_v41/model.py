@@ -1169,7 +1169,7 @@ def _is_disaggregated_pd(transfer) -> bool:
     if transfer.kv_role in pd_roles or transfer.kv_connector == "DecodeBenchConnector":
         return True
     return transfer.kv_connector == "MultiConnector" and any(
-        child.get("kv_role") in pd_roles for child in transfer.kv_connector_extra_config.get("connectors", [])
+        child.get("kv_role") in pd_roles for child in (transfer.kv_connector_extra_config or {}).get("connectors", [])
     )
 
 

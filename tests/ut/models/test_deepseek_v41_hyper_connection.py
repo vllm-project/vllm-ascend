@@ -27,6 +27,7 @@ from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer, Deeps
 @pytest.fixture(autouse=True)
 def base_device(monkeypatch):
     monkeypatch.setattr(BaseDeviceAdaptor, "_hc_post_pre_norm", None)
+    monkeypatch.setattr(A5DeviceAdaptor, "_mega_mhc_ops", None)
     monkeypatch.setattr(deepseek_v41_module, "DeviceOperator", BaseDeviceAdaptor)
     monkeypatch.setattr("vllm_ascend.utils.enable_custom_op", lambda: True)
     monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None, raising=False)
@@ -285,8 +286,14 @@ def test_cross_layer_a5_packed_qkv_preserves_activation_and_scale(monkeypatch):
     x = residual[:, 0]
     mixes = MHCMixes(torch.rand(2, 4), torch.rand(2, 4), torch.rand(2, 4, 4))
     activation, scale = torch.empty_like(x), torch.rand(2)
+    plain = MagicMock(return_value=(residual, x, mixes.post, mixes.comb, mixes.pre))
     packed = MagicMock(return_value=(residual, x, mixes.post, mixes.comb, mixes.pre, activation, scale))
+    monkeypatch.setattr(mhc_ops, "mega_mhc", plain)
     monkeypatch.setattr(mhc_ops, "mega_mhc_qkv", packed)
+    layer._forward_ffn(x, residual, mixes, input_ids=None)
+    plain.assert_called_once()
+    # The cross-layer boundary should reuse both functions resolved at the FFN boundary.
+    monkeypatch.delattr(mhc_ops, "mega_mhc_qkv")
     monkeypatch.setattr(layer, "_can_emit_packed_attention_input", lambda _: True)
     state = deepseek_v41_module.DecoderMHCState()
     assert layer._prepare_cross_layer_input(x, residual, mixes, state, layer.hc_post) is residual
@@ -527,6 +534,7 @@ def test_v41_forward_gathers_attention_and_keeps_moe_sharded(monkeypatch, o_proj
         ("MultiConnector", "kv_both", "kv_producer", False),
         ("MultiConnector", "kv_both", "kv_consumer", False),
         ("MultiConnector", "kv_both", "kv_both", True),
+        ("MultiConnector", "kv_both", None, True),
         ("DecodeBenchConnector", "kv_both", None, False),
     ],
 )
@@ -537,7 +545,7 @@ def test_v41_mhc_deployment(monkeypatch, connector, role, child_role, enabled, d
         transfer = SimpleNamespace(
             kv_connector=connector,
             kv_role=role,
-            kv_connector_extra_config={"connectors": [{"kv_role": child_role}]},
+            kv_connector_extra_config={"connectors": [{"kv_role": child_role}]} if child_role else None,
         )
     from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkDecoderLayer
 
