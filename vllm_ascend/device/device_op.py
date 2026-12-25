@@ -1066,7 +1066,14 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def npu_gemma_rms_norm(x, weight, variance_epsilon):
-        x, _ = torch.ops._C_ascend.npu_gemma_rms_norm(x, weight, variance_epsilon)
+        from vllm_ascend.utils import enable_custom_op
+
+        if enable_custom_op():
+            op = getattr(torch.ops._C_ascend, "npu_gemma_rms_norm", None)
+            if op is not None:
+                return op(x, weight, variance_epsilon)[0]
+        # Gemma stores a zero-centered scale. Only the custom op adds the offset.
+        x, _ = torch_npu.npu_rms_norm(x, 1.0 + weight, variance_epsilon)
         return x
 
     @staticmethod

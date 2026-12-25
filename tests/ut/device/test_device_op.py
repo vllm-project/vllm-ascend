@@ -13,6 +13,31 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
+@pytest.mark.parametrize("enabled,registered", [(False, True), (True, False), (True, True)])
+def test_gemma_rms_norm_applies_unit_offset_once(enabled, registered):
+    x = torch.randn(2, 8)
+    weight = torch.randn(8)
+    eps = 1e-6
+    custom = mock.Mock(return_value=(x, None))
+    ops = SimpleNamespace(npu_gemma_rms_norm=custom) if registered else SimpleNamespace()
+    with (
+        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=enabled),
+        mock.patch.object(torch.ops, "_C_ascend", ops),
+        mock.patch.object(torch_npu, "npu_rms_norm", return_value=(x, None)) as native,
+    ):
+        assert BaseDeviceAdaptor.npu_gemma_rms_norm(x, weight, eps) is x
+    if enabled and registered:
+        custom.assert_called_once_with(x, weight, eps)
+        native.assert_not_called()
+    else:
+        custom.assert_not_called()
+        native.assert_called_once()
+        value, scale, epsilon = native.call_args.args
+        assert value is x
+        torch.testing.assert_close(scale, 1 + weight)
+        assert epsilon == eps
+
+
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize("shape", [(2, 8), (2, 3, 8), (2, 1, 3, 8)])
 @pytest.mark.parametrize("inverse", [False, True])
