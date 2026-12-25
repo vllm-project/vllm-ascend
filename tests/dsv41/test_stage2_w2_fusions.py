@@ -113,6 +113,12 @@ def test_split_topk_lse(rows, k, v):
     if rows > 1:
         x[1, ::512] = 3
         x[1, -1] = 4
+    if rows == 8:
+        # Exactly representable BF16 values. Exercise both within- and cross-split ties.
+        x[2] = -2
+        x[3] = -3
+        x[3, np.linspace(0, v - 1, 12, dtype=int)] = 16
+        x[3, -2] = 17
     pm, ps = (np.empty(rows * splits, np.float32) for _ in range(2))
     pv = np.empty(rows * splits * k, np.float32)
     pi = np.empty(rows * splits * k, np.int32)
@@ -133,13 +139,31 @@ def test_split_topk_lse(rows, k, v):
         )
     expected = np.argsort(-x, axis=1, kind="stable")[:, :k]
     np.testing.assert_array_equal(ids, expected)
+    if rows == 8:
+        np.testing.assert_array_equal(ids[2], np.arange(k))
+        np.testing.assert_array_equal(ids[3], np.r_[v - 2, np.linspace(0, v - 1, 12, dtype=int)[: k - 1]])
     np.testing.assert_array_equal(origin, 0)
     np.testing.assert_allclose(lse, np.log(np.exp(x.astype(np.float64)).sum(1)), rtol=1e-6)
     np.testing.assert_array_equal(scores, np.take_along_axis(x, expected, axis=1) - lse[:, None])
 
 
 @pytest.mark.parametrize("max_q,bh", [(8, 4), (9, 2), (16, 2)])
-def test_head_tiles_are_ordered(max_q, bh):
+@pytest.mark.parametrize("heads", [32, 64])
+def test_head_tiles_are_ordered(max_q, bh, heads):
+    device = NS(index=0)
+    torch = NS(npu=NS(current_stream=lambda _: NS(npu_stream=1)), empty=Mock(), float32="fp32", int32="int")
+    workspace = methods(
+        TREE / "a5_joint_topk.py",
+        ["_private_workspace", "reserve_private_scores"],
+        torch=torch,
+        envs=NS(VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE=True),
+        _PRIVATE_WORKSPACES={},
+    )
+    workspace.reserve_private_scores(device, 16, max_q)
+    torch.empty.reset_mock()
+    assert workspace._private_workspace(device, 16, max_q, heads, bh, True)[0] == 4
+    torch.empty.assert_not_called()
+    assert workspace._private_workspace(device, 16, max_q, heads, bh, False)[0] == 1
     tl = Language()
     ops = methods(
         TREE / "a5_joint_topk.py",
@@ -166,15 +190,15 @@ def test_head_tiles_are_ordered(max_q, bh):
         valid,
         i32([0]),
         i32([0]),
-        packed(64 * 64),
-        np.full(64 * 4, 126, np.uint8),
-        rng.normal(size=64).astype(np.float32),
+        packed(heads * 64),
+        np.full(heads * 4, 126, np.uint8),
+        rng.normal(size=heads).astype(np.float32),
         packed(max_q * 64),
         np.full(max_q * 4, 127, np.uint8),
     )
     results = []
     for tiles in (1, 4):
-        groups = 1 if tiles == 1 else 64 // bh
+        groups = 1 if tiles == 1 else heads // bh
         scores = np.zeros((groups, max_q), np.float32)
         slots = np.empty(max_q, np.int32)
         ba = 1 << (max_q - 1).bit_length()
@@ -190,7 +214,7 @@ def test_head_tiles_are_ordered(max_q, bh):
                 max_q,
                 1,
                 1024,
-                64,
+                heads,
                 ba,
                 bh,
                 tiles,
@@ -360,19 +384,25 @@ def test_hc_tile_delayed_collapse_with_masked_nan(live):
     out = np.full_like(old, np.nan)
     collapsed = np.full(5120, np.nan, dtype=np.float32)
     pre, post, comb = rng.random((3, 64), dtype=np.float32)
-    packed = np.full(288, 255, dtype=np.uint8)
+    packed = np.full(64, np.nan, dtype=np.float32)
 
-    class Mask(np.ndarray):
-        def expand(self, rows, cols):
-            return np.broadcast_to(self, (len(self), cols))
+    class Control(np.ndarray):
+        def float(self):
+            return self.astype(np.float32)
 
-    torch = NS(uint8=np.uint8, cat=lambda tensors, dim: np.concatenate(tensors, axis=dim))
+        def new_zeros(self, shape):
+            return np.zeros(shape, dtype=self.dtype)
+
+    torch = NS(cat=lambda tensors, dim: np.concatenate(tensors, axis=dim))
     host = methods(ROOT / "ops/cannbot_dsl/__init__.py", ["pack_hc_controls"], torch=torch)
-    active = np.array([live], dtype=np.uint8).view(Mask)
-    controls = host.pack_hc_controls(pre[None, :4], post[None, :4], active)
-    assert controls.shape == (1, 64)
-    np.testing.assert_array_equal(controls[:, 32:], int(live))
-    packed[:64] = controls[0]
+    active = np.array([live], dtype=np.bool_).view(Control)
+    controls = host.pack_hc_controls(pre[None, :4].view(Control), post[None, :4], active)
+    assert controls.shape == (1, 16) and controls.dtype == np.float32
+    np.testing.assert_array_equal(controls[0, :4], pre[:4])
+    np.testing.assert_array_equal(controls[0, 4:8], post[:4])
+    assert controls[0, 8] == float(live)
+    np.testing.assert_array_equal(controls[:, 9:], 0)
+    packed[:16] = controls[0]
     comb[16:] = np.nan
     ops._post_tile(x, old.ravel(), out.ravel(), packed, comb, collapsed, 9)
     expected = np.zeros_like(out)

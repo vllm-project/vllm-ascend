@@ -21,7 +21,7 @@ from vllm_ascend.ops.cannbot_dsl.accuracy import check, poison
 from vllm_ascend.ops.cannbot_dsl.loader import HC_OP, artifact_path, build
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
 from vllm_ascend.ops.triton.spec_decode.tree import topk_lse_v2 as split
-from vllm_ascend.ops.triton.spec_decode.tree.a5_joint_topk import merge_a5_tree_indexer_topk
+from vllm_ascend.ops.triton.spec_decode.tree.a5_joint_topk import _private_workspace, merge_a5_tree_indexer_topk
 
 H = 5120
 TOPK = "VLLM_ASCEND_TREE_FUSED_TOPK_LSE"
@@ -122,7 +122,9 @@ def verify_hc(opts, fn):
 
     def launch(args, out):
         x, r, pre, post, comb, mask, weight, eps = args
-        fn(x, r, pack_hc_controls(pre, post, mask), comb, weight, eps, *out)
+        controls = pack_hc_controls(pre, post, mask)
+        assert controls.dtype == torch.float32 and controls.stride() == (16, 1)
+        fn(x, r, controls, comb, weight, eps, *out)
 
     def validate(args, out, masked, tag):
         ref = stock(args, masked)
@@ -227,6 +229,16 @@ def verify_topk(opts):
             result = split._fused_candidates(x, 8, True)
             if result is None:
                 raise AssertionError("split kernel was bypassed")
+            # torch.topk does not guarantee stable IDs for equal values. Check
+            # stock winner values and enforce lower IDs independently on every row.
+            host = x.cpu().float()
+            stable = host.argsort(dim=-1, descending=True, stable=True)[..., :8].contiguous()
+            stock = ids.cpu()
+            exact((host.gather(-1, stock),), (host.gather(-1, stable),), "stock topk values")
+            if not torch.equal(stock, stable):
+                print(f"stock tie order differs M={m} tied={tied} count={int((stock != stable).sum())}", flush=True)
+            ids = stable.npu()
+            origin = torch.zeros_like(origin)
             exact(result, (scores, ids, origin, expected_lse), f"topk m={m} tied={tied}")
             verify_replay(call, (scores, ids, origin), f"topk graph M={m} tied={tied}")
             if tied:
@@ -236,11 +248,16 @@ def verify_topk(opts):
 
 
 def verify_private(opts):
+    for heads in (32, 64):
+        verify_private_heads(opts, heads)
+
+
+def verify_private_heads(opts, heads):
     n = 16
     torch.manual_seed(83)
-    q, qs = quantize_mxfp4_indexer(torch.randn(n, 64, 128, dtype=torch.bfloat16, device="npu"))
+    q, qs = quantize_mxfp4_indexer(torch.randn(n, heads, 128, dtype=torch.bfloat16, device="npu"))
     k, ks = quantize_mxfp4_indexer(torch.randn(1, 128, 1, 128, dtype=torch.bfloat16, device="npu"))
-    w = torch.randn(n, 64, device="npu") / 64
+    w = torch.randn(n, heads, device="npu") / heads
 
     def i32(data):
         return torch.tensor(data, dtype=torch.int32, device="npu")
@@ -264,15 +281,17 @@ def verify_private(opts):
             results = []
             for flag in ("0", "1"):
                 os.environ[PRIVATE] = flag
+                tiles, *_ = _private_workspace(q.device, n, max_q, heads, 4 if max_q <= 8 else 2, flag == "1")
+                assert tiles == (4 if flag == "1" else 1)
                 scores = torch.full((n, max_q), -torch.inf, device="npu")
                 selected, lengths = call(debug_scores=scores)
                 results.append((selected, lengths, scores))
-            exact(*results, f"private max_q={max_q} ratio={ratio}")
+            exact(*results, f"private heads={heads} max_q={max_q} ratio={ratio}")
             verify_replay(call, results[0][:2], f"private graph max_q={max_q} ratio={ratio}")
             if not torch.isfinite(results[1][2]).any():
                 raise AssertionError("no private scores")
-            print(f"PASS private max_q={max_q} ratio={ratio} scores, IDs and lengths", flush=True)
-            bench(f"private n=16 max_q={max_q} ratio={ratio}", call, call, opts, PRIVATE)
+            print(f"PASS private heads={heads} max_q={max_q} ratio={ratio} scores, IDs and lengths", flush=True)
+            bench(f"private n=16 heads={heads} max_q={max_q} ratio={ratio}", call, call, opts, PRIVATE)
 
 
 @torch.inference_mode()

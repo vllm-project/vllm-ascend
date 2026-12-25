@@ -40,8 +40,11 @@ class Tensor:
     def view(self, dtype):
         return Tensor((*self.shape[:-1], self.shape[-1] * 4), dtype)
 
-    def expand(self, rows, cols):
-        return Tensor((self.shape[0], cols), self.dtype)
+    def float(self):
+        return Tensor(self.shape, "fp32")
+
+    def new_zeros(self, shape):
+        return Tensor(shape, self.dtype)
 
     def new_ones(self, shape):
         return Tensor(shape)
@@ -288,7 +291,7 @@ def test_preload_before_capture(cbd, monkeypatch):
             if op == cbd.loader.HC_OP:
                 assert args[0].shape == (1, width)
                 assert args[1].shape == args[6].shape == (1, 4, width)
-                assert args[2].shape == (1, 64)
+                assert args[2].shape == (1, 16) and args[2].dtype == "fp32"
                 continue
             assert args[0].shape == (1, width if op == "rmsnorm_mxquant" else 2 * width)
             if op == "rmsnorm_mxquant":
@@ -417,6 +420,7 @@ def test_norm_pair_and_fallback(cbd, monkeypatch, width):
     a, b = linear(), linear()
     fn = Mock()
     cbd.lookup = Mock(return_value=fn)
+    cbd.rmsnorm_mxquant = NS()  # Compiler submodule imported during build.
     y, (q, scale) = cbd.norm_input(norm, x, a, b)
     fn.assert_called_once_with(x, norm.weight, 1e-6, y, q, scale)
     assert y.shape == q.shape == x.shape and scale.shape == (7, width // 64, 2)
@@ -586,11 +590,10 @@ def test_hc_mask_fallback_and_mx_outputs(cbd, monkeypatch):
     fn = Mock()
     cbd.lookup = Mock(return_value=fn)
     mask = Tensor((16,), "bool")
-    mask.view = Mock(return_value=Tensor((16,), "byte"))
     out = cbd.hc_post_norm(x, r, mixes, norm, mask)
     assert [v.shape for v in out] == [(16, 4, 5120), (16, 5120), (16, 5120), (16, 80, 2)]
-    mask.view.assert_called_once_with("byte")
-    assert fn.call_args.args[2].shape == (16, 64)
+    controls = fn.call_args.args[2]
+    assert controls.shape == (16, 16) and controls.dtype == "fp32"
     assert cbd.hc_post_norm(x, r, mixes, norm, Tensor((15,), "bool")) is None
     cbd.torch.npu.is_current_stream_capturing = lambda: False
     assert cbd.hc_post_norm(x, r, mixes, norm) is None

@@ -190,7 +190,7 @@ def _merge_private_kernel(
 
 
 def _private_workspace(device, n, max_q, heads, bh, tiled):
-    tiles = 4 if tiled and heads == 64 and max_q <= 16 else 1
+    tiles = 4 if tiled and heads in (32, 64) and max_q <= 16 else 1
     groups = heads // (tiles * bh) if tiles > 1 else 1
     key = (device.index, int(torch.npu.current_stream(device).npu_stream), n, max_q, tiles, groups)
     if key not in _PRIVATE_WORKSPACES:
@@ -203,7 +203,8 @@ def _private_workspace(device, n, max_q, heads, bh, tiled):
 
 def reserve_private_scores(device, n, max_q):
     if envs.VLLM_ASCEND_TREE_HEAD_TILED_PRIVATE and max_q <= 16:
-        _private_workspace(device, n, max_q, 64, 4 if max_q <= 8 else 2, True)
+        for heads in (32, 64):
+            _private_workspace(device, n, max_q, heads, 4 if max_q <= 8 else 2, True)
 
 
 def merge_a5_tree_indexer_topk(

@@ -15,11 +15,11 @@ if triton is not None:
 
     @triton.jit
     def _candidate_key(x, offset):
-        # BF16 values expanded to FP32 have 16 free low bits. Bias negative
-        # encodings into signed numerical order and prefer the earliest ID.
+        # Ascending signed key: descending BF16 numerical rank, then the
+        # unmodified local ID. Both signed zeros have rank zero.
         bits = x.to(tl.int32, bitcast=True) >> 16
         rank = tl.where(bits < 0, -32768 - bits, bits)
-        return (rank << 16) | (65535 - offset)
+        return ((-rank) << 16) | offset.to(tl.int32)
 
     @triton.jit
     def _split_topk_lse(X, PM, PS, PV, PI, V, STRIDE, S: tl.constexpr, BLOCK: tl.constexpr, K: tl.constexpr):
@@ -31,7 +31,7 @@ if triton is not None:
         acc_m = -float("inf")
         acc_s = 0.0
         lanes = tl.arange(0, 16)
-        best = tl.full((16,), -2147483648, tl.int32)
+        best = tl.full((16,), 2147483647, tl.int32)
         for off in range(start, end, BLOCK):
             cols = off + tl.arange(0, BLOCK)
             mask = cols < end
@@ -42,21 +42,21 @@ if triton is not None:
             terms = tl.where(mask & (nm != -float("inf")), tl.exp(x - nm), 0.0)
             acc_s = acc_s * scale + tl.sum(terms, axis=0)
             acc_m = nm
-            keys = tl.where(mask, _candidate_key(x, cols - start), -2147483648)
-            winners = tl.full((16,), -2147483648, tl.int32)
+            keys = tl.where(mask, _candidate_key(x, cols - start), 2147483647)
+            winners = tl.full((16,), 2147483647, tl.int32)
             for j in tl.static_range(K):
-                winner = tl.maximum(tl.max(keys, axis=0), tl.max(best, axis=0))
+                winner = tl.minimum(tl.min(keys, axis=0), tl.min(best, axis=0))
                 winners = tl.where(lanes == j, winner, winners)
-                keys = tl.where(keys == winner, -2147483648, keys)
-                best = tl.where(best == winner, -2147483648, best)
+                keys = tl.where(keys == winner, 2147483647, keys)
+                best = tl.where(best == winner, 2147483647, best)
             best = winners
-        rank = best >> 16
+        rank = -(best >> 16)
         bits = tl.where(rank < 0, -32768 - rank, rank)
         vals = (bits << 16).to(tl.float32, bitcast=True)
         tl.store(PM + pid, acc_m)
         tl.store(PS + pid, acc_s)
         tl.store(PV + pid * K + lanes, vals, lanes < K)
-        tl.store(PI + pid * K + lanes, start + 65535 - (best & 65535), lanes < K)
+        tl.store(PI + pid * K + lanes, start + (best & 65535), lanes < K)
 
     @triton.jit
     def _merge_topk_lse(

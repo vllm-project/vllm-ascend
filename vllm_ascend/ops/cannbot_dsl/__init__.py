@@ -83,8 +83,8 @@ def _active_rows(x):
 
 
 def pack_hc_controls(pre, post, active):
-    """One aligned 64-byte row. Preserve the mix bits and broadcast the live byte."""
-    return torch.cat((pre.view(torch.uint8), post.view(torch.uint8), active[:, None].expand(-1, 32)), dim=1)
+    """Pack two FP32 mixes and the MC2 flag into one aligned 64-byte row."""
+    return torch.cat((pre, post, active[:, None].float(), pre.new_zeros((pre.shape[0], 7))), dim=1)
 
 
 def _warmup(op, width, fn):
@@ -139,11 +139,15 @@ def clipped_swiglu_mxquant(x, limit, alpha, beta):
     return _clipped("clipped_swiglu_mxquant", x, limit, alpha, beta)
 
 
+# Importing the compiler submodules replaces their names on this package.
+maybe_clipped_swiglu_mxquant = clipped_swiglu_mxquant
+
+
 def down_input(x, activation, down_proj):
     limit = getattr(activation, "swiglu_limit", None)
     if not isinstance(limit, (int, float)) or limit <= 0 or not accepts_mx(down_proj):
         return None
-    return clipped_swiglu_mxquant(x, limit, activation.alpha, activation.beta)
+    return maybe_clipped_swiglu_mxquant(x, limit, activation.alpha, activation.beta)
 
 
 def rmsnorm_mxquant(x, weight, eps):
@@ -168,6 +172,9 @@ def rmsnorm_mxquant(x, weight, eps):
     return out
 
 
+maybe_rmsnorm_mxquant = rmsnorm_mxquant
+
+
 def norm_input(norm, x, *consumers):
     """Return the BF16 stream plus an optional group-32 pair for compatible projections."""
     if (
@@ -176,7 +183,7 @@ def norm_input(norm, x, *consumers):
         and hasattr(norm, "variance_epsilon")
         and all(accepts_mx(layer) for layer in consumers)
     ):
-        out = rmsnorm_mxquant(x, getattr(norm, "weight", None), norm.variance_epsilon)
+        out = maybe_rmsnorm_mxquant(x, getattr(norm, "weight", None), norm.variance_epsilon)
         if out is not None:
             return out[0], out[1:]
     return norm(x), None
@@ -207,7 +214,7 @@ def hc_post_norm(x, residual, mixes, norm, mc2_mask=None):
         for t, shape, dtype in tensors
     ):
         return None
-    active = _active_rows(x) if mc2_mask is None else mc2_mask.view(torch.uint8)
+    active = _active_rows(x) if mc2_mask is None else mc2_mask
     out = outputs(HC_OP, x, width)
     _invoke(fn, x, residual, pack_hc_controls(mixes.pre, mixes.post, active), mixes.comb, norm.weight, float(eps), *out)
     return out

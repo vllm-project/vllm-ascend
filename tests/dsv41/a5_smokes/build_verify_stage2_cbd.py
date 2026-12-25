@@ -139,7 +139,7 @@ def main():
                 build(op, width, partial(verify, op, width, opts))
                 if op == "rmsnorm_mxquant":
                     args = inputs(op, width, 16, 37, opts.limit, opts.eps)
-                    out = parameter_graph_check(args[1], partial(cbd.rmsnorm_mxquant, args[0], eps=args[2]))
+                    out = parameter_graph_check(args[1], partial(cbd.maybe_rmsnorm_mxquant, args[0], eps=args[2]))
                     check(op, out, stock(op, args), f"H={width} Parameter graph")
             except Exception:
                 traceback.print_exc()

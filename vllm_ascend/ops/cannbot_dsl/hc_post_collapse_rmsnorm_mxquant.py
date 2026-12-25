@@ -53,12 +53,10 @@ def _post_tile(x, old, new, controls, matrix, source, block):
     with vf(mode="simd"):
         full = reg.create_mask("all", elem_bits=32)
         m16 = reg.create_mask("all", elem_bits=16)
-        # Load only the low byte. A select (not NaN * 0) drops unwritten MC2 rows.
-        mixes = reg.vreinterpret(reg.vload(controls, 0), dtypes.float32)
+        mixes = reg.vload(controls, 0)
         comb = reg.vload(matrix, 0)
-        word = reg.vreinterpret(reg.vload(controls, 32), dtypes.uint32)
-        bit = reg.vbitwise_and(reg.vdup(word, mask=full), reg.vdups(1, dtypes.uint32, mask=full), mask=full)
-        skip = reg.veqs(bit, 0, mask=full)
+        # Select away stale NaNs before arithmetic on inactive MC2 rows.
+        skip = reg.veqs(_coefficient(mixes, 8, full), 0.0, mask=full)
         zero = reg.vdups(0.0, dtypes.float32, mask=full)
         for i in dsl.range(0, 8, 1):
             off = i * 64
@@ -117,12 +115,12 @@ def hc_post_collapse_rmsnorm_mxquant(
     tile = ub(dtypes.bfloat16, 512)
     old = ub(dtypes.bfloat16, 2048)
     new = ub(dtypes.bfloat16, 2048)
-    # Guard both 256-byte register loads at byte offsets 0 and 32.
-    packed = ub(dtypes.uint8, 288)
+    # Reserve a full register for each 16-element GM copy.
+    packed = ub(dtypes.float32, 64)
     matrix = ub(dtypes.float32, 64)
     mem_copy(gamma, weight)
     for row in dsl.range(dsl.get_block_idx(), n, dsl.get_block_num()):
-        mem_copy(packed[0:64,].view(1, 64), tile_slice(controls, (1, 64), (row, 0)))
+        mem_copy(packed[0:16,].view(1, 16), tile_slice(controls, (1, 16), (row, 0)))
         mem_copy(matrix[0:16,].view(1, 16), tile_slice(comb.view(n, 16), (1, 16), (row, 0)))
         for block in dsl.range(0, 10, 1):
             mem_copy(tile.view(1, 1, 512), tile_slice(x.view(n, 10, 512), (1, 1, 512), (row, block, 0)))
@@ -168,7 +166,7 @@ def compile_op(op, width):
         _run,
         bf,
         residual,
-        TensorSpec((tokens, 64), dtypes.uint8),
+        TensorSpec((tokens, 16), dtypes.float32),
         TensorSpec((tokens, 4, 4), dtypes.float32),
         TensorSpec((width,), dtypes.bfloat16),
         dtypes.float32,
