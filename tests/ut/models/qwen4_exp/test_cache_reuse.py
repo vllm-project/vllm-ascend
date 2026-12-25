@@ -16,7 +16,6 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     UniformTypeKVCacheSpecs,
@@ -43,7 +42,7 @@ from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLIC
 def _groups(*, padded: bool = False):
     sources = [f"model.layers.{layer}.self_attn" for layer in range(3, 48, 4)]
     page_size_padded = 65536 if padded else None
-    main = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
+    main = AttentionSpec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
     raw = CircularBufferSpec(
         block_size=4,
         num_kv_heads=1,
@@ -285,7 +284,7 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
 
     block_sizes = [
-        128 if isinstance(g.kv_cache_spec, (FullAttentionSpec, UniformTypeKVCacheSpecs)) else g.kv_cache_spec.block_size
+        128 if isinstance(g.kv_cache_spec, (AttentionSpec, UniformTypeKVCacheSpecs)) else g.kv_cache_spec.block_size
         for g in worker_config.kv_cache_groups
     ]
     caches = attn_utils_v2.allocate_kv_cache_main(

@@ -24,7 +24,10 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+    from tests import kv_cache_utils as cache_storage
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
     from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
@@ -35,7 +38,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     block_stride = (manager_block_size // kernel_size) * 2 * page_bytes
     backing = torch.zeros(num_blocks * block_stride, dtype=torch.int8)
     layer_name = "language_model.model.layers.3.self_attn.attn"
-    main_spec = FullAttentionSpec(
+    main_spec = AttentionSpec(
         block_size=manager_block_size,
         num_kv_heads=heads,
         head_size=head_size,
@@ -199,19 +202,19 @@ def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bo
     assert launched["kwargs"]["WIDTH"] == 64
 
 
-def test_qsa_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
-    from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
+    from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from tests import kv_cache_utils as cache_storage
-    from tests.kv_cache_utils import allocate_cache
-    from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
+    from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
+    from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
 
     # Ensure no environment override requests HND.
     monkeypatch.setattr("vllm.envs.VLLM_KV_CACHE_LAYOUT", "NHD")
 
-    main_spec = FullAttentionSpec(
+    main_spec = AttentionSpec(
         block_size=256,
         num_kv_heads=2,
         head_size=64,
