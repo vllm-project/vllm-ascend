@@ -342,7 +342,7 @@ class KVCacheSendingLayerThread(threading.Thread):
             # D already clipped its speculative scratch slots to keep only its
             # running state slot; drop only P's own speculative scratch blocks.
             local_spec_blocks = min(
-                layer_kv_cache_spec.num_speculative_blocks,
+                getattr(layer_kv_cache_spec, "num_speculative_blocks", 0),
                 max(len(local_block_ids) - 1, 0),
             )
             if self.mamba_cache_mode == "align":
@@ -979,7 +979,7 @@ class MooncakeLayerwiseConnectorScheduler:
             if any(isinstance(spec, MambaSpec) for spec in group_specs):
                 # Drop D's speculative scratch slots and keep only its running state slot.
                 num_spec_blocks = max(
-                    spec.num_speculative_blocks for spec in group_specs if isinstance(spec, MambaSpec)
+                    getattr(spec, "num_speculative_blocks", 0) for spec in group_specs if isinstance(spec, MambaSpec)
                 )
                 blocks = list(group_block_ids)
                 if blocks:

@@ -50,13 +50,13 @@ for _m in _to_remove:
     _saved_modules[_m] = sys.modules.pop(_m)
 
 
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec  # noqa: E402
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (  # noqa: E402
     KVCacheRecvingLayerThread,
     KVCacheSendingLayerThread,
     KVConnectorRole,
     LayerMetadata,
-    MambaSpec,
     MLAAttentionSpec,
     MooncakeAgentMetadata,
     MooncakeLayerwiseConnector,
@@ -247,7 +247,7 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
                 p_spec_blocks=p_spec_blocks,
                 p_spec_tokens=p_spec_tokens,
             ):
-                mamba_spec = MambaSpec(
+                mamba_spec = LegacyMambaSpec(
                     shapes=((4, 8), (4, 8)),
                     dtypes=(torch.float16, torch.float16),
                     block_size=16,
@@ -1041,7 +1041,7 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
         attn_group = MagicMock()
         attn_group.kv_cache_spec = MagicMock(block_size=16)
         mamba_group = MagicMock()
-        mamba_group.kv_cache_spec = MambaSpec(
+        mamba_group.kv_cache_spec = LegacyMambaSpec(
             shapes=((4, 8), (4, 8)),
             dtypes=(torch.float16, torch.float16),
             block_size=16,
@@ -1068,7 +1068,7 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
 
         # RecoverSSM (num_speculative_blocks=0) with prompt_len % block_size == 1:
         # Mamba must keep its single running state slot rather than trimming it to empty.
-        mamba_group.kv_cache_spec = MambaSpec(
+        mamba_group.kv_cache_spec = LegacyMambaSpec(
             shapes=((4, 8), (4, 8)),
             dtypes=(torch.float16, torch.float16),
             block_size=16,
@@ -1088,7 +1088,7 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
         self.assertEqual(kwargs["message"]["remote_block_ids"], ([4], [20]))
 
         # prompt_len == 1 still clips D's Mamba speculative scratch slots.
-        mamba_group.kv_cache_spec = MambaSpec(
+        mamba_group.kv_cache_spec = LegacyMambaSpec(
             shapes=((4, 8), (4, 8)),
             dtypes=(torch.float16, torch.float16),
             block_size=16,
