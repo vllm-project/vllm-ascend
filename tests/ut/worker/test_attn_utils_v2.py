@@ -88,6 +88,7 @@ from vllm_ascend.attention.kv_cache_interface import (
     create_cache_component_views,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mxfp_v_scale import MXFPVScale
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -813,7 +814,7 @@ def test_v2_zeroer_skips_static_v_scale_for_mxfp8(monkeypatch):
     spec = mxfp_cache_spec(_plain_full_attention_spec())
     layer = make_mxfp_layer(heads, v_dim)
     layer.v_cache_scale.fill_(37)
-    upstream_attn_utils.bind_kv_cache_to_layers({"attn": views}, {"attn": layer})
+    MXFPVScale.bind(layer, views)
     zeroer = AscendV2KVBlockZeroer(
         torch.device("cpu"),
         attn_groups_iter=[
@@ -3165,8 +3166,6 @@ def test_quantized_backend_binds_padded_core_pages(mxfp):
         layers = {name: make_mxfp_layer(1, 64) for name in ("owner", "reader")}
         layers["owner"].v_cache_scale.fill_(37)
         layers["reader"].kv_sharing_target_layer_name = "owner"
-        for layer in layers.values():
-            layer.get_attn_backend = lambda: AscendC8MXFPAttentionBackend
         raw = page.view(spec.dtype)
         upstream_attn_utils.bind_kv_cache_to_layers(dict.fromkeys(layers, raw), layers)
         assert layers["owner"].kv_cache is raw
