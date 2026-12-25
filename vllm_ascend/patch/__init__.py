@@ -284,11 +284,11 @@
 #
 # ** 9a. File: platform/patch_single_type_kv_cache_manager.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Target: DFlashSlidingWindowManager and v0.35.0 KVCacheManager connector lookup.
+#   Target: DFlashSlidingWindowManager and KVCacheManager connector lookup on v0.35.0 and v0.36.0.
 #   Why: Partial draft hits need window-aware lookup and a common attention boundary.
 #   How: Reuse full attention's partial hits in the window and reconcile shorter draft hits.
 #   Related PR: https://github.com/vllm-project/vllm/pull/67547 and vllm-project/vllm#66132
-#   Future plan: Drop the connector fix after v0.35.0 and the window patch once supported upstream.
+#   Future plan: Drop the connector fix once all supported versions include #66132 and the window patch after #67547.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
