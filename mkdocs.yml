@@ -272,6 +272,7 @@ nav:
             - tutorials/models/Hy4-preview.md
             - tutorials/models/Hy4.md
             - tutorials/models/HY4-Flash.md
+            - tutorials/models/HY4.1-Flash.md
         - Other Models:
             - tutorials/models/SigLIP2.md
             - tutorials/models/Step-5-Preview.md

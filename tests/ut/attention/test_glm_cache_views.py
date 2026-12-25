@@ -1272,7 +1272,7 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
 
     num_blocks = 3
     logical_config = _build_glm_plan(runtime, specs, num_blocks=num_blocks)
-    plan = create_kvpp_cache_allocation_plan(runtime, specs, kvpp_rank=kvpp_rank)
+    plan = create_kvpp_cache_allocation_plan(runtime, make_layer_cache_configs(specs), kvpp_rank=kvpp_rank)
     worker_config = apply_kvpp_kv_cache_plan(logical_config, plan)
     backing_size = worker_config.kv_cache_tensors[0].size
     expected_bundle_bytes = num_blocks * (main_spec.page_size_bytes + indexer_spec.page_size_bytes)
