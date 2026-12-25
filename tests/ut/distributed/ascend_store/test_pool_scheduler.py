@@ -2278,7 +2278,7 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
 
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.kv_recv_thread = MagicMock(spec=KVCacheStoreRecvingThread)
-    worker.kv_recv_thread.get_and_clear_receive_results.return_value = (set(), set())
+    worker.kv_recv_thread.get_and_clear_receive_results_with_generations.return_value = (set(), set(), {})
     worker.kv_send_thread = None
     worker.load_async = True
     worker.use_layerwise = False

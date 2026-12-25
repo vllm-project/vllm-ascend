@@ -3000,7 +3000,7 @@ class TestKVPoolWorkerGetFinishedAsync(unittest.TestCase):
         worker.load_async = True
 
         recv_thread = MagicMock(spec=KVCacheStoreRecvingThread)
-        recv_thread.get_and_clear_receive_results.return_value = ({"r1"}, {"r1"})
+        recv_thread.get_and_clear_receive_results_with_generations.return_value = ({"r1"}, {"r1"}, {})
         worker.kv_recv_thread = recv_thread
         worker.kv_send_thread = None
 
@@ -3009,15 +3009,15 @@ class TestKVPoolWorkerGetFinishedAsync(unittest.TestCase):
         done_s, done_r = worker.get_finished(set(), meta)
         self.assertEqual(done_s, set())
         self.assertEqual(done_r, {"r1"})
-        recv_thread.get_and_clear_receive_results.assert_called_once_with(loading_req_ids, set())
+        recv_thread.get_and_clear_receive_results_with_generations.assert_called_once_with(loading_req_ids, set())
         self.assertEqual(worker.get_failed_requests(), {"r1"})
         recv_thread.get_and_clear_failed_requests.assert_not_called()
 
         recv_thread.reset_mock()
-        recv_thread.get_and_clear_receive_results.return_value = (set(), set())
+        recv_thread.get_and_clear_receive_results_with_generations.return_value = (set(), set(), {})
         meta = AscendConnectorMetadata({"r_preempted"}, loading_req_ids=set())
         worker.get_finished(set(), meta)
-        recv_thread.get_and_clear_receive_results.assert_called_once_with(set(), {"r_preempted"})
+        recv_thread.get_and_clear_receive_results_with_generations.assert_called_once_with(set(), {"r_preempted"})
 
     def test_get_finished_layerwise_send_thread(self):
         worker = self._make_worker(kv_role="kv_producer")
