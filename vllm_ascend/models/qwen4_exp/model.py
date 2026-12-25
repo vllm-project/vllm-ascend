@@ -159,11 +159,24 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _uses_dspark_hc_mix(vllm_config: VllmConfig) -> bool:
+    spec = getattr(vllm_config, "speculative_config", None)
+    draft_cfg = getattr(spec, "draft_model_config", None)
+    return (
+        getattr(spec, "method", None) == "dspark"
+        and "Qwen3DSparkModel" in (getattr(draft_cfg, "architectures", None) or ())
+        and getattr(getattr(draft_cfg, "hf_config", None), "aux_hidden_state", None) == "hc_mix"
+    )
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
-    """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
+    """Qwen4Exp backbone with Ascend graph and speculative decoding outputs."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
+        spec = getattr(vllm_config, "speculative_config", None)
+        if getattr(spec, "method", None) == "dspark" and parallel.pipeline_parallel_size != 1:
+            raise NotImplementedError("Qwen4Exp DSpark speculative decoding requires pipeline_parallel_size == 1")
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:
@@ -194,6 +207,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
+        self._use_local_aux_capture = vllm_version_is("0.35.0")
+        self._dspark_hc_mix = self._use_local_aux_capture and _uses_dspark_hc_mix(vllm_config)
+        self._dspark_handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._dspark_inputs: list[torch.Tensor] | None = None
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
@@ -211,6 +228,34 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
+
+    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if not self._dspark_hc_mix:
+            super()._set_aux_hidden_state_layers(layers)
+            return
+        for index in layers:
+            if not 0 <= index <= self.config.num_hidden_layers:
+                raise ValueError(f"Invalid Qwen4 DSpark hc_mix layer index: {index}")
+        super()._set_aux_hidden_state_layers(layers)
+        for handle in self._dspark_handles:
+            handle.remove()
+        self._dspark_handles.clear()
+        # Register once during model setup on vLLM 0.35.0. Both GDN and QSA
+        # receive the unpadded full-token input after PLE, HC mixing, and SP gather.
+        for index in self.aux_hidden_state_layers:
+            if index == self.config.num_hidden_layers:
+                continue
+            layer = self.layers[index]
+            attention = layer.linear_attn if layer.layer_type == "linear_attention" else layer.self_attn
+            handle = attention.register_forward_pre_hook(self._capture_hc_mix, with_kwargs=True)
+            self._dspark_handles.append(handle)
+
+    def _capture_hc_mix(self, _module: object, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+        if self._dspark_inputs is not None:
+            hidden_states = kwargs.get("hidden_states", args[0] if args else None)
+            if not isinstance(hidden_states, torch.Tensor):
+                raise RuntimeError("Expected Tensor hidden_states in Qwen4Exp DSpark pre-hook")
+            self._dspark_inputs.append(hidden_states)
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
@@ -253,7 +298,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        """Use the local DFlash2 capture loop only on vLLM 0.35.0."""
+        """Use local auxiliary capture loops only on vLLM 0.35.0."""
         pp_group = get_pp_group()
         if not pp_group.is_first_rank and self.use_hc_sequence_parallel and intermediate_tensors is not None:
             hidden_states = intermediate_tensors["hidden_states"]
@@ -262,15 +307,23 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers and vllm_version_is("0.35.0"):
-            # Main selects hc_mean or hc_mix and handles DeepStack in its own loop.
-            output = self._forward_with_dflash2_aux(
-                input_ids,
-                positions,
-                intermediate_tensors=intermediate_tensors,
-                inputs_embeds=inputs_embeds,
-                **kwargs,
-            )
+        if self.aux_hidden_state_layers and self._use_local_aux_capture:
+            if self._dspark_hc_mix:
+                output = self._forward_with_dspark_aux(
+                    input_ids,
+                    positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **kwargs,
+                )
+            else:
+                output = self._forward_with_dflash2_aux(
+                    input_ids,
+                    positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **kwargs,  # type: ignore[arg-type]
+                )
         else:
             output = super().forward(
                 input_ids,
@@ -285,6 +338,36 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             hidden_states = sp_all_gather(output["hidden_states"])
             output = IntermediateTensors({**output.tensors, "hidden_states": hidden_states[: positions.shape[-1]]})
         return output
+
+    def _forward_with_dspark_aux(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        captured: list[torch.Tensor] = []
+        self._dspark_inputs = captured
+        try:
+            result = super().forward(
+                input_ids,
+                positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **kwargs,
+            )
+            if not isinstance(result, torch.Tensor):
+                raise RuntimeError("Qwen4Exp DSpark hc_mix capture requires a single-stage Tensor output")
+            if self.config.num_hidden_layers in self.aux_hidden_state_layers:
+                captured.append(result)
+            if len(captured) != len(self.aux_hidden_state_layers):
+                raise RuntimeError(
+                    f"Expected {len(self.aux_hidden_state_layers)} Qwen4 DSpark hc_mix states, captured {len(captured)}"
+                )
+            return result, captured
+        finally:
+            self._dspark_inputs = None
 
     def _forward_with_dflash2_aux(
         self,

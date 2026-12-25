@@ -1774,36 +1774,43 @@ def test_platform_builder_preserves_private_draft_pool_accounting(override) -> N
 
 
 @pytest.mark.parametrize("sliding", [False, True])
-def test_external_draft_attention_has_private_descriptor_pages(sliding):
+@pytest.mark.parametrize("num_kv_heads", [1, 16], ids=["fits_shared", "oversized_private"])
+def test_external_draft_attention_overlays_fitting_slots_and_isolates_oversized(sliding: bool, num_kv_heads: int):
     groups = _groups()
     base = groups[0].kv_cache_spec
     draft_spec = (
         SlidingWindowSpec(
             block_size=base.block_size,
-            num_kv_heads=base.num_kv_heads,
+            num_kv_heads=num_kv_heads,
             head_size=base.head_size,
             dtype=base.dtype,
             sliding_window=1024,
         )
         if sliding
-        else base
+        else replace(base, num_kv_heads=num_kv_heads)
     )
     name = "draft.model.layers.0.self_attn.attn"
+    base_cost = get_qwen4_exp_pool_bytes_per_block(groups)
     groups.append(KVCacheGroupSpec([name], draft_spec, is_eagle_group=True))
     config = SimpleNamespace(
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
     )
     plan = get_qwen4_exp_kv_cache_config(config, groups, 10**9, num_blocks=3)
-    assert plan is not None
+    assert plan is not None and base_cost is not None
     descriptors = {owner: tensor for tensor in plan.kv_cache_tensors for owner in tensor.layers}
     draft = descriptors[name]
-    assert draft.block_stride == draft_spec.page_size_bytes
-    draft_end = draft.offset + 3 * draft.block_stride
-    for owner, target in descriptors.items():
-        if owner == name:
-            continue
-        target_end = target.offset + 3 * target.block_stride
-        assert draft_end <= target.offset or target_end <= draft.offset
+    main_offsets = {descriptors[n].offset for n in groups[0].layer_names}
+    if num_kv_heads == 1:
+        assert get_qwen4_exp_pool_bytes_per_block(groups) == base_cost
+        assert draft.offset in main_offsets and draft.block_stride == base.page_size_bytes
+    else:
+        assert get_qwen4_exp_pool_bytes_per_block(groups) == base_cost + draft_spec.page_size_bytes
+        assert draft.block_stride == draft_spec.page_size_bytes
+        draft_end = draft.offset + 3 * draft.block_stride
+        for owner, target in descriptors.items():
+            if owner != name:
+                target_end = target.offset + 3 * target.block_stride
+                assert draft_end <= target.offset or target_end <= draft.offset
 
 
 def test_mtp_qsa_owner_keeps_its_main_role_when_marked_draft():
@@ -1976,4 +1983,284 @@ def test_unified_allocation_materializes_three_state_gdn_views_without_aliasing(
         for view_id, view in enumerate(views):
             torch.testing.assert_close(
                 view[block_id], torch.full_like(view[block_id], float(block_id * 10 + view_id + 1))
+            )
+
+
+@pytest.mark.parametrize(
+    ("draft_specs", "expected_extra_bytes"),
+    [
+        (
+            {
+                f"draft_model.layers.{i}.self_attn.attn": SlidingWindowSpec(
+                    block_size=128,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.bfloat16,
+                    sliding_window=2048,
+                    is_draft=True,
+                )
+                for i in range(5)
+            },
+            0,
+        ),
+        (
+            {
+                f"draft_model.layers.{i}.self_attn.attn": FullAttentionSpec(
+                    block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, is_draft=True
+                )
+                for i in range(5)
+            },
+            0,
+        ),
+        (
+            {
+                f"draft_model.layers.{i}.self_attn.attn": (
+                    SlidingWindowSpec(
+                        block_size=128,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.bfloat16,
+                        sliding_window=2048,
+                        is_draft=True,
+                    )
+                    if i < 2
+                    else FullAttentionSpec(
+                        block_size=256, num_kv_heads=2, head_size=128, dtype=torch.bfloat16, is_draft=True
+                    )
+                )
+                for i in range(4)
+            },
+            2 * 262144,
+        ),
+    ],
+    ids=["sliding_shared", "full_split_shared", "mixed_page_shared_and_private"],
+)
+def test_qwen4_dspark_unified_draft_grouping_and_runtime_views(
+    monkeypatch, draft_specs: dict[str, KVCacheSpec], expected_extra_bytes: int
+) -> None:
+    """Draft groups stay isolated from PLE, overlay fitting QSA slots (including ratio>1), and isolate overflow."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSAIndexerBackend
+    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
+
+    target_specs = {
+        name: replace(spec, num_kv_heads=2) if name.endswith(".attn") and isinstance(spec, FullAttentionSpec) else spec
+        for name, spec in _ungrouped_qwen_specs().items()
+    }
+    runtime = SimpleNamespace(
+        additional_config=None,
+        model_config=SimpleNamespace(
+            max_model_len=135168,
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
+            supports_kv_cache_grouping=False,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            num_gpu_blocks_override=3,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
+        max_in_flight_tokens=4096,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        speculative_config=SimpleNamespace(method="dspark"),
+        kv_transfer_config=None,
+    )
+    builder = AscendKVCacheConfigBuilder()
+    target_groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs(target_specs))
+    all_specs = {**target_specs, **draft_specs}
+    groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs(all_specs))
+
+    draft_group_ids = tuple(i for i, g in enumerate(groups) if any(n in draft_specs for n in g.layer_names))
+    assert len(draft_group_ids) == (2 if expected_extra_bytes else 1)
+    assert builder._get_pool_bytes_per_block(runtime, groups) == (
+        builder._get_pool_bytes_per_block(runtime, target_groups) + expected_extra_bytes
+    )
+
+    plan = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
+    assert plan.dspark_draft_only_group_ids == draft_group_ids
+
+    layers = _qsa_page_test_layers(
+        all_specs,
+        runtime,
+        compressed_cache_cls=lambda **_kw: SimpleNamespace(get_attn_backend=lambda: AscendQSAIndexerBackend),
+    )
+    for name in draft_specs:
+        layers[name] = SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend)
+
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+    attn_groups: list[list[Any]] = [[] for _ in groups]
+    for group in attn_utils_v2._get_cache_attention_groups(plan, layers, {}):
+        attn_groups[group.kv_cache_group_id].append(group)
+    kernel_sizes = prepare_ascend_kernel_block_sizes(plan, attn_groups)
+    caches = attn_utils_v2.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes)
+
+    descriptors = {tensor.layers[0]: tensor for tensor in plan.kv_cache_tensors}
+    main_slot_bytes = next(s.page_size_bytes for n, s in target_specs.items() if n.endswith(".attn"))
+    main_offsets = {descriptors[n].offset for n in target_specs if n.endswith(".attn")}
+    target_storage = caches["model.layers.3.self_attn.attn"][0].untyped_storage().data_ptr()
+    pool = BlockPool(num_gpu_blocks=plan.num_blocks, enable_caching=False, hash_block_size=128)
+    group_block_ids = {gid: pool.get_new_blocks(1)[0].block_id for gid in draft_group_ids}
+    draft_views = []
+
+    for idx, (name, spec) in enumerate(draft_specs.items()):
+        assert isinstance(spec, AttentionSpec)
+        k_cache, v_cache = caches[name]
+        sub_blocks = spec.block_size // 128
+        desc = descriptors[name]
+        assert k_cache.shape == v_cache.shape == (3 * sub_blocks, 128, spec.num_kv_heads, spec.head_size)
+        assert k_cache.untyped_storage().data_ptr() == v_cache.untyped_storage().data_ptr() == target_storage
+        assert k_cache.stride(0) * k_cache.element_size() == desc.block_stride // sub_blocks
+        assert (desc.offset in main_offsets) == (spec.page_size_bytes <= main_slot_bytes)
+        blk = group_block_ids[next(gid for gid in draft_group_ids if name in groups[gid].layer_names)]
+        for sub in range(sub_blocks):
+            k_cache[blk * sub_blocks + sub].fill_(idx * 10 + sub + 1)
+            v_cache[blk * sub_blocks + sub].fill_(idx * 10 + sub + 51)
+        draft_views.append((idx, k_cache, v_cache, blk, sub_blocks))
+    for idx, k_cache, v_cache, blk, sub_blocks in draft_views:
+        for sub in range(sub_blocks):
+            assert torch.all(k_cache[blk * sub_blocks + sub] == idx * 10 + sub + 1)
+            assert torch.all(v_cache[blk * sub_blocks + sub] == idx * 10 + sub + 51)
+    if not vllm_version_is("0.35.0"):
+        assert caches.memory.segments == plan.segments(KVCacheLayout.LBNHC)
+        for name, spec in target_specs.items():
+            assert sum(s.length for s in caches.memory.layer_spans[name]) == spec.page_size_bytes
+        for (name, spec), (idx, k_cache, v_cache, blk, sub_blocks) in zip(
+            draft_specs.items(), draft_views, strict=True
+        ):
+            spans = caches.memory.layer_spans[name]
+            assert sum(s.length for s in spans) == spec.page_size_bytes
+            saved = [caches.memory.span_view(s, plan.num_blocks).clone() for s in spans]
+            k_cache.zero_()
+            v_cache.zero_()
+            for s, src in zip(spans, saved, strict=True):
+                caches.memory.span_view(s, plan.num_blocks).copy_(src)
+            for sub in range(sub_blocks):
+                assert torch.all(k_cache[blk * sub_blocks + sub] == idx * 10 + sub + 1)
+                assert torch.all(v_cache[blk * sub_blocks + sub] == idx * 10 + sub + 51)
+        from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec
+        from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
+
+        for padded_name, eq_spec, eq_backend in (
+            (
+                "padded.0",
+                FullAttentionSpec(
+                    block_size=256,
+                    num_kv_heads=2,
+                    head_size=64,
+                    dtype=torch.bfloat16,
+                    page_size_padded=256 * 2 * 64 * 2 * 2 + 128,
+                ),
+                AscendAttentionBackend,
+            ),
+            (
+                "qsa_int8.0",
+                QSAInt8C8Spec(block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.int8),
+                AscendQSABackend,
+            ),
+        ):
+            eq_cfg = replace(
+                plan,
+                num_blocks=2,
+                kv_cache_tensors=[
+                    replace(
+                        plan.kv_cache_tensors[0],
+                        size=2 * eq_spec.page_size_bytes,
+                        layers=[padded_name],
+                        layer_stride=eq_spec.page_size_bytes * 2,
+                        block_stride=eq_spec.page_size_bytes,
+                        offset=0,
+                    )
+                ],
+                kv_cache_groups=[KVCacheGroupSpec([padded_name], eq_spec)],
+            )
+            eq_groups = attn_utils_v2._get_cache_attention_groups(
+                eq_cfg, {padded_name: SimpleNamespace(get_attn_backend=lambda b=eq_backend: b)}, {}
+            )
+            eq_views = attn_utils_v2.unified_allocate_kv_cache(
+                eq_cfg, torch.device("cpu"), KVCacheLayout.LBNHC, [128], attn_groups=eq_groups, shared_layers={}
+            )
+            assert len(eq_views.memory.layer_spans[padded_name]) == 1
+            assert sum(s.length for s in eq_views.memory.layer_spans[padded_name]) == eq_spec.page_size_bytes
+
+    if expected_extra_bytes:
+        from vllm_ascend.attention.mla_v1 import AscendMLABackend
+        from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+
+        for bad_spec in (
+            MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16),
+            AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, is_draft=True),
+        ):
+            bad_mla = KVCacheGroupSpec(["draft.mla"], bad_spec, is_eagle_group=True)
+            with pytest.raises(ValueError, match="unsupported=.*draft.mla"):
+                get_qwen4_exp_pool_bytes_per_block([*target_groups, bad_mla])
+        mla_draft = AscendMLAAttentionSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=576,
+            dtype=torch.bfloat16,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            mla_cache_layout="component_major",
+            contiguous_cache_components=True,
+            is_draft=True,
+        )
+        mla_all = {**target_specs, "draft.mla": mla_draft}
+        mla_groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs(mla_all))
+        assert builder._get_pool_bytes_per_block(runtime, mla_groups) == (
+            builder._get_pool_bytes_per_block(runtime, target_groups) + mla_draft.page_size_bytes
+        )
+        mla_plan = builder.get_kv_cache_config_from_groups(runtime, mla_groups, num_blocks=3)
+        mla_layers = {**layers, "draft.mla": SimpleNamespace(get_attn_backend=lambda: AscendMLABackend)}
+        monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: mla_layers)
+        mla_attn_groups: list[list[Any]] = [[] for _ in mla_groups]
+        for group in attn_utils_v2._get_cache_attention_groups(mla_plan, mla_layers, {}):
+            mla_attn_groups[group.kv_cache_group_id].append(group)
+        mla_caches = attn_utils_v2.allocate_kv_cache_main(
+            mla_plan,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            prepare_ascend_kernel_block_sizes(mla_plan, mla_attn_groups),
+        )
+        nope, rope = mla_caches["draft.mla"]
+        assert nope.shape == (3, 128, 1, 512) and rope.shape == (3, 128, 1, 64)
+        assert next(t.offset for t in mla_plan.kv_cache_tensors if t.layers == ["draft.mla"]) not in main_offsets
+        packed_spec = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+        packed_stride = 2 * packed_spec.page_size_bytes
+        packed_cfg = replace(
+            plan,
+            num_blocks=2,
+            kv_cache_tensors=[
+                replace(
+                    plan.kv_cache_tensors[0],
+                    size=2 * packed_stride,
+                    layers=["p0"],
+                    layer_stride=0,
+                    block_stride=packed_stride,
+                    offset=0,
+                ),
+                replace(
+                    plan.kv_cache_tensors[0],
+                    size=2 * packed_stride,
+                    layers=["p1"],
+                    layer_stride=0,
+                    block_stride=packed_stride,
+                    offset=packed_spec.page_size_bytes,
+                ),
+            ],
+            kv_cache_groups=[KVCacheGroupSpec(["p0", "p1"], packed_spec)],
+        )
+        packed_groups = attn_utils_v2._get_cache_attention_groups(
+            packed_cfg, {n: SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend) for n in ("p0", "p1")}, {}
+        )
+        with pytest.raises(ValueError, match="Splitting manager pages requires adjacent physical kernel slots"):
+            attn_utils_v2.create_kv_cache_runtime_views(
+                packed_cfg, torch.zeros(2 * packed_stride, dtype=torch.int8), packed_groups, [128], {}
             )

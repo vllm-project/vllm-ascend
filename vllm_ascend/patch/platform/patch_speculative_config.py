@@ -252,10 +252,19 @@ def _install_qwen4_exp_speculative_patch() -> None:
 
     def _ascend_qwen4_exp_verify_and_update_config(vllm_config, _upstream=current) -> None:
         spec_config = getattr(vllm_config, "speculative_config", None)
+        method = getattr(spec_config, "method", None)
         draft_model_config = getattr(spec_config, "draft_model_config", None)
         draft_architectures = getattr(draft_model_config, "architectures", None) or ()
-        is_dflash2 = getattr(spec_config, "method", None) == "dflash" and "DFlash2DraftModel" in draft_architectures
-        if not is_dflash2:
+        draft_hf_config = getattr(draft_model_config, "hf_config", None)
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+
+        is_dflash2 = method == "dflash" and "DFlash2DraftModel" in draft_architectures
+        is_dspark = (
+            method == "dspark"
+            and "Qwen3DSparkModel" in draft_architectures
+            and getattr(draft_hf_config, "aux_hidden_state", None) == "hc_mix"
+        )
+        if not (is_dflash2 or is_dspark):
             _upstream(vllm_config)
             return
 
@@ -266,6 +275,8 @@ def _install_qwen4_exp_speculative_patch() -> None:
             # its full message so newer or unrelated validation failures still fail.
             if str(exc) != _QWEN4_EXP_SPECULATIVE_METHOD_ERROR:
                 raise
+        if is_dspark and getattr(parallel_config, "pipeline_parallel_size", 1) != 1:
+            raise NotImplementedError("Qwen4Exp DSpark speculative decoding requires pipeline_parallel_size == 1")
 
     setattr(_ascend_qwen4_exp_verify_and_update_config, _QWEN4_EXP_PATCH_MARK, True)
     Qwen4ExpForConditionalGenerationConfig.verify_and_update_config = staticmethod(
