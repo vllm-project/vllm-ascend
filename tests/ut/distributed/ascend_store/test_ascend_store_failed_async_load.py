@@ -262,6 +262,7 @@ class Engine:
         self.step_no = 0
         self.timeline: list[dict] = []
         self.last_connector_output: KVConnectorOutput | None = None
+        self._closed = False
 
     # -- requests ---------------------------------------------------------
 
@@ -386,16 +387,22 @@ class Engine:
         self.timeline.clear()
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         server = self.worker.lookup_server
         server.running = False
         client = self.scheduler.connector.connector_scheduler.client
-        if client is not None:
-            client.lookup(0, [], list(range(len(self.plan.kv_cache_groups))))
-            server.thread.join(timeout=5)
-            client.close()
-            client.ctx.term()
-        server.close()
-        server.ctx.term()
+        try:
+            if client is not None:
+                client.lookup(0, [], list(range(len(self.plan.kv_cache_groups))))
+                server.thread.join(timeout=5)
+                client.close()
+                client.ctx.term()
+            server.close()
+            server.ctx.term()
+        finally:
+            self.pool.shutdown()
 
 
 @pytest.fixture
@@ -420,9 +427,17 @@ def engine_factory(monkeypatch):
         # The engine's lookup server creates its ZMQ ipc socket under
         # VLLM_RPC_BASE_PATH, so the temporary directory must outlive every
         # test that calls this factory, not just the setup of the fixture.
-        yield make
-    for engine in engines:
-        engine.close()
+        try:
+            yield make
+        finally:
+            close_errors = []
+            for engine in reversed(engines):
+                try:
+                    engine.close()
+                except Exception as exc:
+                    close_errors.append(exc)
+            if close_errors:
+                raise close_errors[0]
 
 
 def finish(engine: Engine, request: Request, max_steps: int = 64) -> None:
@@ -719,3 +734,31 @@ class TestFailedAsyncLoadIsNotOfferedAgain:
         assert len(engine.store.get_calls) == gets
         assert engine.free_blocks() == free0
         engine.print_timeline("load offered to a dead thread")
+
+
+def test_close_stops_engine_owned_transfer_threads(engine_factory):
+    engines = [
+        engine_factory(),
+        engine_factory(layout="two_attention"),
+        engine_factory(layout="attention_mamba"),
+    ]
+    owned_threads = []
+    for engine in engines:
+        send_thread = engine.pool.kv_send_thread
+        recv_thread = engine.pool.kv_recv_thread
+        assert send_thread is not None
+        assert recv_thread is not None
+        for thread in (send_thread, recv_thread):
+            assert thread.is_alive()
+            owned_threads.append(thread)
+
+    for engine in engines:
+        engine.close()
+    for thread in owned_threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+    # Repeating close is safe and does not raise or restart transfer threads.
+    for engine in engines:
+        engine.close()
+    assert all(not thread.is_alive() for thread in owned_threads)
