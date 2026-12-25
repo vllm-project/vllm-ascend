@@ -1,0 +1,7 @@
+pr: 28520
+entries:
+  - category: performance
+    text: >-
+      Mistral 5 now defers GDP value padding until the final prefill kernel on Ascend 950.
+      In single-request TP4 eager tests with 2K to 32K input tokens on Ascend 950DT,
+      median time to first token fell by 2.2–2.8% for Nano and 1.3–1.5% for Flash with packed MXFP4 experts.
