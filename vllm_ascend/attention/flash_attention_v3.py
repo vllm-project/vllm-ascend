@@ -230,6 +230,10 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
         # Retain these tensors across builds and copy new tiling into them to
         # preserve the device addresses recorded by graph capture.
         self.scheduler_buffers: dict[tuple, dict[tuple, torch.Tensor]] = {}
+        self._scheduler_stamps: dict[tuple, tuple] = {}
+
+    _tiling_cache: ClassVar[dict[tuple, torch.Tensor]] = {}
+    _tiling_cache_max_size: ClassVar[int] = 64
 
     @classmethod
     def get_cudagraph_support(cls, vllm_config: VllmConfig, kv_cache_spec: AttentionSpec) -> AttentionCGSupport:
@@ -281,33 +285,65 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             # to scheduler_metadata[spec] also updates scheduler_buffers[graph_key].
             scheduler_metadata = self.scheduler_buffers.setdefault(graph_key, {})
         else:
+            graph_key = None
             scheduler_metadata = {}
+        max_seqlen_k = block_tables.shape[1] * self.block_size
+        use_tiling_cache = not torch.npu.is_current_stream_capturing()
         for spec in self.scheduler_specs:
             # Match the layer configuration used by forward. Causality is a
             # runtime property and is also part of the graph storage key.
             num_heads, num_kv_heads, head_size, dtype, scale, softcap, sliding_window = spec
-            # AICPU tiling runs once per layout, before entering the model graph.
-            # The operator's auxiliary-stream events cannot themselves be
-            # captured on all CANN releases. This still consumes device lengths
-            # asynchronously and requires no host-side per-layer graph updates.
-            tiling = get_scheduler_metadata(
-                # Inactive slots must not participate in FlashDecode's
-                # min-Q/task count, even when runner buffers include padding.
-                batch_size=active_reqs,
-                max_seqlen_q=max_query_len,
-                max_seqlen_k=block_tables.shape[1] * self.block_size,
-                num_heads_q=num_heads,
-                num_heads_kv=num_kv_heads,
-                headdim=head_size,
-                cache_seqlens=seq_lens,
-                qkv_dtype=dtype,
-                cu_seqlens_q=query_start_loc,
-                page_size=self.block_size,
-                causal=common.causal,
-                window_size=_get_window_size(sliding_window, common.causal),
-                has_softcap=softcap != 0.0,
-                num_splits=0,
-            )
+            cache_key = None
+            if use_tiling_cache:
+                cache_key = (
+                    self.device.index,
+                    num_heads,
+                    num_kv_heads,
+                    head_size,
+                    dtype,
+                    softcap != 0.0,
+                    sliding_window,
+                    common.causal,
+                    active_reqs,
+                    max_query_len,
+                    max_seqlen_k,
+                    self.block_size,
+                    query_start_loc.data_ptr(),
+                    query_start_loc._version,
+                    seq_lens.data_ptr(),
+                    seq_lens._version,
+                )
+                if is_graph_capture_size and spec in scheduler_metadata:
+                    if self._scheduler_stamps.get((graph_key, spec)) == cache_key:
+                        continue
+            tiling = self._tiling_cache.get(cache_key) if cache_key is not None else None
+            if tiling is None:
+                # AICPU tiling runs once per layout, before entering the model graph.
+                # The operator's auxiliary-stream events cannot themselves be
+                # captured on all CANN releases. This still consumes device lengths
+                # asynchronously and requires no host-side per-layer graph updates.
+                tiling = get_scheduler_metadata(
+                    # Inactive slots must not participate in FlashDecode's
+                    # min-Q/task count, even when runner buffers include padding.
+                    batch_size=active_reqs,
+                    max_seqlen_q=max_query_len,
+                    max_seqlen_k=max_seqlen_k,
+                    num_heads_q=num_heads,
+                    num_heads_kv=num_kv_heads,
+                    headdim=head_size,
+                    cache_seqlens=seq_lens,
+                    qkv_dtype=dtype,
+                    cu_seqlens_q=query_start_loc,
+                    page_size=self.block_size,
+                    causal=common.causal,
+                    window_size=_get_window_size(sliding_window, common.causal),
+                    has_softcap=softcap != 0.0,
+                    num_splits=0,
+                )
+                if cache_key is not None:
+                    if len(self._tiling_cache) >= self._tiling_cache_max_size:
+                        self._tiling_cache.clear()
+                    self._tiling_cache[cache_key] = tiling
             if spec in scheduler_metadata:
                 buffer = scheduler_metadata[spec]
                 if tiling.numel() * tiling.element_size() > buffer.untyped_storage().nbytes():
@@ -321,6 +357,8 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
             else:
                 scheduler_metadata[spec] = tiling
+            if is_graph_capture_size and cache_key is not None:
+                self._scheduler_stamps[(graph_key, spec)] = cache_key
         pcp_partitioned = common.pcp_partitioned
         num_decode_tokens = 0
         if pcp_partitioned:
