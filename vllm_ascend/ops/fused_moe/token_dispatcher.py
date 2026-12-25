@@ -28,6 +28,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, get_standard_mc2_capacity
@@ -396,6 +397,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         topk_weights = token_dispatch_input.topk_weights
         topk_ids = token_dispatch_input.topk_ids
         expert_map = token_dispatch_input.routing.expert_map
+        post_gemm2_hook = token_dispatch_input.post_gemm2_hook
         act_quant_type = (
             token_dispatch_input.quant.mxfp.act_quant_type
             if token_dispatch_input.quant.mxfp is not None and not unquantized_mxfp4_dispatch
@@ -405,6 +407,8 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         restore_shape = hidden_states.shape
         num_tokens = hidden_states.shape[:-1].numel()
         apply_router_weight_on_input = token_dispatch_input.routing.apply_router_weight_on_input
+        if post_gemm2_hook is not None:
+            assert not apply_router_weight_on_input
         if apply_router_weight_on_input:
             assert topk_weights.dim() == 2, "`topk_weights` should be in shape (num_tokens, topk)"
             _, topk = topk_weights.shape
@@ -439,8 +443,10 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
 
         if expert_map is not None:
             global_num_experts = len(expert_map) + global_redundant_expert_num
-            mask = expert_map[topk_ids] != -1
-            topk_weights = topk_weights * mask
+            # The hook handles remote experts using the original routing weights.
+            if post_gemm2_hook is None:
+                mask = expert_map[topk_ids] != -1
+                topk_weights = topk_weights * mask
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:
@@ -471,15 +477,30 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
                 topk_weights=topk_weights,
                 expanded_row_idx=expanded_row_idx,
                 restore_shape=restore_shape,
+                topk_ids=topk_ids if post_gemm2_hook is not None else None,
+                post_gemm2_hook=post_gemm2_hook,
             ),
         )
 
     def token_combine(self, hidden_states, combine_metadata, bias=None):
-        final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
-            permuted_tokens=hidden_states,
-            sorted_indices=combine_metadata.expanded_row_idx,
-            probs=combine_metadata.topk_weights.to(hidden_states.dtype),
-        )
+        if combine_metadata.post_gemm2_hook is not None:
+            topk_weights = combine_metadata.topk_weights
+            final_hidden_states = hidden_states.new_empty((topk_weights.size(0), hidden_states.size(-1)))
+            combine_metadata.post_gemm2_hook(
+                UnfinalizedMoEOutput(
+                    gemm2_permuted=hidden_states,
+                    expert_weights=topk_weights,
+                    expanded_idx_to_permuted_idx=combine_metadata.expanded_row_idx.view_as(topk_weights),
+                    topk_ids=combine_metadata.topk_ids,
+                ),
+                final_hidden_states,
+            )
+        else:
+            final_hidden_states = DeviceOperator.npu_moe_token_unpermute(
+                permuted_tokens=hidden_states,
+                sorted_indices=combine_metadata.expanded_row_idx,
+                probs=combine_metadata.topk_weights.to(hidden_states.dtype),
+            )
         if len(combine_metadata.restore_shape) == 3:
             final_hidden_states = final_hidden_states.view(combine_metadata.restore_shape)
 

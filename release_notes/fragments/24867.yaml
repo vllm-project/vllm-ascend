@@ -1,0 +1,4 @@
+pr: 24867
+entries:
+  - category: feature
+    text: Added support for Amazon Ergo ModelOpt MXFP8 checkpoints on Ascend 950DT. Multi-rank serving requires `--enable-expert-parallel`. Expert parallel load balancing (`--enable-eplb`) is currently unsupported.

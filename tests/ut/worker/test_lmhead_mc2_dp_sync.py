@@ -25,7 +25,7 @@ def mc2_context(monkeypatch):
     monkeypatch.setattr(afc, "get_mc2_mask", lambda: reserved)
     monkeypatch.setattr(afc, "get_mrv2_in_profile_run", lambda: False)
     monkeypatch.setattr(afc, "select_moe_comm_method", lambda *_, **__: afc.MoECommType.MC2)
-    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _: False)
+    monkeypatch.setattr(afc, "use_cann_megamoe", lambda _, **_kwargs: False)
     monkeypatch.setattr(afc, "_is_decode_only_node", lambda _: True)
     monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: SimpleNamespace(world_size=2))
     monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: 2)

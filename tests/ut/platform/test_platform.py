@@ -2007,6 +2007,7 @@ class TestNPUPlatform(TestBase):
         from vllm_ascend.device.hardware_profile import MoECommPolicy
 
         target_config = TestNPUPlatform.mock_vllm_config()
+        target_config.model_config.hf_config = None
         target_config.parallel_config.prefill_context_parallel_size = 1
         target_config.parallel_config.tensor_parallel_size = 2
         target_config.parallel_config.enable_expert_parallel = True

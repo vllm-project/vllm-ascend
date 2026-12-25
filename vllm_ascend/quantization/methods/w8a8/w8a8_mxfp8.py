@@ -435,11 +435,14 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
     fused_activations = frozenset({"silu", "swiglustep"})
     supports_eplb = True
 
-    def __init__(self):
+    def __init__(self, *, w13_num_shards: int = 2):
         require_mx_weight_format(WeightFormat.MXFP8)
         vllm_config = get_current_vllm_config()
         quant_description = getattr(vllm_config.quant_config, "quant_description", None) or {}
         self.group_size = quant_description.get("group_size", 32)
+        self.w13_num_shards = w13_num_shards
+        if w13_num_shards == 1:
+            self.supported_non_gated_activations = frozenset({MoEActivation.RELU2_NO_MUL.value})
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg
@@ -454,13 +457,12 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             and activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
         )
 
-    @staticmethod
     def get_weight(
-        num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
+        self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
     ) -> dict[str, Any]:
         param_dict = {}
         param_dict["w13_weight"] = torch.empty(
-            num_experts, 2 * intermediate_size_per_partition, hidden_sizes, dtype=torch.float8_e4m3fn
+            num_experts, self.w13_num_shards * intermediate_size_per_partition, hidden_sizes, dtype=torch.float8_e4m3fn
         )
         param_dict["w2_weight"] = torch.empty(
             num_experts, hidden_sizes, intermediate_size_per_partition, dtype=torch.float8_e4m3fn
@@ -472,7 +474,10 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
     ) -> dict[str, Any]:
         param_dict = {}
         param_dict["w13_weight_scale"] = torch.empty(
-            num_experts, 2 * intermediate_size_per_partition, hidden_sizes // self.group_size, dtype=torch.uint8
+            num_experts,
+            self.w13_num_shards * intermediate_size_per_partition,
+            hidden_sizes // self.group_size,
+            dtype=torch.uint8,
         )
 
         param_dict["w2_weight_scale"] = torch.empty(
