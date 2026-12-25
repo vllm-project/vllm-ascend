@@ -108,7 +108,8 @@ class DeepGemmExperts:
             raise ValueError("DeepGEMM symmetric scratch does not support overlapping microbatches")
         if config.lora_config is not None:
             raise ValueError("DeepGEMM fused experts do not support MoE LoRA")
-        rl_config = get_ascend_config().rl_config
+        ascend_config = get_ascend_config()
+        rl_config = ascend_config.rl_config
         # Extra cleanup tears down HCCL, and MegaMoE wake-up does not rebuild the symmetric buffer.
         if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
             raise ValueError("DeepGEMM MegaMoE does not support RL sleep_mode_extra_cleanup. Disable extra cleanup.")
@@ -134,10 +135,6 @@ class DeepGemmExperts:
         self.topk = moe.experts_per_token
         self.activation_clamp = moe.swiglu_limit
         self.max_tokens = config.scheduler_config.max_num_batched_tokens
-        transfer = config.kv_transfer_config
-        # Select one mode for the EP group from its configured role and capacity.
-        decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
-        self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
         self.mma_type = packed_weights.mma_type
         if self.mma_type not in ("fp8xfp4", "fp8xfp8"):
             raise ValueError(f"Unsupported DeepGEMM MegaMoE mma_type: {self.mma_type}")
@@ -145,7 +142,26 @@ class DeepGemmExperts:
         if self.use_activation_4bit and self.mma_type != "fp8xfp4":
             raise ValueError(f"{DEEPGEMM_MEGA_MOE_OPT_BACKEND} only supports W4A8 MXFP4 routed weights")
         deep_gemm = load_deepgemm()
+        moonep = ascend_config.enable_moonep
         moe_runtime = deep_gemm
+        if moonep:
+            if not 2 <= group.world_size <= 16:
+                raise ValueError("MoonEP requires 2 to 16 EP ranks")
+            if not callable(getattr(deep_gemm._C, "get_mega_moe_balance_metrics", None)):
+                raise RuntimeError(
+                    f"MoonEP requires a patched DeepGEMM-Ascend wheel. Loaded {deep_gemm.__file__}. "
+                    "Check whether vllm_ascend_kernels.deep_gemm shadows the standalone wheel."
+                )
+        # Use the same specialization for dry-run and forward on every EP rank.
+        low_latency = ascend_config.mega_moe_low_latency
+        if low_latency and self.max_tokens > _LOW_LATENCY_TOKEN_LIMIT:
+            raise ValueError("mega_moe_low_latency=true requires max_num_batched_tokens <= 4096")
+        if low_latency is None:
+            transfer = config.kv_transfer_config
+            decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
+            if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT:
+                low_latency = True
+        self._mode_kwargs = {} if low_latency is None else {"low_latency": low_latency}
         if self.use_activation_4bit:
             try:
                 import deep_gemm_pod  # type: ignore[import-not-found]
@@ -174,6 +190,9 @@ class DeepGemmExperts:
             self.mma_type,
         )
         cache_name = "_pod_a4w4_buffers" if self.use_activation_4bit else "_deepgemm_mega_moe_buffers"
+        if moonep:
+            # The base allocation and all draft views must share the same workspace layout.
+            cache_name = "_deepgemm_moonep_buffers"
         buffers = getattr(group, cache_name, None)
         if buffers is None:
             buffers = {}
@@ -189,6 +208,8 @@ class DeepGemmExperts:
                 options["input_dtype"] = torch.int8
             if self.mma_type != "fp8xfp4":
                 options["mma_type"] = self.mma_type
+            if moonep:
+                options["load_balance"] = True
             try:
                 buffer = moe_runtime.SymmBuffer(
                     group.device_group,
@@ -225,6 +246,14 @@ class DeepGemmExperts:
                 buffers[key].buffer.nbytes,
                 base is not None,
             )
+            if moonep or ascend_config.mega_moe_low_latency is not None:
+                logger.info_once(
+                    "DeepGEMM MegaMoE: load_balance=%s low_latency=%s EP=%d runtime=%s",
+                    moonep,
+                    "auto" if low_latency is None else low_latency,
+                    group.world_size,
+                    deep_gemm.__file__,
+                )
             if self.use_activation_4bit:
                 logger.info("POD A4W4 URMA V0 buffer ready: experts=%d topk=%d", self.num_experts, self.topk)
         self.buffer = buffers[key]
