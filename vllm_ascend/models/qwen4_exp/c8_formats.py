@@ -29,7 +29,7 @@ import torch
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import GBSAQuantMode
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP4_VALUES_PER_BYTE
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MXFP4_VALUES_PER_BYTE, resolve_qsa_kv_layout
 
 from .qsa_quantization import modelslim_layer_recipe
 
@@ -124,16 +124,20 @@ class QSAInt8C8Spec(FullAttentionSpec):
         object.__setattr__(self, "state_content_bytes", self.num_kv_heads * self.storage_head_size)
 
     def validate_head_major_scale_page(self, cache: torch.Tensor) -> None:
-        valid_shapes = ((self.num_kv_heads, GBSA_PAGE_SIZE, 1), (self.num_kv_heads, GBSA_PAGE_SIZE))
-        if cache.dtype != torch.float32 or cache.shape[1:] not in valid_shapes:
-            raise ValueError(
-                f"QSA INT8 K scales require FP32 pages shaped [kv_heads, {GBSA_PAGE_SIZE}, 1] "
-                f"(or [kv_heads, {GBSA_PAGE_SIZE}])."
-            )
+        _qsa_k_scale_view(cache, cache.shape[0], self.num_kv_heads)
 
     @property
     def storage_head_size(self) -> int:
         return self.head_size + INT8_C8_SCALE_BYTES
+
+
+def _qsa_k_scale_view(cache: torch.Tensor, pages: int, heads: int) -> torch.Tensor:
+    """Expose FP32 INT8 key scales in HND order with a singleton channel."""
+    if cache.ndim == 3:
+        cache = cache.unsqueeze(-1)
+    if cache.dtype != torch.float32 or cache.shape != (pages, heads, GBSA_PAGE_SIZE, 1):
+        raise ValueError(f"QSA INT8 K scales require FP32 [{pages}, {heads}, {GBSA_PAGE_SIZE}, 1] or 3D HND")
+    return cache
 
 
 def layer_kv_format(layer: Any, fallback_dtype: str = "auto") -> QSAKVCacheFormat:
@@ -325,6 +329,45 @@ class QSAStaticInt8VParameters(torch.nn.Module):
             raise ValueError("Missing or invalid calibrated QSA INT8 V quantization parameters")
 
 
+def qsa_row_scales(attn: torch.nn.Module) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Validate the QSA row reader contract for both eager and Triton paths."""
+    fmt = layer_kv_format(attn)
+    if fmt not in (QSAKVCacheFormat.BF16, QSAKVCacheFormat.INT8_C8):
+        raise NotImplementedError(f"QSA row reads only support BF16 and INT8 C8 QSA caches, got {fmt.value}.")
+    key, value = attn.kv_cache[:2]
+    heads, _ = resolve_qsa_kv_layout(key)
+    if key.shape != value.shape:
+        raise ValueError("QSA row gathering requires matching K/V shapes.")
+    if fmt is QSAKVCacheFormat.INT8_C8:
+        scale = getattr(getattr(attn, "fa_v", None), "scale", None)
+        if not isinstance(scale, torch.Tensor) or scale.shape != (heads, key.shape[-1]):
+            raise ValueError("QSA row gathering requires processed layer.fa_v.scale per KV channel.")
+        if len(attn.kv_cache) < 3 or key.dtype != torch.int8 or value.dtype != torch.int8:
+            raise ValueError("QSA row gathering requires INT8 K/V with dynamic K scales.")
+        # C8 stores K scales in HND order independently of the KV layout.
+        scales = _qsa_k_scale_view(attn.kv_cache[2], key.shape[0], heads)
+        return scales, scale
+    if key.dtype != torch.bfloat16 or value.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 QSA K/V.")
+    return None, None
+
+
+def read_qsa_rows(
+    attn: torch.nn.Module, page: torch.Tensor, token: torch.Tensor, mask: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather selected BF16 or INT8 C8 rows as BF16 without restoring entire pages."""
+    scales, scale = qsa_row_scales(attn)
+    key, value = attn.kv_cache[:2]
+    _, layout = resolve_qsa_kv_layout(key)
+    if layout == "PA_BNBD":
+        key, value = key.transpose(1, 2), value.transpose(1, 2)
+    k, v = key[page, token], value[page, token]
+    if scales is not None and scale is not None:
+        k = (k * scales.transpose(1, 2)[page, token]).bfloat16()
+        v = (v * scale.float()).bfloat16()
+    return k.masked_fill_(mask, 0), v.masked_fill_(mask, 0)
+
+
 def quantize_qsa_values(rows: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Static V reference with ModelSlim's signed INT8 saturation limits."""
     if rows.ndim != 3 or rows.shape[1:] != scale.shape or scale.dtype != torch.float32:
@@ -384,8 +427,10 @@ __all__ = [
     "is_qsa_kv_cache_layer_skipped",
     "layer_kv_format",
     "qsa_int8_c8_indexer_cache_views",
+    "qsa_row_scales",
     "quantize_qsa_rows",
     "quantize_qsa_values",
+    "read_qsa_rows",
     "resolve_qsa_indexer_format",
     "resolve_qsa_kv_cache_format",
     "uses_qsa_int8_c8_quantization",

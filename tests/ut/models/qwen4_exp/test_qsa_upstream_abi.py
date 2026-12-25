@@ -1261,3 +1261,23 @@ def test_indexer_preprojected_rows_match_live_selection_capacity(live, padded, p
     torch.testing.assert_close(stored_positions, positions if pcp_active else positions[:, :live])
     assert selected_query.data_ptr() == query.data_ptr()
     assert stored_key.data_ptr() == key.data_ptr()
+
+
+@pytest.mark.parametrize("source", ["hc_mix", "hc_mean", None])
+def test_qwen4_legacy_capture_preserves_native_hc_mix(monkeypatch, source):
+    backbone = model.AscendQwen4ExpModel
+    instance = backbone.__new__(backbone)
+    torch.nn.Module.__init__(instance)
+    instance.aux_hidden_state_layers = (20, 24, 28, 32, 34, 36, 38)
+    instance._aux_hidden_state_source = source
+    native = Mock(return_value=object())
+    legacy = Mock(return_value=object())
+    monkeypatch.setattr(model, "vllm_version_is", lambda version: version == "0.35.0")
+    monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    monkeypatch.setattr(backbone.__bases__[0], "forward", native)
+    monkeypatch.setattr(backbone, "_forward_with_dflash2_aux", legacy)
+    output = instance.forward(None, torch.arange(3))
+    selected, unused = (native, legacy) if source == "hc_mix" else (legacy, native)
+    assert output is selected.return_value
+    selected.assert_called_once()
+    unused.assert_not_called()

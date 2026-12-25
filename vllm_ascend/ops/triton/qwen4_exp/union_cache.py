@@ -367,6 +367,121 @@ def _scatter_current(
                     tl.store(out_v + d_base + cols, tl.load(v + rv_base + cols * vc, mask=cmask, other=0), mask=cmask)
 
 
+@triton.jit
+def _restore_c8_tile(k, v, ks, vs, out_k, out_v, live=None, write=None):
+    # Keep the product in FP32 until the final BF16 store, as in Union prefill.
+    key = tl.load(k).to(tl.float32) * ks
+    if live is not None:
+        key = tl.where(live, key, 0.0)
+    tl.store(out_k, key.to(tl.bfloat16), mask=write)
+    value = tl.load(v).to(tl.float32) * tl.load(vs)[None, :]
+    if live is not None:
+        value = tl.where(live, value, 0.0)
+    tl.store(out_v, value.to(tl.bfloat16), mask=write)
+
+
+@triton.jit(do_not_specialize=("n", "pages", "page_stride", "scale_stride"))
+def _gather_qsa_rows(
+    slots,
+    valid,
+    k,
+    v,
+    ks,
+    vs,
+    out_k,
+    out_v,
+    n,
+    pages,
+    page_stride,
+    scale_stride,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    PAGE: tl.constexpr,
+    HND: tl.constexpr,
+    C8: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    cols = tl.arange(0, DIM)
+    for tile in range(tl.program_id(0), tl.cdiv(n, ROWS) * HEADS, tl.num_programs(0)):
+        head = tile % HEADS
+        row = (tile // HEADS) * ROWS + tl.arange(0, ROWS)
+        slot = tl.load(slots + row, row < n, other=0).to(tl.int64)
+        live = tl.load(valid + row, row < n, other=0).to(tl.int1) & (slot >= 0) & (slot < pages.to(tl.int64) * PAGE)
+        slot = tl.where(live, slot, 0)
+        page, token = slot // PAGE, slot % PAGE
+        inner = head * PAGE + token if HND else token * HEADS + head
+        src = (page * page_stride + inner * DIM)[:, None] + cols[None, :]
+        dst = ((row.to(tl.int64) * HEADS + head) * DIM)[:, None] + cols[None, :]
+        if C8:
+            scale = tl.load(ks + page * scale_stride + head * PAGE + token)[:, None]
+            _restore_c8_tile(
+                k + src,
+                v + src,
+                scale,
+                vs + head * DIM + cols,
+                out_k + dst,
+                out_v + dst,
+                live[:, None],
+                (row < n)[:, None],
+            )
+        else:
+            tl.store(out_k + dst, tl.load(k + src, live[:, None], other=0), (row < n)[:, None])
+            tl.store(out_v + dst, tl.load(v + src, live[:, None], other=0), (row < n)[:, None])
+
+
+def gather_qsa_rows(attn, slots, valid):
+    """Read sparse QSA slots directly into dense BF16 rows, or decline unsupported strides."""
+    from vllm_ascend.models.qwen4_exp.c8_formats import qsa_row_scales
+
+    k_scale, v_scale = qsa_row_scales(attn)
+    k, v = attn.kv_cache[:2]
+    heads, layout = resolve_qsa_kv_layout(k)
+    pages, dim = k.shape[0], k.shape[-1]
+    if (
+        not pages
+        or dim != 256
+        or k.stride() != v.stride()
+        or not k[0].is_contiguous()
+        or not slots.is_contiguous()
+        or not valid.is_contiguous()
+        or slots.shape != valid.shape
+        or valid.dtype != torch.bool
+        or slots.dtype not in (torch.int32, torch.int64)
+    ):
+        return None
+    if k_scale is not None and (
+        not k_scale[0].is_contiguous() or not v_scale.is_contiguous() or v_scale.dtype != torch.float32
+    ):
+        return None
+    if any(t.device != k.device for t in (v, slots, valid, k_scale, v_scale) if t is not None):
+        raise ValueError("QSA gather tensors must be on the same device.")
+    out_k = k.new_empty((*slots.shape, heads, dim), dtype=torch.bfloat16)
+    out_v = torch.empty_like(out_k)
+    rows = 8
+    if slots.numel():
+        _gather_qsa_rows[_union_grid(triton.cdiv(slots.numel(), rows) * heads)](
+            slots,
+            valid,
+            k,
+            v,
+            k_scale,
+            v_scale,
+            out_k,
+            out_v,
+            slots.numel(),
+            pages,
+            k.stride(0),
+            k_scale.stride(0) if k_scale is not None else 0,
+            HEADS=heads,
+            DIM=dim,
+            PAGE=GBSA_PAGE_SIZE,
+            HND=layout == "PA_BNBD",
+            C8=k_scale is not None,
+            ROWS=rows,
+        )
+    return out_k, out_v
+
+
 @triton.jit(
     do_not_specialize=(
         "k_page_stride",
@@ -428,11 +543,14 @@ def _restore_int8_pages(
                     cols = ct * COL_BLOCK + col_arange
                     offs_2d = row_offs[:, None] * row_stride + cols[None, :]
                     if EVEN_DIM:
-                        kc = tl.load(k + k_tile_base + offs_2d).to(tl.float32)
-                        tl.store(out_k + dest_base + offs_2d, (kc * k_scale).to(tl.bfloat16))
-                        vs_row = tl.load(vs + head * DIM + cols)[None, :]
-                        vc = tl.load(v + v_tile_base + offs_2d).to(tl.float32)
-                        tl.store(out_v + dest_base + offs_2d, (vc * vs_row).to(tl.bfloat16))
+                        _restore_c8_tile(
+                            k + k_tile_base + offs_2d,
+                            v + v_tile_base + offs_2d,
+                            k_scale,
+                            vs + head * DIM + cols,
+                            out_k + dest_base + offs_2d,
+                            out_v + dest_base + offs_2d,
+                        )
                     else:
                         cmask = cols < DIM
                         mask_2d = cmask[None, :]
