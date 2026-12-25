@@ -494,6 +494,26 @@ def test_close_wakes_idle_worker_without_fake_device_event(entry):
     event_wait.assert_not_called()
 
 
+def test_close_releases_stair_planner():
+    state = _shutdown_state()
+    policy = state.policy = StairEplbPolicy(StairConfig())
+    with patch("vllm_ascend.distributed.eplb.policy.stair.subprocess.Popen") as spawn:
+        policy._start_planner_process()
+    connection = policy._planner_connection
+    assert connection is not None
+    try:
+        state.stop_async_loop()
+        assert not connection.closed
+        state.close()
+        state.close()
+        assert connection.closed
+        assert policy._planner_process is None
+        assert policy._planner_connection is None
+        spawn.return_value.wait.assert_called_once()
+    finally:
+        connection.close()
+
+
 def test_close_failure_keeps_communicator_owner():
     state = _shutdown_state()
     communicator = MagicMock(spec=AscendHixlEplbCommunicator)

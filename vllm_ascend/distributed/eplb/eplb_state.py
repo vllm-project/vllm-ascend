@@ -40,6 +40,7 @@ from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommuni
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 from vllm_ascend.distributed.eplb.tensor_ops import (
     build_expert_replica_routing_table,
     count_allgather_tokens,
@@ -572,6 +573,9 @@ class AscendEplbState(_eplb_state.EplbState):
         try:
             self._suspended = True
             self.stop_async_loop()
+            policy = getattr(self, "policy", None)
+            if isinstance(policy, StairEplbPolicy):
+                policy.close()
             exporter = getattr(self, "_exporter", None)
             if exporter is not None:
                 exporter.close()
