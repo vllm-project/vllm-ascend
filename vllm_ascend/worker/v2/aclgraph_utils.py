@@ -153,6 +153,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                     ),
                 ):
                     prepare_engram()
+            if metadata is not None:
+                metadata.before_replay()
             if self.graphs[desc].tasks:
                 result = self._updatable_graph_replay(desc, attn_metadata)
             else:

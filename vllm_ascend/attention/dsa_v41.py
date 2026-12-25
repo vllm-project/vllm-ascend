@@ -71,8 +71,12 @@ from vllm_ascend.utils import (
     use_deepselect_indexer,
 )
 from vllm_ascend.worker.device_metadata import (
+    CAPTURED_AUX_POLICY,
+    EXTERNAL_AUX_POLICY,
+    INLINE_POLICY,
     DeviceMetadataStage,
     DeviceMetadataTask,
+    MetadataPolicy,
     get_device_metadata_submission,
     wait_for_device_metadata,
 )
@@ -216,6 +220,8 @@ class AscendDSAV41Metadata(AttentionMetadata):
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
     qli_metadata: torch.Tensor | None = None
+    wait_for_smla: bool = field(default=True, kw_only=True)
+    wait_for_qli: bool = field(default=True, kw_only=True)
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
     c2_complete_mask: torch.Tensor | None = None
@@ -899,10 +905,8 @@ class AscendDSAV41Impl:
 
         operator_metadata = metadata.attention if has_compressed else metadata.swa
         op_metadata = operator_metadata.smla_metadata
-        wait_for_device_metadata(
-            DeviceMetadataStage.ATTENTION,
-            id(op_metadata),
-        )
+        if getattr(operator_metadata, "wait_for_smla", True):
+            wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(op_metadata))
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
         if metadata.swa.replay_block_table is not None:
             # Rebase only SWA: A3 CSA cannot mask its missing prefix with
@@ -1018,6 +1022,13 @@ class DecodeReplayPrefixViews:
 
 class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]):
     supports_idle_dp_metadata = True
+
+    # Keep these policies stable for the lifetime of the captured buffers.
+    # C2 compressor state uses live request counts. SMLA and QLI use padded graph inputs.
+    c2_policy = INLINE_POLICY
+    c2_eager_policy = EXTERNAL_AUX_POLICY
+    smla_policy = CAPTURED_AUX_POLICY
+    qli_policy = CAPTURED_AUX_POLICY
 
     _packed_slot_pointer_record: (
         tuple[tuple[tuple[int, ...], ...], torch.Tensor, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] | None
@@ -1177,9 +1188,8 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
     def prepare_source_rope(self) -> None:
         """Validate and cache V4.1 source RoPE tables without async tasks.
 
-        MRV2 keeps metadata tasks synchronous (``_publish_task`` runs them
-        inline), so this must NOT flip ``_device_metadata_enabled`` — only
-        ``enable_device_metadata`` may turn the async task switch on.
+        MRV2 may prepare these tables even when no producer stream is
+        requested. Only ``enable_device_metadata`` may enable async tasks.
         """
         if self._build_compressor_metadata and self._cache_kind == "compressor_state":
             source_rope = get_full_cos_and_sin_dsa_for_layer(self._c2_rope_layer_names[0])
@@ -1209,27 +1219,35 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._device_metadata_tasks = ()
         return tasks
 
+    @staticmethod
+    def _shared_metadata(shared: dict[Hashable, Any], key: Hashable, policy: MetadataPolicy) -> torch.Tensor | None:
+        existing = shared.get(key)
+        if existing is None:
+            return None
+        existing_policy, buffer = existing
+        if existing_policy != policy:
+            raise ValueError(f"Conflicting policies for shared metadata {key!r}")
+        return buffer
+
     def _publish_task(
         self,
         shared: dict[Hashable, Any],
-        key: str,
+        key: Hashable,
         buffer: torch.Tensor,
         stage: DeviceMetadataStage,
-        run,
+        run: Callable[[], None],
+        *,
+        policy: MetadataPolicy = CAPTURED_AUX_POLICY,
     ) -> torch.Tensor:
-        existing = shared.get(key)
+        """Share one producer per key. Stage controls auxiliary ordering only."""
+        existing = self._shared_metadata(shared, key, policy)
         if existing is not None:
             return existing
-        shared[key] = buffer
-        if self._device_metadata_enabled and not (
-            self._device_metadata_in_graph and stage == DeviceMetadataStage.COMPRESSOR
-        ):
-            self._device_metadata_tasks = (
-                *self._device_metadata_tasks,
-                DeviceMetadataTask(stage, run, id(buffer)),
-            )
+        if self._device_metadata_enabled and policy.deferred:
+            self._device_metadata_tasks += (DeviceMetadataTask(stage, run, id(buffer), policy),)
         else:
             run()
+        shared[key] = (policy, buffer)
         return buffer
 
     def _build_batch_metadata(self, common, num_reqs, num_actual_reqs, num_input_tokens):
@@ -1641,6 +1659,9 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
             and req.cache_kind == "compressor_state"
             and req.positions is not None
         ):
+            policy = self.c2_policy if self._device_metadata_in_graph else self.c2_eager_policy
+            if policy.in_graph:
+                raise ValueError("V4.1 C2 uses live request and token counts and must run outside the graph")
             (ring_buffer,) = self._c2_ring_replay_views.get((self._c2_ring_metadata,), 5 * req.num_reqs)
             ring_meta = ring_buffer.view(5, req.num_reqs)
             input_positions = req.positions
@@ -1737,13 +1758,16 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                 self._c2_complete_mask,
                 DeviceMetadataStage.COMPRESSOR,
                 build_c2_metadata,
+                policy=policy,
             )
             req.c2_complete_mask = complete_mask
             req.c2_ring_metadata = ring_meta
             req.c2_source_positions = source_positions
             req.c2_source_cos = source_cos
             req.c2_source_sin = source_sin
-            req.c2_metadata_group_id = None if self._device_metadata_in_graph else id(self._c2_complete_mask)
+            # Legacy synchronous builders also expose the eager buffer ID.
+            wait = policy.wait_at_consumer(full_graph=self._device_metadata_in_graph)
+            req.c2_metadata_group_id = id(self._c2_complete_mask) if wait else None
 
 
 class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
@@ -1789,7 +1813,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
         head_dim = int(get_config_value(text_config, "head_dim"))
         index_topk = int(get_config_value(text_config, "index_topk"))
         operator_ratio = 0 if req.cache_kind == "swa" else req.compress_ratio
-        metadata_tokens = req.num_input_tokens if self._device_metadata_in_graph else req.num_actual_tokens
+        full_graph = self._device_metadata_in_graph
+        policy = self.smla_policy.resolve(enabled=self._device_metadata_enabled, full_graph=full_graph)
+        req.wait_for_smla = policy.wait_at_consumer(full_graph=full_graph)
+        # The graph consumes padded rows even when its plan is produced outside capture.
+        metadata_tokens = req.num_input_tokens if full_graph else req.num_actual_tokens
         if (
             self._uses_a5_packed_cache
             and req.cache_kind == "swa"
@@ -1797,7 +1825,6 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             and self._a5_smla_length_rows is not None
         ):
             # One plan per distinct visibility contract, in first-use order.
-            # Produce on DeviceMetadataExecutor's stream, never inside qsmla.
             # Index identities are score-dependent; their cardinality is not
             # for dense causal TopK (or a candidate pool with enough coverage).
             ratios = kwargs.get("smla_plan_ratios")
@@ -1825,7 +1852,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             visible_submission = None
             for plan_ratio in ratios:
                 plan_key = f"smla:a5:w{self._window_size}:mask{mask_key}:c{plan_ratio}"
-                shared_plan = self.common_v41_smla_metadata.get(plan_key)
+                shared_plan = self._shared_metadata(self.common_v41_smla_metadata, plan_key, policy)
                 if shared_plan is not None:
                     req.a5_smla_plans[plan_ratio] = shared_plan
                     continue
@@ -1865,9 +1892,9 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     if plan_ratio:
                         # Graph padding can carry position=0 with an empty KV
                         # sequence. Bound visibility by the request length too.
-                        # The first task actually executed owns this submission's
-                        # visibility. A fresh scope forces warmup/capture rebuilds.
-                        submission = get_device_metadata_submission()
+                        # Inline plans share a single build. Deferred callbacks
+                        # can run again with new lengths, even for the same req.
+                        submission = get_device_metadata_submission() if policy.deferred else req
                         if submission is None or visible_submission is not submission:
                             assert positions is not None
                             rows = torch.arange(metadata_tokens, device=positions.device)
@@ -1904,6 +1931,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     plan_buffer,
                     DeviceMetadataStage.ATTENTION,
                     build_a5_smla_metadata,
+                    policy=policy,
                 )
             req.smla_metadata = req.a5_smla_plans.get(0)
 
@@ -1950,6 +1978,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 self._smla_metadata,
                 DeviceMetadataStage.ATTENTION,
                 build_smla_metadata,
+                policy=policy,
             )
 
 
@@ -2029,6 +2058,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
         index_topk = int(get_config_value(text_config, "index_topk"))
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
+            full_graph = self._device_metadata_in_graph
+            policy = self.qli_policy.resolve(enabled=self._device_metadata_enabled, full_graph=full_graph)
+            req.wait_for_qli = policy.wait_at_consumer(full_graph=full_graph)
 
             if self._uses_a5_packed_cache:
                 candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
@@ -2044,11 +2076,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                 candidate_block_size = (
                     int(get_config_value(text_config, "candidate_block_size")) if emits_candidates else -1
                 )
-                # Deferred tasks run after the build context restores the builder's mode.
-                metadata_in_graph = self._device_metadata_in_graph
 
                 def build_qli_metadata() -> None:
-                    if req.num_actual_tokens == 0 and not metadata_in_graph:
+                    if req.num_actual_tokens == 0 and not policy.in_graph:
                         self._qli_metadata.zero_()
                         return
                     assert self._device_backend is not None
@@ -2099,6 +2129,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                 self._qli_metadata,
                 DeviceMetadataStage.INDEXER,
                 build_qli_metadata,
+                policy=policy,
             )
 
 

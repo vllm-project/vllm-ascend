@@ -1856,9 +1856,15 @@ def test_flashmla_decode_preserves_rows_without_smla_plans(builders, monkeypatch
     assert build_rows.call_args.kwargs["full_graph"] is True
 
 
-@pytest.mark.parametrize("in_graph", [False, True])
-def test_a5_noncausal_draft_plan_keeps_actual_window_lengths(builders, monkeypatch, in_graph):
+@pytest.mark.parametrize(
+    "full_graph,in_graph,use_aux_stream",
+    [(False, True, True), (True, True, True), (True, False, True), (True, False, False)],
+)
+def test_a5_noncausal_draft_plan_keeps_actual_window_lengths(
+    builders, monkeypatch, full_graph, in_graph, use_aux_stream
+):
     builder = builders()["swa"]
+    builder.smla_policy = dsa_v41.MetadataPolicy(in_graph=in_graph, use_aux_stream=use_aux_stream)
     builder._uses_a5_packed_cache = True
     builder._a5_smla_metadata = torch.empty(dsa_v41.V41_METADATA_BUFFER_SIZE, dtype=torch.int32)
     builder._a5_smla_length_rows = torch.empty(64, 1, dtype=torch.int32)
@@ -1877,14 +1883,19 @@ def test_a5_noncausal_draft_plan_keeps_actual_window_lengths(builders, monkeypat
 
     builder._device_backend = SimpleNamespace(mixed_quant_sparse_flash_mla_metadata=plan)
     common = _batch(2, 0, "decode").local.replace(causal=False, pcp_context=None)
-    with dsa_v41.AscendDSAV41MetadataBuilder.defer_device_metadata(builder, in_graph=in_graph):
+    with dsa_v41.AscendDSAV41MetadataBuilder.defer_device_metadata(builder, in_graph=full_graph):
         result = dsa_v41.AscendDSAV41MetadataBuilder.build(builder, 0, common)
     tasks = builder.take_device_metadata_tasks()
-    assert len(tasks) == 1 and list(result.a5_smla_plans) == [0]
-    assert not calls
-    tasks[0].run()
-    ori, cmp, kw = calls[0]
-    assert ori.shape[0] == (common.num_input_tokens if in_graph else common.num_actual_tokens)
+    assert list(result.a5_smla_plans) == [0]
+    assert result.wait_for_smla == (use_aux_stream and (in_graph or not full_graph))
+    if use_aux_stream or (full_graph and in_graph):
+        assert not calls
+        (task,) = tasks
+        task.run()
+    else:
+        assert not tasks
+    ((ori, cmp, kw),) = calls
+    assert ori.shape[0] == (common.num_input_tokens if full_graph else common.num_actual_tokens)
     assert torch.all(ori[: common.num_actual_tokens] == 6)
     assert torch.count_nonzero(ori[common.num_actual_tokens :]) == 0
     assert torch.count_nonzero(cmp) == 0

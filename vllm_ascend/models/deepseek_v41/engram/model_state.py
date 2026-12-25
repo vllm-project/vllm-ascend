@@ -29,6 +29,8 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.device.hardware_profile import HardwareProfile
+from vllm_ascend.models.deepseek_v41 import cache_config
 from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, DecoderReplayState
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState, ReplayAttnMetadata
@@ -80,6 +82,9 @@ class EngramModelState(AscendModelState):
 
     _engram_graph_inputs: dict[str, torch.Tensor] | None = None
     _engram_inputs: dict[str, Any] | None = None
+
+    def requires_device_metadata(self, hardware: HardwareProfile) -> bool:
+        return cache_config.requires_device_metadata(self.vllm_config, hardware)
 
     def _initialize_decoder_replay(self) -> None:
         # Engram uses the model-specific replay state instead of preparing
@@ -255,7 +260,10 @@ class EngramModelState(AscendModelState):
                     encoder_replay_start,
                     self.pcp_context,
                     metadata_producer_stream=(
-                        self.device_metadata.executor.stream if self.device_metadata is not None else None
+                        self.device_metadata.producer_stream if self.device_metadata is not None else None
+                    ),
+                    metadata_stream_factory=(
+                        self.device_metadata.producer_stream_factory if self.device_metadata is not None else None
                     ),
                 ),
                 cudagraph_mode,

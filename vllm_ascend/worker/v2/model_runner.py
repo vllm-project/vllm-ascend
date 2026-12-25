@@ -80,6 +80,7 @@ from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, tar
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -110,7 +111,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
-from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
@@ -121,7 +121,6 @@ from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.utils import (
     create_hccl_pg_options,
-    enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
     is_deepseek_v41,
@@ -147,7 +146,7 @@ from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
-from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
+from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls, legacy_requires_device_metadata
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
@@ -529,6 +528,27 @@ class NPUModelRunner(GPUModelRunner):
             for group in groups
         )
 
+    def _create_metadata_workspace(self) -> TargetDeviceMetadata | None:
+        """Create a fresh workspace per KV initialization. Only absent hooks use the legacy defaults."""
+        state = self.model_state
+        requires_metadata = getattr(state, "requires_device_metadata", None)
+        model = getattr(self.model_config, "architecture", type(state).__name__)
+        try:
+            hardware = get_current_hardware_profile()
+            if requires_metadata is None:
+                enabled = legacy_requires_device_metadata(self.vllm_config, hardware)
+            else:
+                enabled = requires_metadata(hardware)
+                if not isinstance(enabled, bool):
+                    raise TypeError(f"{model} requires_device_metadata must return bool")
+            workspace = TargetDeviceMetadata() if enabled else None
+        except Exception:
+            logger.exception("MRV2 metadata initialization failed for model=%s state=%s", model, type(state).__name__)
+            raise
+        name = type(workspace).__name__ if workspace is not None else "disabled"
+        logger.debug("MRV2 metadata model=%s state=%s workspace=%s", model, type(state).__name__, name)
+        return workspace
+
     def initialize_kv_cache(
         self,
         kv_cache_config: KVCacheConfig,
@@ -613,19 +633,7 @@ class NPUModelRunner(GPUModelRunner):
         prepare_v41_source_rope(self)
         # Recreate along with KV initialization: profiling capture owns a
         # throwaway model state and must not leak event/buffer bindings.
-        self.model_state.device_metadata = (
-            TargetDeviceMetadata()
-            if uses_a5_packed_cache()
-            and (
-                self.model_config.architecture == "DeepseekV41ForCausalLM"
-                or (
-                    self.model_config.architecture == "KimiK31ForConditionalGeneration"
-                    and enable_sfa_dcp_sharded_indexer(self.vllm_config)
-                    and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
-                )
-            )
-            else None
-        )
+        self.model_state.device_metadata = self._create_metadata_workspace()
 
         # Register the exact bound state-copy layouts; kernel_warmup owns
         # compilation before model dummy runs and graph capture.

@@ -44,11 +44,16 @@ from vllm_ascend.attention.mxfp_v_scale import (
     fill_mxfp_v_scale_cache,
     restore_mxfp_v_scales,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.models.deepseek_v41.engram.model_state import EngramModelState
+from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
@@ -1828,10 +1833,85 @@ def test_sample_tokens_leaves_draft_broadcast_to_upstream():
     runner.pp_handler.broadcast_drafts.assert_not_called()
 
 
-@pytest.mark.parametrize("a5", [False, True])
-@pytest.mark.parametrize("architecture", ["DeepseekV41ForCausalLM", "OtherModel"])
-def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture):
+@pytest.mark.parametrize(
+    "state_cls,architecture,dcp,dtype,packed,expected",
+    [
+        (EngramModelState, "DeepseekV41ForCausalLM", 1, "bf16", True, True),
+        (EngramModelState, "DeepseekV41ForCausalLM", 1, "bf16", False, False),
+        (EngramModelState, "DeepseekV41DSparkModel", 1, "bf16", True, False),
+        (AscendKimiModelState, "KimiK31ForConditionalGeneration", 2, "fp8", True, True),
+        (AscendKimiModelState, "KimiK31ForConditionalGeneration", 2, "fp8", False, False),
+        (AscendKimiModelState, "KimiK31ForConditionalGeneration", 1, "fp8", True, False),
+        (AscendKimiModelState, "KimiK31ForConditionalGeneration", 2, "bf16", True, False),
+        (AscendKimiModelState, "KimiK3ForConditionalGeneration", 2, "fp8", True, False),
+    ],
+)
+def test_metadata_workspace_matches_legacy_state(state_cls, architecture, dcp, dtype, packed, expected):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture=architecture,
+            hf_text_config=SimpleNamespace(model_type="kimi_k31", index_topk=32),
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+        attention_config=SimpleNamespace(indexer_kv_dtype=dtype),
+    )
+    hardware = Mock()
+    hardware.supports.return_value = packed
+    state = state_cls.__new__(state_cls)
+    state.vllm_config = config
+    assert state.requires_device_metadata(hardware) is expected
+    hardware.supports.assert_called_once_with(HardwareCapability.DSV41_PACKED_CACHE)
+
+    # A default state has no hook. Its decision must come from the runner's config.
+    runner = _make_runner()
+    runner.model_config = config.model_config
+    runner.vllm_config = config
+    runner.model_state = AscendModelState.__new__(AscendModelState)
+    with patch("vllm_ascend.worker.v2.model_runner.get_current_hardware_profile", return_value=hardware):
+        assert (runner._create_metadata_workspace() is not None) is expected
+
+
+@pytest.mark.parametrize("architecture", ["DeepseekV41ForCausalLM", "KimiK31ForConditionalGeneration"])
+def test_legacy_state_preserves_target_until_explicit_opt_out(architecture):
+    runner = _make_runner()
+    runner.model_config.architecture = architecture
+    runner.model_config.hf_text_config = SimpleNamespace(model_type="kimi_k31", index_topk=32)
+    runner.vllm_config.model_config = runner.model_config
+    runner.vllm_config.parallel_config.decode_context_parallel_size = 2
+    runner.vllm_config.attention_config = SimpleNamespace(indexer_kv_dtype="fp8")
+    hardware = Mock()
+    hardware.supports.return_value = True
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_current_hardware_profile", return_value=hardware),
+        patch("vllm_ascend.worker.device_metadata.DeviceMetadataExecutor") as executor,
+    ):
+        assert isinstance(runner._create_metadata_workspace(), TargetDeviceMetadata)
+        runner.model_state.requires_device_metadata = lambda hardware: False
+        assert runner._create_metadata_workspace() is None
+        assert executor.call_count == 1
+
+
+@pytest.mark.parametrize("invalid", [None, 1, TargetDeviceMetadata])
+def test_invalid_metadata_request_fails_before_allocation(invalid):
+    runner = _make_runner()
+    runner.model_config.architecture = "InvalidModel"
+    runner.model_state.requires_device_metadata = lambda hardware: invalid
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_current_hardware_profile", return_value=Mock()),
+        patch("vllm_ascend.worker.device_metadata.DeviceMetadataExecutor") as executor,
+        pytest.raises(TypeError, match="InvalidModel.*requires_device_metadata must return bool"),
+    ):
+        runner._create_metadata_workspace()
+    executor.assert_not_called()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "architecture", ["DeepseekV41ForCausalLM", "DeepseekV4ForCausalLM", "OtherModel", "CustomModel"]
+)
+def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(packed, architecture):
     """Cache binding precedes KDA preparation and preserves PCP setup."""
+
     runner = _make_runner()
     runner.input_buffers = object()
     runner.compilation_config = SimpleNamespace(static_forward_context={})
@@ -1844,11 +1924,20 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     runner.max_num_reqs = runner.vllm_config.scheduler_config.max_num_seqs
     runner.pcp_manager = MagicMock(spec=AscendPCPManager)
     runner.pcp_manager.input_buffers = SimpleNamespace(max_num_reqs=16)
-    runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
+    state: Any = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
     runner.speculator = SimpleNamespace()
     runner.model_config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace())
     runner.vllm_config.model_config = runner.model_config
-    kv_cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+    hardware = Mock()
+    hardware.supports.return_value = packed
+    if architecture == "DeepseekV41ForCausalLM":
+        state = EngramModelState.__new__(EngramModelState)
+        state.vllm_config = runner.vllm_config
+    elif architecture == "CustomModel":
+        # A model can opt in without adding a model or device branch to the runner.
+        state.requires_device_metadata = Mock(return_value=True)
+    runner.model_state = state
+    stale = state.device_metadata = object()
     original = vllm_model_runner.ModelCudaGraphManager
     seen = {}
     kv_cache_config = KVCacheConfig(
@@ -1872,8 +1961,8 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         assert maximum == 8
 
     with (
-        patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=a5),
-        patch("vllm_ascend.worker.v2.model_runner.TargetDeviceMetadata", return_value="metadata") as metadata_cls,
+        patch("vllm_ascend.worker.v2.model_runner.get_current_hardware_profile", return_value=hardware),
+        patch("vllm_ascend.worker.device_metadata.DeviceMetadataExecutor") as executor,
         patch("vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy", side_effect=_prepare_kda) as prepare_kda,
         patch.object(GPUModelRunner, "initialize_kv_cache", _super),
         patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl") as acl_cls,
@@ -1887,10 +1976,16 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         seen["factory"](runner.vllm_config, torch.device("cpu"), CUDAGraphMode.FULL, **query_kwargs)
 
     prepare_kda.assert_called_once_with(runner.compilation_config.static_forward_context, 8)
-    assert runner.model_state.device_metadata == (
-        "metadata" if a5 and architecture == "DeepseekV41ForCausalLM" else None
-    )
-    assert metadata_cls.call_count == int(a5 and architecture == "DeepseekV41ForCausalLM")
+    workspace = runner.model_state.device_metadata
+    assert workspace is not stale
+    if architecture == "CustomModel":
+        runner.model_state.requires_device_metadata.assert_called_once_with(hardware)
+    if architecture == "CustomModel" or (packed and architecture == "DeepseekV41ForCausalLM"):
+        assert isinstance(workspace, TargetDeviceMetadata)
+        assert workspace.producer_stream is executor.return_value.stream
+    else:
+        assert workspace is None
+    assert executor.call_count == int(isinstance(workspace, TargetDeviceMetadata))
     assert seen["cfg"] == kv_cache_config
     assert seen["cfg"] is not kv_cache_config
     assert vllm_model_runner.ModelCudaGraphManager is original
@@ -1940,7 +2035,10 @@ def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled)
     with (
         patch.object(GPUModelRunner, "initialize_kv_cache", bind_cache),
         patch("vllm_ascend.worker.v2.model_runner.HAS_TILELANG", True),
-        patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=False),
+        patch(
+            "vllm_ascend.worker.v2.model_runner.get_current_hardware_profile",
+            return_value=Mock(supports=lambda _: False),
+        ),
         patch(
             "vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy",
             side_effect=lambda *_args: order.append("state_copy"),
@@ -3034,7 +3132,6 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend, dcp_size=1
     from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
     from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
-    from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
     from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend, KimiKDAHostMetadataBuilder
     from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 

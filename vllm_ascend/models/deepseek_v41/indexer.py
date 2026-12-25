@@ -346,7 +346,8 @@ class DeepseekV41Indexer(nn.Module):
         # are produced by the source in this forward and must be consumed on the
         # current stream, including during ACL graph capture/replay.
         op_metadata = source_metadata.qli_metadata
-        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+        if getattr(source_metadata, "wait_for_qli", True):
+            wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
         mode = 1 if is_candidate_source else 2 if uses_candidate_filter else 3
         candidate_block_length = candidate_lengths if uses_candidate_filter else None
         if uses_candidate_filter:
