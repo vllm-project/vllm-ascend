@@ -2079,6 +2079,12 @@ def _allocate_qwen4_runtime_caches(monkeypatch, runtime, groups, num_blocks):
     return config, caches
 
 
+def _unpadded_page_bytes(spec: KVCacheSpec) -> int:
+    if isinstance(spec, MambaSpec):
+        return spec.real_page_size_bytes
+    return spec.unpadded_page_size_bytes
+
+
 def test_padded_hidden_state_offload_geometry_matches_registered_canonical_views(monkeypatch) -> None:
     """Padded HIDDEN attention caches are charged at their unpadded page width.
 
@@ -2120,7 +2126,7 @@ def test_padded_mamba_private_slot_charges_full_padded_page() -> None:
     assert len({(tensors[name].offset, tensors[name].block_stride) for name in gdn_names}) == len(gdn_names)
     assert all(tensors[name].block_stride == padded for name in gdn_names)
 
-    unpadded = {name: group.kv_cache_spec.unpadded_page_size_bytes for group in groups for name in group.layer_names}
+    unpadded = {name: _unpadded_page_bytes(group.kv_cache_spec) for group in groups for name in group.layer_names}
     gdn_unpadded = sum(
         math.prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(gdn_spec.shapes, gdn_spec.dtypes, strict=True)
     )
@@ -2174,7 +2180,7 @@ def test_reused_gdn_slots_are_charged_once_in_offload_geometry() -> None:
     gdn_state_bytes = sum(
         math.prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(gdn_spec.shapes, gdn_spec.dtypes, strict=True)
     )
-    ple_page = specs["model.ple"].unpadded_page_size_bytes
+    ple_page = _unpadded_page_bytes(specs["model.ple"])
     expected = 13 * main_page + 12 * gdn_state_bytes + 13 * compressed_page + ple_page
     assert config.offload_bytes_per_block == expected
     assert config.offload_bytes_per_block == _qwen4_offload_bytes_per_block(groups, config.kv_cache_tensors)
