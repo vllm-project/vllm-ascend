@@ -65,6 +65,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+        HardwareCapability.QWEN4EXP_HC_PREFILL,
         HardwareCapability.RMS_NORM_CAST,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,
@@ -96,6 +97,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+        HardwareCapability.QWEN4EXP_HC_PREFILL,
         HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
     },
     AscendDeviceType._310P: frozenset(
@@ -159,6 +161,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.NPUGRAPH_EX,
             HardwareCapability.NPU_TOP_K_TOP_P,
             HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+            HardwareCapability.QWEN4EXP_HC_PREFILL,
             HardwareCapability.RUNTIME_CUSTOM_OPS,
             HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,
@@ -307,16 +310,20 @@ def test_gdn_fixed_spec_recurrent_fallback_policy(device_type, expected_min_quer
 
 
 @pytest.mark.parametrize(
-    "device_type,expected_min_rows",
+    "device_type,expected_min_rows,mix_min,prefill_tile",
     [
-        (AscendDeviceType.A2, 2048),
-        (AscendDeviceType.A3, 2048),
-        (AscendDeviceType.A5, 1024),
+        (AscendDeviceType.A2, 2048, 3072, (32, 64, 128)),
+        (AscendDeviceType.A3, 2048, 2816, (64, 128, 256)),
+        (AscendDeviceType.A5, 1024, 3072, (64, 128, 256)),
     ],
 )
-def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows):
+def test_qwen4exp_hc_tiling(device_type, expected_min_rows, mix_min, prefill_tile):
     profile = get_hardware_profile(device_type)
     assert profile.qwen4exp_hc_gate_mix_row_block_min_rows == expected_min_rows
+    assert profile.qwen4exp_hc_prefill_combine_min_rows == 2048
+    assert profile.qwen4exp_hc_prefill_mix_min_rows == mix_min
+    assert profile.qwen4exp_hc_prefill_tile == prefill_tile
+    assert profile.qwen4exp_hc_recompute_norm is (device_type == AscendDeviceType.A5)
 
 
 @pytest.mark.parametrize(

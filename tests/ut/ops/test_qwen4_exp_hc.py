@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from vllm_ascend.device.hardware_profile import HardwareCapability
-from vllm_ascend.ops.triton.qwen4_exp import hc
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
+from vllm_ascend.ops.triton.qwen4_exp import hc, hc_prefill
 
 
 class _KernelRecorder:
@@ -243,6 +246,202 @@ def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided,
     assert hc._hc_combine_final(residual, block, injection, 4).shape == residual.shape
     assert len(pair.launches) == int(expect_pair)
     assert len(masked.launches) == int(not expect_pair)
+
+
+@pytest.mark.parametrize(
+    "rows,variant,expected",
+    [
+        (2047, "dense", "pair"),
+        (2048, "dense", "prefill"),
+        (2049, "dense", "prefill"),
+        (4096, "dense", "prefill"),
+        (6144, "dense", "prefill"),
+        (300_000, "dense", "pair"),
+        (4096, "non_pow2_hidden", "pair"),
+        (4096, "partial", "masked"),
+        (4096, "offset", "pair"),
+        (4096, "strided", "pair"),
+        (4096, "no_weights", "pair"),
+        (4096, "fp16", "pair"),
+        (4096, "internal", "prefill"),
+        (4096, "unsupported", "pair"),
+        (4096, "no_rowpair", "prefill"),
+    ],
+)
+def test_final_combine_prefill_dispatch(monkeypatch, rows, variant, expected):
+    profile = get_hardware_profile(AscendDeviceType.A2)
+    monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: profile)
+    # Only dispatch is under test. Meta tensors preserve the actual prefill sizes and strides.
+    kernels = {key: _KernelRecorder() for key in ("masked", "pair")}
+    monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: variant != "no_rowpair")
+    monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernels["masked"])
+    monkeypatch.setattr(hc, "_hc_combine_final_rowpair_kernel", kernels["pair"])
+    monkeypatch.setattr(hc, "_hc_prefill_supported", lambda: variant != "unsupported")
+    kw = dict(device="meta", dtype=torch.bfloat16)
+    hidden = 2560 if variant == "non_pow2_hidden" else 2048
+    residual = torch.empty((rows, 4 * hidden), **kw)
+    block = torch.empty((rows - int(variant == "partial"), hidden + int(variant == "strided")), **kw)[:, :hidden]
+    weights = torch.empty((rows + 1, 4), **kw)[1:] if variant == "offset" else torch.empty((rows, 4), **kw)
+    if variant == "fp16":
+        weights = weights.half()
+    if variant == "no_weights":
+        weights = None
+    dense = block.clone() if variant == "internal" else block
+    cast = Mock(return_value=dense)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=cast))
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda t: variant == "internal" and t is block)
+    launch = Mock(return_value=torch.empty_like(residual))
+    monkeypatch.setattr(hc_prefill, "_launch_combine", launch)
+    out = hc._hc_combine_final(residual, block, weights, 4)
+    assert out.shape == residual.shape and out.dtype == residual.dtype
+    if variant == "internal":
+        cast.assert_called_once_with(block, hc.ACL_FORMAT_FRACTAL_ND)
+    else:
+        cast.assert_not_called()
+    if expected == "prefill":
+        launch.assert_called_once_with(residual, dense, weights)
+        assert out is launch.return_value
+        assert not any(kernel.launches for kernel in kernels.values())
+    else:
+        launch.assert_not_called()
+        assert [k for k, recorder in kernels.items() if recorder.launches] == [expected]
+
+
+@pytest.mark.parametrize(
+    "streams,hidden_size,rank,down_cols,expected",
+    [
+        (4, 2048, 256, 272, True),
+        (2, 4096, 256, 272, True),
+        (4, 1024, 128, 144, True),
+        (4, 2560, 256, 272, False),
+        (4, 2048, 320, 336, False),
+        (4, 2048, 256, 260, False),
+        (9, 512, 256, 272, False),
+    ],
+)
+def test_hc_mix_column_invariants(monkeypatch, streams, hidden_size, rank, down_cols, expected):
+    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    width = streams * hidden_size
+    assert (
+        hc_prefill.supports_mix_columns(width, hidden_size, streams, width, (down_cols, width), (width, rank))
+        is expected
+    )
+
+
+@pytest.mark.parametrize("case", ["supported", "capability", "triton"])
+def test_hc_prefill_supported(monkeypatch, case):
+    profile = SimpleNamespace(
+        supports=lambda cap: case != "capability" and cap == HardwareCapability.QWEN4EXP_HC_PREFILL
+    )
+    monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(hc, "HAS_TRITON", case != "triton")
+    assert hc._hc_prefill_supported() is (case == "supported")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "dense",
+        "width",
+        "streams",
+        "rank",
+        "partial",
+        "compiled",
+        "compiled_unsupported_cols",
+        "decode",
+        *(
+            (kind, family)
+            for family in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5)
+            for kind in ("minimum", "short")
+        ),
+        "mixed",
+        "long",
+        "overflow",
+        "no_weight",
+        "unpacked",
+        "gamma",
+        "fp16",
+        "offset",
+        "strided",
+        "nz_block",
+        "nz_residual",
+        "nz_injection",
+        "nz_weight",
+        "device",
+        "unsupported",
+    ],
+)
+def test_hc_mix_prefill_dispatch(monkeypatch, case):
+    # Check the raw pointer contract without importing a device compiler on CPU.
+    device = SimpleNamespace(type="npu", index=0)
+
+    def tensor(*shape, dtype=torch.bfloat16):
+        return SimpleNamespace(
+            shape=shape,
+            ndim=len(shape),
+            dtype=dtype,
+            device=device,
+            is_contiguous=lambda: True,
+            storage_offset=lambda: 0,
+        )
+
+    case, device_type = case if isinstance(case, tuple) else (case, AscendDeviceType.A2)
+    profile = get_hardware_profile(device_type)
+    monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: profile)
+    min_rows = profile.qwen4exp_hc_prefill_mix_min_rows
+    rows = {
+        "short": min_rows - 1,
+        "compiled": 512,
+        "compiled_unsupported_cols": 512,
+        "decode": 32,
+        "minimum": min_rows,
+        "mixed": 3076,
+        "long": 6144,
+        "overflow": 300_000,
+    }.get(case, 4096)
+    hidden = 2560 if case == "compiled_unsupported_cols" else 2048
+    width = 4096 if case == "width" else 4 * hidden
+    x = tensor(rows, width)
+    block = tensor(rows - int(case == "partial"), hidden)
+    weights = None if case == "no_weight" else tensor(rows, 2 if case == "streams" else 4)
+    gamma = tensor(4 * hidden, dtype=torch.bfloat16 if case == "gamma" else torch.float32)
+    down = tensor(260 if case == "unpacked" else 272, 4 * hidden)
+    up = tensor(4 * hidden, 128 if case == "rank" else 256, dtype=torch.float16 if case == "fp16" else torch.bfloat16)
+    if case == "offset":
+        down.storage_offset = lambda: 16
+    if case == "strided":
+        block.is_contiguous = lambda: False
+    if case == "device":
+        up.device = SimpleNamespace(type="npu", index=1)
+    monkeypatch.setattr(hc, "_hc_prefill_supported", lambda: case != "unsupported")
+    blocked = {"nz_block": block, "nz_residual": x, "nz_injection": weights, "nz_weight": down}.get(case)
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda t: t is blocked)
+    cast = Mock()
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=cast))
+    monkeypatch.setattr(hc_prefill, "_launch_mix", lambda *args: args)
+    inputs = (x, block, weights, gamma, down, up)
+    if case in ("compiled", "compiled_unsupported_cols"):
+        # Tracing a shorter batch must keep dynamic runtime dispatch only for valid column shapes.
+        op = Mock()
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_ascend_hc_combine_mix", op, raising=False)
+        res = hc.try_hc_combine_mix(*inputs, eps=1e-5)
+        if case == "compiled":
+            assert res is op.return_value
+            op.assert_called_once_with(*inputs, 1e-5)
+        else:
+            assert res is None
+            op.assert_not_called()
+        return
+    out = hc.try_hc_combine_mix(*inputs, eps=1e-6)
+    if blocked is not None and blocked is not down:
+        cast.assert_called_once_with(blocked, hc.ACL_FORMAT_FRACTAL_ND)
+        assert out == (*tuple(cast.return_value if t is blocked else t for t in inputs), 1e-6)
+    else:
+        cast.assert_not_called()
+        assert out == ((*inputs, 1e-6) if case in ("dense", "minimum", "mixed", "long") else None)
 
 
 def test_empty_final_combine_skips_launch(monkeypatch):

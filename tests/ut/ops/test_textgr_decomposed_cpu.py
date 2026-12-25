@@ -3,6 +3,7 @@
 """Verify the decomposed TextGR contract without importing vLLM on the host."""
 
 import ast
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,46 +12,100 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+_MODEL_PATH = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+_MIXED_ROWS = 3076
+
+
+def _load_textgr_class(**overrides):
+    """Isolate the production class and its decode thresholds from vLLM imports."""
+    tree = ast.parse(_MODEL_PATH.read_text(encoding="utf-8"))
+    names = {"AscendTextGatedResidual", "_hc_decomposed_scope_active"}
+    nodes = [
+        node
+        for node in tree.body
+        if getattr(node, "name", None) in names
+        or (isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant))
+    ]
+    scope = {"torch": torch, "GatedResidual": object, **overrides}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(_MODEL_PATH), "exec"), scope)
+    return scope["AscendTextGatedResidual"]
+
+
+def test_missing_textgr_uses_upstream_hc(monkeypatch):
+    class Upstream:
+        def combine_and_mix(self, hidden_states, block, injection):
+            return hidden_states, block, injection
+
+    name = "cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual"
+    monkeypatch.setitem(sys.modules, name, None)
+    cls = _load_textgr_class(GatedResidual=Upstream, logger=Mock())
+    layer = object.__new__(cls)
+    layer._textgr_enabled = True
+    layer.prepare_textgr_weights()
+    assert not layer._textgr_enabled
+    inputs = (object(), object(), object())
+    assert layer.combine_and_mix(*inputs) == inputs
+
 
 @pytest.mark.parametrize(
-    ("rows", "enabled", "expected"), [(79, True, "plain"), (80, True, "segmented"), (112, False, "stock")]
+    ("rows", "nz_enabled", "use_combine", "expected"),
+    [
+        (79, True, True, "plain"),
+        (80, True, True, "segmented"),
+        (112, False, False, "no_combine"),
+        (_MIXED_ROWS, False, True, "prefill"),
+        (_MIXED_ROWS, False, True, "fallback"),
+    ],
 )
-def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, expected):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    node = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendTextGatedResidual")
-    residual = torch.ones((rows, 128), dtype=torch.bfloat16)
-    block = torch.ones((rows, 32), dtype=torch.bfloat16)
-    weights = torch.full((rows, 4), 1.5, dtype=torch.bfloat16)
-    normalized = torch.ones_like(residual)
-    combined = torch.full_like(residual, 2.5)
-    stock = (combined, block, weights)
-    projected = (combined, block, weights)
+def test_model_textgr_combines_final_weights_and_selects_norm(rows, nz_enabled, use_combine, expected):
+    # Test model dispatch at real prefill dimensions without allocating device buffers.
+    config = SimpleNamespace(hc_count=4, hidden_size=2048, rms_norm_eps=1e-6, hc_lowrank=256)
+    width = config.hc_count * config.hidden_size
+    opts = dict(device="meta", dtype=torch.bfloat16)
+    residual = torch.empty((rows, width), **opts)
+    block = torch.empty((rows, config.hidden_size), **opts)
+    weights = torch.empty((rows, config.hc_count), **opts)
+    normalized = torch.empty_like(residual)
+    combined = torch.empty_like(residual)
+    stock, projected = object(), object()
+    prefill = Mock(return_value=None if expected == "fallback" else projected)
     selectors = {
         "_hc_combine_final_norm": Mock(return_value=(combined, normalized)),
         "_hc_combine_final_norm_segmented": Mock(return_value=(combined, normalized)),
     }
-    scope = {"GatedResidual": object, "torch": torch, **selectors}
-    constants = [
-        n
-        for n in tree.body
-        if isinstance(n, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "_HC_SEGMENTED_NORM_MIN_ROWS" for t in n.targets)
-    ]
-    exec(compile(ast.Module(body=[*constants, node], type_ignores=[]), str(path), "exec"), scope)
-    cls = scope[node.name]
+    cls = _load_textgr_class(try_hc_combine_mix=prefill, **selectors)
     module = SimpleNamespace(
         _textgr_enabled=True,
-        _textgr_gamma=normalized[0],
-        _can_mix_textgr_nz=Mock(return_value=enabled),
-        config=SimpleNamespace(rms_norm_eps=1e-6, hc_lowrank=16),
-        hc_count=4,
+        _textgr_gamma=torch.empty(width, device="meta"),
+        _can_mix_textgr_nz=Mock(return_value=nz_enabled),
+        config=config,
+        hc_count=config.hc_count,
+        hidden_size=config.hidden_size,
+        use_combine=use_combine,
+        input_mix_weight_down_block_inject=SimpleNamespace(weight=object()),
+        input_mix_weight_up=SimpleNamespace(weight=object()),
         combine=Mock(return_value=combined),
         mix=Mock(return_value=stock),
         mix_textgr_decomposed=Mock(return_value=projected),
     )
     result = cls.combine_and_mix(module, residual, block, weights)
-    if expected == "stock":
+    if expected in ("prefill", "fallback"):
+        prefill.assert_called_once_with(
+            residual,
+            block,
+            weights,
+            module._textgr_gamma,
+            module.input_mix_weight_down_block_inject.weight,
+            module.input_mix_weight_up.weight,
+            config.rms_norm_eps,
+        )
+    else:
+        prefill.assert_not_called()
+    if expected == "prefill":
+        assert result is projected
+        module.combine.assert_not_called()
+        module.mix.assert_not_called()
+    elif expected in ("no_combine", "fallback"):
         module.combine.assert_called_once_with(residual, block, weights)
         module.mix.assert_called_once_with(combined)
         module.mix_textgr_decomposed.assert_not_called()
@@ -69,7 +124,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
 @pytest.mark.parametrize("rows,width,channels,rank", [(1, 11, 3, 7), (8, 32, 4, 16), (19, 73, 2, 33)])
 @pytest.mark.parametrize("with_gate,fuse_down_activation", [(False, False), (True, False), (True, True)])
 def test_textgr_decomposition_preserves_bf16_boundaries(rows, width, channels, rank, with_gate, fuse_down_activation):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    path = _MODEL_PATH
     node = next(
         node
         for node in ast.parse(path.read_text(encoding="utf-8")).body
@@ -129,24 +184,7 @@ def test_textgr_decomposition_preserves_bf16_boundaries(rows, width, channels, r
     ],
 )
 def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, expected):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
-    parsed = ast.parse(path.read_text(encoding="utf-8")).body
-    max_rows_assign = next(
-        n
-        for n in parsed
-        if isinstance(n, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "_HC_DECOMPOSED_MAX_ROWS" for t in n.targets)
-    )
-    scope_fn = next(n for n in parsed if isinstance(n, ast.FunctionDef) and n.name == "_hc_decomposed_scope_active")
-    cls_node = next(n for n in parsed if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual")
-    scope = {
-        "GatedResidual": object,
-        "torch": torch,
-        "_in_aclgraph_capture_or_warmup": lambda: capturing,
-    }
-    exec(compile(ast.Module(body=[max_rows_assign], type_ignores=[]), str(path), "exec"), scope)
-    exec(compile(ast.Module(body=[scope_fn, cls_node], type_ignores=[]), str(path), "exec"), scope)
-    cls = scope["AscendTextGatedResidual"]
+    cls = _load_textgr_class(_in_aclgraph_capture_or_warmup=lambda: capturing)
     gamma = torch.ones((128,), dtype=torch.float32)
     module = SimpleNamespace(
         _textgr_gamma=gamma,
@@ -160,21 +198,9 @@ def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, exp
 
 @pytest.mark.parametrize("rows", [4, 80])
 def test_partial_block_rows_use_supported_combine_fallback(rows):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
-    node = next(
-        n
-        for n in ast.parse(path.read_text()).body
-        if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual"
-    )
     unsupported = Mock(side_effect=AssertionError("partial block rows must not enter fused norm"))
-    scope = {
-        "GatedResidual": object,
-        "torch": torch,
-        "_hc_combine_final_norm": unsupported,
-        "_hc_combine_final_norm_segmented": unsupported,
-    }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
-    layer = object.__new__(scope[node.name])
+    cls = _load_textgr_class(_hc_combine_final_norm=unsupported, _hc_combine_final_norm_segmented=unsupported)
+    layer = object.__new__(cls)
     layer._textgr_enabled = True
     layer._can_mix_textgr_nz = lambda x: True
     layer._textgr_gamma = torch.ones(8)
@@ -194,7 +220,7 @@ def test_partial_block_rows_use_supported_combine_fallback(rows):
 
 @pytest.mark.parametrize("missing", [None, "down", "up"])
 def test_prepare_model_textgr_requires_complete_successful_nz_pair(missing):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    path = _MODEL_PATH
     node = next(
         n
         for n in ast.parse(path.read_text(encoding="utf-8")).body

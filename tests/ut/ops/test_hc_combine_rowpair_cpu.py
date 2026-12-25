@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Execute the row-pair Triton address expressions using strict CPU loads."""
+"""Execute HC Triton address expressions using strict CPU loads."""
 
 import ast
 from pathlib import Path
@@ -11,8 +11,8 @@ import pytest
 import torch
 
 
-def _load_hc_functions(names, scope):
-    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp/hc.py"
+def _load_hc_functions(names, scope, filename="hc.py"):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/ops/triton/qwen4_exp" / filename
     functions = [
         node
         for node in ast.parse(path.read_text(encoding="utf-8")).body
@@ -40,7 +40,15 @@ class Pointer:
 
 class CpuTile:
     program: int = 0
+    column: int = 0
+    rows: int = 1
+
+    def num_programs(self, axis):
+        assert axis == 0
+        return self.rows
+
     constexpr = int
+    bfloat16 = torch.bfloat16
     float32 = torch.float32
     int64 = torch.int64
     arange = staticmethod(torch.arange)
@@ -48,11 +56,29 @@ class CpuTile:
     sum = staticmethod(torch.sum)
     rsqrt = staticmethod(torch.rsqrt)
     sigmoid = staticmethod(torch.sigmoid)
+    exp = staticmethod(torch.exp)
     where = staticmethod(torch.where)
+    sqrt = staticmethod(torch.sqrt)
+    reshape = staticmethod(torch.reshape)
+    trans = staticmethod(torch.t)
 
     def program_id(self, axis):
-        assert axis == 0
-        return torch.tensor(self.program, dtype=torch.int32)
+        return torch.tensor((self.program, self.column)[axis], dtype=torch.int32)
+
+    @staticmethod
+    def static_assert(condition):
+        assert condition
+
+    @staticmethod
+    def zeros(shape, dtype):
+        return torch.zeros(shape, dtype=dtype)
+
+    @staticmethod
+    def dot(a, b, acc=None):
+        # Fail if poisoned padding reaches a matrix multiply, even if its output is masked.
+        assert torch.isfinite(b).all()
+        product = a.float() @ b.float()
+        return product if acc is None else product + acc
 
     @staticmethod
     def load(ptr, mask=True, other=0):
@@ -69,6 +95,111 @@ class CpuTile:
         storage = ptr.storage()
         assert ((index[mask] >= 0) & (index[mask] < storage.numel())).all()
         storage[index[mask]] = values[mask].to(ptr.tensor.dtype)
+
+
+@pytest.mark.parametrize("hidden", [256, 2048])
+def test_hc_prefill_combine_with_and_without_norm(hidden):
+    """The standalone update must not read gamma or write a normalization output."""
+    tile = CpuTile()
+    scope: dict[str, Any] = {"tl": tile}
+    _load_hc_functions({"_hc_prefill_combine_kernel"}, scope, "hc_prefill.py")
+    combine = scope["_hc_prefill_combine_kernel"]
+    weights = torch.tensor([0, 0.5, -1, 2], dtype=torch.bfloat16)
+    streams = weights.numel()
+    residual = (torch.arange(streams * hidden) % 13 - 6).view(streams, hidden).bfloat16()
+    block = (torch.arange(hidden) % 17 - 8).bfloat16() / 8
+    gamma = residual.float() / 16
+    inputs = tuple(map(Pointer, (residual, block, weights)))
+    standalone, combined, normalized = (torch.empty_like(residual) for _ in range(3))
+    combine(*inputs, Pointer(standalone), None, None, streams, hidden, 1e-6, WITH_NORM=False)
+    combine(
+        *inputs,
+        Pointer(combined),
+        Pointer(gamma),
+        Pointer(normalized),
+        streams,
+        hidden,
+        1e-6,
+        WITH_NORM=True,
+    )
+    expected = (residual.float() + weights.float()[:, None] * block.float()).bfloat16()
+    inv_rms = torch.rsqrt(expected.float().square().mean(-1, keepdim=True) + 1e-6)
+    assert torch.equal(standalone, expected)
+    assert torch.equal(combined, expected)
+    assert torch.equal(normalized, ((expected.float() * inv_rms) * (1.0 + gamma)).bfloat16())
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+def test_hc_prefill_matches_bf16_reference(recompute):
+    """Run one full tile and a one-row tail through all three prefill kernels."""
+    tile = CpuTile()
+    scope: dict[str, Any] = {"tl": tile}
+    names = {"_load_norm", "_hc_prefill_combine_kernel", "_hc_down_project_kernel", "_hc_up_mix_kernel"}
+    _load_hc_functions(names, scope, "hc_prefill.py")
+    rows, streams, hidden, rank, gate_cols = 17, 4, 128, 32, 16
+    block_m, block_k, block_n = 16, 32, 32
+    width = streams * hidden
+    rng = torch.Generator().manual_seed(731)
+
+    def sample(*shape):
+        return torch.randint(-31, 32, shape, generator=rng).bfloat16() / 16
+
+    residual, block, weights = sample(rows, width), sample(rows, hidden), sample(rows, streams)
+    gamma = sample(width).float() / 8
+    down, up = sample(rank + gate_cols, width) / 16, sample(width, rank) / 16
+    down[rank + streams :] = torch.nan
+    combined, normalized = torch.empty_like(residual), torch.empty_like(residual)
+    activated = residual.new_empty((rows, rank))
+    injection, mixed = torch.empty_like(weights), torch.empty_like(block)
+    tile.rows = rows
+    inv = torch.empty((streams, rows), dtype=torch.float32)
+    combine_ptrs = (
+        *map(Pointer, (residual, block, weights, combined)),
+        None if recompute else Pointer(gamma),
+        Pointer(inv if recompute else normalized),
+    )
+    norm_ptrs = (Pointer(combined), Pointer(inv), Pointer(gamma)) if recompute else (Pointer(normalized), None, None)
+    down_ptrs = (*norm_ptrs, Pointer(down), Pointer(activated), Pointer(injection))
+    up_ptrs = (Pointer(activated), Pointer(up), *norm_ptrs, Pointer(mixed))
+    for tile.program in range(rows):
+        scope["_hc_prefill_combine_kernel"](*combine_ptrs, streams, hidden, EPS=1e-6, WITH_NORM=True)
+    for tile.program in range((rows + block_m - 1) // block_m):
+        scope["_hc_down_project_kernel"](*down_ptrs, rows, width, streams, rank, gate_cols, 2.0, block_m, block_k)
+        for tile.column in range(hidden // block_n):
+            scope["_hc_up_mix_kernel"](*up_ptrs, rows, streams, hidden, rank, block_m, block_n)
+
+    merged = residual.float().view(rows, streams, hidden) + weights.float()[:, :, None] * block.float()[:, None, :]
+    rounded = merged.bfloat16().double()
+    norm = rounded * torch.rsqrt(rounded.square().mean(-1, keepdim=True) + 1e-6)
+    x = (norm.flatten(1) * (1 + gamma.double())).bfloat16().double()
+    projected = (x @ down[: rank + streams].double().T).bfloat16().double() / streams
+    low = torch.nn.functional.silu(projected[:, :rank]).bfloat16()
+    gates = (low.double() @ up.double().T).bfloat16().double().sigmoid()
+    expected = (x * gates).view(rows, streams, hidden).mean(1).bfloat16()
+    assert torch.equal(combined, rounded.flatten(1).bfloat16())
+    if recompute:
+        reconstructed = (combined.float().view(rows, streams, hidden) * inv.T.unsqueeze(-1)).flatten(1) * (1.0 + gamma)
+        assert torch.equal(reconstructed.bfloat16(), x.bfloat16())
+    else:
+        assert torch.equal(normalized, x.bfloat16())
+    assert torch.equal(activated, low)
+    assert torch.equal(injection, (2 * projected[:, rank:].sigmoid()).bfloat16())
+    assert torch.equal(mixed, expected)
+
+
+def test_hc_up_mix_scales_before_accumulation():
+    """An unscaled FP32 sum can overflow even when the gated mean is finite."""
+    scope: dict[str, Any] = {"tl": CpuTile()}
+    _load_hc_functions({"_load_norm", "_hc_up_mix_kernel"}, scope, "hc_prefill.py")
+    streams, hidden, rank = 4, 16, 16
+    activated = torch.zeros((1, rank), dtype=torch.bfloat16)
+    up = activated.new_zeros((streams * hidden, rank))
+    normalized = activated.new_full((1, streams * hidden), torch.finfo(torch.bfloat16).max)
+    mixed = activated.new_empty((1, hidden))
+    inputs = (Pointer(activated), Pointer(up), Pointer(normalized), None, None, Pointer(mixed))
+    scope["_hc_up_mix_kernel"](*inputs, 1, streams, hidden, rank, 16, hidden)
+    # Zero logits give every stream a sigmoid weight of one half.
+    assert torch.equal(mixed, normalized[:, :hidden] * 0.5)
 
 
 @pytest.mark.parametrize(

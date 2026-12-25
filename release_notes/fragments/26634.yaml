@@ -1,0 +1,7 @@
+pr: 26634
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp uses Triton for BF16 HyperConnection residual updates from
+      2048 rows and prefill mixing from 2816 rows on Atlas A3 and 3072 rows
+      on Atlas A2 and Ascend 950, keeping gates and A5 normalized tiles on-chip.
