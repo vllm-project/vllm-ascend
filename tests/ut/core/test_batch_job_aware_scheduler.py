@@ -618,6 +618,50 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.queue.add_request(fresh)
         self.assertIn(fresh.request_id, self.queue._cold_start_reqs["job1"])
 
+    def test_cold_start_lifetime_across_active_bucket_and_resubmitted_wave(self):
+        """Active job buckets keep their cold-start quota spent across overlapping waves,
+        then reset once the bucket drains so a re-submitted wave gets a fresh quota."""
+        # Wave 1: enqueue 4 requests; first 3 claim the cold-start budget, 4th does not.
+        wave1 = [self._make_request(f"w1_{i}#job_name[job1]#") for i in range(4)]
+        for req in wave1:
+            self.queue.add_request(req)
+
+        # Pop the first 3 cold-start requests (simulating admission + completion in running)
+        # while wave1[3] remains queued so job1's bucket stays active.
+        popped_cold = [self.queue.pop_request() for _ in range(3)]
+        self.assertEqual({r.request_id for r in popped_cold}, {r.request_id for r in wave1[:3]})
+        self.assertIn("job1", self.queue._job_buckets)
+        self.assertNotIn("job1", self.queue._cold_start_reqs)
+        self.assertEqual(len(self.queue._job_cold_start_ids["job1"]), self.queue._COLD_START_MIN_SAMPLES)
+
+        # Overlapping wave while job1's bucket is still non-empty must NOT re-trigger cold-start.
+        overlap_reqs = [self._make_request(f"w1_late_{i}#job_name[job1]#") for i in range(2)]
+        for req in overlap_reqs:
+            self.queue.add_request(req)
+        self.assertNotIn("job1", self.queue._cold_start_reqs)
+        self.assertIsNone(self.queue._get_cold_start_request())
+
+        # A genuinely new job arriving now still pre-empts job1's active non-cold-start backlog.
+        other_cold = self._make_request("other0#job_name[job2]#")
+        self.queue.add_request(other_cold)
+        self.assertIs(self.queue.pop_request(), other_cold)
+
+        # Drain job1's remaining backlog completely.
+        for _ in range(3):
+            self.queue.pop_request()
+        self.assertNotIn("job1", self.queue._job_buckets)
+        self.assertNotIn("job1", self.queue._job_cold_start_ids)
+
+        # Wave 2 (re-submitted after drain): receives a fresh _COLD_START_MIN_SAMPLES quota.
+        wave2 = [self._make_request(f"w2_{i}#job_name[job1]#") for i in range(4)]
+        for req in wave2:
+            self.queue.add_request(req)
+        self.assertEqual(
+            self.queue._cold_start_reqs["job1"],
+            {r.request_id for r in wave2[:3]},
+        )
+        self.assertNotIn(wave2[3].request_id, self.queue._cold_start_reqs["job1"])
+
     def test_remove_request_decreases_length(self):
         req = self._make_request("r1#job_name[job1]#")
         self.queue.add_request(req)
