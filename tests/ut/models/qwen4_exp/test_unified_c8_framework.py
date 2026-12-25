@@ -289,9 +289,10 @@ def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtyp
     copy_kv_cache_blocks_inplace(pages.values(), 3, [KVCacheBlockCopy(src_block_id=0, dst_block_id=2)])
     for value, plane in enumerate(planes, 1):
         assert (plane[2] == value).all() and not plane[1].any()
-    # The last bytes of the SSM state follow a padded conv state on MXFP4.
+    # MambaBase expects adjacent states, even when the shared slot has trailing padding.
     gdn = groups[3].layer_names[0]
-    ssm_span = pages.memory.layer_spans[gdn][1]
+    conv_span, ssm_span = pages.memory.layer_spans[gdn]
+    assert ssm_span.offset == conv_span.offset + conv_span.length
     state = pages.memory.span_view(ssm_span, 3)
     state[0].fill_(23)
     state[2].zero_()
@@ -303,10 +304,10 @@ def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtyp
         assert k.shape == v.shape == (6, 128, 1, width)
         assert ks.shape == (6, 128, 1, 8)
         assert vs.shape == (6, 2, 1, 512)
-        for comp in (k, v, ks, vs):
-            assert comp[:1].is_contiguous()
-            assert comp.stride(0) * comp.element_size() == page_stride
-        assert (vs.stride(0) * vs.element_size()) % 512 == 0
+        assert ks.is_contiguous() and vs.is_contiguous()
+        assert ks.data_ptr() == caches[name + ".k_scale"].data_ptr()
+        assert vs.data_ptr() == caches[name + ".v_scale"].data_ptr()
+    assert caches[compressed][1].data_ptr() == caches[compressed + ".scale"].data_ptr()
     name = groups[0].layer_names[0]
     receiver = _allocate_unified_qsa_kv_cache(config, monkeypatch)
     # A transfer to QSA pages 4/5 must leave the GDN state in block 0 intact.

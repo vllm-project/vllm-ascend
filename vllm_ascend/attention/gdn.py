@@ -408,20 +408,6 @@ def _rearrange_decode_qkv(
 
 
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
-    def bind_kv_cache(self, page):
-        if (layout := getattr(self, "qsa_page_layout", None)) is None:
-            return super().bind_kv_cache(page)
-        spec, spans, blocks, _ = layout
-        raw = page.view(torch.int8)
-        self.kv_cache = [
-            raw.as_strided(
-                (blocks, span.length), (span.block_stride, 1), raw.storage_offset() + span.offset - spans[0].offset
-            )
-            .view(dtype)
-            .view(blocks, *shape)
-            for span, shape, dtype in zip(spans, spec.shapes, spec.dtypes, strict=True)
-        ]
-
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
         """Refresh the kernel-layout convolution parameter in place."""

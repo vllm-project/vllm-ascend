@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -121,10 +122,7 @@ from .c8_formats import (
 from .cache_config import (
     QSA_INDEXER_KERNEL_BLOCK_SIZE,
     is_qsa_hisparse_enabled,
-    make_qsa_indexer_views,
     qsa_cache_views,
-    qsa_page_views,
-    use_hnd_kv_cache_layout,
 )
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
@@ -2110,11 +2108,15 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
 
 class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
     def bind_kv_cache(self, page):
-        if page.dtype == torch.uint8 and hasattr(self, "qsa_page_layout"):
-            _, spans, blocks, _ = self.qsa_page_layout
-            self.kv_cache = make_qsa_indexer_views(page, qsa_page_views(page, spans, blocks))
+        keys = page.transpose(1, 2)
+        if not hasattr(self, "scale_cache"):
+            self.kv_cache = keys
+            return
+        scales = self.scale_cache.kv_cache
+        if keys.shape[-1] == INDEXER_MXFP4_KEY_BYTES:
+            self.kv_cache = keys, scales.view(torch.float8_e8m0fnu).unflatten(-1, (-1, 2))
         else:
-            self.kv_cache = page.transpose(1, 2)
+            self.kv_cache = keys.view(torch.float8_e4m3fn), scales.view(torch.float32)
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
@@ -2391,31 +2393,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         self.is_mtp_qsa = "mtp" in prefix.split(".")
         self.qsa_kv_format = kv_format
         self.indexer.configure_cache_format(indexer_format)
-        # GBSA and LightningIndexer require contiguous scale planes. Register each
-        # as a native one-head cache sharing the corresponding owner's block IDs.
-        scales = {}
-        if kv_format.is_mx:
-            width = self.num_kv_heads * self.head_dim // MX_GROUP_SIZE
-            scales["attn.k_scale"] = scales["attn.v_scale"] = (width, 1)
-        if indexer_format in (QSAIndexerFormat.MXFP4, QSAIndexerFormat.FP8_E4M3):
-            compressed = self.indexer.compressed_key_cache
-            key_bytes = (
-                INDEXER_MXFP4_KEY_BYTES if indexer_format is QSAIndexerFormat.MXFP4 else self.indexer.index_head_dim
-            )
-            scales["indexer.compressed_key_cache.scale"] = (
-                compressed.head_size - key_bytes,
-                self.indexer.compress_ratio,
-            )
-        scale_cache = AscendPCPQSACompressedKeyCache if use_pcp else qsa_indexer.QSACompressedKeyCache
-        for suffix, (width, ratio) in scales.items():
-            scale_cache(
-                prefix=f"{prefix}.{suffix}",
-                head_size=width,
-                compress_ratio=ratio,
-                dtype=torch.uint8,
-                cache_config=vllm_config.cache_config,
-                vllm_config=vllm_config,
-            )
         parallel = vllm_config.parallel_config
         kv_role = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None)
         self.indexer.qli_read64_prefill = kv_role == "kv_producer"
@@ -2489,6 +2466,28 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
 
         if use_pcp:
             self.indexer.configure_pcp_cache_backends(vllm_config)
+        # GBSA and LightningIndexer require contiguous scale planes. Register each
+        # as a native one-head cache sharing the corresponding owner's block IDs.
+        scale_cache = partial(
+            AscendPCPQSACompressedKeyCache if use_pcp else qsa_indexer.QSACompressedKeyCache,
+            dtype=torch.uint8,
+            cache_config=vllm_config.cache_config,
+            vllm_config=vllm_config,
+        )
+        if kv_format.is_mx:
+            width = self.num_kv_heads * self.head_dim // MX_GROUP_SIZE
+            self.k_scale_cache = scale_cache(prefix=f"{prefix}.attn.k_scale", head_size=width)
+            self.v_scale_cache = scale_cache(prefix=f"{prefix}.attn.v_scale", head_size=width)
+        if indexer_format in (QSAIndexerFormat.MXFP4, QSAIndexerFormat.FP8_E4M3):
+            compressed = self.indexer.compressed_key_cache
+            key_bytes = (
+                INDEXER_MXFP4_KEY_BYTES if indexer_format is QSAIndexerFormat.MXFP4 else self.indexer.index_head_dim
+            )
+            compressed.scale_cache = scale_cache(
+                prefix=f"{prefix}.indexer.compressed_key_cache.scale",
+                head_size=compressed.head_size - key_bytes,
+                compress_ratio=self.indexer.compress_ratio,
+            )
         if hisparse:
             from .hisparse import init_qsa_hisparse
 
@@ -2769,26 +2768,14 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
-        if isinstance(kv_cache, torch.Tensor) and (plan := getattr(self, "qsa_page_layout", None)) is not None:
-            spec, spans, blocks, layout = plan
-            kv_cache = qsa_cache_views(kv_cache, spec, qsa_page_views(kv_cache, spans, blocks), layout)
-        if layer_kv_format(self).is_mx:
+        fmt = layer_kv_format(self)
+        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4 and getattr(self, "hisparse_cache", None) is None:
+            scales = (self.k_scale_cache.kv_cache, self.v_scale_cache.kv_cache) if fmt.is_mx else ()
+            kv_cache = qsa_cache_views(kv_cache, self.num_kv_heads, self.head_dim, scales)
+        if fmt.is_mx:
             QSAMXFPVScale.bind(self, kv_cache)
-            return
-
-        if isinstance(kv_cache, torch.Tensor) and self.hisparse_cache is None:
-            # Core reserves both slots in every dense MTP cache block. GBSA
-            # needs contiguous rows in each K and V page, even under BLNHC.
-            num_blocks, _, block_size, head_width = kv_cache.shape
-            pages = kv_cache.as_strided(
-                (2, num_blocks, block_size, self.num_kv_heads, self.head_dim),
-                (block_size * head_width, kv_cache.stride(0), head_width, self.head_dim, 1),
-            )
-            if use_hnd_kv_cache_layout():
-                pages = pages.transpose(2, 3)
-            key, value = pages.unbind()
-            kv_cache = key, value
-        self.kv_cache = kv_cache
+        else:
+            self.kv_cache = kv_cache
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         if layer_kv_format(self) is not QSAKVCacheFormat.BF16:

@@ -512,12 +512,6 @@ class NPUModelRunner(GPUModelRunner):
         window = registry.activate() if registry is not None else nullcontext()
         if getattr(self, "speculator", None) is not None:
             self.speculator.pcp_manager = self.pcp_manager
-        from vllm_ascend.models.qwen4_exp.cache_config import Qwen4KVCacheConfig
-
-        if isinstance(kv_cache_config, Qwen4KVCacheConfig):
-            kv_cache_config.prepare_layers(
-                self.compilation_config.static_forward_context, self.cache_config.get_resolved_kv_cache_layout()
-            )
         with window:
             super().initialize_kv_cache(
                 kv_cache_config,
