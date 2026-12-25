@@ -14,6 +14,9 @@
 a2:
   single_node:
     test_config:
+      - name: engram-same-pod-rdma
+        os: linux-aarch64-a2b3-2
+        tests: tests/e2e/nightly/single_node/test_engram_hixl_read.py
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
         os: linux-aarch64-a2b3-4

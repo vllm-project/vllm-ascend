@@ -433,18 +433,22 @@ class RemoteReader:
                     self._last_use.synchronize()
                 if self.engine is not None:
                     self.engine.close()
-                self._retire_lease()
             except BaseException:
                 _hold_reader(self)
                 raise
+            self._retire_lease()
 
     def _retire_lease(self):
-        _send(self.wire, dict(op="close", generation=self.generation))
-        if _receive(self.wire) != {"closed": True}:
-            raise RuntimeError("owner did not retire remote Engram lease")
-        self.wire.close()
+        # No local consumer or HIXL registration remains, even if the owner never replies.
         self.buffer = None
-        self.closed = True
+        try:
+            _send(self.wire, dict(op="close", generation=self.generation))
+            if _receive(self.wire) != {"closed": True}:
+                raise RuntimeError("owner did not retire remote Engram lease")
+            self.closed = True
+        finally:
+            self.failed = not self.closed
+            self.wire.close()
 
 
 class ShardedRemoteReader:
@@ -605,7 +609,6 @@ class ShardedRemoteReader:
             try:
                 reader._retire_lease()
             except Exception as exc:
-                _hold_reader(reader)
                 error = error or exc
         if error is not None:
             raise error
