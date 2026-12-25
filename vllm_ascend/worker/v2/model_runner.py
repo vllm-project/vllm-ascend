@@ -524,14 +524,6 @@ class NPUModelRunner(GPUModelRunner):
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
 
-        # Copy each device slot once, including aliased V4 layers and MTP pages.
-        if (memory := getattr(getattr(self, "kv_caches_by_layer", None), "memory", None)) is not None:
-            self.kv_caches = [
-                memory.span_view(s, kv_cache_config.num_blocks)
-                for s in memory.segments
-                if s.pool == 0 and memory.base_tensors[0].device == self.device
-            ]
-
     def _has_target_flashmla_attention(self) -> bool:
         # Draft attention has its own graph dispatch. Only target layers may
         # restrict target batches containing decode-like PD prompt tails.

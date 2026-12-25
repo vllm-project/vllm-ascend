@@ -12,9 +12,9 @@ import numpy.typing as npt
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
-from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.utils import allocate_kv_cache, copy_kv_cache_blocks_inplace
 
 from tests.kv_cache_utils import get_kv_cache_spec
 from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
@@ -88,6 +88,7 @@ def _make_qsa(monkeypatch, *, cache_dtype="mxfp8", draft=False, heads=1, dcp_siz
         }
     )
     config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
         cache_config=SimpleNamespace(
             cache_dtype=cache_dtype, block_size=256, kv_cache_dtype_skip_layers=["48"] if draft else []
         ),
@@ -191,7 +192,22 @@ def test_qsa_cache_planning_with_bf16_draft(monkeypatch, cache_dtype, kv_format,
     assert (cache.dtype, cache.head_size) == (torch.bfloat16, 128)
 
 
-def _three_block_config(groups):
+def _three_block_config(groups, runtime):
+    # Project the real model's scale owners onto the synthetic target layers.
+    scales = get_kv_cache_spec(runtime)
+    main, _, indexer = groups[:3]
+    specs = indexer.kv_cache_specs.copy()
+    for name, spec in main.kv_cache_specs.items():
+        if not isinstance(spec, (QSAMXFP4Spec, QSAMXFP8Spec)):
+            continue
+        source = name.removesuffix(".attn")
+        for layer, scale in scales.items():
+            specs[layer.replace("model.layers.0.self_attn", source)] = scale
+        key = source + ".indexer.compressed_key_cache"
+        specs[key] = replace(specs[key], dtype=torch.uint8, head_size=68 if isinstance(spec, QSAMXFP4Spec) else 132)
+    groups = list(groups)
+    groups[2] = replace(indexer, layer_names=list(specs), kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
+
     cache = SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
     budget = 3 * get_qwen4_exp_pool_bytes_per_block(groups)
     config = get_qwen4_exp_kv_cache_config(SimpleNamespace(cache_config=cache), groups, budget)
@@ -252,15 +268,35 @@ def test_a5_mxfp_scale_regions_and_mooncake_views(monkeypatch, cache_dtype, dtyp
     groups = _groups()
     layer, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype)
     groups[0].kv_cache_spec = layer.get_kv_cache_spec(config)
-    groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((64, 4), (gdn_ssm_rows, 128)))
-    config = _three_block_config(groups)
-    tensors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
-    # GDN state layers must overlay onto the QSA MXFP8/MXFP4 main slots rather than
-    # allocating private slots in the shared backing.
-    qsa_offsets = [tensors[name].offset for name in groups[0].layer_names]
-    gdn_offsets = [tensors[name].offset for name in groups[3].layer_names]
-    assert gdn_offsets == qsa_offsets[: len(gdn_offsets)]
-    caches = _allocate_unified_qsa_kv_cache(config, monkeypatch)
+    conv_rows = 65 if cache_dtype == "mxfp4" else 64
+    groups[3].kv_cache_spec = replace(groups[3].kv_cache_spec, shapes=((conv_rows, 4), (384, 128)))
+    config = _three_block_config(groups, config)
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    # Exercise the actual Runner copy inputs, before backend binding.
+    pages = allocate_kv_cache(
+        config, torch.device("cpu"), KVCacheLayout.BLNHC, [min(128, g.block_size) for g in config.kv_cache_groups]
+    )
+    assert pages.memory.base_tensors[0].numel() == config.kv_cache_tensors[0].size
+    main = groups[0].layer_names[0]
+    compressed = main.removesuffix(".attn") + ".indexer.compressed_key_cache"
+    planes = [
+        pages[n].view(torch.uint8).unflatten(0, (3, 2))
+        for n in (main, main + ".k_scale", main + ".v_scale", compressed, compressed + ".scale")
+    ]
+    for value, plane in enumerate(planes, 1):
+        plane[0].fill_(value)
+        plane[1:].zero_()
+    copy_kv_cache_blocks_inplace(pages.values(), 3, [KVCacheBlockCopy(src_block_id=0, dst_block_id=2)])
+    for value, plane in enumerate(planes, 1):
+        assert (plane[2] == value).all() and not plane[1].any()
+    # The last bytes of the SSM state follow a padded conv state on MXFP4.
+    gdn = groups[3].layer_names[0]
+    ssm_span = pages.memory.layer_spans[gdn][1]
+    state = pages.memory.span_view(ssm_span, 3)
+    state[0].fill_(23)
+    state[2].zero_()
+    copy_kv_cache_blocks_inplace(pages.values(), 3, [KVCacheBlockCopy(src_block_id=0, dst_block_id=2)])
+    assert (state[2] == 23).all()
     for name in groups[0].layer_names:
         k, v, ks, vs = caches[name]
         assert k.dtype == v.dtype == dtype
@@ -311,13 +347,13 @@ def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, c
     main = groups[0]
     bf16 = replace(main.kv_cache_spec, head_size=256, head_size_v=256)
     specs = dict.fromkeys(main.layer_names, layer.get_kv_cache_spec(config))
-    assert specs[main.layer_names[0]].state_content_bytes == 2 * (width + 8)
+    assert specs[main.layer_names[0]].state_content_bytes == 2 * width
     groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs.copy()))
     for name in main.layer_names[1:]:
         specs[name] = bf16
     groups[0] = replace(main, kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs))
-    config = _three_block_config(groups)
-    caches = _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
+    config = _three_block_config(groups, config)
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch, cache_layout=KVCacheLayout.BLHNC)
     k, v, ks, vs = caches[main.layer_names[0]]
     assert k.shape == v.shape == (6, 2, 128, width)
     assert ks.shape == (6, 2, 128, 8)
@@ -330,8 +366,7 @@ def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, c
         assert key.dtype == value.dtype == torch.bfloat16
         assert tensors[name].block_stride == bf16.page_size_bytes
 
-    with pytest.raises(ValueError, match="layerwise cache reuse"):
-        _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
+    assert not config.kv_cache_groups[0].kv_cache_specs[main.layer_names[0]].supports_layerwise_reuse
 
 
 @pytest.mark.parametrize("tp_size,rank,head", [(2, 1, 1), (4, 1, 0), (4, 2, 1)])
