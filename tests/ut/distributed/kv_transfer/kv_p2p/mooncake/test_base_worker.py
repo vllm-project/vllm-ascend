@@ -24,8 +24,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
-from vllm_ascend.models.qwen4_exp.cache_config import make_qsa_int8_c8_kernel_page_cache
 from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -254,13 +254,20 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
     num_blocks = 2
     raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
     if qsa:
-        caches = make_qsa_int8_c8_kernel_page_cache(
+        # QSA INT8 C8 pages hold K, V and the FP32 K-scale bank. The per-page
+        # view builder moved into the unified allocation path (#23115), so the
+        # physical layout is described here explicitly: one 128-token kernel
+        # page per manager block, K/V in the layout's order, then K scales.
+        page_shape = (
+            (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
+            if layout == "BLHNC"
+            else (num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
+        )
+        caches = create_cache_component_views(
             raw,
-            spec=spec,
-            num_blocks=num_blocks,
-            storage_offset=0,
-            block_stride=spec.page_size_bytes,
-            kv_cache_layout=layout,
+            (page_shape, page_shape, (num_blocks, spec.num_kv_heads, spec.block_size, 1)),
+            (torch.int8, torch.int8, torch.float32),
+            spec.page_size_bytes,
         )
     else:
         caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
