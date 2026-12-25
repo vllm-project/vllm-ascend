@@ -15,6 +15,8 @@ from einops import rearrange
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 
+from vllm_ascend.device.device_config import is_950
+
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_h  # noqa: F401
 from .chunk_delta_hupdate import chunk_gated_delta_rule_fwd_hupdate
 from .chunk_o import chunk_fwd_o  # noqa: F401
@@ -223,11 +225,13 @@ def chunk_gated_delta_rule_fwd(
             h = h.transpose(1, 2).contiguous()
             v_new = v_new.transpose(1, 2).contiguous()
 
+    # The arch22 output scheduler uses V // 128 tiles. Keep the recurrent state unpadded.
+    pad_output = v_new.shape[-1] == 64 and k.shape[-1] == 128 and is_950()
     o_ascendc = torch.ops._C_ascend.chunk_fwd_o_vllm(
         q_ascendc,
         k_ascendc,
-        v_new,
-        h,
+        torch.nn.functional.pad(v_new, (0, 64)) if pad_output else v_new,
+        torch.nn.functional.pad(h, (0, 64)) if pad_output else h,
         scale,
         g=g_transpose,
         g_gamma=None,
@@ -237,6 +241,8 @@ def chunk_gated_delta_rule_fwd(
         transpose_state_layout=False,
     )
 
+    if pad_output:
+        o_ascendc = o_ascendc[..., :64]
     o = o_ascendc.to(torch.bfloat16).transpose(1, 2).contiguous()
     if SUPPRESS_LEVEL < 3:
         return g, o, A, final_state, None, None, None

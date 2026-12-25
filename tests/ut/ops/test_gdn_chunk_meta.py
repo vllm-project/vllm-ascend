@@ -244,6 +244,36 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
     assert head_sharded_calls == []
 
 
+@pytest.mark.parametrize("width", [64, 128])
+def test_950_chunk_output_preserves_recurrence_width(monkeypatch, width):
+    q = torch.ones(1, 6, 1, 128, dtype=torch.bfloat16)
+    v = torch.ones(1, 6, 1, width, dtype=q.dtype)
+    g = torch.zeros(1, 6, 1)
+    state = torch.ones(1, 1, 128, width)
+    monkeypatch.setattr(chunk, "is_950", lambda: True)
+    monkeypatch.setattr(chunk, "get_pcp_group", lambda: type("Group", (), {"world_size": 1})())
+    monkeypatch.setattr(chunk, "chunk_local_cumsum", lambda x, **kwargs: x)
+    monkeypatch.setattr(chunk, "chunk_scaled_dot_kkt_fwd", lambda **kwargs: q)
+    monkeypatch.setattr(chunk, "solve_tril", lambda **kwargs: q)
+    monkeypatch.setattr(chunk, "recompute_w_u_fwd", lambda **kwargs: (q, v))
+
+    def recurrence(k, w, u, **kwargs):
+        assert u.shape[-1] == width
+        return state.unsqueeze(2).bfloat16(), u, state
+
+    def output(q, k, values, history, scale, **kwargs):
+        for tensor in (values, history):
+            assert tensor.shape[-1] == 128
+            assert not tensor[..., width:].count_nonzero()
+        return values
+
+    monkeypatch.setattr(torch.ops._C_ascend, "chunk_gated_delta_rule_fwd_h_vllm", recurrence, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "chunk_fwd_o_vllm", output, raising=False)
+    result = chunk.chunk_gated_delta_rule_fwd(q, q, v, g, g, 1.0, state, True)
+    torch.testing.assert_close(result[1], v)
+    assert result[3] is state
+
+
 def test_chunk_gated_delta_rule_fwd_uses_prebuilt_metadata_without_runtime_tolist(
     monkeypatch: pytest.MonkeyPatch,
 ):

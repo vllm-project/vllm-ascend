@@ -192,18 +192,23 @@ class TestMistral5Nano(unittest.TestCase):
         state = torch.randn(1, 1, 64, 128)
 
         def chunk(*, v, initial_state, **kwargs):
-            self.assertEqual(v.shape, (1, 6, 1, 128))
-            self.assertEqual(initial_state.shape, (1, 1, 128, 128))
+            self.assertEqual(v.shape, (1, 6, 1, width))
+            self.assertEqual(initial_state.shape, (1, 1, 128, width))
             self.assertEqual(v[..., 64:].count_nonzero(), 0)
             self.assertEqual(initial_state[..., 64:].count_nonzero(), 0)
             return v, initial_state + 1
 
-        with patch.object(attention, "chunk_gated_delta_rule", chunk):
-            out, final = attention.NanoGDP._prefill(
-                layer, q, k, v, torch.zeros(2, 1), torch.ones(2, 1, 3), state, torch.tensor([0, 6]), None
-            )
-        torch.testing.assert_close(out, v[:, :, -1])
-        torch.testing.assert_close(final, state + 1)
+        for on_950, width in ((True, 64), (False, 128)):
+            with (
+                self.subTest(on_950=on_950),
+                patch.object(attention, "is_950", return_value=on_950),
+                patch.object(attention, "chunk_gated_delta_rule", chunk),
+            ):
+                out, final = attention.NanoGDP._prefill(
+                    layer, q, k, v, torch.zeros(2, 1), torch.ones(2, 1, 3), state, torch.tensor([0, 6]), None
+                )
+            torch.testing.assert_close(out, v[:, :, -1])
+            torch.testing.assert_close(final, state + 1)
 
     def test_gdp_prefill_hands_off_both_caches_to_decode(self):
         attention = self._import_nano("attention")

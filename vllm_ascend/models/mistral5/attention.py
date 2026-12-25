@@ -14,6 +14,7 @@ from vllm.models.mistral.mistral5.nvidia.gdp import (  # type: ignore[import-not
 )
 
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 
 from .gdp_metadata import NanoGDPBackend
@@ -40,10 +41,9 @@ class NanoGDP(MistralGDPAttention):
 
     def _prefill(self, q, k, v, decay, beta, initial_state, step_offsets, step_chunks):
         q, k, v, decay, beta = _expand_householder_updates(q, k, v, decay, beta)
-        # The arch22 chunk_fwd_o_vllm scheduler uses V // 128 tiles, so V=64 schedules no work.
-        # Extra value channels evolve independently. Keep cache storage at V=64.
+        # Ascend 950 keeps V=64 through the recurrence and pads only the output kernel inputs.
         value_dim = v.size(-1)
-        if value_dim == 64 and k.size(-1) == 128:
+        if value_dim == 64 and k.size(-1) == 128 and not is_950():
             v = torch.nn.functional.pad(v, (0, 64))
             initial_state = torch.nn.functional.pad(initial_state, (0, 0, 0, 64))
         output, state = chunk_gated_delta_rule(
