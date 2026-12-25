@@ -25,9 +25,11 @@ def load_adapter():
 
     def register(op_name, op_func, fake_impl, dispatch_key, mutates_args=()):
         # Use the production schema/fake with a CPU dispatch implementation.
-        library.define(op_name + torch.library.infer_schema(op_func, mutates_args=mutates_args))
+        # Repository fixtures may have registered the real PrivateUse1 op.
+        if not hasattr(torch.ops.vllm, op_name):
+            library.define(op_name + torch.library.infer_schema(op_func, mutates_args=mutates_args))
+            library._register_fake(op_name, fake_impl)
         library.impl(op_name, op_func, "CPU")
-        library._register_fake(op_name, fake_impl)
 
     quant_type = NS(W4A8="W4A8")
     config = ModuleType("vllm_ascend.ascend_config")
@@ -103,6 +105,7 @@ def make_decoder():
         moe_config=NS(),
     )
     mlp = NS(
+        forward=Mock(),
         experts=runner,
         shared_expert=shared,
         gate=NS(weight=tensor((256, 2048))),
@@ -111,7 +114,9 @@ def make_decoder():
         enable_eplb=False,
         is_fused_shared_expert_enabled=False,
     )
-    return NS(mlp=mlp, layer_idx=0, post_attention_layernorm=NS(weight=tensor((2048,)), variance_epsilon=1e-6))
+    return NS(
+        mlp=mlp, layer_idx=0, post_attention_layernorm=NS(forward=Mock(), weight=tensor((2048,)), variance_epsilon=1e-6)
+    )
 
 
 class TestQwenMoEAdapter(unittest.TestCase):
@@ -217,11 +222,9 @@ class TestQwenMoEAdapter(unittest.TestCase):
     def test_eager_boundary_rechecks_fallback_and_propagates_failure(self):
         x, residual = torch.ones(4, 8), torch.full((4, 8), 2.0)
         adapter = Mock(return_value=(x * 7, residual * 9))
-        layer = NS(
-            _qwen_moe_adapter=adapter,
-            post_attention_layernorm=Mock(side_effect=lambda x, r: (x + 1, r + 1)),
-            mlp=Mock(side_effect=lambda x: x * 5),
-        )
+        layer = NS(_qwen_moe_adapter=adapter)
+        adapter.original_norm = Mock(side_effect=lambda x, r: (x + 1, r + 1))
+        adapter.original_mlp = Mock(side_effect=lambda x: x * 5)
         self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
         op = torch.ops.vllm.ascend_qwen_moe_eager
         y, r = torch.empty_like(x), torch.empty_like(x)
@@ -230,18 +233,18 @@ class TestQwenMoEAdapter(unittest.TestCase):
         op(x, residual, "layer", y, r)
         torch.testing.assert_close(y, x * 7)
         torch.testing.assert_close(r, residual * 9)
-        layer.mlp.assert_not_called()
+        adapter.original_mlp.assert_not_called()
         adapter.can_run.return_value = False
         op(x, residual, "layer", y, r)
         torch.testing.assert_close(y, (x + 1) * 5)
         torch.testing.assert_close(r, residual + 1)
-        layer.mlp.assert_called_once()
-        layer.post_attention_layernorm.assert_called_once()
+        adapter.original_mlp.assert_called_once()
+        adapter.original_norm.assert_called_once()
         adapter.can_run.return_value = True
         adapter.side_effect = RuntimeError("submitted")
         with self.assertRaisesRegex(RuntimeError, "submitted"):
             op(x, residual, "layer", y, r)
-        self.assertEqual(layer.mlp.call_count, 1)
+        self.assertEqual(adapter.original_mlp.call_count, 1)
         # A misconfigured full capture must fail before reaching FlashInfer.
         with (
             patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: True), create=True),
@@ -303,7 +306,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
             {
                 "vllm_ascend.device.device_config": NS(get_ascend_device_type=lambda: "A3"),
                 "vllm_ascend.device.hardware": NS(AscendDeviceType=NS(A3="A3")),
-                "flashinfer.fused_moe": NS(qwen_add_rms_norm_moe=backend),
+                "flashinfer.fused_moe": NS(add_rms_norm_moe=backend),
                 "flashinfer.runtime": NS(GraphCapability=capability, get_global_registry=lambda: registry),
             },
         ):
@@ -327,15 +330,16 @@ class TestQwenMoEAdapter(unittest.TestCase):
     def test_capture_boundary_selects_fusion_or_original_and_rejects_unsafe_backend(self):
         x, residual = torch.ones(4, 8), torch.full((4, 8), 2.0)
         adapter = Mock(graph_capture_safe=True, return_value=(x * 7, residual * 9))
-        layer = NS(
-            _qwen_moe_adapter=adapter,
-            post_attention_layernorm=Mock(side_effect=lambda x, r: (x + 1, r + 1)),
-            mlp=Mock(side_effect=lambda x: x * 5),
-        )
+        layer = NS(_qwen_moe_adapter=adapter)
+        adapter.original_norm = Mock(side_effect=lambda x, r: (x + 1, r + 1))
+        adapter.original_mlp = Mock(side_effect=lambda x: x * 5)
         self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
         op = torch.ops.vllm.ascend_qwen_moe_capture
         adapter.can_run.return_value = True
         y, r = op(x, residual, "layer")
+        out = adapter.call_args.kwargs["out"]
+        self.assertEqual(len(out), 2)
+        self.assertNotEqual(out[0].data_ptr(), out[1].data_ptr())
         torch.testing.assert_close(y, x * 7)
         torch.testing.assert_close(r, residual * 9)
         adapter.can_run.return_value = False
@@ -348,7 +352,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
             self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "CAPTURE_SAFE"),
         ):
             self.op.qwen_moe_capture(NS(device=NS(type="npu")), residual, "layer")
-        self.assertEqual(layer.mlp.call_count, 1)
+        self.assertEqual(adapter.original_mlp.call_count, 1)
 
     def test_adapter_traces_capture_or_legacy_op_from_fixed_capability(self):
         for safe in (True, False):
@@ -503,8 +507,43 @@ class TestQwenMoEAdapter(unittest.TestCase):
         with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "parameter_2"):
             self.op.QwenMoEAdapter(decoder, "auto", Mock())
 
+    def test_instance_binding_preserves_fallback_and_sibling_modules(self):
+        class Norm(torch.nn.Module):
+            def forward(self, x, residual):
+                return x + 1, residual + 2
+
+        class MLP(torch.nn.Module):
+            def forward(self, x):
+                return x * 3
+
+        layer = NS(post_attention_layernorm=Norm(), mlp=MLP())
+        sibling = NS(post_attention_layernorm=Norm(), mlp=MLP())
+        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock(graph_capture_safe=True))
+        adapter.layer_name = "test"
+        adapter.can_run = Mock(return_value=True)
+        adapter.backend = Mock(side_effect=lambda x, r, *args, **kwargs: (x * 7, r * 9))
+        self.op.get_forward_context.return_value = NS(no_compile_layers={"test": layer})
+        self.op.bind_qwen_moe_adapter(layer, adapter)
+
+        def block(x, residual):
+            y, r = layer.post_attention_layernorm(x, residual)
+            return layer.mlp(y), r
+
+        x = torch.ones(4, 8)
+        r = x * 2
+        with patch.dict(sys.modules, {self.op.__name__: self.op}):
+            compiled = torch.compile(block, backend="eager", fullgraph=True)
+            torch.testing.assert_close(compiled(x, r), (x * 7, r * 9))
+            adapter.can_run.return_value = False
+            torch.testing.assert_close(compiled(x, r), ((x + 1) * 3, r + 2))
+        torch.testing.assert_close(sibling.post_attention_layernorm(x, r), (x + 1, r + 2))
+        torch.testing.assert_close(sibling.mlp(x), x * 3)
+
     def test_router_and_shared_semantics(self):
         self.assertIsNone(self.op.layer_reason(make_decoder()))
+        hooked = make_decoder()
+        hooked.mlp._forward_hooks = {1: Mock()}
+        self.assertEqual(self.op.layer_reason(hooked), "forward_hooks")
         decoder = make_decoder()
         decoder.mlp.shared_expert.act_fn = type("AscendSiluAndMul", (), {})()
         self.assertIsNone(self.op.layer_reason(decoder))

@@ -1626,7 +1626,7 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
 
 
 def _configure_qwen_moe_piecewise(vllm_config, ascend_config) -> None:
-    """Use graph pieces around the non-capturable complete MoE on P only."""
+    """Select PIECEWISE for dedicated prefill workers using Qwen fused MoE."""
     from vllm.config import CompilationMode
     from vllm.config.compilation import CUDAGraphMode
 

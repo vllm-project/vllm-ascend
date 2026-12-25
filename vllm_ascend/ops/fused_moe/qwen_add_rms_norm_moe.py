@@ -28,7 +28,7 @@ NZ_K = 16
 NZ_N = 64
 INT4_PER_BYTE = 2
 INT4_OFFSET = 8
-QWEN_A3_KERNEL = "ascendc/fused_moe/qwen_add_rms_norm_moe/catlass/op_package/Ascend910C"
+QWEN_A3_KERNEL = "ascendc/fused_moe/add_rms_norm_moe/catlass/op_package/Ascend910C"
 
 
 def to_nd(tensor: torch.Tensor) -> torch.Tensor:
@@ -89,8 +89,8 @@ def qwen_moe_eager(
             return
         y, r = adapter(attention, residual)
     else:
-        normalized, r = decoder.post_attention_layernorm(attention, residual)
-        y = decoder.mlp(normalized)
+        normalized, r = adapter.original_norm(attention, residual)
+        y = adapter.original_mlp(normalized)
     output.copy_(y)
     residual_out.copy_(r)
 
@@ -118,9 +118,12 @@ def qwen_moe_capture(
     if attention.device.type == "npu" and torch.npu.is_current_stream_capturing() and not adapter.graph_capture_safe:
         raise UnsupportedQwenMoE("Qwen MoE backend does not declare CAPTURE_SAFE")
     if adapter.can_run(attention, residual):
-        return adapter(attention, residual)
-    normalized, residual_out = decoder.post_attention_layernorm(attention, residual)
-    return decoder.mlp(normalized), residual_out
+        # The A3 public API requires explicit output buffers during capture.
+        # The graph pool owns both allocations for the lifetime of this piece.
+        outputs = (torch.empty_like(attention), torch.empty_like(attention))
+        return adapter(attention, residual, out=outputs)
+    normalized, residual_out = adapter.original_norm(attention, residual)
+    return adapter.original_mlp(normalized), residual_out
 
 
 def qwen_moe_capture_fake(
@@ -156,7 +159,7 @@ def load_backend() -> Callable:
         raise UnsupportedQwenMoE("unsupported_soc")
     if envs.TASK_QUEUE_ENABLE != "0":
         raise UnsupportedQwenMoE("task_queue_requires_zero")
-    from flashinfer.fused_moe import qwen_add_rms_norm_moe
+    from flashinfer.fused_moe import add_rms_norm_moe
 
     try:
         from flashinfer.runtime import GraphCapability, get_global_registry
@@ -164,14 +167,14 @@ def load_backend() -> Callable:
         capability, updates = get_global_registry().graph_requirements(QWEN_A3_KERNEL)
     except (ImportError, AttributeError, KeyError):
         # Older packages still work through the eager splitting boundary.
-        return qwen_add_rms_norm_moe
+        return add_rms_norm_moe
     if capability == GraphCapability.CAPTURE_SAFE and not updates:
         # Pin the implementation whose declaration we checked. An unrelated
         # dispatch override must not select a non-capturable backend later.
-        backend = partial(qwen_add_rms_norm_moe, kernel_id=QWEN_A3_KERNEL)
+        backend = partial(add_rms_norm_moe, kernel_id=QWEN_A3_KERNEL)
         backend.graph_capture_safe = True
         return backend
-    return qwen_add_rms_norm_moe
+    return add_rms_norm_moe
 
 
 def pack_nz(packed: torch.Tensor) -> torch.Tensor:
@@ -375,6 +378,12 @@ def finalize_expert_carriers(layer) -> None:
 
 def layer_reason(decoder) -> str | None:
     mlp = decoder.mlp
+    # Hooks would observe the combined output at the norm boundary.
+    if any(
+        getattr(module, "_forward_hooks", None) or getattr(module, "_forward_pre_hooks", None)
+        for module in (decoder.post_attention_layernorm, mlp)
+    ):
+        return "forward_hooks"
     runner = getattr(mlp, "experts", None)
     routed = getattr(runner, "routed_experts", None)
     if routed is None or routed.quant_type != QuantType.W4A8:
@@ -567,6 +576,23 @@ class QwenMoEAdapter(torch.nn.Module):
         )
 
 
+def _passthrough_mlp(hidden_states: torch.Tensor) -> torch.Tensor:
+    return hidden_states
+
+
+def bind_qwen_moe_adapter(decoder, adapter: QwenMoEAdapter) -> None:
+    """Fuse at the only call that sees both inputs, on this decoder instance.
+
+    The non-SP decoder calls norm and then MLP exactly once. Preserve the
+    original bound methods for fallback before replacing either entry point.
+    """
+    adapter.original_norm = decoder.post_attention_layernorm.forward
+    adapter.original_mlp = decoder.mlp.forward
+    decoder._qwen_moe_adapter = adapter
+    decoder.post_attention_layernorm.forward = adapter.run
+    decoder.mlp.forward = _passthrough_mlp
+
+
 def initialize_qwen_moe_adapters(model, config) -> None:
     """Prepare only target-model decoder layers, before memory profiling."""
     mode = get_ascend_config().ascend_fusion_config.qwen_add_rms_norm_moe
@@ -611,7 +637,7 @@ def initialize_qwen_moe_adapters(model, config) -> None:
         if layer_name in context:
             raise UnsupportedQwenMoE(f"duplicate boundary: {layer_name}")
         adapter.layer_name = layer_name
-        decoder._qwen_moe_adapter = adapter
+        bind_qwen_moe_adapter(decoder, adapter)
         context[layer_name] = decoder
         logger.info(
             "Qwen fused MoE prepared for %s (top_k=%d, graph_capture_safe=%s)",

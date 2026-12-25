@@ -270,32 +270,27 @@ class AscendQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
         if use_sp:
             hidden_states = sp_reduce_scatter(hidden_states)
 
-        # The upstream MoE entry has no residual/norm hook. Keep the optional
-        # boundary here until upstream exposes it; only P prepares this adapter.
-        adapter = getattr(self, "_qwen_moe_adapter", None)
-        if adapter is not None:
-            hidden_states, residual = adapter.run(hidden_states, residual)
+        # Fully Connected
+        if use_sp or isinstance(self.mlp, Qwen3NextSparseMoeBlock):
+            hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         else:
-            if use_sp or isinstance(self.mlp, Qwen3NextSparseMoeBlock):
-                hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-            else:
-                hidden_states, residual = maybe_fused_add_norm_quant(
-                    hidden_states,
-                    residual,
-                    self.post_attention_layernorm,
-                    self.mlp.gate_up_proj,
-                )
+            hidden_states, residual = maybe_fused_add_norm_quant(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm,
+                self.mlp.gate_up_proj,
+            )
 
-            if use_sp:
-                if isinstance(self.mlp, Qwen3NextSparseMoeBlock):
-                    hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
-                else:
-                    # TP-sharded dense weights must see the same token rows on
-                    # every rank; restore the padded full sequence for the MLP,
-                    # then reduce its TP partial output back to the local shard.
-                    hidden_states = _sequence_parallel_dense_mlp_forward(self.mlp, hidden_states)
+        if use_sp:
+            if isinstance(self.mlp, Qwen3NextSparseMoeBlock):
+                hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
             else:
-                hidden_states = self.mlp(hidden_states)
+                # TP-sharded dense weights must see the same token rows on
+                # every rank; restore the padded full sequence for the MLP,
+                # then reduce its TP partial output back to the local shard.
+                hidden_states = _sequence_parallel_dense_mlp_forward(self.mlp, hidden_states)
+        else:
+            hidden_states = self.mlp(hidden_states)
 
         if self.layer_scale:
             if len(hidden_states.shape) == 2:

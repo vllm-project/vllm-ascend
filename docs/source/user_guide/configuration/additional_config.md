@@ -586,136 +586,46 @@ Validate correctness, quality and performance on the deployment hardware before 
 
 ## Qwen fused MoE
 
-The optional A3 ARM64 `QwenAddRmsNormMoe` backend replaces post-attention
-AddRmsNorm and the complete routed/shared MoE in the Qwen3.5/3.6 main decoder.
-It is enabled only on dedicated P nodes (resolved KV producer and not KV
-consumer). D nodes, mixed-role engines and instances without KV transfer keep
-the original MoE path, even when the setting is `required`. This does not
-change attention or MTP.
-Existing `fusion_ops_gmmswigluquant` only controls a smaller expert operation;
-this complete norm/MoE backend needs its own opt-in and fallback policy.
+On Ascend A3, FlashInfer can fuse post-attention residual addition, RMS
+normalization, routing, routed experts and the shared expert in Qwen3.5/3.6.
+This option applies only to dedicated KV producers. Decode workers,
+mixed-role engines, MTP and standalone engines use their usual model paths.
+
+Install an Ascend910C wheel providing `flashinfer.fused_moe.add_rms_norm_moe`
+with the `out` argument, as in
+[FlashInfer-Ascend #33](https://gitcode.com/Ascend/flashinfer-ascend/pull/33).
+Set `TASK_QUEUE_ENABLE=0` before starting the prefill worker. Merge this
+option into the prefill server's existing configuration.
 
 ```bash
-# Install the matching external 910C ARM64 wheel first.
-TASK_QUEUE_ENABLE=0 vllm serve Eco-Tech/Qwen3.6-35B-A3B-w4a8 \
-  --quantization ascend \
-  --compilation-config '{"mode":3,"cudagraph_mode":"PIECEWISE"}' \
-  --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_buffer_device":"npu","kv_port":31400,"engine_id":"p0","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":1},"decode":{"dp_size":1,"tp_size":1}}}' \
-  --additional-config '{"ascend_fusion_config":{"qwen_add_rms_norm_moe":"auto"}}'
+--additional-config '{"ascend_fusion_config":{"qwen_add_rms_norm_moe":"auto"}}'
 ```
 
 | Mode | Behavior |
 |------|----------|
-| `off` | Default; original norm/MoE path, without importing FlashInfer. |
-| `auto` | Prepare eligible layers at load time; unsupported layers/calls retain the original path and log a reason. |
-| `required` | On P nodes, reject unsupported target main-model layers or invalid calls before launch. Non-P nodes, MTP and diagnostic balanced-routing calls retain their original path. |
+| `off` | Default. Use the original norm and MoE. |
+| `auto` | Log the reason and use the original path for unsupported layers or calls. |
+| `required` | Reject unsupported target layers and inputs. Diagnostic routing during profiling uses the original path. |
 
-Initial support is **A3 only**, with TP/EP/DP/PP/PCP/DCP sizes one,
-no sequence parallelism, LoRA, EPLB, expert offload or MegaMoE. The routed
-experts must be per-channel signed W4A8 with standard SiLU, BF16 router/shared
-experts, softmax plus renormalized TopK, and no routing transforms or bias.
-Supported dimensions are H=2048/4096, I=512/1024, E=256/512, TopK=8/10 and
-1 <= T <= 32768. Shared and routed experts must have the same I.
-These parallel and shape restrictions apply to P fusion eligibility. D always
-uses its original path, including the DP2 local routed-I256 configuration.
-P nodes use **PIECEWISE** when this feature is enabled and graphs are
-requested. Full/hybrid graph modes are changed to PIECEWISE with
-`CompilationMode.VLLM_COMPILE`; breakable full graphs are disabled for this
-integration. Explicit graph mode NONE or `--enforce-eager` remains eager.
-D graph/compilation modes are unchanged. The D path does not load FlashInfer,
-prepare/fingerprint/alias its weights, register MoE boundaries or probe fused
-workspace. Resolved connector role properties also handle MultiConnector;
-any consumer role excludes the instance from fusion.
+Each prefill instance requires one device, per-channel signed W4A8 experts,
+a BF16 router and shared expert, SiLU, and softmax with renormalized top-k
+routing. Supported hidden sizes are 2048 and 4096, intermediate sizes 512
+and 1024, expert counts 256 and 512, and top-k values 8 and 10. Each call
+supports 1–32768 tokens. Parallel collectives, sequence parallelism, expert
+offload, EPLB, LoRA and custom routing are unsupported. The adapter shares
+packed expert storage after checking its layout and contents. TorchNPU
+must support independent storage descriptors. Restart workers after
+changing weights or routing.
 
-The worker checks the installed FlashInfer registry for the A3 implementation
-`ascendc/fused_moe/qwen_add_rms_norm_moe/catlass/op_package/Ascend910C`.
-When it declares `CAPTURE_SAFE` with no graph parameter updates, the adapter pins
-that implementation and uses `vllm::ascend_qwen_moe_capture`. This opaque op is
-not a PIECEWISE splitting boundary: the fused MoE device work is captured and
-replayed inside its graph piece. The fake implementation preserves symbolic
-output shapes without tracing FlashInfer internals.
+Graph-enabled prefill uses `PIECEWISE`. When the Ascend910C implementation
+declares `CAPTURE_SAFE` with no parameter updates, the worker pins that
+kernel and supplies both output buffers during capture. Check the startup
+log for `graph_capture_safe=True` on each prepared layer. Otherwise the
+worker runs MoE eagerly between graph pieces and keeps output addresses
+stable for replay. Explicit eager execution is also supported. Errors
+after device submission propagate to the caller.
 
-Older packages, missing capability metadata and declarations requiring parameter
-updates keep `vllm::ascend_qwen_moe_eager` in `splitting_ops`: **graph piece →
-eager norm/MoE → graph piece**. They do not need a package upgrade to retain their
-existing behavior. Directly capturing this legacy boundary still fails before
-submitting FlashInfer work. Startup logs report `graph_capture_safe=True/False`
-for each prepared layer. Merely enabling PIECEWISE does not prove MoE capture.
-
-Both boundaries resolve layers through `static_forward_context`; unsupported
-`auto` calls select the original norm/MoE path before submission. For the
-capture-safe boundary, that selection happens during warmup/capture, and replay
-executes the recorded device path without rerunning Python eligibility checks.
-Weights, routing policy and the backend must remain fixed for the graph lifetime;
-restart the worker after changing them. Submitted device failures are never
-retried through the original path.
-
-The validated experimental package is
-`flashinfer_ascend_a3-0.1.0.dev0-1graph20261216-py3-none-linux_aarch64.whl`
-(SHA256 `05ebfc8dc1a19fbcf54124c2b366288cb3f2849fa85bfdadae59264b675e1dcd`).
-Its A3 declaration, frozen registry/spec and rebuilt AOT artifact must agree;
-editing only the Python declaration of an older wheel is insufficient. The
-external wheel is not bundled with vLLM Ascend.
-
-Capture sizes are deployment choices, not changed global defaults. To cover
-16k/32k prefill batches, add the existing `--compilation-config` key
-`prefill_cudagraph_capture_token_sizes: [1, 16, 128, 512, 16384, 32768]` and set
-`--max-num-batched-tokens 32768`. These sizes refer to scheduled batch tokens,
-not request length. Larger captured buckets require additional graph memory;
-the validated 40-layer deployment reported 5.22 GiB for these six sizes.
-
-The Gemma norm gamma is prepared as `1 + weight`. Before the original NZ
-conversion, W4 logical bytes are validated and fingerprinted one expert at a
-time on CPU. After normal GMM packing, the adapter exposes a non-owning ND
-descriptor over each existing NZ allocation and verifies every expert's bytes.
-Both paths share the W4 data pointer; the original NZ descriptor is unchanged.
-Detached owners keep these allocations alive. No persistent second W4 copy is
-created (the former duplication was 384 MiB/layer, or 15 GiB across 40
-H2048/I512/E256 layers). Gamma, any necessary BF16 ND conversions and runtime
-workspace still consume memory; this is not a zero-overhead backend.
-
-Sharing requires TorchNPU's private storage/tensor reconstruction bindings.
-If those bindings, exact storage geometry or byte checks are unsupported,
-`auto` uses the original path without retaining duplicate W4 weights;
-`required` reports the reason. This capability must be tested on the installed
-TorchNPU build. Merely reshaping or changing the original NZ descriptor is not
-safe. Buffers are non-persistent and omitted from checkpoints. Live weight
-mutation/reload is not supported: restart the worker to rebuild the aliases.
-
-The shared-expert multistream setting may remain enabled. Eligible layers
-bypass the old runner entirely, so they do not submit a second shared branch;
-fallback layers preserve their original multistream behavior. Submitted device
-errors are propagated, never caught and retried through the original path.
-Balanced dummy profiling retains the old routing semantics and additionally
-probes the fused workspace conservatively before KV cache allocation.
-
-Validation commands (Linux A3 environment):
-
-```bash
-TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv \
-  tests/ut/ops/fused_moe/test_qwen_add_rms_norm_moe.py \
-  tests/ut/patch/worker/test_patch_qwen3_5_fused_moe.py
-TASK_QUEUE_ENABLE=0 pytest -sv \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/test_qwen_add_rms_norm_moe.py
-TASK_QUEUE_ENABLE=0 pytest -sv tests/e2e/pull_request/one_card/test_qwen_fused_moe.py
-pytest -sv tests/e2e/pull_request/two_card/test_qwen_fused_moe_fallback.py
-```
-
-The single-card smoke checks allocation sharing, unchanged NZ/ND descriptors,
-original GMM results before/after aliasing and after fused execution, plus signed
-sparse weights against an independent CPU reference. The one-card model test requires the actual W4A8 checkpoint and
-checks 40 prepared layers on P and zero on D in eager and graph-enabled runs.
-D uses its original FULL_DECODE_ONLY graph setting in that test.
-The operator test uses the production FX partitioner for both legacy and
-capture-safe boundaries at 1/128/16384/32768 tokens. It changes inputs across
-three replays, compares both outputs against eager execution, and verifies that
-the captured MoE does not re-enter its Python backend during replay. Two-card
-tests compare `auto` with `off` under TP2 with/without EP.
-
-A3 deployment validation of the capture path covered real-weight 16k/32k
-capture and three changed-input replays per size (output/residual maximum
-absolute difference zero), plus matching generated tokens on nine long-input
-requests. A 16k-input/1-output, concurrency-16, 64-request run completed without
-failures; a separate ten-second profile recorded graph execution and fused MoE
-device events. These smoke checks do not replace checkpoint quality evaluation,
-unsupported-configuration coverage or validation on other runtime versions.
+For long prompts, set `prefill_cudagraph_capture_token_sizes` in
+`--compilation-config` and size `--max-num-batched-tokens` for the largest
+scheduled batch. For example, `[1,16,128,512,16384,32768]` requires a batch
+limit of at least 32768. Larger buckets consume additional graph memory.
