@@ -6,8 +6,7 @@ from dataclasses import replace
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
-
-from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 MANAGER_BLOCK_SIZE = 384
 KERNEL_BLOCK_SIZE = 128
@@ -74,7 +73,7 @@ def test_component_mla_cow_copies_both_logical_components():
     rope[3:6].copy_(rope_payload)
 
     copy_kv_cache_blocks_inplace(
-        [(nope, rope)],
+        [nope, rope],
         num_blocks,
         [KVCacheBlockCopy(src_block_id=1, dst_block_id=0)],
     )

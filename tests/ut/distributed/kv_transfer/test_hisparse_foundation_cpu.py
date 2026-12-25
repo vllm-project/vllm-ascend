@@ -124,7 +124,6 @@ def test_indexer_backend_choice_survives_model_construction_context(hisparse, mo
         AscendSFAIndexerMetadataBuilder,
     )
     from vllm_ascend.ops.mla import IndexerWrapper
-    from vllm_ascend.patch.worker import patch_attn_utils  # noqa: F401
 
     config = VllmConfig(cache_config=CacheConfig(block_size=128))
     config.attention_config.hisparse_config = HiSparseConfig() if hisparse else None
@@ -773,8 +772,6 @@ def test_hybrid_sfa_layout_requires_all_three_cache_roles(indexer_spec):
 def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, indexer_spec):
     from dataclasses import dataclass
 
-    import vllm.v1.hisparse.binding as core_hisparse_binding
-
     import vllm_ascend.hisparse.binding as ascend_binding
 
     @dataclass(frozen=True)
@@ -804,12 +801,7 @@ def test_resolve_ascend_hisparse_specs_syncs_aligned_layer_configs(monkeypatch, 
         "src": _LayerCfg(spec=c8_source, tag="src"),
         "idx": _LayerCfg(spec=c8_indexer, tag="idx"),
     }
-    monkeypatch.setattr(
-        core_hisparse_binding,
-        "resolve_hisparse_specs",
-        lambda _cfg, layer_cfgs, _layers: {**layer_cfgs, "res": _LayerCfg(spec=resident, tag="res")},
-    )
-
+    initial_configs["res"] = _LayerCfg(spec=resident, tag="res")
     aligned_configs = ascend_binding.resolve_ascend_hisparse_specs(NS(), initial_configs, {})
     assert {name: cfg.tag for name, cfg in aligned_configs.items()} == {"src": "src", "idx": "idx", "res": "res"}
     assert initial_configs["idx"].spec.page_size_padded is None

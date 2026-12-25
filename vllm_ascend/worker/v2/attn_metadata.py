@@ -76,6 +76,12 @@ def adapt_kv_cache_layer_configs(
     vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]
 ) -> dict[str, KVCacheLayerConfig]:
     """Attach Ascend storage layouts to Core's collected and customized layer configs."""
+    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+        from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
+
+        configs = resolve_ascend_hisparse_specs(
+            vllm_config, configs, vllm_config.compilation_config.static_forward_context
+        )
     for name, config in configs.items():
         spec = config.spec
         if type(spec) not in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec) and not isinstance(
@@ -145,6 +151,13 @@ def initialize_kernel_block_table_buffers(
     the decoder-based allocation made by AttentionGroup.
     """
     for group in attn_groups:
+        if any(
+            getattr(builder, "block_table_is_kernel_granular", False) is True
+            for builder in getattr(group, "metadata_builders", ())
+        ):
+            group.kernel_block_size = None
+            group.kernel_block_table = None
+            continue
         table = group.kernel_block_table
         if table is None:
             continue

@@ -19,8 +19,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.attention.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
-from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
-from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
+from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, HybridSFAHiSparseLayout, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
@@ -167,22 +166,18 @@ def resolve_ascend_hisparse_specs(
     layer_configs: dict[str, KVCacheLayerConfig],
     attn_layers: Mapping[str, Any],
 ) -> dict[str, KVCacheLayerConfig]:
-    """Align Ascend source rows before Core derives device and hot pages."""
+    """Align the source, device and hot pages resolved by Core."""
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 
     kv_cache_spec = {name: config.spec for name, config in layer_configs.items()}
     layout = get_hisparse_layout(kv_cache_spec.values())
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
-    resolved_specs, resolved_configs = layout.resolve_specs(
-        vllm_config, kv_cache_spec, attn_layers, layer_configs, c8_sources
-    )
-    row_widths = {spec.head_size for spec in c8_sources.values()}
-    if len(row_widths) > 1:
-        raise ValueError(f"Mixed HiSparse C8 row widths are not supported: {sorted(row_widths)}.")
-    row_bytes = next(iter(row_widths)) if row_widths else None
-    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=row_bytes)
+    resolved_specs = kv_cache_spec
+    if c8_sources and isinstance(layout, HybridSFAHiSparseLayout):
+        resolved_specs = layout.prepare_c8_sources(kv_cache_spec, c8_sources, attn_layers)
+    aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=C8_ROW_BYTES if c8_sources else None)
     final_specs = layout.finalize_specs(vllm_config, aligned_specs)
-    return {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
+    return {name: replace(config, spec=final_specs[name]) for name, config in layer_configs.items()}
 
 
 def get_hisparse_indexer_specs(
