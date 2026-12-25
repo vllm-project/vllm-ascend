@@ -2993,9 +2993,9 @@ def test_glm_dflash2_device_lengths_do_not_require_attention_groups(model_type):
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, None, True),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", False, None, False),
-        ("Qwen3_5MoeForConditionalGeneration", "DFlash2DraftModel", True, None, False),
-        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", True, None, False),
-        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, SimpleNamespace(), False),
+        ("Qwen3_5MoeForConditionalGeneration", "DFlash2DraftModel", True, None, True),
+        ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", True, None, True),
+        ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, SimpleNamespace(), True),
     ],
 )
 def test_qwen_dflash2_cpu_length_sync(target_arch, draft_arch, draft_uses_fa3, kv_transfer, expected):

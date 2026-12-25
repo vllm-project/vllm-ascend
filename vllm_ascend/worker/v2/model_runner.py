@@ -74,7 +74,6 @@ from vllm_ascend.ascend_forward_context import (
     set_mc2_tokens_capacity,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
@@ -1571,26 +1570,6 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         if getattr(self, "_skip_fa3_cpu_length_sync", False):
-            architecture = getattr(self.model_config, "architecture", None)
-            if architecture in QWEN_FA3_TARGETS:
-                # Both colocated FA3 drafts consume corrected device lengths.
-                return (
-                    architecture == "Qwen3_5ForConditionalGeneration"
-                    and spec is not None
-                    and spec.draft_model_config is not None
-                    and (
-                        (
-                            spec.method == "dflash"
-                            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
-                        )
-                        or (
-                            spec.method == "dspark"
-                            and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
-                        )
-                    )
-                    and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
-                    and self.vllm_config.kv_transfer_config is None
-                )
             return True
 
         if spec is None or self.speculator is None or spec.method != "dspark" or spec.draft_model_config is None:

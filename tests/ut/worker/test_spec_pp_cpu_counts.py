@@ -96,7 +96,6 @@ def runner_cls(mamba_state_cls):
         "Parent": Parent,
         "MambaHybridModelState": mamba_state_cls,
         "get_mamba_cache_mode": get_mamba_cache_mode,
-        "QWEN_FA3_TARGETS": {"Qwen3_5ForConditionalGeneration"},
         "contextmanager": contextmanager,
         "np": np,
     }
@@ -379,8 +378,7 @@ def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner, mamba_state_cls, method):
     runner.initialize_spec_cpu_length_sync()
     if method != "mtp":
         runner.vllm_config.kv_transfer_config = object()
-        assert not runner._can_skip_spec_cpu_length_sync()
-        runner.vllm_config.kv_transfer_config = None
+        assert runner._can_skip_spec_cpu_length_sync()
     backend = runner.speculator.attn_groups[0][0].backend
     backend.full_cls_name.reset_mock()
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
