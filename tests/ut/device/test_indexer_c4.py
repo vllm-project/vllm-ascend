@@ -105,6 +105,64 @@ def test_pad_slots_keep_the_first_row_value(monkeypatch: MonkeyPatch) -> None:
     assert cache[0, 0, 0].tolist() == rows[0, 0].tolist()
 
 
+def test_all_pad_slots_leave_the_cache_untouched(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda vllm_config=None: True)
+    values = _paged(torch.uint8, VALUES_PER_ROW)
+    values.fill_(0x5A)
+    scales_per_row = indexer_c4.scale_dim(HEAD_DIM)
+    scale_cache = _paged(torch.float32, scales_per_row)
+    scale_cache.fill_(0.25)
+    slots = torch.full((3,), indexer_c4.PAD_SLOT_ID, dtype=torch.int64)
+    rows = _rows(slots.numel())
+    scales = torch.full((slots.numel(), 1, scales_per_row), 0.5, dtype=torch.float32)
+    expected_values = values.clone()
+    expected_scales = scale_cache.clone()
+
+    indexer_c4.scatter_rows(values, scale_cache, slots, rows, scales)
+
+    # An all-PAD dummy batch must not redirect its dummy payload into a live
+    # slot, in particular physical slot 0.
+    assert torch.equal(values, expected_values)
+    assert torch.equal(scale_cache, expected_scales)
+
+
+def test_leading_pad_slots_redirect_to_the_first_valid_row(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda vllm_config=None: True)
+    cache = _paged(torch.uint8, VALUES_PER_ROW)
+    cache.fill_(0x5A)
+    scales_per_row = indexer_c4.scale_dim(HEAD_DIM)
+    scale_cache = _paged(torch.float32, scales_per_row)
+    scale_cache.fill_(0.25)
+    slots = torch.tensor([indexer_c4.PAD_SLOT_ID, BLOCK_SIZE + 2, indexer_c4.PAD_SLOT_ID])
+    rows = _rows(slots.numel())
+    scales = torch.full((slots.numel(), 1, scales_per_row), 0.5, dtype=torch.float32)
+
+    indexer_c4.scatter_rows(cache, scale_cache, slots, rows, scales)
+
+    # Only the real token is written; the leading padding row must not write
+    # its dummy payload into slot 0.
+    written = (cache != 0x5A).any(dim=-1).any(dim=-1)
+    expected_written = torch.zeros((BLOCKS, BLOCK_SIZE), dtype=torch.bool)
+    expected_written[1, 2] = True
+    assert torch.equal(written, expected_written)
+    assert cache[1, 2, 0].tolist() == rows[1, 0].tolist()
+    assert torch.equal((scale_cache != 0.25).any(dim=-1).any(dim=-1), expected_written)
+    assert scale_cache[1, 2, 0].tolist() == scales[1, 0].tolist()
+
+
+def test_empty_slot_mapping_is_a_no_op(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda vllm_config=None: True)
+    cache = _paged(torch.uint8, VALUES_PER_ROW)
+    cache.fill_(0x5A)
+    expected = cache.clone()
+    slots = torch.empty(0, dtype=torch.int64)
+    rows = torch.empty((0, 1, VALUES_PER_ROW), dtype=torch.uint8)
+
+    indexer_c4.scatter_rows(cache, None, slots, rows, None)
+
+    assert torch.equal(cache, expected)
+
+
 def test_scatter_writes_the_hifloat4_scale_plane(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(indexer_c4, "hif4_enabled", lambda vllm_config=None: True)
     scales_per_row = indexer_c4.scale_dim(HEAD_DIM)
