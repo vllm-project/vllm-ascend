@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import numpy.typing as npt
 import torch
+from vllm.logger import logger
 
 if TYPE_CHECKING:
     from vllm_ascend.ascend_config import AscendConfig
@@ -72,8 +73,6 @@ class CenterExpertPool:
 
     @classmethod
     def maybe_create(cls, state: "AscendModelState", config: "AscendConfig") -> "CenterExpertPool | None":
-        from vllm.logger import logger
-
         options = config.expert_pool_config
         if options is None:
             return None
