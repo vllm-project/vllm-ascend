@@ -498,3 +498,41 @@ def test_async_decode_cadence_accounts_for_next_step_increment() -> None:
     assert out.num_scheduled_tokens == {"r_pp1": 1, "r_wait1": 2400}
     assert sched.waiting.peek_request().request_id == "r_wait2"
     assert sched.max_num_scheduled_tokens == 4096
+
+
+@pytest.mark.parametrize("sched_cls", [PrefillPackingScheduler, PrefillPackingAsyncScheduler])
+def test_finish_requests_preserves_none_iterable_and_return_contract(sched_cls: type) -> None:
+    sched = object.__new__(sched_cls)
+    sched._prefill_pack_skips = {"r1": 1, "r2": 2, "r3": 1}
+
+    calls: list[tuple[object, RequestStatus]] = []
+    expected_r1 = [_make_req("r1", 100)]
+    expected_gen = [_make_req("r2", 100)]
+    expected_all = [_make_req("r3", 100)]
+    returns = iter([expected_r1, expected_gen, expected_all])
+
+    def _fake_finish(_self, request_ids, finished_status):
+        calls.append((request_ids, finished_status))
+        return next(returns)
+
+    with patch.object(Scheduler, "finish_requests", _fake_finish):
+        # Single str request ID
+        res1 = sched.finish_requests("r1", RequestStatus.FINISHED_ABORTED)
+        assert res1 is expected_r1
+        assert sched._prefill_pack_skips == {"r2": 2, "r3": 1}
+
+        # One-shot generator iterable must not be exhausted before super().finish_requests
+        res2 = sched.finish_requests((rid for rid in ("r2",)), RequestStatus.FINISHED_ABORTED)
+        assert res2 is expected_gen
+        assert sched._prefill_pack_skips == {"r3": 1}
+
+        # request_ids=None (e.g. pause_generation(mode="abort") / shutdown deadline)
+        res3 = sched.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+        assert res3 is expected_all
+        assert sched._prefill_pack_skips == {}
+
+    assert calls == [
+        ("r1", RequestStatus.FINISHED_ABORTED),
+        (["r2"], RequestStatus.FINISHED_ABORTED),
+        (None, RequestStatus.FINISHED_ABORTED),
+    ]

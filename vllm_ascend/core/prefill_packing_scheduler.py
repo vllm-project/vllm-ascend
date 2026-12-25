@@ -321,13 +321,24 @@ class PrefillPackingMixin(_SchedulerBase):
 
         return output
 
-    def finish_requests(self, request_ids: str | Iterable[str], finished_status: RequestStatus) -> None:
-        if isinstance(request_ids, str):
-            self._prefill_pack_skips.pop(request_ids, None)
-        else:
-            for req_id in request_ids:
-                self._prefill_pack_skips.pop(req_id, None)
-        super().finish_requests(request_ids, finished_status)
+    def finish_requests(
+        self,
+        request_ids: str | Iterable[str] | None,
+        finished_status: RequestStatus,
+    ) -> list[Request]:
+        if request_ids is None or isinstance(request_ids, str):
+            finished = super().finish_requests(request_ids, finished_status)
+            if request_ids is None:
+                self._prefill_pack_skips.clear()
+            else:
+                self._prefill_pack_skips.pop(request_ids, None)
+            return finished
+
+        req_id_list = list(request_ids)
+        finished = super().finish_requests(req_id_list, finished_status)
+        for req_id in req_id_list:
+            self._prefill_pack_skips.pop(req_id, None)
+        return finished
 
 
 class PrefillPackingScheduler(PrefillPackingMixin, Scheduler):
