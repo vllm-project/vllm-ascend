@@ -35,12 +35,6 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
     _RESERVATION_REFRESH_SECONDS,
     ECMooncakeWorker,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    make_embedding_key,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
-    EmbeddingStoreOperationError,
-)
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 from vllm.utils.network_utils import get_ip
@@ -65,6 +59,16 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend imp
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import (
     AscendMooncakeTransfer,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
+        EmbeddingStoreOperationError,
+    )
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreOperationError
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

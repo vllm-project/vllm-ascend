@@ -13,17 +13,6 @@ from enum import Enum, auto
 from typing import Any
 
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.backend import (
-    MooncakeEmbeddingStoreBackend,
-    _StoreSave,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    make_embedding_key,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
-    EmbeddingStoreError,
-    EmbeddingStoreOperationError,
-)
 from vllm.distributed.mooncake_store import DEFAULT_TENANT_ID, MooncakeStoreConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
@@ -31,6 +20,28 @@ from vllm.utils.network_utils import get_ip
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import AscendProducerMemoryPool
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_client import AscendMooncakeEmbeddingStoreClient
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import AscendMooncakeTransfer
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.backend import (
+        MooncakeEmbeddingStoreBackend,
+        _StoreSave,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
+        EmbeddingStoreError,
+        EmbeddingStoreOperationError,
+    )
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.backend import (
+        MooncakeEmbeddingStoreBackend,
+        _StoreSave,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
+        EmbeddingStoreError,
+        EmbeddingStoreOperationError,
+    )
 
 
 def use_store_independent_te() -> bool:

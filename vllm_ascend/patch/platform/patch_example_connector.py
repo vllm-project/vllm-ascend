@@ -28,7 +28,18 @@
 # consumer. Non-EC deployments and EC producer nodes fall through to the
 # original upstream implementation unchanged.
 
-from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnector
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+        ECExampleConnector,
+        ECExampleConnectorMetadata,
+    )
+else:
+    from vllm.distributed.ec_transfer.ec_connector.example.connector import (
+        ECExampleConnector,
+        ECExampleConnectorMetadata,
+    )
 
 _original_start_load_caches = ECExampleConnector.start_load_caches
 
@@ -42,7 +53,6 @@ def _patched_start_load_caches(self, encoder_cache, **kwargs):
     import logging
 
     import safetensors.torch
-    from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnectorMetadata
     from vllm.platforms import current_platform
     from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 

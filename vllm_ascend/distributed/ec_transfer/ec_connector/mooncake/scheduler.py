@@ -10,9 +10,6 @@ from typing import Any
 from vllm.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
     ECMooncakeScheduler,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    TensorSpec,
-)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
 
@@ -20,6 +17,12 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
     AscendECMooncakeConnectorMetadata,
     AscendECMooncakeWorkerMetadata,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
 
 
 class _StoreGetState(Enum):

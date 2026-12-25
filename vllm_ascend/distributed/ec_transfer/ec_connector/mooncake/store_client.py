@@ -12,19 +12,6 @@ from functools import partial
 from typing import Any
 
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    TensorSpec,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
-    _MOONCAKE_TENSOR_HEADER,
-    _SAFE_PUT_REJECTIONS,
-    EmbeddingStoreError,
-    EmbeddingStoreOperationError,
-    MooncakeEmbeddingStoreClient,
-    _batch_get_completed_safely,
-    _encode_mooncake_tensor_metadata,
-    _validate_mooncake_tensor_metadata,
-)
 from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
@@ -33,6 +20,32 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import (
     AscendStagedSources,
     SafeP2PDeliveryError,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.35.0"):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import TensorSpec
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
+        _MOONCAKE_TENSOR_HEADER,
+        _SAFE_PUT_REJECTIONS,
+        EmbeddingStoreError,
+        EmbeddingStoreOperationError,
+        MooncakeEmbeddingStoreClient,
+        _batch_get_completed_safely,
+        _encode_mooncake_tensor_metadata,
+        _validate_mooncake_tensor_metadata,
+    )
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
+        _MOONCAKE_TENSOR_HEADER,
+        _SAFE_PUT_REJECTIONS,
+        EmbeddingStoreError,
+        EmbeddingStoreOperationError,
+        MooncakeEmbeddingStoreClient,
+        _batch_get_completed_safely,
+        _encode_mooncake_tensor_metadata,
+        _validate_mooncake_tensor_metadata,
+    )
 
 _PROCESS_LIFETIME_STORE_OWNERS: list[tuple[Any, Any]] = []
 
