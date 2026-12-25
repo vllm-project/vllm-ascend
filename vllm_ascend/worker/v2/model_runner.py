@@ -1506,8 +1506,7 @@ class NPUModelRunner(GPUModelRunner):
         if spec.method == "ngram_gpu":
             # The GPU n-gram scan reads token history directly, without a draft model.
             return not any(draft_groups)
-        # Model-based drafts must also opt out of their own FIA metadata rewrites.
-        return getattr(draft, "use_a3_mla_sink", False) is True and uses_mla_dcp_device_lengths(draft_groups)
+        return uses_mla_dcp_device_lengths(draft_groups)
 
     def initialize_spec_cpu_length_sync(self) -> None:
         """Initialize model-specific and draft length policies after attention setup."""

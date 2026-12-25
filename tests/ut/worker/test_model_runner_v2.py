@@ -2924,7 +2924,6 @@ def _mla_dcp_runner(method):
     runner.speculator = SimpleNamespace()
     if method != "ngram_gpu":
         runner.speculator.attn_groups = [[_mla_dcp_group("draft")]]
-        runner.speculator.use_a3_mla_sink = True
     return runner, output, batch, desc
 
 
@@ -2981,7 +2980,9 @@ def test_mla_dcp_retains_host_lengths_for_other_consumers(blocked):
             [SimpleNamespace(backend=AscendMLABackend, layer_names=["fia"], metadata_builders=[object()])]
         )
     elif blocked == "host_draft":
-        runner.speculator.use_a3_mla_sink = False
+        runner.speculator.attn_groups[0][0].metadata_builders.append(
+            SimpleNamespace(supports_device_lengths=False)
+        )
     else:
         runner.speculator.attn_groups = []
     runner.initialize_spec_cpu_length_sync()

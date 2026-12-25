@@ -105,6 +105,12 @@ def supports_a3_mla(
     if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16) or impl.enable_kv_nz:
         return False
     if impl.use_dcp:
+        spec = cfg.speculative_config
+        if spec is None or spec.method != "dspark":
+            return False
+        target_config = getattr(spec, "target_model_config", None) or cfg.model_config
+        if target_config.hf_config.model_type != "kimi_k3":
+            return False
         # DCP shards full history, including the current token for ordinary
         # decode. A window cannot be applied independently on each rank.
         if impl.sliding_window is not None or dflash_draft_window:

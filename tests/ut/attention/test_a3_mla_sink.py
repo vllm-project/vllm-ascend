@@ -179,22 +179,31 @@ def dcp_impl():
     impl = selection_impl()
     impl.use_dcp = impl.supports_split_query_dcp = True
     impl.sliding_window = None
-    impl.vllm_config.speculative_config = None
+    impl.vllm_config.model_config.hf_config.model_type = "kimi_k3"
+    impl.vllm_config.speculative_config = SimpleNamespace(method="dspark")
     return impl
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v2", "kimi_k3", "kimi_linear", "kimi_k31", "other"])
-@pytest.mark.parametrize("method,is_draft", [(None, False), ("mtp", False), ("eagle", True), ("dspark", True)])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_dcp_selection_is_independent_of_model_and_speculation(monkeypatch, model_type, method, is_draft, dtype):
+@pytest.mark.parametrize(
+    "model_type,method,is_draft,expected",
+    [
+        ("kimi_k3", "dspark", False, True),
+        ("kimi_k3", "dspark", True, True),
+        ("kimi_k3", None, False, False),
+        ("kimi_k3", "mtp", False, False),
+        ("kimi_k31", "dspark", True, False),
+        ("deepseek_v2", "dspark", False, False),
+    ],
+)
+def test_dcp_selection_is_scoped_to_kimi_k3_dspark(monkeypatch, model_type, method, is_draft, expected):
     monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
     impl = dcp_impl()
-    impl.dtype = dtype
     cfg = impl.vllm_config
     cfg.model_config.hf_config.model_type = model_type
     cfg.speculative_config = SimpleNamespace(method=method) if method else None
-    assert sink.supports_a3_mla(
-        impl, is_a3=True, is_draft=is_draft, supports_pd_layout=use_component_major_mla_pd_layout
+    assert (
+        sink.supports_a3_mla(impl, is_a3=True, is_draft=is_draft, supports_pd_layout=use_component_major_mla_pd_layout)
+        is expected
     )
 
 
