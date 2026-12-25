@@ -126,6 +126,7 @@ from .gbsa import (
     qsa_int8_c8_attention,
     resolve_qsa_kv_layout,
 )
+from .gbsa_union import UnionC8Scales
 from .lightning_indexer import (
     INDEXER_MXFP4_PACKET_BYTES,
     QSAIndexerMetadataProtocol,
@@ -1318,7 +1319,23 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
         if request_plan is not None:
             table = attn_metadata.block_table
-            if kv_format.is_mx or kv_format is QSAKVCacheFormat.INT8_C8:
+            c8 = None
+            if (
+                kv_format in (QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.INT8_C8)
+                and query.dtype == output.dtype == torch.bfloat16
+                and getattr(attn_metadata, "qsa_native_c8_union", False)
+            ):
+                if kv_format is QSAKVCacheFormat.INT8_C8:
+                    k_scale = kv_cache[2]
+                    c8 = UnionC8Scales(
+                        k_scale.squeeze(-1) if k_scale.ndim == 4 else k_scale, layer.fa_v.scale, layer.c8_p_scale
+                    )
+                else:
+                    c8 = UnionC8Scales(
+                        kv_cache[2].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size // 64, 2)),
+                        kv_cache[3].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size, 2)),
+                    )
+            elif kv_format.is_mx or kv_format is QSAKVCacheFormat.INT8_C8:
                 if current_kv is None:
                     raise ValueError("Quantized Union prefill requires current K/V")
                 layout = _prepare_step_union_layout(
@@ -1349,6 +1366,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 seq_lens,
                 output[:num_tokens],
                 request_plan,
+                c8=c8,
             )
 
         if kv_format is QSAKVCacheFormat.INT8_C8:
@@ -1718,6 +1736,14 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 phases,
             )
             if not quantized:
+                return metadata
+            if (
+                pcp_context is None
+                and isinstance(self.kv_cache_spec, (QSAInt8C8Spec, QSAMXFP8Spec))
+                and self.kv_cache_spec.head_size == MXFP8_HEAD_DIM
+            ):
+                # Native attention reads the original pages and their physical scale rows.
+                metadata.qsa_native_c8_union = True
                 return metadata
             # For dense prefill, materialize a bounded superset of the selected
             # pages. The indexer and the Union mask still select the exact groups.

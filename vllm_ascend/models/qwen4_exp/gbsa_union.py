@@ -5,16 +5,41 @@ The official transformer operator package is required; decode keeps the stock GB
 Union construction stays on the device, including the exact per-query mask.
 """
 
+from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
 
 import torch
 
+from vllm_ascend.ops.gbsa import GBSAQuantMode
+from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
+
 from .gbsa import resolve_qsa_kv_layout
+
+try:
+    import torch_npu
+except ImportError:  # CPU-only import environments
+    torch_npu = None
 
 UNION_SIZE = 8
 BLOCK_Y = 4
 GBSA_PAGE_SIZE = 128
+
+
+@dataclass(frozen=True)
+class UnionC8Scales:
+    k: torch.Tensor
+    v: torch.Tensor
+    p: torch.Tensor | None = None  # INT8 uses a static probability scale.
+
+    def prepare_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.p is not None:
+            return quantize_qsa_query(query)
+        if torch_npu is None:
+            raise ImportError("MXFP8 Union GBSA requires torch_npu")
+
+        q, scale = torch_npu.npu_dynamic_mx_quant(query.contiguous(), dst_type=torch.float8_e4m3fn)
+        return q, scale.view(torch.float8_e8m0fnu)
 
 
 def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -55,6 +80,7 @@ def _run_union_gbsa(
     output: torch.Tensor,
     *,
     max_query_length: int,
+    c8: UnionC8Scales | None = None,
 ) -> torch.Tensor:
     """Use the same native attention contract for single and packed requests."""
     kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
@@ -65,6 +91,18 @@ def _run_union_gbsa(
         # The QSA indexer selects the same blocks for all KV heads.
         union_inputs = tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)
     union_idx, union_count, exact = union_inputs
+    mode = GBSAQuantMode.NO_QUANT
+    quant_args = {}
+    if c8 is not None:
+        mode = GBSAQuantMode.MXFP8 if c8.p is None else GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC
+        query, q_scale = c8.prepare_query(query)
+        quant_args = dict(
+            q_dequant_scale=q_scale,
+            k_dequant_scale=c8.k,
+            v_dequant_scale=c8.v,
+            p_quant_scale=c8.p,
+            attention_out_dtype=output.dtype,
+        )
     common = dict(
         cu_seqlens_q=cu_q,
         seqused_kv=seq_lens,
@@ -72,7 +110,7 @@ def _run_union_gbsa(
         layout_kv=layout_kv,
         layout_sparse_pattern=4,
         mask_mode=3,
-        quant_mode=0,
+        quant_mode=mode,
         softmax_precision=0,
         win_left=-1,
         win_right=-1,
@@ -92,9 +130,12 @@ def _run_union_gbsa(
         **common,
     )
     # A native superset alone does not guarantee the Python wrapper accepts out.
-    supports_out = "out" in (getattr(union_ops.generic_block_sparse_attention, "__kwdefaults__", None) or {})
-    native_out = hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
-    output_args = {"out": output} if supports_out and native_out and output.is_contiguous() else {}
+    output_args = {}
+    if c8 is None and output.is_contiguous():
+        supports_out = "out" in (getattr(union_ops.generic_block_sparse_attention, "__kwdefaults__", None) or {})
+        native_out = hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
+        if supports_out and native_out:
+            output_args["out"] = output
     result, _ = union_ops.generic_block_sparse_attention(
         query.contiguous(),
         key_cache,
@@ -107,6 +148,7 @@ def _run_union_gbsa(
         attn_mask=exact,
         softmax_scale=query.shape[-1] ** -0.5,
         return_softmax_lse=False,
+        **quant_args,
         **output_args,
         **common,
     )
@@ -128,6 +170,7 @@ def qsa_union_gbsa_attention(
     *,
     request_index: int,
     prepared: Any,
+    c8: UnionC8Scales | None = None,
 ) -> torch.Tensor:
     # Lazy import isolates the optional vendor package from model discovery and
     # from stock decode/graph capture. Missing support must fail visibly.
@@ -149,6 +192,7 @@ def qsa_union_gbsa_attention(
         selected_table,
         output,
         max_query_length=max_query_length,
+        c8=c8,
     )
 
 
@@ -166,6 +210,7 @@ def qsa_union_gbsa_attention_batch(
     query_starts: tuple[int, ...],
     request_indices: tuple[int, ...],
     prepared: Any,
+    c8: UnionC8Scales | None = None,
 ) -> torch.Tensor:
     """Run adjacent packed Prefill requests in one union GBSA launch."""
     from vllm_ascend.ops import gbsa as union_ops
@@ -188,4 +233,5 @@ def qsa_union_gbsa_attention_batch(
         table,
         output,
         max_query_length=max_query_length,
+        c8=c8,
     )

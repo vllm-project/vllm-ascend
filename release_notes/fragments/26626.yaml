@@ -1,0 +1,8 @@
+pr: 26626
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp dedicated prefill workers read eligible C8 KV cache pages directly.
+      This requires a matching CANN Union C8 kernel. On A3, this reduced
+      time to first token for a 4K chunk with a 124K cached prefix but increased
+      it for a 4K prompt without a cached prefix.

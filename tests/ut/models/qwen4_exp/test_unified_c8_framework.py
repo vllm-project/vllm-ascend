@@ -434,13 +434,17 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cac
         assert torch.equal(meta.qsa_request_cu_q, starts)
         return
     meta = builder.build(0, cast(Any, common))
-    assert meta.qsa_step_union_active_cols == 1024
-    assert meta.qsa_step_union_superset_ok
     assert meta.slot_mapping.numel() == 635
     common.num_actual_tokens = 641
     with pytest.raises(ValueError, match="slot mapping is shorter"):
         builder.build(0, cast(Any, common))
     common.num_actual_tokens = 635
+    if cache_dtype == "mxfp8":
+        assert meta.qsa_native_c8_union
+        assert getattr(meta, "qsa_step_union_layouts", None) is None
+        return
+    assert meta.qsa_step_union_active_cols == 1024
+    assert meta.qsa_step_union_superset_ok
     rows = torch.zeros(635, dtype=torch.int32)
     side = SimpleNamespace(seq_lens=lengths.clone(), logical_positions=rows, token_to_req=rows)
     layer.kv_cache = (torch.empty(1024),)
