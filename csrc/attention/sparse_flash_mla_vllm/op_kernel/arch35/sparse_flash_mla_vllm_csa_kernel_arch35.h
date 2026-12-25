@@ -22,9 +22,21 @@
 #include "kernel_operator.h"
 #include "../sparse_flash_mla_vllm_kernel_metadata.h"
 
-#include SMLA_A5_OP_HEADER(matmul.h)
-#include SMLA_A5_OP_HEADER(FixpipeOut.h)
-#include SMLA_A5_OP_HEADER(CopyInL1.h)
+#if __has_include("../../common/op_kernel/matmul.h")
+#include "../../common/op_kernel/matmul.h"
+#else
+#include "../common/matmul.h"
+#endif
+#if __has_include("../../common/op_kernel/FixpipeOut.h")
+#include "../../common/op_kernel/FixpipeOut.h"
+#else
+#include "../common/FixpipeOut.h"
+#endif
+#if __has_include("../../common/op_kernel/CopyInL1.h")
+#include "../../common/op_kernel/CopyInL1.h"
+#else
+#include "../common/CopyInL1.h"
+#endif
 #if __has_include("common/buffers_policy_3buff_sfa.h")
 #include "common/buffers_policy_3buff_sfa.h"
 #endif
@@ -254,7 +266,7 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
             return;
         }
     }
-    fa_base_matmul::ResetIdCounter();
+    fa_base_matmul::idCounterNum = 0;
     constInfo.subBlockIdx = GetSubBlockIdx();
     if ASCEND_IS_AIC {
         this->aicIdx = GetBlockIdx();
@@ -535,8 +547,8 @@ __aicore__ inline void SparseFlashMlaVllmCsaKernel<CubeBlockType, VecBlockType>:
 {
     vecBlock.InitGlobalBuffer(oriKV, cmpKV, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable, sequsedQ,
                               sinks, seqUsedOriKV, seqUsedCmpKV, cmpResidualKV);
-    cubeBlock.InitGlobalBuffer(query, oriKV, cmpKV, cmpSparseIndices, oriBlockTable, cmpBlockTable, sequsedQ,
-                               cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, seqUsedOriKV, seqUsedCmpKV, constInfo);
+    cubeBlock.InitGlobalBuffer(query, oriKV, cmpKV, cmpSparseIndices, oriBlockTable, cmpBlockTable,
+                               cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, constInfo);
 
     if (oriTopkLength != nullptr) {
         constInfo.hasOriTopkLength = true;
