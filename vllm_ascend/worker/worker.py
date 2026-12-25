@@ -1255,7 +1255,7 @@ class NPUWorker(GPUWorker):
                     original_max_num_tokens,
                     self.model_runner.scheduler_config.max_num_seqs,
                     tokens_per_req,
-                    speculative=spec_config is not None,
+                    speculative=self.model_runner.vllm_config.num_scheduled_spec_tokens > 0,
                 )
                 if not scaled_max_num_tokens:
                     logger.warning(

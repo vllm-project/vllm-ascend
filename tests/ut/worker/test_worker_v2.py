@@ -432,6 +432,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.scheduler_config.max_num_seqs = 256
             worker.model_runner.decode_query_len = 1
             worker.model_runner.speculative_config = None
+            worker.model_runner.vllm_config.num_scheduled_spec_tokens = 0
             worker.model_runner.model = SimpleNamespace(_expert_offload_manager=manager)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
@@ -560,20 +561,29 @@ class TestNPUWorkerV2(TestBase):
             worker.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
             mock_warmup_kernels.side_effect = record_batch
-            for free_mib, max_tokens, max_seqs, query_len, expected in (
-                (5704, 8192, 256, 4, [(445, 89)]),  # short MTP3 prompts used to admit all 256
-                (5704, 8192, 3, 4, [(10, 2)]),  # keep mixed speculative/non-speculative decode
-                (5704, 9, 3, 4, [(5, 1)]),  # only one complete prompt fits
-                (5704, 4, 1, 4, []),  # no prompt fits
-                (5704, 8192, 3, 1, [(2, 1)]),  # ordinary decode needs no speculative pair
-                (0, 8192, 256, 4, []),  # no free memory across ranks
+            for free_mib, max_tokens, max_seqs, query_len, scheduled_drafts, expected in (
+                (5704, 8192, 256, 4, 3, [(445, 89)]),  # short MTP3 prompts used to admit all 256
+                (5704, 8192, 3, 4, 3, [(10, 2)]),  # keep mixed speculative/non-speculative decode
+                (2048, 8192, 8, 4, 0, [(5, 1)]),  # prefill_context_kv_only keeps the config but schedules no drafts
+                (2048, 8192, 8, 4, 3, [(10, 2)]),  # same budget with drafts needs a mixed pair
+                (5704, 9, 3, 4, 3, [(5, 1)]),  # only one complete prompt fits
+                (5704, 4, 1, 4, 3, []),  # no prompt fits
+                (5704, 8192, 3, 1, 0, [(2, 1)]),  # ordinary decode needs no speculative pair
+                (0, 8192, 256, 4, 3, []),  # no free memory across ranks
             ):
-                with self.subTest(free_mib=free_mib, max_tokens=max_tokens, max_seqs=max_seqs, query_len=query_len):
+                with self.subTest(
+                    free_mib=free_mib,
+                    max_tokens=max_tokens,
+                    max_seqs=max_seqs,
+                    query_len=query_len,
+                    drafts=scheduled_drafts,
+                ):
                     mem_get_info.return_value = (free_mib << 20, 64 << 30)
                     runner = worker.model_runner
                     runner.max_num_tokens = max_tokens
                     runner.scheduler_config.max_num_seqs = max_seqs
                     runner.decode_query_len = query_len
+                    runner.vllm_config.num_scheduled_spec_tokens = scheduled_drafts
                     runner.speculative_config = (
                         SimpleNamespace(max_num_new_slots_for_drafting=0) if query_len > 1 else None
                     )
@@ -630,6 +640,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.scheduler_config.max_num_seqs = 192
             worker.model_runner.decode_query_len = 4
             worker.model_runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=1)
+            worker.model_runner.vllm_config.num_scheduled_spec_tokens = 3
             worker.model_runner.model = SimpleNamespace(_expert_offload_manager=manager)
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.vllm_config.kernel_config = MagicMock()
@@ -689,6 +700,7 @@ class TestNPUWorkerV2(TestBase):
             worker.model_runner.scheduler_config.max_num_seqs = 256
             worker.model_runner.decode_query_len = 1
             worker.model_runner.speculative_config = None
+            worker.model_runner.vllm_config.num_scheduled_spec_tokens = 0
             worker.model_runner.req_states = SimpleNamespace(
                 req_id_to_index={
                     "_warmup_0_": 0,
