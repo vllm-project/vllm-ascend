@@ -2,7 +2,7 @@ pr: 28426
 entries:
   - category: feature
     text: >-
-      On Ascend 950, set `VLLM_RELOAD_MODE=direct` and pass
-      `--quantization mxfp8` to quantize BF16 weights on the rollout
-      worker during HCCL updates. The trainer sends BF16 weights
-      without quantization scales.
+      On Ascend 950, pass `--quantization mxfp8` to quantize BF16 weights on
+      the rollout worker during HCCL updates. Set `VLLM_RELOAD_MODE=layerwise`
+      to quantize complete layers or `VLLM_RELOAD_MODE=direct` to quantize
+      each incoming tensor. The trainer sends BF16 weights without scales.

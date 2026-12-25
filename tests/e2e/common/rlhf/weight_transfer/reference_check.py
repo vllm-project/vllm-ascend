@@ -488,15 +488,27 @@ class WeightUpdateTestWorkerExtension:
         return result
 
     def snapshot_online_mxfp8(self):
-        """Check the live checkpoint methods and return graph-visible addresses."""
+        """Validate the online MXFP8 reload path and snapshot graph-visible addresses."""
+        from vllm import envs
         from vllm.model_executor.model_loader.reload.direct import reloads_directly
 
+        from vllm_ascend.quantization.methods.w8a8.online_mxfp8 import (
+            AscendMxfp8OnlineLinearMethod,
+            AscendMxfp8OnlineMoEMethod,
+        )
+
         model = self.get_model()
-        assert reloads_directly(model)
+        direct = reloads_directly(model)
+        assert ("direct" if direct else "layerwise") == envs.VLLM_RELOAD_MODE
         addresses = {}
         for prefix, layer in model.named_modules():
-            if not getattr(layer, "quantizes_on_load", False):
+            on_load = getattr(layer, "quantizes_on_load", False)
+            layerwise = isinstance(
+                getattr(layer, "quant_method", None), (AscendMxfp8OnlineLinearMethod, AscendMxfp8OnlineMoEMethod)
+            )
+            if not (on_load or layerwise):
                 continue
+            assert on_load == direct and layerwise != direct, prefix
             names = ("w13_weight", "w2_weight") if hasattr(layer, "w13_weight") else ("weight",)
             for name in names:
                 weight = getattr(layer, name)

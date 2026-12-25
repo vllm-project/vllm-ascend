@@ -45,9 +45,9 @@ def _check_spec(spec: QuantSpec | None, where: str, *, moe: bool | None = None) 
     if envs.VLLM_RELOAD_MODE == "direct":
         if spec.weight != kMxfp8Static:
             raise NotImplementedError("Ascend direct online reload only supports MXFP8.")
+        # TODO: Remove this guard when the minimum vLLM includes vllm-project/vllm#77732.
         if not hasattr(OnlineQuantizationConfig, "get_checkpoint_method"):
             raise NotImplementedError("Direct online MXFP8 requires vLLM's get_checkpoint_method hook (vLLM #77732).")
-        return None
     if spec.weight not in DEFAULT_ACTIVATIONS:
         supported = ", ".join(sorted(str(quant_key_name(key)) for key in DEFAULT_ACTIVATIONS))
         raise ValueError(
@@ -123,8 +123,6 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             return None
         if issubclass(layer_cls, ParallelLMHead):
             raise NotImplementedError("Ascend online quantization does not support lm_head.")
-        if envs.VLLM_RELOAD_MODE == "direct":
-            return super()._get_method_cls(spec, table, layer_cls)
         return _check_spec(spec, layer_cls.__name__, moe=issubclass(layer_cls, RoutedExperts))
 
     def resolve_quant_method_cls(self, layer_cls, prefix):

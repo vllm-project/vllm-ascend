@@ -154,7 +154,7 @@ accuracy_tests:
 runner_mapping:
   # Both online MXFP8 reload modes use the Ascend 950 MX quantization kernels.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/test_qwen_online_quant_hccl\.py$:
-    default: a5-4
+    default: a5-2
   # Qwen MXFP weight export and inference require Ascend 950.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8\.py$:
     default: a5-4
