@@ -22,7 +22,7 @@ from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mx
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
-from vllm_ascend.models.qwen4_exp import oscar, qsa, union_layout
+from vllm_ascend.models.qwen4_exp import oscar, qsa
 from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAIndexerFormat,
     QSAKVCacheFormat,
@@ -488,7 +488,7 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
 
 @pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both", None])
-def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cache_dtype, role):
+def test_mx_producer_uses_union_without_page_restore(monkeypatch, cache_dtype, role):
     # The padded table exceeds the page budget, but its active columns fit.
     table = torch.zeros(20, 2048, dtype=torch.int32)
     lengths = torch.full((20,), 131072, dtype=torch.int32)
@@ -523,42 +523,14 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cac
         assert torch.equal(meta.qsa_request_cu_q, starts)
         return
     meta = builder.build(0, cast(Any, common))
-    if cache_dtype == "mxfp4":
-        assert meta.qsa_request_plan is not None
-        assert not getattr(meta, "qsa_step_union_active_cols", 0)
-        return
-    assert meta.qsa_step_union_active_cols == 1024
-    assert meta.qsa_step_union_superset_ok
+    assert meta.qsa_request_plan is not None
+    assert not getattr(meta, "qsa_step_union_active_cols", 0)
+    if cache_dtype == "mxfp8":
+        assert meta.qsa_native_c8_union
     assert meta.slot_mapping.numel() == 635
     common.num_actual_tokens = 641
     with pytest.raises(ValueError, match="slot mapping is shorter"):
         builder.build(0, cast(Any, common))
-    common.num_actual_tokens = 635
-    rows = torch.zeros(635, dtype=torch.int32)
-    side = SimpleNamespace(seq_lens=lengths.clone(), logical_positions=rows, token_to_req=rows)
-    layer.kv_cache = (torch.empty(1024),)
-    layer.indexer.raw_key_cache.prefix = "raw"
-    layer.indexer.compress_ratio = 4
-    layer.topk_indices_buffer = torch.empty(635, 515, dtype=torch.int32)
-    pages = Mock(return_value=(rows[:1], rows, torch.zeros(1024, dtype=torch.int32), None))
-    monkeypatch.setattr(union_layout, "prepare_union_pages", pages)
-
-    # Sparse selections depend on the layer. Only request-level mappings can be shared.
-    layer.indexer.token_topk = 32
-    builder._prepare_request_layout(layer, meta, {"raw": side})
-    pages.assert_not_called()
-    layer.indexer.token_topk = 2048
-    builder._prepare_request_layout(layer, meta, {"raw": side})
-    # Forward must reuse the primed layout with the same active page bound.
-    qsa._prepare_step_union_layout(meta, 1024, layer.topk_indices_buffer, rows, side.seq_lens, rows)
-    pages.assert_called_once()
-    assert pages.call_args.args[4] is side.seq_lens
-    assert pages.call_args.kwargs["active_table_cols"] == 1024
-
-    meta.qsa_dense_page_layouts = {}
-    layer.indexer.token_topk = 32
-    builder._prepare_request_layout(layer, meta, {"raw": side})
-    assert meta.qsa_dense_page_layouts
 
 
 def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
@@ -612,13 +584,16 @@ def test_c4_union_reads_packed_pages(monkeypatch, dim):
     monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
     rows = torch.zeros(2, dtype=torch.int32)
     impl._dispatch_qsa(layer, q, (k, v, ks, vs), metadata, torch.empty_like(q), rows, rows, rows[:1])
+    params = dispatch.call_args.kwargs["scales"]
+    packed_q, qs = params.prepare_query(q)
+    assert packed_q.data_ptr() == packed.data_ptr()
     quant.assert_called_once()
     assert quant.call_args.kwargs["scale_alg"] == 2
     args, kwargs = dispatch.call_args
     assert args[4] is table and args[-1] is plan
-    for actual, expected in zip(args[:3], (packed, k, v)):
+    for actual, expected in zip(args[:3], (q, k, v)):
         assert actual.data_ptr() == expected.data_ptr()
-    for actual, expected in zip(kwargs["c4_scales"], (scales, ks, vs)):
+    for actual, expected in zip((qs, params.k, params.v), (scales, ks, vs)):
         assert actual.data_ptr() == expected.data_ptr()
         assert actual.dtype == torch.float8_e8m0fnu
 

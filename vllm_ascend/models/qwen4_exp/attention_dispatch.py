@@ -8,7 +8,7 @@ import torch
 from vllm_ascend.ops import gbsa
 
 from .gbsa import qsa_gbsa_attention
-from .gbsa_union import _build_union_gbsa_kwargs, qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
+from .gbsa_union import UnionScales, _build_union_gbsa_kwargs, qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
 
 
 @dataclass(frozen=True)
@@ -226,7 +226,7 @@ def dispatch_qsa_attention(
     output: torch.Tensor,
     request_plan: QSARequestPlan | None,
     *,
-    c4_scales: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    scales: UnionScales | None = None,
 ) -> torch.Tensor:
     # None is the decode-only metadata sentinel, including graph capture.
     # Device KV
@@ -260,7 +260,7 @@ def dispatch_qsa_attention(
                 output[rows],
                 request_index=batch.request_indices[0],
                 prepared=prepared,
-                c4_scales=(c4_scales[0][rows], *c4_scales[1:]) if c4_scales is not None else None,
+                scales=scales,
             )
         else:
             qsa_union_gbsa_attention_batch(
@@ -276,15 +276,18 @@ def dispatch_qsa_attention(
                 query_starts=batch.query_starts,
                 request_indices=batch.request_indices,
                 prepared=prepared,
-                c4_scales=(c4_scales[0][rows], *c4_scales[1:]) if c4_scales is not None else None,
+                scales=scales,
             )
     for start, end in request_plan.decode_spans:
         rows = slice(start, end)
-        scales = {}
-        if c4_scales is not None:
-            scales = dict(q_scale=c4_scales[0][rows], k_scale=c4_scales[1], v_scale=c4_scales[2])
+        decode_query = query[rows]
+        decode_scales = {}
+        if scales is not None:
+            decode_scales = dict(k_scale=scales.k, v_scale=scales.v, p_scale=scales.p)
+            if scales.p is None:
+                decode_query, decode_scales["q_scale"] = scales.prepare_query(decode_query)
         qsa_gbsa_attention(
-            query[rows],
+            decode_query,
             key_cache,
             value_cache,
             compact_indices[rows],
@@ -293,6 +296,6 @@ def dispatch_qsa_attention(
             logical_positions[rows],
             seq_lens,
             output[rows],
-            **scales,
+            **decode_scales,
         )
     return output

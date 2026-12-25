@@ -213,8 +213,8 @@ def test_qsa_empty_batch_clears_all_output():
 
 
 def test_qsa_unknown_plan_retains_zero_for_unwritten_rows(monkeypatch):
-    def dispatch(*args, c4_scales=None):
-        assert c4_scales is None
+    def dispatch(*args, scales=None):
+        assert scales is None
         output = args[8]
         output[0].fill_(7)
         return output

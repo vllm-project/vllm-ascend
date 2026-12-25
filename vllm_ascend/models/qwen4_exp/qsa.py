@@ -135,6 +135,7 @@ from .gbsa import (
     qsa_int8_c8_attention,
     resolve_qsa_kv_layout,
 )
+from .gbsa_union import UnionScales
 from .lightning_indexer import (
     INDEXER_MXFP4_PACKET_BYTES,
     QSAIndexerMetadataProtocol,
@@ -1328,28 +1329,24 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
         if request_plan is not None:
             table = attn_metadata.block_table
-            c4_scales = None
-            if kv_format is QSAKVCacheFormat.MXFP4_C4:
-                query = query[:num_tokens]
-                if query.dtype == torch.bfloat16:
-                    # Use the E2M1 scale threshold just below 7 to match the QSA packer.
-                    query, q_scale = torch_npu.npu_dynamic_mx_quant(
-                        query.contiguous(),
-                        dst_type=torch_npu.float4_e2m1fn_x2,
-                        block_size=MX_GROUP_SIZE,
-                        round_mode="round",
-                        scale_alg=2,
-                        dst_type_max=6.999,
+            scales = None
+            if kv_format is QSAKVCacheFormat.MXFP4_C4 or (
+                getattr(attn_metadata, "qsa_native_c8_union", False)
+                and kv_format in (QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.INT8_C8)
+                and query.dtype == output.dtype == torch.bfloat16
+            ):
+                if kv_format is QSAKVCacheFormat.INT8_C8:
+                    k_scale = kv_cache[2]
+                    scales = UnionScales(
+                        k_scale.squeeze(-1) if k_scale.ndim == 4 else k_scale, layer.fa_v.scale, layer.c8_p_scale
                     )
-                    query = query.view(torch.uint8)
                 else:
-                    query, q_scale = quantize_qsa_mxfp4(query)
-                c4_scales = (
-                    q_scale.view(torch.float8_e8m0fnu),
-                    kv_cache[2].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size // 64, 2)),
-                    kv_cache[3].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size, 2)),
-                )
-            elif kv_format in (QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.INT8_C8):
+                    scales = UnionScales(
+                        kv_cache[2].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size // 64, 2)),
+                        kv_cache[3].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size, 2)),
+                        is_c4=kv_format is QSAKVCacheFormat.MXFP4_C4,
+                    )
+            elif kv_format.is_mx or kv_format is QSAKVCacheFormat.INT8_C8:
                 if current_kv is None:
                     raise ValueError("Quantized Union prefill requires current K/V")
                 layout = _prepare_step_union_layout(
@@ -1377,7 +1374,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 seq_lens,
                 output[:num_tokens],
                 request_plan,
-                c4_scales=c4_scales,
+                scales=scales,
             )
 
         if kv_format is QSAKVCacheFormat.INT8_C8:
@@ -1499,9 +1496,6 @@ def _resolve_union_config(
         if cache is None or not _qsa_cache_is_bound(cache) or not cache:
             return None
         if index and _compact_qsa_width(member) - 3 != candidate_slots:
-            return None
-        # The shared zero-count schedule is BF16. C4 needs per-layer Union counts.
-        if cache[0].dtype == torch.uint8:
             return None
         kv_heads, layout = resolve_qsa_kv_layout(cache[0])
         layer_gbsa_metadata_config = (member.num_heads, kv_heads, member.head_dim, layout)
@@ -1661,10 +1655,15 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
             return
 
         # build() only plans quantized Union batches for a dedicated KV producer.
-        config = getattr(self, "_union_config", None) if request_plan.union_batches else None
+        # Native quantized Union needs actual layer counts and mode-specific metadata.
+        share_schedule = request_plan.union_batches and not (
+            isinstance(getattr(self, "kv_cache_spec", None), QSAMXFP4Spec)
+            or getattr(main_metadata, "qsa_native_c8_union", False)
+        )
+        config = getattr(self, "_union_config", None) if share_schedule else None
         if config is None:
             candidate_slots = _compact_qsa_width(layer) - 3
-            if request_plan.union_batches:
+            if share_schedule:
                 config = _resolve_union_config(context, layer_names, candidate_slots)
                 self._union_config = config
         if config is not None:
@@ -1784,6 +1783,13 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 phases,
             )
             if not quantized or isinstance(self.kv_cache_spec, QSAMXFP4Spec):
+                return metadata
+            if (
+                pcp_context is None
+                and isinstance(self.kv_cache_spec, (QSAInt8C8Spec, QSAMXFP8Spec))
+                and self.kv_cache_spec.head_size == MXFP8_HEAD_DIM
+            ):
+                metadata.qsa_native_c8_union = True
                 return metadata
             # For dense prefill, materialize a bounded superset of the selected
             # pages. The indexer and the Union mask still select the exact groups.

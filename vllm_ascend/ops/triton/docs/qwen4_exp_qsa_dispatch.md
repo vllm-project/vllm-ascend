@@ -5,7 +5,8 @@
 | Request | Attention path |
 | --- | --- |
 | BF16 prefill with a request plan | Union GBSA |
-| MXFP8 prefill on a dedicated KV producer with a request plan | [Restore history and overlay current BF16 rows](union_cache.md), then run Union GBSA |
+| Dedicated producer, D256 C8 with BF16 input/output and no PCP | Union GBSA reads MXFP8 (mode 6) or INT8 (mode 7) pages and scales directly |
+| Other C8 producer requests with a Union plan | [Restore history and overlay current BF16 rows](union_cache.md), then run Union GBSA |
 | MXFP4 prefill on a dedicated KV producer on Ascend 950 | Read packed K/V and E8M0 scales directly with Union GBSA mode 4 |
 | MXFP4 or MXFP8 on a consumer, combined role or standalone engine | Read packed pages directly with GBSA mode 4 or 6 respectively, including prompt tails and local prefill |
 | Direct attention, including decode-only graph replay | Standard GBSA with BF16, [A5 MXFP8](qsa.md), or Ascend 950 MXFP4 inputs |

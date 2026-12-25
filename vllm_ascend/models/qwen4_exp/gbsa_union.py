@@ -5,16 +5,65 @@ The official transformer operator package is required; decode keeps the stock GB
 Union construction stays on the device, including the exact per-query mask.
 """
 
+from dataclasses import dataclass
 from types import ModuleType
 from typing import Any
 
 import torch
 
+from vllm_ascend.ops.gbsa import GBSAQuantMode
+from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
+
 from .gbsa import resolve_qsa_kv_layout
+
+try:
+    import torch_npu
+except ImportError:  # CPU-only import environments
+    torch_npu = None
 
 UNION_SIZE = 8
 BLOCK_Y = 4
 GBSA_PAGE_SIZE = 128
+
+
+@dataclass(frozen=True)
+class UnionScales:
+    k: torch.Tensor
+    v: torch.Tensor
+    p: torch.Tensor | None = None  # INT8 uses a static probability scale.
+
+    is_c4: bool = False
+
+    @property
+    def mode(self) -> GBSAQuantMode:
+        if self.is_c4:
+            return GBSAQuantMode.FP4_E2M1_DYNAMIC_CX
+        return GBSAQuantMode.MXFP8 if self.p is None else GBSAQuantMode.INT8_QK_DYNAMIC_V_STATIC
+
+    def prepare_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.p is not None:
+            return quantize_qsa_query(query)
+        if self.is_c4 and query.dtype != torch.bfloat16:
+            from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4
+
+            return quantize_qsa_mxfp4(query)
+        if torch_npu is None:
+            raise ImportError("MX Union GBSA requires torch_npu")
+
+        if self.is_c4:
+            # The E2M1 scale threshold just below 7 matches the QSA packer.
+            q, scale = torch_npu.npu_dynamic_mx_quant(
+                query.contiguous(),
+                dst_type=torch_npu.float4_e2m1fn_x2,
+                block_size=32,
+                round_mode="round",
+                scale_alg=2,
+                dst_type_max=6.999,
+            )
+            q = q.view(torch.uint8)
+        else:
+            q, scale = torch_npu.npu_dynamic_mx_quant(query.contiguous(), dst_type=torch.float8_e4m3fn)
+        return q, scale.view(torch.float8_e8m0fnu)
 
 
 def _cann_union_inputs(compact_indices: torch.Tensor, prepared: Any) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -73,7 +122,7 @@ def _run_union_gbsa(
     *,
     max_query_length: int,
     prepared_metadata=None,
-    c4_scales: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    scales: UnionScales | None = None,
 ) -> torch.Tensor:
     """Use the same native attention contract for single and packed requests."""
     kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
@@ -89,16 +138,19 @@ def _run_union_gbsa(
     head_dim = query.shape[-1]
     quant_args = {}
     metadata = prepared_metadata
-    if c4_scales is not None:
-        head_dim = output.shape[-1]
-        if head_dim not in (192, 256) or query.shape[-1] * 2 != head_dim or query.dtype != torch.uint8:
+    if scales is not None:
+        query, q_scale = scales.prepare_query(query)
+        if scales.is_c4 and (
+            head_dim not in (192, 256) or query.shape[-1] * 2 != head_dim or query.dtype != torch.uint8
+        ):
             raise ValueError("C4 Union GBSA requires packed MXFP4 queries with logical dimension 192 or 256")
-        common["quant_mode"] = union_ops.GBSAQuantMode.FP4_E2M1_DYNAMIC_CX
+        common["quant_mode"] = scales.mode
         metadata = None
         quant_args = dict(
-            q_dequant_scale=c4_scales[0],
-            k_dequant_scale=c4_scales[1],
-            v_dequant_scale=c4_scales[2],
+            q_dequant_scale=q_scale,
+            k_dequant_scale=scales.k,
+            v_dequant_scale=scales.v,
+            p_quant_scale=scales.p,
             attention_out_dtype=output.dtype,
         )
     if metadata is None:
@@ -116,7 +168,7 @@ def _run_union_gbsa(
     # A native superset alone does not guarantee the Python wrapper accepts out.
     supports_out = "out" in (getattr(union_ops.generic_block_sparse_attention, "__kwdefaults__", None) or {})
     native_out = hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
-    output_args = {"out": output} if supports_out and native_out and output.is_contiguous() else {}
+    output_args = {"out": output} if scales is None and supports_out and native_out and output.is_contiguous() else {}
     result, _ = union_ops.generic_block_sparse_attention(
         query.contiguous(),
         key_cache,
@@ -151,7 +203,7 @@ def qsa_union_gbsa_attention(
     *,
     request_index: int,
     prepared: Any,
-    c4_scales: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    scales: UnionScales | None = None,
 ) -> torch.Tensor:
     # Lazy import isolates the optional vendor package from model discovery and
     # from stock decode/graph capture. Missing support must fail visibly.
@@ -174,7 +226,7 @@ def qsa_union_gbsa_attention(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
-        c4_scales=c4_scales,
+        scales=scales,
     )
 
 
@@ -192,7 +244,7 @@ def qsa_union_gbsa_attention_batch(
     query_starts: tuple[int, ...],
     request_indices: tuple[int, ...],
     prepared: Any,
-    c4_scales: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    scales: UnionScales | None = None,
 ) -> torch.Tensor:
     """Run adjacent packed Prefill requests in one union GBSA launch."""
     from vllm_ascend.ops import gbsa as union_ops
@@ -216,5 +268,5 @@ def qsa_union_gbsa_attention_batch(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
-        c4_scales=c4_scales,
+        scales=scales,
     )

@@ -7,8 +7,8 @@ LightningIndexerV2 ranks four-token groups with one FP32 scale per indexer
 row and head. The main attention cache stores E4M3 keys and values with
 E8M0 scales. Both paths use [QSA Triton kernels](../qwen4_exp/qsa.py).
 
-For an MXFP8 layer, a prefill-only KV producer can restore selected history
-to a temporary BF16 workspace and overlay the current K/V rows. Direct GBSA
+For D256 MXFP8 layers with BF16 queries and output, a dedicated producer without PCP
+uses native mode 6 Union GBSA. Other C8 producer paths can restore history to BF16. Direct GBSA
 consumes the persistent MXFP8 cache in quantization mode 6, including during
 decode. Layers skipped by the cache recipe can keep BF16 KV. A2/A3 INT8 C8 cache
 writes and query preparation are documented in [qwen4_exp_c8.md](qwen4_exp_c8.md).
