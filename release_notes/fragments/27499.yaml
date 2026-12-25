@@ -1,0 +1,9 @@
+pr: 27499
+entries:
+  - category: bugfix
+    text: >-
+      Engine startup no longer aborts with "HIXL initialization rollback failed"
+      when EPLB ranks reach the HIXL session handshake at different times.
+      The HIXL session timeout, which also bounds the initialization barrier, is
+      raised from 300 to 1800 seconds so the slowest rank can finish engine
+      setup, region registration and peer connection on large deployments.
