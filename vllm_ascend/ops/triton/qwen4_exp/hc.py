@@ -585,7 +585,7 @@ def _hc_combine_final_rowpair_kernel(
     HAS_INJECTION: tl.constexpr,
     FULL_BLOCK: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
-    DENSE_TILE: tl.constexpr,
+    DENSE_TILE: tl.constexpr = False,
 ) -> None:
     # Widen before stride multiplication: valid HC batches can span >2^31 elements.
     first = tl.program_id(0).to(tl.int64) * 2
