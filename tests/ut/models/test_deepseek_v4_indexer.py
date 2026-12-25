@@ -172,8 +172,9 @@ class TestIndexerCacheUpdate:
         indexer.ops.quantize_key_and_update_cache.assert_called_once_with(
             rotated_key,
             key_cache,
-            scale_cache,
+            full_cache,
             slot_mapping,
+            scale_cache=scale_cache,
         )
         indexer.ops.update_scale_cache.assert_called_once_with(
             key_scale,
@@ -406,7 +407,7 @@ class TestIndexerForward:
 
 class TestIndexerOps:
     def test_quantize_scatter_then_select_topk(self):
-        indexer_ops = AscendIndexerOps(index_topk=3, indexer_kv_dtype="fp8")
+        indexer_ops = AscendIndexerOps(index_topk=3, indexer_k_dtype=torch.int8)
         key_cache = torch.empty((1, 1, 1, 4), dtype=torch.int8)
         scale_cache = torch.empty((1, 1, 1, 1), dtype=torch.float16)
         full_cache = torch.empty((1, 1, 1, 4), dtype=torch.uint8)
@@ -426,6 +427,7 @@ class TestIndexerOps:
             qli_seqused_k=torch.tensor([1], dtype=torch.int32),
             qli_cmp_residual_k=torch.tensor([0], dtype=torch.int32),
         )
+        qli = MagicMock(return_value=(topk_indices, None))
 
         with (
             patch.object(
@@ -435,25 +437,29 @@ class TestIndexerOps:
             ) as quant_scatter,
             patch.object(
                 DeviceOperator,
+                "prepare_dsa_indexer_query",
+                side_effect=lambda value, **kwargs: value,
+            ),
+            patch.object(
+                DeviceOperator,
                 "prepare_dsa_indexer_weights",
-                side_effect=lambda value: value,
+                side_effect=lambda value, **kwargs: value,
             ),
             patch.object(
                 DeviceOperator,
                 "prepare_dsa_indexer_query_scale",
-                side_effect=lambda value, mxfp4: value,
+                side_effect=lambda value, **kwargs: value,
             ),
             patch.object(
                 DeviceOperator,
                 "prepare_dsa_indexer_key_scale",
-                side_effect=lambda value, mxfp4: value,
+                side_effect=lambda value, **kwargs: value,
             ),
             patch.object(
-                torch.ops._C_ascend,
-                "npu_quant_lightning_indexer_v2",
-                create=True,
-                return_value=(topk_indices, None),
-            ) as qli,
+                DeviceOperator,
+                "get_dsa_lightning_indexer_op",
+                return_value=qli,
+            ),
         ):
             actual = indexer_ops.quantize_update_cache_and_select_topk(
                 query,
@@ -474,7 +480,6 @@ class TestIndexerOps:
             scale_cache,
             full_cache,
             slot_mapping,
-            False,
         )
         qli_kwargs = qli.call_args.kwargs
         assert qli_kwargs["query"] is quantized_query
@@ -486,14 +491,14 @@ class TestIndexerOps:
         assert qli_kwargs["block_table"] is metadata.block_table
         assert qli_kwargs["metadata"] is metadata.qli_metadata
         assert qli_kwargs["topk"] == 3
-        assert qli_kwargs["quant_mode"] == 1
+        assert qli_kwargs["quant_mode"] == 2
         assert qli_kwargs["layout_q"] == "TND"
         assert qli_kwargs["layout_k"] == "PA_BBND"
         assert qli_kwargs["mask_mode"] == 3
         assert qli_kwargs["cmp_ratio"] == 4
 
     def test_mxfp4_select_topk_routes_to_packed_operator(self):
-        indexer_ops = AscendIndexerOps(index_topk=5, indexer_kv_dtype="mxfp4")
+        indexer_ops = AscendIndexerOps(index_topk=5, indexer_k_dtype=torch.uint8)
         query = torch.zeros((2, 2, 64), dtype=torch.uint8)
         key_cache = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
         scale_cache = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
@@ -507,31 +512,34 @@ class TestIndexerOps:
             qli_seqused_k=torch.tensor([1], dtype=torch.int32),
             qli_cmp_residual_k=torch.tensor([0], dtype=torch.int32),
         )
+        packaged_op = MagicMock(return_value=(topk_indices, None))
 
         with (
-            patch.object(DeviceOperator, "prepare_dsa_indexer_query", side_effect=lambda value, mxfp4: value),
+            patch.object(DeviceOperator, "prepare_dsa_indexer_query", side_effect=lambda value, **kwargs: value),
             patch.object(
                 DeviceOperator,
-                "dsa_indexer_select_operands",
-                side_effect=lambda key: (lambda **kwargs: (topk_indices, None), key),
-            ) as select_operands,
-            patch.object(DeviceOperator, "prepare_dsa_indexer_weights", side_effect=lambda value: value),
-            patch.object(DeviceOperator, "prepare_dsa_indexer_query_scale", side_effect=lambda value, mxfp4: value),
-            patch.object(DeviceOperator, "prepare_dsa_indexer_key_scale", side_effect=lambda value, mxfp4: value),
-            patch.object(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", create=True) as csrc_op,
+                "get_dsa_lightning_indexer_op",
+                return_value=packaged_op,
+            ),
+            patch.object(DeviceOperator, "prepare_dsa_indexer_weights", side_effect=lambda value, **kwargs: value),
+            patch.object(DeviceOperator, "prepare_dsa_indexer_query_scale", side_effect=lambda value, **kwargs: value),
+            patch.object(DeviceOperator, "prepare_dsa_indexer_key_scale", side_effect=lambda value, **kwargs: value),
         ):
             actual = indexer_ops.select_topk(query, weights, query_scale, key_cache, scale_cache, metadata)
 
         assert actual is topk_indices
-        select_operands.assert_called_once_with(key_cache)
-        csrc_op.assert_not_called()
+        packaged_op.assert_called_once()
+        kwargs = packaged_op.call_args.kwargs
+        assert kwargs["key"] is key_cache
+        assert kwargs["quant_mode"] == 5
+        assert kwargs["query_dequant_scale"] is query_scale
+        assert kwargs["key_dequant_scale"] is scale_cache
 
 
-class TestA5IndexerSelectSeams:
-    def test_a5_runs_fp8_and_mxfp4_on_the_packaged_pair(self):
-        fake_op = object()
-        fake_meta_op = object()
-        page = torch.zeros((1, 1, 1, 64), dtype=torch.uint8)
+class TestA5IndexerOperatorGetters:
+    def test_a5_routes_to_the_packaged_pair(self):
+        fake_op = MagicMock()
+        fake_meta_op = MagicMock(return_value=object())
         with (
             patch.object(
                 A5DeviceAdaptor,
@@ -540,15 +548,10 @@ class TestA5IndexerSelectSeams:
             ),
             patch.object(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", create=True) as in_tree_op,
         ):
-            # A5 fp8/mxfp4 hand the cache component over as stored and pair with
-            # the packaged QLI and metadata operators.
-            op, key = A5DeviceAdaptor.dsa_indexer_select_operands(page)
-            assert op is fake_op
-            assert key is page
-            assert A5DeviceAdaptor.dsa_indexer_uses_packaged_metadata(1) is True
-            assert A5DeviceAdaptor.dsa_indexer_uses_packaged_metadata(5) is True
-            assert A5DeviceAdaptor.dsa_indexer_uses_packaged_metadata(2) is False
-            assert A5DeviceAdaptor.get_packaged_indexer_metadata_op() is fake_meta_op
+            assert A5DeviceAdaptor.get_dsa_lightning_indexer_op() is fake_op
+            result = A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_op(quant_mode=5, device="npu:0")
+            assert result is fake_meta_op.return_value
+            fake_meta_op.assert_called_once_with(quant_mode=5)
             in_tree_op.assert_not_called()
 
 

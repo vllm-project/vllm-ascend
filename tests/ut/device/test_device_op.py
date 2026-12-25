@@ -8,7 +8,6 @@ import torch
 import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
-from vllm_ascend.attention.utils import combine_cache_components
 from vllm_ascend.device import device_op as dop
 from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -706,28 +705,27 @@ def test_a5_part1_defaults_to_fp8_writer():
     scale_cache = torch.zeros((1, 1, 1, 1), dtype=torch.float32)
     slot = torch.zeros((1,), dtype=torch.int32)
     with mock.patch.object(dop, "_write_index_key") as writer:
-        out_kv, out_scale = A5DeviceAdaptor.indexer_quant_scatter_part1(kv, key_cache, scale_cache, slot)
+        out_kv, out_scale = A5DeviceAdaptor.indexer_quant_scatter_part1(
+            kv, key_cache, None, slot, indexer_scale_cache=scale_cache
+        )
     assert out_kv is kv
     assert out_scale is None
-    writer.assert_called_once_with(False, kv, slot, key_cache, scale_cache)
+    writer.assert_called_once_with(torch.float8_e4m3fn, kv, slot, key_cache, scale_cache)
 
 
-def test_a5_warmup_writes_through_an_adjacent_fp8_cache_page():
+def test_a5_warmup_writes_fp8_dummy_cache():
     hidden = torch.zeros((2, 128), dtype=torch.bfloat16)
     slot = torch.zeros((2,), dtype=torch.int32)
     with mock.patch.object(dop, "_write_index_key") as writer:
         A5DeviceAdaptor.warmup_indexer_quant_scatter(hidden, slot)
-    mxfp4, key, written_slot, data_cache, scale_cache = writer.call_args.args
-    assert mxfp4 is False
+    dst_dtype, key, written_slot, data_cache, scale_cache = writer.call_args.args
+    assert dst_dtype == torch.float8_e4m3fn
     assert key is hidden
     torch.testing.assert_close(written_slot, torch.full_like(slot, -1))
+    assert data_cache.shape == (1, 1, 1, 128)
     assert data_cache.dtype == torch.float8_e4m3fn
+    assert scale_cache.shape == (1, 1, 1, 1)
     assert scale_cache.dtype == torch.float32
-    # The dummy row must be a valid [data | scale] page for combine_cache_components().
-    combined = combine_cache_components(data_cache, scale_cache)
-    assert combined.dtype == torch.float8_e4m3fn
-    assert combined.view(torch.uint8).shape == (1, 1, 1, 132)
-    assert combined.untyped_storage().data_ptr() == data_cache.untyped_storage().data_ptr()
 
 
 def test_write_index_key_routes_both_formats_to_the_packaged_writer():
@@ -744,8 +742,8 @@ def test_write_index_key_routes_both_formats_to_the_packaged_writer():
     mx_scale = torch.zeros((1, 1, 1, 4), dtype=torch.uint8)
 
     with mock.patch.dict(sys.modules, {"cann_ops_transformer": top_mod, "cann_ops_transformer.ops": ops_mod}):
-        dop._write_index_key(False, key, slot, fp8_data, fp8_scale)
-        dop._write_index_key(True, key, slot, mx_data, mx_scale)
+        dop._write_index_key(torch.float8_e4m3fn, key, slot, fp8_data, fp8_scale)
+        dop._write_index_key(torch.uint8, key, slot, mx_data, mx_scale)
 
     fp8_call, mx_call = raw.call_args_list
     assert fp8_call.args[0] is fp8_data
