@@ -146,16 +146,10 @@ class DeepGemmExperts:
                     f"MoonEP requires a patched DeepGEMM-Ascend wheel. Loaded {deep_gemm.__file__}. "
                     "Check whether vllm_ascend_kernels.deep_gemm shadows the standalone wheel."
                 )
-        # Use the same specialization for dry-run and forward on every EP rank.
-        low_latency = ascend_config.mega_moe_low_latency
-        if low_latency and self.max_tokens > _LOW_LATENCY_TOKEN_LIMIT:
-            raise ValueError("mega_moe_low_latency=true requires max_num_batched_tokens <= 4096")
-        if low_latency is None:
-            transfer = config.kv_transfer_config
-            decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
-            if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT:
-                low_latency = True
-        self._mode_kwargs = {} if low_latency is None else {"low_latency": low_latency}
+        transfer = config.kv_transfer_config
+        # Select one mode for the EP group from its configured role and capacity.
+        decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
+        self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
         if self.use_activation_4bit:
             try:
                 import deep_gemm_pod  # type: ignore[import-not-found]
@@ -222,11 +216,9 @@ class DeepGemmExperts:
                 buffers[key].buffer.nbytes,
                 base is not None,
             )
-            if moonep or ascend_config.mega_moe_low_latency is not None:
+            if moonep:
                 logger.info_once(
-                    "DeepGEMM MegaMoE: load_balance=%s low_latency=%s EP=%d runtime=%s",
-                    moonep,
-                    "auto" if low_latency is None else low_latency,
+                    "DeepGEMM MegaMoE: load_balance=True EP=%d runtime=%s",
                     group.world_size,
                     deep_gemm.__file__,
                 )

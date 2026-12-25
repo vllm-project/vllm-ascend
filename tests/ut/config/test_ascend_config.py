@@ -645,7 +645,6 @@ class TestAscendConfig(TestBase):
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
         self.assertFalse(ascend_config.enable_moonep)
-        self.assertIsNone(ascend_config.mega_moe_low_latency)
 
         ascend_compilation_config = ascend_config.ascend_compilation_config
         self.assertTrue(ascend_compilation_config.fuse_norm_quant)

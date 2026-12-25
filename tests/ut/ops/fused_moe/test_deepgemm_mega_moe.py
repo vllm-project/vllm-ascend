@@ -43,7 +43,6 @@ def context(backend_module):
         parallel_config=SimpleNamespace(use_ubatching=False),
         lora_config=None,
         enable_moonep=False,
-        mega_moe_low_latency=None,
         rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False),
         kv_transfer_config=None,
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
@@ -185,15 +184,6 @@ def test_moonep_rejects_unsupported_runtime_before_allocating(context, ep_size, 
     group.world_size = ep_size
     del dependency._C.get_mega_moe_balance_metrics
     with pytest.raises(error, match=message):
-        backend.DeepGemmExperts(layer())
-    dependency.SymmBuffer.assert_not_called()
-
-
-def test_moonep_low_latency_rejects_excess_capacity(context):
-    backend, config, _, dependency = context
-    config.scheduler_config.max_num_batched_tokens = 4097
-    config.enable_moonep = config.mega_moe_low_latency = True
-    with pytest.raises(ValueError, match="4096"):
         backend.DeepGemmExperts(layer())
     dependency.SymmBuffer.assert_not_called()
 
@@ -634,31 +624,27 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
 
 
 @pytest.mark.parametrize(
-    ("role", "capacity", "override", "selected"),
+    ("role", "capacity", "force_low_latency"),
     [
-        (None, 1024, None, None),
-        ("kv_both", 1024, None, None),
-        ("kv_producer", 1024, None, None),
-        ("kv_consumer", 1024, None, True),
-        ("kv_consumer", 4095, None, True),
-        ("kv_consumer", 4096, None, None),
-        ("kv_consumer", 8192, None, None),
-        ("kv_producer", 4096, True, True),
-        ("kv_consumer", 1024, False, False),
-        (None, 8192, False, False),
+        (None, 1024, False),
+        ("kv_both", 1024, False),
+        ("kv_producer", 1024, False),
+        ("kv_consumer", 1024, True),
+        ("kv_consumer", 4095, True),
+        ("kv_consumer", 4096, False),
+        ("kv_consumer", 8192, False),
     ],
 )
 @pytest.mark.parametrize("moonep", [False, True])
-def test_compile_and_apply_use_pd_mega_moe_mode(context, role, capacity, override, selected, moonep):
+def test_compile_and_apply_use_pd_mega_moe_mode(context, role, capacity, force_low_latency, moonep):
     backend, config, _, dependency = context
     config.kv_transfer_config = SimpleNamespace(kv_role=role) if role is not None else None
     config.scheduler_config.max_num_batched_tokens = capacity
     config.enable_moonep = moonep
-    config.mega_moe_low_latency = override
     item = layer()
     adapter = backend.DeepGemmExperts(item)
     assert adapter.buffer.load_balance is moonep
-    expected = {} if selected is None else {"low_latency": selected}
+    expected = {"low_latency": True} if force_low_latency else {}
     assert {k: v for k, v in dependency.fp8_fp4_mega_moe.call_args.kwargs.items() if k == "low_latency"} == expected
     with (
         patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
