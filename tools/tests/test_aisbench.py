@@ -1,3 +1,4 @@
+import runpy
 from pathlib import Path
 
 import pytest
@@ -5,8 +6,24 @@ import pytest
 from tools import aisbench
 
 
-@pytest.mark.parametrize("reasoning_effort", [None, "low"])
-def test_request_config_reasoning_effort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reasoning_effort: str | None):
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, {}),
+        ({"thinking": True}, {"chat_template_kwargs": {"thinking": True}}),
+        (
+            {"thinking": "true", "reasoning_effort": "low"},
+            {"chat_template_kwargs": {"thinking": True}, "reasoning_effort": "low"},
+        ),
+        ({"thinking": False}, {"chat_template_kwargs": {"thinking": False}}),
+        ({"thinking": "false"}, {"chat_template_kwargs": {"thinking": False}}),
+        (
+            {"seed": 0, "top_k": 0, "min_p": 0.0, "presence_penalty": 0.0},
+            {"seed": 0, "top_k": 0, "min_p": 0.0, "presence_penalty": 0.0},
+        ),
+    ],
+)
+def test_request_config_generation_kwargs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options, expected):
     request_conf = tmp_path / "vllm_api_general_chat.py"
     request_conf.write_text(
         "model='test',\n"
@@ -18,7 +35,7 @@ def test_request_config_reasoning_effort(tmp_path: Path, monkeypatch: pytest.Mon
         "generation_kwargs=dict(\n"
         "    temperature=0,\n"
         "    ignore_eos=False,\n"
-        "),\n",
+        ")\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(aisbench, "REQUEST_CONF_DIR", str(tmp_path))
@@ -37,21 +54,18 @@ def test_request_config_reasoning_effort(tmp_path: Path, monkeypatch: pytest.Mon
         min_p=None,
         presence_penalty=None,
         repetition_penalty=None,
-        thinking=True,
-        reasoning_effort=reasoning_effort,
+        thinking=None,
+        reasoning_effort=None,
         task_type="accuracy",
         temperature=None,
         no_pred=False,
     )
 
+    runner.__dict__.update(options)
     runner._init_request_conf()
 
-    content = (tmp_path / "vllm_api_general_chat_custom.py").read_text(encoding="utf-8")
-    assert 'chat_template_kwargs={"thinking": True}' in content
-    if reasoning_effort is None:
-        assert "reasoning_effort=" not in content
-    else:
-        assert 'reasoning_effort="low"' in content
+    config = runpy.run_path(str(tmp_path / "vllm_api_general_chat_custom.py"))
+    assert config["generation_kwargs"] == {"temperature": 0.6, "ignore_eos": False, **expected}
 
 
 _SYNTHETIC_TOKENID_TEMPLATE = """from ais_bench.benchmark.datasets import SyntheticDataset
