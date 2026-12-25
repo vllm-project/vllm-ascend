@@ -70,6 +70,7 @@ def harness():
         patch.object(mmrs, "get_forward_context", return_value=context),
         patch.object(mmrs, "get_current_vllm_config", return_value=make_config()),
         patch.object(mmrs, "get_current_hardware_profile", return_value=profile),
+        patch.object(mmrs, "get_ascend_config", return_value=SimpleNamespace(enable_mmrs_fusion=True)),
         patch.object(mmrs, "use_cann_megamoe", return_value=False),
         patch.object(
             mmrs.torch_npu, "get_npu_format", return_value=mmrs.ACL_FORMAT_FRACTAL_ND, create=True
@@ -311,6 +312,40 @@ def test_non_parallel_input_is_split_before_fallback(harness):
     torch.testing.assert_close(applied, x[:, :256].contiguous())
     torch.testing.assert_close(output, h.scatter(h.projection(h.layer, x[:, :256], None)))
     h.fused.assert_not_called()
+
+
+def test_config_switch_disables_fusion(harness):
+    # enable_mmrs_fusion=false is the explicit opt-out (escape hatch) for
+    # deployments where another MC2-family operator holds the AI CPU (KFC)
+    # comm resources and the fused kernel fails with 507018. The op stays
+    # installed so aligned decode batches keep the sharded direct write;
+    # every batch falls back to plain MM + ReduceScatter.
+    h = harness
+    ascend_config = SimpleNamespace(enable_mmrs_fusion=False)
+    with patch.object(mmrs, "get_ascend_config", return_value=ascend_config):
+        op = make_op(h.layer)
+    assert op._static_reason == "disabled by enable_mmrs_fusion=false"
+    assert op.enabled is False
+    assert op._block_fused_kernel is False
+    x = torch.ones(4, 256, dtype=torch.bfloat16)
+    torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
+    h.fused.assert_not_called()
+    h.reduce_scatter.assert_called_once()
+
+
+def test_config_switch_default_keeps_fusion(harness):
+    # Default (absent from additional_config) resolves to True, so the gating
+    # behavior stays bit-identical with the pre-switch status quo.
+    h = harness
+    ascend_config = SimpleNamespace(enable_mmrs_fusion=True)
+    with patch.object(mmrs, "get_ascend_config", return_value=ascend_config):
+        op = make_op(h.layer)
+    assert op._static_reason is None
+    assert op.enabled is True
+    x = torch.arange(3 * 256).remainder(4).reshape(3, 256).to(torch.bfloat16)
+    torch.testing.assert_close(op.run(x), h.scatter(h.projection(h.layer, x, None)))
+    h.fused.assert_called_once()
+    h.reduce_scatter.assert_not_called()
 
 
 def test_megamoe_blocks_the_fused_kernel_but_keeps_the_op(harness):

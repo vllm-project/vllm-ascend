@@ -14,6 +14,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -73,6 +74,11 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
         layer = self.layer
+        # Explicit opt-out wins over every automatic gate: an escape hatch for
+        # deployments where another MC2-family operator holds the AI CPU (KFC)
+        # comm resources and the fused kernel fails with 507018.
+        if not get_ascend_config().enable_mmrs_fusion:
+            return "disabled by enable_mmrs_fusion=false"
         if self._previous_op is not None:
             return "an existing custom linear op owns the communication"
         if layer.reduce_results or not layer.input_is_parallel or layer.disable_tp:
