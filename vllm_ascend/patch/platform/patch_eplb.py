@@ -657,7 +657,11 @@ def _wrap_async_worker(original_worker):
                         if isinstance(communicator, AscendHixlEplbCommunicator):
                             communicator.set_consumed_event(None)
                     with gpu_sync_allowed():
-                        stream.synchronize()
+                        wait = getattr(communicator, "wait_for_completion", None)
+                        if wait is None:
+                            stream.synchronize()
+                        else:
+                            wait(stream, metadata)
                     consumed_event = _async_worker.CpuGpuEvent()
                     model_state.pending_result = _AscendAsyncLayerResult(
                         layer_idx=layer_idx,
