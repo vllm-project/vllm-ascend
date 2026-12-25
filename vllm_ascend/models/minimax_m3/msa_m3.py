@@ -280,7 +280,7 @@ def _is_minimax_m3_fp8_kv_cache(vllm_config: VllmConfig | None) -> bool:
 
 class AscendMiniMaxM3DenseBackend(AscendAttentionBackend):
     get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
-    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
+    get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
@@ -972,8 +972,8 @@ class AscendMiniMaxM3Indexer(nn.Module):
 
 
 class AscendMiniMaxM3SparseBackend(KVCacheViewMixin, AttentionBackend):
-    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
     uses_contiguous_cache_components = True
+    get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",

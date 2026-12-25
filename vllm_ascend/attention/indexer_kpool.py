@@ -814,15 +814,14 @@ class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return _SUPPORTED_KV_CACHE_LAYOUTS
 
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AscendMLAAttentionSpec | MLAAttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe compressed indexer keys (and optional per-state scales) in physical [B, N, H, C] order."""
-        if layout not in _SUPPORTED_KV_CACHE_LAYOUTS:
+    @classmethod
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+        """Slice compressed indexer keys (and optional per-state scales) in physical [B, N, H, C] order."""
+        del transfer
+        layout, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
+            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+        )
+        if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
             raise ValueError(f"Indexer KPool cache does not support KV cache layout {layout.name}.")
         if spec.num_kv_heads != 1:
             raise ValueError(f"Indexer KPool cache requires one KV head, got {spec.num_kv_heads}.")
@@ -839,8 +838,11 @@ class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
         scale_dim = getattr(spec, "scale_dim", 0)
         if scale_dim:
             assert isinstance(spec, AscendMLAAttentionSpec)
-            return (key_shape, (blocks, states, spec.num_kv_heads, scale_dim)), (spec.dtype, spec.scale_dtype)
-        return (key_shape,), (spec.dtype,)
+            shapes = (key_shape, (blocks, states, spec.num_kv_heads, scale_dim))
+            dtypes = (spec.dtype, spec.scale_dtype)
+        else:
+            shapes, dtypes = (key_shape,), (spec.dtype,)
+        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
 
     @staticmethod
     def get_kv_cache_shape(
@@ -1040,18 +1042,18 @@ class AscendIndexerKPoolTailBackend(KVCacheViewMixin, AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return _SUPPORTED_KV_CACHE_LAYOUTS
 
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AscendIndexerKPoolTailSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe the per-request FP32 [k | gate] tail ring over shared small pages."""
-        del kernel_block_size
-        if layout not in _SUPPORTED_KV_CACHE_LAYOUTS:
+    @classmethod
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+        """Slice the per-request FP32 [k | gate] tail ring over shared small pages."""
+        del transfer
+        layout, num_blocks, _, planes = cls._resolve_page_grid(
+            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+        )
+        if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
             raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {layout.name}.")
-        return ((num_blocks, spec.ring_capacity, 2 * spec.head_size),), (spec.dtype,)
+        shapes = ((num_blocks, spec.ring_capacity, 2 * spec.head_size),)
+        dtypes = (spec.dtype,)
+        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
 
     @staticmethod
     def get_kv_cache_shape(

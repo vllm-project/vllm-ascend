@@ -384,9 +384,10 @@ def test_dspark_c8_draft_uses_dense_fp8_regions_without_changing_target_groups()
         assert tensor.layer_stride == plan.num_blocks * draft_page_bytes
         assert tensor.offset == plan.num_blocks * (target_bytes + i * draft_page_bytes)
         spec = groups[0].kv_cache_spec.kv_cache_specs[tensor.layers[0]]
-        shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(spec, plan.num_blocks, kernel_block_size=128)
-        assert shapes == ((24, 128, 1, 576),)
-        assert dtypes == (torch.float8_e4m3fn,)
+        raw = torch.empty(plan.num_blocks * spec.page_size_bytes, dtype=torch.int8)
+        views = spec.split(raw, kernel_block_size=128)
+        assert tuple(v.shape for v in views) == ((24, 128, 1, 576),)
+        assert tuple(v.dtype for v in views) == (torch.float8_e4m3fn,)
     assert draft_tensors[-1].offset + draft_tensors[-1].layer_stride == plan.kv_cache_tensors[0].size
 
 

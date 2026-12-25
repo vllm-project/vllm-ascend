@@ -174,7 +174,7 @@ class AscendFlashAttentionBackend(AscendAttentionBackend):
         return True
 
     get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
-    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
+    get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
 
     @staticmethod
     def get_supported_head_sizes():

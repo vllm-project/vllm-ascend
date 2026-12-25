@@ -43,7 +43,11 @@ class NanoSparseBackend(AscendAttentionBackend):
         layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, config=config))
 
     @classmethod
-    def get_runtime_shapes_and_dtypes(cls, spec, num_blocks, layout=None, kernel_block_size=None):
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+        del transfer
+        _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
+            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+        )
         block = spec.block_size if kernel_block_size is None else kernel_block_size
         if (
             block <= 0
@@ -54,7 +58,9 @@ class NanoSparseBackend(AscendAttentionBackend):
         ):
             raise ValueError("Invalid Nano sparse MQA cache geometry")
         blocks = num_blocks * (spec.block_size // block)
-        return ((blocks, block, _PAGE_WIDTH),), (spec.dtype,)
+        shapes = ((blocks, block, _PAGE_WIDTH),)
+        dtypes = (spec.dtype,)
+        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
 
 
 class NanoSparseAttention(Attention):

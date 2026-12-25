@@ -110,7 +110,7 @@ from vllm_ascend.worker.v2.utils import AscendV2KVBlockZeroer
 
 
 class SparseAttentionBackend(AscendAttentionBackend):
-    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
+    get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
     uses_contiguous_cache_components = True
 
     @classmethod
@@ -2441,14 +2441,20 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     ids=["sfa-bf16", "sfa-c8", "dense-mla-component-major", "dense-mla-token-interleaved"],
 )
 def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_cache_layout):
-    from tests.ut.kvpp_utils import indexer_name, layer_name, make_attention_cache_case, make_cache_config
+    from tests.ut.kvpp_utils import (
+        indexer_name,
+        layer_name,
+        make_attention_cache_case,
+        make_cache_config,
+        make_layer_cache_configs,
+    )
     from vllm_ascend.worker import kv_cache_placement
 
     dense_mla = mla_cache_layout is not None
     config, specs, layers = make_attention_cache_case(packed, mla_cache_layout=mla_cache_layout)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_args, **_kwargs: layers)
-    plan = kv_cache_placement.create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=1)
+    plan = kv_cache_placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), kvpp_rank=1)
     worker_config = kv_cache_placement.apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
@@ -3215,10 +3221,11 @@ def test_qfa_int8_rejects_incompatible_packet_geometry(monkeypatch):
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     original = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
     spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
+    page = torch.empty(2, 2, spec.block_size, spec.head_size, dtype=spec.dtype)
     with pytest.raises(ValueError, match="equal K and V head sizes"):
-        AscendAttentionBackend.get_runtime_shapes_and_dtypes(replace(spec, head_size_v=128), 2)
+        AscendAttentionBackend.get_kv_cache_view(replace(spec, head_size_v=128), page)
     with pytest.raises(ValueError, match="must divide"):
-        AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 2, kernel_block_size=192)
+        AscendAttentionBackend.get_kv_cache_view(spec, page, size=192)
 
 
 @pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8", "int8"])
@@ -3233,10 +3240,11 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
     assert type(spec) is (AttentionSpec if cache_dtype == "int8" else AscendGQASpec)
     assert spec.dtype == original.dtype
     assert spec.state_content_bytes is None
+    page = torch.empty(2, spec.num_kv_heads, spec.block_size, spec.head_size + spec.head_size_v, dtype=original.dtype)
     with set_current_vllm_config(config):
-        shapes, dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 2)
-    assert shapes == ((2, 512, 2, 64),) * 2
-    assert dtypes == (original.dtype,) * 2
+        views = AscendAttentionBackend.get_kv_cache_view(spec, page)
+    assert tuple(v.shape for v in views) == ((2, 512, 2, 64),) * 2
+    assert tuple(v.dtype for v in views) == (original.dtype,) * 2
 
 
 @pytest.mark.parametrize(
@@ -3947,7 +3955,7 @@ def test_mla_cache_view_matches_group_kernel_pages(monkeypatch, manager_block_si
 
 def test_main_allocator_preserves_each_backend_kernel_size(monkeypatch):
     class LargerPageBackend(AscendAttentionBackend):
-        get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
+        get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
 
         @staticmethod
         def get_supported_kernel_block_sizes(kv_cache_spec=None):
@@ -4276,11 +4284,12 @@ def test_indexer_spec_counts_only_local_replicated_kernel_pages():
     )
     assert spec.num_states == 256
     assert spec.get_num_kernel_states(128) == 64
-    shapes, dtypes = spec.get_runtime_shapes_and_dtypes(2, 128)
-    assert shapes == ((12, 128, 1, 64), (12, 128, 1, 2, 2))
-    assert dtypes == (torch.int8, torch.float16)
+    raw = torch.empty(2 * spec.page_size_bytes, dtype=torch.int8)
+    views = spec.split(raw, 128)
+    assert tuple(v.shape for v in views) == ((12, 128, 1, 64), (12, 128, 1, 2, 2))
+    assert tuple(v.dtype for v in views) == (torch.int8, torch.float16)
     with pytest.raises(ValueError, match="local block size"):
-        spec.get_runtime_shapes_and_dtypes(2, 512)
+        spec.split(raw, 512)
 
 
 def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():

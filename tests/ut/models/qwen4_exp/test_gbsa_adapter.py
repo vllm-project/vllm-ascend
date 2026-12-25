@@ -46,15 +46,12 @@ def _make_qsa_kernel_page_cache(
         head_size_v=head_size_v,
         dtype=dtype,
     )
-    shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(
-        spec,
-        num_blocks,
-        kernel_block_size=kernel_block_size,
-    )
     kernel_pages = manager_block_size // kernel_block_size
     assert block_stride % kernel_pages == 0
     raw = backing[storage_offset : storage_offset + num_blocks * block_stride]
-    key, value = create_cache_component_views(raw, shapes, dtypes, block_stride // kernel_pages)
+    page_stride = block_stride // kernel_pages
+    page = raw.view(torch.int8).as_strided((num_blocks, 1, manager_block_size, spec.page_size_bytes // manager_block_size), (block_stride, spec.page_size_bytes // manager_block_size, spec.page_size_bytes // manager_block_size, 1))
+    key, value = AscendQSABackend.get_kv_cache_view(spec, page, size=kernel_block_size)
     return key, value
 
 

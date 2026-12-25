@@ -16,15 +16,21 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
-from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendMiniMaxM3Int8CacheSpec,
+    AscendSFAIndexerCacheSpec,
+    create_cache_component_views,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -253,21 +259,9 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
     num_blocks = 2
     raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
     if qsa:
-        # QSA INT8 C8 pages hold K, V and the FP32 K-scale bank. The per-page
-        # view builder moved into the unified allocation path (#23115), so the
-        # physical layout is described here explicitly: one 128-token kernel
-        # page per manager block, K/V in the layout's order, then K scales.
-        page_shape = (
-            (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
-            if layout == "BLHNC"
-            else (num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
-        )
-        caches = create_cache_component_views(
-            raw,
-            (page_shape, page_shape, (num_blocks, spec.num_kv_heads, spec.block_size, 1)),
-            (torch.int8, torch.int8, torch.float32),
-            spec.page_size_bytes,
-        )
+        row_bytes = spec.page_size_bytes // spec.num_states
+        page = raw.as_strided((num_blocks, 1, spec.num_states, row_bytes), (spec.page_size_bytes, spec.page_size_bytes, row_bytes, 1))
+        caches = AscendQSABackend.get_kv_cache_view(spec, page, layout=layout)
     else:
         caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)

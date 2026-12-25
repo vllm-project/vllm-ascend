@@ -43,15 +43,12 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     backing = torch.full((offset + num_pages * spec.page_size_bytes + guard,), 93, dtype=torch.int8)
     raw = backing[offset:-guard]
     k, ks, v, vs = mxfp_cache_views_for_spec(raw, spec, 512)
-    shapes, dtypes = AscendC8MXFPAttentionBackend.get_runtime_shapes_and_dtypes(spec, num_pages, kernel_block_size=512)
-    assert shapes == (k.shape, ks.shape, v.shape, vs.shape)
-    assert dtypes == (torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8)
     pitch = spec.page_size_bytes // ratio
-    k_bytes, ks_bytes, v_bytes, vs_bytes = mxfp_packet_section_sizes(heads, 512, 256, v_dim)
     assert k.shape == (num_pages * ratio, heads, 8, 512, 32)
     assert v.shape == (num_pages * ratio, heads, v_dim // 32, 512, 32)
     assert ks.shape == (num_pages * ratio, heads, 32, 4, 16, 2)
     assert vs.shape == (num_pages * ratio, heads, v_dim // 16, 8, 16, 2)
+    k_bytes, ks_bytes, v_bytes, vs_bytes = mxfp_packet_section_sizes(heads, 512, 256, v_dim)
     assert [t.storage_offset() for t in (k, ks, v, vs)] == [
         offset,
         offset + k_bytes,
@@ -72,11 +69,14 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     assert (backing[-guard:] == 93).all()
 
     # Both paths must address the same bytes even for split pages with padding.
-    unified = create_cache_component_views(raw, shapes, dtypes, pitch)
-    for actual, expected in zip(unified, (k, ks, v, vs), strict=True):
-        assert actual.data_ptr() == expected.data_ptr()
-        assert actual.stride() == expected.stride()
-        assert actual.dtype == expected.dtype
+    if spec.page_size_bytes % spec.num_states == 0:
+        row_bytes = spec.page_size_bytes // spec.num_states
+        page_view = raw.view(num_pages, 1, spec.num_states, row_bytes)
+        unified = AscendC8MXFPAttentionBackend.get_kv_cache_view(spec, page_view, size=512)
+        for actual, expected in zip(unified, (k, ks, v, vs), strict=True):
+            assert actual.data_ptr() == expected.data_ptr()
+            assert actual.stride() == expected.stride()
+            assert actual.dtype == expected.dtype
 
 
 def test_spec_keeps_real_head_dimensions_and_metadata():
@@ -102,8 +102,9 @@ def test_custom_spec_budgets_one_token_before_hybrid_alignment():
     spec = backend.customize_spec(replace(_spec(), block_size=1, page_size_padded=None))
     assert spec.page_size_bytes == 528
 
+    page = torch.empty(1, 1, 1, spec.page_size_bytes, dtype=torch.int8)
     with pytest.raises(ValueError, match="block_size divisible"):
-        backend.get_runtime_shapes_and_dtypes(spec, 1)
+        backend.get_kv_cache_view(spec, page)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 8])

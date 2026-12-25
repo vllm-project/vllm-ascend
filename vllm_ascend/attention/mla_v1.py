@@ -167,18 +167,14 @@ class AscendMLABackend(KVCacheViewMixin, AttentionBackend):
     def uses_contiguous_cache_components(spec: AscendMLAAttentionSpec) -> bool:
         return spec.contiguous_cache_components
 
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AscendMLAAttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    @classmethod
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
         """MLA kernels consume physical [B, N, H, C] views in storage dtype elements."""
-        del layout
         if spec.mla_cache_layout is None:
             raise ValueError("MLA runtime views require an explicit mla_cache_layout.")
-        return spec.get_runtime_shapes_and_dtypes(num_blocks, kernel_block_size)
+        return super().get_kv_cache_view(
+            spec, page, layout=layout, config=config, size=size, transfer=transfer, name=name
+        )
 
     @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:

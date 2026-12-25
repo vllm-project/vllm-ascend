@@ -324,15 +324,13 @@ class AscendDSABackend(KVCacheViewMixin, AttentionBackend):
         # LBNHC and LBHNC; keep LBNHC first as the default physical order.
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
 
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Return physical [B, N, H, C] data and optional scale shapes and dtypes."""
-        del layout
+    @classmethod
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+        """Return physical [B, N, H, C] data and optional scale views."""
+        del transfer
+        _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
+            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+        )
         blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
         prefix = (blocks, states, heads)
         shapes: KVCacheRuntimeShapes = ((*prefix, spec.head_size),)
@@ -340,7 +338,7 @@ class AscendDSABackend(KVCacheViewMixin, AttentionBackend):
         if getattr(spec, "scale_dim", 0):
             shapes += ((*prefix, spec.scale_dim),)
             dtypes += (spec.scale_dtype,)
-        return shapes, dtypes
+        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
 
     @staticmethod
     def get_scale_shape(num_blocks: int, block_size: int, scale_size: int) -> tuple[int, ...]:
