@@ -518,8 +518,9 @@ class MooncakeBackend(Backend):
                 self._uses_global_te = False
                 self._registered_regions.clear()
                 self._released_regions.clear()
-                if self._circuit_breaker is not None:
-                    self._circuit_breaker.reset()
+                breaker = getattr(self, "_circuit_breaker", None)
+                if breaker is not None:
+                    breaker.reset()
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
@@ -787,7 +788,7 @@ class MooncakeBackend(Backend):
                 len(keys),
             )
             return [0] * len(keys)
-        breaker = self._circuit_breaker
+        breaker = getattr(self, "_circuit_breaker", None)
         token: CallToken | None = None
         if breaker is not None:
             token = breaker.acquire("metadata")
@@ -874,7 +875,7 @@ class MooncakeBackend(Backend):
         if not callable(method):
             raise RuntimeError(f"Mooncake client does not support {operation}")
         circuit_op = _CIRCUIT_BROKEN_LAYERWISE_OPS.get(operation)
-        breaker = self._circuit_breaker if circuit_op is not None else None
+        breaker = getattr(self, "_circuit_breaker", None) if circuit_op is not None else None
         token: CallToken | None = None
         if breaker is not None and circuit_op is not None:
             token = breaker.acquire(circuit_op)
@@ -973,7 +974,7 @@ class MooncakeBackend(Backend):
         # hint; mooncake placement is governed by its own replicate config.
         self.ensure_initialized()
         assert self.store is not None
-        breaker = self._circuit_breaker
+        breaker = getattr(self, "_circuit_breaker", None)
         token: CallToken | None = None
         if breaker is not None:
             token = breaker.acquire("transfer")
@@ -1043,7 +1044,7 @@ class MooncakeBackend(Backend):
             logger.debug("Failed to get key details. keys=%s", keys)
             return
         assert self.store is not None
-        breaker = self._circuit_breaker
+        breaker = getattr(self, "_circuit_breaker", None)
         token: CallToken | None = None
         if breaker is not None:
             token = breaker.acquire("transfer")
