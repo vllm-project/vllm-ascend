@@ -1,0 +1,10 @@
+pr: 28383
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a startup failure on hybrid mamba models (e.g. Qwen3.8-Flash-Next
+      with PD disaggregation): decode nodes launched with prefix caching
+      disabled after a prefix-caching-enabled pass no longer abort during
+      VllmConfig construction with "--mamba-block-size can only be set with
+      --enable-prefix-caching" even though the option was never set. No
+      configuration change is required.
