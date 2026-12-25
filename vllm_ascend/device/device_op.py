@@ -1299,6 +1299,7 @@ class BaseDeviceAdaptor:
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
+    _mega_mhc_ops = None
 
     @classmethod
     def megamhc(
@@ -1325,8 +1326,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if not deepgemm_enabled or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
             return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
 
-        from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
+        if cls._mega_mhc_ops is None:
+            from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 
+            cls._mega_mhc_ops = (mega_mhc, mega_mhc_qkv)
+        mega_mhc, mega_mhc_qkv = cls._mega_mhc_ops
         args = (
             x,
             residual,
