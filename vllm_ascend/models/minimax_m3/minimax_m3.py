@@ -636,22 +636,16 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         if self.main_kv_cache_format == "a8c4":
             views = cached_compact_a8c4_cache_views(self, self.kv_cache)
             compact_cache_scatter(k_insert, v_insert, self.kv_cache, slots, views=views)
-        elif self.main_kv_cache_format == "fp8_bnbd":
-            from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import scatter_fp8_bnbd
-
-            scatter_fp8_bnbd(
-                _cast_for_cache(k_insert, key_cache),
-                _cast_for_cache(v_insert, value_cache),
-                fp8_bnbd_views(self.kv_cache),
-                slots,
-            )
         else:
             if key_cache.dtype == torch.int8:
                 k_insert, v_insert = self._quantize_kv_int8(k_insert, v_insert, self.kv_cache[2], slots)
             else:
                 k_insert = _cast_for_cache(k_insert, key_cache)
                 v_insert = _cast_for_cache(v_insert, value_cache)
-            DeviceOperator.reshape_and_cache(k_insert, v_insert, key_cache, value_cache, slots)
+            use_bnsd = self.main_kv_cache_format == "fp8_bnbd"
+            if use_bnsd:
+                key_cache, value_cache = fp8_bnbd_views(self.kv_cache)
+            DeviceOperator.reshape_and_cache(k_insert, v_insert, key_cache, value_cache, slots, use_bnsd=use_bnsd)
 
         idx_caches = self.indexer.index_cache.kv_cache
         if self.indexer.impl.use_mxfp4:
