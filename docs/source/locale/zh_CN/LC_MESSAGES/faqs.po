@@ -211,9 +211,6 @@ msgstr ""
 "- Atlas 200I A2（Ascend-cann-kernels-310b）尚未规划\n"
 "- Ascend 910、Ascend 910 Pro B（Ascend-cann-kernels-910）尚未规划"
 
-msgid "#### Load Docker Images for offline environment"
-msgstr "#### 为离线环境加载 Docker 镜像"
-
 msgid "### 4. How to get in touch with our community?"
 msgstr "### 4. 如何与我们的社区取得联系？"
 
@@ -771,3 +768,9 @@ msgid ""
 msgstr ""
 "请在不同的端口上逐个启动实例。在启动下一个实例之前，使用 `npu-smi info` "
 "检查空闲的片上内存。如果启动时空闲的片上内存低于新实例的预算，请降低每个实例的利用率预算，或减少运行的实例数量。"
+
+msgid ""
+"#### Load Docker Images for offline environment {: #load-docker-images-for-"
+"offline-environment }"
+msgstr ""
+"#### 为离线环境加载 Docker 镜像 {: #load-docker-images-for-offline-environment }"
