@@ -16,6 +16,8 @@ This document describes how to deploy and verify GLM-5.4 on [Ascend 950DT produc
 
 GLM-5.4 support in vLLM Ascend is **experimental**. Use the [container image](#4-installation) for your hardware to evaluate the configurations in this guide. These images include the GLM-5.4 implementation required by the examples.
 
+For a single node with eight Ascend 950DT NPUs, see the [experimental MXFP4 + FP8 example](GLM5.4-MXFP4.md).
+
 ## 2 Supported Features
 
 Refer to the [Supported Features List](../../user_guide/support_matrix/supported_models.md) for the GLM-5.4 feature matrix.

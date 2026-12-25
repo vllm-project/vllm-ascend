@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "glm54-mxfp4-ascend"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+glm54_mxfp4_ascend = "glm54_mxfp4:register"
+
+[tool.setuptools]
+packages = ["glm54_mxfp4"]
