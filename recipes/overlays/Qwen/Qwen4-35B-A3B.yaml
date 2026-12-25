@@ -20,7 +20,7 @@ hardware_notes:
   ascend_910b:
     title: vLLM Ascend A2 image required
     body: |-
-      Pin quay.io/ascend/vllm-ascend:qwen4-35b-a3b (A2) - the NVIDIA pip wheel cannot run on Ascend NPU.
+      Pin quay.io/ascend/vllm-ascend:nightly-main (A2) - the NVIDIA pip wheel cannot run on Ascend NPU.
       W4A8 (ModelSlim) served on Ascend NPU with TP2, checkpoint via ModelScope.
       Set HCCL_BUFFSIZE=1024 before launch.
 notes:
@@ -50,6 +50,20 @@ notes:
       ```bash
       curl --fail http://127.0.0.1:8062/v1/models
       ```
+  - title: Set a 1M-token context limit
+    when:
+      hardware: [ascend_910c, ascend_950dt]
+      strategies: [pd_cluster]
+      variants: [ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]
+    body: |-
+      For long requests, replace `--max-model-len 135168` (A3) or `--max-model-len 143360` (950DT)
+      with `--max-model-len 1000000` in both the Prefill and Decode commands.
+      This limit includes the prompt and generated tokens. Check that both roles
+      have enough KV cache for the target length before increasing concurrency.
+  - when: {hardware: [ascend_910c, ascend_950dt], variants: [ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]}
+    title: Optional static kernel for higher decode performance
+    body: |-
+      For PD disaggregation, `enable_static_kernel` is set to `false` on Decode by default to shorten cold-start compilation time. To further improve decode performance in long-running deployments, set `"enable_static_kernel": true` under `ascend_compilation_config` in Decode's `--additional-config` (expect longer initial graph capture and static-kernel compilation).
 features:
   spec_decoding:
     hardware_overrides:
@@ -131,20 +145,20 @@ presets:
       - '--master-port'
       - '29950'
       - '--block-size'
-      - '1024'
+      - '2048'
       - '--max-model-len'
       - '1048576'
       - '--max-num-seqs'
       - '8'
       - '--max-num-batched-tokens'
-      - '8192'
+      - '4096'
       - '--gpu-memory-utilization'
       - '0.9'
       - '--enable-chunked-prefill'
       - '--engram-config'
       - '{"cpu_offload":true,"dp_shared_memory":false}'
       - '--compilation-config'
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64]}'
+      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       - '--additional-config'
       - '{"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"enable_fused_mc2":0,"ascend_compilation_config":{"enable_static_kernel":false,"enable_super_kernel":false}}'
     env:
@@ -209,12 +223,14 @@ presets:
       - 'ascend'
       - '--kv-cache-dtype'
       - 'auto'
+      - '--block-size'
+      - '2048'
       - '--max-model-len'
       - '135168'
       - '--max-num-seqs'
       - '64'
       - '--max-num-batched-tokens'
-      - '8192'
+      - '4096'
       - '--gpu-memory-utilization'
       - '0.9'
       - '--async-scheduling'
@@ -227,7 +243,7 @@ presets:
       PYTHONHASHSEED: '0'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       VLLM_ASCEND_PLE_BACKEND: torch
-      VLLM_KV_CACHE_LAYOUT: BLHNC
+      VLLM_KV_CACHE_LAYOUT: LBHNC
       VLLM_LOGGING_LEVEL: INFO
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
       ACL_OP_INIT_MODE: '1'
@@ -298,7 +314,6 @@ presets:
         data_parallel_lb: internal
         devices: [2, 3]
         instances: [{engine_id: '2'}]
-        remove_args: ['--enable-prefix-caching']
         args:
           - '--host'
           - '$DECODE_NODE_1'
@@ -312,7 +327,7 @@ presets:
           - '$DECODE_NODE_1'
           - '--master-port'
           - '29460'
-          - '--no-enable-prefix-caching'
+          - '--enable-prefix-caching'
         env:
           VLLM_HOST_IP: '$DECODE_NODE_1'
           HCCL_IF_IP: '$DECODE_NODE_1'
@@ -328,7 +343,6 @@ presets:
             cpu_offload: true
             dp_shared_memory: true
           --compilation-config:
-            decode_cudagraph_capture_request_sizes: [1, 2, 4, 8, 9, 12, 16, 24, 32, 48, 64]
             cudagraph_mode: FULL_DECODE_ONLY
           --additional-config:
             enable_flashcomm1: true
@@ -340,7 +354,7 @@ presets:
             ascend_compilation_config:
               fuse_norm_quant: false
               enable_npugraph_ex: true
-              enable_static_kernel: true
+              enable_static_kernel: false
               enable_super_kernel: false
           --speculative-config:
             method: mtp
@@ -399,7 +413,7 @@ presets:
       - '--max-num-batched-tokens'
       - '8192'
       - '--gpu-memory-utilization'
-      - '0.9'
+      - '0.85'
       - '--compilation-config'
       - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
     env:
@@ -475,7 +489,7 @@ presets:
           - '--master-port'
           - '29612'
           - '--gpu-memory-utilization'
-          - '0.9'
+          - '0.85'
           - '--enforce-eager'
           - '--enable-prefix-caching'
         env:
@@ -496,7 +510,6 @@ presets:
         pp: 1
         devices: [3]
         instances: [{engine_id: '3'}]
-        remove_args: ['--enable-prefix-caching']
         args:
           - '--host'
           - '$DECODE_NODE_1'
@@ -506,7 +519,7 @@ presets:
           - '29613'
           - '--gpu-memory-utilization'
           - '0.85'
-          - '--no-enable-prefix-caching'
+          - '--enable-prefix-caching'
         env:
           ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
           HCCL_IF_IP: '$DECODE_NODE_1'
@@ -518,7 +531,7 @@ presets:
           --additional-config:
             ascend_compilation_config:
               enable_npugraph_ex: true
-              enable_static_kernel: true
+              enable_static_kernel: false
               enable_super_kernel: false
           --kv-transfer-config:
             MooncakeConnectorV2:
@@ -552,13 +565,14 @@ presets:
          ```
 variants:
   ascend_w4a8:
-    model_id: Eco-Tech/Qwen4-35B-A3B-w4a8
+    model_id: Eco-Tech/Qwen4-35B-A3B-w4a8-mtp
     hub: modelscope
     precision: int4
     vram_minimum_gb: 48
     label: W4A8 (Ascend 910B)
     supported_hardware: [ascend_910b]
     supported_frontends: [python]
+    supported_features: [reasoning, tool_calling, spec_decoding]
     tp:
       ascend_910b: 2
     hardware_overrides:
@@ -590,7 +604,7 @@ variants:
           OMP_NUM_THREADS: '1'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           OPENBLAS_NUM_THREADS: '1'
-        docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b
+        docker_image: quay.io/ascend/vllm-ascend:nightly-main
         docker_serve_command: vllm serve
         docker_shm_size: "128g"
         install:
@@ -644,7 +658,7 @@ variants:
           OMP_NUM_THREADS: '1'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           OPENBLAS_NUM_THREADS: '1'
-        docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b
+        docker_image: quay.io/ascend/vllm-ascend:nightly-main
         docker_serve_command: vllm serve
         docker_shm_size: "128g"
         install:
@@ -688,7 +702,7 @@ variants:
       PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
-      VLLM_KV_CACHE_LAYOUT: 'BLHNC'
+      VLLM_KV_CACHE_LAYOUT: 'LBHNC'
       VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_950dt:
@@ -702,7 +716,7 @@ guide_sections:
   ascend: |-
     ### Huawei Atlas 800I A2 (Ascend 910B) W4A8 (vLLM Ascend)
 
-    Verified with `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` (A2 image) on Atlas 800I A2 (Ascend 910B), TP2, W4A8 (ModelSlim) checkpoint via ModelScope. Reference: official A2 deployment tutorial.
+    Verified with `quay.io/ascend/vllm-ascend:nightly-main` (A2 image) on Atlas 800I A2 (Ascend 910B), TP2, W4A8 (ModelSlim) checkpoint via ModelScope. Reference: official A2 deployment tutorial.
 
     ```bash
     export VLLM_USE_MODELSCOPE=True
@@ -715,7 +729,7 @@ guide_sections:
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
       --quantization ascend \
       --enable-auto-tool-choice \
       --tool-call-parser qwen4 \

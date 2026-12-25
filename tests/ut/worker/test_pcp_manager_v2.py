@@ -33,7 +33,7 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.gpu import cudagraph_utils, dp_utils
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -45,6 +45,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -280,6 +281,7 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
         patch("vllm_ascend.worker.v2.pcp_manager.update_cos_sin"),
     ):
         dummy = AscendInputBatch.make_dummy(2, 2 * query_len, manager.input_buffers, max_query_len=query_len)
+        np.testing.assert_array_equal(dummy.seq_lens_np, [query_len, query_len])
         captured = manager.build_attention_context(dummy, (), torch.empty(1, 4 * query_len, dtype=torch.int64))
         batch = AscendInputBatch.make_dummy(3, 3 * query_len, manager.global_input_buffers, max_query_len=query_len)
     batch.is_dummy = False
@@ -327,6 +329,17 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
     torch.testing.assert_close(local.input_ids[: local.num_tokens], valid_rows)
     gathered = batch.input_ids[captured.padded_gather_idx]
     torch.testing.assert_close(gathered[captured.hidden_restore_idx], batch.input_ids)
+
+
+def test_make_dummy_accepts_upstream_input_buffers():
+    buffers = InputBuffers(max_num_reqs=4, max_num_tokens=8, device=torch.device("cpu"))
+
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(2, 4, buffers)
+
+    np.testing.assert_array_equal(batch.seq_lens_np, [2, 2])
+    np.testing.assert_array_equal(batch.seq_lens_np, batch.seq_lens_cpu_upper_bound.numpy())
+    torch.testing.assert_close(batch.seq_lens, torch.tensor([2, 2], dtype=torch.int32))
 
 
 class TestPCPConfiguration(TestCase):
@@ -412,9 +425,7 @@ class TestPCPConfiguration(TestCase):
                 )
                 manager.set_runner_state(config, KVCacheConfig(0, [], []), buffers)
                 local = manager.input_buffers
-                self.assertIsInstance(local, AscendInputBuffers)
                 self.assertEqual(local.max_num_reqs, 14)
-                self.assertEqual(local.seq_lens_np.shape, (14,))
                 self.assertEqual(local.query_start_loc.shape, (15,))
                 desc = BatchExecutionDescriptor(mode, local_reqs * width, local_reqs, width)
                 self.assertEqual(manager.get_global_graph_num_reqs(desc), expected)
@@ -1047,8 +1058,12 @@ def test_partition_batch_preserves_speculative_target_inputs(pcp_rank) -> None:
     torch.testing.assert_close(result.positions, global_batch.positions)
     np.testing.assert_array_equal(result.num_scheduled_tokens, np.array([2, 3], dtype=np.int32))
     np.testing.assert_array_equal(result.seq_lens_np, np.array([12, 23], dtype=np.int32))
-    assert result.num_draft_tokens == 0
-    assert result.num_draft_tokens_per_req is None
+    if vllm_version_is("0.35.0"):
+        assert result.num_draft_tokens == 0
+        assert result.num_draft_tokens_per_req is None
+    else:
+        assert result.num_draft_tokens == global_batch.num_draft_tokens
+        np.testing.assert_array_equal(result.num_draft_tokens_per_req, global_batch.num_draft_tokens_per_req)
     assert result.attn_state == global_batch.attn_state == AscendAttentionState.ChunkedPrefill
     recompute.assert_not_called()
 
@@ -1274,8 +1289,12 @@ def test_speculative_decode_keeps_draft_tokens_on_pcp_ranks(pcp_rank):
     assert local.req_ids == batch.req_ids
     assert batch.num_draft_tokens_per_req.tolist() == [3]
     assert batch.num_draft_tokens == 3
-    assert local.num_draft_tokens_per_req is None
-    assert local.num_draft_tokens == 0
+    if vllm_version_is("0.35.0"):
+        assert local.num_draft_tokens_per_req is None
+        assert local.num_draft_tokens == 0
+    else:
+        np.testing.assert_array_equal(local.num_draft_tokens_per_req, batch.num_draft_tokens_per_req)
+        assert local.num_draft_tokens == batch.num_draft_tokens
     assert local.input_ids.tolist() == batch.input_ids.tolist()
     assert local.positions.tolist() == batch.positions.tolist()
     assert local.is_prefilling_np.tolist() == [False]

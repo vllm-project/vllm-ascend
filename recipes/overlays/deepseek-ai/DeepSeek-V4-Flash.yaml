@@ -245,6 +245,8 @@ strategy_overrides:
         extra_args:
           - '--tensor-parallel-size'
           - '4'
+          - '--kv-cache-dtype'
+          - auto
   single_node_dep:
     hardware_overrides:
       npu:

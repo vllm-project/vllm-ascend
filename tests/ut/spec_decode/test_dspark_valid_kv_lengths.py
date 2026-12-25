@@ -83,6 +83,7 @@ def test_regular_and_graph_metadata_get_same_exact_cpu_view(monkeypatch, mode, u
     spec.num_query_per_req = 8
     spec.arange_np = np.arange(5, dtype=np.int32)
     spec.input_batch = SimpleNamespace(num_reqs=1)
+    spec._num_draft_reqs = 1
     spec._group_causal = False
     spec.vllm_config = SimpleNamespace(parallel_config=object())
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))

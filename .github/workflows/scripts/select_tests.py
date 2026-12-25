@@ -16,8 +16,8 @@
 #
 """Determine which tests to run.
 
-Test selection is driven by the coverage/AST based precision testing pipeline
-(``test_selector.py``) and four mutually exclusive input modes:
+Test selection is driven by the precision-test plugin recommendation and four
+mutually exclusive input modes:
 
 - ``--test-list-file``: File-driven. The input is a text file with one
   pytest target per line (UT or E2E). Lines starting with ``#`` and
@@ -68,6 +68,7 @@ import yaml
 _SCRIPT_DIR = Path(__file__).parent
 _CONFIG_PATH = _SCRIPT_DIR.parent / "configs" / "test_config.yaml"
 _RUNNER_LABEL_PATH = _SCRIPT_DIR.parent / "configs" / "runner_label.json"
+_ACTIONLINT_PATH = _SCRIPT_DIR.parents[1] / "actionlint.yaml"
 
 
 class NpuType(str, Enum):
@@ -122,7 +123,6 @@ _SKIP_CPU_UT = False
 _A3_560T_LABEL_MAP = {
     "linux-aarch64-a3-2": "linux-aarch64-a3-800i-2",
     "linux-aarch64-a3-4": "linux-aarch64-a3-800i-4",
-    "linux-aarch64-a3-8": "linux-aarch64-a3-800i-8",
 }
 
 # Operator tests stay on the generic A3 2-card pool. They do not need the
@@ -208,6 +208,23 @@ def _load_runners() -> dict[str, RunnerInfo]:
         )
         for label, info in raw.items()
     }
+
+
+def _load_actionlint_labels() -> set[str]:
+    """Load self-hosted runner labels declared in .github/actionlint.yaml."""
+    if not _ACTIONLINT_PATH.is_file():
+        raise ValueError(f"Missing actionlint allowlist: {_ACTIONLINT_PATH}")
+    data = yaml.safe_load(_ACTIONLINT_PATH.read_text()) or {}
+    section = data.get("self-hosted-runner") if isinstance(data, dict) else None
+    raw = section.get("labels") if isinstance(section, dict) else None
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{_ACTIONLINT_PATH} must define self-hosted-runner.labels as a non-empty list")
+    labels = set()
+    for item in raw:
+        if not isinstance(item, str) or not item or item.strip() != item:
+            raise ValueError(f"Invalid runner label {item!r} in {_ACTIONLINT_PATH}")
+        labels.add(item)
+    return labels
 
 
 def _is_skipped_test_target(target: str, skip_tests: set[str]) -> bool:
@@ -468,6 +485,14 @@ def _validate_runner_config(
     runners: dict[str, RunnerInfo],
     partition_config: dict[PartitionKey, PartitionInfo],
 ) -> None:
+    actionlint_labels = _load_actionlint_labels()
+    undeclared_labels = sorted(set(runners) - actionlint_labels)
+    if undeclared_labels:
+        raise ValueError(
+            "Runner label(s) in runner_label.json are missing from .github/actionlint.yaml: "
+            + ", ".join(undeclared_labels)
+        )
+
     unknown_labels = sorted(
         {info.runner_label for info in partition_config.values() if info.runner_label not in runners}
     )
@@ -792,7 +817,7 @@ def main():
         help="Path to a text file listing pytest targets to run (one per line). "
         "Supports UT and E2E paths, directories, and ``::nodeid`` suffixes for "
         "test classes or methods. Blank lines and ``#`` comments are ignored. "
-        "Used by the coverage/AST based precision-testing recommendation flow.",
+        "Used by the precision-test plugin recommendation flow.",
     )
     input_group.add_argument(
         "--all-tests",
@@ -837,12 +862,6 @@ def main():
         help="Emit CPU UT groups as ut_test_groups/has_ut and keep test_groups "
         "for the remaining runners. The PR workflow runs UT only when has_ut "
         "is true, then runs E2E after that UT succeeds.",
-    )
-    parser.add_argument(
-        "--skip-a5",
-        action="store_true",
-        help="Exclude A5 runner groups. PR precision/full runs use this while "
-        "A5 capacity is limited; A5 tests run separately under ready-a5.",
     )
     args = parser.parse_args()
     if args.skip_cpu_ut and args.separate_cpu_ut:
@@ -961,8 +980,6 @@ def main():
             parser.error(str(exc))
 
     test_groups = _resolve_to_runners(all_groups, runners, partition_config, estimated_times)
-    if args.skip_a5:
-        test_groups = [group for group in test_groups if group["npu_type"] != NpuType.A5.value]
 
     ut_groups = None
     if args.separate_cpu_ut:

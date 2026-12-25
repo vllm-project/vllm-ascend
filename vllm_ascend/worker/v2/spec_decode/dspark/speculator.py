@@ -34,7 +34,6 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -171,10 +170,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             layer_group_ids = tuple(group_ids[index] for index in self._layer_group_idx)
         if not group_ids or not layer_group_ids:
             raise ValueError("DSpark context initialization requires loaded draft attention layers")
-        block_sizes = {
-            group_id: get_group_layout(self.kv_cache_config.kv_cache_groups[group_id]).block_size
-            for group_id in group_ids
-        }
+        block_sizes = {group_id: self.kv_cache_config.kv_cache_groups[group_id].block_size for group_id in group_ids}
         return group_ids, layer_group_ids, block_sizes
 
     @torch.inference_mode()
@@ -364,13 +360,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
-        if sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
-            # Fine-grained vocabulary collectives need the same query pass on
-            # active and idle DP peers. The runner discards local K=0 drafts.
-            if getattr(sync_state, "skip_drafts", False):
-                num_speculative_tokens = 0
-            elif num_speculative_tokens == 0:
+        # Profiling can call propose before set_attn binds the shared model state.
+        if not is_profile:
+            # The runner still masks drafts using the local K.
+            if self.model_state.force_draft:
                 num_speculative_tokens = None
+            elif sync_state is not None and (lmhead_tp_enable() or embedding_tp_enable()):
+                # Vocabulary collectives need the same query pass on active and idle DP peers.
+                num_speculative_tokens = 0 if sync_state.skip_drafts else None
         self.draft_graph_replay_metadata = None
         return super().propose(
             input_batch,
