@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.qwen4_exp.hisparse_transfer import is_qsa_pull
 from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
 
 if TYPE_CHECKING:
@@ -88,7 +89,15 @@ def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
         raise ValueError("Qwen GDN RecoverSSM requires PP=PCP=DCP=1")
     transfer = config.kv_transfer_config
     if transfer is not None and transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
-        raise ValueError("Qwen GDN RecoverSSM KV transfer requires MooncakeConnectorV2 or MooncakePullConnector")
+        if not (
+            is_qwen4_exp_gdn_model(config)
+            and config.attention_config.hisparse_config is not None
+            and is_qsa_pull(transfer, native=True)
+        ):
+            raise ValueError(
+                "Qwen GDN RecoverSSM KV transfer requires MooncakeConnectorV2 or MooncakePullConnector, "
+                "or a native QSA HiSparse consumer with Mooncake MemFabric Pull"
+            )
     hf = config.model_config.hf_text_config
     if (
         hf.linear_num_key_heads % parallel.tensor_parallel_size

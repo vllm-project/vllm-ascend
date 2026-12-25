@@ -31,7 +31,7 @@ Choose the checkpoint for your hardware. The 950DT example uses MXFP8 weights. T
 | Weight Version | Hardware Requirements | Download Links |
 | --- | --- | --- |
 | `GLM-5.4` (MXFP8) | 4 nodes with 8 Ascend 950DT NPUs each | [Hugging Face](https://huggingface.co/zai-org/GLM-5.4/tree/main) or [ModelScope](https://www.modelscope.cn/models/ZhipuAI/GLM-5.4) |
-| `GLM-5.4` (INT8) | 4 A3 series nodes (16 NPUs per node) or 8 A2 series nodes (8 NPUs per node) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8c8) |
+| `GLM-5.4` (INT8) | 4 A3 series nodes (16 NPUs per node) or 8 A2 series nodes (8 NPUs per node) | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8) |
 
 Place the checkpoint under `/root/.cache/` on every node. Section 4 mounts this directory at the same path inside the container.
 
@@ -3030,6 +3030,12 @@ if the BIOS version is earlier than 32.85, use Decode Context Parallelism (DCP)
 without HiSparse to support a 1M context.
 
 Systems with 3 TB or more of host memory per node are exempt from this BIOS requirement.
+
+If you need to upgrade the BIOS, restart the server after applying the BIOS patch.
+In the BIOS menu, set `Advance/Memory Configuration/MSD Base Address Adjust`
+to `enable` to apply the new DRAM address space configuration.
+For upgrade instructions and steps to verify that the change took effect, see the
+[MemCache guide for A3 systems](https://gitcode.com/Ascend/memcache/wiki/MemCache%E6%89%A9%E5%A4%A7A3%E5%8F%AF%E7%94%A8%E5%86%85%E5%AD%98%E7%A9%BA%E9%97%B4.md#32-%E9%80%9A%E8%BF%87ibmc%E5%8D%87%E7%BA%A7bios%E8%A1%A5%E4%B8%81).
 
 ### Q: How do I enable function calling for GLM-5.4?
 

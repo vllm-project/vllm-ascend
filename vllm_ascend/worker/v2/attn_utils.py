@@ -97,7 +97,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
-from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -186,37 +185,9 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
             spec = config.spec
         # Full and sliding-window managers can both expose a plain AttentionSpec.
         full_attention = type(spec) is AttentionSpec and config.manager_cls is FullAttentionManager
-        # HiSparse already defines an opaque packed row, including scales.
-        opaque_hisparse = (
-            getattr(attn_module, "hisparse_cache", None) is not None
-            and getattr(spec, "state_content_bytes", None) is not None
-        )
-        if full_attention and spec.dtype == torch.int8 and not opaque_hisparse and is_qfa_int8_kv_quant(vllm_config):
+        if full_attention and spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
             spec = qfa_int8_cache_spec(spec)
         spec = bridge_attention_layout(replace(configs[layer_name], spec=spec))
-        if (
-            hisparse_enabled
-            and attn_module.is_draft_layer
-            and getattr(attn_module.get_attn_backend(), "uses_qsa_page_major_kv_view", False)
-            and spec.dtype == torch.bfloat16
-        ):
-            from vllm_ascend.hisparse.binding import QSA_DRAFT_PAGES_PER_BLOCK
-            from vllm_ascend.models.qwen4_exp.cache_config import qsa_resident_max_len
-            from vllm_ascend.models.qwen4_exp.gbsa import GBSA_PAGE_SIZE
-
-            # Standalone C8 and C4 use the compact draft layout. Keep the
-            # original connector ABI when the draft can be imported from P.
-            pages = 1
-            if spec.num_kv_heads == 1 and spec.head_size == 256 and qsa_resident_max_len(vllm_config) is not None:
-                pages = QSA_DRAFT_PAGES_PER_BLOCK
-            kernel_spec = replace(spec, block_size=GBSA_PAGE_SIZE, page_size_padded=None)
-            token_bytes = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
-            kv_cache_spec[layer_name] = replace(
-                kernel_spec,
-                block_size=GBSA_PAGE_SIZE * pages,
-                block_stride_alignment=pages * math.lcm(kernel_spec.get_block_stride_alignment(), token_bytes),
-            )
-            continue
         kv_cache_spec[layer_name] = spec
 
     if hisparse_enabled:
@@ -992,17 +963,6 @@ def _allocate_kv_cache(
         "step5_mtp",
     )
 
-    # Qwen4 QSA hybrids (Qwen3.8 Flash Next): use the model-owned planner and
-    # build the layout from the cache groups themselves. Allocate
-    # slot_count shared slabs plus one dense bank per PLE/hidden owner.
-    # Reshape must preserve the physical byte strides used by this planner.
-    qwen4_cache_layout = build_qwen4_kv_cache_layout(
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config.num_blocks,
-    )
-    if qwen4_cache_layout is not None:
-        return qwen4_cache_layout.allocate_backing(lambda size: _allocate_int8_cache_tensor(size, alignment, device))
-
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
     hybrid_backing: torch.Tensor | None = None
     step_backings: dict[tuple[int, int], torch.Tensor] = {}
@@ -1453,8 +1413,8 @@ def create_kv_cache_runtime_views(
             ):
                 # Upstream single-tensor specs without an Ascend hook (e.g.
                 # extract_hidden_states and generic circular buffers) use
-                # upstream's [B, H, N, D] views directly. Narrow descriptor to
-                # this layer and keep layer_stride > 0 for compute_layout_strides.
+                # upstream's views directly. Narrow descriptor to this layer
+                # and keep layer_stride > 0 for compute_layout_strides.
                 layer_descriptor = replace(
                     descriptor, layers=[name], offset=start, layer_stride=descriptor.block_stride
                 )
@@ -1569,6 +1529,11 @@ def unified_allocate_kv_cache(
     backing_size = sizes.pop()
     if kv_cache_config.num_blocks <= 0 or backing_size <= 0:
         raise ValueError("Unified KV cache requires positive block count and backing size.")
+    if get_layerwise_reuse_layout(kv_cache_config) is not None and any(
+        not getattr(spec, "supports_layerwise_reuse", True)
+        for spec in _get_layer_kv_cache_specs(kv_cache_config).values()
+    ):
+        raise ValueError("The requested cache layout does not support layerwise cache reuse.")
 
     # Preserve the existing 2 MiB base-address alignment for KV transfer.
     logger.info("Allocating unified KV cache: %d bytes", backing_size)
@@ -1613,6 +1578,9 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "kimi_linear",
     "qwen3_5_text",
     "qwen3_5_moe_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_exp_mtp",
 )
 
 
@@ -1791,13 +1759,6 @@ def _reshape_kv_cache_v2(
     vllm_config = get_current_vllm_config()
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_kv_cache_layers)
     kv_caches: dict[str, Any] = {}
-    # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
-    # view from the same deterministic layout that _allocate_kv_cache used:
-    # Shared slabs hold QSA/GDN slots and indexer regions; PLE/hidden banks are private.
-    qwen4_cache_layout = build_qwen4_kv_cache_layout(
-        kv_cache_config.kv_cache_groups,
-        kv_cache_config.num_blocks,
-    )
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
         kernel_block_size = selected_kernel_block_size
@@ -1826,8 +1787,7 @@ def _reshape_kv_cache_v2(
                 continue
 
             if (
-                qwen4_cache_layout is None
-                and type(kv_cache_spec) is FullAttentionSpec
+                type(kv_cache_spec) is FullAttentionSpec
                 and kv_cache_spec.dtype == torch.float8_e4m3fn
                 and is_c8_mxfp_kv_quant(vllm_config)
             ):
@@ -1856,19 +1816,6 @@ def _reshape_kv_cache_v2(
                     page_stride_bytes=page_pitch,
                 )
                 continue
-
-            if qwen4_cache_layout is not None:
-                views = qwen4_cache_layout.bind_owner_views(
-                    layer_name,
-                    kv_cache_raw_tensors[layer_name],
-                    kernel_block_size,
-                    selected_kernel_block_size,
-                    layerwise_reuse=get_layerwise_reuse_layout(kv_cache_config) is not None,
-                    kv_cache_layout=getattr(kv_cache_config, "kv_cache_layout", None),
-                )
-                if views is not None:
-                    kv_caches[layer_name] = views
-                    continue
 
             raw_cache = kv_cache_raw_tensors[layer_name]
             if isinstance(group_spec, AscendSFAIndexerCacheSpec):

@@ -229,88 +229,23 @@ def test_manager_rejects_foreign_host_pool():
         AscendHiSparseOffloadManager.from_host_pool(NS(registered=torch.empty(1)))
 
 
-@pytest.mark.parametrize(("aiv_supported", "query_status"), [(False, 0), (True, 0), (True, 17)])
-def test_rank_local_urma_registers_exact_storage(monkeypatch, core_hisparse_backend, aiv_supported, query_status):
-    from vllm.v1.hisparse import runtime
+def test_urma_mapping_failure_unpins_the_registered_range(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import hisparse_host
 
     acl = Mock()
-    device_address = 0x12340000
-
-    def capabilities(device, access, result):
-        assert (device, access) == (2, host_pool._ACL_HAC_AIV)
-        ctypes.cast(result, ctypes.POINTER(ctypes.c_int))[0] = int(aiv_supported)
-        return 0
-
-    def get_pointer(address, result, flags):
-        assert address == acl.aclrtHostRegisterV2.call_args.args[0] and flags == 0
-        ctypes.cast(result, ctypes.POINTER(ctypes.c_void_p))[0] = device_address
-        return query_status
-
-    acl.aclrtHostMemMapCapabilities.side_effect = capabilities
-    acl.aclrtHostRegisterV2.return_value = 0
-    acl.aclrtHostGetDevicePointer.side_effect = get_pointer
-    acl.aclrtHostUnregister.return_value = 0
-    monkeypatch.setattr(host_pool.ctypes, "CDLL", lambda name: acl)
-    monkeypatch.setattr(host_pool.platform, "release", lambda: "6.6.0")
-    monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 2), raising=False)
-
-    def mapped(tensor, *, memfabric_device_ptr):
-        return NS(tensor=tensor, device_ptr=memfabric_device_ptr)
-
-    monkeypatch.setattr(host_pool, "MappedHostTensor", mapped)
-    owners = []
-    monkeypatch.setattr(host_pool, "_shared_owners", owners)
-    check = Mock()
-    monkeypatch.setattr(runtime, "check_hisparse_host_memory", check)
-
+    acl.aclrtHostRegisterV2.return_value = acl.aclrtHostUnregister.return_value = 0
+    acl.aclrtHostGetDevicePointer.return_value = 17
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: acl)
+    monkeypatch.setattr(hisparse_host.platform, "release", lambda: "6.6.0")
+    monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
+    monkeypatch.setattr(host_pool, "aiv_mapping_capability", lambda lib, device: (0, True))
+    monkeypatch.setattr(hisparse_host, "check_hisparse_host_memory", lambda size: None)
     alignment = 2 * 1024**2
-    if not aiv_supported:
-        assert host_pool._allocate_rank_local_urma_host(alignment + 1) is None
-        acl.aclrtHostRegisterV2.assert_not_called()
-        assert not owners
-        return
-    if query_status:
-        with pytest.raises(RuntimeError, match="aclrtHostGetDevicePointer.*17"):
-            host_pool._allocate_rank_local_urma_host(alignment + 1)
-        acl.aclrtHostUnregister.assert_called_once_with(acl.aclrtHostRegisterV2.call_args.args[0])
-        assert not owners
-        return
-    manager = host_pool.AscendHiSparseOffloadManager(alignment + 1, shared=False, native_urma=True)
-    tensor = manager.source._hisparse_registration.tensor
-    storage = tensor.untyped_storage()
-    assert manager.source.data_ptr() == storage.data_ptr() and manager.source.numel() == alignment + 1
-    assert tensor.data_ptr() == storage.data_ptr() and storage.data_ptr() % alignment == 0
-    assert tensor.nbytes == storage.nbytes() == 2 * alignment
-    assert tensor._hisparse_registration.device_ptr == device_address
-    assert owners[0] is tensor
-    check.assert_called_once_with(2 * alignment)
-    acl.aclrtHostRegisterV2.assert_called_once_with(storage.data_ptr(), storage.nbytes(), 0x10000002)
-    acl.aclrtHostUnregister.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("fmt", "protocol", "supports_mxfp8", "expected"),
-    [
-        ("mxfp8_c8", None, True, True),
-        ("mxfp8_c8", "device_urma", True, True),
-        ("mxfp8_c8", "device_urma", False, False),
-        ("bf16", "device_urma", True, False),
-        ("mxfp8_c8", "sdma", True, False),
-    ],
-)
-def test_rank_local_urma_selects_host_source(config, monkeypatch, fmt, protocol, supports_mxfp8, expected):
-    from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
-
-    name = "model.layers.0.self_attn.attn"
-    group = NS(host_resident=True, layer_names=[name])
-    config.compilation_config = NS(static_forward_context={name: NS(qsa_kv_format=QSAKVCacheFormat(fmt))})
-    extra = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]["kv_connector_extra_config"]
-    if protocol is not None:
-        extra["memfabric_transfer_protocol"] = protocol
-    pool = NS(vllm_config=config, kv_cache_config=NS(kv_cache_groups=[group]))
-    profile = NS(supports_weight_format=lambda fmt: supports_mxfp8 and fmt is host_pool.WeightFormat.MXFP8)
-    monkeypatch.setattr(host_pool, "get_current_hardware_profile", lambda: profile)
-    assert host_pool._uses_qsa_mxfp8_urma(pool) is expected
+    with pytest.raises(RuntimeError, match="aclrtHostGetDevicePointer"):
+        hisparse_host._allocate_rank_local_urma_host(alignment + 1)
+    address, size, _ = acl.aclrtHostRegisterV2.call_args.args
+    assert address % alignment == 0 and size == 2 * alignment
+    acl.aclrtHostUnregister.assert_called_once_with(address)
 
 
 @pytest.mark.usefixtures("core_hisparse_backend")

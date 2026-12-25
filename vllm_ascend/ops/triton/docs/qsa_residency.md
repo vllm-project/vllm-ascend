@@ -1,11 +1,16 @@
-# QSA HiSparse MXFP8 group refill and page transfers
+# QSA HiSparse MXFP4 and MXFP8 group refill and page transfers
 
 ## Description
 
 - **Function** — [QSA offload](../../../models/qwen4_exp/hisparse_offload.py) calls [`qsa_refill_groups` and `qsa_refill_pages`](../qwen4_exp/qsa_residency.py) to move KV between registered host memory and native GBSA pages. Both update their destination and counters in place and return `None`.
-- **Formula** — Each page holds 32 four-token groups. For logical group `g`, the table column is `g // 32` and the group offset is `g % 32`. Each group transfers 1,024 K bytes, 1,024 V bytes and 32 dynamic K-scale bytes. A full page transfers `32 * 2080 + 1024 = 67584` bytes including static V scales.
-- **Algorithm flow** — For decode, convert the last three token indices to group IDs by integer division by four. Filter to the cold interval and elect one writer per request and group across all query rows, including speculative rows. One writer per touched page restores the static V scales from device memory. For page transfers, copy all four planes of each mapped page in the requested direction. Neither path copies the final 2,048 padding bytes.
+- **Formula** — Each page holds 32 four-token groups. For logical group `g`, the table column is `g // 32` and the group offset is `g % 32`. A group transfer moves its K and V payloads plus 32 dynamic K-scale bytes. A full page also includes 1,024 bytes of static V scales.
+- **Algorithm flow** — During decode, convert the last three token indices to group IDs by integer division by four. Filter to the cold interval and elect one writer per request and group across all query rows, including speculative rows. One writer per touched page restores the static V scales from device memory. Page transfers copy all four planes of each mapped page in the requested direction. Padding is left untouched.
 - **Supported modes** — Ascend 950 (A5), eager execution and graph replay, one local KV head of dimension 256.
+
+| Format | K or V bytes per group | Bytes per group read | Bytes per full page read or written | Padding bytes per page |
+| --- | ---: | ---: | ---: | ---: |
+| MXFP4 C4 | 512 | 1,056 | 34,816 | 0 |
+| MXFP8 C8 | 1,024 | 2,080 | 67,584 | 2,048 |
 
 ## Parameters
 
@@ -13,7 +18,7 @@ Both wrappers take the common arguments below. Only `qsa_refill_groups` takes `c
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `host`, `device` | Input or in-place output | Mapped host pages and native device pages. The destination is `device` unless `offload=True`. | UINT8 | Each `[pages, 128, 544]` with independent page counts and strides |
+| `host`, `device` | Input or in-place output | Mapped host pages and native device pages. The destination is `device` unless `offload=True`. | UINT8 | Each `[pages, 128, 544]` for C8 or `[pages, 128, 272]` for C4 with independent page counts and strides |
 | `host_pages`, `device_pages` | Input | Physical page IDs for the two pools | INT32 | Matching `[requests, columns]`, unit column stride |
 | `start`, `end` | Attribute | Table columns in the half-open interval `[start, end)` | `int` | Scalars |
 | `stats` | In-place output | Accumulated host-to-device groups, host-to-device bytes, device-to-host bytes and missing mappings, in that order | INT64 | Contiguous `[4]` |
@@ -32,11 +37,26 @@ Capture uses fixed buffer geometry. The page tables and selections may change on
 
 ## Origin and Differences
 
-These model-specific kernels use the [native MXFP8 cache layout](qsa.md). They transfer prefill pages and refill selected decode groups directly into the strided pages that GBSA reads. Repeated selections share a transfer within the call. The kernels retain no hit history across calls.
+These model-specific kernels use the [native MX cache layout](qsa.md). They transfer prefill pages and refill selected decode groups directly into the strided pages that GBSA reads. Repeated selections share a transfer within the call. The basic refill kernels retain no hit history across calls.
+
+The optional [LRU refill](../qwen4_exp/qsa_lru.py) reuses slots across pure decode steps.
+It accepts a contiguous per-state queue of packed int32 entries, request
+boundaries, scheduler state IDs and one activation flag per request.
+A zero or negative page ID is invalid on this path. An inactive request
+keeps identity mapping while its cold interval is still being written.
+The result is a contiguous map of negative one-based physical group slots.
+GBSA remaps only after sorting logical groups to preserve the accumulation order.
+Each row supplies 512 explicit four-token group indices. The three trailing
+columns describe residual tokens which GBSA reads in place. MTP2 and MTP3
+can therefore select at most 1536 and 2048 distinct groups per request,
+respectively. The queue is scoped to one request and layer. Importing a
+prefix invalidates the old queue for that scheduler slot. A failed copy
+must be retried. The six counters extend the basic four with hit and
+temporary overflow group counts.
 
 ## Test Cases
 
-Run on Ascend 950. The test checks host and device bytes, inter-page gaps, padding and all four counters against a CPU reference. It covers overlapping MTP selections, masked and out-of-range pages, both transfer directions and changing inputs during graph replay.
+Run on Ascend 950. The tests check C4 and C8 page transfers in both directions, masked and out-of-range pages, and overlapping MTP selections. Graph replay exercises failed-copy retry, LRU eviction and temporary overflow. The GBSA check verifies that remapping preserves logical sort order.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_residency.py

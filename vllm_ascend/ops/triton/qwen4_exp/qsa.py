@@ -20,6 +20,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_mx_store import resolve_mx_v_scale_stride, store_mx_v_scale
 
 _FUSED_INDEX_HEAD_DIM = 128
 _PACKED_KEY_WORDS = _FUSED_INDEX_HEAD_DIM // 2  # Two BF16 key values per INT32 word.
@@ -1829,12 +1830,7 @@ def _store_qsa_mxfp8_kv_kernel(
         update = row // HEADS
         prev = tl.load(slots + tl.maximum(update - 1, 0)).to(tl.int64)
         if valid & ((update == 0) | (prev < 0) | (prev // PAGE_SIZE != page)):
-            channels = tl.load(v_scale + head * HEAD_DIM + dims)
-            pairs = tl.join(channels, channels).reshape(HEAD_DIM * 2)
-            offsets = tl.arange(0, HEAD_DIM * 2)
-            base = v_scale_cache + page * V_SCALE_PAGE + head * (2 if HND else 1) * HEAD_DIM * 2
-            tl.store(base + offsets, pairs)
-            tl.store(base + (1 if HND else HEADS) * HEAD_DIM * 2 + offsets, pairs)
+            store_mx_v_scale(v_scale, v_scale_cache + page * V_SCALE_PAGE, head, HEAD_DIM, HEADS, HND)
 
 
 def store_qsa_mxfp8_kv(
@@ -1872,24 +1868,9 @@ def store_qsa_mxfp8_kv(
             f"QSA MXFP8 requires D{MXFP8_HEAD_DIM} KV heads, "
             f"packed {GBSA_PAGE_SIZE}-token pages and page-contiguous K scales"
         )
-    v_scale_page = 0
-    if v_scale is not None or v_scale_cache is not None:
-        axes = (heads, 2) if layout == "PA_BNBD" else (2, heads)
-        if (
-            v_scale is None
-            or v_scale_cache is None
-            or v_scale.numel() != heads * MXFP8_HEAD_DIM
-            or v_scale_cache.shape != (key_cache.shape[0], *axes, MXFP8_HEAD_DIM, 2)
-            or v_scale.device != key.device
-            or v_scale_cache.device != key.device
-            or v_scale.element_size() != 1
-            or v_scale_cache.element_size() != 1
-            or not v_scale.is_contiguous()
-            or not v_scale_cache[:1].is_contiguous()
-            or (v_scale_cache.shape[0] > 1 and v_scale_cache.stride(0) < 4 * heads * MXFP8_HEAD_DIM)
-        ):
-            raise ValueError("QSA MXFP8 requires per-channel V scales and disjoint, contiguous V scale pages")
-        v_scale_page = v_scale_cache.stride(0) if v_scale_cache.shape[0] > 1 else 4 * heads * MXFP8_HEAD_DIM
+    v_scale_page = resolve_mx_v_scale_stride(
+        key, key_cache.shape[0], v_scale, v_scale_cache, is_hnd=layout == "PA_BNBD", mxfp4=False
+    )
     slots = slots.reshape(-1).contiguous()
     updates = min(slots.numel(), key.shape[0])
     if updates:

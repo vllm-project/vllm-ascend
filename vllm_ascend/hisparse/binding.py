@@ -24,9 +24,6 @@ from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
-# A TP2 QSA draft stores 128 KiB per BF16 kernel page. Six fit in the
-# shared C8/GDN slot without making the draft the largest KV group.
-QSA_DRAFT_PAGES_PER_BLOCK = 6
 
 
 def is_hisparse_c8_source_spec(spec: KVCacheSpec) -> bool:
@@ -117,46 +114,16 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
-    _bind_qsa_draft_views(prepared_caches, forward_context)
+    for name, cache in prepared_caches.items():
+        layer = forward_context.get(name)
+        if getattr(layer, "is_draft_layer", False):
+            prepare = getattr(getattr(layer, "attn_backend", None), "prepare_hisparse_draft_cache", None)
+            if prepare is not None:
+                prepared_caches[name] = prepare(layer, cache)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
         tensor.size = tensor.logical_size
-
-
-def _bind_qsa_draft_views(kv_caches: dict[str, Any], forward_context: dict[str, Any]) -> None:
-    """Split a full QSA draft slot into evenly spaced, individually contiguous GBSA pages."""
-    from vllm_ascend.models.qwen4_exp.gbsa import GBSA_PAGE_SIZE
-
-    pages = QSA_DRAFT_PAGES_PER_BLOCK
-    for name, cache in kv_caches.items():
-        layer = forward_context.get(name)
-        if not getattr(layer, "is_draft_layer", False) or not getattr(
-            getattr(layer, "attn_backend", None), "uses_qsa_page_major_kv_view", False
-        ):
-            continue
-        if not isinstance(cache, torch.Tensor) or cache.ndim != 4 or cache.shape[-2] != pages * GBSA_PAGE_SIZE:
-            continue
-        # Core keeps the interleaved pool in manager units. Each draft block
-        # owns its entire slot, so its padding may be spread over six pages.
-        # The normal block table expansion b * 6 + j agrees with the original
-        # slot mapping b * 768 + offset, also for speculative overwrites.
-        blocks, heads, _, width = cache.shape
-        page_stride, rem = divmod(cache.stride(0), pages)
-        if (
-            rem
-            or heads != 2
-            or cache.dtype != torch.bfloat16
-            or width != layer.num_kv_heads * layer.head_dim
-            or cache.stride(-1) != 1
-            or page_stride < heads * GBSA_PAGE_SIZE * width
-            or page_stride % width
-        ):
-            raise ValueError("HiSparse QSA draft needs evenly spaced, row-aligned K/V pages")
-        kv_caches[name] = cache.as_strided(
-            (blocks * pages, heads, GBSA_PAGE_SIZE, width),
-            (page_stride, GBSA_PAGE_SIZE * width, width, 1),
-        )
 
 
 def align_hisparse_indexer_specs(
@@ -211,7 +178,12 @@ def resolve_ascend_hisparse_specs(
 ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
     """Resolve HiSparse specs and apply Ascend indexer/packed-row alignment."""
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
+    from vllm_ascend.models.qwen4_exp.model_family import is_qwen4_target
 
+    if is_qwen4_target(getattr(vllm_config, "model_config", None)):
+        from vllm_ascend.models.qwen4_exp.hisparse_binding import plan_qsa_hisparse_specs
+
+        kv_cache_spec = plan_qsa_hisparse_specs(vllm_config, kv_cache_spec, attn_layers)
     layout = get_hisparse_layout(kv_cache_spec.values())
     c8_sources = {name: spec for name, spec in kv_cache_spec.items() if is_hisparse_c8_source_spec(spec)}
     resolved_specs, resolved_configs = layout.resolve_specs(

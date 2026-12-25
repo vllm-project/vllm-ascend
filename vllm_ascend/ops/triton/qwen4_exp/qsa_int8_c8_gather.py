@@ -6,9 +6,19 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat, qsa_c8_key_scale_bytes, qsa_c8_row_width
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE, GBSA_RESIDUAL_TOKENS
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
+    GBSA_COMPRESS_RATIO,
+    GBSA_DECODE_GROUPS,
+    GBSA_PAGE_SIZE,
+    GBSA_RESIDUAL_TOKENS,
+    MX_GROUP_SIZE,
+    MX_SCALE_PACK_SIZE,
+    MXFP8_HEAD_DIM,
+)
 
-_C8_DECODE_GROUPS = 512
+# The byte-wide INT8 gather uses smaller row tiles than the word-wide MX path.
+_INT8_BLOCK_ROWS = 8
+_MXFP8_BLOCK_ROWS = 64
 
 
 @triton.jit(do_not_specialize=["num_queries", "source_rows"])
@@ -52,11 +62,11 @@ def _gather_qsa_c8_pages_kernel(
 
 
 def supports_qsa_c8_packed_pages(packed: torch.Tensor, head_dim: int, kv_format: QSAKVCacheFormat) -> bool:
-    """Check the opaque physical cache for the native single-head page gather."""
+    """Check the native single-head D256 gather. Each K scale fits one int32 or int64 word."""
     if (
         not HAS_TRITON
         or packed.device.type != "npu"
-        or head_dim != 256
+        or head_dim != MXFP8_HEAD_DIM
         or kv_format not in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.MXFP8_C8)
         or packed.dtype not in (torch.bfloat16, torch.uint8)
         or packed.ndim != 3
@@ -104,7 +114,7 @@ def try_gather_qsa_c8_pages(
     keys = packed.new_empty((pages, page_size, 1, head_words), dtype=word_dtype)
     values = torch.empty_like(keys)
     scales = packed.new_empty((pages, page_size, 1, 1), dtype=scale_dtype)
-    block_rows = 64 if mx else 8
+    block_rows = _MXFP8_BLOCK_ROWS if mx else _INT8_BLOCK_ROWS
     _gather_qsa_c8_pages_kernel[(triton.cdiv(pages * page_size, block_rows),)](
         packed.view(word_dtype),
         packed.view(scale_dtype),
@@ -126,7 +136,9 @@ def try_gather_qsa_c8_pages(
         multibuffer=False,
     )
     if mx:
-        scale_pages = scales.view(torch.float8_e8m0fnu).unflatten(-1, (head_dim // 64, 2))
+        scale_pages = scales.view(torch.float8_e8m0fnu).unflatten(
+            -1, (head_dim // (MX_GROUP_SIZE * MX_SCALE_PACK_SIZE), MX_SCALE_PACK_SIZE)
+        )
         return keys.view(torch.float8_e4m3fn), values.view(torch.float8_e4m3fn), scale_pages
     return keys, values, scales.view(torch.float32).reshape(pages, 1, page_size)
 
@@ -193,6 +205,7 @@ def _prepare_qsa_c8_decode_layout_kernel(
         source = tl.load(row + low[:, None] * GROUP_SIZE + lane[None, :], group[:, None] < group_count, -1)
         virtual = _qsa_c8_virtual_row(source, source_pages, page_stride, PAGE_SIZE)
 
+    # LI-v2 appends three independently masked tail tokens after the complete groups.
     t0 = _qsa_c8_virtual_row(tl.load(row + group_width), source_pages, page_stride, PAGE_SIZE)
     t1 = _qsa_c8_virtual_row(tl.load(row + group_width + 1), source_pages, page_stride, PAGE_SIZE)
     t2 = _qsa_c8_virtual_row(tl.load(row + group_width + 2), source_pages, page_stride, PAGE_SIZE)
@@ -226,7 +239,7 @@ def supports_qsa_c8_decode_layout(
     physical: torch.Tensor, source_pages: int, page_tokens: int, page_stride: int
 ) -> bool:
     """Check whether resolved IDs can use the group-preserving Decode layout kernel."""
-    width = _C8_DECODE_GROUPS * GBSA_COMPRESS_RATIO + GBSA_RESIDUAL_TOKENS
+    width = GBSA_DECODE_GROUPS * GBSA_COMPRESS_RATIO + GBSA_RESIDUAL_TOKENS
     return (
         HAS_TRITON
         and physical.device.type == "npu"
@@ -245,7 +258,7 @@ def try_prepare_qsa_c8_decode_layout(
     physical: torch.Tensor, lengths: torch.Tensor, source_pages: int, page_tokens: int, page_stride: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Prepare stable, group-preserving virtual IDs and private GBSA page metadata."""
-    groups = _C8_DECODE_GROUPS
+    groups = GBSA_DECODE_GROUPS
     group_size = GBSA_COMPRESS_RATIO
     tail_size = GBSA_RESIDUAL_TOKENS
     width = groups * group_size + tail_size

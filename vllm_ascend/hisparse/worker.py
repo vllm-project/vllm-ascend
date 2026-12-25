@@ -17,14 +17,7 @@ from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_me
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     async_restore = False
-    native_qsa = False
     _restore_executor = None
-
-    def _stage_row_mirror_mapping(self, num_tokens: int) -> None:
-        # Native QSA writes its own cold pages. Keep the actual token count
-        # for Core's forward preparation and skip only the mirror snapshot.
-        if not self.native_qsa:
-            super()._stage_row_mirror_mapping(num_tokens)
 
     def initialize(
         self,

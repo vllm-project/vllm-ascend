@@ -1,23 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Refill native MXFP8 GBSA pages from a registered, NPU-visible Host pool."""
+"""Refill native MXFP8 and MXFP4 GBSA pages from a registered, NPU-visible Host pool."""
 
 import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
+    GBSA_GROUPS_PER_PAGE,
     GBSA_PAGE_SIZE,
     GBSA_RESIDUAL_TOKENS,
+    MX_C4_ROW_BYTES,
+    MX_C8_ROW_BYTES,
     MX_GROUP_SIZE,
+    MXFP4_VALUES_PER_BYTE,
     MXFP8_HEAD_DIM,
+    REFILL_STATS_SIZE,
 )
+from vllm_ascend.ops.triton.qwen4_exp.qsa_mx_store import store_mx_v_scale
 
-_GROUPS = GBSA_PAGE_SIZE // GBSA_COMPRESS_RATIO
-_PLANE = GBSA_PAGE_SIZE * MXFP8_HEAD_DIM
-_SCALE = _PLANE // MX_GROUP_SIZE
-_PAGE_BYTES = 2 * (_PLANE + _SCALE)
-_GROUP_BYTES = (2 * _PLANE + _SCALE) // _GROUPS
+# Page copies are addressed in int32 words. A group reads both payloads
+# and the dynamic K scales. The static V scales are restored on the device.
+_WORD_BYTES = torch.int32.itemsize
+_PLANE_BYTES = GBSA_PAGE_SIZE * MXFP8_HEAD_DIM
+_SCALE_BYTES = _PLANE_BYTES // MX_GROUP_SIZE
+_MAX_GROUP_LANES = 16
+_MAX_PAGE_PROGRAMS = 1024
+_STATS_BLOCK = 1024
 
 
 @triton.jit
@@ -113,12 +122,8 @@ def _refill_groups(
                 tl.store(target + PLANE_WORDS + kv, tl.load(source + PLANE_WORDS + kv))
                 tl.store(target + scales, tl.load(source + scales))
                 if tl.load(base + width * GROUPS + page) == idx + 1:
-                    channels = tl.load(v_scale_ptr + tl.arange(0, HEAD_DIM))
-                    pairs = tl.join(channels, channels).reshape(HEAD_DIM * 2)
                     v_scale = (target + 2 * PLANE_WORDS + SCALE_WORDS).to(tl.pointer_type(tl.uint8))
-                    offs = tl.arange(0, HEAD_DIM * 2)
-                    tl.store(v_scale + offs, pairs)
-                    tl.store(v_scale + HEAD_DIM * 2 + offs, pairs)
+                    store_mx_v_scale(v_scale_ptr, v_scale, 0, HEAD_DIM, 1, False)
                 copied += 1
             else:
                 # A selected group is required, even if its page table has
@@ -187,9 +192,10 @@ def _record_refills(copied_ptr, stats_ptr, count, GROUPS: tl.constexpr, BYTES: t
         tl.store(stats_ptr + 2, tl.load(stats_ptr + 2) + total.to(tl.int64) * BYTES)
 
 
-def _validate_refill(host, device, host_pages, device_pages, start, end, stats):
+def _validate_refill(host, device, host_pages, device_pages, start, end, stats) -> int:
+    """Validate the shared page ABI and return the byte size of a K or V plane."""
     width = device.shape[-1]
-    if width not in (272, 544):
+    if width not in (MX_C4_ROW_BYTES, MX_C8_ROW_BYTES):
         raise ValueError("Expected native MXFP4 or MXFP8 pages")
     for cache in (host, device):
         if (
@@ -198,7 +204,8 @@ def _validate_refill(host, device, host_pages, device_pages, start, end, stats):
             or cache.shape[1:] != (GBSA_PAGE_SIZE, width)
             or cache.stride()[1:] != (width, 1)
             or cache.stride(0) < GBSA_PAGE_SIZE * width
-            or cache.stride(0) % 4
+            or cache.stride(0) % _WORD_BYTES
+            or cache.storage_offset() % _WORD_BYTES
         ):
             raise ValueError("Expected native MX byte pages with matching contiguous interiors")
     if (
@@ -208,10 +215,11 @@ def _validate_refill(host, device, host_pages, device_pages, start, end, stats):
         or not 0 <= start <= end <= host_pages.shape[1]
     ):
         raise ValueError("Expected matching request page tables covering the cold range")
-    if stats.shape != (4,) or stats.dtype != torch.int64 or not stats.is_contiguous():
+    if stats.shape != (REFILL_STATS_SIZE,) or stats.dtype != torch.int64 or not stats.is_contiguous():
         raise ValueError("Expected four contiguous int64 HiSparse counters")
     if device.device.type != "npu" or any(t.device != device.device for t in (host, host_pages, device_pages, stats)):
         raise ValueError("The mapped Host view and refill buffers must use the same NPU")
+    return _PLANE_BYTES // MXFP4_VALUES_PER_BYTE if width == MX_C4_ROW_BYTES else _PLANE_BYTES
 
 
 def qsa_refill_groups(
@@ -232,8 +240,7 @@ def qsa_refill_groups(
     share a destination. The caller owns the Host registration through replay
     and serializes updates to stats on the execution stream.
     """
-    _validate_refill(host, device, host_pages, device_pages, start, end, stats)
-    plane = _PLANE // 2 if device.shape[-1] == 272 else _PLANE
+    plane = _validate_refill(host, device, host_pages, device_pages, start, end, stats)
     if (
         compact.ndim != 2
         or compact.shape[1] <= GBSA_RESIDUAL_TOKENS
@@ -252,8 +259,8 @@ def qsa_refill_groups(
     if not rows or not width or not requests:
         return
     block = triton.next_power_of_2(columns)
-    parallel = min(16, block)
-    owners = compact.new_zeros((requests, width, _GROUPS + 1))
+    parallel = min(_MAX_GROUP_LANES, block)
+    owners = compact.new_zeros((requests, width, GBSA_GROUPS_PER_PAGE + 1))
     plan = compact.new_empty((rows, block))
     counts = compact.new_empty((rows,))
     copied = compact.new_empty((2, rows * parallel))
@@ -268,7 +275,7 @@ def qsa_refill_groups(
         req_ids.stride(0),
         start,
         width,
-        GROUPS=_GROUPS,
+        GROUPS=GBSA_GROUPS_PER_PAGE,
         RATIO=GBSA_COMPRESS_RATIO,
         TOPK=columns - GBSA_RESIDUAL_TOKENS,
         BLOCK=block,
@@ -284,8 +291,8 @@ def qsa_refill_groups(
         plan,
         counts,
         copied,
-        host.stride(0) // 4,
-        device.stride(0) // 4,
+        host.stride(0) // _WORD_BYTES,
+        device.stride(0) // _WORD_BYTES,
         host_pages.stride(0),
         device_pages.stride(0),
         req_ids.stride(0),
@@ -293,15 +300,22 @@ def qsa_refill_groups(
         device.shape[0],
         start,
         width,
-        GROUPS=_GROUPS,
-        PLANE_WORDS=plane // 4,
-        SCALE_WORDS=_SCALE // 4,
+        GROUPS=GBSA_GROUPS_PER_PAGE,
+        PLANE_WORDS=plane // _WORD_BYTES,
+        SCALE_WORDS=_SCALE_BYTES // _WORD_BYTES,
         HEAD_DIM=MXFP8_HEAD_DIM,
         BLOCK=block,
         PARALLEL=parallel,
         multibuffer=False,
     )
-    _record_refills[(1,)](copied, stats, copied.shape[1], GROUPS=1, BYTES=(2 * plane + _SCALE) // _GROUPS, BLOCK=1024)
+    _record_refills[(1,)](
+        copied,
+        stats,
+        copied.shape[1],
+        GROUPS=1,
+        BYTES=(2 * plane + _SCALE_BYTES) // GBSA_GROUPS_PER_PAGE,
+        BLOCK=_STATS_BLOCK,
+    )
 
 
 def qsa_refill_pages(
@@ -316,8 +330,7 @@ def qsa_refill_pages(
     offload: bool = False,
 ) -> None:
     """Move four native planes per valid prefill page. offload=True copies device to Host."""
-    _validate_refill(host, device, host_pages, device_pages, start, end, stats)
-    plane = _PLANE // 2 if device.shape[-1] == 272 else _PLANE
+    plane = _validate_refill(host, device, host_pages, device_pages, start, end, stats)
     width = end - start
     pages = host_pages.shape[0] * width
     if not pages:
@@ -325,7 +338,7 @@ def qsa_refill_pages(
     if offload:
         host, device = device, host
         host_pages, device_pages = device_pages, host_pages
-    programs = min(pages, 1024)
+    programs = min(pages, _MAX_PAGE_PROGRAMS)
     copied = host_pages.new_empty((2, programs))
     _refill_pages[(programs,)](
         host.view(torch.int32),
@@ -333,8 +346,8 @@ def qsa_refill_pages(
         host_pages,
         device_pages,
         copied,
-        host.stride(0) // 4,
-        device.stride(0) // 4,
+        host.stride(0) // _WORD_BYTES,
+        device.stride(0) // _WORD_BYTES,
         host_pages.stride(0),
         device_pages.stride(0),
         host.shape[0],
@@ -342,10 +355,15 @@ def qsa_refill_pages(
         start,
         width,
         pages,
-        PLANE_WORDS=plane // 4,
-        SCALE_WORDS=_SCALE // 4,
+        PLANE_WORDS=plane // _WORD_BYTES,
+        SCALE_WORDS=_SCALE_BYTES // _WORD_BYTES,
         multibuffer=False,
     )
     _record_refills[(1,)](
-        copied, stats, copied.shape[1], GROUPS=0 if offload else _GROUPS, BYTES=2 * (plane + _SCALE), BLOCK=1024
+        copied,
+        stats,
+        copied.shape[1],
+        GROUPS=0 if offload else GBSA_GROUPS_PER_PAGE,
+        BYTES=2 * (plane + _SCALE_BYTES),
+        BLOCK=_STATS_BLOCK,
     )

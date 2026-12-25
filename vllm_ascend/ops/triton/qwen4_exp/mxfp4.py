@@ -15,6 +15,7 @@ from .qsa_layout import (
     MX_SCALE_PACK_SIZE,
     MXFP4_VALUES_PER_BYTE,
 )
+from .qsa_mx_store import resolve_mx_v_scale_stride, store_mx_v_scale
 
 # Each indexer head contains whole MX groups, so a token can share one packing tile.
 _INDEXER_FUSED_HEADS = 4
@@ -286,11 +287,7 @@ def _store_mxfp4_kv_kernel(
                 # consecutive writes to a page initializes its V scales once.
                 previous = tl.load(slots + tl.maximum(token - 1, 0) * slot_stride).to(tl.int64)
                 if (token == 0) | (previous < 0) | (previous // PAGE != page):
-                    channels = tl.load(channel_scale + tl.arange(0, DIM))
-                    pairs = tl.join(channels, channels).reshape(DIM * 2)
-                    dst = v_scales + page * V_SCALE_PAGE + tl.arange(0, DIM * 2)
-                    tl.store(dst, pairs)
-                    tl.store(dst + DIM * 2, pairs)
+                    store_mx_v_scale(channel_scale, v_scales + page * V_SCALE_PAGE, 0, DIM, 1, False)
 
 
 def store_qsa_mxfp4_kv(
@@ -323,26 +320,7 @@ def store_qsa_mxfp4_kv(
     # The builder trims slots to the live batch. Projections may retain graph padding.
     if tokens < slots.numel():
         raise ValueError("QSA MXFP4 requires a K/V row for every slot")
-    scale_page = 0
-    if v_scale is not None or v_scale_cache is not None:
-        if (
-            is_hnd
-            or heads != 1
-            or dim != 256
-            or v_scale is None
-            or v_scale_cache is None
-            or v_scale.numel() != dim
-            or v_scale.element_size() != 1
-            or not v_scale.is_contiguous()
-            or v_scale_cache.shape != (pages, 2, 1, dim, 2)
-            or v_scale_cache.element_size() != 1
-            or not v_scale_cache[:1].is_contiguous()
-            or v_scale_cache.stride(0) < 4 * dim
-            or v_scale.device != key.device
-            or v_scale_cache.device != key.device
-        ):
-            raise ValueError("HiSparse MXFP4 V scales require single-head native D256 pages")
-        scale_page = v_scale_cache.stride(0)
+    scale_page = resolve_mx_v_scale_stride(key, pages, v_scale, v_scale_cache, is_hnd=is_hnd, mxfp4=True)
     rows = slots.numel() * heads
     if rows and pages:
         _store_mxfp4_kv_kernel[_mxfp4_grid(rows)](

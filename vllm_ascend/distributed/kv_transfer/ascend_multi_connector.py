@@ -185,7 +185,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
             for child in self._connectors:
                 if isinstance(child, HiSparseConnector):
-                    child.enable_async_restore()
+                    child.configure_memfabric_pull(self._connectors, vllm_config, kv_cache_config)
                     if role == KVConnectorRole.SCHEDULER:
                         self._async_restore_source = child
 

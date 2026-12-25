@@ -9,7 +9,6 @@ from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 
 from vllm_ascend.models.qwen4_exp import hisparse, qsa
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat, qsa_c8_row_width
 from vllm_ascend.models.qwen4_exp.gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
 from vllm_ascend.models.qwen4_exp.model_state import AscendMambaHybridModelState, AscendQwen4ExpModelState
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention
@@ -190,22 +189,6 @@ def test_compact_rows_use_the_bound_hot_cache_stride():
     runtime._ascend_profiled_cache_ops = (None, None)
     with pytest.raises(ValueError, match="row mappings"):
         backend.create_cache_ops(runtime)
-
-
-def test_mxfp8_decode_order_preserves_mtp_tail_and_selection():
-    # Simulate the strided prefix of the wide LI-v2 buffer used for MTP2.
-    compact = torch.full((3, 2051), -1, dtype=torch.int32)[:, :515]
-    compact[0, :5] = torch.tensor([65535, -1, 0, 128, 11])
-    compact[1, :512] = torch.arange(511, -1, -1)
-    compact[1, -3] = 32624
-    compact[2, -3:] = torch.tensor([32624, 32625, -1])
-    before = compact.clone()
-    result = hisparse._order_mxfp8_decode_groups(compact)
-    assert result[0, :5].tolist() == [0, 11, 128, 65535, -1]
-    torch.testing.assert_close(result[1, :512], torch.arange(512, dtype=torch.int32))
-    assert (result[2, :512] == -1).all()
-    torch.testing.assert_close(result[:, -3:], before[:, -3:])
-    torch.testing.assert_close(compact, before)
 
 
 def test_expand_indices_keeps_full_topk_and_residual_tokens():
@@ -413,81 +396,35 @@ def test_compact_selection_keeps_token_width_resolver_for_one_decode(monkeypatch
     assert logical[0, -1] == -1
 
 
-@pytest.mark.parametrize("kv_format", [QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.MXFP8_C8])
-@pytest.mark.parametrize(
-    "for_capture,num_decode_tokens,num_slot_rows,group_topk",
-    [
-        (False, 1, 1, 16),  # Tiny GBSA tiles retain the original group order.
-        (True, 1, 1, 512),
-        (False, 3, 3, 512),  # MTP2 verifies three tokens for one request.
-        (False, 1, 4, 512),  # Only the live row may update output.
-    ],
-)
-def test_c8_decode_writes_and_resolves_opaque_bytes(
-    monkeypatch, kv_format, for_capture, num_decode_tokens, num_slot_rows, group_topk
-):
-    width = qsa_c8_row_width(kv_format, 1, 256)
-    resident = torch.empty(2, 128, width // 2, dtype=torch.bfloat16)
-    symbols = torch.arange(width, dtype=torch.int32).to(torch.uint8)[None, :]
-    cache = Mock(runtime=SimpleNamespace())
-    cache.write_target.return_value = resident, torch.tensor([11]), 1
-    token_topk = group_topk * GBSA_COMPRESS_RATIO
-    physical = torch.full((num_decode_tokens, token_topk + GBSA_RESIDUAL_TOKENS), -1, dtype=torch.int32)
-    resolve = cache.swap_in if vllm_version_is("0.35.0") else cache.resolve_residency
-    resolve.return_value = physical
-    group = Mock(logical_topk_indices=torch.empty_like(physical))
-    group.cache.return_value = cache
-    group.physical_kv_cache.return_value = resident
-    builder = Mock()
-    builder.register_layer.return_value = group, None
-    monkeypatch.setattr(hisparse, "SparseMLAIndexGroupBuilder", lambda *_: builder)
-    monkeypatch.setattr(hisparse, "get_sparse_mla_index_group_max_rows", lambda _: num_slot_rows)
+def test_c8_transposed_single_head_scale_roundtrip():
+    from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
+    from vllm_ascend.models.qwen4_exp.hisparse_c8 import _pack_c8_components, _unpack_c8_pages
+
+    # A [128, 1] transpose can be contiguous with a non-unit last stride.
+    fmt = QSAKVCacheFormat.INT8_C8
+    k, v = torch.randint(-128, 128, (2, 128, 1, 256), dtype=torch.int8)
+    scale = torch.arange(128, dtype=torch.float32)[None]
+    rows = _pack_c8_components(fmt, k, v, scale.T)
+    keys, values, scales = _unpack_c8_pages(fmt, rows.view(torch.bfloat16)[None], 1, 256)
+    assert torch.equal(keys[0], k) and torch.equal(values[0], v) and torch.equal(scales[0], scale)
+
+
+def test_bf16_draft_crosses_padded_blocks_without_target_manager():
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSAHiSparseDraftBackend
+
     layer = SimpleNamespace(
-        qsa_kv_format=kv_format,
-        num_kv_heads=1,
-        head_dim=256,
-        indexer=SimpleNamespace(token_topk=token_topk),
-        topk_indices_buffer=torch.empty_like(physical),
+        is_draft_layer=True, attn_backend=AscendQSAHiSparseDraftBackend, num_kv_heads=1, head_dim=256
     )
-    hisparse.init_qsa_hisparse(layer, object())
-    assert builder.register_layer.call_args.kwargs == {"row_width": width // 2, "kv_cache_dtype": "bfloat16"}
-    # The resolver must preserve original group and tail positions for C8.
-    assert not getattr(cache.runtime, "_ascend_compact_attention_rows", False)
-    metadata = _decode_metadata(num_decode_tokens)
-    metadata.num_decodes = 1
-    metadata.req_id_per_token.zero_()
-    metadata.query_start_loc = torch.tensor([0, num_decode_tokens], dtype=torch.int32)
-    metadata.slot_mapping = torch.full((num_slot_rows,), -1, dtype=torch.int64)
-    metadata.slot_mapping[:num_decode_tokens] = torch.arange(11, 11 + num_decode_tokens)
-    metadata.hisparse_for_capture = for_capture
-    selected = torch.full_like(physical, -1)
-    selected[:, :2] = torch.tensor([2, 0])
-    selected[:, group_topk] = 12
-    store = Mock()
-    attend = Mock(return_value=torch.zeros(num_decode_tokens, dtype=torch.int32))
-    monkeypatch.setattr(hisparse, "pack_qsa_c8_rows", Mock(return_value=symbols))
-    monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", store)
-    monkeypatch.setattr(hisparse, "attend_resolved_qsa_c8", attend)
-    query = torch.zeros(num_slot_rows, 1, 256, dtype=torch.bfloat16)
-    output = torch.ones_like(query)
-
-    hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, output)
-
-    assert cache.finish_kv_update.call_count == int(not for_capture)
-    cache.write_target.assert_called_once_with(num_decode_tokens, num_slot_rows)
-    written_cache, written_slots, written_data = store.call_args.args
-    assert written_cache.dtype == torch.uint8 and written_cache.data_ptr() == resident.data_ptr()
-    assert written_slots.tolist() == [11] and written_data is symbols
-    logical = resolve.call_args.kwargs["logical_topk_indices"]
-    expected = [8, 9, 10, 11, 0, 1, 2, 3]
-    if kv_format is QSAKVCacheFormat.MXFP8_C8 and group_topk == 512:
-        expected = sorted(expected)
-    assert logical[:, :8].tolist() == [expected] * num_decode_tokens
-    assert logical[:, -3:].tolist() == [[12, -1, -1]] * num_decode_tokens
-    assert attend.call_args.args[2] is resident and attend.call_args.args[3] is physical
-    assert attend.call_args.kwargs["allow_fused_gather"] == (
-        kv_format is QSAKVCacheFormat.MXFP8_C8
-        or (kv_format is QSAKVCacheFormat.INT8_C8 and not for_capture and num_decode_tokens == 1)
-    )
-    torch.testing.assert_close(output[:num_decode_tokens], torch.zeros_like(output[:num_decode_tokens]))
-    torch.testing.assert_close(output[num_decode_tokens:], torch.ones_like(output[num_decode_tokens:]))
+    # A5 shared C8/GDN slots include padding between six BF16 K/V pages.
+    pitch = 887808 // 2
+    backing = torch.zeros((2, pitch), dtype=torch.bfloat16)
+    views = {"draft": backing[:, : 2 * 768 * 256].view(2, 2, 768, 256)}
+    prepare_hisparse_cache_views(KVCacheConfig(2, [], []), views, {"draft": layer})
+    pages = views["draft"]
+    pages[5, 1, -1].fill_(7)
+    pages[6, 0, 0].fill_(11)
+    last = 5 * (pitch // 6) + 255 * 256
+    assert backing[0, last : last + 256].eq(7).all() and backing[1, :256].eq(11).all()

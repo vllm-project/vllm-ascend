@@ -60,7 +60,7 @@ Select the image for your target hardware.
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a2
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -199,7 +199,7 @@ Verify that all host device and file paths exist before running Docker.
 
     ```bash
     # Reuse the host model cache at /root/.cache.
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a2
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
     export NAME=vllm-ascend-qwen38-pool
 
     docker run --rm \
@@ -2738,28 +2738,23 @@ Use the startup `CacheConfig` log and Memcache / MemFabric / UBS IO metrics (`me
 | `MooncakeConnectorV2` (P→D transfer) | `use_layerwise: true` | `use_layerwise: true` |
 | `AscendStoreConnector` (Memcache pool) | `backend: "memcache"`, `use_layerwise: true` | `backend: "memcache"`, `use_layerwise: false` (do not copy Prefill's `true`) |
 
-### 5.6 C8 HiSparse on disaggregated Decode
+### 5.6 HiSparse C8 with disaggregated Decode
 
-Use Model Runner V2 with the vLLM revision in `.github/vllm-main-verified.commit`.
-Load the same calibrated checkpoint on both roles. Use equal TP sizes with one
-local QSA KV head per rank, set PP, PCP and DCP to 1, and leave `--block-size`
-unset so the roles can negotiate 128-token kernel pages.
+Use Model Runner V2. Keep Prefill on ordinary QSA. Use the same calibrated
+checkpoint, cache dtype and TP layout on both roles. Choose
+`--kv-cache-dtype auto` for ModelSlim INT8 C8 on A2/A3 or
+`--kv-cache-dtype mxfp8` for MXFP8 C8 on A5. Leave `--block-size` unset
+so the connectors can negotiate 128-token kernel pages.
 
-| Platform | Checkpoint | KV cache options |
-| --- | --- | --- |
-| A3 | ModelSlim QSA INT8 C8 | `--kv-cache-dtype auto` |
-| A5 | QSA MXFP8 C8 | `--kv-cache-dtype mxfp8` |
+On Prefill configure `MooncakeConnectorV2` with `kv_role=kv_producer`,
+`transfer_backend=memfabric` and `use_layerwise=false`. Use the same
+MemFabric protocol on both roles. See the
+[HiSparse guide](../../user_guide/feature_guide/hisparse.md) for Host memory setup.
 
-Use Mooncake MemFabric Pull with `memfabric_transfer_protocol=device_urma` on
-both roles. On A5 networks using UB over Ethernet, export
-`MF_DEVICE_URMA_ENABLE_UBOE=1` on both roles. See the
-[HiSparse guide](../../user_guide/feature_guide/hisparse.md) for host memory setup.
-
-Keep Prefill on native C8. Configure `MooncakeConnectorV2` with
-`kv_role=kv_producer`, `transfer_backend=memfabric` and `use_layerwise=false`.
-
-On Decode, put `HiSparseConnector` first. Keep the ports and topology settings
-from your PD deployment in the Mooncake connector.
+On Decode set `--attention-config '{"hisparse_config":{}}'` to size buffers
+automatically. Pass this example to `--kv-transfer-config` and keep the
+addresses, ports and topology settings of your deployment. Adjust the Host
+pool size to the KV budget of the replica.
 
 ```json
 {
@@ -2786,76 +2781,115 @@ from your PD deployment in the Mooncake connector.
 }
 ```
 
-Set `--attention-config '{"hisparse_config":{}}'` on Decode for automatic buffer
-sizing. With MTP2, size a manual buffer for three queries per step. For a top-k
-of 2,048 and three tail slots, the minimum is 6,153 rows. Rounding up to whole
-128-token pages gives 6,272 rows.
+Without native pages, the consumer packs K, V and K scales into HiSparse
+rows. The model uses its calibrated V scales. With MTP, use dense BF16
+draft KV. The draft allocator provides a single tensor and cannot bind
+separate quantized scale planes. Skip the actual draft layers on both
+roles. For example, use
+`--kv-cache-dtype-skip-layers 48` only if the draft starts at layer 48.
+With manual buffer sizing, reserve one target row plus the speculative
+rows, each with the top-k tokens and up to three residual tokens. For
+top-k 2048, round the result to 128 tokens for 6272 slots with MTP2
+or 8320 with MTP3.
 
-For the A5 checkpoint with a BF16 draft at layer 48, apply
-`--kv-cache-dtype-skip-layers 48` and
-`--speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":2}'`
-on both roles. To run Decode with graph replay, use the following options.
+### 5.7 Native MX pages with co-located Prefill and Decode
 
-```bash
---attention-config '{"hisparse_config":{"device_buffer_size":6272}}' \
---compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-```
-
-Check the Decode metrics for imported prefix tokens. Requests that access
-evicted rows should also increase the Host-to-device refill counter.
-
-### 5.7 Standalone A5 C8 and C4 Decode with local prefill
-
-To study Host refills without a Prefill server, use a single
-`HiSparseConnector` on Decode and disable prefix caching. The local model
-computes all prompt KV. Keep the MXFP8 KV, BF16 draft and MTP2 options
-from Section 5.6. Set `--max-model-len 134144` for 128K input and up to
-3,072 new tokens. The following example configures a 426-page cold
-interval for the two-TP2-service, 112-request experiment.
+On A5, use a matching checkpoint with `--kv-cache-dtype mxfp8` for C8
+or `--kv-cache-dtype mxfp4` for C4. Set `--no-enable-prefix-caching`,
+`--attention-config '{"hisparse_config":{}}'` and pass the following
+object to `--kv-transfer-config`. Set `--max-model-len` to the same
+positive length as `qsa_resident_max_len`.
 
 ```json
 {
   "kv_connector": "HiSparseConnector",
   "kv_role": "kv_consumer",
   "kv_connector_extra_config": {
-    "host_pool_gib": 128,
-    "qsa_resident_max_len": 134144,
-    "qsa_cold_start": 256,
-    "qsa_cold_pages": 426
+    "host_pool_gib": 32,
+    "qsa_resident_max_len": 134144
   }
 }
 ```
 
-Pass this object to `--kv-transfer-config`. The following options belong to
-`kv_connector_extra_config` and apply only to this local path.
+The attention operator reads native KV and scale planes in device memory.
+C4 packs two resident pages per device block. Native stores require a
+head dimension of 256. The packed C4 V-scale store requires one local KV
+head per rank. For MTP, keep draft KV in BF16 as in Section 5.6.
+
+#### Offloading a range of native pages
+
+To keep part of the history in Host memory, add `qsa_cold_start` and
+`qsa_cold_pages` to the same connector options. The refill kernel uses
+one local KV head. Omit the cold options for full residency.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `qsa_resident_max_len` | Unset | Positive integer equal to `--max-model-len`. Enables native GBSA reads from HiSparse-managed C8 or C4 pages. |
-| `qsa_cold_start` | 64 | Nonnegative logical page index. Each page contains 128 tokens. C4 requires an even start index. |
-| `qsa_cold_pages` | Unset | Positive multiple of six. Leave at least one complete resident page at the end. |
-| `qsa_lru_groups` | 0 | Optional local cache size per request and layer in four-token groups. Use a multiple of 32 up to 2048. Zero disables cross-step reuse. |
+| `qsa_cold_start` | 64 | First logical page on Host. Each page has 128 tokens. C4 starts on an even page. |
+| `qsa_cold_pages` | Unset | Positive multiple of six. Leave one complete resident tail page or more. |
+| `qsa_lru_groups` | 0 | Per-request, per-layer capacity in four-token groups. Use multiples of 32 up to 2048. Zero disables cross-step reuse. |
 
-For W4A4C4, use a matching MXFP4 checkpoint and
-`--kv-cache-dtype mxfp4 --kv-cache-dtype-skip-layers 48`. Each management
-block holds two resident QSA pages per layer. Start with only
-`host_pool_gib` and `qsa_resident_max_len` for fully resident local Decode.
-This C4 layout applies only to local prefill.
+For a 134144-token context, a start of 256 and a length of 426 offload
+pages 256 through 681. Each six cold pages supply 32 slots. For LRU,
+reserve at least the larger of the configured capacity and the groups
+selected by all verification rows. At top-k 2048 this is 1536 slots for
+MTP2 or 2048 for MTP3. For example, 384 cold pages provide 2048 slots.
+Cross-step reuse begins after the cold interval becomes immutable.
 
-With a cold interval, the model writes those pages to Host during prefill. During
-Decode it fetches only the selected four-token groups, once per layer
-and step across the three MTP2 verification positions. A shared
-management block holds six BF16 draft pages in the TP2 configuration.
-The disaggregated Pull path retains the original draft layout.
+### 5.8 Native C4 and C8 with disaggregated Decode
 
-To enable LRU, reserve at least `max(qsa_lru_groups, 1545)` slots
-for MTP2. Each six cold pages supply 32 slots. For example, use
-384 cold pages for 2048 groups. Omit the LRU setting for trace capture.
+Use the ordinary Prefill and Decode connector pair from Section 5.6.
+For C4 select `--kv-cache-dtype mxfp4` on both roles. For C8 select
+`--kv-cache-dtype mxfp8`. Add `qsa_resident_max_len` inside the Decode
+**HiSparseConnector child** and use `device_urma` on both roles.
+Native transfers copy HND pages into NHD views, which requires one local
+KV head per rank. Choose TP from the checkpoint's KV geometry.
 
-For a complete launcher, trace capture and CPU replay, see
-`benchmarks/hisparse_c8/README.md` in this checkout. Replay compares
-possible cache policies offline. It does not enable a persistent Hot pool
-in the model.
+Start with `--no-enable-prefix-caching` on Decode. Keep the BF16 draft
+and speculative settings consistent on both roles. Manager block sizes
+may differ when the kernel pages agree. Decode can use the same cold
+options as Section 5.7. For example, replace the first child's
+`kv_connector_extra_config` with this object for a 134144-token context.
+
+```json
+{
+  "host_pool_gib": 128,
+  "transfer_backend": "memfabric",
+  "qsa_resident_max_len": 134144,
+  "qsa_cold_start": 256,
+  "qsa_cold_pages": 426,
+  "qsa_lru_groups": 2048
+}
+```
+
+With a Host-backed import, Pull writes K, V and both scale planes to
+the Decode Host pool. The first Decode step restores resident pages
+before graph replay. Cold pages stay on Host until selected.
+
+#### Prefix reuse and recurrent state
+
+Set `--enable-prefix-caching` on Decode to reuse transferred prefixes.
+Prefill keeps its own prefix caching policy. Decode reuses complete blocks
+common to the Host, indexer and BF16 draft groups. A shorter hit in any
+group shortens the shared prefix. A suffix is always transferred to
+refresh terminal GDN state and the raw-key ring, even on repeated prompts.
+Only completed imports publish Host pages. With `--use-replayssm`, Decode
+imports convolution and SSM state and keeps its own replay records.
+
+To check reuse, send the same long prompt with two distinct request IDs.
+Compare `local_cache_hit` and `external_kv_transfer` in
+`vllm:prompt_tokens_by_source_total`. The second request should pull
+fewer tokens if all groups still retain the prefix. Check greedy output
+against the same checkpoint and KV dtype for partial final pages and
+for prompts crossing the cold boundary.
+
+#### Direct device import
+
+For fully resident C4 and C8 with Decode prefix caching disabled and
+a rank-local pool, Pull can write native KV and scale planes directly
+into the allocated device blocks. This skips the first-step Host copy.
+The Decode scheduler still waits for successful completion and does
+not publish unwritten Host pages. Cold KV, shared pools and reusable
+prefixes keep the Host-backed import path.
 
 ## 6 Functional Verification
 

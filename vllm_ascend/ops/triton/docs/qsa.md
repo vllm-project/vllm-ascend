@@ -93,13 +93,18 @@ in place so captured decode graphs keep a valid address. A weights-only wake
 defers page writes until KV storage is mapped. Recycling a shared Mamba page
 leaves the dedicated QSA V scales intact.
 
-For [HiSparse resident pages](../../../models/qwen4_exp/hisparse_c8.py), pass both
+For [HiSparse resident pages](../../../models/qwen4_exp/hisparse_resident.py), pass both
 optional arguments. The first valid write in each run of slots targeting the same
 page restores both copies of every V scale in both 64-token groups. This also
 covers partial writes to a recycled page. Omitting both arguments leaves V scales
 untouched. The store specializes on page strides and uses device slot IDs,
-which can change on graph replay with fixed tensor geometry. See also
-[host-backed page transfers](qsa_residency.md).
+which can change on graph replay with fixed tensor geometry.
+
+The [MXFP4 store](../qwen4_exp/mxfp4.py) uses the same
+[static V-scale writer](../qwen4_exp/qsa_mx_store.py) for resident C4 pages.
+The optional scale inputs in that path target single-head D256 pages with
+the token dimension before the head dimension. Regular MXFP4 writes retain
+their existing head and layout support when both inputs are omitted.
 
 ## Origin and differences
 

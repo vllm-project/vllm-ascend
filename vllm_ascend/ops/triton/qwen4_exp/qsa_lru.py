@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Local LRU for native C8 QSA. Each resident slot holds one four-token group.
+"""Local LRU for native C8/C4 QSA. Each resident slot holds one four-token group.
 
 The queue is indexed by scheduler state, while all scratch arrays follow the
 current request order. A queue entry packs (cold group + 1, physical slot).
@@ -12,8 +12,27 @@ order, following the ordinary LRU reference from vllm-ascend #26443.
 import torch
 from vllm.triton_utils import tl, triton
 
-from .qsa_layout import GBSA_RESIDUAL_TOKENS, MXFP8_HEAD_DIM
-from .qsa_residency import _GROUPS, _PLANE, _SCALE, _validate_refill
+from .qsa_layout import (
+    GBSA_DECODE_GROUPS,
+    GBSA_GROUPS_PER_PAGE,
+    GBSA_RESIDUAL_TOKENS,
+    LRU_GROUP_LIMIT,
+    LRU_MAX_GROUPS,
+    LRU_MAX_ROWS,
+    LRU_SLOT_BITS,
+    LRU_STATS_SIZE,
+    MXFP8_HEAD_DIM,
+    REFILL_STATS_SIZE,
+)
+from .qsa_mx_store import store_mx_v_scale
+from .qsa_residency import _SCALE_BYTES, _WORD_BYTES, _validate_refill
+
+# Long batches supply inter-request parallelism, short batches use more
+# lanes per request to hide the latency of mapped host reads.
+_LARGE_BATCH_REQUESTS = 32
+_LARGE_BATCH_LANES = 32
+_SMALL_BATCH_LANES = 64
+_STATS_BLOCK = 512
 
 
 @triton.jit
@@ -30,20 +49,23 @@ def _mark_kernel(
     start,
     width,
     TOPK: tl.constexpr,
-    COLS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(0)
     first = tl.load(starts + req)
     stop = tl.minimum(tl.load(starts + req + 1), rows)
     i = tl.arange(0, BLOCK)
-    row = first + i // COLS
-    col = i % COLS
+    # GBSA remaps only complete groups. Its last three LI-v2 columns
+    # describe implicit residual tokens in the current group. These are
+    # already resident in the tail or in the restored and updated write
+    # page for requests still inside the cold interval. Keep the original
+    # row stride so no row's residuals displace a later row's selections.
+    row = first + i // TOPK
+    col = i % TOPK
     live = (row >= 0) & (row < stop)
     owner = tl.load(ids + row * id_stride, live, -1)
     v = tl.load(indices + row * row_stride + col * col_stride, live, -1)
-    # The final three columns are token indices, not group indices.
-    group = tl.where(col < TOPK, v, v // 4) - start
+    group = v - start
     valid = live & (owner == req) & (v >= 0) & (group >= 0) & (group < width)
     tl.store(demand + req * BLOCK + i, tl.where(valid, group, -1))
     # Zero means unselected. Positive values identify the first MTP use.
@@ -61,6 +83,7 @@ def _probe_kernel(
     width,
     num_states,
     CAP: tl.constexpr,
+    SLOT_BITS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(0)
@@ -74,14 +97,15 @@ def _probe_kernel(
         entry = tl.load(base + p, valid, 0)
         # An uninitialized row has one free slot for each queue position.
         entry = tl.where(entry == 0, p, entry)
-        group = (entry >> 12) - 1
+        group = (entry >> SLOT_BITS) - 1
         selected = owners + req * width
-        prev = tl.load(selected + tl.maximum(group, 0), valid & (group >= 0), 0)
-        hit = valid & persistent & (prev > 0) & (group >= 0)
+        tag = valid & (entry > 0) & (group >= 0) & (group < width)
+        prev = tl.load(selected + tl.where(tag, group, 0), tag, 0)
+        hit = persistent & (prev > 0)
         hits = tl.cumsum(hit.to(tl.int32), 0)
         count = tl.sum(hit.to(tl.int32), 0)
         free = CAP - count
-        tl.store(selected + tl.maximum(group, 0), -(entry & 4095) - 1, hit)
+        tl.store(selected + tl.maximum(group, 0), -(entry & ((1 << SLOT_BITS) - 1)) - 1, hit)
         tl.store(candidates + req * CAP + p - hits, entry, valid & ~hit)
         tl.store(base + free + hits - 1, entry, hit)
         tl.store(available + req, free)
@@ -102,7 +126,9 @@ def _admit_kernel(
     width,
     pages,
     num_states,
+    GROUPS: tl.constexpr,
     CAP: tl.constexpr,
+    SLOT_BITS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     req = tl.program_id(0)
@@ -123,19 +149,19 @@ def _admit_kernel(
     # protected group and are not retained across steps.
     old = candidates + req * CAP
     victim = tl.load(old + tl.maximum(rank, 0), persistent & miss & (rank < free), 0)
-    slot = tl.where(rank < free, victim & 4095, CAP + rank - free)
+    slot = tl.where(rank < free, victim & ((1 << SLOT_BITS) - 1), CAP + rank - free)
     slot = tl.where(persistent, slot, group)
     tl.store(address, -slot - 1, miss)
     out = plan + req * BLOCK + tl.maximum(rank, 0)
     tl.store(out, group, miss)
     tl.store(out + tl.num_programs(0) * BLOCK, slot, miss)
-    page = tl.where(miss, slot // 32, 0)
+    page = tl.where(miss, slot // GROUPS, 0)
     tl.atomic_max(writers + req * pages + page, rank + 1, mask=miss)
     keep = free - admit
     base = queue + tl.maximum(state, 0) * CAP
     retained = tl.load(old + i + admit, persistent & (i < keep), 0)
     tl.store(base + i, retained, persistent & (i < keep))
-    tl.store(base + keep + tl.maximum(rank, 0), ((group + 1) << 12) | slot, persistent & miss & (rank < free))
+    tl.store(base + keep + tl.maximum(rank, 0), ((group + 1) << SLOT_BITS) | slot, persistent & miss & (rank < free))
     tl.store(base + i, i, live & ~persistent & (i < CAP))
     tl.store(counts + req, count)
     tl.store(counts + tl.num_programs(0) + req, CAP - free)
@@ -153,6 +179,12 @@ def _copy_kernel(
     counts,
     writers,
     copied,
+    owners,
+    queue,
+    states,
+    active,
+    available,
+    num_states,
     host_stride,
     device_stride,
     src_stride,
@@ -161,6 +193,9 @@ def _copy_kernel(
     device_capacity,
     start,
     pages,
+    GROUPS: tl.constexpr,
+    CAP: tl.constexpr,
+    SLOT_BITS: tl.constexpr,
     PLANE: tl.constexpr,
     SCALE: tl.constexpr,
     DIM: tl.constexpr,
@@ -175,28 +210,38 @@ def _copy_kernel(
     for j in range(lane, count, PARALLEL):
         group = tl.load(plan + req * BLOCK + j)
         slot = tl.load(plan + (req + n) * BLOCK + j)
-        src = tl.load(src_pages + req * src_stride + start + group // 32)
-        dst = tl.load(dst_pages + req * dst_stride + start + slot // 32)
-        if (src > 0) & (src < host_capacity) & (dst > 0) & (dst < device_capacity):
+        src = tl.load(src_pages + req * src_stride + start + group // GROUPS)
+        dst = tl.load(dst_pages + req * dst_stride + start + slot // GROUPS)
+        valid_dst = (dst > 0) & (dst < device_capacity)
+        target = device + dst.to(tl.int64) * device_stride
+        if (src > 0) & (src < host_capacity) & valid_dst:
             source = host + src.to(tl.int64) * host_stride
-            target = device + dst.to(tl.int64) * device_stride
-            x = tl.arange(0, PLANE // 32)
-            y = tl.arange(0, SCALE // 32)
-            src_kv = group % 32 * (PLANE // 32) + x
-            dst_kv = slot % 32 * (PLANE // 32) + x
-            src_k = 2 * PLANE + group % 32 * (SCALE // 32) + y
-            dst_k = 2 * PLANE + slot % 32 * (SCALE // 32) + y
+            x = tl.arange(0, PLANE // GROUPS)
+            y = tl.arange(0, SCALE // GROUPS)
+            src_kv = group % GROUPS * (PLANE // GROUPS) + x
+            dst_kv = slot % GROUPS * (PLANE // GROUPS) + x
+            src_k = 2 * PLANE + group % GROUPS * (SCALE // GROUPS) + y
+            dst_k = 2 * PLANE + slot % GROUPS * (SCALE // GROUPS) + y
             tl.store(target + dst_kv, tl.load(source + src_kv))
             tl.store(target + PLANE + dst_kv, tl.load(source + PLANE + src_kv))
             tl.store(target + dst_k, tl.load(source + src_k))
-            if tl.load(writers + req * pages + slot // 32) == j + 1:
-                channels = tl.load(v_scale + tl.arange(0, DIM))
-                pairs = tl.join(channels, channels).reshape(DIM * 2)
-                base = (target + 2 * PLANE + SCALE).to(tl.pointer_type(tl.uint8))
-                z = tl.arange(0, DIM * 2)
-                tl.store(base + z, pairs)
-                tl.store(base + DIM * 2 + z, pairs)
             done += 1
+        else:
+            # A failed copy must never turn into a hit on replay. The
+            # admitted prefix occupies [free - admit, free) in the queue.
+            # Preserve the victim's physical slot even when it is zero
+            # (a literal zero would be reinitialized to the queue index).
+            tl.store(owners + req * pages * GROUPS + group, 0)
+            state = tl.load(states + req).to(tl.int32)
+            free = tl.load(available + req)
+            if (tl.load(active + req) != 0) & (state >= 0) & (state < num_states) & (j < free):
+                entry = state * CAP + tl.maximum(free - count, 0) + j
+                tl.store(queue + entry, slot - (1 << SLOT_BITS))
+        # Other groups on this destination page may have succeeded even
+        # if the elected writer's source page was missing.
+        if valid_dst & (tl.load(writers + req * pages + slot // GROUPS) == j + 1):
+            base = (target + 2 * PLANE + SCALE).to(tl.pointer_type(tl.uint8))
+            store_mx_v_scale(v_scale, base, 0, DIM, 1, False)
     tl.store(copied + req * PARALLEL + lane, done)
 
 
@@ -226,40 +271,38 @@ def qsa_lru_refill(
 ):
     """Return negative one-based physical group addresses indexed by logical group.
 
-    Called only on local decode with at most three rows per request and a
+    Called only on pure decode with at most four rows per request and a
     resident tail. Requests still writing cold KV retain identity addressing.
     The caller invalidates queues before prefill reuses any scratch lanes.
     """
-    _validate_refill(host, device, host_pages, device_pages, start, end, stats[:4])
-    plane = _PLANE // 2 if device.shape[-1] == 272 else _PLANE
+    plane = _validate_refill(host, device, host_pages, device_pages, start, end, stats[:REFILL_STATS_SIZE])
     n, pages = host_pages.shape[0], end - start
     rows, cols = compact.shape
     capacity = queue.shape[1]
-    width = pages * _GROUPS
+    width = pages * GBSA_GROUPS_PER_PAGE
     if (
         not 0 < n <= queue.shape[0]
-        or rows > 3 * n
-        or cols != 512 + GBSA_RESIDUAL_TOKENS
-        or stats.shape != (6,)
+        or rows > LRU_MAX_ROWS * n
+        or cols != GBSA_DECODE_GROUPS + GBSA_RESIDUAL_TOKENS
+        or stats.shape != (LRU_STATS_SIZE,)
         or v_scale.numel() != MXFP8_HEAD_DIM
+        or v_scale.element_size() != 1
         or req_ids.shape != (rows,)
         or starts.numel() < n + 1
         or min(states.numel(), active.numel()) < n
         or compact.dtype != torch.int32
         or queue.dtype != torch.int32
         or not queue.is_contiguous()
-        or not 0 < capacity <= 2048
-        or width < max(capacity, 3 * cols)
-        or width >= 1 << 19
+        or not 0 < capacity <= LRU_MAX_GROUPS
+        or width < max(capacity, min(rows, LRU_MAX_ROWS) * GBSA_DECODE_GROUPS)
+        or width >= LRU_GROUP_LIMIT
         or not all(t.device == device.device for t in (queue, compact, req_ids, starts, states, active, v_scale))
         or any(t.ndim != 1 or t.stride(0) != 1 for t in (starts, states, active))
         or not v_scale.is_contiguous()
     ):
-        raise ValueError("Invalid C8 local LRU geometry")
-    block = triton.next_power_of_2(3 * cols)
-    # A full decode batch already supplies inter-request parallelism. Avoid
-    # launching mostly empty lanes and reducing one counter per idle lane.
-    parallel = 32 if n >= 32 else 64
+        raise ValueError("Invalid QSA local LRU geometry")
+    block = LRU_MAX_GROUPS
+    parallel = _LARGE_BATCH_LANES if n >= _LARGE_BATCH_REQUESTS else _SMALL_BATCH_LANES
     # Both election tables have the same lifetime. Clear them in one graph
     # operation and keep separate, contiguous row strides for the kernels.
     election = compact.new_zeros((n * (width + pages),))
@@ -268,8 +311,8 @@ def qsa_lru_refill(
     demand = compact.new_empty((n, block))
     candidates = compact.new_empty((n, capacity))
     available = compact.new_empty((n,))
-    counts = compact.new_empty((3, n))
-    plan = compact.new_empty((2, n, block))
+    counts = compact.new_empty((3, n))  # Misses, hits, transient overflows.
+    plan = compact.new_empty((2, n, block))  # Source groups and destination slots.
     copied = compact.new_empty((n, parallel))
     _mark_kernel[(n,)](
         compact,
@@ -280,10 +323,9 @@ def qsa_lru_refill(
         rows,
         *compact.stride(),
         req_ids.stride(0),
-        start * _GROUPS,
+        start * GBSA_GROUPS_PER_PAGE,
         width,
-        TOPK=cols - GBSA_RESIDUAL_TOKENS,
-        COLS=cols,
+        TOPK=GBSA_DECODE_GROUPS,
         BLOCK=block,
     )
     _probe_kernel[(n,)](
@@ -296,6 +338,7 @@ def qsa_lru_refill(
         width,
         queue.shape[0],
         CAP=capacity,
+        SLOT_BITS=LRU_SLOT_BITS,
         BLOCK=triton.next_power_of_2(capacity),
     )
     _admit_kernel[(n,)](
@@ -312,7 +355,9 @@ def qsa_lru_refill(
         width,
         pages,
         queue.shape[0],
+        GROUPS=GBSA_GROUPS_PER_PAGE,
         CAP=capacity,
+        SLOT_BITS=LRU_SLOT_BITS,
         BLOCK=block,
     )
     _copy_kernel[(parallel, n)](
@@ -325,20 +370,37 @@ def qsa_lru_refill(
         counts,
         writers,
         copied,
-        host.stride(0) // 4,
-        device.stride(0) // 4,
+        owners,
+        queue,
+        states,
+        active,
+        available,
+        queue.shape[0],
+        host.stride(0) // _WORD_BYTES,
+        device.stride(0) // _WORD_BYTES,
         host_pages.stride(0),
         device_pages.stride(0),
         host.shape[0],
         device.shape[0],
         start,
         pages,
-        PLANE=plane // 4,
-        SCALE=_SCALE // 4,
+        GROUPS=GBSA_GROUPS_PER_PAGE,
+        CAP=capacity,
+        SLOT_BITS=LRU_SLOT_BITS,
+        PLANE=plane // _WORD_BYTES,
+        SCALE=_SCALE_BYTES // _WORD_BYTES,
         DIM=MXFP8_HEAD_DIM,
         BLOCK=block,
         PARALLEL=parallel,
         multibuffer=False,
     )
-    _stats_kernel[(1,)](copied, counts, stats, n, PARALLEL=parallel, BYTES=(2 * plane + _SCALE) // _GROUPS, BLOCK=512)
+    _stats_kernel[(1,)](
+        copied,
+        counts,
+        stats,
+        n,
+        PARALLEL=parallel,
+        BYTES=(2 * plane + _SCALE_BYTES) // GBSA_GROUPS_PER_PAGE,
+        BLOCK=_STATS_BLOCK,
+    )
     return owners

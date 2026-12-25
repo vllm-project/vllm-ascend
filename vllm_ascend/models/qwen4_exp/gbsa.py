@@ -13,6 +13,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
     GBSA_PAGE_SIZE,
     GBSA_RESIDUAL_TOKENS,
+    GBSA_V_SCALE_ALIGNMENT_BYTES,
     MXFP4_VALUES_PER_BYTE,
     MXFP8_HEAD_DIM,
     resolve_qsa_kv_layout,
@@ -48,6 +49,7 @@ def qsa_gbsa_attention(
     used_q: torch.Tensor | None = None,
     has_visible: torch.Tensor | None = None,
     group_map: tuple[int, torch.Tensor] | None = None,
+    step_metadata: dict[tuple[object, ...], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Execute BF16, A5 MXFP8/MXFP4, or A2/A3 INT8 GBSA attention over 128-token paged QSA caches."""
     if key_cache.ndim != 4 or value_cache.ndim != 4:
@@ -111,21 +113,25 @@ def qsa_gbsa_attention(
         )
         if output.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("QSA MX output must be FP16/BF16")
-        for scale, shape in zip((q_scale, k_scale, v_scale), expected_shapes):
+        for scale, shape, is_paged in zip((q_scale, k_scale, v_scale), expected_shapes, (False, True, True)):
             if scale.shape != shape:
                 raise ValueError("QSA MX scale shapes do not match the GBSA contract")
             if scale.dtype != torch.float8_e8m0fnu:
                 raise ValueError("QSA MX scales must be E8M0 tensors")
-        if not q_scale.is_contiguous():
-            raise ValueError("QSA MX query scales must be contiguous")
-        # A shared physical block can hold other layers between two pages.
-        # Keep the original page pitch for CANN, without materializing the pool.
-        for scale in (k_scale, v_scale):
-            page = scale[:1]
-            if not page.is_contiguous() or (scale.shape[0] > 1 and scale.stride(0) < page.numel()):
-                raise ValueError("QSA MX paged scales require disjoint, contiguous pages")
-        if v_scale.shape[0] > 1 and (v_scale.stride(0) * v_scale.element_size()) % 512:
-            raise ValueError("QSA MX V scale page stride must be aligned to 512 bytes for CANN GBSA")
+            if is_paged:
+                page = scale[:1]
+                if not page.is_contiguous() or (scale.shape[0] > 1 and scale.stride(0) < page.numel()):
+                    raise ValueError("QSA MX paged scales require disjoint, contiguous pages")
+            elif not scale.is_contiguous():
+                raise ValueError("QSA MX Q scale must be a contiguous E8M0 tensor")
+        if (
+            not v_scale.is_contiguous()
+            and v_scale.shape[0] > 1
+            and (v_scale.stride(0) * v_scale.element_size()) % GBSA_V_SCALE_ALIGNMENT_BYTES
+        ):
+            raise ValueError(
+                f"QSA MX V scale page stride must be aligned to {GBSA_V_SCALE_ALIGNMENT_BYTES} bytes for CANN GBSA"
+            )
     elif k_scale is not None or v_scale is not None:
         raise ValueError("QSA MX GBSA requires all three scales")
     elif query.dtype not in (torch.float16, torch.bfloat16):
@@ -223,6 +229,13 @@ def qsa_gbsa_attention(
     else:
         q_input = query.contiguous()
     metadata = prepared_metadata
+    # A resident batch owns one request layout and one set of masked KV
+    # lengths. As in the dense adapter, only the tiling is layer-independent.
+    # Rebuild the selected sparse indices and counts on every layer.
+    signature = None
+    if metadata is None and step_metadata is not None:
+        signature = (quant_mode, layout_kv, q_input.shape[1], num_kv_heads, head_dim, sparse_idx.shape[-1])
+        metadata = step_metadata.get(signature)
     if metadata is None:
         metadata = generic_block_sparse_attention_metadata(
             sparse_idx,
@@ -235,6 +248,8 @@ def qsa_gbsa_attention(
             max_seqlen_kv=int(logical_max_seqlen_kv),
             **common,
         )
+        if step_metadata is not None and signature is not None:
+            step_metadata[signature] = metadata
     use_direct_output = (
         not is_int8
         and _GBSA_ACCEPTS_OUT

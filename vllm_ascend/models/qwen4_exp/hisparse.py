@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch_npu
@@ -26,25 +26,21 @@ from vllm_ascend.attention.sfa_hisparse import (
     build_hisparse_prefill_staging_plan,
     finish_hisparse_kv_update,
 )
+from vllm_ascend.hisparse.ascend_hisparse_cache_handle import get_host_block_table, get_residency_resolver
 from vllm_ascend.hisparse.backend import packed_cache_row_capacity
 from vllm_ascend.ops.triton.qwen4_exp.qsa_hisparse import expand_qsa_decode_indices
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_MIN_SORT_BLOCK, MXFP8_HEAD_DIM
 
 from .c8_formats import QSAKVCacheFormat, layer_kv_format, qsa_c8_row_width
 from .cache_config import qsa_cold_range, qsa_lru_groups, qsa_resident_max_len
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
-from .hisparse_c8 import (
-    ResidentQsaBatch,
-    attend_resident_qsa_c8,
-    attend_resolved_qsa_c8,
-    attend_staged_qsa_c8,
-    bind_resident_qsa_c8,
-    pack_qsa_c8_rows,
-    prepare_resident_qsa_c8,
-    store_resident_qsa_c8,
-)
+from .hisparse_c8 import attend_resolved_qsa_c8, attend_staged_qsa_c8, pack_qsa_c8_rows
+from .hisparse_resident import ResidentQsaBatch, run_resident
 from .lightning_indexer import QSAIndexerMetadataProtocol
 from .qsa import AscendQSABackend, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
+
+if TYPE_CHECKING:
+    from .hisparse_offload import OffloadBatch
 
 
 @dataclass
@@ -57,8 +53,9 @@ class AscendQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     query_start_loc: torch.Tensor
     prefill: AscendHiSparsePrefillMetadata | None
     hisparse_for_capture: bool = False
+    resident_group_index: int | None = None
     resident_batch: ResidentQsaBatch | None = None
-    offload_batch: object | None = None
+    offload_batch: OffloadBatch | None = None
 
 
 class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
@@ -161,12 +158,20 @@ def bind_qsa_hisparse_kv_caches(forward_context: dict[str, AttentionLayerBase], 
 def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> None:
     kv_format = layer_kv_format(layer)
     limit = qsa_resident_max_len(config)
-    if limit is not None and not kv_format.is_mx:
-        raise ValueError("Resident HiSparse QSA requires MXFP8 C8 or MXFP4 C4")
     if limit is not None:
+        if not kv_format.is_mx or layer.head_dim != MXFP8_HEAD_DIM:
+            raise ValueError(f"Resident HiSparse QSA requires D{MXFP8_HEAD_DIM} MXFP8 C8 or MXFP4 C4")
+        if layer.num_kv_heads != 1:
+            if kv_format is QSAKVCacheFormat.MXFP4_C4:
+                raise ValueError("The MXFP4 native V-scale store requires one local KV head")
+            # Direct P/D copies can reinterpret HND pages as NHD only for one local head.
+            if config.kv_transfer_config is not None and config.kv_transfer_config.kv_connector == "MultiConnector":
+                raise ValueError("Native QSA HND-to-NHD Pull requires one local KV head")
         layer._resident_qsa_limit = limit
         cold = qsa_cold_range(config)
         if cold[1]:
+            if layer.num_kv_heads != 1:
+                raise ValueError("QSA cold group refill requires one local KV head")
             layer._qsa_cold_range = cold
             layer._qsa_lru_groups = qsa_lru_groups(config)
     if kv_format is QSAKVCacheFormat.BF16:
@@ -177,7 +182,7 @@ def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> 
     else:
         # Use the normal byte-copy resolver ABI and bypass the MLA-specific C8
         # runtime layout. These BF16 words are storage, never attention values.
-        row_width = qsa_c8_row_width(kv_format, layer.num_kv_heads, layer.head_dim) // 2
+        row_width = qsa_c8_row_width(kv_format, layer.num_kv_heads, layer.head_dim) // torch.bfloat16.itemsize
         cache_dtype = "bfloat16"
     rows = get_sparse_mla_index_group_max_rows(config)
     # The resolver also needs a slot for each token in the partial group.
@@ -257,47 +262,27 @@ def run_qsa_hisparse(
     group = layer.index_group
     cache = cast(HiSparseCacheHandle, layer.hisparse_cache)
     num_tokens = metadata.num_actual_tokens
-    kv_format = layer_kv_format(layer)
-    c8 = kv_format is not QSAKVCacheFormat.BF16
     group.prepare_for_batch(0, metadata)
-    limit = getattr(layer, "_resident_qsa_limit", None)
-    if limit is not None:
-        if cache.view is None or cache.block_table is None or cache.slot_mapping is None:
-            raise RuntimeError("Resident QSA needs a bound HiSparse device group")
+    group_topk = layer.indexer.token_topk // GBSA_COMPRESS_RATIO
+    compact = selected[:num_tokens, : group_topk + GBSA_RESIDUAL_TOKENS]
+    if getattr(layer, "_resident_qsa_limit", None) is not None:
+        # A Host group can span independently allocated device groups.
+        # Their physical addresses cannot be reused across groups.
+        if metadata.resident_group_index != cache.runtime.device_group_index:
+            metadata.resident_group_index = cache.runtime.device_group_index
+            metadata.resident_batch = metadata.offload_batch = None
+        run_native = run_resident
         if getattr(layer, "_qsa_cold_range", None) is not None:
             from .hisparse_offload import run_offload
 
-            run_offload(layer, cache, metadata, indexer_metadata, selected, query, key, value, output)
-            return
-        native = getattr(layer, "_resident_qsa_c8", None)
-        if (
-            native is None
-            or native.pages is not cache.block_table
-            or getattr(layer, "_resident_qsa_storage", None) is not cache.view.cache
-        ):
-            native = bind_resident_qsa_c8(layer, cache.view.cache, cache.block_table, limit)
-            layer._resident_qsa_c8 = native
-            layer._resident_qsa_storage = cache.view.cache
-        if metadata.resident_batch is None:
-            states = cache.runtime.request_state_indices
-            if states is None:
-                raise RuntimeError("Resident QSA requires HiSparse request state indices")
-            forward = getattr(cache, "forward", None)
-            metadata.resident_batch = prepare_resident_qsa_c8(
-                native,
-                metadata,
-                indexer_metadata,
-                states,
-                cache.slot_mapping[getattr(forward, "token_offset", 0) :],
-                request_offset=getattr(forward, "request_offset", 0),
-            )
-        batch = metadata.resident_batch
-        store_resident_qsa_c8(layer, native, batch.slots, key, value)
-        width = layer.indexer.token_topk // GBSA_COMPRESS_RATIO + GBSA_RESIDUAL_TOKENS
-        attend_resident_qsa_c8(
-            layer, native, batch, selected[:num_tokens, :width], query[:num_tokens], output[:num_tokens]
+            run_native = run_offload
+        run_native(
+            layer, cache, metadata, indexer_metadata, compact, query[:num_tokens], key, value, output[:num_tokens]
         )
         return
+
+    kv_format = layer_kv_format(layer)
+    c8 = kv_format is not QSAKVCacheFormat.BF16
     resident, slots, num_written = cache.write_target(num_tokens, metadata.slot_mapping.shape[0])
     if num_written > 0:
         key_rows, value_rows = key[:num_written], value[:num_written]
@@ -310,28 +295,22 @@ def run_qsa_hisparse(
         _store_qsa_cache_rows(store_view.unsqueeze(2), slots, packed)
     finish_hisparse_kv_update(cache, metadata)
 
-    group_topk = layer.indexer.token_topk // GBSA_COMPRESS_RATIO
-    compact = selected[:num_tokens, : group_topk + GBSA_RESIDUAL_TOKENS]
     num_decode_tokens = metadata.num_decode_tokens
     if num_decode_tokens:
         decode = slice(num_decode_tokens)
         logical = group.logical_topk_indices[decode]
         decode_indices = compact[decode]
-        # GBSA sorts full groups on tiles of at least 32 lanes. After
-        # packing private pages the original logical IDs are no longer available.
-        if kv_format is QSAKVCacheFormat.MXFP8_C8 and group_topk > 16:
+        # GBSA rounds up to a power-of-two tile before testing the sort
+        # threshold. Sort now, before private pages replace the logical IDs.
+        if kv_format is QSAKVCacheFormat.MXFP8_C8 and group_topk > GBSA_MIN_SORT_BLOCK // 2:
             decode_indices = _order_mxfp8_decode_groups(decode_indices)
         if compact.device.type == "npu":
             expand_qsa_decode_indices(decode_indices, logical, GBSA_COMPRESS_RATIO)
         else:
             logical.copy_(_expand_decode_indices(decode_indices))
         group.set_logical_topk_ready(0)
-        if vllm_version_is("0.35.0"):
-            resolve_residency = cache.swap_in
-            host_block_table = cache.source_block_table
-        else:
-            resolve_residency = cache.resolve_residency
-            host_block_table = cache.host_block_table
+        resolve_residency = get_residency_resolver(cache)
+        host_block_table = get_host_block_table(cache)
         physical = resolve_residency(
             metadata.req_id_per_token[decode],
             block_table=host_block_table,

@@ -19,7 +19,7 @@ def test_upstream_reuse_indices_preserve_layer_slots_and_padding():
     from vllm.models.hy_v4.common.dfly_inputs import build_dfly_reuse_indices
 
     batch, padded, width, topk, window = 31, 32, 6, 1024, 128
-    snapshots = torch.arange(2 * batch * 2 * topk).reshape(2, batch * 2, topk) % 257 - 1
+    snapshots = torch.arange(2 * batch * 2 * topk, dtype=torch.int32).reshape(2, batch * 2, topk) % 257 - 1
     slots = torch.tensor([1, 0], dtype=torch.int32)
     active = torch.arange(padded) < batch
     active[::3] = False

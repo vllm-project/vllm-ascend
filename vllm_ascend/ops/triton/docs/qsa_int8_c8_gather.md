@@ -2,7 +2,7 @@
 
 ## Description
 
-The [resolved-row path](../../../models/qwen4_exp/hisparse_c8.py) gathers QSA HiSparse rows from a strided packed cache and writes native GBSA K, V, and dynamic K-scale pages. Atlas A2 and A3 use it for eager single-token INT8 C8 decode. Ascend 950 (A5) also supports MXFP8 C8 decode with graph capture and speculative tokens. The gather preserves code and scale bits and selected row order. Native resident pages bypass this gather, including [host-backed pages](qsa_residency.md).
+The [resolved-row path](../../../models/qwen4_exp/hisparse_c8.py) gathers QSA HiSparse rows from a strided packed cache and writes native GBSA K, V, and dynamic K-scale pages. Atlas A2 and A3 use it for eager single-token INT8 C8 decode. Ascend 950 (A5) also supports MXFP8 C8 decode with graph capture and speculative tokens. The gather preserves code and scale bits and selected row order. Native resident pages bypass this gather.
 
 For virtual row `r`, the packed source byte offset is `max(r, 0) // 128 * page_stride + max(r, 0) % 128 * 544`. The operator copies the first 256 bytes to K and the next 256 bytes to V. The scale starts at byte 512. INT8 uses four bytes for one FP32 scale. MXFP8 uses eight E8M0 bytes copied as one 64-bit word. Padding uses source row zero. GBSA masks it using the selected lengths.
 
@@ -45,10 +45,8 @@ This fuses the existing `gather_resident_rows` and `_unpack_c8_pages` operations
 
 ## Test Cases
 
-The device test compares all K, V, and K-scale bytes with the existing operations, including gaps between source pages, duplicate IDs, bit patterns for NaN and signed zero, and padding.
-
-The decode layout kernel handles 512 four-row groups and three residual rows per query. It retains a group only when all four physical IDs are valid. For interior holes it compacts groups in selection order. It keeps valid residual rows in order and emits dense private page metadata with the selected lengths. The A5 replay test changes the input IDs after capture and compares all page bytes and layout metadata with the CPU reference.
+The device test compares K, V and K-scale bytes with CPU row selection and the ordinary unpacker. It checks repeated IDs, a group crossing an inter-page gap, a residual tail and an empty query. Run on A2 or A3 for INT8 and A5 for MXFP8.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_int8_c8_gather.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_c8_decode_layout_and_gather
 ```

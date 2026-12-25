@@ -13,7 +13,6 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
-import platform
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -22,21 +21,19 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.logger import logger
 from vllm.triton_utils import triton
 
-from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.hisparse.transfer import uses_memfabric_pd
+from vllm_ascend.models.qwen4_exp.model_family import is_qwen4_target
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
+    from vllm.v1.hisparse.runtime import HiSparseHostPool
 
 share_host_pool_for_planning: ContextVar[bool] = ContextVar("share_host_pool_for_planning", default=False)
 
 _ACL_HOST_REGISTER_MAPPED = 0
 _ACL_HAC_AIV = 3
-_ACL_HOST_REG_MAPPED = 0x2
-_ACL_HOST_REG_PINNED = 0x10000000
-_MEMFABRIC_ALIGNMENT = 2 * 1024 * 1024
 _LEGACY_MEMFABRIC_POOL = Lock()
 
 
@@ -165,7 +162,8 @@ class MemFabricSharedHostRegion:
         pass
 
 
-def _aiv_mapping_capability(lib: ctypes.CDLL, device: int) -> tuple[int, int]:
+def aiv_mapping_capability(lib: ctypes.CDLL, device: int) -> tuple[int, int]:
+    """Return the ACL status and AIV Host mapping support for this device."""
     query = lib.aclrtHostMemMapCapabilities
     query.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
     query.restype = ctypes.c_int
@@ -210,7 +208,7 @@ class MappedHostTensor:
         self._lib.aclrtHostRegister.restype = ctypes.c_int
         self._lib.aclrtHostUnregister.argtypes = [ctypes.c_void_p]
         self._lib.aclrtHostUnregister.restype = ctypes.c_int
-        status, capability = _aiv_mapping_capability(self._lib, device_index)
+        status, capability = aiv_mapping_capability(self._lib, device_index)
         if status or not capability:
             raise RuntimeError(f"HiSparse requires AIV host-memory mapping: status={status}, capability={capability}")
         # The upstream host-pool allocator supplies an aligned subview of a
@@ -318,21 +316,6 @@ def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
     )
 
 
-def uses_memfabric_pd(transfer: KVTransferConfig | None, *, protocol: str | None = None) -> bool:
-    if transfer is None or transfer.kv_connector != "MultiConnector":
-        return False
-    for child in (transfer.kv_connector_extra_config or {}).get("connectors", []):
-        if child.get("kv_connector") != "MooncakeConnectorV2" or child.get("kv_role") not in ("kv_consumer", "kv_both"):
-            continue
-        extra = child.get("kv_connector_extra_config") or {}
-        if extra.get("transfer_backend") != "memfabric":
-            continue
-        configured = extra.get("memfabric_transfer_protocol", "device_urma") or "sdma"
-        if protocol is None or configured.strip().lower() == protocol:
-            return True
-    return False
-
-
 @contextmanager
 def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
     """Select a shared Host pool only for an explicitly configured MemFabric P/D path."""
@@ -343,89 +326,20 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
         share_host_pool_for_planning.reset(token)
 
 
-def _uses_qsa_mxfp8_urma(pool) -> bool:
-    config = pool.vllm_config
-    if not uses_memfabric_pd(config.kv_transfer_config, protocol="device_urma"):
-        return False
-
-    from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
-
-    return any(
-        getattr(config.compilation_config.static_forward_context.get(name), "qsa_kv_format", None)
-        is QSAKVCacheFormat.MXFP8_C8
-        for group in pool.kv_cache_config.kv_cache_groups
-        if group.host_resident
-        for name in group.layer_names
-    ) and get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8)
-
-
-def _allocate_rank_local_urma_host(size: int) -> torch.Tensor | None:
-    """Pin and map the same anonymous pages used by DEVICE_URMA and AIV."""
-    from vllm.v1.hisparse.runtime import check_hisparse_host_memory
-
-    # CANN requires an already pinned allocation for kernels through 5.10.
-    if tuple(map(int, platform.release().split(".")[:2])) <= (5, 10):
-        return None
-    try:
-        lib = ctypes.CDLL("libascendcl.so")
-        register = lib.aclrtHostRegisterV2
-        get_pointer = lib.aclrtHostGetDevicePointer
-        unregister = lib.aclrtHostUnregister
-        status, capability = _aiv_mapping_capability(lib, torch.npu.current_device())
-    except (OSError, AttributeError):
-        return None
-    if status or not capability:
-        return None
-    register.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32]
-    register.restype = ctypes.c_int
-    get_pointer.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
-    get_pointer.restype = ctypes.c_int
-    unregister.argtypes = [ctypes.c_void_p]
-    unregister.restype = ctypes.c_int
-
-    length = triton.cdiv(size, _MEMFABRIC_ALIGNMENT) * _MEMFABRIC_ALIGNMENT
-    check_hisparse_host_memory(length)
-    memory = mmap.mmap(-1, length + _MEMFABRIC_ALIGNMENT)
-    base = ctypes.addressof(ctypes.c_char.from_buffer(memory))
-    offset = -base % _MEMFABRIC_ALIGNMENT
-    # frombuffer establishes the aligned address as the storage base. All layer
-    # views therefore advertise exactly these pages when registering the owner MR.
-    raw = torch.frombuffer(memory, dtype=torch.int8, count=length, offset=offset)
-    address = raw.data_ptr()
-    status = register(address, length, _ACL_HOST_REG_PINNED | _ACL_HOST_REG_MAPPED)
-    if status:
-        raise RuntimeError(f"aclrtHostRegisterV2 for the HiSparse URMA Host pool failed: {status}")
-    device_ptr = ctypes.c_void_p()
-    try:
-        status = get_pointer(address, ctypes.byref(device_ptr), 0)
-        if status or not device_ptr.value:
-            raise RuntimeError(f"aclrtHostGetDevicePointer for the HiSparse URMA Host pool failed: {status}")
-        raw._hisparse_registration = MappedHostTensor(raw, memfabric_device_ptr=device_ptr.value)
-        # GlobalMemfabricTE keeps its MRs until worker exit, even after unbinding a model.
-        # Keep both the mmap and the ACL pin alive for exactly this transport lifetime.
-        _shared_owners.append(raw)
-    except BaseException:
-        status = unregister(address)
-        if status:
-            _shared_owners.append(raw)
-            raise RuntimeError(f"aclrtHostUnregister for the HiSparse URMA Host pool failed: {status}")
-        raise
-    logger.info("HiSparse registered %d bytes of rank-local Host memory for DEVICE_URMA and AIV", length)
-    return raw
-
-
 class AscendHiSparseOffloadManager:
-    def __init__(self, size: int, *, shared: bool, native_urma: bool = False) -> None:
+    def __init__(self, size: int, *, shared: bool, pool: HiSparseHostPool | None = None) -> None:
         from vllm.distributed import get_tp_group
 
         if size <= 0:
             raise ValueError("HiSparse Source must be nonempty")
         group = get_tp_group() if shared else None
         self.shared_region: MemFabricSharedHostRegion | None = None
-        owner = _allocate_rank_local_urma_host(size) if native_urma and not shared else None
+        owner = None
+        if not shared and pool is not None and is_qwen4_target(getattr(pool.vllm_config, "model_config", None)):
+            from vllm_ascend.models.qwen4_exp.hisparse_host import try_allocate_qsa_host
+
+            owner = try_allocate_qsa_host(pool, size)
         if owner is None:
-            if native_urma and not shared:
-                logger.info("Native Host pinning and AIV mapping unavailable, using the MemFabric Offload pool")
             region = MemFabricSharedHostRegion([size], group=group)
             self.shared_region = region if group is not None else None
             owner = region.base_tensor
@@ -484,8 +398,7 @@ def install() -> None:
             or not (shared or uses_memfabric_pd(pool.vllm_config.kv_transfer_config))
         ):
             return original(pool, size)
-        native_urma = not shared and _uses_qsa_mxfp8_urma(pool)
-        manager = AscendHiSparseOffloadManager(size, shared=shared, native_urma=native_urma)
+        manager = AscendHiSparseOffloadManager(size, shared=shared, pool=pool)
         registration = manager.source._hisparse_registration
         registered = registration.tensor.view(torch.int8)
         registered._hisparse_registration = registration

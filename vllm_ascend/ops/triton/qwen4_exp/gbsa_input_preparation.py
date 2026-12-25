@@ -4,7 +4,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_MIN_SORT_BLOCK, GBSA_RESIDUAL_TOKENS
 
 
 @triton.jit
@@ -95,7 +95,7 @@ def _prepare_qsa_gbsa_rows_kernel(
         packed = tl.where(columns < count, ordered, -1)
         if REMAP:
             # Sort and filter LOGICAL groups first. Reordering the physical
-            # slots would change the FP8 accumulation order on every eviction.
+            # slots would change the accumulation order on every eviction.
             offset = packed - cold_start
             cold = (offset >= 0) & (offset < cold_width)
             slot = tl.load(group_map + request * cold_width + tl.where(cold, offset, 0), cold, 0)
@@ -161,6 +161,9 @@ def prepare_qsa_gbsa_inputs(
     are implicit (residual_block_mode=1); explicit indices contain full groups only.
     The packed tail slots define the residual visibility so MTP skip-topk steps
     reuse both parts of the step-0 selection.
+    Optional group_map gives the first logical cold group and a contiguous
+    [requests, cold_groups] map of negative one-based slots. Sort before
+    remapping so cache evictions never change the accumulation order.
     Every output element is written before use. No device-to-host reads or
     process-global tensor cache are introduced; inputs can change every call.
     """
@@ -198,9 +201,9 @@ def prepare_qsa_gbsa_inputs(
     group_block = triton.next_power_of_2(groups)
     # The native sorter operates on the padded tile; masked stores let partial
     # logical widths share it. Tiny widths retain the compacting fallback.
-    sort_complete_groups = sort_complete_groups and group_block >= 32
+    sort_complete_groups = sort_complete_groups and group_block >= GBSA_MIN_SORT_BLOCK
     if group_map is not None and not sort_complete_groups:
-        raise ValueError("C8 LRU remapping requires sorted logical groups")
+        raise ValueError("QSA LRU remapping requires sorted logical groups")
     if sort_complete_groups and compact_indices.stride(1) != 1:
         # Ascend sort misreads a strided load's buffer. Materialize only this
         # uncommon layout; the standard contiguous decode path stays unchanged.
