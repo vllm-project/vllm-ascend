@@ -1359,7 +1359,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             cache_group_key=self.cache_group_key,
             cos=cos,
             sin=sin,
-            raw_slot_mapping=common.slot_mapping[: common.num_input_tokens],
         )
 
     def _check_dspark_rope(self) -> bool:
@@ -2015,9 +2014,10 @@ class AscendDSASWAMetadataBuilder(AscendDSAAttentionMetadataBuilder):
     ) -> None:
         # Only SWA writes use the common metadata's raw-token slots.
         num_input_tokens = common.num_input_tokens
+        req.raw_slot_mapping = common.slot_mapping[:num_input_tokens]
         if formatted_slot_mapping is None:
             formatted_slot_mapping = get_dsa_attn_kv_plan(self.vllm_config).format_dsa_slot_mapping(
-                common.slot_mapping[:num_input_tokens], self.storage_block_size
+                req.raw_slot_mapping, self.storage_block_size
             )
         self.slot_mapping[:num_input_tokens].copy_(formatted_slot_mapping[:num_input_tokens])
         req.num_compressed_tokens = self.num_actual_tokens
