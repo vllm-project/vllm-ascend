@@ -214,7 +214,7 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     qwen_dflash = (
         model_tag == "dflash_head"
         and spec.method == "dflash"
-        and getattr(target_hf_config, "model_type", None) == "qwen3_5_moe"
+        and getattr(target_hf_config, "model_type", None) in ("qwen3_5_moe", "qwen3_5_moe_text")
         and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
         and selector.head_size == 128
         and not getattr(selector, "use_pcp", False)

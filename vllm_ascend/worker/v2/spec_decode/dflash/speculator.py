@@ -134,13 +134,6 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         # target layers, using the target Ascend configuration.
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
-        elif "DFlashDraftModel" in (self.speculative_config.draft_model_config.architectures or ()):
-            # The upstream Qwen3 DFlash model has no Ascend post_process hook.
-            from vllm_ascend.models.quarot_utils import align_draft_weights
-            from vllm_ascend.utils import get_rotation_path
-
-            if get_rotation_path(self.vllm_config) is not None:
-                align_draft_weights(model, model.model.fc, self.vllm_config)
         return model
 
     def _build_attn_metadata(

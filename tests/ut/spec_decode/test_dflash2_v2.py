@@ -902,27 +902,3 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     assert not speculator.use_flashmla
     assert not speculator.use_a3_mla_sink
     assert speculator._windowed_flashmla_builders == ()
-
-
-@pytest.mark.parametrize("rotated,has_hook", [(True, False), (False, False), (True, True)])
-def test_qwen_dflash_rotation_after_loading(rotated, has_hook):
-    speculator = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
-    speculator.speculative_config = SimpleNamespace(
-        draft_model_config=SimpleNamespace(architectures=["DFlashDraftModel"])
-    )
-    speculator.vllm_config = SimpleNamespace(speculative_config=speculator.speculative_config)
-    draft = SimpleNamespace(model=SimpleNamespace(fc=object()))
-    if has_hook:
-        draft.post_process = MagicMock()
-    with (
-        patch.object(DFlashSpeculator, "load_draft_model", return_value=draft),
-        patch("vllm_ascend.utils.get_rotation_path", return_value="rotation" if rotated else None),
-        patch("vllm_ascend.models.quarot_utils.align_draft_weights") as align,
-    ):
-        assert speculator.load_draft_model(object(), set()) is draft
-    if has_hook:
-        draft.post_process.assert_called_once_with(speculator.vllm_config)
-    if rotated and not has_hook:
-        align.assert_called_once_with(draft, draft.model.fc, speculator.vllm_config)
-    else:
-        align.assert_not_called()

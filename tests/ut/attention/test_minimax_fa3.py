@@ -975,12 +975,19 @@ def test_qwen3_pcp_target_and_replicated_draft_select_fa3(selection, method, arc
 
 
 @pytest.mark.parametrize("fault", [None, "backbone", "int8", "pcp", "dcp", "pp", "head_size", "A2", "missing"])
-def test_qwen_dflash_a3_local_draft(selection, monkeypatch, fault):
+@pytest.mark.parametrize(
+    "model_type,architecture",
+    [
+        ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+        ("qwen3_5_moe_text", "Qwen3_5MoeForCausalLM"),
+    ],
+)
+def test_qwen_dflash_a3_local_draft(selection, monkeypatch, fault, model_type, architecture):
     r = selection
     r.device = r.profiles.AscendDeviceType.A2 if fault == "A2" else r.profiles.AscendDeviceType.A3
     monkeypatch.setitem(sys.modules, "vllm_ascend.device.hardware", r.profiles)
     monkeypatch.setitem(sys.modules, "vllm_ascend.device.device_config", NS(get_ascend_device_type=lambda: r.device))
-    target = NS(hf_config=NS(model_type="qwen3_5_moe", architectures=["Qwen3_5MoeForConditionalGeneration"]))
+    target = NS(hf_config=NS(model_type=model_type, architectures=[architecture]))
     r.config.model_config = target
     r.config.speculative_config = NS(
         method="dflash", target_model_config=target, draft_model_config=NS(architectures=["DFlashDraftModel"])
@@ -992,5 +999,6 @@ def test_qwen_dflash_a3_local_draft(selection, monkeypatch, fault):
     r.selector.kv_cache_dtype = "int8" if fault == "int8" else "auto"
     r.selector.use_pcp = fault == "pcp"
     r.installed = fault != "missing"
-    sys.modules["vllm.compilation"].backends.model_tag = "backbone" if fault == "backbone" else "dflash_head"
+    tag = "backbone" if fault == "backbone" else "dflash_head"
+    monkeypatch.setattr(sys.modules["vllm.compilation"].backends, "model_tag", tag)
     assert ("flash_attention_v3" in r.select()) == (fault is None)
