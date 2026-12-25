@@ -143,3 +143,53 @@ def test_v_cache_scale_keeps_fp32_calibration_bits():
     layer.v_cache_scale.weight_loader(layer.v_cache_scale, calibrated)
     assert layer.v_cache_scale.dtype == torch.float32
     assert torch.equal(layer.v_cache_scale.data, calibrated)
+
+
+def test_pcp4_int8_gqa_geometry():
+    config = _config(pcp=4)
+    config.parallel_config.tensor_parallel_size = 1
+    config.parallel_config.decode_context_parallel_size = 1
+    impl = _impl_with(config)
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 32, 2, 256
+    with patch(PROFILE_PATCH, return_value=_profile(True)):
+        impl._validate_supported_config()
+        config.parallel_config.tensor_parallel_size = 2
+        with pytest.raises(NotImplementedError, match="PCP4"):
+            impl._validate_supported_config()
+
+
+@pytest.mark.parametrize("replicated", [0, 1, 3])
+def test_pcp4_cache_rows_preserve_local_query_metadata(replicated):
+    impl = _impl_with(_config(pcp=4))
+    impl.is_pcp_decode_sharded = False
+    key = torch.arange(6).view(3, 1, 2)
+    value = key + 100
+    slots = torch.arange(12)
+    meta = SimpleNamespace(
+        pcp_local_num_input_tokens=3, num_actual_tokens=3, num_decode_tokens=replicated, slot_mapping=slots
+    )
+
+    def gather(inputs, mapping, prefix):
+        assert len(inputs) == 1 and mapping is slots and prefix == replicated
+        packed = inputs[0]
+        ordered = torch.cat([packed[:prefix]] + [packed[prefix:] + rank * 10 for rank in range(4)])
+        return (ordered,), torch.cat((slots[:prefix], slots.view(4, 3)[:, prefix:].flatten()))
+
+    with patch("vllm_ascend.attention.attention_int8_gqa._gather_prefill_cache_inputs", side_effect=gather) as ag:
+        k, v, cache = impl._pcp_cache_inputs(key, value, meta)
+    assert ag.call_count == int(replicated != 3)
+    expected = torch.cat([key[:replicated]] + [key[replicated:] + rank * 10 for rank in range(4)])
+    assert torch.equal(k, expected) and torch.equal(v, expected + 100)
+    assert k.is_contiguous() and v.is_contiguous()
+    assert meta.num_actual_tokens == 3 and meta.slot_mapping is slots
+    assert cache.num_actual_tokens == len(expected)
+    if replicated != 3:
+        assert cache.slot_mapping.numel() == len(expected)
+        assert cache.qfa_int8_step_cache is meta.qfa_int8_step_cache
+
+
+@pytest.mark.parametrize("rows,slots", [(None, 8), (2, 7), (3, 12)])
+def test_pcp4_rejects_incomplete_cache_inputs(rows, slots):
+    meta = SimpleNamespace(pcp_local_num_input_tokens=rows, num_actual_tokens=2, slot_mapping=torch.arange(slots))
+    with pytest.raises(ValueError, match="PCP4"):
+        _impl_with(_config(pcp=4))._pcp_cache_inputs(torch.zeros(2, 2), torch.ones(2, 2), meta)
