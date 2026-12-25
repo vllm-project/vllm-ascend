@@ -220,6 +220,19 @@ to fit the largest checkpoint tensor. Leave additional NPU memory for the
 trainer to stage an input tensor. If memory is tight, use unpacked IPC or move
 the trainer to a separate NPU and use HCCL.
 
+#### Online MXFP8 from BF16 weights
+
+On Ascend 950, start the rollout worker with `VLLM_RELOAD_MODE=direct`
+and add `--quantization mxfp8` to the BF16 HCCL command above. This path
+requires a vLLM revision with the `OnlineQuantizationConfig.get_checkpoint_method`
+hook and support for the registered `online` config on dense MXFP8 shorthands.
+
+Send the full BF16 checkpoint on each update. The rollout worker quantizes
+the selected Linear and MoE tensors as they arrive and populates their
+MXFP8 weights and E8M0 scales. The trainer does not supply scales. The
+rollout precision stays fixed across updates. A checkpoint that already
+declares MXFP8 continues to use its serialized checkpoint loader.
+
 #### Sparse HCCL
 
 For sparse checkpoint updates, follow the upstream [Sparse NCCL guide](https://docs.vllm.ai/en/latest/training/weight_transfer/nccl/#sparse-nccl) for patch semantics and the update lifecycle. On Ascend, select `sparse_hccl` and enable RL mode:
