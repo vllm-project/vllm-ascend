@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import torch_npu
+import vllm.envs as envs_vllm
 from vllm.compilation import backends
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
@@ -534,6 +535,10 @@ class MLAPrefillFlashAttn(NamedTuple):
 
     @classmethod
     def select(cls, impls: list["AscendMLAImpl"], model_dtype: torch.dtype) -> "MLAPrefillFlashAttn | None":
+        # FlashAttn can select different tiling templates as the batch changes.
+        # Keep the batch-invariant FIA path when requested.
+        if envs_vllm.VLLM_BATCH_INVARIANT:
+            return None
         # Prefill expands KV in the model dtype, including after an FP8 cache load.
         # Draft windows apply to decode. The current prompt is causal and history is unmasked.
         if not impls or model_dtype not in (torch.bfloat16, torch.float16):

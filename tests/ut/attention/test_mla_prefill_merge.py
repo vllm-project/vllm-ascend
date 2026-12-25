@@ -260,6 +260,7 @@ class TestMLAPrefillMerge(unittest.TestCase):
         ops = (lambda: None, lambda *, head_dim_v: None)
         with (
             patch.object(mla_v1, "get_current_hardware_profile") as profile,
+            patch.object(mla_v1.envs_vllm, "VLLM_BATCH_INVARIANT", False),
             patch.object(attention_utils, "_get_cann_attention_ops", return_value=ops) as get_ops,
         ):
             profile.return_value.supports.return_value = True
@@ -267,6 +268,8 @@ class TestMLAPrefillMerge(unittest.TestCase):
             for use_flashmla in (False, True):
                 impl.use_flashmla = use_flashmla
                 self.assertEqual(select([impl], torch.bfloat16), expected)
+                with patch.object(mla_v1.envs_vllm, "VLLM_BATCH_INVARIANT", True):
+                    self.assertIsNone(select([impl], torch.bfloat16))
                 impl.sliding_window = 1024
                 self.assertEqual(select([impl], torch.float16), expected)
                 impl.sliding_window = None

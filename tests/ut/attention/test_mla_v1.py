@@ -799,6 +799,7 @@ class TestAscendMLAMetadataBuilder(TestBase):
                         "vllm_ascend.attention.mla_v1.get_current_hardware_profile",
                         return_value=get_hardware_profile(AscendDeviceType.A5),
                     ),
+                    patch("vllm.envs.VLLM_BATCH_INVARIANT", False),
                     patch("vllm_ascend.attention.mla_v1.get_mla_prefill_ops", return_value=ops),
                 ):
                     builder = AscendMLAMetadataBuilder(None, ["self_attn"], mock_vllm_config, "cpu")
@@ -2549,7 +2550,6 @@ class TestAscendMLAImpl(TestBase):
         latent_kv_dim = impl.kv_lora_rank
         num_blocks, block_size = 100, 20
         query = torch.randn(S, N, D)
-        q_nope = query[..., : impl.qk_nope_head_dim]
         q_pe = query[..., impl.qk_nope_head_dim :]
         kv_cache_0 = torch.randn(num_blocks, block_size, N, latent_kv_dim)
         kv_cache_1 = torch.randn(num_blocks, block_size, N, D)
@@ -2577,9 +2577,12 @@ class TestAscendMLAImpl(TestBase):
         meta = MagicMock()
         meta.prefill = prefill_meta
 
-        out, lse = impl._compute_prefill_context(q_nope, q_pe, kv_cache, 32, meta, prefix_out, prefix_lse)
+        out, lse = impl._compute_prefill_context(query, q_pe, kv_cache, 32, meta, prefix_out, prefix_lse)
 
         mock_fia.assert_called_once()
+        fia_q, fia_k = mock_fia.call_args.args[:2]
+        self.assertEqual(fia_q.shape[-1], D)
+        self.assertEqual(fia_k.shape[-1], D)
         call_kwargs = mock_fia.call_args.kwargs
         self.assertNotIn("query_rope", call_kwargs)
         self.assertNotIn("key_rope", call_kwargs)

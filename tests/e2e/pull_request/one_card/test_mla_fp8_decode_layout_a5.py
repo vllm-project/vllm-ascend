@@ -400,6 +400,8 @@ def test_mla_fp8_v_projection_fusion_a5(monkeypatch, record_property, num_tokens
 @pytest.mark.parametrize("use_flash_attn", [False, True], ids=["fia", "flash_attn"])
 @torch.inference_mode()
 def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch, use_flash_attn):
+    if use_flash_attn and mla_v1.envs_vllm.VLLM_BATCH_INVARIANT:
+        pytest.skip("Batch-invariant MLA prefill uses FIA")
     if use_flash_attn and get_mla_prefill_ops(require_head_dim_v=True) is None:
         pytest.skip("MLA FlashAttn requires CANN flash_attn_metadata with head_dim_v")
     device = "npu:0"
@@ -468,6 +470,22 @@ def test_quant_flashmla_prefill_reads_fp8_history_across_pages(monkeypatch, use_
 
     actual = prefill()
     raw = fp8.view(torch.int8)
-    expected_rows = torch.cat((raw[2, 126:, 0], raw[0, :2, 0])).to(device)
-    monkeypatch.setattr(mla_v1, "load_mla_cache_context_rows", lambda *_: expected_rows)
+    expected_rows = torch.cat((raw[2, 126:, 0], raw[0, :2, 0]))
+    device_rows = expected_rows.to(device)
+    monkeypatch.setattr(mla_v1, "load_mla_cache_context_rows", lambda *_: device_rows)
     torch.testing.assert_close(actual, prefill(), rtol=0, atol=0)
+
+    # Independent FP32 reference: one softmax over history and the causal prompt.
+    # The fixture projects the first two latent slices to K and V for every head.
+    history = expected_rows.view(fp8.dtype).float()
+    latent = history[:, :latent_dim] * 0.5
+    history_k = torch.cat((latent[:, :head_dim], history[:, latent_dim:]), dim=-1)
+    history_v = latent[:, head_dim : 2 * head_dim]
+    query = torch.cat((q_nope, q_pe), dim=-1).cpu().float().transpose(0, 1)
+    current_v = q_nope.cpu().float().transpose(0, 1)
+    keys = torch.cat((history_k.expand(heads, -1, -1), torch.zeros_like(query)), dim=1)
+    values = torch.cat((history_v.expand(heads, -1, -1), current_v), dim=1)
+    scores = (query @ keys.transpose(1, 2)) / (head_dim + rope_dim) ** 0.5
+    future = torch.ones(scores.shape[-2:], dtype=torch.bool).triu(history.size(0) + 1)
+    expected = scores.masked_fill(future, -torch.inf).softmax(dim=-1) @ values
+    torch.testing.assert_close(actual.float(), expected.transpose(0, 1).flatten(1), rtol=0.01, atol=0.005)
