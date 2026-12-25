@@ -11,6 +11,7 @@ import pytest
 import torch
 from vllm.config import EPLBConfig, ParallelConfig, VllmConfig
 from vllm.config import parallel as parallel_module
+from vllm.distributed.eplb import eplb_state as eplb_state_module
 from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
@@ -1255,6 +1256,7 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
 
 
 def test_upstream_eplb_state_creates_default_stair_policy(monkeypatch):
+    monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", MagicMock)
     with _npu_parallel_config_platform():
         parallel_config = ParallelConfig(
             tensor_parallel_size=2,
