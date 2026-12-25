@@ -1460,7 +1460,7 @@ presets:
     source:
       href: &a5_1m_url https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.2.md#L5107-L5690
     select: *pool_select
-    args: [--host, 0.0.0.0, --gpu-memory-utilization, '0.95', --async-scheduling,
+    args: [--host, 0.0.0.0, --gpu-memory-utilization, '0.92', --async-scheduling,
            --block-size, '128', --max-model-len, '1048576']
     env:
       <<: *a5_pd_env
