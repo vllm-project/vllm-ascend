@@ -28,7 +28,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
-from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     is_pcp_enabled,
@@ -442,14 +442,12 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         layer: AttentionLayer,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
         slot_mapping: torch.Tensor,
     ) -> None:
         # Also used by speculative proposers that insert context K/V separately.
         if self.kv_sharing_target_layer_name is not None:
             return
-        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
-            kv_cache = AscendGQASpec.kernel_views(kv_cache, self.head_size, self.use_hnd_kv_cache)
         DeviceOperator.reshape_and_cache(
             key=key,
             value=value,
@@ -467,7 +465,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         query: torch.Tensor,
         key: torch.Tensor | None,
         value: torch.Tensor | None,
-        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: AscendFlashAttentionMetadata | None,
         output: torch.Tensor | None = None,
         output_scale: torch.Tensor | None = None,
@@ -479,8 +477,6 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         # Both runners can profile the model before attention metadata exists.
         if attn_metadata is None:
             return output.fill_(0)
-        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
-            kv_cache = AscendGQASpec.kernel_views(kv_cache, self.head_size, self.use_hnd_kv_cache)
         if key is not None and value is not None:
             slot_mapping = attn_metadata.slot_mapping
             if attn_metadata.pcp_partitioned:

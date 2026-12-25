@@ -90,11 +90,13 @@ def test_split_padded_kv_page(blocks, hnd):
     spec = AscendAttentionBackend.customize_spec(original)
     assert spec.page_size_bytes == original.page_size_bytes
     parts = spec.slice_for_tp_transfer(page.view(torch.uint8))
-    impl = SimpleNamespace(head_size=4, use_bnsd_kv_cache=hnd)
-    assert AscendAttentionBackendImpl._set_kv_cache(impl, page)
+    layer = SimpleNamespace()
+    AscendAttentionBackend.bind_kv_cache(layer, page, spec)
+    impl = SimpleNamespace()
+    with pytest.raises(ValueError, match="unsplit cache page"):
+        AscendAttentionBackendImpl._set_kv_cache(impl, page)
+    assert AscendAttentionBackendImpl._set_kv_cache(impl, layer.kv_cache)
     key, value = impl.key_cache, impl.value_cache
-    assert AscendAttentionBackendImpl._set_kv_cache(impl, page)
-    assert impl.key_cache is key and impl.value_cache is value
     shape = (blocks, 2, 3) if hnd else (blocks, 3, 2)
     assert key.shape == (*shape, 4) and value.shape == (*shape, 2)
     assert key.stride(0) == value.stride(0) == 42

@@ -207,10 +207,6 @@ class AscendFlashAttentionBackend(AscendAttentionBackend):
 
 
 class AscendFlashAttentionImpl(AscendAttentionBackendImpl):
-    @property
-    def cache_head_size(self):
-        return AscendFlashAttentionBackend.get_padded_head_size(self.head_size)
-
     @staticmethod
     def _pad_head(tensor):
         padded_size = AscendFlashAttentionBackend.get_padded_head_size(tensor.shape[-1])
