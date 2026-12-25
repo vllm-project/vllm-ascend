@@ -330,8 +330,21 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             reshaped_scale = reshaped_scale.reshape(n_dim, k_dim // 2 + 1, 2)
         else:
             reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
-        target_scale = reshaped_scale.transpose(0, 1)
 
+        if hasattr(layer, "_mxfp8_agmm_v3_buffers"):
+            # Direct reload stages checkpoint bytes in QMM storage. Refresh V3
+            # in place before repacking QMM overwrites those bytes.
+            v3_weight, v3_scale = layer._mxfp8_agmm_v3_buffers
+            v3_weight.t().copy_(padded_weight)
+            v3_scale.copy_(reshaped_scale)
+        elif hasattr(layer, "agmm_v3_weight"):
+            layer.agmm_v3_weight = padded_weight.t()
+            layer.agmm_v3_scale = reshaped_scale
+            # Layerwise reload temporarily removes the non-persistent V3 buffers
+            # from the layer. Keep references to the ND views captured by the graph.
+            layer._mxfp8_agmm_v3_buffers = (layer.agmm_v3_weight, layer.agmm_v3_scale)
+
+        target_scale = reshaped_scale.transpose(0, 1)
         transposed_weight = padded_weight.transpose(0, 1).contiguous()
         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         layer._mxfp8_gmm_nz_layout = (
@@ -360,11 +373,6 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
                 transposed_weight = maybe_trans_nz(transposed_weight, customize_dtype=torch.float8_e4m3fn)
             layer._mxfp8_weight_buf.copy_(transposed_weight)
             layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
-
-        # V3 keeps views of the original ND storage. Ordinary QMM still uses NZ.
-        if hasattr(layer, "agmm_v3_weight"):
-            layer.agmm_v3_weight = padded_weight.t()
-            layer.agmm_v3_scale = reshaped_scale
 
         layer.weight.data = layer._mxfp8_weight_buf
         layer.weight_scale.data = layer._mxfp8_scale_buf
