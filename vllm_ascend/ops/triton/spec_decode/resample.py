@@ -4,9 +4,16 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from itertools import product
+from typing import Any
+
 import torch
+from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup_triton_helper import LaunchSpec, TritonWarmupTensor
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 from vllm_ascend.utils import vllm_version_is
 
@@ -62,6 +69,7 @@ def _resample_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     USE_BLOCK_VERIFICATION: tl.constexpr,
+    SKIP_MASKED_BLOCKS: tl.constexpr = False,
 ):
     """Compute one probability-mass statistic per request/vocabulary block."""
     worker_id = tl.program_id(0)
@@ -99,7 +107,15 @@ def _resample_kernel(
                 other=float("-inf"),
             ).to(tl.float32)
 
-            if is_bonus or not is_valid_rejected_draft:
+            if SKIP_MASKED_BLOCKS and tl.max(target_block_logits, axis=0) == float("-inf"):
+                if is_bonus or not is_valid_rejected_draft:
+                    tl.store(
+                        local_argmax_ptr + req_idx * local_argmax_stride + block_idx,
+                        block_idx * BLOCK_SIZE,
+                    )
+                    tl.store(local_max_ptr + req_idx * local_max_stride + block_idx, float("-inf"))
+                tl.store(local_mass_ptr + req_idx * local_mass_stride + block_idx, 0.0)
+            elif is_bonus or not is_valid_rejected_draft:
                 block_max, block_argmax = tl.max(target_block_logits, axis=0, return_indices=True)
                 has_mass = block_max > float("-inf")
                 safe_block_max = tl.where(has_mass, block_max, 0.0)
@@ -381,6 +397,181 @@ def _categorical_finalize_kernel(
     tl.store(num_sampled_ptr + req_idx, resample_idx + 1)
 
 
+class TritonResampleKernel(AscendTritonJitKernel["TritonResampleKernel.CompileKey"]):
+    """Own the identical first-stage launch for startup compilation and sampling."""
+
+    kernel = _resample_kernel
+    bind_launch_inputs = False
+
+    @dataclass(frozen=True)
+    class CompileKey:
+        vocab_size: int
+        dtype: torch.dtype
+        target_aligned: bool
+        draft_logits: TritonWarmupTensor
+        token_dtype: torch.dtype
+        mapping_dtype: torch.dtype
+        has_draft_logits: bool
+        use_block_verification: bool
+        skip_masked_vocab_blocks: bool
+
+    def get_warmup_keys(
+        self,
+        *,
+        vocab_size: int,
+        logits_dtype: torch.dtype,
+        draft_logits: TritonWarmupTensor | None,
+        token_dtype: torch.dtype,
+        mapping_dtype: torch.dtype,
+        use_block_verification: bool,
+    ) -> list[CompileKey]:
+        keys = []
+        # Sampling processors copy logits to contiguous FP32; otherwise the
+        # model's original dtype reaches resampling. Chunked verification can
+        # start at an unaligned row when the vocabulary byte width is unaligned.
+        for dtype in dict.fromkeys((logits_dtype, torch.float32)):
+            alignments = (True,) if vocab_size * dtype.itemsize % 16 == 0 else (True, False)
+            draft = draft_logits or TritonWarmupTensor(dtype, shape=(1, 1, 1))
+            skip_values = (False, True) if draft_logits is not None else (False,)
+            for aligned, skip in product(alignments, skip_values):
+                keys.append(
+                    self.CompileKey(
+                        vocab_size,
+                        dtype,
+                        aligned,
+                        draft,
+                        token_dtype,
+                        mapping_dtype,
+                        draft_logits is not None,
+                        use_block_verification,
+                        skip,
+                    )
+                )
+        return keys
+
+    def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
+        key = compile_key
+        draft_vocab_size = key.draft_logits.shape[-1] if key.has_draft_logits else key.vocab_size
+        vocab_size = min(key.vocab_size, draft_vocab_size) if vllm_version_is("0.35.0") else key.vocab_size
+        num_blocks = triton.cdiv(vocab_size, _RESAMPLE_BLOCK_SIZE)
+        return dict(
+            local_argmax=TritonWarmupTensor(torch.int64, shape=(2, num_blocks)),
+            local_max=TritonWarmupTensor(torch.float32, shape=(2, num_blocks)),
+            local_mass=TritonWarmupTensor(torch.float32, shape=(2, num_blocks)),
+            target_logits=TritonWarmupTensor(key.dtype, aligned=key.target_aligned, shape=(2, key.vocab_size)),
+            target_rejected_logsumexp=TritonWarmupTensor(torch.float32),
+            draft_logits=key.draft_logits,
+            draft_rejected_logsumexp=TritonWarmupTensor(torch.float32),
+            num_sampled=TritonWarmupTensor(torch.int32),
+            cu_num_logits=TritonWarmupTensor(torch.int32),
+            expanded_idx_mapping=TritonWarmupTensor(key.mapping_dtype),
+            draft_sampled=TritonWarmupTensor(key.token_dtype),
+            temperature=TritonWarmupTensor(torch.float32),
+            draft_temperature=TritonWarmupTensor(torch.float32),
+            cumulative_log_p=TritonWarmupTensor(torch.float32) if key.use_block_verification else None,
+            num_reqs=2,
+            num_blocks=num_blocks,
+            vocab_size=vocab_size,
+            draft_vocab_size=draft_vocab_size,
+            has_draft_logits=key.has_draft_logits,
+            use_block_verification=key.use_block_verification,
+            skip_masked_vocab_blocks=key.skip_masked_vocab_blocks,
+            num_workers=1,
+        )
+
+    @kernel_launcher
+    def __call__(
+        self,
+        local_argmax: torch.Tensor,
+        local_max: torch.Tensor,
+        local_mass: torch.Tensor,
+        target_logits: torch.Tensor,
+        target_rejected_logsumexp: torch.Tensor,
+        draft_logits: torch.Tensor,
+        draft_rejected_logsumexp: torch.Tensor,
+        num_sampled: torch.Tensor,
+        cu_num_logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        draft_sampled: torch.Tensor,
+        temperature: torch.Tensor,
+        draft_temperature: torch.Tensor,
+        cumulative_log_p: torch.Tensor | None,
+        num_reqs: int,
+        num_blocks: int,
+        vocab_size: int,
+        draft_vocab_size: int,
+        has_draft_logits: bool,
+        use_block_verification: bool,
+        skip_masked_vocab_blocks: bool,
+        num_workers: int,
+    ) -> LaunchSpec:
+        return (num_workers,), dict(
+            local_argmax_ptr=local_argmax,
+            local_argmax_stride=local_argmax.stride(0),
+            local_max_ptr=local_max,
+            local_max_stride=local_max.stride(0),
+            local_mass_ptr=local_mass,
+            local_mass_stride=local_mass.stride(0),
+            target_logits_ptr=target_logits,
+            target_logits_stride=target_logits.stride(0),
+            target_rejected_logsumexp_ptr=target_rejected_logsumexp,
+            draft_logits_ptr=draft_logits,
+            draft_logits_stride_0=draft_logits.stride(0),
+            draft_logits_stride_1=draft_logits.stride(1),
+            draft_rejected_logsumexp_ptr=draft_rejected_logsumexp,
+            rejected_step_ptr=num_sampled,
+            cu_num_logits_ptr=cu_num_logits,
+            expanded_idx_mapping_ptr=expanded_idx_mapping,
+            draft_sampled_ptr=draft_sampled,
+            temp_ptr=temperature,
+            draft_temp_ptr=draft_temperature,
+            cumulative_log_p_ptr=cumulative_log_p,
+            num_reqs=num_reqs,
+            num_blocks=num_blocks,
+            vocab_size=vocab_size,
+            draft_vocab_size=draft_vocab_size,
+            BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
+            HAS_DRAFT_LOGITS=has_draft_logits,
+            USE_BLOCK_VERIFICATION=use_block_verification,
+            # One-hot residuals have no draft loads to avoid. Their extra
+            # block reduction regresses on current Ascend compilers.
+            SKIP_MASKED_BLOCKS=skip_masked_vocab_blocks and has_draft_logits,
+            has_auto_blockify_blacklist_op=True,
+        )
+
+
+_RESAMPLE_KERNEL = TritonResampleKernel()
+
+
+def register_resample_warmup(runner: Any) -> None:
+    """Register resample warmup keys for runners using the MRV2 rejection sampler."""
+    from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    rejection_sampler = getattr(runner, "rejection_sampler", None)
+    if not isinstance(rejection_sampler, RejectionSampler):
+        return
+    speculator = getattr(runner, "speculator", None)
+    draft_cache = speculator.draft_logits if isinstance(speculator, DraftModelSpeculator) else None
+    draft_logits = (
+        TritonWarmupTensor(
+            draft_cache.values.dtype,
+            shape=tuple(draft_cache.values.shape),
+            strides=tuple(draft_cache.values.stride()),
+        )
+        if draft_cache is not None
+        else None
+    )
+    _RESAMPLE_KERNEL.register_warmup(
+        vocab_size=runner.vocab_size,
+        logits_dtype=runner.dtype,
+        draft_logits=draft_logits,
+        token_dtype=runner.input_buffers.input_ids.dtype,
+        mapping_dtype=torch.int64,
+        use_block_verification=rejection_sampler.use_block_verification,
+    )
+
+
 def resample(
     sampled: torch.Tensor,
     num_sampled: torch.Tensor,
@@ -398,6 +589,7 @@ def resample(
     cumulative_log_p: torch.Tensor | None = None,
     use_block_verification: bool = False,
     draft_temperature: torch.Tensor | None = None,
+    skip_masked_vocab_blocks: bool = False,
 ) -> None:
     """Resample the first rejected token or the bonus token in place.
 
@@ -419,6 +611,11 @@ def resample(
     Block verification scales full-draft residuals by the accepted prefix's
     joint ratio from ``cumulative_log_p``. For one-hot drafts that factor
     cancels under normalization, as in upstream.
+
+    With full draft logits and ``skip_masked_vocab_blocks=True``, the kernel checks
+    each vocabulary block's target logits and writes zero probability mass
+    directly whenever all lanes are ``-inf`` (e.g. masked by top-k/top-p or a
+    logits processor), skipping draft-logit loads, exponentials, and reductions.
     """
     if draft_temperature is None:
         draft_temperature = temperature
@@ -457,35 +654,29 @@ def resample(
     local_mass = torch.empty((num_reqs, num_blocks), dtype=torch.float32, device=target_logits.device)
     num_workers = min(_get_vectorcore_num(), num_reqs * num_blocks)
 
-    _resample_kernel[(num_workers,)](
-        local_argmax,
-        local_argmax.stride(0),
-        local_max,
-        local_max.stride(0),
-        local_mass,
-        local_mass.stride(0),
-        target_logits,
-        target_logits.stride(0),
-        target_rejected_logsumexp,
-        draft_logits,
-        draft_logits.stride(0),
-        draft_logits.stride(1),
-        draft_rejected_logsumexp,
-        num_sampled,
-        cu_num_logits,
-        expanded_idx_mapping,
-        draft_sampled,
-        temperature,
-        draft_temperature,
-        cumulative_log_p,
-        num_reqs,
-        num_blocks,
-        vocab_size,
-        draft_vocab_size,
-        BLOCK_SIZE=_RESAMPLE_BLOCK_SIZE,
-        HAS_DRAFT_LOGITS=has_draft_logits,
-        USE_BLOCK_VERIFICATION=use_block_verification,
-        has_auto_blockify_blacklist_op=True,
+    _RESAMPLE_KERNEL(
+        local_argmax=local_argmax,
+        local_max=local_max,
+        local_mass=local_mass,
+        target_logits=target_logits,
+        target_rejected_logsumexp=target_rejected_logsumexp,
+        draft_logits=draft_logits,
+        draft_rejected_logsumexp=draft_rejected_logsumexp,
+        num_sampled=num_sampled,
+        cu_num_logits=cu_num_logits,
+        expanded_idx_mapping=expanded_idx_mapping,
+        draft_sampled=draft_sampled,
+        temperature=temperature,
+        draft_temperature=draft_temperature,
+        cumulative_log_p=cumulative_log_p,
+        num_reqs=num_reqs,
+        num_blocks=num_blocks,
+        vocab_size=vocab_size,
+        draft_vocab_size=draft_vocab_size,
+        has_draft_logits=has_draft_logits,
+        use_block_verification=use_block_verification,
+        skip_masked_vocab_blocks=bool(skip_masked_vocab_blocks),
+        num_workers=num_workers,
     )
 
     _categorical_finalize_kernel[(num_reqs,)](
