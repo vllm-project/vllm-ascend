@@ -7,7 +7,8 @@ from pathlib import Path
 
 from safetensors import safe_open
 
-from vllm_ascend.quantization.glm_mxfp4 import GROUP_SIZE, PROJECTIONS, modelslim_description
+GROUP_SIZE = 32
+PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 
 
 def check(root: Path, metadata_only: bool):
@@ -16,7 +17,12 @@ def check(root: Path, metadata_only: bool):
         raise ValueError("Expected a GLM Loop checkpoint")
     t = config["text_config"]
     q = config["quantization_config"]
-    modelslim_description(q)
+    if q.get("quant_method") != "mxfp4" or not q.get("fp8_channelwise_layers") or "config_groups" in q:
+        raise ValueError("Expected MXFP4 experts and channelwise FP8 projections")
+    if q.get("group_size", GROUP_SIZE) != GROUP_SIZE or set(q["fp8_channelwise_layers"]).intersection(
+        q.get("ignore", [])
+    ):
+        raise ValueError("Invalid group size or conflicting projection metadata")
     channels = set(q["fp8_channelwise_layers"])
     layers = t["num_hidden_layers"] + t.get("num_nextn_predict_layers", 0)
     experts = {

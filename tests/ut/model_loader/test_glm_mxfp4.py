@@ -11,10 +11,10 @@ from vllm.config.load import LoadConfig
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.model_loader import get_model_loader
 
-from vllm_ascend.model_loader.glm_mxfp4 import adapt_weights
+from vllm_ascend.model_loader import GLM_MXFP4_LOAD_FORMAT
+from vllm_ascend.model_loader.glm_mxfp4 import adapt_weights, modelslim_description
 from vllm_ascend.models.config import apply_model_overrides
-from vllm_ascend.quantization.configs import GlmMXFP4Config
-from vllm_ascend.quantization.glm_mxfp4 import GLM_MXFP4, modelslim_description
+from vllm_ascend.quantization.configs import AscendModelSlimConfig, AscendMxfp4Config
 
 PREFIX = "model.language_model.layers.3."
 EXPERT = PREFIX + "mlp.experts.0.gate_proj"
@@ -23,30 +23,40 @@ KV = PREFIX + "self_attn.kv_b_proj"
 
 
 class TestMixedPrecision(unittest.TestCase):
+    @staticmethod
+    def model(metadata, model_type="glm_loop"):
+        return SimpleNamespace(
+            quantization="mxfp4", hf_config=SimpleNamespace(model_type=model_type, quantization_config=metadata)
+        )
+
     def test_checkpoint_selection(self):
-        select = GlmMXFP4Config.override_quantization_method
         config = {"quant_method": "mxfp4", "fp8_channelwise_layers": [SHARED]}
-        glm = SimpleNamespace(model_type="glm_loop")
-        self.assertEqual(select(config, None, glm), "glm54_mxfp4")
-        self.assertIsNone(select(config, None, SimpleNamespace(model_type="gpt_oss")))
-        self.assertIsNone(select({"quant_method": "mxfp4"}, None, glm))
-        self.assertIsNone(select(dict(config, quant_method="mxfp8"), None, glm))
-        with self.assertRaisesRegex(ValueError, "Incompatible"):
-            select(config, "awq", glm)
-        with self.assertRaisesRegex(ValueError, "ignored"):
-            modelslim_description(dict(config, ignore=None))
+        invalid: dict
+        for invalid in ({"ignore": None}, {"group_size": 64}, {"config_groups": {}}, {"quant_method": "mxfp8"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                AscendMxfp4Config.from_config({**config, **invalid})
+        with self.assertRaisesRegex(ValueError, "GLM Loop"):
+            apply_model_overrides(
+                SimpleNamespace(
+                    model_config=self.model(config, "another_model"), cache_config=None, load_config=LoadConfig()
+                )
+            )
 
     def test_auto_load_real_shards(self):
         metadata = {"quant_method": "mxfp4", "fp8_channelwise_layers": [SHARED, KV]}
-        method = GlmMXFP4Config.override_quantization_method(metadata, None, SimpleNamespace(model_type="glm_loop"))
-        self.assertIs(get_quantization_config(method), GlmMXFP4Config)
-        self.assertEqual(get_quantization_config(method).from_config(metadata).get_name(), "ascend")
+        method = get_quantization_config("mxfp4")
+        self.assertIs(method, AscendMxfp4Config)
+        parsed = method.from_config(metadata)
+        self.assertIsInstance(parsed, AscendModelSlimConfig)
+        self.assertEqual(parsed.get_name(), "ascend")
+        self.assertEqual(parsed.quant_description[EXPERT + ".weight"], "W4A8_MXFP")
         with TemporaryDirectory() as root:
             raw = torch.tensor([[0x31, 0x82]], dtype=torch.uint8)
             fp8 = torch.tensor([[1.0, -2.0]]).to(torch.float8_e4m3fn)
             save_file({KV + ".weight_scale": torch.tensor([[0.5]])}, Path(root) / "a.safetensors")
             save_file({KV + ".weight": fp8, EXPERT + ".weight": raw}, Path(root) / "b.safetensors")
-            model = SimpleNamespace(quantization=method, model=root, revision=None)
+            model = self.model(metadata)
+            model.model, model.revision = root, None
             config = SimpleNamespace(model_config=model, cache_config=None, load_config=LoadConfig())
             apply_model_overrides(config)
             loader = get_model_loader(config.load_config)
@@ -56,17 +66,21 @@ class TestMixedPrecision(unittest.TestCase):
             torch.testing.assert_close(out[EXPERT + ".weight"], raw)
 
     def test_loader_selection(self):
-        for quant, load_format, expected in (
-            (GLM_MXFP4, "safetensors", GLM_MXFP4),
-            (GLM_MXFP4, "hf", GLM_MXFP4),
-            (GLM_MXFP4, "dummy", "dummy"),
-            ("mxfp4", "auto", "auto"),
-            ("mxfp8", "safetensors", "safetensors"),
-            (None, "auto", "auto"),
+        mixed = self.model({"quant_method": "mxfp4", "fp8_channelwise_layers": [SHARED]})
+        packed = self.model({"quant_method": "mxfp4", "config_groups": {"group_0": {}}}, "kimi_k3")
+        for model, load_format, expected in (
+            (mixed, "auto", GLM_MXFP4_LOAD_FORMAT),
+            (mixed, "safetensors", GLM_MXFP4_LOAD_FORMAT),
+            (mixed, "hf", GLM_MXFP4_LOAD_FORMAT),
+            (mixed, "dummy", "dummy"),
+            (packed, "auto", "auto"),
+            (packed, "safetensors", "safetensors"),
+            (SimpleNamespace(quantization="mxfp8"), "safetensors", "safetensors"),
+            (SimpleNamespace(quantization=None), "auto", "auto"),
         ):
-            with self.subTest(quant=quant, load_format=load_format):
+            with self.subTest(quant=model.quantization, load_format=load_format):
                 config = SimpleNamespace(
-                    model_config=SimpleNamespace(quantization=quant),
+                    model_config=model,
                     cache_config=None,
                     load_config=LoadConfig(load_format=load_format),
                 )
@@ -74,7 +88,7 @@ class TestMixedPrecision(unittest.TestCase):
                 apply_model_overrides(config)
                 self.assertEqual(config.load_config.load_format, expected)
         config = SimpleNamespace(
-            model_config=SimpleNamespace(quantization=GLM_MXFP4),
+            model_config=mixed,
             cache_config=None,
             load_config=LoadConfig(load_format="pt"),
         )

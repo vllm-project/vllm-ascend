@@ -20,16 +20,22 @@ disaggregated serving or a 1M context window.
 
 Use a vLLM Ascend build with the
 [GLM Loop target model](https://github.com/vllm-project/vllm-ascend/pull/28115)
-and mixed MXFP4 + FP8 support. Mount the complete checkpoint at `/model`
+and mixed MXFP4 + FP8 support. This example was verified with the GLM Loop
+changes at `6ec168506` and vLLM `cd32c411e0`. Earlier vLLM snapshots may
+fail during warmup or KV cache layout selection.
+
+Mount the complete checkpoint at `/model`
 inside the container. Keep the original configuration, tokenizer, chat
 template, index and all 142 safetensors shards together.
 
 ## Deployment
 
 Start the server with the original model directory. Leave `--quantization`
-and `--load-format` unset. vLLM Ascend selects the mixed loader when a
-GLM Loop checkpoint declares both `quant_method=mxfp4` and a nonempty
-`fp8_channelwise_layers` list. No separate plugin, converted checkpoint or
+and `--load-format` unset. The Ascend `mxfp4` entry selects the backend
+from the checkpoint metadata. A GLM Loop checkpoint with
+`fp8_channelwise_layers` uses ModelSlim and the mixed loader. Packed
+compressed-tensors checkpoints with `config_groups` keep their own parser
+and loader. Checkpoints declaring both layouts are rejected. No separate plugin, converted checkpoint or
 ModelSlim description file is required.
 
 ```bash
@@ -75,6 +81,6 @@ answer and counted as incorrect.
 ## Performance considerations
 
 The model occupied 49.79 GiB per NPU before KV cache allocation. The reference
-run reported a total KV cache capacity of 229,631 tokens. The 131,072-token
+run reported a total KV cache capacity of 304,729 tokens. The 131,072-token
 per-request limit does not guarantee 64 concurrent requests at that length.
 The 128-token scheduling budget can limit prefill throughput.

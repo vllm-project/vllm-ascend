@@ -9,8 +9,8 @@ from vllm.logger import logger
 from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_producer
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.model_loader import GLM_MXFP4_LOAD_FORMAT, is_glm_mxfp4_checkpoint
 from vllm_ascend.models.mistral5 import NANO_ARCHITECTURES
-from vllm_ascend.quantization.glm_mxfp4 import GLM_MXFP4
 from vllm_ascend.utils import dsv4_skips_indexer_topk, get_dsv4_compress_ratio
 
 if TYPE_CHECKING:
@@ -316,10 +316,10 @@ def apply_model_overrides(vllm_config: VllmConfig) -> None:
 
 def _configure_glm_mxfp4_loader(vllm_config: VllmConfig) -> None:
     """Pair the detected GLM quantization scheme with its weight conversion."""
-    if getattr(vllm_config.model_config, "quantization", None) != GLM_MXFP4:
+    if not is_glm_mxfp4_checkpoint(vllm_config.model_config):
         return
     load = vllm_config.load_config
     if load.load_format in ("auto", "hf", "safetensors"):
-        load.load_format = GLM_MXFP4
-    elif load.load_format not in ("dummy", GLM_MXFP4):
+        load.load_format = GLM_MXFP4_LOAD_FORMAT
+    elif load.load_format not in ("dummy", GLM_MXFP4_LOAD_FORMAT):
         raise ValueError(f"GLM Loop MXFP4 requires safetensors, got load_format={load.load_format!r}")
