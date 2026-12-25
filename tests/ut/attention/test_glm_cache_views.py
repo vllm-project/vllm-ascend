@@ -553,8 +553,9 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
 
     if backend_kind == "fa3":
         non_divisible = FullAttentionSpec(block_size=192, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+        bad_page = torch.empty(3, 2, 192, 256, dtype=torch.bfloat16)
         with pytest.raises(ValueError, match="must divide the manager block size"):
-            DraftBackend.get_runtime_shapes_and_dtypes(non_divisible, 3, kernel_block_size=128)
+            DraftBackend.get_kv_cache_view(non_divisible, bad_page, size=128)
 
 
 @pytest.mark.parametrize(
@@ -1143,12 +1144,10 @@ def test_glm5_next_strided_c8_main_cache_scatters_without_clobbering_mamba_paddi
     from vllm_ascend.attention import dsa_attn_kv_plan
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 
+    bad_spec = AscendMLAAttentionSpec(block_size=8, num_kv_heads=1, head_size=8, dtype=torch.int8, tokens_per_state=2)
+    bad_page = torch.empty(2, 1, bad_spec.num_states, 8, dtype=torch.int8)
     with pytest.raises(ValueError, match="Invalid KPool kernel block size 0"):
-        AscendIndexerKPoolBackend.get_runtime_shapes_and_dtypes(
-            AscendMLAAttentionSpec(block_size=8, num_kv_heads=1, head_size=8, dtype=torch.int8, tokens_per_state=2),
-            num_blocks=2,
-            kernel_block_size=0,
-        )
+        AscendIndexerKPoolBackend.get_kv_cache_view(bad_spec, bad_page, size=0)
 
     runtime = _make_glm_runtime(model_type="glm5_next_text")
     specs = _glm5_next_specs(

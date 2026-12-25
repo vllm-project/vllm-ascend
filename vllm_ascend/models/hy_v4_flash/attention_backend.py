@@ -170,8 +170,6 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
 class FlashAttentionBackend(KVCacheViewMixin, CacheOnlyAttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "fp8"]
     uses_contiguous_cache_components: ClassVar[bool] = True
-    # Runtime views honor Core's overlaid pool; allocation and worker budgets
-    # use this declaration instead of identifying the model architecture.
 
     @staticmethod
     def get_name():
@@ -185,12 +183,17 @@ class FlashAttentionBackend(KVCacheViewMixin, CacheOnlyAttentionBackend):
     def get_impl_cls():
         return FlashAttentionImpl
 
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(spec, num_blocks, layout, kernel_block_size=None):
-        del layout
+    @classmethod
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+        del transfer
+        _, num_blocks, kernel_block_size, planes = cls._resolve_page_grid(
+            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+        )
         blocks, heads, tokens, content_bytes = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
         dtype = spec.dtype
-        return ((blocks, heads, tokens, content_bytes // get_dtype_size(dtype)),), (dtype,)
+        shapes = ((blocks, heads, tokens, content_bytes // get_dtype_size(dtype)),)
+        dtypes = (dtype,)
+        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:

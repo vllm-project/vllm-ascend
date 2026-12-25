@@ -91,17 +91,10 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
     # 2. Strided-slot INT8 KV and indexer paged cache writes
     spec = QSAInt8C8Spec(block_size=128, num_kv_heads=heads, head_size=dim, head_size_v=dim, dtype=torch.int8)
     pitch = 128 * heads * (2 * dim + 4)
-    shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(
-        spec,
-        num_blocks=4,
-        layout=KVCacheLayout[layout],
-    )
-    kc, vc, ks = create_cache_component_views(
-        torch.zeros(4 * pitch, dtype=torch.uint8, device="npu"),
-        shapes,
-        dtypes,
-        block_stride=pitch,
-    )
+    row_bytes = spec.page_size_bytes // spec.num_states
+    raw = torch.zeros(4 * pitch, dtype=torch.uint8, device="npu")
+    page = raw.as_strided((4, 1, spec.num_states, row_bytes), (pitch, spec.page_size_bytes, row_bytes, 1))
+    kc, vc, ks = AscendQSABackend.get_kv_cache_view(spec, page, layout=KVCacheLayout[layout])
     v_scale = torch.rand(heads, dim, device="npu") * 0.01 + 0.01
     k_in = torch.randn(512, heads, dim, dtype=torch.bfloat16, device="npu")
     v_in = torch.randn_like(k_in)

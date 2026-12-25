@@ -2172,7 +2172,8 @@ class DeepseekV41CacheBackend(KVCacheViewMixin, AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return SUPPORTED_KV_CACHE_LAYOUTS
 
-    get_runtime_shapes_and_dtypes = staticmethod(AscendDSABackend.get_runtime_shapes_and_dtypes)
+    get_kv_cache_view = staticmethod(AscendDSABackend.get_kv_cache_view)
+
 
 
 class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):

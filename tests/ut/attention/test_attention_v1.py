@@ -131,13 +131,14 @@ class TestAscendAttentionBackend(TestBase):
 
         self.assertFalse(OtherAttentionBackend.supports_pcp())
 
-    def test_get_runtime_shapes_and_dtypes_rejects_subclasses(self):
+    def test_get_kv_cache_view_rejects_subclasses(self):
         class DerivedAttentionBackend(AscendAttentionBackend):
             pass
 
         spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=8, dtype=torch.float16)
-        with self.assertRaisesRegex(NotImplementedError, "does not implement unified runtime shapes"):
-            DerivedAttentionBackend.get_runtime_shapes_and_dtypes(spec, 3)
+        page = torch.empty(3, 2, 4, 16, dtype=torch.float16)
+        with self.assertRaisesRegex(NotImplementedError, "does not implement unified runtime views"):
+            DerivedAttentionBackend.get_kv_cache_view(spec, page)
 
     def test_get_kv_cache_shape(self):
         with (

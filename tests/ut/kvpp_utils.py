@@ -177,8 +177,10 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
             layers[name] = layer
         if not hasattr(layer, "get_attn_backend"):
 
-            def _get_shapes(_spec, num_blocks, layout=None, kernel_block_size=None, s=spec):
-                return ((num_blocks, s.page_size_bytes),), (torch.int8,)
+            def _get_view(s, page, *, layout=None, config=None, size=None, transfer=False, name=None, sp=spec):
+                del layout, transfer, name, size
+                num_blocks = config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
+                return (page.view(torch.int8).reshape(num_blocks, sp.page_size_bytes),)
 
             def make_backend(**attrs):
                 return type("KVPPBackend", (KVCacheViewMixin,), attrs)
@@ -189,27 +191,36 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
                 uses_contiguous_cache_components=True,
             )
             if name in drafts:
+                def _draft_view(s, page, *, layout=None, config=None, size=None, transfer=False, name=None, sp=spec):
+                    del layout, transfer, name, size
+                    num_blocks = config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
+                    half = sp.page_size_bytes // 2
+                    flat = page.view(torch.int8).reshape(num_blocks, sp.page_size_bytes)
+                    return (flat[:, :half], flat[:, half:])
+
                 backend = make_backend(
                     full_cls_name=lambda n=name: f"mock.KVPPDraftBackend.{n}",
-                    get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
-                        ((num_blocks, sp.page_size_bytes // 2), (num_blocks, sp.page_size_bytes // 2)),
-                        (torch.int8, torch.int8),
-                    ),
+                    get_kv_cache_view=staticmethod(_draft_view),
                     **common_backend_attrs,
                 )
             elif name.endswith("indexer.k_cache"):
+                def _indexer_view(s, page, *, layout=None, config=None, size=None, transfer=False, name=None, sp=spec):
+                    del layout, transfer, name, size
+                    num_blocks = config.num_blocks if config is not None and hasattr(config, "num_blocks") else page.shape[0]
+                    key_bytes = sp.head_size * sp.block_size
+                    scale_bytes = sp.scale_dim * sp.block_size * 2
+                    flat = page.view(torch.int8).reshape(num_blocks, sp.page_size_bytes)
+                    return (flat[:, :key_bytes], flat[:, key_bytes : key_bytes + scale_bytes])
+
                 backend = make_backend(
                     full_cls_name=lambda n=name: f"mock.KVPPIndexerBackend.{n}",
-                    get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
-                        ((num_blocks, sp.head_size * sp.block_size), (num_blocks, sp.scale_dim * sp.block_size * 2)),
-                        (torch.int8, torch.int8),
-                    ),
+                    get_kv_cache_view=staticmethod(_indexer_view),
                     **common_backend_attrs,
                 )
             else:
                 backend = make_backend(
                     full_cls_name=lambda n=name: f"mock.KVPPMainBackend.{n}",
-                    get_runtime_shapes_and_dtypes=_get_shapes,
+                    get_kv_cache_view=staticmethod(_get_view),
                     **common_backend_attrs,
                 )
             layer.get_attn_backend = lambda b=backend: b

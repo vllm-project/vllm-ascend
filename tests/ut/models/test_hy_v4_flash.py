@@ -946,7 +946,6 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker import worker as worker_module
 
     resolved = []
 
@@ -1022,22 +1021,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
     assert not layers["layer.1"].kv_cache.any()
 
-    # Connector budgets still depend on the backend's transfer layout.
-    runtime.kv_transfer_config = SimpleNamespace()
-    runtime.model_config.hf_text_config.model_type = "declared_layout_model"
-    worker = cast(
-        worker_module.NPUWorker,
-        SimpleNamespace(
-            vllm_config=runtime,
-            model_config=runtime.model_config,
-            get_kv_cache_layer_configs=lambda: configs,
-        ),
-    )
-    budget = 70 * 6 * full.page_size_bytes
-    for shared_backing, expected in ((True, budget), (False, budget // 7)):
-        worker.model_runner = SimpleNamespace(supports_standardized_shared_kv_backing=shared_backing)
-        with patch.object(worker_module, "get_kv_cache_groups", return_value=groups):
-            assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == expected
+    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == 6 * full.page_size_bytes
 
 
 @pytest.mark.parametrize(
@@ -1176,9 +1160,10 @@ def test_flash_backend_runtime_layout_contract():
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     spec = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
-    shapes, dtypes = attention_backend.FlashAttentionBackend.get_runtime_shapes_and_dtypes(spec, 2, KVCacheLayout.LBNHC)
-    assert shapes == ((2, 1, 4, 8),)
-    assert dtypes == (torch.bfloat16,)
+    page = torch.empty(2, 1, 4, 8, dtype=torch.bfloat16)
+    (view,) = attention_backend.FlashAttentionBackend.get_kv_cache_view(spec, page, layout=KVCacheLayout.LBNHC)
+    assert view.shape == (2, 1, 4, 8)
+    assert view.dtype == torch.bfloat16
     assert attention_backend.FlashAttentionBackend.supported_kv_cache_layouts() == (
         KVCacheLayout.LBNHC,
         KVCacheLayout.LBHNC,

@@ -90,9 +90,10 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     assert actual.contiguous_cache_components is (model_type != "kimi_linear")
     assert AscendMLABackend.uses_contiguous_cache_components(actual) is (model_type != "kimi_linear")
     if model_type == "kimi_linear":
-        shapes, _ = AscendMLABackend.get_runtime_shapes_and_dtypes(actual, 3, kernel_block_size=64)
+        raw = torch.empty(3 * actual.page_size_bytes, dtype=torch.int8)
+        views = actual.split(raw, kernel_block_size=64)
         # Each 128-token page splits into two kernel blocks of 32 stored states.
-        assert shapes == ((6, 32, source.num_heads, 512), (6, 32, source.num_heads, 64))
+        assert tuple(v.shape for v in views) == ((6, 32, source.num_heads, 512), (6, 32, source.num_heads, 64))
     assert layer.num_heads == 12
     for field in (
         "kv_quant_mode",
@@ -318,8 +319,9 @@ def test_mla_rejects_undersized_cache_head(layout):
         mla_cache_layout=layout,
         contiguous_cache_components=layout == "component_major",
     )
+    raw = torch.empty(2 * spec.page_size_bytes, dtype=torch.int8)
     with pytest.raises(ValueError, match="component widths"):
-        AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
+        spec.split(raw)
 
 
 @pytest.mark.parametrize("model_type,is_draft", [("kimi_linear", False), ("glm_moe_dsa", True)])
@@ -329,9 +331,10 @@ def test_mla_nz_tiles_core_components(monkeypatch, model_type, is_draft):
     spec = _get_owner_spec(monkeypatch, layer, model_type=model_type, is_draft=is_draft)
     assert spec.mla_cache_layout == "component_major"
     assert spec.contiguous_cache_components
-    shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
-    assert [shape[-1] for shape in shapes] == [512, 64]
-    assert dtypes == (spec.dtype, spec.dtype)
+    raw = torch.empty(2 * spec.page_size_bytes, dtype=torch.int8)
+    views = spec.split(raw)
+    assert [v.shape[-1] for v in views] == [512, 64]
+    assert tuple(v.dtype for v in views) == (spec.dtype, spec.dtype)
 
 
 def test_mla_binding_keeps_packed_sfa_tuple_and_legacy_flashmla_tensor():

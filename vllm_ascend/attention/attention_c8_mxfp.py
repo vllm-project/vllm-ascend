@@ -409,22 +409,19 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
         return AscendMXFP8CacheSpec(**{f.name: getattr(packed, f.name) for f in fields(packed) if f.init})
 
     @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: "AttentionSpec",
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
         # PA_NZ has its own physical axes under both compact pool layouts.
-        del layout
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+        del transfer
+        _, num_blocks, block_size, planes = cls._resolve_page_grid(
+            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+        )
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
         runtime_blocks = num_blocks * (spec.block_size // block_size)
-        return mxfp_packet_shapes_and_dtypes(
+        shapes, dtypes = mxfp_packet_shapes_and_dtypes(
             runtime_blocks, spec.num_kv_heads, spec.head_size, spec.head_size_v, block_size
         )
+        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
 
     @classmethod
     def supports_pcp(cls) -> bool:

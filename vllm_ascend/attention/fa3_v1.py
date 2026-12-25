@@ -13,7 +13,7 @@ from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 class AscendFABackend(KVCacheViewMixin, AttentionBackend):
     customize_spec = staticmethod(AscendAttentionBackend.customize_spec)
     get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
-    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
+    get_kv_cache_view = staticmethod(AscendAttentionBackend.get_kv_cache_view)
 
     @staticmethod
     def get_name() -> str:

@@ -113,22 +113,20 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
     # heterogeneous DCP/DSpark drafts, Kimi K3.1 BLHNC caches, and Qwen4 QSA /
     # HiSparse block-outermost layouts.
     @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe dense K/V views or the QFA INT8 PA_NZ packet."""
+    def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
+        """Describe dense K/V views for non-AscendGQASpec callers or delegate to spec.split()."""
+        if isinstance(spec, (AscendGQASpec, AscendPackedAttentionSpec)):
+            return super().get_kv_cache_view(
+                spec, page, layout=layout, config=config, size=size, transfer=transfer, name=name
+            )
         if cls is not AscendAttentionBackend:
-            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
+            raise NotImplementedError(f"{cls.__name__} does not implement unified runtime views.")
+        del transfer
+        layout, num_blocks, block_size, planes = cls._resolve_page_grid(
+            spec, page, layout=layout, config=config, size=size, name=name, cls=cls
+        )
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
-        if isinstance(spec, AscendPackedAttentionSpec):
-            return spec.get_runtime_shapes_and_dtypes(num_blocks, block_size)
-
         if (
             spec.tokens_per_state != 1
             or spec.num_head_slots is not None
@@ -143,7 +141,9 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
             prefix = (runtime_blocks, block_size, spec.num_kv_heads)
         else:
             raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
-        return ((*prefix, spec.head_size), (*prefix, spec.head_size_v)), (spec.dtype, spec.dtype)
+        shapes = ((*prefix, spec.head_size), (*prefix, spec.head_size_v))
+        dtypes = (spec.dtype, spec.dtype)
+        return cls._slice_view_from_page(spec, page, shapes, dtypes, blocks=num_blocks, planes=planes, config=config)
 
     @staticmethod
     def get_name() -> str:

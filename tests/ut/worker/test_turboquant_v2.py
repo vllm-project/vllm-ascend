@@ -21,15 +21,10 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
 
 
 def _runtime_views(raw, spec, num_blocks, *, block_stride=None):
-    from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
-
-    shapes, dtypes = AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, num_blocks)
-    return create_cache_component_views(
-        raw,
-        shapes,
-        dtypes,
-        spec.page_size_bytes if block_stride is None else block_stride,
-    )
+    pitch = spec.page_size_bytes if block_stride is None else block_stride
+    row_bytes = spec.page_size_bytes // spec.num_states
+    page = raw.view(torch.int8).as_strided((num_blocks, 1, spec.num_states, row_bytes), (pitch, spec.page_size_bytes, row_bytes, 1))
+    return AscendDSAC4Backend.get_kv_cache_view(spec, page)
 
 
 @pytest.mark.parametrize("num_tokens", [None, 0, 2])
@@ -314,11 +309,12 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
         "get_kv_cache_shape",
         Mock(side_effect=AssertionError("Runtime shapes must derive from the spec")),
     )
-    assert AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, 3, kernel_block_size=128) == (
-        ((3, 32, 1, 128), (3, 32, 1, 1)),
-        (torch.int8, scale_dtype),
-    )
     raw = torch.zeros(3 * spec.page_size_bytes, dtype=torch.int8)
+    row_bytes = spec.page_size_bytes // spec.num_states
+    check_page = raw.as_strided((3, 1, spec.num_states, row_bytes), (spec.page_size_bytes, spec.page_size_bytes, row_bytes, 1))
+    k_check, s_check = AscendDSAC4Backend.get_kv_cache_view(spec, check_page, size=128)
+    assert (k_check.shape, s_check.shape) == ((3, 32, 1, 128), (3, 32, 1, 1))
+    assert (k_check.dtype, s_check.dtype) == (torch.int8, scale_dtype)
     components = _runtime_views(raw, spec, 3)
     assert components[0].shape == (3, 32, 1, 128)
     assert components[1].shape == (3, 32, 1, 1)
