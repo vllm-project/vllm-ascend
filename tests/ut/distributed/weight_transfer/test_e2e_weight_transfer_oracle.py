@@ -33,14 +33,14 @@ import torch
 
 from tests.e2e.common.rlhf.weight_transfer import reference_check as utils
 from tests.e2e.common.rlhf.weight_transfer import weight_source
-from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, MODEL_CASES, STEP5_CASE
+from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, QWEN35_CASE, STEP5_CASE
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     live_update_serve_args,
     reference_serve_args,
     reference_signature,
 )
 
-CASE = MODEL_CASES[0]
+CASE = QWEN35_CASE
 PORT = 8123
 GPU_MEMORY_UTILIZATION = 0.75
 
