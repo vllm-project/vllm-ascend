@@ -1,8 +1,11 @@
+import ctypes
+
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 
-from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm_ascend.worker import utils as worker_utils
+from vllm_ascend.worker.utils import KVBlockCopyPlan, copy_kv_cache_blocks_inplace
 
 
 def test_copy_paired_hybrid_slot_does_not_replay_overlapping_state_views():
@@ -267,3 +270,113 @@ def test_copy_kv_cache_blocks_copies_combined_kv_with_leading_pair_axis(num_bloc
         copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
 
         torch.testing.assert_close(raw_storage, expected, rtol=0, atol=0)
+
+
+def _install_memmove_d2d_batch(monkeypatch) -> list[int]:
+    """Emulate csrc swap_blocks_batch(direction=2) over CPU storage pointers."""
+    batch_sizes: list[int] = []
+
+    def fake_swap_blocks_batch(src_ptrs, dst_ptrs, sizes, direction):
+        assert direction == 2
+        assert src_ptrs.device.type == "cpu" and src_ptrs.is_contiguous() and src_ptrs.dtype == torch.int64
+        assert dst_ptrs.device.type == "cpu" and dst_ptrs.is_contiguous() and dst_ptrs.dtype == torch.int64
+        assert sizes.device.type == "cpu" and sizes.is_contiguous() and sizes.dtype == torch.int64
+        batch_sizes.append(sizes.numel())
+        for src_ptr, dst_ptr, num_bytes in zip(src_ptrs.tolist(), dst_ptrs.tolist(), sizes.tolist()):
+            assert num_bytes > 0
+            ctypes.memmove(dst_ptr, src_ptr, num_bytes)
+
+    monkeypatch.setattr(worker_utils, "_can_use_swap_blocks_batch", lambda device: device is not None)
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", fake_swap_blocks_batch, raising=False)
+    return batch_sizes
+
+
+def _build_layout_case(kind: str) -> tuple[torch.Tensor, list[object]]:
+    base = torch.arange(2048, dtype=torch.float32)
+    if kind == "dense":
+        return base, [base[:512].view(8, 64)]
+    if kind == "padded_offset":
+        return base, [torch.as_strided(base, (8, 2, 1, 3), (17, 3, 99, 1), storage_offset=7)]
+    if kind == "strided_kernel_blocks":
+        k_view = torch.as_strided(base, (16, 2, 3), (17, 3, 1), storage_offset=7)
+        v_view = torch.as_strided(base, (16, 2, 3), (17, 3, 1), storage_offset=13).transpose(1, 2)
+        return base, [k_view, v_view]
+    if kind == "segmented":
+        return base, [[base[:128].view(8, 16), base[128:640].view(8, 64)]]
+    if kind == "combined_kv":
+        return base, [base[:1024].view(2, 8, 8, 1, 8)]
+    if kind == "fp8":
+        return base, [base[:512].view(torch.float8_e4m3fn).view(8, -1)]
+    if kind == "paired_alias":
+        parent = base[:1024].view(16, 64)
+        rows = base[:1024].view(8, 128)
+        return base, [parent, rows[:, :32], rows[:, 32:96], parent]
+    if kind == "mixed_transpose_fallback":
+        # Middle transposed view has 16 * 16 = 256 runs per page (> 64), splitting the batch in two.
+        heavy = base[512:2560] if base.numel() >= 2560 else torch.arange(4096, dtype=torch.float32)
+        if heavy is not base:
+            base = heavy
+        return base, [
+            base[:512].view(8, 64),
+            base[512:2560].view(8, 16, 16).transpose(1, 2),
+            base[2560:3072].view(8, 64),
+        ]
+    raise AssertionError(kind)
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_batches"),
+    [
+        ("dense", 1),
+        ("padded_offset", 1),
+        ("strided_kernel_blocks", 1),
+        ("segmented", 1),
+        ("combined_kv", 1),
+        ("fp8", 1),
+        ("paired_alias", 1),
+        ("mixed_transpose_fallback", 2),
+    ],
+)
+def test_kv_block_copy_plan_batches_d2d_runs_and_reuses_plan(monkeypatch, kind, expected_batches):
+    ref_base, ref_views = _build_layout_case(kind)
+    act_base, act_views = _build_layout_case(kind)
+    waves = [
+        [KVCacheBlockCopy(0, 4), KVCacheBlockCopy(1, 5), KVCacheBlockCopy(0, 6)],
+        [KVCacheBlockCopy(4, 2), KVCacheBlockCopy(-1, 3)],
+    ]
+    for wave in waves:
+        copy_kv_cache_blocks_inplace(ref_views, 8, wave)
+
+    batch_sizes = _install_memmove_d2d_batch(monkeypatch)
+    plan = KVBlockCopyPlan.from_kv_caches(act_views, 8)
+    for wave in waves:
+        plan.copy(wave)
+
+    assert len(batch_sizes) == expected_batches * len(waves)
+    assert torch.equal(act_base.view(torch.uint8), ref_base.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "bad_copy",
+    [KVCacheBlockCopy(8, 0), KVCacheBlockCopy(0, -9)],
+)
+def test_kv_block_copy_plan_rejects_out_of_range_indices_and_skips_unbatchable_views(monkeypatch, bad_copy):
+    batch_sizes = _install_memmove_d2d_batch(monkeypatch)
+    base = torch.arange(64, dtype=torch.float32)
+    plan = KVBlockCopyPlan.from_kv_caches([base.view(4, 16)], 4)
+    with pytest.raises(IndexError, match="out of range"):
+        plan.copy([bad_copy])
+    assert not batch_sizes
+
+    # Autograd-tracked views and cyclic swaps bypass D2D batching and match reference copies.
+    grad_view = base[:24].clone().view(4, 6).requires_grad_(True)
+    ref_view = base[:24].clone().view(4, 6)
+    with torch.no_grad():
+        KVBlockCopyPlan([grad_view]).copy([KVCacheBlockCopy(0, 2)])
+    ref_view[2].copy_(ref_view[0])
+    cyclic_view = base[:24].clone().view(4, 6)
+    cyclic_ref = cyclic_view.clone()
+    KVBlockCopyPlan([cyclic_view]).copy([KVCacheBlockCopy(0, 1), KVCacheBlockCopy(1, 0)])
+    assert not batch_sizes
+    assert torch.equal(grad_view.detach(), ref_view)
+    assert torch.equal(cyclic_view[0], cyclic_ref[1]) and torch.equal(cyclic_view[1], cyclic_ref[0])

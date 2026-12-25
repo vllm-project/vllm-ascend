@@ -415,6 +415,12 @@ class NPUWorker(GPUWorker):
 
         return apply_process_metrics_level(level)
 
+    def _clear_cow_page_views(self) -> None:
+        runner = getattr(self, "model_runner", None)
+        cow_page_views = getattr(runner, "_cow_page_views", None)
+        if isinstance(cow_page_views, dict):
+            cow_page_views.clear()
+
     def sleep(self, level: int = 1) -> None:
         rl_config = get_ascend_config().rl_config
         if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
@@ -422,6 +428,7 @@ class NPUWorker(GPUWorker):
             self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
 
+        self._clear_cow_page_views()
         super().sleep(level)
         self._kv_cache_suspended = True
 
@@ -487,6 +494,7 @@ class NPUWorker(GPUWorker):
             self._check_nz_disabled()
         if "kv_cache" in tags:
             self.synchronize_device()
+            self._clear_cow_page_views()
         super().discard(tags)
         if "kv_cache" in tags:
             self._kv_cache_suspended = True
