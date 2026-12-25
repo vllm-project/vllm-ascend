@@ -5,6 +5,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from functools import partial
 
 import torch
 import vllm.envs as envs
@@ -27,7 +28,7 @@ from vllm.v1.core.kv_cache_utils import (
     is_mamba_prefix_caching_group,
     maybe_convert_block_hash,
 )
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupRole,
@@ -1228,11 +1229,14 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             return [key]
         return self._expand_lookup_keys_by_rank([key], group_id)
 
-    def _iter_present_lookup_candidates(self, keys: list[str], variant_counts: list[int]) -> Iterator[int]:
+    def _iter_present_lookup_candidates(
+        self, keys: list[str], variant_counts: list[int], values: list[int] | None = None
+    ) -> Iterator[int]:
         """Yield a candidate's index when all of its rank keys exist."""
         if not keys:
             return
-        values = self.m_store.exists(keys)
+        if values is None:
+            values = self.m_store.exists(keys)
         if values is None or len(values) != len(keys):
             raise ValueError("Incomplete Store existence response")
         offset = 0
@@ -1265,6 +1269,32 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 raise ValueError(f"No recoverable tail value for group {group} at {hit}")
         return tuple(boundaries)
 
+    def _lease_swa_hit(
+        self,
+        coordinator: AscendStoreCoordinator,
+        block_hashes: list[BlockHash],
+        hit: int,
+        hbm_hit_tokens: int,
+        probed_groups: list[int],
+    ) -> bool:
+        """Lease the windows read by the receiver at the joint all-rank hit."""
+        masks = coordinator.load_mask(block_hashes, hit)
+        keys: list[str] = []
+        for group_id in probed_groups:
+            block_size = coordinator.group_effective_block_sizes[group_id]
+            for _, _, key, _ in self.token_database.process_token_key_strings(
+                hit,
+                block_hashes,
+                mask_num=hbm_hit_tokens // block_size * block_size,
+                kv_cache_group_id=group_id,
+                chunk_mask=masks[group_id],
+            ):
+                keys.extend(self._expand_lookup_key_variants(key, group_id, include_all_ranks=True))
+        if not keys:
+            return True
+        leased = self.m_store.exists(keys)
+        return leased is not None and len(leased) == len(keys) and all(value == 1 for value in leased)
+
     def _lookup_with_coordinator(
         self,
         token_len: int,
@@ -1273,6 +1303,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         include_all_ranks: bool,
         hbm_hit_tokens: int = 0,
     ) -> StoreLookupResult | None:
+        """Find a joint cache hit and lease the SWA blocks needed to restore it."""
         if self.cache_coordinator is None:
             return None
         if sorted(kv_cache_group_ids) != list(range(self.num_kv_cache_groups)):
@@ -1318,10 +1349,25 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 return StoreLookupResult(hit)
             return StoreLookupResult(hit, self._tail_key_boundaries(coordinator, hashes, hit, pool))
 
+        # Only the scheduler sees all rank variants. A rank-local hit could
+        # end at a different window from the one eventually restored.
+        probe = None
+        if (
+            include_all_ranks
+            and len(coordinator.cacheable_group_ids) > 1
+            and getattr(self, "backend_name", None) == "mooncake"
+        ):
+            candidate = getattr(self.m_store, "probe_without_lease", None)
+            if callable(candidate):
+                probe = candidate
+
         def query_group_hits(
             group_id: int,
             _group_block_hashes: Sequence[BlockHash | str],
             lookup_mask: Sequence[bool] | None,
+            *,
+            probe_fn: Callable[[list[str]], list[int] | None] | None,
+            probed_groups: list[int],
         ) -> list[BlockHash | str]:
             group_block_size = coordinator.group_effective_block_sizes[group_id]
             lookup_start = hbm_hit_tokens // group_block_size * group_block_size
@@ -1341,7 +1387,18 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 chunk_hashes.append(chunk_hash)
                 variant_counts.append(len(variants))
 
-            present = [chunk_hashes[index] for index in self._iter_present_lookup_candidates(keys, variant_counts)]
+            states = None
+            if (
+                keys
+                and probe_fn is not None
+                and issubclass(coordinator.kv_cache_groups[group_id].manager_cls, SlidingWindowManager)
+            ):
+                states = probe_fn(keys)
+                if states is not None:
+                    probed_groups.append(group_id)
+            present = [
+                chunk_hashes[index] for index in self._iter_present_lookup_candidates(keys, variant_counts, states)
+            ]
 
             logger.debug(
                 "KV pool coordinator lookup group=%d token_len=%d keys=%d exists_chunks=%d sample_keys=%s",
@@ -1353,13 +1410,26 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             )
             return present
 
-        hit = coordinator.find_reachable_hit_tokens(
-            block_hashes,
-            token_len,
-            query_group_hits,
-            log_context="KV pool coordinator lookup",
-            hbm_hit_tokens=hbm_hit_tokens,
-        )
+        def run_lookup(probe_fn: Callable[[list[str]], list[int] | None] | None) -> tuple[int, list[int]]:
+            probed_groups: list[int] = []
+            hit = coordinator.find_reachable_hit_tokens(
+                block_hashes,
+                token_len,
+                partial(query_group_hits, probe_fn=probe_fn, probed_groups=probed_groups),
+                log_context="KV pool coordinator lookup",
+                hbm_hit_tokens=hbm_hit_tokens,
+            )
+            return hit, probed_groups
+
+        hit, probed_groups = run_lookup(probe)
+        if (
+            probed_groups
+            and hit > hbm_hit_tokens
+            and not self._lease_swa_hit(coordinator, block_hashes, hit, hbm_hit_tokens, probed_groups)
+        ):
+            # A window disappeared between probe and lease. Recompute once
+            # with leases on every candidate, including any shorter window.
+            hit, _ = run_lookup(None)
         return StoreLookupResult(hit)
 
     def lookup_scheduler(

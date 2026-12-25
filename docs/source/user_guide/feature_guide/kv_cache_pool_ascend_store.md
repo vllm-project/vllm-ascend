@@ -161,7 +161,7 @@ Set `master_server_address` to the IP address and port of the master on the high
     | `preferred_segment` | bool | false | No | true / false | Whether to prefer storing KV on the local segment. |
     | `prefer_alloc_in_same_node` | bool | true | No | true / false | Whether to prefer allocating KV on the same node. |
     | `enable_ssd_offload` | bool | false | No | true / false | Enable local SSD offload in vLLM workers. Keep false when standalone clients own the SSD tier. Environment variables are not supported. |
-    | `ssd_offload_path` | str | No default | Required when SSD offload enabled | Absolute path | Absolute path for SSD offload data storage (for example, /nvme/mooncake_offload). The directory must exist and be writable by the vLLM process; create it before startup (`mkdir -p <path>`). Relative paths, symlinks, and paths containing `..` are rejected. For same-host P/D, see [Step 5](#step-5-mooncakestore-ssd-offload-embedded-real-client-mode). |
+    | `ssd_offload_path` | str | No default | Required when SSD offload enabled | Absolute path | Absolute path for SSD offload data storage (for example, /nvme/mooncake_offload). The directory must exist and be writable by the vLLM process; create it before startup (`mkdir -p <path>`). Relative paths, symlinks, and paths containing `..` are rejected. For same-host P/D, see [Step 5](#step-5-mooncake-store-ssd-offload-embedded-real-client-mode). |
     | `enable_ssd_prefetch` | bool | false | No | true / false | Enable SSD-to-DRAM prefetch on exist queries, including clients with no local SSD or contributed DRAM segment. Requires local Mooncake `ExistOptions` and config-dict `setup()`; if either API is missing, prefetch is disabled with a warning. Ascend standalone deployments also require [Mooncake PR 5598](https://github.com/kvcache-ai/Mooncake/pull/5598) and [PR 5938](https://github.com/kvcache-ai/Mooncake/pull/5938). |
     | `ssd_prefetch_cooldown_sec` | int | omitted | No | Non-negative integer seconds; 0 disables | DRAM-pressure backoff after `NO_AVAILABLE_HANDLE`. Forwarded only when explicitly set for a worker owning local SSD offload. Query-only clients retain the Mooncake default of 5 seconds; configure standalone holders separately. |
     | `ssd_prefetch_dedup_ttl_sec` | int | omitted | No | Non-negative integer seconds; 0 disables | Per-client key deduplication window. Forwarded only when explicitly set for a worker owning local SSD offload. Query-only clients retain the Mooncake default of 30 seconds; configure standalone holders separately. |
@@ -628,6 +628,19 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
     Expected output: Returns a JSON response in OpenAI Completions API format.
 
 ### Tuning
+
+#### Read leases for sliding windows
+
+When several cache groups share a prefix, the restore may need only the last few sliding-window blocks.
+With a DRAM-only Mooncake pool and an SDK that supports `batch_probe_key`, AscendStore automatically
+checks candidate windows without renewing their read leases. After all ranks agree on a prefix,
+it leases the windows needed to restore that prefix. Older windows can then be evicted sooner.
+
+This adds a confirmation step on a hit. It can reduce recomputation in multi-turn workloads when the
+pool is close to capacity. If a window disappears before confirmation, AscendStore repeats the lookup
+with leases on all candidates. Layerwise loading, partial hash hits,
+[SSD offload](#step-5-mooncake-store-ssd-offload-embedded-real-client-mode) and SSD prefetch keep their
+existing lookup behavior.
 
 #### Mooncake Host Segment Registration with Huge Pages (MC_STORE_USE_HUGEPAGE)
 

@@ -37,7 +37,8 @@ import torch
 from vllm.config.model import ModelConfig
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalculator
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -56,6 +57,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     reset_attention_load_gate,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import BufferDescriptor, MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
     HiSparseDraftHostMirrorSaveHook,
 )
@@ -2084,6 +2086,99 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
 
         worker.token_database.process_token_key_strings.side_effect = process_token_key_strings
         return worker
+
+    def _hybrid_lookup(self, windows=(128,)):
+        spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        groups = [KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(spec)})]
+        for i, window in enumerate(windows):
+            layer = SlidingWindowManager.layer_config(spec, sliding_window=window)
+            groups.append(KVCacheGroup.from_layers({f"swa.{i}": layer}))
+        sizes = [128] * len(groups)
+        coord = AscendStoreCoordinator(groups, 128, 128, sizes, ["default"] * len(groups))
+        worker = self._make_lookup_worker(self._make_worker_class(), coord)
+        worker.num_kv_cache_groups = len(groups)
+        worker.backend_name = "mooncake"
+        metadata = [KeyMetadata("model", 0, 0, 0, i) for i in range(len(groups))]
+        worker.token_database = ChunkedTokenDatabase(metadata, sizes, None)
+        worker.token_database.cache_coordinator = coord
+        worker._expand_lookup_key_variants = lambda key, group, include_all_ranks: [key + "@0", key + "@1"]
+        worker.m_store.probe_without_lease.side_effect = lambda keys: [1] * len(keys)
+        worker.m_store.exists.side_effect = lambda keys: [1] * len(keys)
+        hashes = [bytes([i]) * 32 for i in range(4)]
+        return worker, hashes
+
+    def test_swa_lease_only_covers_joint_window_across_ranks(self):
+        worker, hashes = self._hybrid_lookup((128, 256))
+        store = worker.m_store
+        # A missing final rank in the second window moves BOTH windows back.
+        store.probe_without_lease.side_effect = [[1] * 8, [1] * 7 + [0]]
+        hit = worker._lookup_with_coordinator(512, hashes, [0, 1, 2], True)
+        self.assertEqual(hit, StoreLookupResult(384))
+        short, long = (c.args[0] for c in store.probe_without_lease.call_args_list)
+        self.assertEqual(len(short), 8)
+        self.assertEqual(len(long), 8)
+        self.assertEqual(store.exists.call_count, 2)
+        self.assertTrue(all("@group:0@" in key for key in store.exists.call_args_list[0].args[0]))
+        # At 384 tokens the short window needs block 2 and the long window
+        # needs blocks 1 and 2. Each block contributes two rank keys.
+        self.assertEqual(store.exists.call_args, call(short[4:6] + long[2:6]))
+
+    def test_swa_lease_race_rechecks_shorter_prefix_with_leases(self):
+        for lost in ([1, 0], [1], [1, -1]):
+            with self.subTest(lost=lost):
+                worker, hashes = self._hybrid_lookup()
+                store = worker.m_store
+                store.exists.side_effect = [
+                    [1] * 8,  # Initial full-attention lookup.
+                    lost,  # Lease confirmation for the final SWA block.
+                    [1] * 8,  # Retry full attention with leases.
+                    [1] * 7 + [0],  # Retry all SWA blocks with the last rank missing.
+                ]
+                hit = worker._lookup_with_coordinator(512, hashes, [0, 1], True)
+                self.assertEqual(hit, StoreLookupResult(384))
+                store.probe_without_lease.assert_called_once()
+                swa_keys = store.probe_without_lease.call_args.args[0]
+                self.assertEqual(store.exists.call_args_list[1], call(swa_keys[-2:]))
+                self.assertEqual(store.exists.call_args, call(swa_keys))
+
+    def test_swa_lease_skips_local_blocks(self):
+        worker, hashes = self._hybrid_lookup((256,))
+        store = worker.m_store
+        hit = worker._lookup_with_coordinator(512, hashes, [0, 1], True, hbm_hit_tokens=384)
+        self.assertEqual(hit, StoreLookupResult(512))
+        keys = store.probe_without_lease.call_args.args[0]
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(store.exists.call_args, call(keys))
+
+    def test_swa_lease_skips_cache_misses(self):
+        worker, hashes = self._hybrid_lookup((256,))
+        store = worker.m_store
+        store.probe_without_lease.side_effect = lambda keys: [0] * len(keys)
+        self.assertEqual(worker._lookup_with_coordinator(512, hashes, [0, 1], True), StoreLookupResult(0))
+        store.exists.assert_called_once()
+        self.assertTrue(all("@group:0@" in key for key in store.exists.call_args.args[0]))
+
+    def test_swa_lookup_ignores_non_callable_probe(self):
+        worker, hashes = self._hybrid_lookup()
+        worker.m_store.probe_without_lease = False
+        hit = worker._lookup_with_coordinator(512, hashes, [0, 1], True)
+        self.assertEqual(hit, StoreLookupResult(512))
+        self.assertEqual(worker.m_store.exists.call_count, 2)
+        self.assertEqual(len(worker.m_store.exists.call_args.args[0]), 8)
+
+    def test_swa_lookup_keeps_leased_path_without_probe(self):
+        for backend, all_ranks in (("mooncake", True), ("memcache", True), ("mooncake", False)):
+            with self.subTest(backend=backend, all_ranks=all_ranks):
+                worker, hashes = self._hybrid_lookup()
+                worker.backend_name = backend
+                store = worker.m_store
+                store.probe_without_lease.side_effect = None
+                store.probe_without_lease.return_value = None
+                hit = worker._lookup_with_coordinator(512, hashes, [0, 1], all_ranks)
+                self.assertEqual(hit, StoreLookupResult(512))
+                self.assertEqual(store.exists.call_count, 2)
+                self.assertEqual(len(store.exists.call_args.args[0]), 8)
+                self.assertEqual(store.probe_without_lease.call_count, int(backend == "mooncake" and all_ranks))
 
     def test_external_coordinator_lookup_uses_only_lookup_mask(self):
         cls = self._make_worker_class()
