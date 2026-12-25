@@ -995,7 +995,8 @@ class NPUModelRunner(GPUModelRunner):
     def profile_run(self, randomize_inputs: bool = False) -> None:
         """Override GPUModelRunner.profile_run for Ascend NPUs.
         When running moe models, we need an extra dummy run with mc2_tokens_capacity tokens to reserve
-        necessary HCCL buffer for the MC2 operator before standard `profile_run`. Additionally, we set
+        necessary HCCL buffer for the MC2 operator (or capture peak AllGather routing memory before
+        switching to ALLTOALL above capacity) before standard `profile_run`. Additionally, we set
         override_mrv2_in_profile_run to True to force moe load to be balanced when executing `profile_run`
         """
         sparse_cfg = self.ascend_config.sparse_kv_offload_config
@@ -1006,21 +1007,22 @@ class NPUModelRunner(GPUModelRunner):
         global_tokens = self.max_num_tokens
         profile_tokens = get_pcp_profile_num_tokens(self.vllm_config, self.max_num_tokens, self.max_num_reqs)
         with override_mrv2_in_profile_run(True):
-            if (
-                mc2_tokens_capacity is not None
-                and profile_tokens > mc2_tokens_capacity
-                and select_moe_comm_method(mc2_tokens_capacity, self.vllm_config)
-                in {MoECommType.MC2, MoECommType.FUSED_MC2}
-            ):
-                # Use a call-scoped bypass because skip_compiled would require runner-specific ForwardContext plumbing.
-                with disable_compilation(self.get_model()):
-                    self._dummy_run(
-                        mc2_tokens_capacity,
-                        skip_attn=True,
-                        skip_eplb=True,
-                        is_profile=True,
-                        **profile_kwargs,
-                    )
+            if mc2_tokens_capacity is not None and profile_tokens > mc2_tokens_capacity:
+                capacity_comm_method = select_moe_comm_method(mc2_tokens_capacity, self.vllm_config)
+                if capacity_comm_method in {MoECommType.MC2, MoECommType.FUSED_MC2} or (
+                    capacity_comm_method is MoECommType.ALLGATHER
+                    and select_moe_comm_method(profile_tokens, self.vllm_config) is MoECommType.ALLTOALL
+                ):
+                    # Use a call-scoped bypass because skip_compiled would
+                    # require runner-specific ForwardContext plumbing.
+                    with disable_compilation(self.get_model()):
+                        self._dummy_run(
+                            mc2_tokens_capacity,
+                            skip_attn=True,
+                            skip_eplb=True,
+                            is_profile=True,
+                            **profile_kwargs,
+                        )
             self.max_num_tokens = profile_tokens
             try:
                 super().profile_run(**profile_kwargs)

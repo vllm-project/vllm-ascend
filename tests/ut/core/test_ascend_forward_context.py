@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from vllm.config import CUDAGraphMode
+import torch
+from vllm.config import CUDAGraphMode, ParallelConfig
 from vllm.model_executor.model_loader import utils as model_loader_utils
 
 from vllm_ascend import ascend_forward_context as afc
@@ -30,6 +31,8 @@ def _make_vllm_config(
     world_size: int = 8,
     pipeline_parallel_size: int = 1,
     tensor_parallel_size: int = 1,
+    data_parallel_size: int | None = None,
+    prefill_context_parallel_size: int = 1,
     num_experts: int = 128,
     quant_type: str | None = None,
     top_k_experts: int = 1,
@@ -42,6 +45,7 @@ def _make_vllm_config(
     kv_connector: str | None = None,
     kv_role: str | None = None,
     recompute_scheduler_enable: bool = False,
+    **parallel_overrides,
 ):
     hf_text_config_attrs: dict[str, object] = {"top_k_experts": top_k_experts}
     if quant_type is not None:
@@ -55,13 +59,20 @@ def _make_vllm_config(
         hf_text_config=SimpleNamespace(**hf_text_config_attrs),
         get_num_experts=lambda: num_experts,
     )
+    resolved_dp = (
+        data_parallel_size
+        if data_parallel_size is not None
+        else max(1, world_size // (pipeline_parallel_size * tensor_parallel_size * prefill_context_parallel_size))
+    )
     parallel_config = SimpleNamespace(
         enable_expert_parallel=enable_expert_parallel,
         world_size_across_dp=world_size,
         pipeline_parallel_size=pipeline_parallel_size,
         tensor_parallel_size=tensor_parallel_size,
-        prefill_context_parallel_size=1,
+        data_parallel_size=resolved_dp,
+        prefill_context_parallel_size=prefill_context_parallel_size,
         decode_context_parallel_size=1,
+        **parallel_overrides,
     )
     compilation_config = SimpleNamespace(
         cudagraph_mode=CUDAGraphMode.NONE,
@@ -93,16 +104,27 @@ def _patch_select_moe_comm_method_deps(
     device_type,
     capacity: int = 128,
     ep_world_size: int = 8,
+    ep_ranks: list[int] | None = None,
+    ep_rank_in_group: int = 0,
     enable_fused_mc2: int = 0,
     megamoe_shared_expert_fusion: bool = False,
     deepgemm_mega_moe: bool = False,
     is_moe: bool = True,
+    **ascend_overrides,
 ):
     monkeypatch.setattr(afc, "is_moe_model", lambda _: is_moe)
     monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: capacity)
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    resolved_ranks = list(range(ep_world_size)) if ep_ranks is None else ep_ranks
     monkeypatch.setattr(
-        afc, "get_ep_group", lambda: SimpleNamespace(world_size=ep_world_size, _deepgemm_supported=deepgemm_mega_moe)
+        afc,
+        "get_ep_group",
+        lambda: SimpleNamespace(
+            world_size=ep_world_size,
+            ranks=resolved_ranks,
+            rank_in_group=ep_rank_in_group,
+            _deepgemm_supported=deepgemm_mega_moe,
+        ),
     )
     monkeypatch.setattr(
         afc,
@@ -110,12 +132,14 @@ def _patch_select_moe_comm_method_deps(
         lambda: SimpleNamespace(
             enable_fused_mc2=enable_fused_mc2,
             megamoe_shared_expert_fusion=megamoe_shared_expert_fusion,
+            **ascend_overrides,
         ),
     )
     # enable_fused_mc2=1 has no MegaMoe weights, whatever is installed.
     monkeypatch.setattr(afc, "is_mega_moe_supported", lambda: False)
     # Keep the selector tests independent of the host hardware profile.
     monkeypatch.setattr(afc, "get_ascend_device_type", lambda: device_type)
+    monkeypatch.setattr(afc.torch.npu, "is_current_stream_capturing", lambda: False)
 
 
 def test_set_mc2_tokens_capacity_without_cudagraph_aligns_per_tp_rank():
@@ -544,6 +568,220 @@ def test_select_moe_comm_method_a3_without_fused_mc2(
     vllm_config = _make_vllm_config()
 
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
+
+
+def _make_linear_moe_layer(num_experts: int, tp_size: int, top_k: int = 6, ep_rank: int = 0):
+    local = num_experts // tp_size
+    start = ep_rank * local
+    expert_map = torch.tensor(
+        [idx - start if start <= idx < start + local else -1 for idx in range(num_experts)],
+        dtype=torch.int32,
+    )
+    return SimpleNamespace(
+        moe_config=SimpleNamespace(
+            num_experts=num_experts,
+            num_local_experts=local,
+            experts_per_token=top_k,
+            ep_rank=ep_rank,
+        ),
+        ascend_expert_map=expert_map,
+    )
+
+
+def _attach_linear_moe_layers(cfg, num_experts: int, tp_size: int, top_k: int = 6, ep_rank: int = 0):
+    layer = _make_linear_moe_layer(num_experts, tp_size, top_k=top_k, ep_rank=ep_rank)
+    cfg.compilation_config.static_all_moe_layers = ["l0"]
+    cfg.compilation_config.static_forward_context = {"l0": layer}
+    return layer
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "tp", "cfg_kw", "patch_kw", "is_draft", "expected"),
+    [
+        (None, 8, {"local_world_size": 8}, {}, False, MoECommType.ALLGATHER),
+        (0, 8, {"local_world_size": 8}, {}, False, MoECommType.ALLGATHER),
+        (1, 2, {"local_world_size": 2}, {}, False, MoECommType.ALLGATHER),
+        (64, 4, {"local_world_size": 4}, {}, False, MoECommType.ALLGATHER),
+        (64, 8, {"local_world_size": 8}, {}, True, MoECommType.ALLGATHER),
+        (
+            128,
+            8,
+            {"world_size": 16, "pipeline_parallel_size": 2, "local_world_size": 8},
+            {"ep_ranks": list(range(8, 16))},
+            False,
+            MoECommType.ALLGATHER,
+        ),
+        (128, 8, {"local_world_size": 4}, {}, False, MoECommType.MC2),
+        (128, 4, {"local_world_size": 6}, {"ep_ranks": [4, 5, 6, 7]}, False, MoECommType.MC2),
+        (128, 8, {}, {}, False, MoECommType.MC2),
+        (128, 8, {"local_world_size": 8}, {"ep_ranks": []}, False, MoECommType.MC2),
+        (129, 8, {"local_world_size": 8}, {}, False, MoECommType.ALLTOALL),
+        (128, 8, {"local_world_size": 8}, {"device_type": AscendDeviceType.A5}, False, MoECommType.MC2),
+        (128, 16, {"local_world_size": 16}, {}, False, MoECommType.MC2),
+        (128, 4, {"world_size": 8, "data_parallel_size": 2, "local_world_size": 8}, {}, False, MoECommType.MC2),
+        (
+            128,
+            4,
+            {"world_size": 8, "prefill_context_parallel_size": 2, "local_world_size": 8},
+            {},
+            False,
+            MoECommType.MC2,
+        ),
+        (
+            128,
+            4,
+            {"world_size": 8, "data_parallel_size": 1, "local_world_size": 8},
+            {"ep_world_size": 8},
+            False,
+            MoECommType.MC2,
+        ),
+        (128, 8, {"local_world_size": 8, "use_sequence_parallel_moe": True}, {}, False, MoECommType.MC2),
+        (128, 8, {"local_world_size": 8, "enable_eplb": True}, {}, False, MoECommType.MC2),
+        (128, 8, {"local_world_size": 8, "enable_fault_tolerance": True}, {}, False, MoECommType.MC2),
+        (128, 8, {"local_world_size": 8, "expert_placement_strategy": "round_robin"}, {}, False, MoECommType.MC2),
+        (128, 8, {"local_world_size": 8}, {"mix_placement": True}, False, MoECommType.MC2),
+        (128, 8, {"local_world_size": 8}, {"enable_prefill_mc2": True}, False, MoECommType.MC2),
+        (128, 8, {"local_world_size": 8}, {"mc2_comm_alg": "fullmesh_v2"}, False, MoECommType.MC2),
+        (128, 8, {"local_world_size": 8}, {"enable_shared_expert_dp": True}, False, MoECommType.MC2),
+        (128, 8, {"local_world_size": 8}, {"enable_fused_mc2": 1}, False, MoECommType.FUSED_MC2),
+    ],
+)
+def test_a3_single_node_dp1_allgather_selection_and_guards(
+    monkeypatch, num_tokens, tp, cfg_kw, patch_kw, is_draft, expected
+):
+    _patch_select_moe_comm_method_deps(
+        monkeypatch, **{"device_type": AscendDeviceType.A3, "capacity": 128, "ep_world_size": tp, **patch_kw}
+    )
+    cfg = _make_vllm_config(**{"world_size": tp, "tensor_parallel_size": tp, **cfg_kw})
+    _attach_linear_moe_layers(cfg, 128, tp)
+    assert afc.select_moe_comm_method(num_tokens, cfg, is_draft_model=is_draft) == expected
+
+
+@pytest.mark.parametrize(
+    ("tp", "num_e", "draft_spec", "layer_specs", "expected"),
+    [
+        (4, 128, None, None, MoECommType.ALLGATHER),
+        (4, 130, None, None, MoECommType.MC2),
+        (4, 128, (130, 4, 0), None, MoECommType.MC2),
+        (8, 384, (0, None, 0), None, MoECommType.ALLGATHER),
+        (8, 384, (384, 6, 0), None, MoECommType.ALLGATHER),
+        (8, 384, (64, 3, 0), None, MoECommType.ALLGATHER),
+        (8, 384, (384, 3, 0), None, MoECommType.MC2),
+        (4, 128, (0, None, 1), None, MoECommType.MC2),
+        (8, 128, None, "no_layers", MoECommType.MC2),
+        (8, 128, None, "missing_entry", MoECommType.MC2),
+        (8, 128, None, [("l0", "no_moe_config")], MoECommType.MC2),
+        (8, 128, None, [("l0", "ep_rank_none")], MoECommType.MC2),
+        (8, 128, None, [("l0", "ep_rank_neg")], MoECommType.MC2),
+        (8, 128, None, [("l0", "ep_rank_bool")], MoECommType.MC2),
+        (8, 128, None, [("l0", "ep_rank_str")], MoECommType.MC2),
+        (8, 128, None, [("l0", "ep_rank_oob")], MoECommType.MC2),
+        (8, 128, None, [("l0", "ep_rank_mismatch")], MoECommType.MC2),
+        (8, 128, None, [("l0", "no_expert_map")], MoECommType.MC2),
+        (8, 128, None, [("l0", "nonlinear_map")], MoECommType.MC2),
+        (8, 128, None, [("l0", "static_slots")], MoECommType.MC2),
+        (8, 128, None, [("l0", "redundant")], MoECommType.MC2),
+        (8, 128, None, [("l0", "sp")], MoECommType.MC2),
+        (8, 128, None, [("l0", "rw")], MoECommType.MC2),
+        (8, 128, None, [("l0", "routed_rw")], MoECommType.MC2),
+        (8, 128, None, [("l0", "eplb")], MoECommType.MC2),
+        (4, 128, None, [("l0", (130, 33, 8))], MoECommType.MC2),
+        (4, 128, None, [("l0", (128, 33, 8))], MoECommType.MC2),
+        (4, 128, None, [("l0", (128, 0, 8))], MoECommType.MC2),
+        (8, 384, None, [("t", (384, 48, 6)), ("d", (384, 48, 3))], MoECommType.MC2),
+        (8, 384, None, [("d", (384, 48, 3)), ("t", (384, 48, 6))], MoECommType.MC2),
+    ],
+)
+def test_a3_single_node_allgather_layer_and_draft_invariants(monkeypatch, tp, num_e, draft_spec, layer_specs, expected):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, capacity=128, ep_world_size=tp)
+    cfg = _make_vllm_config(
+        world_size=tp, tensor_parallel_size=tp, local_world_size=tp, num_experts=num_e, num_experts_per_tok=6
+    )
+    if draft_spec is not None:
+        d_e, d_k, slots = draft_spec
+        d_cfg = SimpleNamespace(hf_text_config=SimpleNamespace(num_experts_per_tok=d_k), get_num_experts=lambda: d_e)
+        cfg.speculative_config = SimpleNamespace(
+            max_num_new_slots_for_drafting=slots, target_model_config=cfg.model_config, draft_model_config=d_cfg
+        )
+    if layer_specs is None:
+        if num_e % tp == 0:
+            _attach_linear_moe_layers(cfg, num_e, tp)
+    elif layer_specs == "no_layers":
+        pass
+    elif layer_specs == "missing_entry":
+        cfg.compilation_config.static_all_moe_layers = ["l0"]
+        cfg.compilation_config.static_forward_context = {}
+    else:
+        ns = SimpleNamespace
+        valid = _make_linear_moe_layer(num_e, tp)
+        swapped = valid.ascend_expert_map.clone()
+        swapped[0], swapped[-1] = swapped[-1].item(), swapped[0].item()
+
+        def _with_ep_rank(val):
+            return ns(
+                moe_config=ns(num_experts=num_e, num_local_experts=num_e // tp, experts_per_token=6, ep_rank=val),
+                ascend_expert_map=valid.ascend_expert_map,
+            )
+
+        presets = {
+            "no_moe_config": ns(ascend_expert_map=valid.ascend_expert_map),
+            "ep_rank_none": _with_ep_rank(None),
+            "ep_rank_neg": _with_ep_rank(-1),
+            "ep_rank_bool": _with_ep_rank(False),
+            "ep_rank_str": _with_ep_rank("0"),
+            "ep_rank_oob": _with_ep_rank(tp),
+            "ep_rank_mismatch": _with_ep_rank(1),
+            "no_expert_map": ns(moe_config=valid.moe_config),
+            "nonlinear_map": ns(moe_config=valid.moe_config, ascend_expert_map=swapped),
+            "static_slots": ns(
+                moe_config=valid.moe_config,
+                ascend_expert_map=valid.ascend_expert_map,
+                _static_logical_to_local_slot={0: 0},
+            ),
+            "redundant": ns(
+                moe_config=valid.moe_config,
+                ascend_expert_map=valid.ascend_expert_map,
+                global_redundant_expert_num=1,
+            ),
+            "sp": ns(moe_config=ns(is_sequence_parallel=True)),
+            "rw": ns(apply_router_weight_on_input=True),
+            "routed_rw": ns(routed_experts=ns(apply_router_weight_on_input=True)),
+            "eplb": ns(router=ns(eplb_state=object())),
+        }
+
+        def _build(spec):
+            if isinstance(spec, str):
+                return presets[spec]
+            e_tot, e_loc, topk = spec
+            layer = _make_linear_moe_layer(e_tot, tp, top_k=topk) if e_loc > 0 and e_tot % tp == 0 else ns()
+            layer.moe_config = ns(num_experts=e_tot, num_local_experts=e_loc, experts_per_token=topk, ep_rank=0)
+            return layer
+
+        built = {n: _build(s) for n, s in layer_specs}
+        cfg.compilation_config.static_all_moe_layers = list(built)
+        cfg.compilation_config.static_forward_context = built
+    assert afc.select_moe_comm_method(128, cfg) == expected
+
+
+def test_a3_single_node_allgather_real_parallel_config(monkeypatch):
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A3, capacity=128, ep_world_size=8)
+    for dp, tp, backend, expected in (
+        (1, 8, "flashinfer_all2allv", MoECommType.ALLGATHER),
+        (2, 4, "flashinfer_all2allv", MoECommType.MC2),
+        (1, 8, "allgather_reducescatter", MoECommType.MC2),
+    ):
+        cfg = _make_vllm_config(world_size=8, tensor_parallel_size=tp, data_parallel_size=dp)
+        _attach_linear_moe_layers(cfg, 128, tp)
+        cfg.parallel_config = ParallelConfig(
+            tensor_parallel_size=tp,
+            data_parallel_size=dp,
+            enable_expert_parallel=True,
+            distributed_executor_backend="external_launcher",
+            all2all_backend=backend,
+        )
+        assert afc.select_moe_comm_method(128, cfg) == expected
 
 
 @pytest.mark.parametrize(
