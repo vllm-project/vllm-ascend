@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 import torch
@@ -20,6 +20,7 @@ from vllm.distributed.eplb.eplb_communicator import (
     EplbCommunicator,
     TorchDistGlooStagedEplbCommunicator,
 )
+from vllm.distributed.eplb.rebalance_execute import TransferMetadata
 from vllm.distributed.utils import is_weak_contiguous
 from vllm.logger import logger
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -45,6 +46,13 @@ _STATUS_POLL_SECONDS = 0.0005
 _HIXL_INIT_OPTIONS = {"BufferPool": "0:0"}
 
 _ExpertMetadata = dict[tuple[int, int], tuple[tuple[int, ...], int]]
+
+
+@runtime_checkable
+class AscendEplbCompletion(Protocol):
+    """Communicator capability for backend-specific completion fencing."""
+
+    def wait_for_completion(self, stream: torch.Stream, metadata: TransferMetadata) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -294,9 +302,6 @@ class AscendGlooEplbCommunicator(_LayoutReceiveBuffers, TorchDistGlooStagedEplbC
 
     def set_stream(self, stream: torch.Stream | None) -> None:
         self._stream = stream
-
-    def wait_for_completion(self, stream, metadata) -> None:
-        stream.synchronize()
 
     def _acquire_staging_buffer(
         self,
@@ -813,17 +818,31 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
         self._require_session()._set_hixl_context()
         self._stream = stream
 
-    def wait_for_completion(self, stream, metadata) -> None:
+    def wait_for_completion(self, stream: torch.Stream, metadata: TransferMetadata) -> None:
         # execute() confirmed the remote READs. Only local moves remain on this stream.
         if (metadata.is_received_locally & ~metadata.is_unchanged).any():
-            self.wait_for_local_copies(stream)
+            self._wait_for_local_copies(stream)
 
-    def wait_for_local_copies(self, stream: torch.Stream | None) -> None:
+    def _wait_for_local_copies(self, stream: torch.Stream | None) -> None:
         """Fence local copies before publishing this layer to the foreground."""
         if self._copies_done_event is None:
             self._copies_done_event = torch.Event()
         self._copies_done_event.record(stream)
         self._copies_done_event.synchronize()
+
+    def _wait_for_buffer_ready(self) -> None:
+        """Wait until the previous consumer releases the receive buffer."""
+        if self._consumed_event is not None:
+            self._consumed_event.synchronize()
+            return
+
+        # A stream sync can wait for the shared NPU task queue to drain while
+        # inference keeps submitting unrelated work.
+        stream = self._stream if self._stream is not None else torch.accelerator.current_stream()
+        if self._ready_event is None:
+            self._ready_event = torch.Event()
+        self._ready_event.record(stream)
+        self._ready_event.synchronize()
 
     def set_consumed_event(self, event: torch.Event | None) -> None:
         """Set the recorded buffer-consumption dependency for one layer."""
@@ -891,16 +910,7 @@ class AscendHixlEplbCommunicator(_LayoutReceiveBuffers, EplbCommunicator):
             # wait. Finish consumption before a READ reuses the buffer, without
             # waiting for unrelated work subsequently queued on the EPLB stream.
             with gpu_sync_allowed():
-                if self._consumed_event is not None:
-                    self._consumed_event.synchronize()
-                else:
-                    # A stream sync can wait for the shared NPU task queue to
-                    # drain while inference keeps submitting unrelated work.
-                    stream = self._stream if self._stream is not None else torch.accelerator.current_stream()
-                    if self._ready_event is None:
-                        self._ready_event = torch.Event()
-                    self._ready_event.record(stream)
-                    self._ready_event.synchronize()
+                self._wait_for_buffer_ready()
             session._start_transfers(self._pending_reads)
         except Exception as error:
             local_error = error

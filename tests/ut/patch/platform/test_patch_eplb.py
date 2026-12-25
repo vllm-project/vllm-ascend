@@ -606,11 +606,13 @@ def test_async_worker_stages_each_layer_into_the_buffer_of_its_layout(monkeypatc
     def original_worker(state, cuda_stream, is_profile=False):
         raise AssertionError("Ascend state must use the patched worker")
 
-    patch_eplb._wrap_async_worker(original_worker)(state=state, cuda_stream=MagicMock())
+    stream = MagicMock()
+    patch_eplb._wrap_async_worker(original_worker)(state=state, cuda_stream=stream)
 
     staged = patch_eplb._async_worker.transfer_layer.call_args_list
     assert [call.kwargs["expert_weights_buffer"] is shared for call in staged] == [True, False, True]
     assert staged[1].kwargs["expert_weights_buffer"] is packed
+    assert stream.synchronize.call_count == len(layers)
 
 
 @pytest.mark.parametrize("rank", [0, 1])
