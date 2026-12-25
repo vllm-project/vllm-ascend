@@ -401,6 +401,11 @@ def test_qwen_c8_preparation_and_gate(heads, decode, tokens):
     slots = torch.arange(tokens, dtype=torch.int32, device="npu") + 1023
     if tokens > 1:
         slots[-1] = -1
+    if not decode:
+        # Native TND preparation must see an untouched cache.
+        assert prepare_qfa(q, k, v, reciprocal, slots, cache, decode) is None
+        assert torch.equal(raw, reference)
+
     gate = torch.randn_like(q)
     output = torch.empty_like(q)
     starts = torch.tensor([0, tokens, -1, 0], dtype=torch.int32, device="npu")
@@ -415,7 +420,7 @@ def test_qwen_c8_preparation_and_gate(heads, decode, tokens):
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        (quant_q, scales), (cu, kv) = run()
+        result, (cu, kv) = run()
     for iteration in range(2):
         if iteration:
             slots[0] = 1536
@@ -428,17 +433,20 @@ def test_qwen_c8_preparation_and_gate(heads, decode, tokens):
         raw.fill_(13)
         reference.fill_(13)
         graph.replay()
-        q_ref, qs = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch.float8_e4m3fn)
-        k_ref, ks = torch_npu.npu_dynamic_mx_quant(k, dst_type=torch.float8_e4m3fn)
-        v_ref = torch_npu.npu_quantize(v.flatten(1), reciprocal, None, torch.float8_e4m3fn, -1, False)
-        scatter_mxfp_pa_nz_kv_cache(k_ref, v_ref.view_as(v), expected[0], expected[2], slots)
-        live = tokens - int(tokens > 1)
-        scatter_mxfp_k_scale_cache(ks[:live].view(torch.uint8), expected[1], mxfp_k_scale_slot_index(slots[:live], 512))
-        qs = qs.view(torch.uint8)
         if decode:
+            quant_q, scales = result
+            q_ref, qs = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch.float8_e4m3fn)
+            k_ref, ks = torch_npu.npu_dynamic_mx_quant(k, dst_type=torch.float8_e4m3fn)
+            v_ref = torch_npu.npu_quantize(v.flatten(1), reciprocal, None, torch.float8_e4m3fn, -1, False)
+            scatter_mxfp_pa_nz_kv_cache(k_ref, v_ref.view_as(v), expected[0], expected[2], slots)
+            live = tokens - int(tokens > 1)
+            scatter_mxfp_k_scale_cache(
+                ks[:live].view(torch.uint8), expected[1], mxfp_k_scale_slot_index(slots[:live], 512)
+            )
+            qs = qs.view(torch.uint8)
             qs = qs.view(tokens, heads, 8, 4, 2).transpose(0, 1).contiguous()
-        assert torch.equal(quant_q.view(torch.uint8), q_ref.view(torch.uint8))
-        assert torch.equal(scales, qs)
+            assert torch.equal(quant_q.view(torch.uint8), q_ref.view(torch.uint8))
+            assert torch.equal(scales, qs)
         assert torch.equal(raw, reference)
         torch.testing.assert_close(output, q * gate.sigmoid(), atol=0.015625, rtol=0.01)
         assert torch.equal(cu.cpu(), starts.cpu().clamp(0, tokens).cummax(0).values)

@@ -8,11 +8,12 @@ C8 MXFP8 backend. The default is off.
 `prepare_qfa` takes contiguous BF16 Q, K and V with local shapes
 `[T, 8H, 256]`, `[T, H, 256]` and `[T, H, 256]`. H is 2 for TP1 or 1 for TP2.
 The reciprocal V scale has 256H channels. TP1 decode assigns one contiguous group of eight Q heads or one KV head
-to each program. TP2 and prefill use four tokens of one head per program. Q and K use the maximum exponent of each 32-channel group
+to each program. TP2 decode assigns one eight-head Q group or four KV tokens per program.
+TND prefill uses native quantization and scatter while keeping the fused split and gate. Q and K use the maximum exponent of each 32-channel group
 minus eight, with zero groups encoded by scale byte zero. V uses the
 checkpoint reciprocal per channel. Values saturate at ±448 before E4M3 conversion.
 
-Q scales are written in TND or N2TGD order according to the QFA plan.
+The fused path writes Q scales in N2TGD order.
 K and V payloads and K scales are updated in place through the 512-token
 PA_NZ packet views. Negative slots skip writes. Each live slot must be unique.
 The runner owns static V scales. Unsupported layouts return None before launch.
