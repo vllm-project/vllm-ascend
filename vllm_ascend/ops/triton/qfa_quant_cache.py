@@ -33,12 +33,9 @@ def _quantize_v(values, scale):
 
 @triton.jit
 def _is_dense_run(pages, offsets, page, pos, num_pages, BLOCK: tl.constexpr, ROWS: tl.constexpr):
-    # Only called for multi-row tiles. Reject scattered slots before unrolling the remaining checks.
     dense = (page >= 0) & (page < num_pages) & (pos >= 0) & (pos <= BLOCK - ROWS)
-    dense = dense & (get_element(pages, (1,)) == page) & (get_element(offsets, (1,)) == pos + 1)
-    if dense:
-        for i in tl.static_range(2, ROWS):
-            dense = dense & (get_element(pages, (i,)) == page) & (get_element(offsets, (i,)) == pos + i)
+    for i in tl.static_range(1, ROWS):
+        dense = dense & (get_element(pages, (i,)) == page) & (get_element(offsets, (i,)) == pos + i)
     return dense
 
 
@@ -259,8 +256,9 @@ def _tile_rows(
 ) -> tuple[int, int]:
     """Balance the combined Q/K/V workload subject to UB and page limits."""
     # Budget FP32 conversion, abs, scaling and rounding, plus FP16 and INT8 casts.
-    bytes_per_element = input_bytes + 4 * torch.float32.itemsize + torch.float16.itemsize + torch.int8.itemsize
-    row_bytes = width * bytes_per_element + 2 * torch.float32.itemsize  # peak and gain
+    fp32_bytes, fp16_bytes, int8_bytes = 4, 2, 1
+    bytes_per_element = input_bytes + 4 * fp32_bytes + fp16_bytes + int8_bytes
+    row_bytes = width * bytes_per_element + 2 * fp32_bytes  # peak and gain
     capacity = max(1, get_ub_size_bytes() // row_bytes)
     rows = 1 << (capacity.bit_length() - 1)
     # Both loops share the grid. Counting only KV would over-split small GQA batches.
