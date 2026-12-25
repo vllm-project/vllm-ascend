@@ -91,16 +91,16 @@ Other CI helper jobs use the [lightweight tools image](../docs/source/developer_
 
 ## Selective Testing System
 
-When a PR changes source files, the precision-testing pipeline
-(`test_selector.py`) recommends tests from historical coverage data and the
-PR diff, then `select_tests.py` routes the recommended tests to runners and
-emits a GitHub Actions matrix.
+When a PR changes source files, the precision-test plugin
+(`lb-actions/precision-test`) recommends tests from historical coverage data
+and the PR diff, then `select_tests.py` routes the recommended tests to
+runners and emits a GitHub Actions matrix.
 
 ```text
 PR changed files
     │
     ▼
-test_selector.py (coverage + AST) ──► recommended pytest targets
+precision-test plugin ──► recommended pytest targets
                                          │
                               select_tests.py --test-list-file
                                          │
@@ -121,7 +121,7 @@ test_selector.py (coverage + AST) ──► recommended pytest targets
 
 | File | Role |
 |------|------|
-| `.github/workflows/scripts/test_selector.py` | Recommends tests from coverage data and the PR diff (AST based) |
+| `lb-actions/precision-test` | Recommends tests from coverage data and the PR diff |
 | `.github/workflows/scripts/select_tests.py` | Routes test targets to runners and emits the matrix |
 | `.github/workflows/configs/test_config.yaml` | Routing metadata: curated suites, skip list, runner mapping, partitions |
 | `.github/workflows/configs/estimated_times.yaml` | Per-file estimated seconds for load-balanced partitioning |
@@ -149,7 +149,7 @@ a transient single-shard partition for that invocation.
 
 | Mode | Flag | Used by |
 |------|------|---------|
-| Recommended | `--test-list-file <file>` | PR precision testing (coverage/AST recommendation) |
+| Recommended | `--test-list-file <file>` | PR precision testing (plugin recommendation) |
 | Explicit | `--explicit-e2e-tests <path>...` | `/ci e2e` PR comment command |
 | Full suite | `--all-tests` | `main2main` PRs, scheduled full scans |
 | Curated | `--curated <name>` | Curated suites (e.g. A5) |

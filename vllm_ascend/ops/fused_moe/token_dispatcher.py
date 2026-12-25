@@ -56,6 +56,7 @@ from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_acr
 
 EXPERT_TOKEN_NUMS_TYPE_CUMSUM = 0
 EXPERT_TOKEN_NUMS_TYPE_COUNT = 1
+_MIN_MXFP4_ROUTING_ELEMENTS = 4 * 1024 * 1024
 
 
 def _get_expert_token_nums_type(token_dispatch_input: MoETokenDispatchInput) -> int:
@@ -382,10 +383,7 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         quant_type = token_dispatch_input.quant.quant_type
         dynamic_scale = token_dispatch_input.routing.pertoken_scale
         unquantized_mxfp4_dispatch = quant_type == QuantType.W4A4MXFP and dynamic_scale is None
-        # Without prepare-stage scales, MXFP4 stays unquantized in dispatch and
-        # is quantized again inside the MLP path.
         with_quant = token_dispatch_input.quant.dispatch_with_quant and quant_type != QuantType.W8A8FP
-        with_quant = with_quant and not unquantized_mxfp4_dispatch
         if has_lora(self.lora_context) and token_dispatch_input.quant.is_quant:
             validate_quant_moe_lora_activation_input(
                 quant_type=quant_type,
@@ -426,7 +424,14 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         # dispatch_with_quant is on but got a None dynamic_scale.
         if with_quant and dynamic_scale is None:
             if quant_type == QuantType.W4A4MXFP:
-                quant_mode = 9
+                # Packed FP4 makes GMM2 return BF16. Mode 9 only supports MAX_EXPONENT.
+                with_quant = (
+                    expert_map is None
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.numel() * self.top_k >= _MIN_MXFP4_ROUTING_ELEMENTS
+                    and get_dynamic_mx_quant_scale_alg() == DynamicMXQuantScaleAlg.MAX_EXPONENT
+                )
+                quant_mode = 9 if with_quant else -1
             else:
                 quant_mode = 3 if is_mxfp else 1
         else:

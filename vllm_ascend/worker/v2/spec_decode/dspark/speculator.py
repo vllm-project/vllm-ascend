@@ -360,13 +360,14 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
-        if sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
-            # Fine-grained vocabulary collectives need the same query pass on
-            # active and idle DP peers. The runner discards local K=0 drafts.
-            if getattr(sync_state, "skip_drafts", False):
-                num_speculative_tokens = 0
-            elif num_speculative_tokens == 0:
+        # Profiling can call propose before set_attn binds the shared model state.
+        if not is_profile:
+            # The runner still masks drafts using the local K.
+            if self.model_state.force_draft:
                 num_speculative_tokens = None
+            elif sync_state is not None and (lmhead_tp_enable() or embedding_tp_enable()):
+                # Vocabulary collectives need the same query pass on active and idle DP peers.
+                num_speculative_tokens = 0 if sync_state.skip_drafts else None
         self.draft_graph_replay_metadata = None
         return super().propose(
             input_batch,

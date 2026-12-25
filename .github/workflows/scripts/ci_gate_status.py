@@ -684,8 +684,11 @@ def write_status(
     in_progress_runs = [cr for cr in existing if cr.get("status") in ("queued", "in_progress")]
 
     if verdict.state == "pending":
+        # "queued" reads as a static "Queued" badge: nothing of this gate is
+        # executing while the suites run elsewhere, and it is non-terminal for
+        # branch protection exactly like "in_progress".
         payload: dict = {
-            "status": "in_progress",
+            "status": "queued",
             "details_url": target_url,
             "external_id": GATE_CHECK_EXTERNAL_ID,
             "output": output,

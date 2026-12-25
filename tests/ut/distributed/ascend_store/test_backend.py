@@ -139,41 +139,20 @@ def test_mooncake_fabric_setup_never_creates_private_transfer_engine(monkeypatch
     assert backend.local_seg == "10.0.0.7"
 
 
-@pytest.mark.parametrize(
-    "enable_data_plane,use_layerwise", [(False, True), (False, False)], ids=["layerwise-only", "plain"]
-)
-def test_yuanrong_constructor_initializes_only_required_data_plane(enable_data_plane, use_layerwise):
-    config = YuanrongConfig(
-        worker_addr="127.0.0.1:18000",
-        enable_remote_h2d=True,
-        remote_h2d_transport_backend="HIXL",
-        enable_fabric_mem=False,
-        use_layerwise=use_layerwise,
-        enable_dev_mem_pregister=True,
-    )
-    constructed, initialized = [], []
-    client = SimpleNamespace(init=lambda: initialized.append(True))
-
-    def create_client(host, port, **kwargs):
-        constructed.append((host, port, kwargs))
-        return client
-
+def test_yuanrong_scheduler_needs_neither_sdk_config_nor_npu():
     with (
-        patch.object(YuanrongConfig, "load_from_env", return_value=config),
-        patch.object(sys.modules["yr.datasystem.hetero_client"], "HeteroClient", create_client),
+        patch.object(YuanrongConfig, "load_from_env") as load_config,
+        patch.object(backend_base.torch, "npu") as npu,
+        patch.object(sys.modules["yr.datasystem.hetero_client"], "HeteroClient") as client,
     ):
-        backend = YuanrongBackend(SimpleNamespace(), enable_data_plane=enable_data_plane)
-    assert backend.store is client
-    assert constructed == [
-        (
-            "127.0.0.1",
-            18000,
-            {"connect_timeout_ms": 9000, "req_timeout_ms": 0, "enable_remote_h2d": enable_data_plane},
-        )
-    ]
-    assert initialized == ([True] if enable_data_plane or use_layerwise else [])
-    assert backend.config is config
-    assert backend.requires_exists_before_put is False
+        backend = YuanrongBackend.create_scheduler_client(MagicMock())
+        assert backend.device_id is None
+        backend.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
+        backend.close()
+    load_config.assert_not_called()
+    client.assert_not_called()
+    npu.current_device.assert_not_called()
+    npu.set_device.assert_not_called()
 
 
 def _format_log_call(call):
@@ -232,6 +211,30 @@ class TestBackendDeviceBinding(unittest.TestCase):
         npu.current_device.assert_not_called()
         npu.set_device.assert_not_called()
 
+    def test_memcache_scheduler_data_factory_initializes_data_plane(self):
+        npu = MagicMock()
+        parallel_config = SimpleNamespace(assigned_physical_gpu_ids=[5])
+        store = MagicMock()
+        store.init.return_value = 0
+        with (
+            patch.object(memcache_module.torch, "npu", npu),
+            patch.object(backend_base, "set_assigned_physical_gpu_ids"),
+            patch.object(
+                backend_base.current_platform,
+                "logical_device_id_to_visible_device_id",
+                return_value=2,
+            ),
+            patch.object(memcache_module, "_validate_device_ub_qos"),
+            patch.object(sys.modules["memcache_hybrid"], "DistributedObjectStore", return_value=store, create=True),
+            patch.object(memcache_module.time, "sleep"),
+        ):
+            backend = MemcacheBackend.create_scheduler_data_client(parallel_config)
+
+        self.assertEqual(backend.device_id, 2)
+        self.assertIs(backend.store, store)
+        store.init.assert_called_once_with(2, init_bm=True)
+        npu.set_device.assert_called_once_with(2)
+
     def test_scheduler_device_id_does_not_bind_assigned_device(self):
         npu = MagicMock()
         parallel_config = SimpleNamespace(assigned_physical_gpu_ids=[5])
@@ -285,7 +288,7 @@ class TestBackendRegistry(unittest.TestCase):
         for backend_name, data_plane in expected.items():
             with self.subTest(backend=backend_name):
                 backend_class = get_backend_class(backend_name)
-                self.assertIsNotNone(backend_class)
+                assert backend_class is not None
                 self.assertEqual(backend_class.layerwise_data_plane, data_plane)
 
     def test_get_backend_class_normalizes_name(self):
@@ -295,7 +298,9 @@ class TestBackendRegistry(unittest.TestCase):
 
     def test_get_backend_class_returns_none_for_unknown_backend(self):
         self.assertIsNone(get_backend_class("nonexistent"))
-        self.assertIsNone(get_backend_class("yuanrong").layerwise_data_plane)
+        yuanrong_backend = get_backend_class("yuanrong")
+        assert yuanrong_backend is not None
+        self.assertIsNone(yuanrong_backend.layerwise_data_plane)
 
     def test_resolve_backend_defaults_to_mooncake_and_accepts_mixed_case(self):
         for extra_config, expected in (
@@ -550,45 +555,24 @@ class TestYuanrongConfig(unittest.TestCase):
         self.addCleanup(os.remove, path)
         return path
 
-    def test_from_file(self):
+    def test_worker_address_and_timeouts_with_sdk_options(self):
         path = self._write_config(
             worker_addr="host:1234",
-            enable_remote_h2d=False,
-            remote_h2d_transport_backend="HIXL",
+            tenant_id="test-tenant",
             connect_timeout_ms=12000,
-            request_timeout_ms=8000,
-            get_sub_timeout_ms=3000,
-            enable_dev_mem_pregister=True,
+            req_timeout_ms=8000,
         )
-        cfg = YuanrongConfig.from_file(path)
-        self.assertEqual(cfg.worker_addr, "host:1234")
-        self.assertFalse(cfg.enable_remote_h2d)
-        self.assertEqual(cfg.remote_h2d_transport_backend, "HIXL")
-        self.assertFalse(cfg.enable_fabric_mem)
-        self.assertEqual(cfg.connect_timeout_ms, 12000)
-        self.assertEqual(cfg.request_timeout_ms, 8000)
-        self.assertEqual(cfg.get_sub_timeout_ms, 3000)
-        self.assertTrue(cfg.enable_dev_mem_pregister)
-
-    def test_from_file_defaults(self):
-        path = self._write_config(worker_addr="h:1")
-        cfg = YuanrongConfig.from_file(path)
-        self.assertFalse(cfg.enable_remote_h2d)
-        self.assertEqual(cfg.remote_h2d_transport_backend, "HIXL")
-        self.assertFalse(cfg.enable_fabric_mem)
-        self.assertEqual(cfg.connect_timeout_ms, 9000)
-        self.assertEqual(cfg.request_timeout_ms, 0)
-        self.assertEqual(cfg.get_sub_timeout_ms, 0)
-        self.assertFalse(cfg.enable_dev_mem_pregister)
-
-    def test_from_file_fabric_mem_with_hixl(self):
-        path = self._write_config(
-            worker_addr="h:1",
-            remote_h2d_transport_backend="HIXL",
-            enable_fabric_mem=True,
+        with patch.object(sys.modules[YuanrongConfig.__module__], "split_host_port", return_value=("host", 1234)):
+            cfg = YuanrongConfig.from_file(path)
+        self.assertEqual((cfg.host, cfg.port), ("host", 1234))
+        self.assertEqual(
+            cfg.client,
+            {
+                "tenant_id": "test-tenant",
+                "connect_timeout_ms": 12000,
+                "req_timeout_ms": 8000,
+            },
         )
-        cfg = YuanrongConfig.from_file(path)
-        self.assertTrue(cfg.enable_fabric_mem)
 
 
 # =========================================================================
@@ -613,7 +597,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
         backend._use_fabric_mem = use_fabric_mem
         backend._use_store_independent_te = False
         backend._contribute_memory = contribute_memory
-        backend._device_regions = {}
+        backend._registered_regions = {}
         return backend
 
     def _setup_store(self, backend: MooncakeBackend, store: MagicMock, global_rank: int = 3):
@@ -761,6 +745,25 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                 self.assertEqual(backend._use_store_independent_te, expected_independent)
                 self.assertEqual(os.environ["ASCEND_ENABLE_USE_FABRIC_MEM"], fabric_mem)
                 self.assertEqual(os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"], resource_config)
+
+    def test_hisparse_reuses_store_engine_with_ub_ctp(self):
+        with (
+            patch.dict(os.environ, {"ASCEND_ENABLE_USE_FABRIC_MEM": "0"}),
+            patch.object(MooncakeStoreConfig, "load_from_env", return_value=_make_mooncake_store_config()),
+            patch.object(MooncakeBackend, "_setup_store") as setup_store,
+            patch.object(mooncake_module, "global_te") as global_engine,
+        ):
+            os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"] = '{"comm_resource_config.protocol_desc":"ub_ctp"}'
+            backend = MooncakeBackend(MagicMock(), extra_config={"backend": "mooncake"})
+            store = setup_store.return_value
+            backend._setup_store_kwargs(store, "host", {})
+            self.assertNotIn("engine", store.setup.call_args.kwargs)
+            store.register_buffer.return_value = 0
+            backend.register_buffer([BufferDescriptor(address=100, size_bytes=8, memory_location=MemoryLocation.HOST)])
+            store.register_buffer.assert_called_once_with(100, 8)
+            global_engine.get_transfer_engine.assert_not_called()
+            config = json.loads(os.environ["ASCEND_GLOBAL_RESOURCE_CONFIG"])
+            self.assertEqual(config["comm_resource_config.protocol_desc"], "ub_ctp")
 
     def test_shared_engine_preserves_configured_pool_and_local_buffer(self):
         config = _make_mooncake_store_config()
@@ -946,6 +949,7 @@ class TestMooncakeBackendSetup(unittest.TestCase):
                     store.batch_is_exist.assert_called_once_with(
                         ["k1", "missing", "k2"], backend._prefetch_conf.options
                     )
+                    assert backend._prefetch_conf.options is not None
                     self.assertTrue(backend._prefetch_conf.options.prefetch_to_memory)
                     with patch(f"{self._MODULE_PATH}.global_te") as global_te:
                         backend.register_buffer([BufferDescriptor(address=1234, size_bytes=4096)])
@@ -1094,6 +1098,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend.device_id = 0
             backend.store = MagicMock()
             backend.config = MagicMock()
+            backend.config.preferred_segment = False
+            backend.config.prefer_alloc_in_same_node = True
             backend.local_seg = "127.0.0.1:1234"
             backend._lazy_init = False
             backend._store_initialized = True
@@ -1102,10 +1108,225 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend._prefetch_conf = SsdPrefetchConf.disabled()
             backend._store_init_lock = MagicMock()
             backend._uses_global_te = False
-            backend._device_regions = {}
+            backend._registered_regions = {}
             backend._released_regions = set()
             backend.local_seg = None
             return backend
+
+    def _registered_mixed_backend(self):
+        backend = self._make_backend()
+        backend._use_store_independent_te = True
+        backend.config.enable_ssd_offload = False
+        backend.config.enable_ssd_prefetch = False
+        store = backend.store
+        store.register_buffer.return_value = 0
+        store.unregister_buffer.return_value = 0
+        store.close.return_value = 0
+        backend.register_buffer([BufferDescriptor(address=100, size_bytes=8, memory_location=MemoryLocation.HOST)])
+        backend.register_buffer([BufferDescriptor(address=200, size_bytes=16)])
+        store.reset_mock()
+        return backend, store
+
+    def test_close_mixed_store_keeps_process_exit_cleanup(self):
+        backend, store = self._registered_mixed_backend()
+        backend.close()
+        self.assertIs(backend.store, store)
+        self.assertEqual(store.method_calls, [])
+
+    def test_close_device_store_keeps_process_exit_cleanup(self):
+        backend = self._make_backend()
+        backend._use_store_independent_te = True
+        backend.store.register_buffer.return_value = 0
+        backend.register_buffer([BufferDescriptor(address=100, size_bytes=8)])
+        backend.close()
+        backend.store.unregister_buffer.assert_not_called()
+        backend.store.close.assert_not_called()
+
+    def test_recovery_release_mixed_store_after_sleep(self):
+        backend, store = self._registered_mixed_backend()
+        backend.unregister_kv_caches()
+        backend.release_for_recovery()
+        self.assertEqual(store.unregister_buffer.call_count, 2)
+        store.close.assert_called_once_with()
+
+    def test_mixed_unregister_retries_only_unfinished_regions(self):
+        backend, store = self._registered_mixed_backend()
+        store.unregister_buffer.side_effect = [0, -1, 0]
+        with self.assertRaisesRegex(RuntimeError, "unregister_buffer"):
+            backend.unregister_kv_caches()
+        store.close.assert_not_called()
+        backend.unregister_kv_caches()
+        backend.release_for_recovery()
+        self.assertEqual(store.unregister_buffer.call_args_list, [call(100), call(200), call(200)])
+        store.close.assert_called_once_with()
+
+    def test_failed_mixed_store_recovery_release_propagates(self):
+        backend, store = self._registered_mixed_backend()
+        store.close.side_effect = [-1, 0]
+        with self.assertRaisesRegex(RuntimeError, "store close failed"):
+            backend.release_for_recovery()
+        self.assertIs(backend.store, store)
+        backend.release_for_recovery()
+        store.unregister_buffer.assert_not_called()
+        self.assertIsNone(backend.store)
+
+    def test_close_mixed_store_after_recovery_release(self):
+        backend, store = self._registered_mixed_backend()
+        backend.release_for_recovery()
+        backend.close()
+        store.close.assert_called_once_with()
+
+    def test_mixed_store_transfers_original_addresses(self):
+        backend, store = self._registered_mixed_backend()
+        store.batch_put_from_multi_buffers.return_value = [0]
+        store.batch_get_into_multi_buffers.return_value = [8]
+        with patch.object(backend, "_build_replicate_config", return_value=None):
+            for location, addr in [(MemoryLocation.HOST, 100), (MemoryLocation.DEVICE, 200)]:
+                args = (["prefix"], [[addr, addr + 4]], [[4, 4]])
+                self.assertEqual(backend.put(*args, memory_location=location), [True])
+                store.batch_put_from_multi_buffers.assert_called_with(*args, None)
+                self.assertEqual(backend.get(*args, memory_location=location), [0])
+                store.batch_get_into_multi_buffers.assert_called_with(*args)
+
+    def test_mixed_get_reuses_device_only_status_conversion(self):
+        backend, store = self._registered_mixed_backend()
+        plain = self._make_backend()
+        for location, addr in [(MemoryLocation.HOST, 100), (MemoryLocation.DEVICE, 200)]:
+            args = (["a", "b"], [[addr], [addr + 4]], [[4], [4]])
+            for counts in ([4, 4], [0, 4], [3, -5], [5, 4], [4], [3, 5]):
+                with self.subTest(location=location, counts=counts):
+                    plain.store.batch_get_into_multi_buffers.return_value = counts
+                    store.batch_get_into_multi_buffers.return_value = counts
+                    self.assertEqual(backend.get(*args, memory_location=location), plain.get(*args))
+
+    def test_mixed_get_propagates_store_failure_as_none(self):
+        backend, store = self._registered_mixed_backend()
+        store.batch_get_into_multi_buffers.side_effect = RuntimeError("GET failed")
+        for location, addr in [(MemoryLocation.HOST, 100), (MemoryLocation.DEVICE, 200)]:
+            self.assertIsNone(backend.get(["a"], [[addr]], [[4]], memory_location=location))
+
+    def test_get_before_first_put_skips_lazy_store(self):
+        backend = self._make_backend()
+        backend._lazy_init = True
+        backend._store_initialized = False
+        backend.store = None
+
+        with patch.object(backend, "ensure_initialized") as initialize:
+            self.assertIsNone(backend.get(["a"], [[100]], [[8]]))
+            initialize.assert_not_called()
+
+    def test_device_only_get_keeps_original_status_conversion(self):
+        backend = self._make_backend()
+        backend.store.batch_get_into_multi_buffers.return_value = [3, 0, -5]
+        result = backend.get(["a", "b", "c"], [[100], [104], [108]], [[4], [4], [4]])
+        self.assertEqual(result, [0, 0, -5])
+
+    def test_recovery_releases_partial_mixed_registration(self):
+        for failure in (-1, RuntimeError("Failed to register buffer via store")):
+            backend = self._make_backend()
+            backend._use_store_independent_te = True
+            backend.config.enable_ssd_offload = False
+            backend.config.enable_ssd_prefetch = False
+            store = backend.store
+            store.register_buffer.side_effect = [0, failure]
+            store.unregister_buffer.return_value = 0
+            store.close.return_value = 0
+            buffers = [
+                BufferDescriptor(address=100, size_bytes=8),
+                BufferDescriptor(address=200, size_bytes=16, memory_location=MemoryLocation.HOST),
+            ]
+            with self.assertRaisesRegex(RuntimeError, "Failed to register buffer via store"):
+                backend.register_buffer(buffers)
+            store.unregister_buffer.assert_not_called()
+            store.close.assert_not_called()
+            backend.unregister_kv_caches()
+            backend.release_for_recovery()
+            store.unregister_buffer.assert_called_once_with(100)
+            store.close.assert_called_once_with()
+            self.assertIsNone(backend.store)
+
+    def test_retry_failed_unregister_after_partial_registration(self):
+        backend = self._make_backend()
+        backend._use_store_independent_te = True
+        backend.config.enable_ssd_offload = False
+        backend.config.enable_ssd_prefetch = False
+        store = backend.store
+        failure = RuntimeError("Host registration failed")
+        store.register_buffer.side_effect = [0, failure]
+        store.unregister_buffer.side_effect = [-1, 0]
+        store.close.return_value = 0
+        buffers = [
+            BufferDescriptor(address=100, size_bytes=8),
+            BufferDescriptor(address=200, size_bytes=16, memory_location=MemoryLocation.HOST),
+        ]
+
+        with self.assertRaises(RuntimeError) as caught:
+            backend.register_buffer(buffers)
+        self.assertIs(caught.exception, failure)
+        with self.assertRaisesRegex(RuntimeError, "unregister_buffer failed"):
+            backend.unregister_kv_caches()
+        store.close.assert_not_called()
+
+        backend.unregister_kv_caches()
+        backend.release_for_recovery()
+        self.assertEqual(store.unregister_buffer.call_args_list, [call(100), call(100)])
+        store.close.assert_called_once_with()
+
+    def test_device_only_registration_stops_at_first_failure(self):
+        backend = self._make_backend()
+        backend._use_store_independent_te = True
+        store = backend.store
+        store.register_buffer.side_effect = [-1, 0]
+        buffers = [BufferDescriptor(address=100, size_bytes=8), BufferDescriptor(address=200, size_bytes=16)]
+
+        with self.assertRaisesRegex(RuntimeError, "Failed to register buffer via store"):
+            backend.register_buffer(buffers)
+        store.register_buffer.assert_called_once_with(100, 8)
+        self.assertFalse(backend._registered_regions)
+        store.unregister_buffer.assert_not_called()
+        store.close.assert_not_called()
+
+    def test_device_registration_failure_preserves_previous_host_registration(self):
+        backend, store = self._registered_mixed_backend()
+        store.register_buffer.return_value = -1
+
+        with self.assertRaisesRegex(RuntimeError, "Failed to register buffer via store"):
+            backend.register_buffer([BufferDescriptor(address=300, size_bytes=32)])
+
+        store.unregister_buffer.assert_not_called()
+        store.close.assert_not_called()
+        backend.unregister_kv_caches()
+        backend.release_for_recovery()
+        self.assertEqual(store.unregister_buffer.call_args_list, [call(100), call(200)])
+        store.close.assert_called_once_with()
+
+    def test_mixed_store_requires_independent_ddr_store(self):
+        backend = self._make_backend()
+        buffers = [BufferDescriptor(address=100, size_bytes=8, memory_location=MemoryLocation.HOST)]
+        with self.assertRaisesRegex(ValueError, "Store-owned"):
+            backend.register_buffer(buffers)
+        backend._use_store_independent_te = True
+        for offload, prefetch in [(True, False), (False, True)]:
+            backend.config.enable_ssd_offload = offload
+            backend.config.enable_ssd_prefetch = prefetch
+            with self.assertRaisesRegex(ValueError, "DDR Store"):
+                backend.register_buffer(buffers)
+        backend.store.register_buffer.assert_not_called()
+
+    def test_recovery_after_failed_first_host_registration(self):
+        backend = self._make_backend()
+        backend._use_store_independent_te = True
+        backend.config.enable_ssd_offload = False
+        backend.config.enable_ssd_prefetch = False
+        store = backend.store
+        store.register_buffer.return_value = -1
+        store.close.return_value = 0
+        with self.assertRaisesRegex(RuntimeError, "Failed to register buffer via store"):
+            backend.register_buffer([BufferDescriptor(address=100, size_bytes=8, memory_location=MemoryLocation.HOST)])
+        store.close.assert_not_called()
+        backend.release_for_recovery()
+        store.unregister_buffer.assert_not_called()
+        store.close.assert_called_once_with()
 
     def test_exists(self):
         b = self._make_backend()
@@ -1141,6 +1362,7 @@ class TestMooncakeBackendMethods(unittest.TestCase):
                 conf = _resolve_ssd_prefetch(cfg, contribute_memory=contribute_memory)
             self.assertTrue(conf.enabled)
             self.assertTrue(conf.use_dict_setup)
+            assert conf.options is not None
             self.assertTrue(conf.options.prefetch_to_memory)
             self.assertEqual(conf.knobs, {})
 
@@ -1674,18 +1896,7 @@ class TestYuanrongBackendMethods(unittest.TestCase):
             backend.store.mset_d2h_from_multi_buffers.return_value = None
             backend.store.batch_is_exist.return_value = [1, 0]
             backend._ds_set_param = MagicMock()
-            backend._needs_dev_mem_pregister = False
-            backend._registered_buffers = None
-            backend._buffers_registered = False
-            backend.config = YuanrongConfig(
-                worker_addr="127.0.0.1:0",
-                enable_remote_h2d=False,
-                remote_h2d_transport_backend="P2P_TRANSFER",
-                enable_fabric_mem=False,
-                get_sub_timeout_ms=1234,
-                enable_dev_mem_pregister=False,
-            )
-            backend.rank = 0
+            backend.__dict__["rank"] = 0
             return backend
 
     def test_exists(self):
@@ -1706,7 +1917,7 @@ class TestYuanrongBackendMethods(unittest.TestCase):
         b.store.mget_h2d_from_multi_buffers.return_value = []
         result = b.get(["k1"], [[100]], [[10]])
         self.assertEqual(result, [0])
-        b.store.mget_h2d_from_multi_buffers.assert_called_once_with(["k1"], [[100]], [[10]], 1234)
+        b.store.mget_h2d_from_multi_buffers.assert_called_once_with(["k1"], [[100]], [[10]])
 
     def test_get_partial_failure(self):
         b = self._make_backend()
@@ -1749,54 +1960,14 @@ class TestYuanrongBackendMethods(unittest.TestCase):
         self.assertIn("RuntimeError", error_log)
         self.assertIn("backend fail", error_log)
 
-    def test_register_buffer_noop_when_remote_h2d_disabled(self):
+    def test_register_buffer_retries_after_failure(self):
         b = self._make_backend()
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffer_when_remote_h2d_enabled_hixl(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = True
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_called_once_with([100], [200])
-
-    def test_register_buffer_noop_when_p2p_transfer_link(self):
-        # P2P-Transfer RoCE transport backend does not use device memory pre-registration.
-        b = self._make_backend()
-        b.config.enable_remote_h2d = True
-        b.config.remote_h2d_transport_backend = "P2P_TRANSFER"
-        b._needs_dev_mem_pregister = False
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffer_idempotent(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = True
-        b.register_buffer([BufferDescriptor(address=100, size_bytes=200)])
-        b.register_buffer([BufferDescriptor(address=300, size_bytes=400)])
-        b.store.pre_register_device_memory.assert_called_once_with([100], [200])
-
-    def test_register_buffers_if_needed_no_buffers(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = True
-        b._registered_buffers = None
-        b._register_buffers_if_needed()
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffers_if_needed_already_registered(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = True
-        b._registered_buffers = ([100], [200])
-        b._buffers_registered = True
-        b._register_buffers_if_needed()
-        b.store.pre_register_device_memory.assert_not_called()
-
-    def test_register_buffers_if_needed_disabled(self):
-        b = self._make_backend()
-        b._needs_dev_mem_pregister = False
-        b._registered_buffers = ([100], [200])
-        b._register_buffers_if_needed()
-        b.store.pre_register_device_memory.assert_not_called()
+        buffers = [BufferDescriptor(address=100, size_bytes=200)]
+        b.store.pre_register_device_memory.side_effect = [RuntimeError("registration failed"), None]
+        with self.assertRaisesRegex(RuntimeError, "registration failed"):
+            b.register_buffer(buffers)
+        b.register_buffer(buffers)
+        self.assertEqual(b.store.pre_register_device_memory.call_count, 2)
 
 
 # =========================================================================

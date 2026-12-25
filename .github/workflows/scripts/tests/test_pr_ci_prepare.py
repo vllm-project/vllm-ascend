@@ -91,12 +91,42 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertEqual(json.loads(rel_out["vllm_versions"]), ["v0.19.0"])
         self.assertEqual(json.loads(rel_out["cpu_ut_versions"]), ["v0.19.0"])
 
-        for bad_tag in ("0.19.0", "v1.2", "v1.2.x", ""):
+        # PEP 440 rc pins (e.g. v0.36.0rc0) are valid release tags.
+        rc_out = prep.resolve_vllm_refs("main", True, "v0.36.0rc0", "ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71")
+        self.assertEqual(
+            json.loads(rc_out["vllm_versions"]),
+            ["ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71", "v0.36.0rc0"],
+        )
+
+        for bad_tag in ("0.19.0", "v1.2", "v1.2.x", "", "v0.36.0rc"):
             with self.subTest(bad_tag=bad_tag), self.assertRaises(ValueError):
                 prep.resolve_vllm_refs("main", False, bad_tag, "ebf0f0c0")
         for bad_sha in ("123456", "not-a-hex-sha", "ABCDEF12", ""):
             with self.subTest(bad_sha=bad_sha), self.assertRaises(ValueError):
                 prep.resolve_vllm_refs("main", False, "v0.19.0", bad_sha)
+
+    def test_release_tag_gate_is_version_agnostic(self) -> None:
+        # The gate is a grammar check, not a version allowlist: any
+        # vMAJOR.MINOR.PATCH with an optional PEP 440 rc pre-release (rc0,
+        # rc1, ...) must pass. A few representative tags cover the grammar;
+        # future pins (v0.38.0, v0.39.0rc0, ...) follow the same shape.
+        for tag in ("v0.35.0", "v0.36.0rc0", "v0.39.0rc1", "v1.0.0rc12"):
+            with self.subTest(tag=tag):
+                self.assertTrue(prep.is_valid_release_tag(tag), tag)
+        for bad in (
+            "0.19.0",
+            "v1.2",
+            "v1.2.x",
+            "v0.36.0rc",
+            "v0.36.0rcx",
+            "",
+            "vv0.36.0",
+            "v\u0660.36.0",
+            "v0.36.0\u00b2",
+            "v0.36.0rc\u0660",
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(prep.is_valid_release_tag(bad), bad)
 
     def test_classify_e2e_guard(self) -> None:
         # Active pending run -> busy
@@ -182,6 +212,10 @@ class TestPrCiPrepare(unittest.TestCase):
     def test_resolve_lint_image(self) -> None:
         self.assertTrue(prep.resolve_lint_image("main").endswith(":lint-main"))
         self.assertTrue(prep.resolve_lint_image("releases/v0.35.0").endswith(":lint-releases-v0.35.0"))
+
+    def test_resolve_codeql_image(self) -> None:
+        self.assertTrue(prep.resolve_codeql_image("main").endswith(":codeql-main"))
+        self.assertTrue(prep.resolve_codeql_image("releases/v0.35.0").endswith(":codeql-releases-v0.35.0"))
 
     def test_codeql_gate_is_ci_pipeline_logic(self) -> None:
         res = prep.evaluate_path_filters([".github/workflows/scripts/codeql_gate.py"])
@@ -290,7 +324,7 @@ class TestPrCiPrepare(unittest.TestCase):
             rc, out = self._run_cmd(prep.cmd_resolve, base_env)
         self.assertEqual((rc, out["proceed"], out["guard"]), (0, "false", "busy"))
 
-        # Idle e2e run writes pending ci-basic AND resets ci-gate check run to in_progress
+        # Idle e2e run writes pending ci-basic AND resets ci-gate check run to queued
         posted_contexts: list[str] = []
         responses = iter(
             [
@@ -313,7 +347,7 @@ class TestPrCiPrepare(unittest.TestCase):
         with mock.patch.object(prep, "gh_request", side_effect=fake_req):
             rc, out = self._run_cmd(prep.cmd_resolve, {**base_env, "CHECK_TOKEN": "gh-tok"})
         self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
-        self.assertEqual(posted_contexts, ["ci-basic:pending:gh-tok", "ci-gate:in_progress:gh-tok"])
+        self.assertEqual(posted_contexts, ["ci-basic:pending:gh-tok", "ci-gate:queued:gh-tok"])
 
     def test_cmd_resolve_accepts_legacy_write_permission_fallback(self) -> None:
         base_env = {
@@ -363,14 +397,14 @@ class TestPrCiPrepare(unittest.TestCase):
                 [],
             ),
             # ci-basic green, ci-e2e-main2main never posted (idle): the suite
-            # posts its own pending status and resets ci-gate to in_progress.
+            # posts its own pending status and resets ci-gate to queued.
             (
                 "pr-ci-main2main",
                 ["main2main"],
                 [{"context": "ci-basic", "state": "success"}],
                 [(201, {}), (200, {"check_runs": []}), (201, {})],
                 "true",
-                ["ci-e2e-main2main:pending", "ci-gate:in_progress"],
+                ["ci-e2e-main2main:pending", "ci-gate:queued"],
             ),
         ]
         for action, labels, statuses, extra_responses, expected_proceed, expected_posts in cases:
@@ -416,7 +450,7 @@ class TestPrCiPrepare(unittest.TestCase):
             "external_id": prep.GATE_CHECK_EXTERNAL_ID,
             "status": "in_progress",
         }
-        # Happy path: PATCHes existing in_progress check run
+        # Happy path: PATCHes the existing non-terminal (legacy in_progress) check run
         methods: list[str] = []
         responses = iter([(200, {"check_runs": [existing_run]}), (200, {})])
 
@@ -468,6 +502,7 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertEqual(out["src"], "true")
         self.assertEqual(out["has_codeql"], "true")
         self.assertTrue(out["lint_image"].endswith(":lint-main"))
+        self.assertTrue(out["codeql_image"].endswith(":codeql-main"))
 
 
 if __name__ == "__main__":
