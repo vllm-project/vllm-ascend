@@ -14,6 +14,7 @@ from vllm.v1.attention.backends.recoverssm_metadata import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionBackend,
     AscendGDNAttentionMetadataBuilder,
@@ -25,6 +26,59 @@ from vllm_ascend.attention.recoverssm_metadata import (
 )
 from vllm_ascend.models.glm5next.recoverssm_metadata import AscendKDARecoverSSMMetadataBuilder
 from vllm_ascend.utils import get_mamba_cache_mode
+
+
+@dataclass(frozen=True)
+class MegaPrefillPages:
+    """Host slot IDs/offsets and optional selectors for inactive rows."""
+
+    slots: torch.Tensor
+    starts: torch.Tensor
+    token_indices: torch.Tensor | None = None
+    request_indices: torch.Tensor | None = None
+
+
+def prepare_mega_prefill_pages(slots: torch.Tensor, starts: torch.Tensor) -> MegaPrefillPages:
+    device = slots.device
+    host_slots = slots.reshape(-1).to(device="cpu", dtype=torch.int32, copy=True).contiguous()
+    host_starts = starts.to(device="cpu", dtype=torch.int32, copy=True).contiguous()
+    offsets = host_starts.tolist()
+    pages = host_slots.tolist()
+    if len(offsets) != len(pages) + 1 or offsets[0] != 0 or any(a > b for a, b in zip(offsets, offsets[1:])):
+        raise ValueError("Invalid Mega GDN prefill query offsets")
+    live = [i for i, page in enumerate(pages) if page > 0 and offsets[i] < offsets[i + 1]]
+    if len(live) == len(pages):
+        return MegaPrefillPages(host_slots, host_starts)
+
+    # The vLLM null page can appear in startup and padded batches.
+    # The native Prefill API permits writing page zero. Remove inactive rows.
+    tokens = [t for i in live for t in range(offsets[i], offsets[i + 1])]
+    compact = [0]
+    for i in live:
+        compact.append(compact[-1] + offsets[i + 1] - offsets[i])
+    return MegaPrefillPages(
+        torch.tensor([pages[i] for i in live], dtype=torch.int32),
+        torch.tensor(compact, dtype=torch.int32),
+        torch.tensor(tokens, dtype=torch.long, device=device),
+        torch.tensor(live, dtype=torch.long, device=device),
+    )
+
+
+@dataclass
+class MegaPrefillGraphMetadata:
+    """Fixed-address device metadata shared by the layers in one attention group."""
+
+    slots: torch.Tensor
+    starts: torch.Tensor
+    initial: torch.Tensor
+
+
+@dataclass
+class MegaPrefillGraphBatch:
+    buffers: MegaPrefillGraphMetadata
+    max_slot: int
+    uploaded: bool = False
+
 
 
 # TODO: Once the pinned vLLM revision includes #61309, might replace this class
@@ -45,6 +99,11 @@ class AscendGDNRecoverSSMCommitMetadata:
 # Keep supplying the Ascend NPU commit context through the same commit() interface.
 @dataclass
 class AscendGDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
+    mega_prefill_pages: MegaPrefillPages | None = None
+    mega_prefill_graph: dict[int, MegaPrefillGraphBatch] = field(default_factory=dict)
+    mega_prefill_eager_metadata: dict[tuple[int, int, int, torch.device], tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict
+    )
     recoverssm_commit: AscendGDNRecoverSSMCommitMetadata | None = None
     recoverssm_context: GDNRecoverSSMCommitContext | None = field(
         default=None,
@@ -109,6 +168,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._checkpoint_indices = torch.empty_like(self._ones)
         self._context: GDNRecoverSSMCommitContext | None = None
         self._capturing = False
+        self._mega_prefill_graph_buffers: dict[tuple[int, int], MegaPrefillGraphMetadata] = {}
 
     def build(
         self,
@@ -189,7 +249,78 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             recoverssm_context=(self._get_context() if commit is not None else None),
         )
         self._attach_ascend_metadata(result_meta, meta, base, common_attn_metadata)
+        if (
+            not self._capturing
+            and result_meta.num_prefills > 0
+            and result_meta.num_decodes == 0
+            and result_meta.num_spec_decodes == 0
+            and result_meta.non_spec_token_indx is None
+            and result_meta.checkpoint is None
+            and get_ascend_config().enable_mega_gdn_prefill
+        ):
+            requests = result_meta.num_prefills
+            slots = result_meta.prefill_state_indices
+            starts = m.query_start_loc_cpu[: requests + 1]
+            if (
+                slots is not None
+                and slots.numel() == requests
+                and starts.numel() == requests + 1
+                and starts[-1].item() == result_meta.num_prefill_tokens
+            ):
+                result_meta.mega_prefill_pages = prepare_mega_prefill_pages(slots, starts)
+                self._prepare_mega_prefill_graph_metadata(result_meta, m, num_actual_reqs)
         return result_meta
+
+    def _prepare_mega_prefill_graph_metadata(self, meta, common, num_actual_reqs) -> None:
+        shapes = get_ascend_config().mega_gdn_prefill_graph_shapes
+        tokens, requests = meta.num_prefill_tokens, meta.num_prefills
+        if not shapes or requests <= 0:
+            return
+        if (
+            meta.num_decodes
+            or meta.num_spec_decodes
+            or meta.checkpoint is not None
+            or meta.non_spec_token_indx is not None
+            or tokens != common.num_actual_tokens
+            or requests != (common.num_reqs if num_actual_reqs is None else num_actual_reqs)
+        ):
+            return
+        pages = meta.mega_prefill_pages
+        initial = meta.prefill_has_initial_state
+        if pages is None or pages.token_indices is not None or initial is None:
+            return
+        slots = pages.slots.tolist()
+        starts = pages.starts.tolist()
+        if (
+            len(slots) != requests
+            or len(set(slots)) != requests
+            or min(slots) <= 0
+            or len(starts) != requests + 1
+            or starts[-1] != tokens
+            or initial.numel() != requests
+        ):
+            return
+        # Only the configured (token capacity, request capacity) pairs can
+        # allocate persistent graph storage. Use the smallest matching request
+        # capacity for each token bucket.
+        device = self.spec_state_indices_tensor.device
+        max_slot = max(slots)
+        for token_capacity, request_capacity in sorted(shapes):
+            if token_capacity < tokens or not requests <= request_capacity <= token_capacity:
+                continue
+            if token_capacity in meta.mega_prefill_graph:
+                continue
+            key = (token_capacity, request_capacity)
+            if key not in self._mega_prefill_graph_buffers:
+                self._mega_prefill_graph_buffers[key] = MegaPrefillGraphMetadata(
+                    torch.empty(request_capacity, dtype=torch.int32, device=device),
+                    torch.empty(request_capacity + 1, dtype=torch.int32, device=device),
+                    torch.empty(request_capacity, dtype=torch.bool, device=device),
+                )
+            meta.mega_prefill_graph[token_capacity] = MegaPrefillGraphBatch(
+                self._mega_prefill_graph_buffers[key], max_slot
+            )
+
 
     @staticmethod
     def _attach_ascend_metadata(
