@@ -271,6 +271,7 @@ def test_worker_reuses_core_local_events(monkeypatch):
 
     events = (object(), object())
     manager = NS(is_host_writer=False, shared_region=None)
+    monkeypatch.setattr(worker, "get_ascend_config", lambda: NS(enable_hisparse_ccu_prefetch=False))
     monkeypatch.setattr(worker, "uses_memfabric_pd", lambda transfer: True)
     monkeypatch.setattr(worker.AscendHiSparseOffloadManager, "from_host_pool", lambda pool: manager)
 
@@ -410,3 +411,41 @@ def test_async_restore_propagates_submission_failure():
     worker._restore_futures = deque([failed])
     with pytest.raises(RuntimeError, match="restore failed"):
         worker.take_transfer_updates()
+
+
+def test_ccu_followers_share_one_plan_and_wait_in_order(monkeypatch):
+    from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+    from vllm_ascend.hisparse.ccu_prefetch import CcuGroup
+
+    calls = []
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: NS(npu_stream=7))
+    group = CcuGroup.__new__(CcuGroup)
+    group.leader = NS(forward=NS(prefetch_decode_group=True, microbatch=False))
+    group.capacity = 8
+    group.plan = torch.zeros(16, dtype=torch.int64)
+    group.ready = torch.zeros((3, 8), dtype=torch.int64)
+    group.body = ("body", 0, torch.zeros(1, dtype=torch.int32))
+    group.flag = ("flag",)
+    group.owner = NS(
+        native=NS(
+            pack=lambda *args: calls.append(("pack", *args[-2:])),
+            wait=lambda stream, plan, ready: calls.append(("wait", stream, ready)),
+        ),
+        arena=NS(sparse_copy=lambda name, *args: calls.append(name)),
+    )
+    indices = torch.zeros((2, 4), dtype=torch.int32)
+    counts = torch.tensor([0, 2], dtype=torch.int32)
+    for index in range(3):
+        ops = HiSparseNPUOps(Mock())
+        ops.ccu_prefetch = group, index
+        ops.hisparse_gather_compact(None, None, indices, indices, counts)
+    assert calls == [("pack", 2, 4), "body", "flag", *(("wait", 7, row.data_ptr()) for row in group.ready)]
+
+    group.leader.forward.microbatch = True
+    assert not group.gather(0, indices, indices, counts)
+    group.leader.forward = NS(prefetch_decode_group=False)
+    assert not group.gather(0, indices, indices, counts)
+    group.leader = NS(prefetch_decode_group=True)
+    with pytest.raises(ValueError, match="plan geometry"):
+        group.gather(0, indices, indices, counts[:1])
+    assert len(calls) == 6

@@ -54,6 +54,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_force_eplb`                 | bool | `False` | Use synthetic MoE routing for performance analysis. The default target gives round-robin routing. Model outputs are invalid for accuracy evaluation. |
 | `force_eplb_peak_to_mean`           | float | `1.0` | Target ratio of maximum to mean routed assignments per EP rank. Values greater than 1 require `enable_force_eplb` and fixed linear expert placement. See [Synthetic EP Load](../feature_guide/expert_parallelism_load_balancer.md#performance-ceiling-analysis-enable_force_eplb) for limits and measurement. |
 | `multistream_overlap_shared_expert` | bool | `False` | Whether to enable multi-stream shared expert. This option only takes effect on MoE models with shared experts. |
+| `enable_hisparse_ccu_prefetch` | bool | `False` | Use [dual-port CCU prefetch](#hisparse-ccu-prefetch) for FP8 HiSparse followers on Ascend 950. |
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | Whether to enable KV cache NZ layout. This option only takes effect on models using MLA (e.g., DeepSeek).                                      |
@@ -550,6 +551,22 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
         "min_numel": 16777216
     }
 }
+```
+
+## HiSparse CCU prefetch
+
+On Ascend 950 with rank-local Host KV, set `--additional-config '{"enable_hisparse_ccu_prefetch":true}'` to transfer compact row plans over AICPU URMA and read KV through both CCU ports. The leader retains its existing gather or fused C8 overlap path. Three followers share one plan and wait separately before attention. This path requires 656-byte FP8 rows. Other group sizes and microbatches retain their existing paths.
+
+The optional extension requires the Linux AArch64 CANN 9.3.0.P253 environment, MemFabric Hybrid 1.3.1 with A5 offload, pybind11 and the P253-compatible V7 `ccu-memcpy` SDK (`ccu_memcpy_1230`). Each die needs a distinct HOST7 device and EID. The SDK and HCCL must use the same HCOMM instance. Use a compatible SDK build with `libhccl_fwk.so` pointing to its `libhcomm.so`. Keep this library selection local to the worker processes.
+
+Build from the repository root with `CCU_ROOT` pointing to the SDK directory containing `include/ccu_memcpy.h` and `build/lib/libccu_memcpy.so`.
+
+```bash
+cmake -S csrc/hisparse_ccu -B build/hisparse_ccu -DCCU_ROOT="$CCU_ROOT" \
+    -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" -DCMAKE_BUILD_TYPE=Release
+cmake --build build/hisparse_ccu
+export PYTHONPATH="$PWD/build/hisparse_ccu:$PYTHONPATH"
+export LD_LIBRARY_PATH="$CCU_ROOT/build/lib:$LD_LIBRARY_PATH"
 ```
 
 ## GDN internal prefill checkpoints
