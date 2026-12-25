@@ -964,7 +964,6 @@ def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
         _adjust_kernel_block_sizes([96], [128])
 
 
-
 def test_sample_num_sampled_independent_across_steps() -> None:
     """Regression for #28241: under async scheduling, step N+1 must not
     overwrite the num_sampled tensor handed to AsyncOutput for step N.
