@@ -255,16 +255,18 @@ class Qwen4ExpPreparedInputAdapter:
             use_qli_read64 = bool(getattr(layer.indexer, "use_qli_read64", False))
             kv_format = layer_kv_format(layer)
             kv_cache = getattr(layer, "kv_cache", None)
-            kv_shape = (
-                tuple(kv_cache[0].shape)
-                if isinstance(kv_cache, (list, tuple)) and kv_cache and isinstance(kv_cache[0], torch.Tensor)
-                else None
-            )
+            kv_shape = None
+            if isinstance(kv_cache, (list, tuple)) and kv_cache and isinstance(kv_cache[0], torch.Tensor):
+                kv_shape = tuple(kv_cache[0].shape)
+            elif isinstance(kv_cache, torch.Tensor):
+                kv_shape = tuple(kv_cache.shape)
             comp_kv_rows = 0
             if use_qli_read64:
                 ckv = getattr(layer.indexer.compressed_key_cache, "kv_cache", None)
                 if isinstance(ckv, (list, tuple)) and ckv and isinstance(ckv[0], torch.Tensor):
                     comp_kv_rows = int(ckv[0].shape[0])
+                elif isinstance(ckv, torch.Tensor):
+                    comp_kv_rows = int(ckv.shape[0])
             target_key = (
                 id(main),
                 id(raw),

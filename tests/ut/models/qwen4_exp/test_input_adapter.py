@@ -703,3 +703,39 @@ def test_prepare_attention_metadata_deduplicates_shared_layer_targets(monkeypatc
 
     assert li_calls == ["model.layers.0.self_attn", "model.layers.3.self_attn"]
     assert gbsa_calls == ["model.layers.0.self_attn", "model.layers.3.self_attn"]
+
+
+def test_prepare_attention_metadata_distinguishes_single_tensor_kv_shapes(monkeypatch):
+    adapter_cls, _ = _load_adapter(monkeypatch)
+    layer0 = AscendQwen4ExpQSAAttention()
+    layer0.layer_name = "model.layers.0.self_attn"
+    layer0.kv_cache = torch.empty((4, 16), dtype=torch.bfloat16)
+
+    layer1 = AscendQwen4ExpQSAAttention()
+    layer1.layer_name = "model.layers.1.self_attn"
+    layer1.kv_cache = torch.empty((8, 16), dtype=torch.bfloat16)
+
+    layer2 = AscendQwen4ExpQSAAttention()
+    layer2.layer_name = "model.layers.2.self_attn"
+    layer2.kv_cache = torch.empty((4, 16), dtype=torch.bfloat16)
+
+    adapter = adapter_cls([layer0, layer1, layer2])
+    li_calls: list[str] = []
+    monkeypatch.setattr(
+        adapter,
+        "_prepare_lightning",
+        lambda layer, *args, **kwargs: li_calls.append(layer.layer_name),
+    )
+    monkeypatch.setattr(adapter, "_prepare_gbsa", lambda *args, **kwargs: None)
+
+    shared_main = SimpleNamespace()
+    metadata = {
+        "model.layers.0.self_attn": shared_main,
+        "model.layers.1.self_attn": shared_main,
+        "model.layers.2.self_attn": shared_main,
+        "raw": SimpleNamespace(),
+        "compressed": SimpleNamespace(),
+    }
+    adapter.prepare_attention_metadata(metadata, full_graph=True)
+
+    assert li_calls == ["model.layers.0.self_attn", "model.layers.1.self_attn"]
