@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused row projection and token reduce-scatter over TP or PCP."""
+"""Sequence-parallel row linear with a single RS output contract."""
 
 # TODO: The scenarios where this operator pays off are not fully determined
 # yet, so this is a temporary standalone implementation. Once the benefits
 # are confirmed, it will be moved into RowParallelLinear.
-from typing import Literal
-
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
-from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -32,12 +29,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     is active (without SP the projection keeps its plain GEMM forward). It
     replaces the whole forward: fused MMRS when possible, otherwise plain
     MM + ReduceScatter. Both paths return the SP token shard, so the caller
-    receives the same output layout from either path.
-
-    With PCP enabled, the caller supplies rows in collective order.
-    Select "pcp" to scatter across PCP, or "tp_first" to scatter across TP
-    before the caller scatters the result across PCP. Any second collective
-    is owned by the caller.
+    never branches.
 
     Every gate is evaluated dynamically in _can_fuse, keeping the only
     fused/fallback branch in run(). Facts that cannot change after loading
@@ -49,7 +41,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     format stays on the fallback.
     """
 
-    SUPPORTED_GROUP_SIZES = (2, 4, 8)
+    SUPPORTED_TP_SIZES = (2, 4, 8)
     # GEMM inner-dimension range supported by the fused kernel, same bounds
     # as the Kimi O-projection backend.
     MIN_K = 256
@@ -58,19 +50,18 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     def __init__(
         self,
         layer,
-        attention_layer_name: str | None,
+        attention_layer_name: str,
         *,
         min_tokens: int,
         max_tokens: int,
-        context_parallel_mode: Literal["pcp", "tp_first"] | None = None,
+        allow_prefill_context_parallel: bool = False,
     ):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
         self.min_tokens = min_tokens
         self.max_tokens = max_tokens
-        self._context_parallel_mode = context_parallel_mode
-        self._pcp_group = get_pcp_group() if context_parallel_mode == "pcp" else None
+        self.allow_prefill_context_parallel = allow_prefill_context_parallel
         # A custom op already owning the layer's communication (e.g.
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = getattr(layer, "custom_op", None)
@@ -83,19 +74,14 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
         layer = self.layer
-        if self.attention_layer_name is None:
-            return "no attention layer configured for fusion"
         if self._previous_op is not None:
             return "an existing custom linear op owns the communication"
-        if self._pcp_group is None:
-            if layer.reduce_results or not layer.input_is_parallel or layer.disable_tp:
-                return "requires a TP-partitioned input and an external ReduceScatter"
-        elif not layer.input_is_parallel:
-            return "requires a pre-partitioned PCP projection input"
+        if layer.reduce_results or not layer.input_is_parallel or layer.disable_tp:
+            return "requires a TP-partitioned input and an external ReduceScatter"
         if layer.bias is not None:
             return "only bias-free projections are supported"
-        if self._scatter_size not in self.SUPPORTED_GROUP_SIZES:
-            return "requires a reduce-scatter group of size 2, 4 or 8"
+        if self.tp_size not in self.SUPPORTED_TP_SIZES:
+            return "requires TP size 2, 4 or 8"
         if not callable(getattr(torch_npu, "npu_mm_reduce_scatter_base", None)):
             return "requires the torch_npu fused MM+ReduceScatter interface"
         if not isinstance(layer.quant_method, UnquantizedLinearMethod):
@@ -115,10 +101,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return "a pure decode node never runs a prefill batch"
         if config.lora_config is not None:
             return "LoRA owns the projection weights"
-        # Context-parallel callers must explicitly select a scatter order.
-        if self._context_parallel_mode is None and (
-            config.parallel_config.prefill_context_parallel_size != 1
-            or config.parallel_config.decode_context_parallel_size != 1
+        # Existing callers keep their context-parallel eligibility policy.
+        # Explicit opt-in means the caller has packed rows for standard TP.
+        if config.parallel_config.decode_context_parallel_size != 1 or (
+            config.parallel_config.prefill_context_parallel_size != 1 and not self.allow_prefill_context_parallel
         ):
             return "context parallelism owns the TP group"
         if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_BF16):
@@ -126,16 +112,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         return None
 
     @property
-    def _scatter_size(self) -> int:
-        return self.tp_size if self._pcp_group is None else self._pcp_group.world_size
-
-    @property
     def hcom(self) -> str:
-        """Current HCCL communicator name for the selected token group."""
-        group = self.comm_group if self._pcp_group is None else self._pcp_group
-        rank = self.tp_rank if self._pcp_group is None else self._pcp_group.rank_in_group
-        backend = group.device_group._get_backend(torch.device("npu"))
-        hcom: str = backend.get_hccl_comm_name(rank)
+        """Current HCCL communicator name from the active TP device group."""
+        backend = self.comm_group.device_group._get_backend(torch.device("npu"))
+        hcom: str = backend.get_hccl_comm_name(self.tp_rank)
         return hcom
 
     @property
@@ -160,11 +140,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return self._previous_op.apply_impl(input_)
         return self.run(input_), self.bias if self.skip_bias_add else None
 
-    def apply_into(
-        self,
-        input_: torch.Tensor,
-        output: torch.Tensor,
-    ) -> torch.Tensor:
+    def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         """Write the sharded projection directly into the caller-owned buffer.
 
         Uses the fused MM+ReduceScatter path for eligible pure-prefill batches,
@@ -175,9 +151,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if self._previous_op is not None:
             result, _ = self._previous_op.apply_impl(input_)
             output.copy_(result)
-            return output
-        if self._pcp_group is not None:
-            output.copy_(self.run(input_))
             return output
         if self._can_fuse(input_):
             output.copy_(self._run_fused(input_))
@@ -193,22 +166,21 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         return output
 
     def run(self, input_: torch.Tensor) -> torch.Tensor:
-        """Project and reduce-scatter rows in the order supplied by the caller."""
+        # The only fused/fallback branch; every gate lives in _can_fuse and
+        # is evaluated per forward, before any collective.
         if not self._can_fuse(input_):
             return self._run_fallback(input_)
         return self._run_fused(input_)
-
-    def _get_attention_metadata(self):
-        if self.attention_layer_name is None or not is_forward_context_available():
-            return None
-        metadata = get_forward_context().attn_metadata
-        return metadata.get(self.attention_layer_name) if isinstance(metadata, dict) else metadata
 
     def _can_fuse(self, x: torch.Tensor) -> bool:
         # Unsupported hardware or projection configurations always use the fallback.
         if not self.enabled:
             return False
-        metadata = self._get_attention_metadata()
+        if not is_forward_context_available():
+            return False
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, dict):
+            metadata = metadata.get(self.attention_layer_name)
         # Fusion is restricted to pure prefills with attention metadata.
         # GDN counts speculative decodes separately, so num_decodes can be zero
         # even when prefill and speculative decode share a batch.
@@ -223,12 +195,9 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         if not self.MIN_K <= x.shape[1] < self.MAX_K:
             return False
+        # The model gates the token count to the range where fusion pays
+        # off; TP ranks see the same count after the SP all-gather.
         if not self.min_tokens <= x.shape[0] < self.max_tokens:
-            return False
-        # PCP's rank-major input already includes any required padding.
-        if self._pcp_group is not None and (
-            x.shape[0] % self._scatter_size or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND
-        ):
             return False
         return self._weight_supported(x)
 
@@ -252,12 +221,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
 
     def _run_fallback(self, input_: torch.Tensor) -> torch.Tensor:
         """Plain MM + ReduceScatter fallback returning the SP token shard."""
-        if self._pcp_group is not None:
-            layer = self.layer
-            assert layer.quant_method is not None
-            bias = None if layer.tp_rank > 0 or layer.skip_bias_add else layer.bias
-            output = layer.quant_method.apply(layer, input_, bias)
-            return self._pcp_group.reduce_scatter(output, dim=0)
         assert self.quant_method is not None
         input_parallel = self.get_input_parallel(input_)
         # Only rank 0 adds the bias, so the ReduceScatter does not duplicate it.
@@ -276,7 +239,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         transposed view is created here per call (no copy).
         """
         logger.info_once("Layer MMRS fused path active")
-        padding = (-input_.shape[0]) % self._scatter_size
+        padding = (-input_.shape[0]) % self.tp_size
         if padding:
             input_ = F.pad(input_, (0, 0, 0, padding))
         # comm_mode is left to the device adaptor's per-platform default
@@ -285,6 +248,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             input_.contiguous(),
             self.layer.weight.t(),
             self.hcom,
-            self._scatter_size,
+            self.tp_size,
             reduce_op="sum",
         )
