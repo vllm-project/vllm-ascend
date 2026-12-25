@@ -12,93 +12,32 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""GDN draft-tree verification, as subclasses of the stock GDN backend.
+"""Tree-specific GDN state, convolution and verification.
 
-Relocation of the tree modifications that previously lived inline in
-``vllm_ascend/attention/gdn.py`` and ``vllm_ascend/attention/gdn_attn_builder.py``;
-both parent files stay byte-identical to ``origin/main``.
-
-* ``AscendGdnTreeAttention`` carries the tree verification forward.  It is a
-  code carrier in the patch-graft sense: ``patch_qwen3_5.py`` installs its
-  two methods onto the upstream ``QwenGatedDeltaNetAttention`` class after
-  the stock grafts, the same mechanism the stock NPU implementation uses.
-  Non-tree steps delegate to ``AscendGatedDeltaNetAttention`` via explicit
-  base-class calls (zero-argument ``super()`` binds to the instance MRO,
-  which does not contain this class in the graft context).
-* ``AscendGdnTreeMetadataBuilder`` and ``AscendGdnTreeHostMetadataBuilder``
-  build the tree verification metadata (init-state indices, conv windows,
-  verify plans, RecoverSSM tables) as real subclasses of the stock builders,
-  selected through ``AscendGdnTreeFusedAttentionBackend.get_builder_cls``.
-  The host subclass composes ``AscendGdnTreeMetadataBuilder`` before
-  ``AscendGDNHostMetadataBuilder`` so ``super().build(...)`` from the host
-  build resolves to the tree base build, mirroring the single-class layout
-  the tree code had before the relocation.
-* Tree fields live on ``GdnTreeSpecDecodeMetadata``; stock
-  ``GDNSpecDecodeMetadata`` instances never carry them and the tree forward
-  gate reads them through ``getattr`` defaults, so stock metadata keeps the
-  linear-chain behaviour.
+The common GDN forward owns batch splitting, gating, prefill and output merging.
+Only tree rows receive GdnTreeSpecDecodeMetadata. The tree builders retain
+the per-group graph buffers and refresh them for each new topology.
 """
 
-from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from fla_npu.ops.ascendc import (
-    causal_conv1d_fn,
-    causal_conv1d_update,
-    recurrent_gated_delta_rule,
-)
 from vllm.config import VllmConfig
-from vllm.distributed import get_pcp_group
-from vllm.forward_context import get_forward_context
-from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.l2norm import USE_DEFAULT_FLA_NORM, l2norm_fwd
-from vllm.v1.attention.backend import AttentionBackend, CommonAttentionMetadata
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.attention.gdn import (
-    AscendGatedDeltaNetAttention,
-    _flatten_recurrent_state_indices,
-    _get_fla_gdn_prefill_op,
-    _get_packed_conv_weights,
-    _normalize_causal_cache_indices,
-    _rearrange_decode_qkv,
-    _split_head_first_conv_output,
-    _supports_fused_recurrent_gdn,
-)
 from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNAttentionMetadataBuilder,
     AscendGDNFusedAttentionBackend,
     AscendGDNHostMetadataBuilder,
-    GDNChunkedPrefillMetadata,
-    GDNSpecCausalConv1dMetadata,
     GDNSpecDecodeMetadata,
     _build_actual_seq_lengths,
-    _build_non_spec_chunked_prefill_metadata,
-    _remove_spec_graph_padding_queries,
-    _split_gdn_batch,
-    _stable_argsort_for_npu,
-    _treat_single_token_prefills_with_state_as_decodes,
 )
-from vllm_ascend.attention.utils import (
-    maybe_save_kv_layer_to_connector,
-    wait_for_kv_layer_from_connector,
-)
-from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.ops.gdn_checkpoint import (
-    ensure_gdn_checkpoint_workspace,
-    run_gdn_checkpoint_prefill,
-)
-from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
-from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
-from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
-from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
 from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
     TreeRecoverPool,
     TreeRecoverWorkspace,
@@ -114,11 +53,14 @@ from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
 )
 
 if TYPE_CHECKING:
+    from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
         SharedGDNTreeMetadata,
         TreeVerifyPlan,
         TreeVerifyPlanBuffers,
     )
+
+    _GraphInputLayout = tuple[torch.Tensor, torch.Tensor, torch.Tensor, TreeVerifyPlanBuffers]
 
 
 def _get_shared_spec_setup(
@@ -201,12 +143,7 @@ def _pack_tree_rows_to_tokens(
 
 @dataclass
 class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
-    """Spec-decode metadata carrying the draft-tree layout.
-
-    The stock ``GDNSpecDecodeMetadata`` has no tree fields; the tree builder
-    constructs this subclass, and the tree forward reads the fields through
-    ``getattr`` defaults so stock instances keep chain behaviour.
-    """
+    """Speculative rows whose recurrent states follow tree parents."""
 
     # Draft-tree only: per-token state page the recurrent kernel loads its
     # initial state from, see spec_decode/tree/state_rollback.py. ``None``
@@ -234,6 +171,111 @@ class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
     tree_query_start_loc: torch.Tensor | None = None
     tree_row_mask: torch.Tensor | None = None
     tree_recover_workspace: TreeRecoverWorkspace | None = None
+
+    def convolve(self, layer: "AscendGatedDeltaNetAttention", qkv: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        """Use the ancestor window and committed prefix for each node."""
+        from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
+
+        assert self.conv_window_rows is not None and self.conv_prefix_src is not None
+        conv = self.spec_causal_conv1d
+        return tree_causal_conv1d_triton(
+            qkv,
+            weights.transpose(0, 1),
+            layer.kv_cache[0],
+            conv.cache_indices,
+            conv.query_start_loc,
+            self.conv_window_rows[: qkv.shape[0]],
+            self.conv_prefix_src,
+            layer.conv1d.bias,
+            layer.activation,
+        )
+
+    def verify(
+        self,
+        layer: "AscendGatedDeltaNetAttention",
+        qkv: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        state_indices: torch.Tensor,
+        num_actual_tokens: int,
+    ) -> torch.Tensor:
+        """Prepare tree Q/K once and verify the speculative rows in packed token order."""
+        # The common attention module imports this metadata type for dispatch.
+        from vllm_ascend.attention.gdn import _flatten_recurrent_state_indices, _rearrange_decode_qkv
+
+        state = layer.kv_cache[1]
+        key_dim, value_dim = layer.key_dim // layer.tp_size, layer.value_dim // layer.tp_size
+        normalized = qkv.dtype == torch.bfloat16 and qkv.device.type == "npu" and not USE_DEFAULT_FLA_NORM
+        if normalized:
+            from vllm_ascend.ops.triton.mamba.gdn_tree_qkv import prepare_tree_qkv
+
+            query, key, value = prepare_tree_qkv(
+                qkv, key_dim // layer.head_k_dim, value_dim // layer.head_v_dim, layer.head_k_dim, layer.head_v_dim
+            )
+        else:
+            query, key, value = _rearrange_decode_qkv(
+                qkv, key_dim, value_dim, layer.head_k_dim, layer.head_v_dim, allow_strided=False
+            )
+
+        scale = key.shape[-1] ** -0.5
+        if self.tree_recoverssm:
+            # Recovery records use the original Q/K when normalizing inside the kernel.
+            workspace = self.tree_recover_workspace
+            assert workspace is not None and self.tree_state_pages is not None
+            rows = self.tree_state_pages.shape[0]
+            return tree_recoverssm_verify(
+                g,
+                beta,
+                query.squeeze(0),
+                key.squeeze(0),
+                value.squeeze(0),
+                checkpoint_state=state,
+                replay_cache=workspace.replays[layer.prefix][:rows],
+                query_start_loc=self.tree_query_start_loc,
+                root_state_indices=self.tree_root_state_indices,
+                parent_slots=self.tree_parent_slots,
+                visit_order=self.tree_visit_order,
+                branch_index=self.tree_branch_index,
+                snapshot_state=workspace.snapshots[:rows],
+                chain_scratch=workspace.chain[:rows],
+                scale=scale,
+                use_qk_l2norm_in_kernel=not normalized,
+            )
+        if not normalized:
+            query, key = l2norm_fwd(query), l2norm_fwd(key)
+        if self.verify_plan is not None:
+            return _verify_gdn_tree_indexed(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                state,
+                state_indices,
+                scale=scale,
+                plan=self.verify_plan,
+                num_actual_tokens=num_actual_tokens,
+            )
+
+        from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
+
+        assert self.init_state_indices is not None and self.actual_seq_lengths is not None
+        return npu_recurrent_gated_delta_rule_tree_triton(
+            query=query.squeeze(0),
+            key=key.squeeze(0),
+            value=value.squeeze(0),
+            state=state,
+            g=g.squeeze(0),
+            beta=beta.squeeze(0),
+            scale=scale,
+            actual_seq_lengths=self.actual_seq_lengths,
+            ssm_state_indices=_flatten_recurrent_state_indices(
+                state_indices,
+                query.shape[1],
+                self.spec_causal_conv1d.query_start_loc,
+            ),
+            init_state_indices=self.init_state_indices.reshape(-1),
+        )
 
 
 def _verify_gdn_tree_indexed(
@@ -304,820 +346,13 @@ def _verify_gdn_tree_indexed(
     return verify_out[:tokens]
 
 
-class AscendGdnTreeAttention(AscendGatedDeltaNetAttention):
-    """Tree GDN forward; a code carrier grafted onto the upstream class.
-
-    ``patch_qwen3_5.py`` installs ``get_attn_backend`` and ``_forward_core``
-    onto ``QwenGatedDeltaNetAttention`` after the stock
-    grafts.  Instances are never of this class, hence the explicit
-    base-class calls instead of ``super()``.
-    """
-
-    def get_attn_backend(self) -> type[AttentionBackend]:
-        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
-
-        if get_tree_spec_config(self.vllm_config) is None:
-            # Tree off: stock dispatch (chain RecoverSSM / PCP / fused).
-            return AscendGatedDeltaNetAttention.get_attn_backend(self)
-        return AscendGdnTreeFusedAttentionBackend
-
-    def _forward_core(
-        self,
-        mixed_qkv: torch.Tensor,
-        b: torch.Tensor,
-        a: torch.Tensor,
-        core_attn_out: torch.Tensor,
-        z: torch.Tensor | None = None,
-        norm_scatter_out: torch.Tensor | None = None,
-        norm_scatter_idx: torch.Tensor | None = None,
-        norm_scatter_mask: torch.Tensor | None = None,
-    ):
-        """
-        Core attention computation (called by custom op).
-        """
-        metadata = get_forward_context().attn_metadata
-        attn_metadata = metadata.get(self.prefix) if isinstance(metadata, dict) else None
-        has_spec_decode = attn_metadata is not None and attn_metadata.num_spec_decodes > 0
-        if not has_spec_decode or (
-            getattr(attn_metadata.spec_decode_metadata, "verify_plan", None) is None
-            and getattr(attn_metadata.spec_decode_metadata, "init_state_indices", None) is None
-        ):
-            # Delegate before any side effects. The stock core owns checkpoint
-            # preparation and connector waits for profiling, prefill and chains.
-            return AscendGatedDeltaNetAttention._forward_core(
-                self,
-                mixed_qkv=mixed_qkv,
-                b=b,
-                a=a,
-                core_attn_out=core_attn_out,
-                z=z,
-                norm_scatter_out=norm_scatter_out,
-                norm_scatter_idx=norm_scatter_idx,
-                norm_scatter_mask=norm_scatter_mask,
-            )
-        assert isinstance(attn_metadata, GDNAttentionMetadata)
-        if getattr(self, "_ascend_internal_checkpoint_enabled", False):
-            ensure_gdn_checkpoint_workspace(self, mixed_qkv)
-        head_sharded_pcp = hasattr(getattr(self, "out_proj", None), "pcp_group")
-        # Keep connector synchronization inside the custom op, outside Dynamo tracing.
-        wait_for_kv_layer_from_connector(self.prefix)
-        spec_token_indx = attn_metadata.spec_token_indx
-        non_spec_token_indx = attn_metadata.non_spec_token_indx
-        spec_state_indices_tensor = attn_metadata.spec_state_indices_tensor  # noqa: E501
-        non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
-        self_kv_cache = self.kv_cache
-        ssm_state = self_kv_cache[1]
-        num_actual_tokens = attn_metadata.num_actual_tokens
-
-        mixed_qkv = mixed_qkv[:num_actual_tokens]
-        b = b[:num_actual_tokens]
-        a = a[:num_actual_tokens]
-
-        # Select the recurrent backend before splitting QKV so only the native
-        # fused API receives strided views; fallback inputs remain contiguous.
-        tree_verification = has_spec_decode and (
-            attn_metadata.spec_decode_metadata.verify_plan is not None
-            or attn_metadata.spec_decode_metadata.init_state_indices is not None
-        )
-        use_recoverssm = has_spec_decode and not tree_verification and getattr(self, "use_gdn_recoverssm", False)
-        use_upstream_recurrent = has_spec_decode and attn_metadata.spec_decode_metadata.use_upstream_recurrent
-        recurrent_dt_bias = getattr(self, "_recurrent_dt_bias_fp32", self.dt_bias)
-        fuse_recurrent = (
-            # The upstream fallback consumes preprocessed gate/beta and Q/K.
-            not use_upstream_recurrent
-            and not use_recoverssm
-            and not tree_verification
-            and mixed_qkv.dtype == torch.bfloat16
-            and self.head_k_dim == 128
-            and self.head_v_dim == 128
-            and self.A_log.dtype == torch.float32
-            and recurrent_dt_bias is not None
-            and recurrent_dt_bias.dtype == torch.float32
-            and _supports_fused_recurrent_gdn()
-        )
-
-        # 1. Convolution sequence transformation
-        conv_weights_T = _get_packed_conv_weights(self)
-        if has_spec_decode:
-            if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-                mixed_qkv_spec = mixed_qkv
-                mixed_qkv_non_spec = None
-            else:
-                mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
-                mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
-        else:
-            mixed_qkv_spec = None
-            mixed_qkv_non_spec = mixed_qkv
-
-        checkpoint = attn_metadata.checkpoint
-        raw_prefill_qkv = None
-        if checkpoint is not None:
-            assert mixed_qkv_non_spec is not None
-            # Keep the pre-convolution input alive for export; FLA writes a separate output.
-            raw_prefill_qkv = mixed_qkv_non_spec[attn_metadata.num_decode_tokens :]
-
-        # FLA's head-first convolution requires one common Q/K/V head width.
-        # Other models retain the existing flat-output path.
-        conv_head_num = 0
-        if self.head_k_dim == self.head_v_dim and self.head_k_dim % 16 == 0:
-            conv_head_num = (2 * self.num_k_heads + self.num_v_heads) // self.tp_size
-
-        # 1.1: Process the multi-query part
-        if has_spec_decode:
-            spec_causal_conv1d_meta = attn_metadata.spec_decode_metadata.spec_causal_conv1d
-            spec_query_start_loc_device = spec_causal_conv1d_meta.query_start_loc
-            spec_meta = attn_metadata.spec_decode_metadata
-            if spec_meta.conv_window_rows is not None:
-                # Tree verification needs an independent causal window for every
-                # node; the fused update op assumes a single linear sequence.
-                assert spec_meta.conv_prefix_src is not None
-                from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import tree_causal_conv1d_triton
-
-                mixed_qkv_spec = tree_causal_conv1d_triton(
-                    mixed_qkv_spec,
-                    conv_weights_T.transpose(0, 1),
-                    self_kv_cache[0],
-                    spec_causal_conv1d_meta.cache_indices,
-                    spec_query_start_loc_device,
-                    spec_meta.conv_window_rows[: mixed_qkv_spec.shape[0]],
-                    spec_meta.conv_prefix_src,
-                    self.conv1d.bias,
-                    self.activation,
-                )
-            else:
-                output_spec = torch.empty_like(mixed_qkv_spec)
-                conv_update = (
-                    causal_conv1d_update_varlen
-                    if attn_metadata.spec_decode_metadata.use_upstream_conv
-                    else causal_conv1d_update
-                )
-                output_spec = conv_update(
-                    mixed_qkv_spec,
-                    self_kv_cache[0],
-                    conv_weights_T,
-                    bias=self.conv1d.bias,
-                    activation="silu" if self.activation else None,
-                    conv_state_indices=_normalize_causal_cache_indices(spec_causal_conv1d_meta.cache_indices),
-                    num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
-                    query_start_loc=spec_query_start_loc_device,
-                    max_query_len=self.num_spec + 1,
-                    null_block_id=0,
-                    out=output_spec,
-                )
-                mixed_qkv_spec = output_spec
-
-        # A head-sharded layer already sees every request in causal order.
-        exchange_conv_state = get_pcp_group().world_size > 1 and not head_sharded_pcp
-        split_conv = (
-            not has_spec_decode
-            and attn_metadata.num_prefills > 0
-            and attn_metadata.num_decodes > 0
-            and not exchange_conv_state
-        )
-        decode_conv_qkv = None
-
-        # 1.2: Process the remaining part
-        if attn_metadata.num_prefills > 0:
-            if mixed_qkv_non_spec is not None:
-                non_spec_causal_conv1d_meta = attn_metadata.non_spec_prefill_metadata.causal_conv1d
-                query_start_loc_opt = non_spec_causal_conv1d_meta.query_start_loc
-                cache_indices_opt = non_spec_causal_conv1d_meta.cache_indices
-                initial_state_mode_opt = non_spec_causal_conv1d_meta.initial_state_mode
-                if exchange_conv_state:
-                    non_spec_query_start_loc = attn_metadata.non_spec_query_start_loc
-                    assert non_spec_query_start_loc is not None
-                    non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor
-                    width = self.conv_kernel_size
-                    state_len = width - 1
-                    num_seqs = non_spec_query_start_loc.shape[0] - 1
-                    prefill_seq_offset = max(0, num_seqs - attn_metadata.num_prefills)
-                    prefill_cache_indices = non_spec_state_indices_tensor[prefill_seq_offset:]
-                    mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
-                    last_width_prefill_x = extract_last_width(
-                        mixed_qkv_non_spec_T, non_spec_query_start_loc[prefill_seq_offset:], state_len
-                    )
-                    pcp_rank = get_pcp_group().rank_in_group
-                    all_last_width_prefill_x = get_pcp_group().all_gather(
-                        last_width_prefill_x.unsqueeze(0).contiguous(), 0
-                    )
-                    if pcp_rank > 0 and prefill_cache_indices.shape[0] > 0:
-                        self_kv_cache[0][prefill_cache_indices, :state_len, :] = all_last_width_prefill_x[
-                            pcp_rank - 1, ...
-                        ].transpose(-1, -2)
-                    mixed_qkv_non_spec_output = causal_conv1d_fn(
-                        mixed_qkv_non_spec,
-                        conv_weights_T,
-                        self.conv1d.bias,
-                        conv_states=self_kv_cache[0],
-                        query_start_loc=query_start_loc_opt,
-                        cache_indices=_normalize_causal_cache_indices(cache_indices_opt),
-                        has_initial_state=initial_state_mode_opt,
-                        activation="silu" if self.activation else None,
-                        pad_slot_id=PAD_SLOT_ID,
-                        null_block_id=0,
-                        head_num=conv_head_num,
-                    )
-                    mixed_qkv_non_spec = mixed_qkv_non_spec_output
-                    if prefill_cache_indices.shape[0] > 0:
-                        self_kv_cache[0][prefill_cache_indices, :state_len, :] = all_last_width_prefill_x[
-                            -1, ...
-                        ].transpose(-1, -2)
-                else:
-                    if split_conv:
-                        num_decodes = attn_metadata.num_decodes
-                        num_decode_tokens = attn_metadata.num_decode_tokens
-                        decode_meta = attn_metadata.non_spec_decode_metadata.causal_conv1d
-                        decode_input = mixed_qkv_non_spec[:num_decode_tokens]
-                        decode_output = causal_conv1d_update(
-                            decode_input,
-                            self_kv_cache[0],
-                            conv_weights_T,
-                            bias=self.conv1d.bias,
-                            activation="silu" if self.activation else None,
-                            conv_state_indices=_normalize_causal_cache_indices(decode_meta.cache_indices[:num_decodes]),
-                            query_start_loc=decode_meta.query_start_loc[: num_decodes + 1],
-                            max_query_len=1,
-                            null_block_id=0,
-                            out=torch.empty_like(decode_input),
-                        )
-                        decode_conv_qkv = _rearrange_decode_qkv(
-                            decode_output,
-                            self.key_dim // self.tp_size,
-                            self.value_dim // self.tp_size,
-                            self.head_k_dim,
-                            self.head_v_dim,
-                            allow_strided=fuse_recurrent,
-                        )
-                        mixed_qkv_non_spec = mixed_qkv_non_spec[num_decode_tokens:]
-                        prefill_starts = attn_metadata.prefill_query_start_loc
-                        if prefill_starts.numel() != query_start_loc_opt.numel() - num_decodes:
-                            # Convolution retains rows omitted by the recurrence.
-                            query_start_loc_opt = query_start_loc_opt[num_decodes:] - num_decode_tokens
-                        else:
-                            query_start_loc_opt = prefill_starts
-                        cache_indices_opt = cache_indices_opt[num_decodes:]
-                        if initial_state_mode_opt is not None:
-                            initial_state_mode_opt = initial_state_mode_opt[num_decodes:]
-                    mixed_qkv_non_spec_output = causal_conv1d_fn(
-                        mixed_qkv_non_spec,
-                        conv_weights_T,
-                        self.conv1d.bias,
-                        conv_states=self_kv_cache[0],
-                        query_start_loc=query_start_loc_opt,
-                        cache_indices=_normalize_causal_cache_indices(cache_indices_opt),
-                        has_initial_state=initial_state_mode_opt,
-                        activation="silu" if self.activation else None,
-                        pad_slot_id=PAD_SLOT_ID,
-                        null_block_id=0,
-                        head_num=conv_head_num,
-                    )
-                    mixed_qkv_non_spec = mixed_qkv_non_spec_output
-        elif attn_metadata.num_decodes > 0:
-            non_spec_causal_conv1d_meta = attn_metadata.non_spec_decode_metadata.causal_conv1d
-            non_spec_query_start_loc_device = non_spec_causal_conv1d_meta.query_start_loc
-            output_non_spec = torch.empty_like(mixed_qkv_non_spec)
-            output_non_spec = causal_conv1d_update(
-                mixed_qkv_non_spec,
-                self_kv_cache[0],
-                conv_weights_T,
-                bias=self.conv1d.bias,
-                activation="silu" if self.activation else None,
-                conv_state_indices=_normalize_causal_cache_indices(non_spec_causal_conv1d_meta.cache_indices),
-                query_start_loc=non_spec_query_start_loc_device,
-                max_query_len=1,
-                null_block_id=0,
-                out=output_non_spec,
-            )
-            mixed_qkv_non_spec = output_non_spec
-        else:
-            mixed_qkv_non_spec = None
-
-        tree_qkv_prepared = False
-        if mixed_qkv_spec is not None:
-            tree_qkv_prepared = (
-                attn_metadata.spec_decode_metadata.init_state_indices is not None
-                and mixed_qkv_spec.dtype == torch.bfloat16
-                and mixed_qkv_spec.device.type == "npu"
-                and not USE_DEFAULT_FLA_NORM
-            )
-            if tree_qkv_prepared:
-                from vllm_ascend.ops.triton.mamba.gdn_tree_qkv import prepare_tree_qkv
-
-                query_spec, key_spec, value_spec = prepare_tree_qkv(
-                    mixed_qkv_spec,
-                    self.key_dim // self.tp_size // self.head_k_dim,
-                    self.value_dim // self.tp_size // self.head_v_dim,
-                    self.head_k_dim,
-                    self.head_v_dim,
-                )
-            else:
-                query_spec, key_spec, value_spec = _rearrange_decode_qkv(
-                    mixed_qkv_spec,
-                    self.key_dim // self.tp_size,
-                    self.value_dim // self.tp_size,
-                    self.head_k_dim,
-                    self.head_v_dim,
-                    allow_strided=fuse_recurrent,
-                )
-        else:
-            query_spec, key_spec, value_spec = None, None, None
-        if attn_metadata.num_prefills > 0 and mixed_qkv_non_spec is not None and conv_head_num:
-            query_non_spec, key_non_spec, value_non_spec = _split_head_first_conv_output(
-                mixed_qkv_non_spec,
-                self.num_k_heads // self.tp_size,
-                self.num_v_heads // self.tp_size,
-            )
-        elif attn_metadata.num_prefills == 0 and mixed_qkv_non_spec is not None:
-            query_non_spec, key_non_spec, value_non_spec = _rearrange_decode_qkv(
-                mixed_qkv_non_spec,
-                self.key_dim // self.tp_size,
-                self.value_dim // self.tp_size,
-                self.head_k_dim,
-                self.head_v_dim,
-                allow_strided=fuse_recurrent,
-            )
-        else:
-            query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
-
-        # 2. Recurrent attention. RecoverSSM keeps its own preprocessing;
-        # native recurrent fusion consumes raw projections for decode.
-        recurrent_fusion_kwargs = {}
-        if fuse_recurrent:
-            recurrent_fusion_kwargs = {
-                "use_qk_l2norm_in_kernel": True,
-                "use_gate_in_kernel": True,
-                "use_beta_sigmoid_in_kernel": True,
-                "A_log": self.A_log,
-                "dt_bias": recurrent_dt_bias,
-            }
-        has_non_spec_tokens = attn_metadata.num_prefills > 0 or attn_metadata.num_decodes > 0
-        is_mixed_batch = has_spec_decode and has_non_spec_tokens
-
-        if has_spec_decode:
-            if is_mixed_batch:
-                a_non_spec = a.index_select(0, non_spec_token_indx)
-                b_non_spec = b.index_select(0, non_spec_token_indx)
-            else:
-                a_non_spec = b_non_spec = None
-        else:
-            a_non_spec, b_non_spec = a, b
-
-        a_spec = b_spec = None
-        g_spec = beta_spec = None
-        g_non_spec = beta_non_spec = None
-
-        if use_recoverssm:
-            # Verify computes its own gates from the raw projections.
-            a_spec, b_spec = a, b
-            if is_mixed_batch:
-                a_spec = a.index_select(0, spec_token_indx)
-                b_spec = b.index_select(0, spec_token_indx)
-                g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
-                    self.A_log,
-                    a.index_select(0, non_spec_token_indx),
-                    b.index_select(0, non_spec_token_indx),
-                    self.dt_bias,
-                )
-        elif has_spec_decode or attn_metadata.num_decodes > 0:
-            if fuse_recurrent:
-                g, beta = a.unsqueeze(0), b.unsqueeze(0)
-            else:
-                g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
-            if is_mixed_batch:
-                g_spec = g.index_select(1, spec_token_indx)
-                beta_spec = beta.index_select(1, spec_token_indx)
-                g_non_spec = g.index_select(1, non_spec_token_indx)
-                beta_non_spec = beta.index_select(1, non_spec_token_indx)
-            elif has_spec_decode:
-                g_spec, beta_spec = g, beta
-            else:
-                g_non_spec, beta_non_spec = g, beta
-
-        split_non_spec = not has_spec_decode and attn_metadata.num_prefills > 0 and attn_metadata.num_decodes > 0
-        num_decode_tokens = attn_metadata.num_decode_tokens
-
-        # 2.1: Process the multi-query part
-        if tree_verification:
-            assert g_spec is not None and beta_spec is not None
-            tree_recover_enabled = bool(getattr(attn_metadata.spec_decode_metadata, "tree_recoverssm", False))
-            if tree_recover_enabled:
-                # RecoverSSM consumes the fused gating outputs verbatim; the
-                # kernel applies l2norm itself when the fused tree QKV prep
-                # has not produced normalized Q/K (same FLA rounding).
-                recover_query_spec = query_spec
-                recover_key_spec = key_spec
-                recover_qk_norm_in_kernel = not tree_qkv_prepared
-            if not tree_qkv_prepared:
-                query_spec = l2norm_fwd(query_spec)
-                key_spec = l2norm_fwd(key_spec)
-            actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
-            init_state_indices = attn_metadata.spec_decode_metadata.init_state_indices
-            verify_plan = attn_metadata.spec_decode_metadata.verify_plan
-            if tree_recover_enabled:
-                # Opt-in tree RecoverSSM: verify writes one compact record per
-                # node (checkpoint pages stay read-only); commit composes the
-                # accepted root-to-leaf path.
-                meta = attn_metadata.spec_decode_metadata
-                state_pages = meta.tree_state_pages
-                parent_slots = meta.tree_parent_slots
-                root_pages = meta.tree_root_state_indices
-                query_start_loc = meta.tree_query_start_loc
-                rows = state_pages.shape[0]
-                workspace = meta.tree_recover_workspace
-                assert workspace is not None
-                replay = workspace.replays[self.prefix][:rows]
-                # Consume the host-side fused gating exactly like the baseline
-                # recurrent paths: FP32 log-decay g and fused sigmoid beta, so
-                # the record kernel performs no softplus/sigmoid of its own.
-                if g_spec is not None:
-                    g_in, beta_in = g_spec, beta_spec
-                elif attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-                    g_in, beta_in = g, beta
-                else:
-                    g_in = g.index_select(1, spec_token_indx)
-                    beta_in = beta.index_select(1, spec_token_indx)
-                core_attn_out_spec = tree_recoverssm_verify(
-                    g_in,
-                    beta_in,
-                    recover_query_spec.squeeze(0),
-                    recover_key_spec.squeeze(0),
-                    value_spec.squeeze(0),
-                    checkpoint_state=ssm_state,
-                    replay_cache=replay,
-                    query_start_loc=query_start_loc,
-                    root_state_indices=root_pages,
-                    parent_slots=parent_slots,
-                    visit_order=meta.tree_visit_order,
-                    branch_index=meta.tree_branch_index,
-                    snapshot_state=workspace.snapshots[:rows],
-                    chain_scratch=workspace.chain[:rows],
-                    scale=key_spec.shape[-1] ** -0.5,
-                    use_qk_l2norm_in_kernel=recover_qk_norm_in_kernel,
-                ).unsqueeze(0)
-            elif verify_plan is not None:
-                core_attn_out_spec = _verify_gdn_tree_indexed(
-                    query_spec,
-                    key_spec,
-                    value_spec,
-                    g_spec,
-                    beta_spec,
-                    ssm_state,
-                    spec_state_indices_tensor,
-                    scale=key_spec.shape[-1] ** -0.5,
-                    plan=verify_plan,
-                    num_actual_tokens=num_actual_tokens,
-                ).unsqueeze(0)
-            elif init_state_indices is not None:
-                from vllm_ascend.ops.gdn_tree_triton import npu_recurrent_gated_delta_rule_tree_triton
-
-                core_attn_out_spec = npu_recurrent_gated_delta_rule_tree_triton(
-                    query=query_spec.squeeze(0),
-                    key=key_spec.squeeze(0),
-                    value=value_spec.squeeze(0),
-                    state=ssm_state,
-                    g=g_spec.squeeze(0),
-                    beta=beta_spec.squeeze(0),
-                    scale=key_spec.shape[-1] ** -0.5,
-                    actual_seq_lengths=actual_seq_lengths,
-                    ssm_state_indices=_flatten_recurrent_state_indices(
-                        spec_state_indices_tensor,
-                        query_spec.shape[1],
-                        spec_causal_conv1d_meta.query_start_loc,
-                    ),
-                    init_state_indices=init_state_indices.reshape(-1),
-                ).unsqueeze(0)
-        elif has_spec_decode:
-            if use_recoverssm:
-                assert a_spec is not None
-                assert b_spec is not None
-                core_attn_out_spec = gdn_recoverssm_verify(
-                    self.A_log,
-                    a_spec,
-                    b_spec,
-                    self.dt_bias,
-                    query_spec,
-                    key_spec,
-                    value_spec,
-                    checkpoint_state=ssm_state,
-                    replay_cache=self_kv_cache[2],
-                    query_start_loc=spec_causal_conv1d_meta.query_start_loc,
-                    state_indices=spec_state_indices_tensor[:, 0],
-                    spec_query_len=self.num_spec + 1,
-                )
-            else:
-                assert g_spec is not None
-                assert beta_spec is not None
-                if not fuse_recurrent:
-                    query_spec = l2norm_fwd(query_spec)
-                    key_spec = l2norm_fwd(key_spec)
-                if use_upstream_recurrent:
-                    # The native packed-index API bounds accepted_prev by the
-                    # current query length. Reuse vLLM's strided state-table API
-                    # for adaptive graphs, whose next query may be only one token.
-                    core_attn_out_spec, _ = fused_recurrent_gated_delta_rule(
-                        q=query_spec,
-                        k=key_spec,
-                        v=value_spec,
-                        g=g_spec,
-                        beta=beta_spec,
-                        scale=key_spec.shape[-1] ** -0.5,
-                        initial_state=ssm_state,
-                        inplace_final_state=True,
-                        cu_seqlens=spec_causal_conv1d_meta.query_start_loc,
-                        ssm_state_indices=spec_state_indices_tensor,
-                        num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens,
-                    )
-                else:
-                    actual_seq_lengths = attn_metadata.spec_decode_metadata.actual_seq_lengths
-                    core_attn_out_spec = recurrent_gated_delta_rule(
-                        query_spec.squeeze(0),
-                        key_spec.squeeze(0),
-                        value_spec.squeeze(0),
-                        ssm_state,
-                        g=g_spec.squeeze(0),
-                        beta=beta_spec.squeeze(0),
-                        scale=key_spec.shape[-1] ** -0.5,
-                        actual_seq_lengths=actual_seq_lengths,
-                        ssm_state_indices=(
-                            spec_state_indices_tensor
-                            if attn_metadata.spec_decode_metadata.use_native_2d_state_indices
-                            else _flatten_recurrent_state_indices(
-                                spec_state_indices_tensor,
-                                query_spec.shape[1],
-                                spec_causal_conv1d_meta.query_start_loc,
-                            )
-                        ),
-                        num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens.to(torch.int32),
-                        **recurrent_fusion_kwargs,
-                    ).unsqueeze(0)
-        else:
-            core_attn_out_spec, last_recurrent_state = None, None
-
-        # 2.2: Process non-spec-decode part in mixed non-spec batches
-        if split_non_spec:
-            assert g_non_spec is not None
-            assert beta_non_spec is not None
-            if split_conv:
-                assert decode_conv_qkv is not None
-                query_decode, key_decode, value_decode = decode_conv_qkv
-            else:
-                query_decode = query_non_spec[:, :num_decode_tokens]
-                key_decode = key_non_spec[:, :num_decode_tokens]
-                value_decode = value_non_spec[:, :num_decode_tokens]
-            actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            if not fuse_recurrent:
-                query_decode = l2norm_fwd(query_decode.contiguous())
-                key_decode = l2norm_fwd(key_decode.contiguous())
-            core_attn_out_decode = recurrent_gated_delta_rule(
-                query_decode.squeeze(0),
-                key_decode.squeeze(0),
-                value_decode.squeeze(0),
-                ssm_state,
-                g=g_non_spec[:, :num_decode_tokens].squeeze(0),
-                beta=beta_non_spec[:, :num_decode_tokens].squeeze(0),
-                scale=key_decode.shape[-1] ** -0.5,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
-                **recurrent_fusion_kwargs,
-            ).unsqueeze(0)
-        else:
-            core_attn_out_decode = None
-
-        # 2.3: Process the remaining part
-        if attn_metadata.num_prefills > 0:
-            prefill_query_start_loc = attn_metadata.prefill_query_start_loc
-            prefill_state_indices = attn_metadata.prefill_state_indices
-            prefill_has_initial_state = attn_metadata.prefill_has_initial_state
-            assert prefill_query_start_loc is not None
-            assert prefill_state_indices is not None
-            assert prefill_has_initial_state is not None
-            assert a_non_spec is not None
-            assert b_non_spec is not None
-            if split_non_spec:
-                if not split_conv:
-                    query_non_spec = query_non_spec[:, num_decode_tokens:]
-                    key_non_spec = key_non_spec[:, num_decode_tokens:]
-                    value_non_spec = value_non_spec[:, num_decode_tokens:]
-                a_non_spec = a_non_spec[num_decode_tokens:]
-                b_non_spec = b_non_spec[num_decode_tokens:]
-
-            # Both fused prefill kernels (torch_npu.npu_chunk_gated_delta_rule and
-            # fla_npu's chunk_gated_delta_rule_fwd) only support bfloat16 inputs.
-            # Gate on the model dtype so fp16 models (e.g. ColQwen3.5) fall back
-            # to the Triton pipeline instead of hitting an aclnn dtype error.
-            use_checkpoint_prefill = (
-                getattr(self, "_ascend_internal_checkpoint_enabled", False) and self._exports_checkpoints
-            )
-            supports_fused_prefill = (
-                query_non_spec.dtype == torch.bfloat16
-                and not use_checkpoint_prefill
-                and (head_sharded_pcp or get_pcp_group().world_size == 1)
-            )
-            use_fla_gdn_prefill = supports_fused_prefill and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL
-            )
-            fla_gdn_prefill_op = _get_fla_gdn_prefill_op() if use_fla_gdn_prefill else None
-            use_chunk32 = fla_gdn_prefill_op is not None and get_current_hardware_profile().supports(
-                HardwareCapability.FLA_GDN_PREFILL_CHUNK32
-            )
-            if not use_chunk32 and (use_recoverssm or (split_non_spec and not fuse_recurrent)):
-                # RecoverSSM already prepared the non-spec gates. Without spec
-                # decode, prefill reuses the suffix of the ordinary gates.
-                assert g_non_spec is not None and beta_non_spec is not None
-                if split_non_spec:
-                    g_non_spec = g_non_spec[:, num_decode_tokens:]
-                    beta_non_spec = beta_non_spec[:, num_decode_tokens:]
-            else:
-                g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
-                    self.A_log,
-                    a_non_spec.contiguous(),
-                    b_non_spec.contiguous(),
-                    self.dt_bias,
-                    # Chunk32 applies sigmoid internally.
-                    output_raw_beta=use_chunk32,
-                )
-            # The built-in fused operator is NPU-only. Keep CPU/unit-test
-            # dispatch on the Triton-compatible path even when its availability
-            # probe was cached globally.
-            use_fused_chunk = (
-                fla_gdn_prefill_op is None
-                and supports_fused_prefill
-                and query_non_spec.device.type != "cpu"
-                and AscendGatedDeltaNetAttention._probe_fused_chunk()
-            )
-            # Keep the same numerical recurrence on cold requests and
-            # cache-hit tails, even when the tail creates no new checkpoint.
-            if use_checkpoint_prefill:
-                initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
-                core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
-                    self,
-                    attn_metadata,
-                    raw_prefill_qkv,
-                    query_non_spec,
-                    key_non_spec,
-                    value_non_spec,
-                    g_non_spec,
-                    beta_non_spec,
-                    initial_state,
-                )
-                scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
-            elif fla_gdn_prefill_op is not None:
-                initial_state = gather_ssm_states(
-                    ssm_state,
-                    prefill_state_indices,
-                    prefill_has_initial_state,
-                )
-                (core_attn_out_non_spec, last_recurrent_state) = DeviceOperator.fla_gdn_prefill(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
-                    initial_state=initial_state,
-                    scale=key_non_spec.shape[-1] ** -0.5,
-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
-                    fused_fwd=fla_gdn_prefill_op,
-                )
-                scatter_ssm_states_(
-                    ssm_state,
-                    prefill_state_indices,
-                    last_recurrent_state.to(ssm_state.dtype).contiguous(),
-                )
-            elif use_fused_chunk:
-                # Gather only the selected rows. Generic advanced indexing first
-                # materializes the complete cache when ssm_state has a padded
-                # batch stride under the hybrid KV-cache manager.
-                initial_state = gather_ssm_states(
-                    ssm_state,
-                    prefill_state_indices,
-                    prefill_has_initial_state,
-                    output_dtype=torch.bfloat16,
-                )
-                core_attn_out_non_spec, last_recurrent_state = (
-                    AscendGatedDeltaNetAttention._chunk_gated_delta_rule_fused(
-                        q=query_non_spec,
-                        k=key_non_spec,
-                        v=value_non_spec,
-                        g=g_non_spec,
-                        beta=beta_non_spec,
-                        initial_state=initial_state,
-                        cu_seqlens=prefill_query_start_loc,
-                        scale=key_non_spec.shape[-1] ** -0.5,
-                    )
-                )
-                scatter_ssm_states_(
-                    ssm_state,
-                    prefill_state_indices,
-                    last_recurrent_state,
-                )
-            else:
-                # Under the hybrid KV-cache manager the state cache is a full
-                # page-table view, so index by page rather than by request.
-
-                padded_state = ssm_state.stride(0) != ssm_state[0].numel()
-                if padded_state:
-                    initial_state = gather_ssm_states(
-                        ssm_state,
-                        prefill_state_indices,
-                        prefill_has_initial_state,
-                    )
-                else:
-                    initial_state = ssm_state[prefill_state_indices]
-                    clear_ssm_states(initial_state, prefill_has_initial_state)
-                (core_attn_out_non_spec, last_recurrent_state) = chunk_gated_delta_rule(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
-                    initial_state=initial_state.transpose(-1, -2).contiguous(),
-                    output_final_state=True,
-                    cu_seqlens=prefill_query_start_loc,
-                    prebuilt_meta=attn_metadata.non_spec_prefill_metadata.chunk,
-                    head_first=False,
-                    use_qk_l2norm_in_kernel=True,
-                )
-                final_state = last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
-                if padded_state:
-                    scatter_ssm_states_(ssm_state, prefill_state_indices, final_state)
-                else:
-                    ssm_state[prefill_state_indices] = final_state
-            if split_non_spec:
-                core_attn_out_non_spec = torch.cat(
-                    [core_attn_out_decode, core_attn_out_non_spec],
-                    dim=1,
-                )
-        elif attn_metadata.num_decodes > 0:
-            actual_seq_lengths = attn_metadata.non_spec_decode_metadata.actual_seq_lengths
-            if not fuse_recurrent:
-                query_non_spec = l2norm_fwd(query_non_spec)
-                key_non_spec = l2norm_fwd(key_non_spec)
-            core_attn_out_non_spec = recurrent_gated_delta_rule(
-                query_non_spec.squeeze(0),
-                key_non_spec.squeeze(0),
-                value_non_spec.squeeze(0),
-                ssm_state,
-                g=g_non_spec.squeeze(0) if g_non_spec is not None else g_non_spec,
-                beta=beta_non_spec.squeeze(0) if beta_non_spec is not None else beta_non_spec,
-                scale=key_non_spec.shape[-1] ** -0.5,
-                actual_seq_lengths=actual_seq_lengths,
-                ssm_state_indices=_flatten_recurrent_state_indices(
-                    non_spec_state_indices_tensor,
-                    num_decode_tokens,
-                ),
-                **recurrent_fusion_kwargs,
-            ).unsqueeze(0)
-        else:
-            core_attn_out_non_spec, last_recurrent_state = None, None
-
-        # 3. Merge core attention output
-        if has_spec_decode and core_attn_out_non_spec is not None:
-            merged_out = torch.empty(
-                (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
-                dtype=core_attn_out_non_spec.dtype,
-                device=core_attn_out_non_spec.device,
-            )
-            merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
-            merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
-            recurrent_out = merged_out.squeeze(0)
-        elif has_spec_decode:
-            recurrent_out = core_attn_out_spec.squeeze(0)
-        else:
-            recurrent_out = core_attn_out_non_spec.squeeze(0)
-        if z is None:
-            core_attn_out[:num_actual_tokens] = recurrent_out
-        elif norm_scatter_out is not None:
-            if norm_scatter_idx is None or norm_scatter_mask is None:
-                raise ValueError("GDN norm-scatter output requires scatter indices and validity")
-            from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
-
-            gdn_layer_norm_scatter_npu(
-                recurrent_out,
-                z[:num_actual_tokens],
-                self.norm.weight.contiguous(),
-                self.norm.eps,
-                norm_scatter_idx,
-                norm_scatter_mask,
-                activation=self.norm.activation,
-                out=norm_scatter_out,
-            )
-        else:
-            # Write the final gated RMSNorm result directly into the stable
-            # graph output. This removes the recurrent-output materialization
-            # while retaining the zero-filled padded tail.
-            self.norm.forward_oot(
-                recurrent_out,
-                z[:num_actual_tokens],
-                out=core_attn_out[:num_actual_tokens],
-            )
-        maybe_save_kv_layer_to_connector(self.prefix, [])
-
-
 class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
-    """Stock GDN metadata builder plus the draft-tree machinery."""
+    """Add tree verification inputs and persistent graph buffers to the common builder."""
+
+    # The upstream builder initializes both before the tree buffers are resized.
+    if TYPE_CHECKING:
+        num_spec: int
+        decode_cudagraph_max_bs: int
 
     def __init__(
         self,
@@ -1127,21 +362,6 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # The stock __init__ whitelists block-table updates for the two stock
-        # builder classes with an exact-type tuple; the tree code used to live
-        # inside those classes, so the capability was on for them.  The tree
-        # subclasses fail that whitelist, so the stock init skipped both the
-        # capability and the state behind it -- recompute it here to restore
-        # the old behaviour (checkpoint / PCP conditions unchanged).
-        self.supports_update_block_table = (
-            not self._ascend_gdn_checkpoints and vllm_config.parallel_config.prefill_context_parallel_size == 1
-        )
-        if self.supports_update_block_table:
-            self.mamba_aligned_state_indices: torch.Tensor | None = None
-            # Lazy load for MRV2 graph-state updates.
-            from vllm_ascend.ops.triton.mamba.graph_state import GDNGraphStateUpdater
-
-            self.graph_state_updater = GDNGraphStateUpdater()
         # Draft-tree state layout, filled in by _resize_spec_buffers_for_tree;
         # ``None`` means the linear MTP chain (default).
         self.spec_tree_slots: int | None = None
@@ -1164,46 +384,12 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         self._tree_row_mask_true_extent = 0
         self._resize_spec_buffers_for_tree(device)
 
-    def _copy_sequence_indices_to_device(
-        self,
-        spec_sequence_masks_cpu: torch.Tensor,
-        num_spec_decodes: int,
-        spec_indices_np: np.ndarray | None = None,
-        non_spec_indices_np: np.ndarray | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        num_reqs = spec_sequence_masks_cpu.numel()
-        num_non_spec_decodes = num_reqs - num_spec_decodes
-
-        spec_indices_cpu = self.spec_sequence_indices_cpu[:num_spec_decodes]
-        if spec_indices_np is not None:
-            # Shared per-step numpy result (see _get_shared_spec_setup).
-            spec_indices_cpu.numpy()[:] = spec_indices_np
-        else:
-            spec_indices_cpu.copy_(
-                torch.nonzero(spec_sequence_masks_cpu, as_tuple=True)[0],
-            )
-        spec_indices = self.spec_sequence_indices[:num_spec_decodes]
-        spec_indices.copy_(spec_indices_cpu, non_blocking=True)
-
-        non_spec_indices_cpu = self.non_spec_sequence_indices_cpu[:num_non_spec_decodes]
-        if non_spec_indices_np is not None:
-            non_spec_indices_cpu.numpy()[:] = non_spec_indices_np
-        else:
-            non_spec_indices_cpu.copy_(
-                torch.nonzero(~spec_sequence_masks_cpu, as_tuple=True)[0],
-            )
-        non_spec_indices = self.non_spec_sequence_indices[:num_non_spec_decodes]
-        non_spec_indices.copy_(non_spec_indices_cpu, non_blocking=True)
-
-        return spec_indices, non_spec_indices
+    @classmethod
+    def _supports_block_table_update(cls) -> bool:
+        return True
 
     def _reset_spec_decode_graph_inputs(self, graph_batch_size: int) -> None:
-        """Make a captured speculative branch a no-op for this replay."""
-        self.spec_state_indices_tensor[:graph_batch_size].fill_(PAD_SLOT_ID)
-        self.spec_query_start_loc[: graph_batch_size + 1].zero_()
-        self.num_accepted_tokens[:graph_batch_size].zero_()
-        if self.spec_actual_seq_lengths is not None:
-            self.spec_actual_seq_lengths[: graph_batch_size + 1].zero_()
+        super()._reset_spec_decode_graph_inputs(graph_batch_size)
         if self.spec_init_state_indices is not None:
             self.spec_init_state_indices[:graph_batch_size].fill_(NULL_BLOCK_ID)
         if self.tree_recover_buffers is not None:
@@ -1448,35 +634,6 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         )
         return _pack_tree_rows_to_tokens(init_state_indices, spec_query_lens_cpu, slots)
 
-    def _select_spec_state_indices(
-        self,
-        block_table_tensor: torch.Tensor,
-        spec_sequence_indices: torch.Tensor,
-    ) -> torch.Tensor:
-        """Select the per-request GDN state pages for speculative rows.
-
-        The chain path keeps its original ``num_spec + 1`` pages.  A tree
-        verify owns one page per verified node, so its table must use the
-        widened ``1 + budget`` capacity allocated by ``attn_utils``.  Using
-        the chain width here silently aliases tree nodes and corrupts the
-        recurrent state after the first branch.
-
-        The RecoverSSM record path allocates a small state-block ring instead
-        of one block per tree node; see ``_map_state_page_columns``.
-        """
-        if self.spec_tree_slots is None:
-            return torch.index_select(
-                block_table_tensor[:, : self.num_spec + 1],
-                0,
-                spec_sequence_indices,
-            )
-        selected = torch.index_select(
-            block_table_tensor[:, : self.spec_tree_slots],
-            0,
-            spec_sequence_indices,
-        )
-        return self._map_state_page_columns(selected)
-
     def _map_state_page_columns(self, table: torch.Tensor) -> torch.Tensor:
         """Map mamba block-table columns onto the RecoverSSM state ring.
 
@@ -1664,215 +821,33 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             step.visit_orders[key] = (order, branches)
         return order
 
-    def _attach_spec_decode_metadata(
+    def _build_tree_recovery(
         self,
-        attn_metadata: GDNAttentionMetadata,
-        actual_seq_lengths: torch.Tensor | None = None,
-        cache_indices: torch.Tensor | None = None,
-        init_state_indices: torch.Tensor | None = None,
-        conv_window_rows: torch.Tensor | None = None,
-        conv_prefix_src: torch.Tensor | None = None,
-        shared_gdn_tree: "SharedGDNTreeMetadata | None" = None,
-        tree_state_pages: torch.Tensor | None = None,
-        tree_parent_slots: torch.Tensor | None = None,
-        tree_visit_order: torch.Tensor | None = None,
-        tree_branch_index: torch.Tensor | None = None,
-        tree_root_state_indices: torch.Tensor | None = None,
-        tree_row_mask: torch.Tensor | None = None,
-    ) -> GDNAttentionMetadata:
-        attn_metadata.spec_decode_metadata = None
-        if attn_metadata.spec_sequence_masks is None:
-            return attn_metadata
-
-        if attn_metadata.spec_query_start_loc is None:
-            raise RuntimeError("Expected attn_metadata.spec_query_start_loc for Ascend GDN speculative path.")
-        if attn_metadata.spec_state_indices_tensor is None:
-            raise RuntimeError("Expected spec_state_indices_tensor for Ascend GDN speculative conv1d path.")
-        if attn_metadata.num_accepted_tokens is None:
-            raise RuntimeError("Expected num_accepted_tokens for Ascend GDN speculative conv1d path.")
-
-        num_sequences = attn_metadata.num_spec_decodes
-        actual_seq_lengths_buffer = None
-        if self.use_full_cuda_graph and attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-            num_sequences = attn_metadata.spec_query_start_loc.size(0) - 1
-            actual_seq_lengths_buffer = self.spec_actual_seq_lengths
-        spec_num_rows = attn_metadata.spec_query_start_loc.size(0) - 1
-        if self.tree_recoverssm and num_sequences == 1:
-            # BS1 tree replay already has the exact [base, length] shape the
-            # recurrent metadata expects. Reuse its graph-stable view instead
-            # of issuing one device copy per GDN layer.
-            actual_seq_lengths = attn_metadata.spec_query_start_loc[:2]
-        elif conv_window_rows is not None and actual_seq_lengths is None:
-            actual_seq_lengths = _build_actual_seq_lengths(
-                attn_metadata.spec_query_start_loc,
-                num_sequences,
-                actual_seq_lengths_buffer,
-            )
-        # The indexed plan reads packed state tables. Tree packing runs when
-        # the convolution has tree rows. Padding has query length zero.
-        verify_plan = None
-        if conv_window_rows is not None:
-            verify_plan = self._build_tree_verify_plan(
-                actual_seq_lengths[1:],
-                attn_metadata.spec_state_indices_tensor[:spec_num_rows],
-                None if init_state_indices is None else init_state_indices[:spec_num_rows],
-                attn_metadata.num_actual_tokens,
-                shared_gdn_tree,
-            )
-
-        use_upstream_recurrent = False
-        if self._USE_COMMON_KERNEL_METADATA and self.speculative_config:
-            if getattr(self.speculative_config, "enable_adaptive_verification", False):
-                # Variable query lengths must retain the previous accepted
-                # state offset on every supported adaptive backend.
-                use_upstream_recurrent = True
-            else:
-                # Retain the existing hardware-specific numerical workaround.
-                fallback_min_query_len = get_current_hardware_profile().gdn_fixed_spec_recurrent_fallback_min_query_len
-                use_upstream_recurrent = (
-                    fallback_min_query_len is not None and self.num_spec + 1 >= fallback_min_query_len
-                )
-        # Select the index layout only after the existing recurrent route is
-        # decided. Current FLA supports full 2-D checkpoint rows; use the same
-        # layout for uniform graph capture and short-query replay.
-        use_native_2d_state_indices = bool(
-            self._USE_COMMON_KERNEL_METADATA and self.speculative_config and not use_upstream_recurrent
-        )
-        attn_metadata.spec_decode_metadata = GdnTreeSpecDecodeMetadata(
-            use_upstream_recurrent=use_upstream_recurrent,
-            use_native_2d_state_indices=use_native_2d_state_indices,
-            use_upstream_conv=bool(
-                self._USE_COMMON_KERNEL_METADATA
-                and self.speculative_config
-                and getattr(self.speculative_config, "enable_adaptive_verification", False)
-            ),
-            spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
-                query_start_loc=attn_metadata.spec_query_start_loc,
-                cache_indices=(attn_metadata.spec_state_indices_tensor if cache_indices is None else cache_indices)[
-                    :spec_num_rows
-                ],
-                num_accepted_tokens=attn_metadata.num_accepted_tokens[:spec_num_rows],
-            ),
-            actual_seq_lengths=(
-                (
-                    actual_seq_lengths[: num_sequences + 1]
-                    if actual_seq_lengths is not None
-                    else _build_actual_seq_lengths(
-                        attn_metadata.spec_query_start_loc,
-                        num_sequences,
-                        actual_seq_lengths_buffer,
-                    )
-                )
-                if self._USE_COMMON_KERNEL_METADATA and (init_state_indices is not None or not use_upstream_recurrent)
-                else None
-            ),
-            init_state_indices=init_state_indices,
-            conv_window_rows=conv_window_rows,
-            conv_prefix_src=conv_prefix_src,
-            verify_plan=verify_plan,
-            tree_recoverssm=bool(tree_state_pages is not None and self.tree_recoverssm),
-            tree_state_pages=tree_state_pages,
-            tree_root_state_indices=tree_root_state_indices,
-            tree_parent_slots=tree_parent_slots,
-            tree_visit_order=tree_visit_order,
-            tree_branch_index=tree_branch_index,
-            tree_query_start_loc=(
-                attn_metadata.spec_query_start_loc if tree_state_pages is not None and self.tree_recoverssm else None
-            ),
-            tree_row_mask=tree_row_mask,
-            tree_recover_workspace=self.tree_recover_workspace if tree_state_pages is not None else None,
-        )
-        return attn_metadata
-
-    def _materialize_cached_spec_decode(self, metadata: GDNAttentionMetadata, graph_request_count: int) -> None:
-        """Refresh graph-owned pure decode buffers in one NPU launch."""
-        from vllm_ascend.ops.triton.mamba.cached_decode import materialize_cached_gdn_decode
-
-        assert self.spec_actual_seq_lengths is not None
-        actual_request_count = metadata.num_spec_decodes
-        token_count = metadata.spec_token_indx.numel()
-        assert metadata.non_spec_token_indx.numel() == 0
-        materialize_cached_gdn_decode(
-            self._map_state_page_columns(metadata.spec_state_indices_tensor),
-            metadata.spec_query_start_loc,
-            metadata.num_accepted_tokens,
-            metadata.spec_token_indx,
-            self.spec_state_indices_tensor,
-            self.spec_query_start_loc,
-            self.num_accepted_tokens,
-            self.spec_token_indx,
-            self.spec_sequence_masks,
-            self.spec_actual_seq_lengths,
-            actual_request_count,
-            graph_request_count,
-        )
-        metadata.spec_state_indices_tensor = self.spec_state_indices_tensor[:graph_request_count]
-        metadata.spec_query_start_loc = self.spec_query_start_loc[: graph_request_count + 1]
-        metadata.num_accepted_tokens = self.num_accepted_tokens[:graph_request_count]
-        metadata.spec_sequence_masks = self.spec_sequence_masks[:graph_request_count]
-        metadata.spec_token_indx = self.spec_token_indx[:token_count]
-        metadata.non_spec_token_indx = self.non_spec_token_indx[:0]
-        if metadata.spec_decode_metadata is None:
-            metadata.spec_decode_metadata = GdnTreeSpecDecodeMetadata(
-                spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
-                    query_start_loc=metadata.spec_query_start_loc,
-                    cache_indices=metadata.spec_state_indices_tensor,
-                    num_accepted_tokens=metadata.num_accepted_tokens,
-                ),
-                actual_seq_lengths=self.spec_actual_seq_lengths[: graph_request_count + 1],
-            )
-        else:
-            # Keep the descriptor's adaptive policy fields and the
-            # actual_seq_lengths=None contract; only the refreshed buffers move.
-            spec = metadata.spec_decode_metadata
-            metadata.spec_decode_metadata = replace(
-                spec,
-                spec_causal_conv1d=replace(
-                    spec.spec_causal_conv1d,
-                    query_start_loc=metadata.spec_query_start_loc,
-                    cache_indices=metadata.spec_state_indices_tensor,
-                    num_accepted_tokens=metadata.num_accepted_tokens,
-                ),
-            )
-
-    def _get_decode_layout_key(
-        self,
-        common: CommonAttentionMetadata,
-        draft_tokens: torch.Tensor | None,
-        accepted_tokens: torch.Tensor | None,
-        num_actual_reqs: int | None,
-    ) -> tuple | None:
-        """Identify a pure MRV2 linear decode layout using host metadata only."""
-        # A shape match does not imply a tree match. The linear cache does
-        # not refresh parent-state pages or convolution history for each step.
-        if self.spec_tree_slots is not None:
+        pages: torch.Tensor,
+        accepted: torch.Tensor,
+        spec_rows: torch.Tensor,
+        tree_parents: torch.Tensor | None,
+        tree_num_nodes: torch.Tensor | None,
+        row_count: int,
+        step: GDNTreeStep | None,
+    ) -> TreeRecoverTables | None:
+        """Bind the unpacked state pages and the previous accepted cursor to each tree."""
+        if not self.tree_recoverssm:
             return None
-        if not (self.supports_update_block_table and self.use_full_cuda_graph and self.use_spec_decode):
-            return None
-        if draft_tokens is None or accepted_tokens is None or draft_tokens.device.type != "cpu":
-            return None
-        graph_reqs = common.num_reqs
-        actual_reqs = graph_reqs if num_actual_reqs is None else num_actual_reqs
-        if not 0 < actual_reqs <= graph_reqs or draft_tokens.numel() < graph_reqs:
-            return None
-        prefilling = common.is_prefilling
-        if prefilling is not None:
-            if prefilling.device.type != "cpu" or any(prefilling[:actual_reqs].tolist()):
-                return None
-        drafts = tuple(draft_tokens[:graph_reqs].tolist())
-        if any(count < 0 for count in drafts[:actual_reqs]):
-            return None
-        queries = tuple(common.query_start_loc_cpu[: graph_reqs + 1].tolist())
-        if len(queries) != graph_reqs + 1 or any(
-            not 0 < queries[i + 1] - queries[i] <= self.num_spec + 1 for i in range(actual_reqs)
-        ):
-            return None
-        host_lengths = common.seq_lens_cpu_upper_bound
-        # Padding normalization depends on zero host lengths, not their values.
-        padding = None if host_lengths is None else tuple(length == 0 for length in host_lengths[:graph_reqs].tolist())
-        return (graph_reqs, actual_reqs, queries, drafts, padding, common.num_actual_tokens)
+        if tree_parents is None or tree_num_nodes is None:
+            raise RuntimeError("RecoverSSM needs tree_parents and tree_num_nodes")
+        assert self.spec_tree_slots is not None
+        parents = tree_parents.to(spec_rows.device, non_blocking=True).index_select(0, spec_rows)
+        nodes = tree_num_nodes.to(spec_rows.device, non_blocking=True).index_select(0, spec_rows)
+        slots = self.spec_tree_slots
+        parent_slots = torch.full((parents.shape[0], slots), -1, dtype=torch.int32, device=parents.device)
+        chain = torch.arange(slots - 1, device=parents.device, dtype=torch.int32)
+        parent_slots[:, 1:] = torch.where(nodes[:, None] > 0, parents[:, : slots - 1].to(torch.int32), chain)
+        cursor = (accepted - 1).clamp_min(0).to(torch.long).unsqueeze(1)
+        roots = pages.gather(1, cursor).squeeze(1).contiguous()
+        return self._materialize_tree_recover_buffers(pages, parent_slots, roots, nodes > 0, row_count, step)
 
-    def build(  # type: ignore[override]
+    def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
@@ -1886,620 +861,28 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         prev_num_sampled: torch.Tensor | None = None,
         shared_gdn_tree: "SharedGDNTreeMetadata | None" = None,
         tree_step: GDNTreeStep | None = None,
+        *,
+        tree: "GdnTreeBatch | None" = None,
     ) -> GDNAttentionMetadata:
-        runtime_batch = num_actual_reqs is not None
-        # Normalize FIA's full-width dummy queries before slicing requests:
-        # its common token count may still include those inactive rows.
-        layout_key = self._get_decode_layout_key(
-            common_attn_metadata, num_decode_draft_tokens_cpu, num_accepted_tokens, num_actual_reqs
-        )
-        # Preserve padding normalization and its current query Tensor before
-        # reusing a host layout. Captured inputs can be overwritten by other
-        # executions even when the next batch has the same host shape.
-        if self.use_full_cuda_graph and self.use_spec_decode:
-            common_attn_metadata = _remove_spec_graph_padding_queries(
-                common_attn_metadata,
-                num_decode_draft_tokens_cpu,
-                num_actual_reqs=num_actual_reqs,
-            )
-        if layout_key is not None and layout_key == self._decode_layout_key:
-            assert self._decode_layout_metadata is not None
-            assert num_accepted_tokens is not None
-            # Ascend descriptors are attached dynamically on older vLLM
-            # releases, so dataclasses.replace would discard those fields.
-            metadata = copy(self._decode_layout_metadata)
-            num_reqs = metadata.gdn_num_reqs
-            metadata.gdn_seq_lens = common_attn_metadata.seq_lens[:num_reqs]
-            metadata.spec_query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
-            # A cached pure decode layout has an identity speculative row map.
-            # Keep current accepted counts in the graph-owned buffer below.
-            metadata.num_accepted_tokens = num_accepted_tokens[:num_reqs]
-            aligned = self.mamba_aligned_state_indices
-            block_table = (
-                aligned[:num_reqs]
-                if aligned is not None
-                else self._get_mamba_block_table(
-                    common_attn_metadata.block_table_tensor[:num_reqs],
-                    metadata.gdn_seq_lens,
-                    get_mamba_cache_mode(self.vllm_config.cache_config),
-                )
-            )
-            metadata.spec_state_indices_tensor = block_table[:, : self.num_spec + 1]
-            if (
-                self._USE_COMMON_KERNEL_METADATA
-                and metadata.spec_state_indices_tensor.device.type == "npu"
-                and all(
-                    value.dtype == torch.int32
-                    for value in (
-                        metadata.spec_state_indices_tensor,
-                        metadata.spec_query_start_loc,
-                        metadata.num_accepted_tokens,
-                        metadata.spec_token_indx,
-                    )
-                )
-            ):
-                self._materialize_cached_spec_decode(metadata, common_attn_metadata.num_reqs)
-            else:
-                self._pad_spec_decode_metadata(metadata, common_attn_metadata.num_reqs)
-                self._attach_spec_decode_metadata(metadata)
-            # Re-attaching the descriptors above drops the host-only bindings
-            # (dedicated 1-D convolution indices and the shared output buffer),
-            # so the cache-hit path must finalize like the full build does.
-            return self._finalize_metadata(metadata)
-        self._decode_layout_key = None
-        self._decode_layout_metadata = None
-        m = common_attn_metadata
-        # Common metadata follows the padded graph shape. Build request-phase
-        # metadata from the logical batch, then materialize graph-sized buffers.
-        graph_request_count = m.num_reqs
-        if num_actual_reqs is None:
-            num_actual_reqs = graph_request_count
-        elif not 0 <= num_actual_reqs <= graph_request_count:
-            raise ValueError(
-                f"num_actual_reqs ({num_actual_reqs}) must be between 0 and graph_request_count ({graph_request_count})"
-            )
-
-        if num_actual_reqs < graph_request_count:
-            m = m.unpadded(m.num_actual_tokens, num_actual_reqs)
-            if num_accepted_tokens is not None:
-                num_accepted_tokens = num_accepted_tokens[:num_actual_reqs]
-            if num_decode_draft_tokens_cpu is not None:
-                num_decode_draft_tokens_cpu = num_decode_draft_tokens_cpu[:num_actual_reqs]
-        m = _treat_single_token_prefills_with_state_as_decodes(m)
-
-        spec_sequence_masks_cpu: torch.Tensor | None = None
-        spec_sequence_indices: torch.Tensor | None = None
-        non_spec_sequence_indices: torch.Tensor | None = None
-        spec_setup = None
-        if not self.use_spec_decode or num_decode_draft_tokens_cpu is None:
-            spec_sequence_masks = None
-            num_spec_decodes = 0
-        elif self.spec_tree_slots is None:
-            num_reqs = num_decode_draft_tokens_cpu.numel()
-            spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
-            # Zero-draft decode rows still need the previous accepted state.
-            torch.ge(num_decode_draft_tokens_cpu, 0, out=spec_sequence_masks_cpu)
-            adaptive = bool(
-                self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
-            )
-            if (
-                not self._USE_COMMON_KERNEL_METADATA
-                and not adaptive
-                and not runtime_batch
-                and not torch.any(num_decode_draft_tokens_cpu > 0).item()
-            ):
-                # Preserve the legacy 310P capture route. Common-kernel
-                # backends must retain the speculative route even at length 1.
-                spec_sequence_masks_cpu.zero_()
-            num_spec_decodes = int(spec_sequence_masks_cpu.sum())
-            if num_spec_decodes == 0:
-                spec_sequence_masks = None
-                spec_sequence_masks_cpu = None
-            else:
-                spec_sequence_masks = self.spec_sequence_masks[:num_reqs]
-
-        else:
-            num_reqs = num_decode_draft_tokens_cpu.numel()
-            # One shared numpy pass per step instead of an aten dispatch
-            # chain (ge/sum/item/nonzero) per cache group.
-            spec_setup = _get_shared_spec_setup(
-                m.query_start_loc_cpu,
-                num_decode_draft_tokens_cpu,
-                num_reqs,
+        if tree is None and self.spec_tree_slots is not None:
+            tree = GdnTreeBatch(
+                self,
+                tree_parents,
+                tree_num_nodes,
+                prev_path_node_ids,
+                prev_num_sampled,
+                shared_gdn_tree,
                 shared_gdn_tree.step if shared_gdn_tree is not None else tree_step,
             )
-            spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
-            mask_np = spec_setup["mask_np"]
-            if bool(mask_np.any()):
-                spec_sequence_masks_cpu.numpy()[:] = mask_np
-            else:
-                # Only prefill and inactive rows remain.
-                spec_sequence_masks_cpu.numpy()[:].fill(False)
-            num_spec_decodes = spec_setup["num_spec_decodes"]
-            if num_spec_decodes == 0:
-                spec_sequence_masks = None
-                spec_sequence_masks_cpu = None
-            else:
-                spec_sequence_masks = self.spec_sequence_masks[:num_reqs]
-                spec_sequence_masks.copy_(spec_sequence_masks_cpu, non_blocking=True)
-                spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
-                    spec_sequence_masks_cpu,
-                    num_spec_decodes,
-                    spec_setup["spec_indices_np"],
-                    spec_setup["non_spec_indices_np"],
-                )
-
-        batch = _split_gdn_batch(m, spec_sequence_masks_cpu, num_spec_decodes)
-        (
-            num_decodes,
-            num_prefills,
-            num_decode_tokens,
-            num_prefill_tokens,
-            num_spec_decode_tokens,
-            non_spec_query_start_loc_cpu,
-        ) = batch
-        pad_spec_decode = (
-            self.use_full_cuda_graph
-            and num_spec_decodes > 0
-            and num_prefills == 0
-            and num_decodes == 0
-            and self._can_pad_spec_decode(graph_request_count, num_spec_decode_tokens)
-        )
-        if (
-            self.spec_tree_slots is None
-            and runtime_batch
-            and num_actual_reqs > 0
-            and not (self._ascend_gdn_checkpoints and num_prefills)
-        ):
-            fused = self._build_fused_metadata(
-                m, num_accepted_tokens, spec_sequence_masks_cpu, num_spec_decodes, graph_request_count, batch
-            )
-            if fused is not None:
-                # This path returns before the request-level fields below are
-                # attached, but ``update_block_table`` still needs them when a
-                # later cache group reuses this metadata.
-                fused.gdn_num_reqs = m.num_reqs
-                fused.gdn_seq_lens = m.seq_lens
-                # Pure speculative rows already form a prefix. Only a mixed
-                # batch needs row indices to rebind the next group's table.
-                if spec_sequence_masks_cpu is not None and (num_prefills or num_decodes):
-                    spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
-                        spec_sequence_masks_cpu, num_spec_decodes
-                    )
-                fused.spec_sequence_indices = spec_sequence_indices
-                fused.non_spec_sequence_indices = non_spec_sequence_indices
-                return fused
-
-        query_start_loc = m.query_start_loc
-        query_start_loc_cpu = m.query_start_loc_cpu
-        mamba_cache_mode = get_mamba_cache_mode(self.vllm_config.cache_config)
-        mamba_block_table = m.block_table_tensor
-        # Restrict recurrent state lookup to real request rows.
-        if mamba_cache_mode != "none" and mamba_block_table.shape[0] != m.seq_lens.shape[0]:
-            mamba_block_table = mamba_block_table[: m.seq_lens.shape[0]]
-        aligned_indices = getattr(self, "mamba_aligned_state_indices", None)
-        if aligned_indices is not None:
-            block_table_tensor = aligned_indices[: m.num_reqs]
-        elif m.num_reqs == 0 and mamba_cache_mode == "align":
-            # Match the helper's (0, state_slots) shape without device work.
-            block_table_tensor = mamba_block_table[:0, : 1 + self._num_mamba_speculative_blocks]
-        else:
-            block_table_tensor = self._get_mamba_block_table(mamba_block_table, m.seq_lens, mamba_cache_mode)
-
-        non_spec_conv1d_cache_indices: torch.Tensor | None = None
-        if spec_sequence_masks is not None and self.spec_tree_slots is None:
-            assert spec_sequence_masks_cpu is not None
-            spec_sequence_masks.copy_(spec_sequence_masks_cpu, non_blocking=True)
-
-        spec_init_state_indices: torch.Tensor | None = None
-        spec_conv_window_rows: torch.Tensor | None = None
-        spec_conv_prefix_src: torch.Tensor | None = None
-        tree_recover_state_pages: torch.Tensor | None = None
-        tree_recover_parent_slots: torch.Tensor | None = None
-        tree_recover_root_pages: torch.Tensor | None = None
-        tree_recover_rows: torch.Tensor | None = None
-        if spec_sequence_masks is None:
-            spec_token_indx = None
-            non_spec_token_indx = None
-            spec_state_indices_tensor = None
-            non_spec_state_indices_tensor = block_table_tensor[:, 0]
-            non_spec_conv1d_cache_indices = block_table_tensor
-            spec_query_start_loc = None
-            non_spec_query_start_loc = query_start_loc
-            num_accepted_tokens = None
-        else:
-            assert spec_sequence_masks_cpu is not None
-            total_tokens = m.num_actual_tokens if spec_setup is not None else query_start_loc_cpu[-1].item()
-
-            if num_prefills == 0 and num_decodes == 0:
-                spec_token_size = min(
-                    num_spec_decodes * (self.num_spec + 1),
-                    total_tokens,
-                )
-                if spec_setup is None:
-                    spec_token_indx = torch.arange(spec_token_size, dtype=torch.int32, device=query_start_loc.device)
-                else:
-                    # Share only tree metadata; width and device distinguish
-                    # builders that happen to see the same CPU request layout.
-                    arange_key = (self.num_spec, query_start_loc.device)
-                    ranges = spec_setup.setdefault("spec_token_aranges", {})
-                    if arange_key not in ranges:
-                        ranges[arange_key] = torch.arange(
-                            num_spec_decodes * (self.num_spec + 1),
-                            dtype=torch.int32,
-                            device=query_start_loc.device,
-                        )
-                    spec_token_indx = ranges[arange_key][:spec_token_size]
-                non_spec_token_indx = torch.empty(
-                    0,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                if self.spec_tree_slots is None:
-                    spec_state_indices_tensor = block_table_tensor[:num_spec_decodes, : self.num_spec + 1]
-                else:
-                    spec_state_indices_tensor = self._select_spec_state_indices(
-                        block_table_tensor, spec_sequence_indices
-                    )
-                non_spec_state_indices_tensor = None
-                spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
-                non_spec_query_start_loc = None
-                non_spec_query_start_loc_cpu = None
-            else:
-                if spec_setup is None:
-                    spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
-                        spec_sequence_masks_cpu, num_spec_decodes
-                    )
-                query_lens = query_start_loc[1:] - query_start_loc[:-1]
-                spec_token_masks = torch.repeat_interleave(
-                    spec_sequence_masks,
-                    query_lens,
-                    output_size=total_tokens,
-                )
-                index = _stable_argsort_for_npu(spec_token_masks)
-                num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
-                non_spec_token_indx = index[:num_non_spec_tokens]
-                spec_token_indx = index[num_non_spec_tokens:]
-
-                spec_state_indices_tensor = self._select_spec_state_indices(
-                    block_table_tensor,
-                    spec_sequence_indices,
-                )
-                non_spec_state_indices_tensor = torch.index_select(
-                    block_table_tensor[:, 0],
-                    0,
-                    non_spec_sequence_indices,
-                )
-                non_spec_conv1d_cache_indices = non_spec_state_indices_tensor
-                spec_query_lens = torch.index_select(
-                    query_lens,
-                    0,
-                    spec_sequence_indices,
-                )
-                non_spec_query_lens = torch.index_select(
-                    query_lens,
-                    0,
-                    non_spec_sequence_indices,
-                )
-
-                spec_query_start_loc = torch.zeros(
-                    num_spec_decodes + 1,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                torch.cumsum(
-                    spec_query_lens,
-                    dim=0,
-                    out=spec_query_start_loc[1:],
-                )
-                non_spec_query_start_loc = torch.zeros(
-                    query_lens.size(0) - num_spec_decodes + 1,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                torch.cumsum(
-                    non_spec_query_lens,
-                    dim=0,
-                    out=non_spec_query_start_loc[1:],
-                )
-
-            assert num_accepted_tokens is not None
-            if num_prefills == 0 and num_decodes == 0 and (spec_setup is None or spec_setup["num_zero_len"] == 0):
-                # Every row is a speculative row, so the spec selection is the
-                # identity: the leading rows already are the spec rows. A view
-                # keeps the current step's values (the accepted counts change
-                # every step) without a dispatch.
-                num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
-            else:
-                num_accepted_tokens = torch.index_select(
-                    num_accepted_tokens,
-                    0,
-                    spec_sequence_indices,
-                )
-            if self.spec_tree_slots is not None:
-                query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
-                # Tokens each speculative request verifies; a row may be shorter
-                # than the tree width, see _build_tree_init_state_indices.
-                spec_row_widths = query_lens_cpu[spec_sequence_masks_cpu]
-                if self.tree_recoverssm and spec_state_indices_tensor.ndim == 2:
-                    # RecoverSSM tree tables from the unpacked state-page
-                    # table: pages, root column and live-row mask.
-
-                    tree_recover_state_pages = spec_state_indices_tensor
-                    selected_parents = torch.index_select(
-                        tree_parents.to(spec_sequence_indices.device, non_blocking=True),
-                        0,
-                        spec_sequence_indices,
-                    )
-                    selected_nodes = torch.index_select(
-                        tree_num_nodes.to(spec_sequence_indices.device, non_blocking=True),
-                        0,
-                        spec_sequence_indices,
-                    )
-                    tree_recover_parent_slots = torch.full(
-                        (selected_parents.shape[0], self.spec_tree_slots),
-                        -1,
-                        dtype=torch.int32,
-                        device=selected_parents.device,
-                    )
-                    tree_recover_parent_slots[:, 1:] = selected_parents[:, : self.spec_tree_slots - 1].to(torch.int32)
-                    chain = (
-                        torch.arange(
-                            self.spec_tree_slots - 1,
-                            device=selected_parents.device,
-                            dtype=torch.int32,
-                        )
-                        .unsqueeze(0)
-                        .expand_as(tree_recover_parent_slots[:, 1:])
-                    )
-                    tree_recover_parent_slots[:, 1:] = torch.where(
-                        selected_nodes[:, None] > 0,
-                        tree_recover_parent_slots[:, 1:],
-                        chain,
-                    )
-                    # The committed checkpoint page is the previous step's
-                    # accepted cursor, not necessarily column zero.
-                    tree_recover_root_pages = (
-                        torch.gather(
-                            tree_recover_state_pages,
-                            1,
-                            (num_accepted_tokens - 1).clamp_min(0).to(torch.long).unsqueeze(1),
-                        )
-                        .squeeze(1)
-                        .contiguous()
-                    )
-                    tree_recover_rows = (selected_nodes > 0).to(torch.bool)
-                if shared_gdn_tree is not None:
-                    # Complete uniform rows already have token-major order.
-                    # Share logical columns/windows and bind this group's pages.
-                    if (
-                        self.spec_tree_slots != shared_gdn_tree.slots
-                        or self.spec_conv_width != shared_gdn_tree.conv_width
-                        or graph_request_count != shared_gdn_tree.rows
-                        or num_spec_decodes != shared_gdn_tree.rows
-                        or num_prefills != 0
-                        or num_decodes != 0
-                        or not (spec_row_widths.numpy() == shared_gdn_tree.slots).all()
-                    ):
-                        raise ValueError("shared GDN tree metadata requires complete speculative tree rows")
-                    spec_init_state_indices = shared_gdn_tree.bind_init_state_indices(spec_state_indices_tensor)
-                    spec_conv_window_rows = shared_gdn_tree.conv_window_rows
-                    spec_conv_prefix_src = shared_gdn_tree.conv_prefix_src
-                else:
-                    spec_init_state_indices = self._build_tree_init_state_indices(
-                        spec_state_indices_tensor,
-                        num_accepted_tokens,
-                        query_lens_cpu,
-                        spec_sequence_masks_cpu,
-                        tree_parents,
-                        tree_num_nodes,
-                        spec_sequence_indices,
-                    )
-                    spec_conv_window_rows, spec_conv_prefix_src = self._build_tree_conv_rows(
-                        num_accepted_tokens,
-                        tree_parents,
-                        tree_num_nodes,
-                        spec_sequence_indices,
-                        prev_path_node_ids,
-                        prev_num_sampled,
-                        row_widths=spec_row_widths,
-                        conv_op_rows=graph_request_count if pad_spec_decode else num_spec_decodes,
-                    )
-                    if spec_init_state_indices is not None and self.spec_conv_window_rows is not None:
-                        # Same token-offset packing for the state pages; the conv path
-                        # keeps reading the table per row at each token start.
-                        spec_state_indices_tensor = _pack_tree_rows_to_tokens(
-                            spec_state_indices_tensor,
-                            spec_row_widths,
-                            spec_state_indices_tensor.shape[1],
-                        )
-        # A FULL graph retains captured speculative conv/recurrent tasks. Clear
-        # their stable inputs on every no-spec replay so an idle or prefill
-        # batch cannot mutate state belonging to the preceding request.
-        if self.use_full_cuda_graph and self.use_spec_decode and num_spec_decodes == 0:
-            self._reset_spec_decode_graph_inputs(graph_request_count)
-
-        chunk_indices: torch.Tensor | None = None
-        chunk_offsets: torch.Tensor | None = None
-        prefill_query_start_loc: torch.Tensor | None = None
-        prefill_query_start_loc_cpu: torch.Tensor | None = None
-        prefill_state_indices: torch.Tensor | None = None
-        prefill_has_initial_state: torch.Tensor | None = None
-        checkpoint = None
-        active_prefill_rows = None
-        non_spec_chunked_prefill_metadata: GDNChunkedPrefillMetadata | None = None
-        if num_prefills > 0:
-            if spec_sequence_masks is None and num_decodes > 0:
-                assert non_spec_query_start_loc is not None
-                assert non_spec_query_start_loc_cpu is not None
-                assert non_spec_state_indices_tensor is not None
-                prefill_query_start_loc = non_spec_query_start_loc[num_decodes:] - num_decode_tokens
-                prefill_query_start_loc_cpu = non_spec_query_start_loc_cpu[num_decodes:] - num_decode_tokens
-                prefill_state_indices = non_spec_state_indices_tensor[num_decodes:]
-            else:
-                prefill_query_start_loc = non_spec_query_start_loc
-                prefill_query_start_loc_cpu = non_spec_query_start_loc_cpu
-                prefill_state_indices = non_spec_state_indices_tensor
-
-            assert prefill_query_start_loc_cpu is not None
-            if self._ascend_gdn_checkpoints:
-                assert prefill_state_indices is not None
-                if spec_sequence_masks_cpu is None:
-                    prefill_rows = list(range(num_decodes, m.num_reqs))
-                else:
-                    non_spec_rows = [i for i, is_spec in enumerate(spec_sequence_masks_cpu.tolist()) if not is_spec]
-                    prefill_rows = non_spec_rows[num_decodes:]
-                # Chunk indices use compact row numbers. Keep the planner and
-                # recurrence aligned when padded requests have no tokens.
-                live_rows = prefill_query_start_loc_cpu.diff() > 0
-                if not live_rows.all():
-                    active_rows_cpu = live_rows.nonzero(as_tuple=True)[0]
-                    active_prefill_rows = active_rows_cpu.to(query_start_loc.device, non_blocking=True)
-                    prefill_state_indices = prefill_state_indices.index_select(0, active_prefill_rows)
-                    prefill_rows = [prefill_rows[row] for row in active_rows_cpu.tolist()]
-                    prefill_query_start_loc_cpu = torch.cat(
-                        (prefill_query_start_loc_cpu[:1], prefill_query_start_loc_cpu[1:][live_rows])
-                    )
-                    prefill_query_start_loc = prefill_query_start_loc_cpu.to(query_start_loc.device, non_blocking=True)
-                checkpoint = self.checkpoint_builder.build(m, prefill_rows)
-                if checkpoint is not None:
-                    # Do not round at a boundary without a reserved cache page.
-                    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
-            if self._USE_COMMON_KERNEL_METADATA:
-                non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
-                    self,
-                    prefill_query_start_loc_cpu,
-                    query_start_loc.device,
-                    build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
-                )
-                # Common GDN/KDA callers also consume the upstream chunk fields.
-                chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64
-                chunk_offsets = non_spec_chunked_prefill_metadata.chunk_offsets_chunk64
-
-        if num_prefills > 0:
-            has_initial_state = self._build_prefill_has_initial_state(
-                context_lens_tensor=m.compute_num_computed_tokens(),
-                non_spec_sequence_indices=non_spec_sequence_indices,
-            )
-            if spec_sequence_masks is None and num_decodes > 0:
-                prefill_has_initial_state = has_initial_state[num_decodes:]
-            else:
-                prefill_has_initial_state = has_initial_state
-            if active_prefill_rows is not None:
-                prefill_has_initial_state = prefill_has_initial_state.index_select(0, active_prefill_rows)
-        else:
-            has_initial_state = None
-
-        assert not (num_decodes > 0 and num_spec_decodes > 0), (
-            f"num_decodes: {num_decodes}, num_spec_decodes: {num_spec_decodes}"
-        )
-
-        attn_metadata = GDNAttentionMetadata(
-            num_prefills=num_prefills,
-            num_prefill_tokens=num_prefill_tokens,
-            num_decodes=num_decodes,
-            num_decode_tokens=num_decode_tokens,
-            num_spec_decodes=num_spec_decodes,
-            num_spec_decode_tokens=num_spec_decode_tokens,
-            num_actual_tokens=m.num_actual_tokens,
-            has_initial_state=has_initial_state,
-            chunk_indices=chunk_indices,
-            chunk_offsets=chunk_offsets,
-            prefill_query_start_loc=prefill_query_start_loc,
-            prefill_state_indices=prefill_state_indices,
-            prefill_has_initial_state=prefill_has_initial_state,
-            spec_query_start_loc=spec_query_start_loc,
-            non_spec_query_start_loc=non_spec_query_start_loc,
-            spec_state_indices_tensor=spec_state_indices_tensor,
-            non_spec_state_indices_tensor=non_spec_state_indices_tensor,
-            spec_sequence_masks=spec_sequence_masks,
-            spec_token_indx=spec_token_indx,
-            non_spec_token_indx=non_spec_token_indx,
+        return super().build(
+            common_prefix_len,
+            common_attn_metadata,
             num_accepted_tokens=num_accepted_tokens,
-            checkpoint=checkpoint,
+            num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            fast_build=fast_build,
+            num_actual_reqs=num_actual_reqs,
+            tree=tree,
         )
-        if pad_spec_decode:
-            self._pad_spec_decode_metadata(attn_metadata, graph_request_count)
-            if spec_init_state_indices is not None:
-                assert self.spec_init_state_indices is not None
-                self.spec_init_state_indices[:num_spec_decodes].copy_(spec_init_state_indices, non_blocking=True)
-                spec_init_state_indices = self.spec_init_state_indices[:graph_request_count]
-                spec_init_state_indices[num_spec_decodes:].fill_(NULL_BLOCK_ID)
-            if spec_conv_window_rows is not None:
-                assert spec_conv_prefix_src is not None
-                assert self.spec_conv_window_rows is not None and self.spec_conv_prefix_src is not None
-                self.spec_conv_window_rows[: spec_conv_window_rows.size(0)].copy_(
-                    spec_conv_window_rows, non_blocking=True
-                )
-                self.spec_conv_prefix_src[: spec_conv_prefix_src.size(0)].copy_(spec_conv_prefix_src, non_blocking=True)
-                spec_conv_window_rows = self.spec_conv_window_rows[: graph_request_count * self.spec_tree_slots]
-                spec_conv_prefix_src = self.spec_conv_prefix_src[:graph_request_count]
-        elif (
-            self.use_full_cuda_graph
-            and num_prefills == 0
-            and num_spec_decodes == 0
-            and graph_request_count <= self.decode_cudagraph_max_bs
-        ):
-            self._pad_decode_metadata(attn_metadata, graph_request_count)
-            non_spec_conv1d_cache_indices = attn_metadata.non_spec_state_indices_tensor
-        # Attach once, using the final graph-stable Tensor references.
-        tree_row_count = (
-            0 if attn_metadata.spec_query_start_loc is None else attn_metadata.spec_query_start_loc.size(0) - 1
-        )
-        tree_recover = self._materialize_tree_recover_buffers(
-            tree_recover_state_pages,
-            tree_recover_parent_slots,
-            tree_recover_root_pages,
-            tree_recover_rows,
-            tree_row_count,
-            step=shared_gdn_tree.step if shared_gdn_tree is not None else tree_step,
-        )
-        self._attach_non_spec_prefill_metadata(
-            attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
-        )
-        self._attach_spec_decode_metadata(
-            attn_metadata,
-            init_state_indices=spec_init_state_indices,
-            conv_window_rows=spec_conv_window_rows,
-            conv_prefix_src=spec_conv_prefix_src,
-            shared_gdn_tree=shared_gdn_tree,
-            tree_state_pages=None if tree_recover is None else tree_recover.state_pages,
-            tree_parent_slots=None if tree_recover is None else tree_recover.parent_slots,
-            tree_visit_order=None if tree_recover is None else tree_recover.visit_order,
-            tree_branch_index=None if tree_recover is None else tree_recover.branch_index,
-            tree_root_state_indices=(None if tree_recover is None else tree_recover.root_state_indices),
-            tree_row_mask=None if tree_recover is None else tree_recover.row_mask,
-        )
-        self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
-        # NPU gathers must use device indices, avoiding host-mask transfers on
-        # every cache group. These request-level results remain shared on update.
-        attn_metadata.gdn_num_reqs = m.num_reqs
-        attn_metadata.gdn_seq_lens = m.seq_lens
-        attn_metadata.spec_sequence_indices = spec_sequence_indices
-        attn_metadata.non_spec_sequence_indices = non_spec_sequence_indices
-        if (
-            layout_key is not None
-            and num_spec_decodes == num_actual_reqs
-            and num_prefills == 0
-            and num_decodes == 0
-            and self._can_pad_spec_decode(graph_request_count, num_spec_decode_tokens)
-            and getattr(attn_metadata, "checkpoint", None) is None
-        ):
-            self._decode_layout_key = layout_key
-            # The template owns immutable layout sources, not captured inputs.
-            # Every hit copies them back into the current graph buffers.
-            template = copy(attn_metadata)
-            for name in (
-                "spec_sequence_masks",
-                "spec_token_indx",
-                "non_spec_token_indx",
-                "spec_sequence_indices",
-                "non_spec_sequence_indices",
-            ):
-                layout_source = getattr(attn_metadata, name)
-                setattr(template, name, None if layout_source is None else layout_source.clone())
-            self._decode_layout_metadata = template
-        return self._finalize_metadata(attn_metadata)
 
     def build_for_cudagraph_capture(
         self,
@@ -2527,15 +910,189 @@ class AscendGdnTreeMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         )
 
 
-class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHostMetadataBuilder):
-    """Host metadata builder with the tree full-metadata reuse cache.
+@dataclass
+class GdnTreeBatch:
+    """Per-build tree inputs. Only the builder's graph buffers survive this batch."""
 
-    Base order matters: ``AscendGdnTreeMetadataBuilder`` precedes
-    ``AscendGDNHostMetadataBuilder`` so ``super().build(...)`` from this
-    build resolves to the tree base build (extended signature), while the
-    host fused-metadata machinery stays reachable below it.  This mirrors
-    the single-class layout the tree code used before the relocation.
-    """
+    builder: "AscendGdnTreeMetadataBuilder"
+    parents: torch.Tensor | None
+    num_nodes: torch.Tensor | None
+    prev_path: torch.Tensor | None
+    prev_num_sampled: torch.Tensor | None
+    shared: "SharedGDNTreeMetadata | None"
+    step: GDNTreeStep | None
+    setup: dict = field(init=False)
+    init_state_indices: torch.Tensor = field(init=False)
+    conv_window_rows: torch.Tensor | None = field(init=False)
+    conv_prefix_src: torch.Tensor | None = field(init=False)
+    recover: TreeRecoverTables | None = field(init=False)
+
+    def split(self, common: CommonAttentionMetadata, drafts: torch.Tensor) -> tuple[torch.Tensor | None, int]:
+        """Share the CPU row split across cache groups, including root-only rows."""
+        n = common.num_reqs
+        self.setup = _get_shared_spec_setup(common.query_start_loc_cpu, drafts, n, self.step)
+        count = self.setup["num_spec_decodes"]
+        if not count:
+            return None, 0
+        mask = self.builder.spec_sequence_masks_cpu[:n]
+        mask.numpy()[:] = self.setup["mask_np"]
+        return mask, count
+
+    @property
+    def has_empty_rows(self) -> bool:
+        return self.setup["num_zero_len"] > 0
+
+    def sequence_indices(self) -> tuple[torch.Tensor, torch.Tensor]:
+        def copy_indices(indices: np.ndarray, cpu: torch.Tensor, device: torch.Tensor) -> torch.Tensor:
+            n = len(indices)
+            cpu[:n].numpy()[:] = indices
+            return device[:n].copy_(cpu[:n], non_blocking=True)
+
+        b = self.builder
+        return (
+            copy_indices(self.setup["spec_indices_np"], b.spec_sequence_indices_cpu, b.spec_sequence_indices),
+            copy_indices(
+                self.setup["non_spec_indices_np"], b.non_spec_sequence_indices_cpu, b.non_spec_sequence_indices
+            ),
+        )
+
+    def token_indices(self, size: int, device: torch.device) -> torch.Tensor:
+        """Share token ranges only for groups with the same width and device."""
+        key = (self.builder.num_spec, device)
+        ranges = self.setup.setdefault("spec_token_aranges", {})
+        if key not in ranges:
+            capacity = self.setup["num_spec_decodes"] * (self.builder.num_spec + 1)
+            ranges[key] = torch.arange(capacity, dtype=torch.int32, device=device)
+        return ranges[key][:size]
+
+    def prepare_states(
+        self,
+        metadata: GDNAttentionMetadata,
+        query_start_loc_cpu: torch.Tensor,
+        mask_cpu: torch.Tensor,
+        spec_rows: torch.Tensor,
+        graph_request_count: int,
+        pad: bool,
+    ) -> None:
+        """Bind per-request state before packing it in verification token order."""
+        builder = self.builder
+        slots = builder.spec_tree_slots
+        assert slots is not None
+        assert metadata.num_accepted_tokens is not None and metadata.spec_state_indices_tensor is not None
+        accepted = metadata.num_accepted_tokens
+        pages = builder._map_state_page_columns(metadata.spec_state_indices_tensor)
+        rows = metadata.num_spec_decodes
+        op_rows = graph_request_count if pad else rows
+        self.recover = builder._build_tree_recovery(
+            pages, accepted, spec_rows, self.parents, self.num_nodes, op_rows, self.step
+        )
+        query_lens_cpu = query_start_loc_cpu.diff()
+        widths = query_lens_cpu[mask_cpu]
+        shared = self.shared
+        if shared is not None:
+            if (
+                slots != shared.slots
+                or builder.spec_conv_width != shared.conv_width
+                or graph_request_count != shared.rows
+                or rows != shared.rows
+                or metadata.num_prefills != 0
+                or metadata.num_decodes != 0
+                or not (widths.numpy() == shared.slots).all()
+            ):
+                raise ValueError("shared GDN tree metadata requires complete speculative tree rows")
+            init = shared.bind_init_state_indices(pages)
+            windows, prefix = shared.conv_window_rows, shared.conv_prefix_src
+        else:
+            init = builder._build_tree_init_state_indices(
+                pages, accepted, query_lens_cpu, mask_cpu, self.parents, self.num_nodes, spec_rows
+            )
+            windows, prefix = builder._build_tree_conv_rows(
+                accepted,
+                self.parents,
+                self.num_nodes,
+                spec_rows,
+                self.prev_path,
+                self.prev_num_sampled,
+                row_widths=widths,
+                conv_op_rows=op_rows,
+            )
+            if windows is not None:
+                pages = _pack_tree_rows_to_tokens(pages, widths, pages.shape[1])
+        metadata.spec_state_indices_tensor = pages
+        assert init is not None
+        if pad:
+            # A captured graph reads the same addresses even if the topology changes.
+            assert builder.spec_init_state_indices is not None
+            builder.spec_init_state_indices[:rows].copy_(init, non_blocking=True)
+            init = builder.spec_init_state_indices[:op_rows]
+            init[rows:].fill_(NULL_BLOCK_ID)
+            if windows is not None:
+                assert prefix is not None
+                assert builder.spec_conv_window_rows is not None and builder.spec_conv_prefix_src is not None
+                builder.spec_conv_window_rows[: windows.size(0)].copy_(windows, non_blocking=True)
+                builder.spec_conv_prefix_src[: prefix.size(0)].copy_(prefix, non_blocking=True)
+                windows = builder.spec_conv_window_rows[: op_rows * slots]
+                prefix = builder.spec_conv_prefix_src[:op_rows]
+        self.init_state_indices = init
+        self.conv_window_rows, self.conv_prefix_src = windows, prefix
+
+    def attach(self, attn_metadata: GDNAttentionMetadata) -> None:
+        """Extend the common convolution and recurrent descriptors after graph padding."""
+        builder = self.builder
+        starts = attn_metadata.spec_query_start_loc
+        assert starts is not None and attn_metadata.spec_state_indices_tensor is not None
+        rows = starts.size(0) - 1
+        # BS1 already has the [base, length] layout in a graph-stable tensor.
+        lengths = starts if builder.tree_recoverssm and rows == 1 else None
+        builder._attach_spec_decode_metadata(attn_metadata, actual_seq_lengths=lengths)
+        base = attn_metadata.spec_decode_metadata
+        assert base is not None
+        # The upstream recurrent fallback skips lengths, but tree verification needs them.
+        if base.actual_seq_lengths is not None:
+            lengths = base.actual_seq_lengths
+        elif lengths is None:
+            buffer = (
+                builder.spec_actual_seq_lengths
+                if builder.use_full_cuda_graph and not attn_metadata.num_prefills
+                else None
+            )
+            lengths = _build_actual_seq_lengths(starts, rows, buffer)
+
+        verify_plan = None
+        if self.conv_window_rows is not None:
+            assert lengths is not None
+            verify_plan = builder._build_tree_verify_plan(
+                lengths[1:],
+                attn_metadata.spec_state_indices_tensor[:rows],
+                self.init_state_indices[:rows],
+                attn_metadata.num_actual_tokens,
+                self.shared,
+            )
+        tree_recover = self.recover
+        attn_metadata.spec_decode_metadata = GdnTreeSpecDecodeMetadata(
+            spec_causal_conv1d=base.spec_causal_conv1d,
+            use_upstream_recurrent=base.use_upstream_recurrent,
+            use_native_2d_state_indices=base.use_native_2d_state_indices,
+            use_upstream_conv=base.use_upstream_conv,
+            actual_seq_lengths=lengths,
+            init_state_indices=self.init_state_indices,
+            conv_window_rows=self.conv_window_rows,
+            conv_prefix_src=self.conv_prefix_src,
+            verify_plan=verify_plan,
+            tree_recoverssm=tree_recover is not None,
+            tree_state_pages=None if tree_recover is None else tree_recover.state_pages,
+            tree_parent_slots=None if tree_recover is None else tree_recover.parent_slots,
+            tree_visit_order=None if tree_recover is None else tree_recover.visit_order,
+            tree_branch_index=None if tree_recover is None else tree_recover.branch_index,
+            tree_root_state_indices=(None if tree_recover is None else tree_recover.root_state_indices),
+            tree_row_mask=None if tree_recover is None else tree_recover.row_mask,
+            tree_query_start_loc=starts if tree_recover is not None else None,
+            tree_recover_workspace=builder.tree_recover_workspace if tree_recover is not None else None,
+        )
+
+
+class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHostMetadataBuilder):
+    """Reuse complete tree layouts while retaining the common host buffer bindings."""
 
     def __init__(
         self,
@@ -2548,7 +1105,7 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
         self._full_tree_metadata: GDNAttentionMetadata | None = None
         self._full_tree_request_id: str | tuple[str, ...] | None = None
         self._using_full_tree_inputs = False
-        self._tree_input_layouts = None
+        self._tree_input_layouts: tuple[_GraphInputLayout, _GraphInputLayout] | None = None
 
     def _can_reuse_full_tree_metadata(
         self,
@@ -2590,14 +1147,19 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
         if self._using_full_tree_inputs == active or self.spec_verify_plan_buffers is None:
             return
         if self._tree_input_layouts is None:
+            if (
+                self.num_accepted_tokens is None
+                or self.spec_conv_prefix_src is None
+                or self.spec_conv_window_rows is None
+                or self.spec_init_state_indices is None
+            ):
+                return
             original = (
                 self.num_accepted_tokens,
                 self.spec_conv_prefix_src,
                 self.spec_conv_window_rows,
                 self.spec_verify_plan_buffers,
             )
-            if any(t is None for t in original) or self.spec_init_state_indices is None:
-                return
             key = (
                 self.spec_tree_slots,
                 self.spec_conv_width,
@@ -2612,7 +1174,8 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
                 state_indices=self.spec_state_indices_tensor[0],
                 init_state_indices=self.spec_init_state_indices[0],
             )
-            self._tree_input_layouts = original, (*common_buffers[key], plan)
+            accepted, prefix, windows = common_buffers[key]
+            self._tree_input_layouts = original, (accepted, prefix, windows, plan)
         (
             self.num_accepted_tokens,
             self.spec_conv_prefix_src,
@@ -2672,33 +1235,32 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
             if self._using_full_tree_inputs:
                 tree._written_graph_inputs.add(pool)
         spec.spec_causal_conv1d.cache_indices = metadata.spec_state_indices_tensor
+        buffers = self.tree_recover_buffers if self.tree_recoverssm else None
         if (
-            self.tree_recoverssm
-            and self.tree_recover_buffers.state_pages is not None
-            and tree.rows <= self.tree_recover_buffers.state_pages.shape[0]
-            and tree.slots == self.tree_recover_buffers.state_pages.shape[1]
+            buffers is not None
+            and buffers.state_pages is not None
+            and tree.rows <= buffers.state_pages.shape[0]
+            and tree.slots == buffers.state_pages.shape[1]
         ):
             # Captured kernels read the graph-stable tree buffers, so every
             # replay rebinds the page table, root column and row mask before
             # the graph runs (same discipline as the generic build path).
             recover_pages = table[: tree.rows, : tree.slots]
             columns = tree.init_state_columns
-            self.tree_recover_buffers.state_pages[: tree.rows].copy_(recover_pages)
-            self.tree_recover_buffers.root_state_indices[: tree.rows].copy_(
-                recover_pages.gather(1, columns[:, :1]).reshape(-1)
-            )
-            recover_parent_slots = self.tree_recover_buffers.parent_slots[: tree.rows]
+            buffers.state_pages[: tree.rows].copy_(recover_pages)
+            buffers.root_state_indices[: tree.rows].copy_(recover_pages.gather(1, columns[:, :1]).reshape(-1))
+            recover_parent_slots = buffers.parent_slots[: tree.rows]
             recover_parent_slots[:, 0].fill_(-1)
             recover_parent_slots[:, 1:].copy_(columns[:, 1:])
             self._refresh_tree_visit_order(tree.rows, tree.step)
             if tree.row_mask is not None:
-                self.tree_recover_buffers.row_mask[: tree.rows].copy_(tree.row_mask)
+                buffers.row_mask[: tree.rows].copy_(tree.row_mask)
             # The commit kernel's only padded-row guard is the row mask;
             # the extent tracks the highest row that may hold True, so the
             # clear fires only when the live row count shrank.
             extent = self._tree_row_mask_true_extent
             if tree.rows < extent:
-                self.tree_recover_buffers.row_mask[tree.rows : extent].fill_(False)
+                buffers.row_mask[tree.rows : extent].fill_(False)
             self._tree_row_mask_true_extent = tree.rows
         if (
             self._using_full_tree_inputs
@@ -2730,31 +1292,30 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
         prev_num_sampled: torch.Tensor | None = None,
         shared_gdn_tree: "SharedGDNTreeMetadata | None" = None,
         tree_step: GDNTreeStep | None = None,
+        *,
+        tree: GdnTreeBatch | None = None,
     ) -> GDNAttentionMetadata:
-        self._ensure_conv_index_buffers()
-        self._ensure_conv_output_buffer()
-        complete = (
+        if tree is not None:
+            shared_gdn_tree = tree.shared
+        reusable_tree = None
+        if (
             common_prefix_len == 0
             and shared_gdn_tree is not None
             and self._can_reuse_full_tree_metadata(
                 common_attn_metadata, shared_gdn_tree, num_accepted_tokens, num_decode_draft_tokens_cpu, num_actual_reqs
             )
-        )
-        # Worker dispatch enqueues the previous target, tree publication and
-        # these dynamic writes in order on the same compute stream, including
-        # when the scheduler has already queued the next 33-slot descriptor.
-        if (
-            complete
-            and self._full_tree_metadata is not None
-            and self._full_tree_request_id == shared_gdn_tree.request_id
         ):
-            return self._refresh_full_tree_metadata(
-                self._full_tree_metadata,
-                common_attn_metadata.block_table_tensor,
-                common_attn_metadata.seq_lens,
-                shared_gdn_tree,
-                num_accepted_tokens,
-            )
+            reusable_tree = shared_gdn_tree
+            # Publication and the graph input refresh are ordered on the compute stream.
+            if self._full_tree_metadata is not None and self._full_tree_request_id == shared_gdn_tree.request_id:
+                assert num_accepted_tokens is not None
+                return self._refresh_full_tree_metadata(
+                    self._full_tree_metadata,
+                    common_attn_metadata.block_table_tensor,
+                    common_attn_metadata.seq_lens,
+                    shared_gdn_tree,
+                    num_accepted_tokens,
+                )
         if self._full_tree_metadata is not None:
             # Other graph shapes can overwrite the stable Tree buffers.
             self._full_tree_metadata = None
@@ -2771,24 +1332,24 @@ class AscendGdnTreeHostMetadataBuilder(AscendGdnTreeMetadataBuilder, AscendGDNHo
             prev_num_sampled=prev_num_sampled,
             shared_gdn_tree=shared_gdn_tree,
             tree_step=tree_step,
+            tree=tree,
         )
-        metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
-        if complete and metadata.spec_decode_metadata is not None:
+        if reusable_tree is not None and metadata.spec_decode_metadata is not None:
             spec = metadata.spec_decode_metadata
             plan = spec.verify_plan
             if (
-                metadata.num_spec_decodes == shared_gdn_tree.rows
+                metadata.num_spec_decodes == reusable_tree.rows
                 and metadata.num_prefills == metadata.num_decodes == 0
-                and metadata.spec_state_indices_tensor.shape == (shared_gdn_tree.rows, shared_gdn_tree.slots)
+                and metadata.spec_state_indices_tensor.shape == (reusable_tree.rows, reusable_tree.slots)
                 and spec.init_state_indices is not None
                 and spec.conv_window_rows is not None
                 and spec.conv_prefix_src is not None
                 and plan is not None
-                and plan.rows == shared_gdn_tree.rows
-                and plan.slots == shared_gdn_tree.slots
+                and plan.rows == reusable_tree.rows
+                and plan.slots == reusable_tree.slots
             ):
                 self._full_tree_metadata = metadata
-                self._full_tree_request_id = shared_gdn_tree.request_id
+                self._full_tree_request_id = reusable_tree.request_id
         return metadata
 
 
