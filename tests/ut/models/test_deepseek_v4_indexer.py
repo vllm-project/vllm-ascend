@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
+from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.device.device_op import A5DeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
@@ -24,7 +25,7 @@ from vllm_ascend.models.deepseek_v4.indexer import (
 from vllm_ascend.utils import super_kernel_scope
 
 # Capabilities the A5 profile exposes for the DeepSeek V4 indexer cache.
-_A5_INDEXER_CAPABILITIES = (HardwareCapability.DSV4_COMPRESSED_CACHE, HardwareCapability.MXFP4_INDEXER)
+_A5_INDEXER_CAPABILITIES = (HardwareCapability.DSV4_COMPRESSED_CACHE,)
 
 
 def _make_indexer(topk_indices_buffer: torch.Tensor | None) -> DeepseekV4Indexer:
@@ -549,7 +550,7 @@ class TestA5IndexerOperatorGetters:
             patch.object(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2", create=True) as in_tree_op,
         ):
             assert A5DeviceAdaptor.get_dsa_lightning_indexer_op() is fake_op
-            result = A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_op(quant_mode=5, device="npu:0")
+            result = A5DeviceAdaptor.get_dsa_lightning_indexer_metadata(quant_mode=5, device="npu:0")
             assert result is fake_meta_op.return_value
             fake_meta_op.assert_called_once_with(quant_mode=5)
             in_tree_op.assert_not_called()

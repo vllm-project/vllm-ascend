@@ -1209,7 +1209,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 cmp_ratio=4,
                 device=str(self.seqused_q.device),
             )
-            qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata_op(**qli_metadata_kwargs)
+            qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata(**qli_metadata_kwargs)
             metadata_cache["qli"] = qli_metadata
 
         metadata_size = qli_metadata.numel()
