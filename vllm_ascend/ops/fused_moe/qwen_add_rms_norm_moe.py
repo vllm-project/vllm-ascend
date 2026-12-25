@@ -7,7 +7,6 @@ The original GMM descriptors and parameters remain intact for fallback.
 """
 
 import hashlib
-import inspect
 import math
 import weakref
 from collections.abc import Callable
@@ -71,40 +70,6 @@ def configuration_reason(config) -> str | None:
     return None
 
 
-def qwen_moe_eager(
-    attention: torch.Tensor,
-    residual: torch.Tensor | None,
-    layer_name: str,
-    output: torch.Tensor,
-    residual_out: torch.Tensor,
-) -> None:
-    """Write into graph-owned buffers across the PIECEWISE split."""
-    if attention.device.type == "npu" and torch.npu.is_current_stream_capturing():
-        raise UnsupportedQwenMoE("Qwen MoE must execute outside capture; use PIECEWISE with the MoE split op")
-    decoder = get_forward_context().no_compile_layers[layer_name]
-    adapter = decoder._qwen_moe_adapter
-    if adapter.can_run(attention, residual):
-        if adapter.supports_out:
-            adapter(attention, residual, out=(output, residual_out))
-            return
-        y, r = adapter(attention, residual)
-    else:
-        normalized, r = adapter.original_norm(attention, residual)
-        y = adapter.original_mlp(normalized)
-    output.copy_(y)
-    residual_out.copy_(r)
-
-
-def qwen_moe_eager_fake(
-    attention: torch.Tensor,
-    residual: torch.Tensor | None,
-    layer_name: str,
-    output: torch.Tensor,
-    residual_out: torch.Tensor,
-) -> None:
-    pass
-
-
 def qwen_moe_capture(
     attention: torch.Tensor, residual: torch.Tensor | None, layer_name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -115,13 +80,8 @@ def qwen_moe_capture(
     """
     decoder = get_forward_context().no_compile_layers[layer_name]
     adapter = decoder._qwen_moe_adapter
-    if attention.device.type == "npu" and torch.npu.is_current_stream_capturing() and not adapter.graph_capture_safe:
-        raise UnsupportedQwenMoE("Qwen MoE backend does not declare CAPTURE_SAFE")
     if adapter.can_run(attention, residual):
-        # The A3 public API requires explicit output buffers during capture.
-        # The graph pool owns both allocations for the lifetime of this piece.
-        outputs = (torch.empty_like(attention), torch.empty_like(attention))
-        return adapter(attention, residual, out=outputs)
+        return adapter(attention, residual)
     normalized, residual_out = adapter.original_norm(attention, residual)
     return adapter.original_mlp(normalized), residual_out
 
@@ -132,14 +92,6 @@ def qwen_moe_capture_fake(
     # Both paths return fresh tensors with the same shape/dtype as attention.
     return torch.empty_like(attention), torch.empty_like(attention)
 
-
-direct_register_custom_op(
-    op_name="ascend_qwen_moe_eager",
-    op_func=qwen_moe_eager,
-    fake_impl=qwen_moe_eager_fake,
-    mutates_args=["output", "residual_out"],
-    dispatch_key="PrivateUse1",
-)
 
 direct_register_custom_op(
     op_name="ascend_qwen_moe_capture",
@@ -160,21 +112,16 @@ def load_backend() -> Callable:
     if envs.TASK_QUEUE_ENABLE != "0":
         raise UnsupportedQwenMoE("task_queue_requires_zero")
     from flashinfer.fused_moe import add_rms_norm_moe
+    from flashinfer.runtime import GraphCapability, get_global_registry
 
     try:
-        from flashinfer.runtime import GraphCapability, get_global_registry
-
         capability, updates = get_global_registry().graph_requirements(QWEN_A3_KERNEL)
-    except (ImportError, AttributeError, KeyError):
-        # Older packages still work through the eager splitting boundary.
-        return add_rms_norm_moe
-    if capability == GraphCapability.CAPTURE_SAFE and not updates:
-        # Pin the implementation whose declaration we checked. An unrelated
-        # dispatch override must not select a non-capturable backend later.
-        backend = partial(add_rms_norm_moe, kernel_id=QWEN_A3_KERNEL)
-        backend.graph_capture_safe = True
-        return backend
-    return add_rms_norm_moe
+    except (AttributeError, KeyError) as exc:
+        raise UnsupportedQwenMoE(f"Missing FlashInfer graph requirements for {QWEN_A3_KERNEL}") from exc
+    if capability != GraphCapability.CAPTURE_SAFE or updates:
+        raise UnsupportedQwenMoE("AddRmsNormMoe requires a CAPTURE_SAFE kernel without graph updates")
+    # Keep dispatch pinned to the kernel whose graph requirements we checked.
+    return partial(add_rms_norm_moe, kernel_id=QWEN_A3_KERNEL)
 
 
 def pack_nz(packed: torch.Tensor) -> torch.Tensor:
@@ -441,11 +388,6 @@ class QwenMoEAdapter(torch.nn.Module):
         super().__init__()
         self.mode = mode
         self.backend = backend
-        try:
-            self.supports_out = "out" in inspect.signature(backend).parameters
-        except (TypeError, ValueError):
-            self.supports_out = False
-        self.graph_capture_safe = getattr(backend, "graph_capture_safe", False) is True
         self._fallback_reasons: set[str] = set()
         mlp = decoder.mlp
         routed = mlp.experts.routed_experts
@@ -553,18 +495,9 @@ class QwenMoEAdapter(torch.nn.Module):
         return reason is None
 
     def run(self, attention: torch.Tensor, residual: torch.Tensor | None):
-        # Both ops are opaque to Dynamo. Only the legacy op splits PIECEWISE;
-        # the capture-safe op records the selected device path in the graph.
-        if self.graph_capture_safe:
-            return torch.ops.vllm.ascend_qwen_moe_capture(attention, residual, self.layer_name)
-        # Allocate in the preceding graph so the next graph replays with
-        # the same two addresses even if eager allocations change order.
-        output = torch.empty_like(attention)
-        residual_out = torch.empty_like(attention)
-        torch.ops.vllm.ascend_qwen_moe_eager(attention, residual, self.layer_name, output, residual_out)
-        return output, residual_out
+        return torch.ops.vllm.ascend_qwen_moe_capture(attention, residual, self.layer_name)
 
-    def forward(self, attention: torch.Tensor, residual: torch.Tensor, *, out=None):
+    def forward(self, attention: torch.Tensor, residual: torch.Tensor):
         # No exception fallback here: errors may be asynchronous after launch.
         return self.backend(
             attention,
@@ -572,7 +505,8 @@ class QwenMoEAdapter(torch.nn.Module):
             *(getattr(self, f"arg_{i}") for i in range(11)),
             top_k=self.top_k,
             epsilon=self.epsilon,
-            **({"out": out} if out is not None else {}),
+            # FlashInfer requires explicit outputs owned by the graph pool during capture.
+            out=(torch.empty_like(attention), torch.empty_like(attention)),
         )
 
 
@@ -639,12 +573,7 @@ def initialize_qwen_moe_adapters(model, config) -> None:
         adapter.layer_name = layer_name
         bind_qwen_moe_adapter(decoder, adapter)
         context[layer_name] = decoder
-        logger.info(
-            "Qwen fused MoE prepared for %s (top_k=%d, graph_capture_safe=%s)",
-            name,
-            adapter.top_k,
-            adapter.graph_capture_safe,
-        )
+        logger.info("Qwen fused MoE prepared for %s (top_k=%d, CAPTURE_SAFE)", name, adapter.top_k)
 
 
 def profile_qwen_moe_workspace(model, max_tokens: int) -> None:

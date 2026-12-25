@@ -219,84 +219,6 @@ class TestQwenMoEAdapter(unittest.TestCase):
         config.kv_transfer_config = None
         self.assertEqual(self.op.configuration_reason(config), "not_prefill_node")
 
-    def test_eager_boundary_rechecks_fallback_and_propagates_failure(self):
-        x, residual = torch.ones(4, 8), torch.full((4, 8), 2.0)
-        adapter = Mock(return_value=(x * 7, residual * 9))
-        layer = NS(_qwen_moe_adapter=adapter)
-        adapter.original_norm = Mock(side_effect=lambda x, r: (x + 1, r + 1))
-        adapter.original_mlp = Mock(side_effect=lambda x: x * 5)
-        self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
-        op = torch.ops.vllm.ascend_qwen_moe_eager
-        y, r = torch.empty_like(x), torch.empty_like(x)
-        adapter.supports_out = False
-        adapter.can_run.return_value = True
-        op(x, residual, "layer", y, r)
-        torch.testing.assert_close(y, x * 7)
-        torch.testing.assert_close(r, residual * 9)
-        adapter.original_mlp.assert_not_called()
-        adapter.can_run.return_value = False
-        op(x, residual, "layer", y, r)
-        torch.testing.assert_close(y, (x + 1) * 5)
-        torch.testing.assert_close(r, residual + 1)
-        adapter.original_mlp.assert_called_once()
-        adapter.original_norm.assert_called_once()
-        adapter.can_run.return_value = True
-        adapter.side_effect = RuntimeError("submitted")
-        with self.assertRaisesRegex(RuntimeError, "submitted"):
-            op(x, residual, "layer", y, r)
-        self.assertEqual(adapter.original_mlp.call_count, 1)
-        # A misconfigured full capture must fail before reaching FlashInfer.
-        with (
-            patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: True), create=True),
-            self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "outside capture"),
-        ):
-            self.op.qwen_moe_eager(NS(device=NS(type="npu")), residual, "layer", y, r)
-
-    def test_eager_writes_to_caller_buffers(self):
-        def backend(x, r, *args, out=None, **kwargs):
-            self.assertIsNotNone(out)
-            out[0].copy_(x * 3)
-            out[1].copy_(r + 2)
-            return out
-
-        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", backend)
-        adapter.can_run = Mock(return_value=True)
-        layer = NS(_qwen_moe_adapter=adapter)
-        self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
-        y, r = torch.empty(4, 2048), torch.empty(4, 2048)
-        for value in (1.0, 3.0):
-            x = torch.full_like(y, value)
-            torch.ops.vllm.ascend_qwen_moe_eager(x, x, "layer", y, r)
-            torch.testing.assert_close(y, x * 3)
-            torch.testing.assert_close(r, x + 2)
-
-    def test_compilation_keeps_one_opaque_moe_boundary_and_rechecks_each_call(self):
-        graphs = []
-        adapter = Mock(supports_out=False, side_effect=lambda x, r: (x * 3, r + 2))
-        layer = NS(_qwen_moe_adapter=adapter)
-        adapter.can_run.return_value = True
-        self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": layer})
-
-        def model(x, residual):
-            y, r = torch.empty_like(x), torch.empty_like(x)
-            torch.ops.vllm.ascend_qwen_moe_eager(x + 1, residual, "layer", y, r)
-            return y * 2, r
-
-        def backend(gm, inputs):
-            graphs.append(gm)
-            return gm.forward
-
-        compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=True)
-        for tokens in (4, 7):
-            value = torch.full((tokens, 8), 2.0)
-            y, r = compiled(value, torch.ones_like(value))
-            torch.testing.assert_close(y, torch.full_like(value, 18))
-            torch.testing.assert_close(r, torch.full_like(value, 3))
-        self.assertEqual(adapter.can_run.call_count, 2)
-        self.assertEqual(len(graphs), 1)
-        boundary = torch.ops.vllm.ascend_qwen_moe_eager
-        self.assertEqual(sum(n.target == boundary for n in graphs[0].graph.nodes), 1)
-
     def test_backend_capture_declaration_pins_only_safe_implementation(self):
         backend = Mock(return_value="fused")
         registry = Mock()
@@ -317,19 +239,20 @@ class TestQwenMoEAdapter(unittest.TestCase):
             ):
                 with self.subTest(declaration=declaration, updates=updates):
                     registry.graph_requirements.return_value = (declaration, updates)
-                    loaded = self.op.load_backend()
-                    self.assertEqual(getattr(loaded, "graph_capture_safe", False) is True, safe)
                     if safe:
-                        self.assertEqual(loaded("input"), "fused")
-                        backend.assert_called_with("input", kernel_id=self.op.QWEN_A3_KERNEL)
+                        self.assertEqual(self.op.load_backend()(1), "fused")
+                        backend.assert_called_once_with(1, kernel_id=self.op.QWEN_A3_KERNEL)
                     else:
-                        self.assertIs(loaded, backend)
-            registry.graph_requirements.side_effect = KeyError("old registry")
-            self.assertIs(self.op.load_backend(), backend)
+                        with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "CAPTURE_SAFE"):
+                            self.op.load_backend()
+            for error in (KeyError("unknown kernel"), AttributeError("missing graph_requirements")):
+                registry.graph_requirements.side_effect = error
+                with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "graph requirements"):
+                    self.op.load_backend()
 
-    def test_capture_boundary_selects_fusion_or_original_and_rejects_unsafe_backend(self):
+    def test_capture_boundary_selects_fusion_or_original(self):
         x, residual = torch.ones(4, 8), torch.full((4, 8), 2.0)
-        adapter = Mock(graph_capture_safe=True, return_value=(x * 7, residual * 9))
+        adapter = Mock(return_value=(x * 7, residual * 9))
         layer = NS(_qwen_moe_adapter=adapter)
         adapter.original_norm = Mock(side_effect=lambda x, r: (x + 1, r + 1))
         adapter.original_mlp = Mock(side_effect=lambda x: x * 5)
@@ -337,48 +260,35 @@ class TestQwenMoEAdapter(unittest.TestCase):
         op = torch.ops.vllm.ascend_qwen_moe_capture
         adapter.can_run.return_value = True
         y, r = op(x, residual, "layer")
-        out = adapter.call_args.kwargs["out"]
-        self.assertEqual(len(out), 2)
-        self.assertNotEqual(out[0].data_ptr(), out[1].data_ptr())
         torch.testing.assert_close(y, x * 7)
         torch.testing.assert_close(r, residual * 9)
         adapter.can_run.return_value = False
         y, r = op(x, residual, "layer")
         torch.testing.assert_close(y, (x + 1) * 5)
         torch.testing.assert_close(r, residual + 1)
-        adapter.graph_capture_safe = False
-        with (
-            patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: True), create=True),
-            self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "CAPTURE_SAFE"),
-        ):
-            self.op.qwen_moe_capture(NS(device=NS(type="npu")), residual, "layer")
         self.assertEqual(adapter.original_mlp.call_count, 1)
 
-    def test_adapter_traces_capture_or_legacy_op_from_fixed_capability(self):
-        for safe in (True, False):
-            with self.subTest(safe=safe):
-                adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock(graph_capture_safe=safe))
-                adapter.layer_name = "layer"
-                adapter.can_run = Mock(return_value=True)
-                adapter.backend = Mock(side_effect=lambda x, r, *args, **kwargs: (x * 3, r + 2))
-                self.op.get_forward_context.return_value = NS(
-                    no_compile_layers={"layer": NS(_qwen_moe_adapter=adapter)}
-                )
-                graphs = []
+    def test_adapter_traces_capture_op_for_dynamic_shapes(self):
+        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock())
+        adapter.layer_name = "layer"
+        adapter.can_run = Mock(return_value=True)
+        adapter.backend = Mock(side_effect=lambda x, r, *args, **kwargs: (x * 3, r + 2))
+        self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": NS(_qwen_moe_adapter=adapter)})
+        graphs = []
 
-                def compiler(gm, inputs, graphs=graphs):
-                    graphs.append(gm)
-                    return gm.forward
+        def compiler(gm, inputs):
+            graphs.append(gm)
+            return gm.forward
 
-                compiled = torch.compile(adapter.run, backend=compiler, fullgraph=True, dynamic=True)
-                for tokens in (4, 7):
-                    x = torch.ones(tokens, 2048)
-                    y, r = compiled(x, x)
-                    torch.testing.assert_close(y, x * 3)
-                    torch.testing.assert_close(r, x + 2)
-                op = torch.ops.vllm.ascend_qwen_moe_capture if safe else torch.ops.vllm.ascend_qwen_moe_eager
-                self.assertEqual(len(graphs), 1)
-                self.assertEqual(sum(n.target == op for n in graphs[0].graph.nodes), 1)
+        compiled = torch.compile(adapter.run, backend=compiler, fullgraph=True, dynamic=True)
+        for tokens in (4, 7):
+            x = torch.ones(tokens, 2048)
+            y, r = compiled(x, x)
+            torch.testing.assert_close(y, x * 3)
+            torch.testing.assert_close(r, x + 2)
+        op = torch.ops.vllm.ascend_qwen_moe_capture
+        self.assertEqual(len(graphs), 1)
+        self.assertEqual(sum(n.target == op for n in graphs[0].graph.nodes), 1)
 
     def test_nz_round_trip_including_signed_nibbles(self):
         # Multiple E/K/N blocks detect permutations a uniform tensor cannot.
@@ -496,6 +406,12 @@ class TestQwenMoEAdapter(unittest.TestCase):
         carriers = decoder.mlp.experts.routed_experts._qwen_moe_carriers
         self.assertEqual(args[4].untyped_storage()._cdata, carriers.w13.untyped_storage()._cdata)
         self.assertEqual(args[7].untyped_storage()._cdata, carriers.w2.untyped_storage()._cdata)
+        y, r = kwargs.pop("out")
+        self.assertIsNot(y, r)
+        for output in (y, r):
+            self.assertEqual(output.shape, attention.shape)
+            self.assertEqual(output.dtype, attention.dtype)
+            self.assertEqual(output.device, attention.device)
         self.assertEqual(kwargs, {"top_k": 8, "epsilon": 1e-6})
         self.assertEqual(adapter.state_dict(), {})
 
@@ -518,7 +434,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
 
         layer = NS(post_attention_layernorm=Norm(), mlp=MLP())
         sibling = NS(post_attention_layernorm=Norm(), mlp=MLP())
-        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock(graph_capture_safe=True))
+        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock())
         adapter.layer_name = "test"
         adapter.can_run = Mock(return_value=True)
         adapter.backend = Mock(side_effect=lambda x, r, *args, **kwargs: (x * 7, r * 9))
@@ -680,10 +596,14 @@ class TestQwenMoEAdapter(unittest.TestCase):
             self.assertIs(config.compilation_config.static_forward_context[layer._qwen_moe_adapter.layer_name], layer)
             layer = layer_type(**make_decoder().__dict__)
             model = NS(named_modules=lambda: [("layers.0", layer)])
-            with patch.object(self.op, "load_backend", side_effect=ImportError("missing optional wheel")):
+            with patch.object(self.op, "load_backend", side_effect=self.op.UnsupportedQwenMoE("missing CAPTURE_SAFE")):
                 self.op.initialize_qwen_moe_adapters(model, make_config())
-            self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
-            self.assertFalse(hasattr(layer.mlp.experts.routed_experts, "_qwen_moe_carriers"))
+                self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
+                self.assertFalse(hasattr(layer.mlp.experts.routed_experts, "_qwen_moe_carriers"))
+                self.op.get_ascend_config.return_value.ascend_fusion_config.qwen_add_rms_norm_moe = "required"
+                layer = layer_type(**make_decoder().__dict__)
+                with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "missing CAPTURE_SAFE"):
+                    self.op.initialize_qwen_moe_adapters(model, make_config())
 
     def test_typed_config_without_loading_worker_dependencies(self):
         root = Path(__file__).resolve().parents[4]

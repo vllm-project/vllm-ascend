@@ -1075,46 +1075,6 @@ def test_visible_device_id_to_physical_device_id():
     [
         CUDAGraphMode.PIECEWISE,
         CUDAGraphMode.FULL_AND_PIECEWISE,
-        CUDAGraphMode.FULL,
-        CUDAGraphMode.FULL_DECODE_ONLY,
-        CUDAGraphMode.NONE,
-    ],
-)
-@pytest.mark.parametrize("prefill_node", [False, True])
-def test_qwen_moe_only_splits_eager_on_piecewise_prefill(mode, prefill_node):
-    compilation_config = CompilationConfig(
-        mode=CompilationMode.VLLM_COMPILE,
-        cudagraph_mode=mode,
-        splitting_ops=["vllm::mla_forward"],
-        cudagraph_capture_sizes=[8, 16],
-    )
-    config = SimpleNamespace(
-        compilation_config=compilation_config,
-        kv_transfer_config=SimpleNamespace(is_kv_producer=prefill_node, is_kv_consumer=not prefill_node),
-        additional_config={"ascend_compilation_config": {}},
-        model_config=SimpleNamespace(enforce_eager=False),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            data_parallel_size=1,
-            all2all_backend="allgather_reducescatter",
-            use_sequence_parallel_moe=False,
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
-        _set_cudagraph_sizes=lambda: None,
-    )
-
-    _setup_compile_backend(config, compile_backend="test_backend")
-
-    splitting = prefill_node and mode.requires_piecewise_compilation()
-    assert compilation_config.splitting_ops.count("vllm::ascend_qwen_moe_eager") == int(splitting)
-    assert "vllm::ascend_qwen_moe_capture" not in compilation_config.splitting_ops
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        CUDAGraphMode.PIECEWISE,
-        CUDAGraphMode.FULL_AND_PIECEWISE,
     ],
 )
 def test_setup_compile_backend_keeps_static_kernel_flags_under_piecewise(mode):

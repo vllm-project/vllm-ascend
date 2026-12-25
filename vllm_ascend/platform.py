@@ -1642,7 +1642,7 @@ def _configure_qwen_moe_piecewise(vllm_config, ascend_config) -> None:
     ):
         return
     if compilation.cudagraph_mode != CUDAGraphMode.PIECEWISE:
-        logger.info("Qwen fused MoE uses PIECEWISE on P; its eager boundary is excluded from capture")
+        logger.info("Qwen fused MoE uses PIECEWISE on dedicated prefill workers")
     compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
     compilation.mode = CompilationMode.VLLM_COMPILE
     # This integration uses explicit FX partitions, not breakable full graphs.
@@ -1771,10 +1771,6 @@ def _setup_compile_backend(
                 "vllm::step5_sparse_attention_forward",
             ]
         )
-        if is_qwen_moe_prefill_node(vllm_config):
-            # Legacy FlashInfer stays outside capture. CAPTURE_SAFE adapters
-            # use ascend_qwen_moe_capture, which must not be a splitting op.
-            compilation_config.splitting_ops.append("vllm::ascend_qwen_moe_eager")
         # npugraph_ex compiles each piece (force_eager) and runs the static/
         # super kernel passes per piece; keep the user's
         # ascend_compilation_config flags untouched for PIECEWISE.
