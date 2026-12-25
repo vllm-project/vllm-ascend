@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -99,14 +100,17 @@ def parallel_groups(monkeypatch):
     return group
 
 
+def test_worker_serialization_resolves_lazy_projection_class():
+    cls = model_kda._get_kda_projection_cls(True)
+    assert ForkingPickler.loads(ForkingPickler.dumps(cls)) is cls
+
+
 @pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
 @pytest.mark.parametrize("group_kind", ["tp", "pcp", "explicit"])
 def test_merged_projection_loads_heads_and_replicates_low_rank_shards(
     monkeypatch, parallel_groups, loader_name, rank, group_kind
 ):
-    from vllm_ascend.models.glm5next.kda_projection import make_kda_input_projection
-
     sizes = [8, 8, 8, 4, 2, 2]
     group = None
     if group_kind == "tp":
@@ -121,7 +125,7 @@ def test_merged_projection_loads_heads_and_replicates_low_rank_shards(
         group = SimpleNamespace(world_size=4, rank_in_group=rank)
     else:
         parallel_groups.rank_in_group = rank
-    layer = make_kda_input_projection(
+    layer = model_kda._make_kda_input_projection(
         3, sizes, use_pcp_head_sharding=group_kind == "pcp", tp_group=group, bias=False, params_dtype=torch.float32
     )
     weights = [
