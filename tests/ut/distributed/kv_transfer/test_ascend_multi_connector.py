@@ -272,7 +272,7 @@ def test_hisparse_store_rejects_pd_roles_before_constructing_children(target, pd
         child = transfer.kv_connector_extra_config["connectors"][0 if target == "hisparse" else 1]
         child["kv_role"] = pd_role
 
-    error = "one PD transport" if target == "outer" and pd_role == "kv_consumer" else "PD disaggregation is unsupported"
+    error = "PD transport" if target == "outer" and pd_role == "kv_consumer" else "PD disaggregation is unsupported"
     with (
         patch.object(MultiConnector, "__init__") as initialize_children,
         pytest.raises(ValueError, match=error),
@@ -1002,31 +1002,44 @@ def test_decode_capacity_rejects_active_or_incompatible_children(index, setting,
 
 @pytest.mark.parametrize("name", ["OtherPDConnector", "HiSparseConnector", "AscendStoreConnector"])
 def test_decode_capacity_rejects_unsupported_transport_before_creating_children(name):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import is_hisparse_decode_store
-
     config = _decode_capacity_config()
     transfer = config.kv_transfer_config
     transfer.kv_connector_extra_config["connectors"][1]["kv_connector"] = name
-    assert is_hisparse_decode_store(transfer)
     with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="supported PD transport"):
         AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
     init.assert_not_called()
 
 
-@pytest.mark.parametrize("invalid", ["order", "duplicate", "role", "custom", "mirror"])
+@pytest.mark.parametrize("store_position", [0, 1, 2])
+def test_decode_capacity_rejects_pd_before_hisparse(store_position):
+    config = _decode_capacity_config()
+    children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[0], children[1] = children[1], children[0]
+    children.insert(store_position, children.pop())
+    with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="must precede"):
+        AscendMultiConnector(config, KVConnectorRole.WORKER, None)
+    init.assert_not_called()
+
+
+@pytest.mark.parametrize("index", [0, 1, 2], ids=["hisparse", "pd", "store"])
+def test_decode_capacity_rejects_producer_capability(index):
+    config = _decode_capacity_config()
+    transfer = config.kv_transfer_config
+    transfer.kv_connector_extra_config["connectors"][index]["kv_role"] = "kv_both"
+    assert transfer.is_kv_consumer and transfer.is_kv_producer
+    with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="consumer-only"):
+        AscendMultiConnector(config, KVConnectorRole.WORKER, None)
+    init.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", ["duplicate", "custom"])
 def test_decode_capacity_rejects_invalid_topology_before_creating_children(invalid):
     config = _decode_capacity_config()
     children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
-    if invalid == "order":
-        children.reverse()
-    elif invalid == "duplicate":
+    if invalid == "duplicate":
         children.append(children[-1])
-    elif invalid == "role":
-        children[1]["kv_role"] = "kv_both"
-    elif invalid == "custom":
-        children[2]["kv_connector_module_path"] = "custom"
     else:
-        config.attention_config.hisparse_config.eager_host_mirror = False
+        children[2]["kv_connector_module_path"] = "custom"
     with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="HiSparse Decode"):
         AscendMultiConnector(config, KVConnectorRole.WORKER, None)
     init.assert_not_called()
@@ -1045,26 +1058,13 @@ def test_decode_capacity_rejects_local_prefix_caching_before_creating_children()
     factory.return_value.assert_not_called()
 
 
-def test_decode_capacity_requires_transfer_config():
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import (
-        validate_hisparse_decode_topology,
-    )
-
-    with pytest.raises(ValueError, match="kv_transfer_config"):
-        validate_hisparse_decode_topology(SimpleNamespace(kv_transfer_config=None))
-
-
 def _decode_capacity_children(config):
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import (
-        validate_hisparse_decode_topology,
-    )
     from vllm_ascend.hisparse.connector import HiSparseConnector
 
-    validate_hisparse_decode_topology(config)
     with patch.object(
         KVConnectorFactory,
         "get_connector_class",
@@ -1123,6 +1123,7 @@ def test_decode_capacity_forwards_local_decode_benchmark():
 @pytest.mark.parametrize("load_async", [False, True])
 def test_decode_capacity_store_skips_request_kv(backend, load_async, monkeypatch):
     import torch
+    from vllm.config.attention import HiSparseConfig
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -1138,6 +1139,7 @@ def test_decode_capacity_store_skips_request_kv(backend, load_async, monkeypatch
     store["kv_connector_extra_config"].update(backend=backend, load_async=load_async)
     config = create_vllm_config()
     config.kv_transfer_config = KVTransferConfig(**store)
+    config.attention_config.hisparse_config = HiSparseConfig(eager_host_mirror=False)
     config.cache_config.enable_prefix_caching = False
     # Use a nonzero TP rank to avoid opening the rank-zero lookup socket.
     config.parallel_config.tensor_parallel_size = 2
@@ -1192,19 +1194,26 @@ def test_decode_capacity_store_skips_request_kv(backend, load_async, monkeypatch
         assert backend_cls.return_value.method_calls == [call.ensure_initialized()]
 
 
-@pytest.mark.parametrize("fail_init", [False, True])
-@pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
-def test_decode_capacity_unwinds_pd_before_hisparse(fail_init, layerwise):
+@pytest.mark.parametrize("fail_init", [False, True], ids=["shutdown", "rollback"])
+@pytest.mark.parametrize(
+    ("store_position", "layerwise"),
+    [(2, False), (2, True), (1, True), (0, False)],
+    ids=["last-pull", "last-push", "middle-push", "first-pull"],
+)
+def test_decode_capacity_unwinds_pd_before_hisparse(store_position, layerwise, fail_init):
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
     from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeBaseConnector, MooncakeConnectorV2
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 
     config = _decode_capacity_config()
+    config.attention_config.hisparse_config.eager_host_mirror = False
     config.model_config = None
     config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=1)
     entries = config.kv_transfer_config.kv_connector_extra_config["connectors"]
     entries[1]["kv_connector_extra_config"]["use_layerwise"] = layerwise
+    entries.insert(store_position, entries.pop())
     cache = SimpleNamespace(
         hisparse_host_num_blocks=8,
         kv_cache_groups=[
@@ -1212,24 +1221,28 @@ def test_decode_capacity_unwinds_pd_before_hisparse(fail_init, layerwise):
             SimpleNamespace(enable_kv_transfer=True, role="hisparse_indexer"),
         ],
     )
-    source, store = MagicMock(), MagicMock()
-    if fail_init:
-        store.side_effect = RuntimeError("MemCache init failed")
+    source = MagicMock()
+    store = MagicMock(return_value=MagicMock(spec=AscendStoreConnector))
+    factories = [source, MooncakeConnectorV2]
+    factories.insert(store_position, store)
     calls = []
     source.return_value.shutdown.side_effect = lambda: calls.append("hisparse")
     store.return_value.shutdown.side_effect = lambda: calls.append("store")
     expected_worker = "_HiSparsePushWorker" if layerwise else "_HiSparsePDWorker"
     with (
-        patch.object(KVConnectorFactory, "get_connector_class", side_effect=[source, MooncakeConnectorV2, store]),
+        patch.object(KVConnectorFactory, "get_connector_class", side_effect=factories),
         patch.object(MultiConnector, "all_children_support_hma", return_value=True),
         patch.object(hisparse_pd, expected_worker, autospec=True) as worker,
         patch.object(AscendMultiConnector, "_configure_draft_host_mirror_save_hook") as configure_hook,
         patch.object(MooncakeBaseConnector, "shutdown", side_effect=lambda: calls.append("pd")),
     ):
         if fail_init:
-            with pytest.raises(RuntimeError, match="MemCache init failed"):
+            # Fail the last constructor after both earlier children are live.
+            failing = store if store_position == 2 else worker
+            failing.side_effect = RuntimeError("init failed")
+            with pytest.raises(RuntimeError, match="init failed"):
                 AscendMultiConnector(config, KVConnectorRole.WORKER, cache)
-            assert calls == ["pd", "hisparse"]
+            assert calls == (["pd", "hisparse"] if store_position == 2 else ["store", "hisparse"])
         else:
             connector = AscendMultiConnector(config, KVConnectorRole.WORKER, cache)
             configure_hook.assert_not_called()
@@ -1237,7 +1250,7 @@ def test_decode_capacity_unwinds_pd_before_hisparse(fail_init, layerwise):
             connector.shutdown()
             assert calls == ["store", "pd", "hisparse"]
         worker.assert_called_once()
-        if layerwise:
+        if layerwise and (not fail_init or store_position == 2):
             worker.return_value.shutdown.assert_called_once_with()
 
 
@@ -1251,6 +1264,8 @@ def test_decode_capacity_unwinds_pd_before_hisparse(fail_init, layerwise):
     ],
 )
 def test_decode_capacity_retries_shutdown_without_freeing_live_host_memory(failures, first, retry):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
     calls = []
     pending = set(failures)
 
@@ -1263,8 +1278,8 @@ def test_decode_capacity_retries_shutdown_without_freeing_live_host_memory(failu
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._decode_capacity = True
     connector._connectors = []
-    for name in ("hisparse", "pd", "store"):
-        child = MagicMock()
+    for name in ("hisparse", "store", "pd"):
+        child = MagicMock(spec=AscendStoreConnector) if name == "store" else MagicMock()
         child.shutdown.side_effect = lambda name=name: close(name)
         connector._connectors.append(child)
     with pytest.raises(RuntimeError, match=failures[-1]) as error:

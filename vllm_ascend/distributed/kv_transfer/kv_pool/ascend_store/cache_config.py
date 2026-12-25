@@ -36,6 +36,27 @@ def is_capacity_only(vllm_config: VllmConfig) -> bool:
     )
 
 
+def validate_hisparse_decode_store(config: VllmConfig) -> None:
+    """Check the expanded AscendStore config before constructing any connector."""
+    if not is_capacity_only(config):
+        raise ValueError(
+            "HiSparse Decode requires capacity-only AscendStore: set enable_lookup=false, "
+            "save_decode_cache=false, omit store_tp_size and use --no-enable-prefix-caching on Decode"
+        )
+    transfer = config.kv_transfer_config
+    assert transfer is not None
+    store = transfer.kv_connector_extra_config
+    if (
+        str(store.get("backend", "mooncake")).lower() not in ("memcache", "mooncake")
+        or store.get("use_layerwise", False) is not False
+        or "consumer_is_to_put" in store
+        or "consumer_is_to_load" in store
+    ):
+        raise ValueError(
+            "HiSparse Decode requires backend=memcache or mooncake, use_layerwise=false without legacy options"
+        )
+
+
 class PoolCachePolicy:
     """Shared transfer settings and block layout for the pool scheduler and worker."""
 

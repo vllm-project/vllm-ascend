@@ -389,7 +389,9 @@ apply only when Decode pooling is disabled.
 
 - On Prefill, add `AscendStoreConnector` with `enable_lookup=true` to the
   `kv_producer` MultiConnector. Keep HiSparse on Decode only.
-- On Decode, use `--no-enable-prefix-caching` and `eager_host_mirror=true`.
+- On Decode, use `--no-enable-prefix-caching` for AscendStore capacity-only mode.
+  The Store does not read the HiSparse Host mirror, so it adds no
+  `eager_host_mirror` requirement.
   Disable Store lookup and saves, and omit `store_tp_size`. Either `load_async`
   setting is valid because this Store never loads request KV.
 - Keep `transfer_backend=memfabric` on `MooncakeConnectorV2` for either pool
@@ -401,8 +403,10 @@ For Qwen3.8-Flash-Next, match the speculative decoding method and
 `num_speculative_tokens` on both endpoints. A mismatch can cause missing
 draft layers or incompatible KV block sizes on the first request.
 
-Use the following built-in connectors in this order with
-`--kv-transfer-config`. Choose the Host pool size for your workload.
+In `--kv-transfer-config`, use `kv_consumer` for the parent and all three
+built-in connectors. Place `HiSparseConnector` before `MooncakeConnectorV2`.
+`AscendStoreConnector` can appear anywhere. Choose the Host pool size for
+your workload.
 
 ```json
 {
