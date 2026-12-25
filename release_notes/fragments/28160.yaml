@@ -8,4 +8,5 @@ entries:
       tokens). Speculative decoding steps now keep their full width: a newly
       scheduled decode step is no longer shortened, and a running step no
       longer loses draft tokens, while long prefill chunks are still capped.
-      No configuration change is required.
+      This applies to the default scheduler and to the data-parallel
+      balance-scheduled deployment. No configuration change is required.

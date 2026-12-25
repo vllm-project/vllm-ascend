@@ -682,6 +682,41 @@ def test_balance_schedule_waiting_and_running_paths():
     scheduler.schedule(throttle_prefills=True)
 
 
+def test_balance_long_prefill_threshold_does_not_trim_a_running_decode_step():
+    """A running decode step keeps its draft width; a prefill chunk is still capped.
+
+    ``BalanceScheduler`` keeps a third copy of upstream's ``schedule()``, and its
+    RUNNING loop applied the long-prefill cap to a spec-decode step as well. A
+    running step with pending drafts is not a prefill chunk, so the cap must not
+    shorten it: capping it does not shorten the work, it shortens the draft
+    width (the request schedules ``threshold - 1`` drafts while its peers keep
+    the full width), so the batch ends up with a ragged spec width. Same policy
+    as upstream vllm-project/vllm#74164.
+    """
+    scheduler = _make_balance_scheduler()
+    scheduler.num_spec_tokens = 2
+    scheduler.dynamic_sd_lookup = None
+    # 0 < threshold < 1 + num_spec_tokens: the threshold lands inside the step width.
+    scheduler.scheduler_config.long_prefill_token_threshold = 2
+
+    decoding = _create_requests(1, num_tokens=1, max_tokens=8)[0]
+    scheduler.add_request(decoding)
+    first = scheduler.schedule()
+    scheduler.update_from_output(first, _make_output(scheduler))
+    # The drafter produced two draft tokens for this decode step.
+    decoding.spec_token_ids = [1, 2]
+
+    # A genuine prefill chunk in the same step: the cap still has work to do.
+    prefilling = _create_requests(1, num_tokens=32, max_tokens=8, id_offset=1)[0]
+    scheduler.add_request(prefilling)
+
+    out = scheduler.schedule()
+
+    assert out.num_scheduled_tokens[decoding.request_id] == 3
+    assert out.scheduled_spec_decode_tokens[decoding.request_id] == [1, 2]
+    assert out.num_scheduled_tokens[prefilling.request_id] == 2
+
+
 def test_balance_schedule_records_iteration_details_when_logging_enabled():
     scheduler = _make_balance_scheduler()
     scheduler.observability_config.enable_logging_iteration_details = True
