@@ -21,6 +21,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.deepseek_v4.mm_preprocess import (
     IMAGE_PLACEHOLDER,
     IMAGE_SENTINEL_BASE_ID,
@@ -30,6 +31,7 @@ from vllm_ascend.models.deepseek_v4.mm_preprocess import (
     image_sentinel_mask,
 )
 from vllm_ascend.models.deepseek_v4.model import AscendDeepseekV4ForCausalLM
+from vllm_ascend.models.deepseek_v4.rl_lifecycle import vision_rl_enabled
 from vllm_ascend.models.deepseek_v4.vision import (
     DeepseekV4Aligner,
     DeepseekV4ViT,
@@ -87,7 +89,7 @@ class AscendDeepseekV4ForConditionalGeneration(
             self.image_newline: nn.Parameter | None = None
             self.image_pad: nn.Parameter | None = None
             if image_enabled:
-                self.vision = DeepseekV4ViT(config)
+                self.vision = DeepseekV4ViT(config, use_fused=vision_rl_enabled(vllm_config, get_ascend_config()))
                 self.aligner = DeepseekV4Aligner(config)
                 for name in (
                     "image_start",

@@ -41,6 +41,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -87,6 +88,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 )
 from vllm_ascend.models.deepseek_v4.compressor import Compressor
 from vllm_ascend.models.deepseek_v4.indexer import DeepseekV4Indexer
+from vllm_ascend.models.deepseek_v4.rl_lifecycle import vision_rl_enabled
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
@@ -461,6 +463,24 @@ def _get_llama_4_scaling(
     return scaling[..., None, None]
 
 
+class DeepseekV4OProjection(RowParallelLinear):
+    """Keep BF16 projection outputs, accumulating only the TP sum in FP32."""
+
+    def __init__(self, *args, reduce_results=True, **kwargs):
+        super().__init__(*args, reduce_results=False, **kwargs)
+        if self.return_bias:
+            raise ValueError("DeepSeek V4 output projection does not support returning bias")
+        self.reduce_o_projection = reduce_results
+
+    def forward(self, input_):
+        output = super().forward(input_)
+        if self.reduce_o_projection and self.tp_size > 1:
+            # BF16 TP summation can round identical rows differently when
+            # their buffer offsets select different reduction partitions.
+            output = tensor_model_parallel_all_reduce(output.float()).to(output.dtype)
+        return output
+
+
 class DeepseekV4Attention(nn.Module):
     def __init__(
         self,
@@ -538,7 +558,10 @@ class DeepseekV4Attention(nn.Module):
         # npu_transpose_batchmatmul / npu_transpose_quant_batchmatmul,
         # so the weight must remain ND.
         self.wo_a.skip_weight_nz_conversion = True
-        self.wo_b = RowParallelLinear(
+        projection_cls = (
+            DeepseekV4OProjection if vision_rl_enabled(vllm_config, get_ascend_config()) else RowParallelLinear
+        )
+        self.wo_b = projection_cls(
             self.n_groups * config.o_lora_rank,
             self.dim,
             bias=False,
@@ -1053,6 +1076,9 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         self.config = config
         self.quant_config = quant_config
 
+        self.vision_rl = vision_rl_enabled(vllm_config, get_ascend_config())
+        # V2 restores the layout once in verl before IPC stages the first bucket.
+        self._restore_on_load = self.vision_rl and not vllm_config.use_v2_model_runner
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
@@ -1139,6 +1165,11 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
         self.model._set_aux_hidden_state_layers(layers)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        vision_rl = getattr(self, "vision_rl", False)
+        if vision_rl and self._restore_on_load:
+            from .rl_lifecycle import restore_expert_checkpoint_layout
+
+            restore_expert_checkpoint_layout(self)
         rocm_aiter_moe_shared_expert_enabled = rocm_aiter_ops.is_fusion_moe_shared_experts_enabled()
         rocm_aiter_moe_shared_expert_enabled = getattr(get_ascend_config(), "mix_placement", False)
         stacked_params_mapping = [
@@ -1215,6 +1246,10 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             # ``e_score_correction_bias`` unset, but the checkpoint still ships
             # a router bias for them. Skip it instead of raising a KeyError.
             if name.endswith(".gate.e_score_correction_bias") and name not in params_dict:
+                continue
+
+            # Bridge exports zero hash-table buffers for score-routed layers.
+            if vision_rl and name.endswith(".gate.tid2eid") and name not in params_dict:
                 continue
 
             if "sink" in name:

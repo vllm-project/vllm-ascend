@@ -53,6 +53,7 @@ class AscendModelState(DefaultModelState):
     pcp_context: "AscendPCPAttentionContext | None" = None
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
+    vision_span_modulus: int = 0
     device_metadata: "TargetDeviceMetadata | None" = None
 
     def finish_execution(self, *, failed: bool) -> None:
@@ -284,7 +285,20 @@ class AscendModelState(DefaultModelState):
         build_metadata: Callable[..., Any] = build_attn_metadata
         if self.device_metadata is not None:
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
+        mm_ranges = None
+        if (
+            self.vision_span_modulus
+            and self.model_config.is_mm_prefix_lm
+            and self.encoder_cache is not None
+            and not input_batch.is_dummy
+        ):
+            from vllm_ascend.models.deepseek_v4.rl_lifecycle import image_ranges
+
+            mm_ranges = image_ranges(
+                input_batch.req_ids[:num_actual_reqs], self.encoder_cache.mm_features, self.vision_span_modulus
+            )
         self.attn_metadata = build_metadata(
+            mm_req_doc_ranges=mm_ranges,
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_actual_reqs=num_actual_reqs,
