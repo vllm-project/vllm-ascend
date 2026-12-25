@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib
 import time
 from types import MethodType
+from typing import Any
 
 import pytest
 
@@ -211,6 +212,8 @@ def test_a_store_double_without_the_classifier_takes_the_plain_get_path():
     auto_created.get.return_value = [0, 0]
 
     class Injected:
+        get_with_writer_state: Any
+
         def get(self, keys, addrs, sizes):
             return [0, 0]
 
