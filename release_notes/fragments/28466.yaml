@@ -1,0 +1,8 @@
+pr: 28466
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, users with the optional V7 CCU extension and A5 MemFabric
+      can set `enable_hisparse_ccu_prefetch` to `true` in `--additional-config`
+      to prefetch FP8 HiSparse follower KV rows over both CCU ports.
+      The option defaults to `false`.
