@@ -3,10 +3,11 @@ entries:
   - category: feature
     text: >-
       Add an opt-in hybrid paged-verify backend for Gemma4 head_dim=512 MTP
-      verify layers. FULL cudagraph capture/replay and eager prefill/mixed
-      steps use flash-attention-npu v4, while single-query decode steps and
-      the fallback keep expanded PagedAttention; FULL_DECODE_ONLY uses the
-      expanded PagedAttention view for both graph capture and replay; other
-      graph modes use flash-attention-npu v4 varlen paged attention. Enable it
-      with `large_head_paged_verify_config`; the legacy
-      `b1_paged_verify_config` key is a deprecated alias.
+      verify layers. With `large_head_paged_verify_config` enabled, FULL
+      cudagraph capture/replay and eager prefill/mixed steps run on
+      flash-attention-npu v4, while single-query decode steps and the fallback
+      keep expanded PagedAttention; FULL_DECODE_ONLY uses the expanded
+      PagedAttention view for capture and replay and rejects `"backend": "fa4"`,
+      and other graph modes capture with expanded PagedAttention and use v4 in
+      eager steps. The legacy `b1_paged_verify_config` key is a deprecated
+      alias.
