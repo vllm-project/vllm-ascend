@@ -834,3 +834,51 @@ def test_direct_target_mirror_survives_legal_draft_writes(
             graph.reset()
         backend.unpin_tensor(registered)
         pool.free_blocks(target_pages if shared_group else [*target_pages, *draft_pages])
+
+
+def test_ccu_three_followers_replay_with_padding():
+    from types import SimpleNamespace as NS
+
+    from vllm_ascend.hisparse.ccu_prefetch import CcuPrefetch
+
+    pytest.importorskip("_hisparse_ccu")
+    host = allocate_mapped_host((3, 256, 656), torch.uint8)
+    host.random_(0, 256)
+    mapping = host._hisparse_registration
+    slab = torch.zeros((2, 3, 130, 656), device="npu", dtype=torch.uint8)
+    source = torch.tensor([[50, 0], [17, 91]], device="npu", dtype=torch.int32)
+    dest = torch.tensor([[129, 127], [0, 255]], device="npu", dtype=torch.int32)
+    counts = torch.zeros(2, device="npu", dtype=torch.int32)
+    members = [NS(device=slab.device, row_width=656, kv_dtype=torch.float8_e4m3fn) for _ in range(4)]
+    leader = members[0]
+    leader.index_group = NS(leader=leader, followers=members[1:], shared_topk=NS(swap_host_physical_rows=source))
+    for i, layer in enumerate(members[1:]):
+        layer.cache_ops = HiSparseNPUOps(mapping)
+        layer.host_cache = host[i].view(torch.float8_e4m3fn)
+        layer.hot = NS(cache=slab[:, i, :128].view(torch.float8_e4m3fn))
+
+    def gather():
+        for layer in members[1:]:
+            layer.cache_ops.hisparse_gather_compact(layer.host_cache, layer.hot.cache, source, dest, counts)
+
+    handle = NS(runtime=leader, draft_layer=False, prefetch_decode_group=True)
+    owner = CcuPrefetch.bind([handle])
+    assert owner is not None
+    try:
+        gather()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            gather()
+        for n in (2, 0, 1):
+            counts.fill_(n)
+            slab.zero_()
+            graph.replay()
+            expected = torch.zeros(slab.shape, dtype=slab.dtype)
+            src = source.cpu()[:, :n].long().flatten()
+            dst = dest.cpu()[:, :n].long().flatten()
+            for i in range(3):
+                expected[dst // 128, i, dst % 128] = host[i, src]
+            assert torch.equal(slab.cpu(), expected)
+    finally:
+        owner.close()
+        mapping.close()

@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HiSparse NPU cache operations and fixed resolver workspaces.
 
-Decode planning and payload copies stay on the NPU, including during ACL graph
-replay. Workspaces are owned by the bound cache operations.
+Workspaces are owned by the bound cache operations.
 """
 
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.triton_utils import triton
@@ -25,6 +25,10 @@ from vllm_ascend.ops.triton.hisparse import (
     pack_written_slot_keys,
     scatter_packed_kv_kernel,
 )
+
+if TYPE_CHECKING:
+    from vllm_ascend.hisparse.ccu_prefetch import CcuGroup
+
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
@@ -137,6 +141,7 @@ class HiSparseNPUOps:
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         self.host_mapping = host_mapping
+        self.ccu_prefetch: tuple[CcuGroup, int] | None = None
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
@@ -312,6 +317,10 @@ class HiSparseNPUOps:
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
+        if self.ccu_prefetch is not None:
+            group, index = self.ccu_prefetch
+            if group.gather(index, miss_global_indices, miss_hot_indices, miss_counts):
+                return
         self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
 
     def hisparse_gather_plan(

@@ -11,13 +11,17 @@ from copy import copy
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as _core
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.backend import initialize_worker_dma
+from vllm_ascend.hisparse.ccu_prefetch import CcuPrefetch
 from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_memfabric_pd
 
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     async_restore = False
     _restore_executor = None
+    _ccu_prefetch: CcuPrefetch | None = None
 
     def initialize(
         self,
@@ -37,6 +41,9 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         if shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):
             manager = AscendHiSparseOffloadManager.from_host_pool(pool)
             is_host_writer = manager.is_host_writer
+        use_ccu = get_ascend_config().enable_hisparse_ccu_prefetch
+        if use_ccu and (manager is not None or not is_950()):
+            raise ValueError("HiSparse CCU prefetch requires Ascend 950 and rank-local Host KV")
         host_leader_kwargs = {"host_leader_rank": host_leader_rank}
         super().initialize(
             cache_handles,
@@ -54,6 +61,14 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         self._host_write_sync = (
             torch.zeros(1, dtype=torch.int32, device=device) if self.shared_host_region is not None else None
         )
+
+        if use_ccu:
+            try:
+                self._ccu_prefetch = CcuPrefetch.bind(cache_handles)
+            except Exception:
+                # Core's registration error handler owns unbinding and unpinning.
+                self._initialized = False
+                raise
 
     def _init_dma(self):
         super()._init_dma()
@@ -107,6 +122,9 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             self._restore_stream.synchronize()
             del self._restore_worker
             self._restore_executor = None
+        if self._ccu_prefetch is not None:
+            self._ccu_prefetch.close()
+            self._ccu_prefetch = None
         super().shutdown()
 
     def _copy_pages(self, transfers):
