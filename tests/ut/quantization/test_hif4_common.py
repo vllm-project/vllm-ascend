@@ -53,21 +53,27 @@ def test_hif4_quant_type_values_are_stable():
 
 
 def test_hif4_parser_mappings():
-    settings = QuantTypeMapping.get_quant_settings()
-    x2_dtype = get_hif4_x2_dtype()
-    scale_dtype = get_hif4_scale_dtype()
-    assert settings["W4A4_HIF4"] == {
-        "act_quant_type": x2_dtype,
-        "weight_quant_type": x2_dtype,
-        "scale_dtype": scale_dtype,
-        "per_token_scale_dtype": scale_dtype,
-    }
-    assert settings["W4A8_HIFP4_MXFP8"] == {
-        "act_quant_type": torch.float8_e4m3fn,
-        "weight_quant_type": x2_dtype,
-        "scale_dtype": scale_dtype,
-        "per_token_scale_dtype": torch_npu.float8_e8m0fnu,
-    }
+    # These dtypes are provided by the CANN 9.3.0 torch_npu stack; older
+    # builds and CPU-only CI do not expose them, so stub them for this test.
+    with (
+        patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True),
+        patch.object(torch_npu, "hifloat4_scale", torch.float32, create=True),
+    ):
+        settings = QuantTypeMapping.get_quant_settings()
+        x2_dtype = get_hif4_x2_dtype()
+        scale_dtype = get_hif4_scale_dtype()
+        assert settings["W4A4_HIF4"] == {
+            "act_quant_type": x2_dtype,
+            "weight_quant_type": x2_dtype,
+            "scale_dtype": scale_dtype,
+            "per_token_scale_dtype": scale_dtype,
+        }
+        assert settings["W4A8_HIFP4_MXFP8"] == {
+            "act_quant_type": torch.float8_e4m3fn,
+            "weight_quant_type": x2_dtype,
+            "scale_dtype": scale_dtype,
+            "per_token_scale_dtype": torch_npu.float8_e8m0fnu,
+        }
 
 
 def test_hif4_parser_mapping_is_lazy():
@@ -82,6 +88,21 @@ def test_hif4_parser_mapping_is_lazy():
         assert settings["W4A4_HIF4"]["act_quant_type"] == torch.uint8
         x2.assert_called_once_with()
         scale.assert_called_once_with()
+
+
+def test_hif4_parser_mapping_membership_is_lazy():
+    settings = QuantTypeMapping.get_quant_settings()
+    with (
+        patch.object(quant_parser, "get_hif4_x2_dtype", side_effect=AssertionError("resolved x2")) as x2,
+        patch.object(quant_parser, "get_hif4_scale_dtype", side_effect=AssertionError("resolved scale")) as scale,
+    ):
+        assert "W8A8_MXFP8" in settings
+        assert "W4A4_HIF4" in settings
+        assert "W4A8_HIFP4_MXFP8" in settings
+        assert "W4A4_MXFP4" in settings
+        assert "NOT_A_QUANT_TYPE" not in settings
+    x2.assert_not_called()
+    scale.assert_not_called()
 
 
 def test_hif4_dtype_getters_resolve_on_call_without_fallback():
@@ -103,6 +124,16 @@ def test_hif4_moe_quant_params():
     assert params.is_quant
     assert params.is_mxfp
     assert not params.dispatch_with_quant
+
+
+def test_hif4_moe_quant_params_report_hif4_dtypes():
+    params = MoEQuantParams(quant_type=QuantType.W4A4HIF4)
+    with (
+        patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True),
+        patch.object(torch_npu, "hifloat4_scale", torch.float32, create=True),
+    ):
+        assert params.get_dst_type is torch.uint8
+        assert params.get_scale_type is torch.float32
 
 
 def test_w4a8_hif4_type_is_registered_but_has_no_moe_params():
