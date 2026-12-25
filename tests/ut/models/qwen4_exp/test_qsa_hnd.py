@@ -8,29 +8,28 @@ from typing import Any
 
 import pytest
 import torch
+from vllm.config import CacheConfig
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+from vllm_ascend.distributed.kv_transfer.utils.kv_layout import prefer_transfer_layout
 from vllm_ascend.models.qwen4_exp import cache_config, gbsa, gbsa_union
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 from vllm_ascend.ops.triton.qwen4_exp import qsa as triton_qsa
 
 
-@pytest.mark.parametrize(
-    ("layout", "expected_shape"),
-    [
-        ("NHD", (6, 128, 2, 256)),
-        ("HND", (6, 2, 128, 256)),
-        ("LBHNC", (6, 2, 128, 256)),
-        ("BLHNC", (6, 2, 128, 256)),
-    ],
-)
-def test_make_qsa_kernel_page_cache_respects_kv_layout(layout: str, expected_shape: tuple[int, ...]) -> None:
+def _make_qsa_pages(layout: str, heads: int) -> tuple[torch.Tensor, torch.Tensor]:
     dtype = torch.bfloat16
     dtype_size = 2
-    kernel_size, heads, head_size, num_blocks, manager_block_size = 128, 2, 256, 3, 256
+    kernel_size, head_size, num_blocks, manager_block_size = 128, 256, 3, 256
     page_bytes = kernel_size * heads * head_size * dtype_size
     block_stride = (manager_block_size // kernel_size) * 2 * page_bytes
     backing = torch.zeros(num_blocks * block_stride, dtype=torch.int8)
 
-    key, value = cache_config.make_qsa_kernel_page_cache(
+    return cache_config.make_qsa_kernel_page_cache(
         backing,
         dtype=dtype,
         num_blocks=num_blocks,
@@ -44,13 +43,45 @@ def test_make_qsa_kernel_page_cache_respects_kv_layout(layout: str, expected_sha
         kv_cache_layout=layout,
     )
 
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_qsa_mooncake_layout_and_transfer_shape_without_env_override(monkeypatch, tp_size) -> None:
+    monkeypatch.setattr(cache_config.envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
+    monkeypatch.setattr(KVConnectorFactory, "get_connector_class", lambda _: MooncakeConnectorV2)
+    config: Any = SimpleNamespace(
+        model_config=SimpleNamespace(use_mla=False),
+        cache_config=CacheConfig(),
+        kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnectorV2"),
+    )
+    supported = [layout.name for layout in AscendQSABackend.supported_kv_cache_layouts()]
+    layout = resolve_kv_cache_layout(config, [prefer_transfer_layout(config, supported)])
+    assert layout.name == "BLHNC"
+
+    heads = 2 // tp_size
+    spec = FullAttentionSpec(block_size=256, num_kv_heads=heads, head_size=256, head_size_v=256, dtype=torch.bfloat16)
+    for cache in _make_qsa_pages(layout.name, heads):
+        shape = MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, cache, layout.name)
+        assert shape == (heads, 128, 256)
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected_shape"),
+    [
+        ("NHD", (6, 128, 2, 256)),
+        ("HND", (6, 2, 128, 256)),
+        ("LBHNC", (6, 2, 128, 256)),
+        ("BLHNC", (6, 2, 128, 256)),
+    ],
+)
+def test_make_qsa_kernel_page_cache_respects_kv_layout(layout: str, expected_shape: tuple[int, ...]) -> None:
+    key, value = _make_qsa_pages(layout, heads=2)
     assert tuple(key.shape) == expected_shape
     assert tuple(value.shape) == expected_shape
     # Interleaved K/V page stride is always 2 * page_elems regardless of HND vs NHD.
-    expected_page_stride = 2 * kernel_size * heads * head_size
+    expected_page_stride = 2 * 128 * 2 * 256
     assert key.stride(0) == expected_page_stride
     assert value.stride(0) == expected_page_stride
-    assert value.data_ptr() - key.data_ptr() == page_bytes
+    assert value.data_ptr() - key.data_ptr() == expected_page_stride * key.element_size() // 2
 
 
 @pytest.mark.parametrize(
@@ -167,7 +198,7 @@ def test_reshape_kv_cache_v2_uses_connector_resolved_hnd_without_env_override(mo
     from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
     from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 

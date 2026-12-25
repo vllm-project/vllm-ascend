@@ -117,6 +117,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     plan_sparse_kv_offload_memory,
 )
+from vllm_ascend.distributed.kv_transfer.utils.kv_layout import prefer_transfer_layout
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
@@ -1439,6 +1440,10 @@ class NPUWorker(GPUWorker):
             allocator = CaMemAllocator.get_instance()
             return allocator.use_memory_pool(tag=tag)
         return nullcontext()
+
+    def get_supported_kv_cache_layouts(self) -> list[str]:
+        """Report backend capabilities with the connector's fallback preference."""
+        return prefer_transfer_layout(self.vllm_config, super().get_supported_kv_cache_layouts())
 
     def set_kv_cache_layout(self, kv_cache_layout: str, cp_kv_cache_interleave_size: int) -> None:
         """Apply the resolved interleave to draft configs before workspace profiling."""

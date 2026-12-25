@@ -3,11 +3,16 @@
 import json
 import os
 import unittest
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import torch
+from vllm import envs
 
+from vllm_ascend.distributed.kv_transfer.utils import kv_layout
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     QOS_KEY,
     as_uint64_transfer_array,
@@ -18,6 +23,24 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
 )
 
 ENV = "ASCEND_GLOBAL_RESOURCE_CONFIG"
+
+
+@pytest.mark.parametrize(
+    ("supported", "preference", "override", "expected"),
+    [
+        (["BLNHC", "BLHNC"], "HND", None, ["BLHNC", "BLNHC"]),
+        (["BLNHC", "BLHNC"], "HND", "BLNHC", ["BLNHC", "BLHNC"]),
+        (["BLNHC", "BLHNC"], None, None, ["BLNHC", "BLHNC"]),
+        (["BLNHC", "BLHNC"], "NHD", None, ["BLNHC", "BLHNC"]),
+        (["BLNHC"], "HND", None, ["BLNHC"]),
+        (["LBNHC", "LBHNC", "BLHNC"], "HND", None, ["LBNHC", "LBHNC", "BLHNC"]),
+    ],
+)
+def test_transfer_layout_preference(monkeypatch, supported, preference, override, expected):
+    monkeypatch.setattr(envs, "VLLM_KV_CACHE_LAYOUT", override)
+    monkeypatch.setattr(kv_layout, "get_kv_connector_cache_layout", lambda _: preference)
+    config: Any = SimpleNamespace(cache_config=SimpleNamespace(kv_cache_layout=None))
+    assert kv_layout.prefer_transfer_layout(config, supported) == expected
 
 
 class TestAscendResourceConfig(unittest.TestCase):
