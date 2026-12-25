@@ -245,6 +245,7 @@ jobs:
         if: ${{ inputs.request_id != '' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref }}
           path: ./temp-vllm-ascend
           fetch-depth: 1
