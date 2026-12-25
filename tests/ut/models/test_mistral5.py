@@ -188,22 +188,43 @@ class TestMistral5Nano(unittest.TestCase):
             yield callbacks
 
     def test_piecewise_gdp_refreshes_captured_output(self):
+        from vllm.forward_context import ForwardContext, override_forward_context
+        from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
         attention = self._import_nano("attention")
-        valid_rows = 3
 
-        def gdp(positions, hidden, gate):
-            return (hidden + gate).masked_fill(positions[:, None] >= valid_rows, 0)
+        def context(rows):
+            meta = GDNAttentionMetadata(
+                num_prefills=0,
+                num_prefill_tokens=0,
+                num_decodes=rows,
+                num_decode_tokens=rows,
+                num_spec_decodes=0,
+                num_spec_decode_tokens=0,
+                num_actual_tokens=rows,
+            )
+            return ForwardContext(no_compile_layers={}, attn_metadata={"gdp": meta}, slot_mapping={})
 
-        layer = SimpleNamespace(_forward_gdp=gdp)
+        layer = SimpleNamespace(
+            prefix="gdp",
+            _project=lambda x, qkv_gate_input: (x + qkv_gate_input, None, None, None),
+            _conv_state_and_weight=lambda: (torch.empty(1, 2, 1), torch.empty(2, 2)),
+            kv_cache=(None, None),
+            _regular=lambda meta, caches, positions, mixed, decay, beta: mixed,
+            o_norm=lambda x, _: x,
+            o_proj=lambda x: (x, None),
+        )
+        layer._metadata = attention.NanoGDP._metadata.__get__(layer)
+        layer._forward_gdp = attention.NanoGDP._forward_gdp.__get__(layer)
         positions = torch.arange(3)
         hidden = torch.ones(3, 2)
         gate = torch.ones_like(hidden)
-        with self._capture_attention() as callbacks:
+        with override_forward_context(context(3)), self._capture_attention() as callbacks:
             output = attention.NanoGDP.forward(layer, positions, hidden, qkv_gate_input=gate)
         torch.testing.assert_close(output, torch.full_like(hidden, 2))
-        valid_rows = 2
         hidden.fill_(3)
-        callbacks[0]()
+        with override_forward_context(context(2)):
+            callbacks[0]()
         torch.testing.assert_close(output, torch.tensor([[4.0, 4.0], [4.0, 4.0], [0.0, 0.0]]))
 
     def test_piecewise_sparse_mqa_refreshes_captured_output(self):
@@ -348,6 +369,22 @@ class TestMistral5Nano(unittest.TestCase):
         tokenwise = torch.cat([run(i, i + 1, 1) for i in range(23)])
         torch.testing.assert_close(chunked, tokenwise)
         torch.testing.assert_close((conv[0], state[0]), (conv[1], state[1]))
+
+        # A padded decode row targets the null block even in combined mode.
+        layer.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+        padded = SimpleNamespace(
+            num_decodes=2,
+            num_prefills=0,
+            non_spec_prefill_metadata=None,
+            non_spec_query_start_loc=torch.tensor([0, 1, 2]),
+            non_spec_state_indices_tensor=torch.tensor([1, 0]),
+        )
+        mixed, _, decay, beta = layer._project(hidden[:2])
+        with patch.object(attention, "write_decode_states") as write:
+            layer._regular(padded, (conv, state, weight), torch.ones(2), mixed, decay, beta)
+        write.assert_called_once()
+        torch.testing.assert_close(write.call_args.args[4], padded.non_spec_state_indices_tensor)
+        layer.vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
 
         # Resume from column 1 after a partial rejection, with one fewer token in the next window.
         conv[0].zero_()
