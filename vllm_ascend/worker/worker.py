@@ -146,8 +146,6 @@ else:
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
 
-    from vllm_ascend.distributed.kv_transfer.selected_kv_prefill import SelectedKVController
-
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
 _NPU_SMI_TIMEOUT_SECONDS = timedelta(seconds=10).total_seconds()
@@ -239,10 +237,7 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
-    if TYPE_CHECKING:
-        _selected_kv: SelectedKVController | None = None
-    else:
-        _selected_kv = None
+    _selected_kv = None
 
     def __init__(
         self,
