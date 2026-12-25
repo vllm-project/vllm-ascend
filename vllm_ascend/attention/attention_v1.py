@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from typing import Any, Literal
 
@@ -48,7 +48,12 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.kv_cache_compat import SlidingWindowSpec
-from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec, KVCacheViewMixin, is_dense_kv_spec
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendGQASpec,
+    AscendPackedAttentionSpec,
+    KVCacheViewMixin,
+    is_dense_kv_spec,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -87,19 +92,10 @@ class AscendAttentionBackend(KVCacheViewMixin, AttentionBackend):
     accept_output_buffer: bool = True
 
     @staticmethod
-    def split_kv_cache(page: torch.Tensor, head_size: int, hnd: bool):
-        """K and V occupy adjacent regions of each Core page, including padded pages."""
-        blocks, heads, tokens, width = page.shape
-        outer, inner = (heads, tokens) if hnd else (tokens, heads)
-
-        def component(dim, offset):
-            return page.as_strided(
-                (blocks, outer, inner, dim),
-                (page.stride(0), inner * dim, dim, 1),
-                page.storage_offset() + offset,
-            )
-
-        return component(head_size, 0), component(width - head_size, heads * tokens * head_size)
+    def customize_spec(spec: AttentionSpec) -> AttentionSpec:
+        if type(spec) is AttentionSpec and is_dense_kv_spec(spec) and spec.dtype != torch.int8:
+            return AscendGQASpec(**{f.name: getattr(spec, f.name) for f in fields(spec) if f.init})
+        return spec
 
     @classmethod
     def get_dense_kv_cache_layout(cls, spec: AttentionSpec, layout: KVCacheLayout) -> Literal["planes", "page"] | None:
@@ -952,7 +948,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             return False
         if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
             if getattr(self, "_cache_page", None) is not kv_cache:
-                self.key_cache, self.value_cache = AscendAttentionBackend.split_kv_cache(
+                self.key_cache, self.value_cache = AscendGQASpec.kernel_views(
                     kv_cache, getattr(self, "cache_head_size", self.head_size), self.use_bnsd_kv_cache
                 )
                 self._cache_page = kv_cache

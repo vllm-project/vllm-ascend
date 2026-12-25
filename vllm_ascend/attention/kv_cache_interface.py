@@ -35,10 +35,41 @@ from vllm_ascend.attention.kv_cache_compat import (
 )
 
 
+@dataclass(frozen=True, kw_only=True)
+class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
+    """Each kernel page stores all K heads followed by all V heads."""
+
+    slice_for_tp_transfer = kvi.MultiComponentSpec.slice_for_tp_transfer
+
+    @property
+    def components(self) -> dict[str, KVCacheSpec]:
+        # AttentionSpec follows the kernel block size, unlike a fixed state count.
+        return {
+            name: kvi.AttentionSpec(
+                block_size=self.block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=dim,
+                dtype=self.dtype,
+                state_content_bytes=dim * self.dtype.itemsize,
+                max_tp_shards=self.max_tp_shards,
+            )
+            for name, dim in (("k", self.head_size), ("v", self.head_size_v))
+        }
+
+    @classmethod
+    def kernel_views(cls, page: torch.Tensor, head_size: int, hnd: bool):
+        _, heads, tokens, width = page.shape
+        spec = cls(
+            block_size=tokens, num_kv_heads=heads, head_size=head_size, head_size_v=width - head_size, dtype=page.dtype
+        )
+        parts = spec.split(page.view(torch.uint8))
+        return tuple((part if hnd else part.transpose(1, 2)).view(page.dtype) for part in parts.values())
+
+
 def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
     """Dense GQA stores one uncompressed K vector and V vector per head and token."""
     return (
-        type(spec) in (kvi.AttentionSpec, FullAttentionSpec, SlidingWindowSpec)
+        type(spec) in (kvi.AttentionSpec, AscendGQASpec, FullAttentionSpec, SlidingWindowSpec)
         and spec.kv_quant_mode == kvi.KVQuantMode.NONE
         and spec.num_head_slots is None
         and spec.state_content_bytes is None
@@ -634,20 +665,16 @@ def create_cache_component_views(
     elif (blocks - 1) * block_stride + size > raw_tensor.nbytes:
         raise ValueError("Cache view exceeds the backing allocation")
     # Core pages already carry the layer offset and physical block stride.
-    if slots.ndim != 4 or not hasattr(kvi, "MultiComponentSpec") or slots.stride(0) != block_stride:
+    if slots.ndim != 4 or slots.stride(0) != block_stride:
         slots = slots.as_strided((blocks, 1, 1, size), (block_stride, size, size, 1))
-    if hasattr(kvi, "MultiComponentSpec"):
-        spec = kvi.MultiComponentSpec(
-            block_size=1,
-            component_specs=tuple(
-                (str(i), kvi.ComponentSpec(block_size=1, state_content_bytes=width)) for i, width in enumerate(widths)
-            ),
-        )
-        parts = spec.split(slots).values()
-    else:  # v0.35 has no MultiComponentSpec.
-        parts = slots.split(widths, dim=-1)
+    spec = kvi.MultiComponentSpec(
+        block_size=1,
+        component_specs=tuple(
+            (str(i), kvi.ComponentSpec(block_size=1, state_content_bytes=width)) for i, width in enumerate(widths)
+        ),
+    )
     views = []
-    for part, shape, dtype in zip(parts, cache_shapes, cache_dtypes, strict=True):
+    for part, shape, dtype in zip(spec.split(slots).values(), cache_shapes, cache_dtypes, strict=True):
         if part.storage_offset() % dtype.itemsize or part.stride(0) % dtype.itemsize:
             raise ValueError(f"Cache component placement is not aligned to {dtype}.")
         views.append(part[:, 0, 0].view(dtype).view(shape))

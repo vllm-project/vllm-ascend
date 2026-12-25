@@ -147,9 +147,7 @@ def allocate_cache(
             for name in group.layer_names:
                 page = bound.get(name)
                 if isinstance(page, torch.Tensor) and page.ndim == 4:
-                    bound[name] = group.backend.split_kv_cache(
-                        page, group.kv_cache_spec.head_size, layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
-                    )
+                    bound[name] = group.backend.get_kv_cache_view(group.kv_cache_spec, page, layout=layout)
     for name, target in shared_layers.items():
         if target in bound:
             bound[name] = bound[target]

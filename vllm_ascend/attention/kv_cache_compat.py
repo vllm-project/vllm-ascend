@@ -298,7 +298,9 @@ def bridge_attention_layout(
         # backend's physical spec unless the manager needs a window layout.
         if config.manager_cls is FullAttentionManager:
             return replace(spec, is_draft=True) if config.is_draft and not spec.is_draft else spec
-    elif type(spec) not in (kvi.AttentionSpec, SlidingWindowSpec):
+    elif type(spec) not in (kvi.AttentionSpec, SlidingWindowSpec) and not (
+        isinstance(spec, kvi.AttentionSpec) and isinstance(spec, kvi.MultiComponentSpec)
+    ):
         return spec
     params = config.manager_config.params
     layout = {field.name: getattr(spec, field.name) for field in fields(kvi.AttentionSpec) if field.init}
