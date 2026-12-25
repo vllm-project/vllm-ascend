@@ -21,17 +21,16 @@ from vllm_ascend.quantization.quant_type import QuantType
 class TestCumulativeInt8Routing(TestCase):
     def test_consumer_preference_preserves_other_mlp_paths(self):
         cases = [
-            (QuantType.W8A8, MoEActivation.SILU, False, True, True),
-            (QuantType.W8A8, "silu", False, True, True),
-            (QuantType.W8A8, MoEActivation.SILU, False, False, False),
-            (QuantType.W8A8, MoEActivation.SILU, True, True, False),
-            (QuantType.W8A8, MoEActivation.SWIGLUOAI_UNINTERLEAVE, False, True, False),
-            (QuantType.W4A8, MoEActivation.SILU, False, True, False),
-            (QuantType.W8A8MXFP, MoEActivation.SILU, False, True, False),
-            (QuantType.NONE, MoEActivation.SILU, False, True, False),
+            (QuantType.W8A8, MoEActivation.SILU, True, True),
+            (QuantType.W8A8, "silu", True, True),
+            (QuantType.W8A8, MoEActivation.SILU, False, False),
+            (QuantType.W8A8, MoEActivation.SWIGLUOAI_UNINTERLEAVE, True, False),
+            (QuantType.W4A8, MoEActivation.SILU, True, False),
+            (QuantType.W8A8MXFP, MoEActivation.SILU, True, False),
+            (QuantType.NONE, MoEActivation.SILU, True, False),
         ]
-        for quant_type, activation, eplb, fusion, expected in cases:
-            with self.subTest(quant=quant_type, activation=activation, eplb=eplb, fusion=fusion):
+        for quant_type, activation, fusion, expected in cases:
+            with self.subTest(quant=quant_type, activation=activation, fusion=fusion):
                 source = SimpleNamespace(
                     hidden_states=torch.zeros(1, 128),
                     topk_weights=torch.ones(1, 2),
@@ -44,7 +43,6 @@ class TestCumulativeInt8Routing(TestCase):
                     ),
                     quant=MoEQuantParams(quant_type=quant_type),
                     activation=activation,
-                    dynamic_eplb=eplb,
                 )
                 with patch.object(dispatch_data, "enable_fusion_gmmswigluquant", return_value=fusion):
                     result = dispatch_data.build_token_dispatch_input(fused_experts_input=source)

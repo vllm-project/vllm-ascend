@@ -101,7 +101,6 @@ def build_token_dispatch_input(
         prefer_cumulative_group_list=(
             fused_experts_input.quant.quant_type == QuantType.W8A8
             and getattr(fused_experts_input.activation, "value", fused_experts_input.activation) == "silu"
-            and not fused_experts_input.dynamic_eplb
             and enable_fusion_gmmswigluquant()
         ),
     )
