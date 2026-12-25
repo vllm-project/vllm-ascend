@@ -197,25 +197,17 @@ presets:
     default: true
     select: { frontend: python }
 
-  # Section 9.1, Table 2: the six recommended single-node shapes. Opt-in
+  # Section 9.1, Table 2: the recommended single-node shapes. Opt-in
   # presets; the baseline keeps the tutorial's single-instance launch.
-  ascend_910b_tp2dp4:
-    label: A2 high throughput (TP2+DP4, 128k)
-    hardware: ascend_910b
-    strategy: single_node_tp
-    variants: [ascend_w8a8]
-    select: { frontend: python }
-    source: &table2
-      label: Qwen3.5-27B & Qwen3.6-27B tutorial, section 9.1 Table 2
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-27B-Qwen3.6-27B.html#table-2-detailed-node-configuration
-    args: ['--data-parallel-size', '4', '--async-scheduling']
   ascend_910c_tp2dp8:
     label: A3 high throughput (TP2+DP8, 128k)
     hardware: ascend_910c
     strategy: single_node_tp
     variants: [ascend_w8a8]
     select: { frontend: python }
-    source: *table2
+    source: &table2
+      label: Qwen3.5-27B & Qwen3.6-27B tutorial, section 9.1 Table 2
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-27B-Qwen3.6-27B.html#table-2-detailed-node-configuration
     args: ['--data-parallel-size', '8', '--async-scheduling']
   ascend_910c_low_latency:
     label: A3 low latency (TP2+DP8, 128k)
@@ -292,8 +284,8 @@ guide_sections:
     A2 and A3 serve the tutorial's
     [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-27B-w8a8) lane
     with TP2, `--dtype bfloat16`, the 133120-token window and three-token MTP.
-    The section 9.1 presets scale the DP width per Table 2: A2 TP2+DP4; A3
-    TP2+DP8, an A3 low-latency shape (`--max-num-seqs 4`,
+    The section 9.1 presets scale the DP width per Table 2: A3 TP2+DP8, an A3
+    low-latency shape (`--max-num-seqs 4`,
     `--max-num-batched-tokens 4096`), and A3 TP8+DP2 for the 262144-token
     window, all with async scheduling on.
 
