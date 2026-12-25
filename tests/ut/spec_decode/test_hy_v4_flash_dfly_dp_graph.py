@@ -209,6 +209,35 @@ def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch
     assert target.speculative_config.draft_parallel_config.is_moe_model is True
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="slot0 sample_from_anchor is a main DFly option")
+def test_slot0_sample_from_anchor_sets_query_width_and_step_columns(monkeypatch):
+    target = make_speculator()
+    draft_model_config = SimpleNamespace(
+        name="draft",
+        hf_text_config=SimpleNamespace(mtp_fusion="slot0", sample_from_anchor=True),
+    )
+
+    def base_init(spec, config, device):
+        spec.vllm_config = config
+        spec.speculative_config = target.speculative_config
+        spec.draft_model_config = draft_model_config
+        spec.num_speculative_steps = 4
+        spec.max_num_reqs = 3
+        spec.max_num_tokens = 12
+        spec.hidden_size = 4
+        spec.dtype = torch.bfloat16
+        spec.device = device
+
+    monkeypatch.setattr(dfly_speculator.DraftModelSpeculator, "__init__", base_init)
+    monkeypatch.setattr(lmhead_tp_utils, "lmhead_tp_enable", lambda: False)
+    spec = dfly_speculator.AscendFlashDFlySpeculator(target.vllm_config, torch.device("cpu"))
+    assert spec.draft_cls is FlashDFlyDraft
+    assert spec.sample_from_anchor is True
+    assert spec.num_query_per_req == 4
+    assert spec.offsets.tolist() == [0, 1, 2, 3]
+    assert spec._step_cols.tolist() == [0, 1, 2, 3]
+
+
 def target_inputs(spec, batch):
     ends = torch.arange(batch + 1, dtype=torch.int32) * 6
     positions = torch.arange(batch * 6) + 10
@@ -587,7 +616,7 @@ def test_fuse012_anchor_and_previous_token_drive_corrected_logits(monkeypatch, w
     torch.testing.assert_close(torch.stack(logits)[:, 0], expected[:width])
     assert tokens[0].tolist() == [1] + [0] * (width - 1)
     assert tokens[1].eq(-1).all() and confidence[1].eq(0).all()
-    assert confidence[0].tolist() == ([1.0, 0.5] + [0.0] * 5)[:width]
+    assert confidence[0].tolist() == ([3.0, 0.5] + [0.0] * 5)[:width]
 
 
 def test_fuse012_shared_head_preserves_bf16_inputs_and_keeps_correction_local():

@@ -203,5 +203,5 @@ class Fuse012DFlyQueryModel(HYV4DFlyQueryModel):
             previous = self.sample_fn(step, features)
             self.draft_tokens[:batch, step] = torch.where(active, previous, -1)
             if self.confidence is not None:
-                self.confidence[:batch, step] = torch.where(active, draft.confidence_head(state, latent), 0.0)
+                self.confidence[:batch, step] = torch.where(active, draft.confidence_head(state, latent * scale), 0.0)
         return self.draft_tokens[:batch]

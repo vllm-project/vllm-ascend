@@ -15,6 +15,8 @@ if TYPE_CHECKING:
 
 FUSE012 = "fuse012"
 
+_MISSING = object()
+
 DFLY_CHECKPOINT_PREFIX = "model.dfly_layers."
 
 _FUSE012_DRAFT_FIELDS = (
@@ -59,8 +61,15 @@ def extra_target_ignored_prefixes(config: "PreTrainedConfig") -> tuple[str, ...]
     return ()
 
 
+def _resolve_mtp_fusion(target: "PreTrainedConfig") -> Any:
+    fusion = getattr(target, "dfly_mtp_fusion", _MISSING)
+    if fusion is not _MISSING:
+        return fusion
+    return FUSE012 if getattr(target, "dfly_use_mtp_fuse012", False) is True else "slot0"
+
+
 def _uses_fuse012(target: "PreTrainedConfig") -> bool:
-    return getattr(target, "dfly_mtp_fusion", None) == FUSE012
+    return _resolve_mtp_fusion(target) == FUSE012
 
 
 def _positive_int(config: "PreTrainedConfig", field: str) -> int:
@@ -81,10 +90,14 @@ def _validate_fuse012_target(target: "PreTrainedConfig") -> dict[str, Any]:
     text = target.get_text_config()
     if text.model_type != "hy_v4_flash":
         raise ValueError("HY4.1 DFly requires a HY4 Flash target")
-    fields = {
-        source: _positive_int(target, source) if source in _FUSE012_POSITIVE_FIELDS else _required_field(target, source)
-        for source, _ in _FUSE012_DRAFT_FIELDS
-    }
+    fields = {}
+    for source, _ in _FUSE012_DRAFT_FIELDS:
+        if source == "dfly_mtp_fusion" and not hasattr(target, source):
+            fields[source] = _resolve_mtp_fusion(target)
+        elif source in _FUSE012_POSITIVE_FIELDS:
+            fields[source] = _positive_int(target, source)
+        else:
+            fields[source] = _required_field(target, source)
     for field, expected in (
         ("dfly_use_mtp_fuse012", True),
         ("dfly_sample_from_anchor", True),
@@ -117,6 +130,7 @@ def _derive_fuse012_draft_config(target: "PreTrainedConfig") -> HYV4Config:
     draft = deepcopy(text)
     for source, destination in _FUSE012_DRAFT_FIELDS:
         setattr(draft, destination, deepcopy(fields[source]))
+    draft.sample_from_anchor = fields["dfly_sample_from_anchor"]
     draft.intermediate_size = draft.dfly_intermediate_size
     draft.target_num_hidden_layers = text.num_hidden_layers
     draft.target_hidden_size = text.hidden_size

@@ -71,7 +71,8 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self._lmhead_tp_validate_draft_sampling()
         draft_config = self.draft_model_config.hf_text_config
         self.draft_cls = Fuse012DFlyDraft if getattr(draft_config, "mtp_fusion", None) == FUSE012 else FlashDFlyDraft
-        self.num_query_per_req = self.draft_cls.query_width_for(self.num_speculative_steps)
+        self.sample_from_anchor = bool(getattr(draft_config, "sample_from_anchor", self.draft_cls.sample_from_anchor))
+        self.num_query_per_req = self.draft_cls.query_width_for(self.num_speculative_steps, self.sample_from_anchor)
         self.offsets = torch.arange(self.num_query_per_req, device=device)
         self._step_cols = self.offsets[: self.num_speculative_steps].to(torch.int32)
         self.cudagraph_manager: CudaGraphManager | None = None

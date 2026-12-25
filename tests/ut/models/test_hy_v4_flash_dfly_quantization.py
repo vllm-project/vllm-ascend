@@ -107,6 +107,45 @@ def test_slot0_rejects_private_draft_lm_head():
         AscendFlashDFlyConfig.adapt_draft_model_config(spec)
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="slot0 sample_from_anchor is a main DFly option")
+@pytest.mark.parametrize("sample_from_anchor,width", [(False, 5), (True, 4)])
+def test_slot0_draft_derives_sample_from_anchor_from_config(monkeypatch, sample_from_anchor, width):
+    for module, names in (
+        ("dfly", ("DFlyLayer", "DFlyFusion", "DFlyHiddenCorrection")),
+        ("dfly21", ("DFlyFusion012", "DFlyLogitCorrection")),
+    ):
+        for name in names:
+            monkeypatch.setattr(
+                f"vllm_ascend.models.hy_v4_flash.{module}.{name}", lambda *args, **kwargs: torch.nn.Identity()
+            )
+    monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.dfly.is_950", lambda: False)
+    hf = SimpleNamespace(
+        num_hidden_layers=1,
+        hidden_size=4,
+        dfly_intermediate_size=8,
+        rms_norm_eps=1e-5,
+        vocab_size=8,
+        enable_lm_head_fp32=False,
+        dfly_enable_confidence_head=False,
+        sample_from_anchor=sample_from_anchor,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=hf),
+        speculative_config=SimpleNamespace(num_speculative_tokens=4),
+        quant_config=None,
+        kv_transfer_config=None,
+    )
+    load_config = VllmConfig(load_config=LoadConfig(load_format="safetensors"))
+    with set_current_vllm_config(load_config):
+        draft = FlashDFlyDraft(config)
+    assert draft.sample_from_anchor is sample_from_anchor
+    assert draft.query_width == width
+    query = draft.create_query_model(torch.nn.Module(), torch.empty(2, 4, dtype=torch.long), lambda *args: None)
+    assert query.sample_from_anchor is sample_from_anchor
+    assert query.query_width == width
+    assert query.num_speculative_steps == 4
+
+
 @pytest.mark.parametrize("uses_logit_correction", [False, True])
 def test_checkpoint_filter_keeps_confidence_head_for_fuse012(uses_logit_correction):
     draft_cls = Fuse012DFlyDraft if uses_logit_correction else FlashDFlyDraft
@@ -211,6 +250,25 @@ def test_slot0_keeps_the_upstream_default_proposal_count():
     spec = SimpleNamespace(num_speculative_tokens=None, target_model_config=SimpleNamespace(hf_config=target))
     AscendFlashDFlyConfig.resolve_num_speculative_tokens(spec)
     assert spec.num_speculative_tokens == 6
+
+
+def test_implicit_fuse012_limits_verification_to_correction_slots():
+    target = SimpleNamespace(
+        dfly_use_mtp_fuse012=True,
+        dfly_sample_from_anchor=True,
+        dfly_block_size=7,
+        dfly_logit_correction_num_slots=3,
+    )
+    spec = SimpleNamespace(num_speculative_tokens=None, target_model_config=SimpleNamespace(hf_config=target))
+    AscendFlashDFlyConfig.resolve_num_speculative_tokens(spec)
+    assert spec.num_speculative_tokens == 3
+
+
+def test_fuse012_implicit_fusion_field_falls_back_to_use_mtp_fuse012(fuse012_target):
+    del fuse012_target.dfly_mtp_fusion
+    draft = _derive_fuse012_draft_config(fuse012_target)
+    assert draft.mtp_fusion == "fuse012"
+    assert draft.sample_from_anchor is True
 
 
 @pytest.fixture

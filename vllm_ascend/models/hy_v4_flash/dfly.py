@@ -150,7 +150,10 @@ class FlashDFlyDraft(nn.Module):
             self.logit_correction: nn.Module | None = None
         self._vllm_config = vllm_config
         self.config = config = vllm_config.model_config.hf_text_config
-        self.query_width = self.query_width_for(vllm_config.speculative_config.num_speculative_tokens)
+        self.sample_from_anchor = bool(getattr(config, "sample_from_anchor", type(self).sample_from_anchor))
+        self.query_width = self.query_width_for(
+            vllm_config.speculative_config.num_speculative_tokens, self.sample_from_anchor
+        )
         self.quant_config = vllm_config.quant_config
         self.layers = nn.ModuleList(DFlyLayer(vllm_config, config, i) for i in range(config.num_hidden_layers))
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -161,8 +164,10 @@ class FlashDFlyDraft(nn.Module):
         self._init_prediction(config)
 
     @classmethod
-    def query_width_for(cls, steps: int) -> int:
-        return steps if cls.sample_from_anchor else steps + 1
+    def query_width_for(cls, steps: int, sample_from_anchor: bool | None = None) -> int:
+        if sample_from_anchor is None:
+            sample_from_anchor = cls.sample_from_anchor
+        return steps if sample_from_anchor else steps + 1
 
     def _init_prediction(self, config: HYV4Config) -> None:
         self.mtp_fusion = DFlyFusion(config, prefix=f"{MODEL_PREFIX}.mtp_fusion", quant_config=self.quant_config)
