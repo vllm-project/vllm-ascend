@@ -21,7 +21,7 @@ extern "C" {
  * @brief One fused GDN decode recurrent step over the int8 state pool.
  *
  * The state (int8) and state_scale (fp32) pools are updated in place; the
- * outOut tensor receives the bf16 attention output [T, Nv, Dv].
+ * attnOut tensor receives the bf16 attention output [T, Nv, Dv].
  *
  * @param [in] query: bf16 [T, N, Dk]
  * @param [in] key: bf16 [T, N, Dk]
@@ -35,7 +35,7 @@ extern "C" {
  * @param [in] gkOptional: fp32 or null (unused by this kernel)
  * @param [in] numAcceptedTokensOptional: int32 or null
  * @param [in] scaleValue: attention scale (double per the generated C API)
- * @param [out] outOut: bf16 [T, Nv, Dv]
+ * @param [out] attnOut: bf16 [T, Nv, Dv]
  * @param [out] workspaceSize: workspace size
  * @param [out] executor: op executor
  * @return aclnnStatus
@@ -44,7 +44,7 @@ __attribute__((visibility("default"))) aclnnStatus aclnnGdnFusedRecurrentQuantGe
     const aclTensor *query, const aclTensor *key, const aclTensor *value, const aclTensor *beta, aclTensor *stateRef,
     aclTensor *stateScaleRef, const aclTensor *actualSeqLengths, const aclTensor *ssmStateIndices,
     const aclTensor *gOptional, const aclTensor *gkOptional, const aclTensor *numAcceptedTokensOptional,
-    double scaleValue, const aclTensor *outOut, uint64_t *workspaceSize, aclOpExecutor **executor);
+    double scaleValue, const aclTensor *attnOut, uint64_t *workspaceSize, aclOpExecutor **executor);
 
 /**
  * @brief Run the prepared GdnFusedRecurrentQuant executor on a stream.

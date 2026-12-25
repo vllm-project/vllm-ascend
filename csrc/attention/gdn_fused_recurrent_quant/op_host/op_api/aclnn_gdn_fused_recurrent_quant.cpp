@@ -124,12 +124,12 @@ aclnnStatus aclnnGdnFusedRecurrentQuantGetWorkspaceSize(
     const aclTensor *query, const aclTensor *key, const aclTensor *value, const aclTensor *beta, aclTensor *stateRef,
     aclTensor *stateScaleRef, const aclTensor *actualSeqLengths, const aclTensor *ssmStateIndices,
     const aclTensor *gOptional, const aclTensor *gkOptional, const aclTensor *numAcceptedTokensOptional,
-    double scaleValue, const aclTensor *outOut, uint64_t *workspaceSize, aclOpExecutor **executor)
+    double scaleValue, const aclTensor *attnOut, uint64_t *workspaceSize, aclOpExecutor **executor)
 {
     L2_DFX_PHASE_1(aclnnGdnFusedRecurrentQuant,
                    DFX_IN(query, key, value, beta, stateRef, stateScaleRef, actualSeqLengths, ssmStateIndices,
                           gOptional, gkOptional, numAcceptedTokensOptional, scaleValue),
-                   DFX_OUT(outOut, stateRef, stateScaleRef));
+                   DFX_OUT(attnOut, stateRef, stateScaleRef));
 
     auto uniqueExecutor = CREATE_EXECUTOR();
     CHECK_RET(uniqueExecutor.get() != nullptr, ACLNN_ERR_INNER_CREATE_EXECUTOR);
@@ -146,7 +146,7 @@ aclnnStatus aclnnGdnFusedRecurrentQuantGetWorkspaceSize(
                                          gkOptional,
                                          numAcceptedTokensOptional,
                                          scaleValue,
-                                         outOut};
+                                         attnOut};
 
     CHECK_RET(CheckNotNull(params), ACLNN_ERR_PARAM_INVALID);
     CHECK_RET(CheckParams(params) == ACLNN_SUCCESS, ACLNN_ERR_PARAM_INVALID);
@@ -167,7 +167,7 @@ aclnnStatus aclnnGdnFusedRecurrentQuantGetWorkspaceSize(
         numAcceptedTokensOptional = l0op::Contiguous(numAcceptedTokensOptional, uniqueExecutor.get());
     }
 
-    auto out_ = l0op::Contiguous(outOut, uniqueExecutor.get());
+    auto out_ = l0op::Contiguous(attnOut, uniqueExecutor.get());
     // stateRef / stateScaleRef are updated in place and stay in their native
     // dense layout (the torch wrapper rejects non-contiguous pools).
     auto outRet = l0op::GdnFusedRecurrentQuant(query_, key_, value_, beta_, stateRef, stateScaleRef, actualSeqLengths_,

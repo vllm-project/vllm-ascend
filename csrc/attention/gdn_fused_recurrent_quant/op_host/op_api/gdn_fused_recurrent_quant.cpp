@@ -14,7 +14,7 @@
  *
  * The state and state_scale pools are updated in place: they are passed as
  * both OP_INPUT and OP_OUTPUT entries, matching the operator definition
- * (GdnFusedRecurrentQuant outputs out/state/state_scale where the latter two
+ * (GdnFusedRecurrentQuant outputs attn/state/state_scale where the latter two
  * alias their input pools).
  */
 #include "../gdn_fused_recurrent_quant.h"
