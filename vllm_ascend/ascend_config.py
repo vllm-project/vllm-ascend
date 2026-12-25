@@ -20,14 +20,23 @@ import importlib.util
 import json
 import math
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from urllib.parse import urlparse
 
-from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -679,6 +688,54 @@ class ExpertOffloadConfig:
 
 
 @config
+class SelectedKVConfig:
+    """Configuration for opt-in selected Main-KV prefill on GVA layerwise AscendStore."""
+
+    enabled: StrictBool | None = None
+    max_query_ratio: StrictFloat | StrictInt | None = None
+    min_history_tokens: StrictInt | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_input(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        return {"max_query_ratio": value} if type(value) in (int, float) else value
+
+    @model_validator(mode="after")
+    def _normalize(self) -> SelectedKVConfig:
+        ratio, history = self.max_query_ratio, self.min_history_tokens
+        if ratio is not None and (self.enabled is False or not 0 <= ratio <= 1):
+            raise ValueError("selected_kv_config max_query_ratio must be in [0, 1] without enabled=False")
+        if history is not None and (self.enabled is False or history < 0):
+            raise ValueError("selected_kv_config min_history_tokens must be >= 0 without enabled=False")
+        self.enabled = self.enabled is True or ratio is not None or history is not None
+        if self.enabled:
+            self.max_query_ratio = 0.01 if ratio is None else float(ratio)
+            self.min_history_tokens = 65536 if history is None else history
+        return self
+
+    def validate_deployment(self, vllm_config: VllmConfig, ascend_config: AscendConfig | None = None) -> None:
+        if not self.enabled:
+            return
+
+        from vllm_ascend.distributed.kv_transfer.selected_kv_prefill import validate_selected_kv_deployment
+
+        validate_selected_kv_deployment(vllm_config, ascend_config, selected_kv_config=self)
+
+    @classmethod
+    def is_enabled(cls, ascend_config: Any = None) -> bool:
+        return getattr(getattr(ascend_config, "selected_kv_config", None), "enabled", False) is True
+
+    @classmethod
+    def is_enabled_in_vllm_config(cls, vllm_config: VllmConfig) -> bool:
+        additional = getattr(vllm_config, "additional_config", None)
+        if not isinstance(additional, Mapping) or (raw := additional.get("selected_kv_config")) is None:
+            return False
+        return bool(TypeAdapter(cls).validate_python(raw).enabled)
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -815,7 +872,8 @@ class AscendConfig:
                 "dram_size_per_dp_GB": 110,
                 "keep_device_kv_cache": false,
                 "store_port_base": 8500
-            }
+            },
+            "selected_kv_config": {"enabled": false}
         }
 
     Additional notes:
@@ -918,6 +976,7 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    selected_kv_config: SelectedKVConfig = dataclasses.field(default_factory=SelectedKVConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -2431,6 +2490,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.rl_config.apply(new_config)
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
+    new_config.selected_kv_config.validate_deployment(vllm_config, new_config)
     if is_draft:
         return new_config
     if _is_ascend_config_initialized(new_config):

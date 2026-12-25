@@ -154,6 +154,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/pooling/test_qwen3_embedding_mrv2.py: 140
   tests/e2e/pull_request/two_card/test_qwen3_performance.py: 20
   tests/e2e/pull_request/two_card/test_qwen3_vl_30b_a3b_instruct.py: 250
+  tests/e2e/pull_request/two_card/test_selected_kv_inplace.py: 60
   tests/e2e/pull_request/two_card/test_shared_expert_dp.py: 210
   tests/e2e/pull_request/two_card/test_shared_expert_dp_graph.py: 200
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_qwen_ipc.py: 760

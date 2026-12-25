@@ -25,7 +25,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import SelectedKVConfig, get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention import dsa_attn_kv_plan
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -552,7 +552,8 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
             return AscendHiSparseImpl
-        if get_ascend_config().sparse_kv_offload_config.enabled:
+        ascend_config = get_ascend_config()
+        if ascend_config.sparse_kv_offload_config.enabled:
             from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
 
             return AscendSFAKVOffloadImpl
@@ -560,6 +561,10 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
 
             return AscendSFADCPImpl
+        if SelectedKVConfig.is_enabled(ascend_config):
+            from vllm_ascend.distributed.kv_transfer.selected_kv_prefill.runtime import SelectedSFAImpl
+
+            return SelectedSFAImpl
         return AscendSFAImpl
 
     @classmethod
@@ -1046,8 +1051,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             config_candidates,
             "use_index_cache",
         ) or _has_shared_indexer_layers(config_candidates)
-        self.use_index_cache = self.skip_topk or index_cache_enabled
-        self._is_mtp_layer = is_mtp_layer(hf_config, self.layer_name)
+        self.use_index_cache: bool = self.skip_topk or index_cache_enabled
+        self._is_mtp_layer: bool = is_mtp_layer(hf_config, self.layer_name)
         self.skip_indexer_pre_process = self.skip_topk and not self._is_mtp_layer
         self.has_indexer = self.indexer is not None
         if not self.has_indexer and not self.skip_topk:
@@ -1077,7 +1082,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.store_kv_cache_on_host = ascend_config.sparse_kv_offload_config.enabled
         # The draft cache dtype can differ from the target config.
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
-        self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
+        self.enable_sparse_sfa_turboquant: bool = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
         self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8")
         self.use_glm_int8_qsfa = (
             getattr(hf_text_config, "model_type", None) == "glm_moe_dsa"
