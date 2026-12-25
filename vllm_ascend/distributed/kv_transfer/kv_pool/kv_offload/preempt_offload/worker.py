@@ -286,7 +286,7 @@ def _build_batch_descriptors(
                 total_bytes += num_blocks * spec.row_bytes
                 offset = end
             else:
-                sub = np.arange(scale, dtype=np.int64)
+                sub: np.ndarray = np.arange(scale, dtype=np.int64)
                 src_rows = (pair_src_arr[:, None] * scale + sub[None, :]).reshape(-1)
                 dst_rows = (pair_dst_arr[:, None] * scale + sub[None, :]).reshape(-1)
                 count = src_rows.size
