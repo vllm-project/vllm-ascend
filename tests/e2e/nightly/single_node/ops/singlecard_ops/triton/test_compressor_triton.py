@@ -130,18 +130,27 @@ def test_c2_strided_projections_across_chunks():
 
 
 @pytest.mark.parametrize(
-    "width,predecessor,use_graph",
-    # Pair each predecessor with both widths and execution modes.
-    [(128, "ring", True), (512, "ring", False), (128, "gather", False), (512, "gather", True)],
+    "width,predecessor,use_graph,padding",
+    [
+        (128, "ring", True, 0),
+        (512, "ring", False, 0),
+        (128, "gather", False, 0),
+        (512, "gather", True, 0),
+        (128, "ring", True, 64),
+        (512, "gather", False, 64),
+    ],
 )
 @torch.inference_mode()
-def test_projected_chunks_and_replay(width, predecessor, use_graph):
+def test_projected_chunks_and_replay(width, predecessor, use_graph, padding):
     """Odd starts, long chunks, rejection-corrected starts, empty ranks and resume."""
     generator = torch.Generator().manual_seed(307)
     requests, capacity = 6, 96
     tokens = requests * capacity + 3
     state = torch.randn(7, STATE_RING_ROWS, 2 * width, generator=generator)
-    ring = state.npu()
+    page_size = STATE_RING_ROWS * 2 * width
+    backing = torch.full((state.shape[0], page_size + padding), -123, dtype=state.dtype, device="npu")
+    ring = backing[:, :page_size].view_as(state)
+    ring.copy_(state)
     kv = torch.randn(tokens, width, generator=generator).npu()
     scores = torch.randn(tokens, width, generator=generator).npu()
     out = torch.full((tokens, width), 17, dtype=torch.bfloat16, device="npu")
@@ -211,6 +220,8 @@ def test_projected_chunks_and_replay(width, predecessor, use_graph):
                 torch.tensor(offsets, dtype=torch.int64, device="npu"),
             )
             torch.testing.assert_close(ring.cpu(), updated, rtol=0, atol=0)
+        if padding:
+            assert torch.all(backing[:, page_size:] == -123).item()
         state = updated
         # Simulate rejection after verification; the next launch reads device starts.
         starts = [start + length - (min(2, length) if step == 1 else 0) for start, length in zip(starts, lengths)]

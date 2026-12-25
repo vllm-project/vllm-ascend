@@ -193,6 +193,12 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
 
     if hisparse_enabled:
         from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
+        from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
+
+        if is_deepseek_v41_cache(kv_cache_spec):
+            from vllm_ascend.models.deepseek_v41.hisparse import resolve_native_specs
+
+            return resolve_native_specs(vllm_config, kv_cache_spec, configs)
 
         return resolve_ascend_hisparse_specs(vllm_config, kv_cache_spec, attn_layers, configs=configs)
     return kv_cache_spec, configs

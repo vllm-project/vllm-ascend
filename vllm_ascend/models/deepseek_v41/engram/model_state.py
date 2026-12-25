@@ -153,11 +153,28 @@ class EngramModelState(AscendModelState):
         # this step is only known here; engram overlap dispatch keys off it.
         self._cg_mode = cudagraph_mode
         if self._replay_groups is None:
+            from vllm_ascend.utils import vllm_version_is
+
+            if vllm_version_is("0.35.0"):
+                from vllm.v1.core.single_type_kv_cache_manager import (
+                    HiSparseResidentManager as HiSparseDeviceManager,
+                )
+            else:
+                from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+
             groups = kv_cache_config.kv_cache_groups
             self._replay_groups = (
                 max((group.prefix_replay_tokens for group in groups), default=0),
                 torch.tensor(
-                    [i for i, group in enumerate(groups) if group.prefix_cacheable],
+                    [
+                        i
+                        for i, group in enumerate(groups)
+                        if group.prefix_cacheable
+                        or (
+                            isinstance(manager_cls := getattr(group, "manager_cls", None), type)
+                            and issubclass(manager_cls, HiSparseDeviceManager)
+                        )
+                    ],
                     dtype=torch.int32,
                     device=self.device,
                 ),

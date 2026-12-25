@@ -256,7 +256,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
+        specs = {name: config.spec for name, config in configs.items()}
         if _is_hisparse_enabled(vllm_config):
+            if is_deepseek_v41_cache(specs):
+                from vllm_ascend.models.deepseek_v41.hisparse import cache_groups as dsv41_hisparse_cache_groups
+
+                return _apply_hisparse_ascendstore_admission(
+                    vllm_config, dsv41_hisparse_cache_groups(vllm_config, configs)
+                )
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
                 hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
@@ -266,7 +273,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                         vllm_config, configs, hisparse_groups, builder=self
                     )
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
-        specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)
 
@@ -327,7 +333,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
             config = None
-            if is_deepseek_v41_cache(kv_cache_groups):
+            if is_deepseek_v41_cache(kv_cache_groups) and vllm_config.attention_config.hisparse_config is None:
                 config = place_deepseek_v41_cache(vllm_config, kv_cache_groups, num_blocks)
             elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
                 config = paired_sfa_cache_config(vllm_config, legacy_groups, num_blocks)
@@ -396,7 +402,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
         if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
-        if is_deepseek_v41_cache(kv_cache_groups):
+        if is_deepseek_v41_cache(kv_cache_groups) and vllm_config.attention_config.hisparse_config is None:
             return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
@@ -624,7 +630,7 @@ def get_ascend_kv_cache_config_from_groups(
             kv_cache_groups=kv_cache_groups,
             prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
         )
-    elif is_deepseek_v41_cache(kv_cache_groups):
+    elif is_deepseek_v41_cache(kv_cache_groups) and vllm_config.attention_config.hisparse_config is None:
         kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
     elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
         kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)

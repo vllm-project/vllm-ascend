@@ -58,6 +58,14 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
 )
+from vllm_ascend.models.deepseek_v41.hisparse import (
+    build_request_ids,
+    finish_source_write,
+    prepare_source_batch,
+    prepare_source_write_kv,
+    resident_write_slots,
+    resolve_attention,
+)
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -107,9 +115,14 @@ def dsa_v41_write_kv(
     forward_context = get_forward_context()
     attn = forward_context.no_compile_layers[layer_name]
     metadata = attn.v41_impl._get_layer_metadata(forward_context.attn_metadata)
+    handle = getattr(attn.long_kv_cache, "hisparse_cache", None) if attn.v41_impl.role.is_kv_source else None
+    if handle is not None:
+        prepare_source_write_kv(handle, metadata.attention)
     wait_for_kv_layer_from_connector(layer_name)
     hidden_states = hidden_states[: metadata.swa.num_actual_tokens]
     attn.v41_impl._update_caches(attn, hidden_states, metadata)
+    if handle is not None:
+        handle._v41_replay_kv_written = True
     # The following cut-layer forward writes retained rows again. Its normal
     # save hook records the final-write event without advancing twice here.
 
@@ -225,6 +238,9 @@ class AscendDSAV41Metadata(AttentionMetadata):
     c2_metadata_group_id: int | None = None
     is_runtime_idle_dp: bool = False
     global_metadata: "AscendDSAV41Metadata | None" = None
+    req_id_per_token: torch.Tensor | None = None
+    hisparse_token_rows: torch.Tensor | None = None
+    hisparse_for_capture: bool = False
 
 
 @dataclass(frozen=True)
@@ -712,7 +728,17 @@ class AscendDSAV41Impl:
         latent = latent.view(-1, 1, attn.head_dim)
         AscendDSAV41Impl._apply_rotary(attn, latent, source_cos, source_sin)
         backend = getattr(attn, "packed_cache_ops", None)
-        if backend is not None:
+        handle = getattr(attn.long_kv_cache, "hisparse_cache", None)
+        if handle is not None:
+            if backend is not None and not getattr(handle, "_v41_skip_source_write", False):
+                backend.write_attention_cache(
+                    handle.view.cache.unsqueeze(2),
+                    resident_write_slots(handle.slot_mapping, compressor_metadata.cache)[:num_tokens],
+                    latent.squeeze(1),
+                    kind="cmp",
+                )
+                finish_source_write(handle, compressor_metadata.cache)
+        elif backend is not None:
             backend.write_attention_cache(
                 attn.long_kv_cache.kv_cache,
                 compressor_metadata.cache.flat_slot_mapping[:num_tokens],
@@ -864,10 +890,26 @@ class AscendDSAV41Impl:
         if source_cache is None and self.role.has_long_context:
             source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
         backend = getattr(attn, "packed_cache_ops", None)
+        compressed_lengths = (
+            attn.shared_state.topk_lengths[: q.shape[0]]
+            if self.role.has_long_context and attn.shared_state.topk_lengths is not None
+            else None
+        )
+        handle = (
+            getattr(get_forward_context().no_compile_layers[self.long_kv_source_prefix], "hisparse_cache", None)
+            if self.role.has_long_context
+            else None
+        )
+        if handle is not None:
+            source_cache, attention_metadata, compressed_indices, compressed_lengths = resolve_attention(
+                handle,
+                metadata.attention,
+                compressed_indices,
+                new_index_group=self.role.is_index_source,
+                logical_lengths=compressed_lengths,
+            )
+            metadata = replace(metadata, attention=attention_metadata)
         if backend is not None:
-            compressed_lengths = None
-            if self.role.has_long_context and attn.shared_state.topk_lengths is not None:
-                compressed_lengths = attn.shared_state.topk_lengths[: q.shape[0]]
             return backend.qsmla(
                 q,
                 attn.dsa_attn.swa_cache_layer.kv_cache,
@@ -970,6 +1012,10 @@ class AscendDSAV41Impl:
                 projector._forward_o_proj(o_proj_input, output)
             return output
         metadata = self._get_layer_metadata(forward_context.attn_metadata)
+        if self.role.is_kv_source:
+            handle = getattr(attn.long_kv_cache, "hisparse_cache", None)
+            if handle is not None:
+                prepare_source_batch(handle, metadata.attention)
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
         q, prepared_indexer = self._prepare_inputs_and_caches(
             attn, hidden_states, metadata, forward_context.attn_metadata
@@ -1103,6 +1149,17 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._empty_slot_mapping = self._slot_mapping_2d[:0]
         self._seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
         self._max_tokens = max_tokens
+        attention_config = getattr(vllm_config, "attention_config", None)
+        self._hisparse_request_ids = (
+            torch.empty(max_tokens, dtype=torch.int32, device=device)
+            if getattr(attention_config, "hisparse_config", None) is not None and self._cache_kind == "long_kv"
+            else None
+        )
+        self._hisparse_token_rows = (
+            torch.arange(max_tokens, dtype=torch.int32, device=device)
+            if self._hisparse_request_ids is not None
+            else None
+        )
         self._dspark_swa_indices = None
         self._dspark_swa_lengths = None
         self._cache_seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
@@ -1163,11 +1220,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         common_attn_metadata,
         **kwargs,
     ) -> AscendDSAV41Metadata:
-        return self.build(
+        metadata = self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
             **kwargs,
         )
+        metadata.hisparse_for_capture = True
+        return metadata
 
     def build_for_drafting(self, common_attn_metadata, draft_index, **kwargs):
         # DSpark issues one eager block per step. Group-local tables and slots
@@ -1277,6 +1336,13 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         values = dict(self.common_v41_batch_metadata["batch"])
         values.update(self._request_counts_metadata)
         values["cache_seq_lens"] = values["seq_lens"]
+        if self._hisparse_request_ids is not None:
+            build_request_ids(
+                self._hisparse_token_rows[:num_tokens],
+                common.query_start_loc[: num_reqs + 1],
+                self._hisparse_request_ids[:num_tokens],
+                uniform_decode=(common.max_query_len == 1 and num_tokens == num_reqs),
+            )
         block_table = common.block_table_tensor
         if block_table.shape[0] != num_reqs:
             block_table = block_table[:num_reqs]
@@ -1303,6 +1369,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             attn_state=getattr(common, "attn_state", None),
             is_prefilling=getattr(common, "is_prefilling", None),
             causal=getattr(common, "causal", True),
+            req_id_per_token=(
+                self._hisparse_request_ids[:num_tokens] if self._hisparse_request_ids is not None else None
+            ),
+            hisparse_token_rows=(
+                self._hisparse_token_rows[:num_tokens] if self._hisparse_token_rows is not None else None
+            ),
             **values,
         )
 
