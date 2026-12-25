@@ -349,7 +349,7 @@ def main(argv=None):
             "bs1_expected_tokens": 128,
             "bs32_expected_tokens": 32 * 128,
             "note": "4.7 唯一改动 vs 3.2 harness（08bdd841 字节级副本）：sp_greedy 加 ignore_eos=True；"
-            "bsN tokens 两态强制相等（3.2 off=3359 提前 EOS vs on=4096）",
+            "bs32 tokens 两态强制相等（3.2 off=3359 提前 EOS vs on=4096）",
         },
         "worktree_diff_md5": code_md5,
         "quant_env": {
