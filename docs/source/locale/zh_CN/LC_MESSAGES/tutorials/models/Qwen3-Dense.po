@@ -338,7 +338,7 @@ msgstr "| 长上下文 | 单节点 | 4 | 4 | 1 | Off | Off | On |"
 
 msgid ""
 "| Low Latency | Single-Node | 8 | 8 | 1 | Off | Off | On |"
-msgstr "| 长上下文 | 单节点 | 8 | 8 | 1 | Off | Off | On |"
+msgstr "| 低延迟 | 单节点 | 8 | 8 | 1 | Off | Off | On |"
 
 msgid "# Qwen3-Dense (Qwen3-0.6B/1.7B/4B/8B/14B/32B)"
 msgstr "# Qwen3-Dense（Qwen3-0.6B/1.7B/4B/8B/14B/32B）"
