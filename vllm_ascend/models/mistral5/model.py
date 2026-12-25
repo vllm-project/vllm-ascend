@@ -16,6 +16,7 @@ from vllm.models.mistral.mistral5.nvidia import moe  # type: ignore[import-not-f
 from vllm_ascend.utils import vllm_version_is
 
 from .attention import NanoGDP, NanoMQA
+from .logits import AscendMistral5LogitsProcessor
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
 from .sparse import validate_sparse_operators
@@ -149,7 +150,7 @@ class AscendMistral5NanoForCausalLM(mistral5.Mistral5ForCausalLM):
         )
         if config.tie_word_embeddings:
             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
-        self.logits_processor = mistral5.LogitsProcessor(
+        self.logits_processor = AscendMistral5LogitsProcessor(
             config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
         )
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
