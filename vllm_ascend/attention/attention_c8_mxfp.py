@@ -429,7 +429,7 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     def packet_views(page, k_dim, v_dim):
         blocks, heads, tokens, _ = page.shape
         shapes, dtypes = mxfp_packet_shapes_and_dtypes(blocks, heads, k_dim, v_dim, tokens)
-        return create_cache_component_views(page, shapes, dtypes, page.stride(0) * page.element_size())
+        return create_cache_component_views(page, shapes, dtypes)
 
     @staticmethod
     def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:
