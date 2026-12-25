@@ -1,6 +1,7 @@
 import math
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -730,9 +731,9 @@ def test_a5_warmup_writes_fp8_dummy_cache():
 
 def test_write_index_key_routes_both_formats_to_the_packaged_writer():
     raw = mock.Mock()
-    ops_mod = ModuleType("cann_ops_transformer.ops")
+    ops_mod: Any = ModuleType("cann_ops_transformer.ops")
     ops_mod.indexer_quant_cache = raw
-    top_mod = ModuleType("cann_ops_transformer")
+    top_mod: Any = ModuleType("cann_ops_transformer")
     top_mod.ops = ops_mod
     key = torch.zeros((2, 128), dtype=torch.bfloat16)
     slot = torch.tensor([3, -1], dtype=torch.int32)
