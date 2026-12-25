@@ -51,14 +51,14 @@ def _reference_apply_penalties(
     local_pos = expanded_local_pos.cpu().tolist()
     rep = repetition_penalty.cpu().float().tolist()
     freq = frequency_penalty.cpu().float().tolist()
-    pres = presence_penalty.cpu().float().tolist()
+    presence = presence_penalty.cpu().float().tolist()
     pmask_cpu = prompt_bin_mask.cpu()
     ocounts_cpu = output_bin_counts.cpu().to(torch.int32)
 
     bit_positions = torch.arange(32, dtype=torch.int32)
     for t in range(num_tokens):
         r = idx_map[t]
-        rp, fp, pp = rep[r], freq[r], pres[r]
+        rp, fp, pp = rep[r], freq[r], presence[r]
         if rp == 1.0 and fp == 0.0 and pp == 0.0:
             continue
 
@@ -180,7 +180,7 @@ def _assert_close(actual_npu: torch.Tensor, ref_cpu: torch.Tensor, dtype: torch.
 
 
 @pytest.mark.parametrize(
-    "rep,freq,pres",
+    "rep,freq,presence",
     [
         (1.0, 0.0, 0.0),
         (1.25, 0.0, 0.0),
@@ -194,7 +194,7 @@ def _assert_close(actual_npu: torch.Tensor, ref_cpu: torch.Tensor, dtype: torch.
     ],
 )
 @pytest.mark.parametrize("vocab_size", [17, 32, 513, 4096, 4097, 152064])
-def test_penalty_combinations_and_vocabs(rep, freq, pres, vocab_size):
+def test_penalty_combinations_and_vocabs(rep, freq, presence, vocab_size):
     num_tokens = 4
     inputs_cpu = _make_batch(
         num_tokens=num_tokens,
@@ -202,7 +202,7 @@ def test_penalty_combinations_and_vocabs(rep, freq, pres, vocab_size):
         dtype=torch.float32,
         rep_vals=[rep] * num_tokens,
         freq_vals=[freq] * num_tokens,
-        pres_vals=[pres] * num_tokens,
+        pres_vals=[presence] * num_tokens,
         seed=vocab_size + int(rep * 100),
     )
     ref = _reference_apply_penalties(*inputs_cpu)
@@ -294,11 +294,11 @@ def test_signed_int32_bit31_prompt_mask():
     local_pos = torch.tensor([0], dtype=torch.int32)
     rep = torch.tensor([2.0], dtype=torch.float32)
     freq = torch.tensor([0.0], dtype=torch.float32)
-    pres = torch.tensor([0.0], dtype=torch.float32)
+    presence = torch.tensor([0.0], dtype=torch.float32)
     pmask = torch.tensor([[-2147483648, 0, 0, -2147483648]], dtype=torch.int32)
     ocounts = torch.zeros((1, vocab_size), dtype=torch.int32)
 
-    inputs_cpu = (logits, idx_map, token_ids, local_pos, rep, freq, pres, pmask, ocounts)
+    inputs_cpu = (logits, idx_map, token_ids, local_pos, rep, freq, presence, pmask, ocounts)
     ref = _reference_apply_penalties(*inputs_cpu)
     inputs_npu = tuple(t.to("npu") for t in inputs_cpu)
     apply_penalties(*inputs_npu)
