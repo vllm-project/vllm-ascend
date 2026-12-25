@@ -55,10 +55,11 @@ def context(backend_module):
     dependency._C.get_dry_run.return_value = False
     dependency.transform_weights_for_mega_moe.side_effect = lambda a, b: (a, b)
 
-    def buffer(group, experts, capacity, topk, hidden, intermediate, num_shared_experts, base=None):
+    def buffer(group, experts, capacity, topk, hidden, intermediate, num_shared_experts, mma_type="fp8xfp4", base=None):
         return SimpleNamespace(
             buffer=torch.empty(1234, dtype=torch.int8),
             base=base,
+            mma_type=mma_type,
             num_shared_experts=num_shared_experts,
             x=torch.empty((capacity, hidden), dtype=torch.float8_e4m3fn),
             x_sf=torch.empty((capacity, hidden // 64), dtype=torch.int16),
@@ -1138,3 +1139,140 @@ def test_shared_post_load_preserves_only_the_two_fused_linears():
     method.process_weights_after_loading(layer=down)
     assert method.process_weights_after_loading(other) is original.return_value
     original.assert_called_once_with(other)
+
+
+def test_w8a8_mxfp8_quantization_declares_and_packs_weights(context, monkeypatch):
+    import weakref
+
+    import vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 as w8_quant
+    from vllm_ascend.ops.fused_moe import moe_comm_method
+    from vllm_ascend.quantization.quant_type import QuantType
+
+    backend, config, group, dependency = context
+    config.model_config = SimpleNamespace(
+        architectures=("GlmMoeDsaForCausalLM",),
+        hf_text_config=SimpleNamespace(n_shared_experts=1, model_type="glm_moe_dsa"),
+    )
+    config.quant_config = SimpleNamespace(quant_description={"group_size": 32})
+    config.parallel_config.enable_eplb = False
+    monkeypatch.setattr(w8_quant, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(w8_quant, "require_mx_weight_format", lambda _: None)
+    monkeypatch.setattr(w8_quant, "get_dynamic_mx_quant_scale_alg", lambda _: 0)
+
+    scheme = w8_quant.AscendW8A8MXFP8DynamicFusedMoEMethod()
+    assert scheme.deepgemm_packed_weights == DeepGemmPackedWeights(num_shared_experts=1, mma_type="fp8xfp8")
+
+    # Verify moe_comm_method enables deepgemm_mega_moe for W8A8MXFP on Ascend 950 (32/36 Cube cores).
+    group.rank_in_group = 0
+    monkeypatch.setattr(moe_comm_method, "_MoECommMethods", {})
+    for impl_name in (
+        "AllGatherCommImpl",
+        "AlltoAllCommImpl",
+        "MC2CommImpl",
+        "FusedMC2CommImpl",
+        "DeepGemmFusedMC2CommImpl",
+    ):
+        monkeypatch.setattr(
+            moe_comm_method, impl_name, lambda cfg, impl_name=impl_name: SimpleNamespace(moe_config=cfg, name=impl_name)
+        )
+    moe_cfg = SimpleNamespace(ep_size=8, ep_group=group, num_experts=256, num_local_experts=32)
+    with (
+        patch.object(moe_comm_method, "is_deepgemm_mega_moe_requested", return_value=True),
+        patch.object(moe_comm_method, "is_optimized_deepgemm_mega_moe_requested", return_value=False),
+        patch.object(
+            moe_comm_method,
+            "get_current_hardware_profile",
+            return_value=SimpleNamespace(supports=lambda _: True),
+        ),
+        patch.object(torch.npu, "get_device_properties", return_value=SimpleNamespace(cube_core_num=32), create=True),
+        patch.object(torch.npu, "current_device", return_value=0, create=True),
+        patch.object(
+            torch.distributed,
+            "all_gather_object",
+            side_effect=lambda peers, local, group: peers.__setitem__(slice(None), [32] * len(peers)),
+        ),
+    ):
+        moe_comm_method.setup_moe_comm_method(
+            moe_cfg, QuantType.W8A8MXFP, packed_weights=scheme.deepgemm_packed_weights
+        )
+    assert moe_cfg.deepgemm_mega_moe is True
+
+    # Build a W8A8 layer with float8_e4m3fn routed weights and shared experts.
+    w8_layer = torch.nn.Module()
+    w8_layer.moe_config = SimpleNamespace(
+        activation="silu",
+        deepgemm_mega_moe=True,
+        deepgemm_packed_weights=scheme.deepgemm_packed_weights,
+        num_experts=256,
+        num_logical_experts=256,
+        num_local_experts=32,
+        experts_per_token=8,
+        swiglu_limit=None,
+    )
+    w8_layer.router = None
+    w8_layer.apply_router_weight_on_input = False
+    w8_layer.register_parameter(
+        "w13_weight", torch.nn.Parameter(torch.zeros((32, 512, 256), dtype=torch.float8_e4m3fn), requires_grad=False)
+    )
+    w8_layer.register_parameter(
+        "w2_weight", torch.nn.Parameter(torch.zeros((32, 256, 256), dtype=torch.float8_e4m3fn), requires_grad=False)
+    )
+    w8_layer.register_parameter(
+        "w13_weight_scale", torch.nn.Parameter(torch.full((32, 512, 8), 127, dtype=torch.uint8), requires_grad=False)
+    )
+    w8_layer.register_parameter(
+        "w2_weight_scale", torch.nn.Parameter(torch.full((32, 256, 8), 127, dtype=torch.uint8), requires_grad=False)
+    )
+    shared = shared_module(count=1)
+    w8_layer._deepgemm_mega_moe_shared_experts = weakref.ref(shared)
+
+    with patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.deepgemm_mega_moe": backend}):
+        scheme.process_weights_after_loading(w8_layer)
+
+    assert hasattr(w8_layer, "_deepgemm_mega_moe")
+    assert dependency.SymmBuffer.call_args.kwargs.get("mma_type") == "fp8xfp8"
+    routed_call_args = dependency.transform_weights_for_mega_moe.call_args_list[-1].args
+    assert routed_call_args[0][0].dtype == torch.float8_e4m3fn
+    assert routed_call_args[1][0].dtype == torch.float8_e4m3fn
+    assert w8_layer._deepgemm_mega_moe.supports_mega_gate(w8_layer, MagicMock(), torch.empty((1, 256))) is False
+    assert scheme.get_eplb_weight_views(w8_layer) == [
+        w8_layer.w13_weight,
+        w8_layer.w2_weight,
+        w8_layer.w13_weight_scale,
+        w8_layer.w2_weight_scale,
+    ]
+    with pytest.raises(RuntimeError, match="cannot restore packed DeepGEMM MXFP8 weights"):
+        scheme.restore_weights_for_rl_loading(w8_layer)
+
+
+def test_w8a8_rejects_unpatched_deepgemm_wheel(context):
+    backend, _, _, dependency = context
+    w8_layer = torch.nn.Module()
+    w8_layer.moe_config = SimpleNamespace(
+        activation="silu",
+        deepgemm_mega_moe=True,
+        deepgemm_packed_weights=DeepGemmPackedWeights(num_shared_experts=0, mma_type="fp8xfp8"),
+        num_experts=256,
+        num_logical_experts=256,
+        num_local_experts=32,
+        experts_per_token=8,
+        swiglu_limit=None,
+    )
+    w8_layer.router = None
+    w8_layer.apply_router_weight_on_input = False
+    w8_layer.register_parameter(
+        "w13_weight", torch.nn.Parameter(torch.zeros((32, 512, 256), dtype=torch.float8_e4m3fn), requires_grad=False)
+    )
+    w8_layer.register_parameter(
+        "w2_weight", torch.nn.Parameter(torch.zeros((32, 256, 256), dtype=torch.float8_e4m3fn), requires_grad=False)
+    )
+    w8_layer.register_parameter(
+        "w13_weight_scale", torch.nn.Parameter(torch.full((32, 512, 8), 127, dtype=torch.uint8), requires_grad=False)
+    )
+    w8_layer.register_parameter(
+        "w2_weight_scale", torch.nn.Parameter(torch.full((32, 256, 8), 127, dtype=torch.uint8), requires_grad=False)
+    )
+
+    dependency.SymmBuffer.side_effect = AssertionError("Ascend MegaMoE currently supports only fp8xfp4")
+    with pytest.raises(RuntimeError, match="requires a deep-gemm-ascend wheel with fp8xfp8 MegaMoE support"):
+        backend.DeepGemmExperts(w8_layer)

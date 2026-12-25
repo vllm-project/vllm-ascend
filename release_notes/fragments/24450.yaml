@@ -1,0 +1,9 @@
+pr: 24450
+entries:
+  - category: feature
+    text: >-
+      Extended the Ascend 950 DeepGEMM MegaMoE backend
+      (--kernel-config '{"moe_backend":"deep_gemm_mega_moe"}') to support W8A8
+      MXFP8 routed and shared experts with TP1 and expert parallelism when
+      paired with a W8A8-enabled deep-gemm-ascend wheel.
+    hardware: [A5]

@@ -33,6 +33,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
 from vllm_ascend.quantization.nz import mxfp8_nz
@@ -444,6 +445,15 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         self._act_quant_scale_alg = self._dynamic_mx_quant_scale_alg
         self._swiglu_oai_weight_ready = False
+        text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        num_shared = getattr(text, "n_shared_experts", None)
+        if num_shared is None:
+            num_shared = getattr(text, "num_shared_experts", None)
+        self.deepgemm_packed_weights = (
+            DeepGemmPackedWeights(num_shared_experts=int(num_shared or 0), mma_type="fp8xfp8")
+            if self.group_size == 32
+            else None
+        )
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
         # Only MiniMax's A5 CEIL-scale MXFP8 path has been validated with the
@@ -545,6 +555,8 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
     @staticmethod
     def get_eplb_weight_views(layer: torch.nn.Module) -> list:
+        if getattr(layer, "_deepgemm_mega_moe", None) is not None:
+            return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "cann_mega_moe_w13_weight_list"):
             return [
                 layer.cann_mega_moe_w13_weight_list,
@@ -583,6 +595,15 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         # Check if already transformed to avoid double transformation
         if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+
+        moe_config = getattr(layer, "moe_config", None)
+        if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+            from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
+
+            # The native packer consumes the original checkpoint weights and scales.
+            layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            layer._already_called_process_weights_after_loading = True
             return
 
         # Store original shapes for RL weight reloading
@@ -706,6 +727,9 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         if not getattr(layer, "_already_called_process_weights_after_loading", False):
             # Not transformed, nothing to restore
             return
+
+        if hasattr(layer, "_deepgemm_mega_moe"):
+            raise RuntimeError("RL weight reload cannot restore packed DeepGEMM MXFP8 weights.")
 
         if not hasattr(layer, "_mxfp8_original_shapes"):
             err_msg = (

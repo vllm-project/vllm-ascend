@@ -84,9 +84,10 @@ def deepgemm_device_supported(group):
 
 
 class DeepGemmPackedWeights(NamedTuple):
-    """Checkpoint MXFP4 bytes and UE8M0 scales grouped by 32 along K, before NZ packing."""
+    """Checkpoint MXFP4/MXFP8 bytes and UE8M0 scales grouped by 32 along K, before NZ packing."""
 
     num_shared_experts: int
+    mma_type: str = "fp8xfp4"
 
 
 class DeepGemmExperts:
@@ -137,8 +138,13 @@ class DeepGemmExperts:
         # Select one mode for the EP group from its configured role and capacity.
         decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
         self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
-        deep_gemm = load_deepgemm()
+        self.mma_type = packed_weights.mma_type
+        if self.mma_type not in ("fp8xfp4", "fp8xfp8"):
+            raise ValueError(f"Unsupported DeepGEMM MegaMoE mma_type: {self.mma_type}")
         self.use_activation_4bit = is_optimized_deepgemm_mega_moe_requested(config)
+        if self.use_activation_4bit and self.mma_type != "fp8xfp4":
+            raise ValueError(f"{DEEPGEMM_MEGA_MOE_OPT_BACKEND} only supports W4A8 MXFP4 routed weights")
+        deep_gemm = load_deepgemm()
         moe_runtime = deep_gemm
         if self.use_activation_4bit:
             try:
@@ -152,13 +158,32 @@ class DeepGemmExperts:
             moe_runtime = deep_gemm_pod
         self.kernel = moe_runtime.fp8_fp4_mega_moe
         self.mega_gate = deep_gemm.bf16_mega_gate
-        self.num_shared_experts = packed_weights.num_shared_experts
+        reference = getattr(layer, "_deepgemm_mega_moe_shared_experts", None)
+        shared_ref = reference() if reference is not None else None
+        if shared_ref is not None:
+            gate_up_rows = int(shared_ref.layer.gate_up_proj.weight.shape[0])
+            two_inter = 2 * self.intermediate
+            if gate_up_rows <= 0 or gate_up_rows % two_inter != 0:
+                raise ValueError(
+                    f"DeepGEMM shared gate_up_proj rows ({gate_up_rows}) must be a positive multiple of {two_inter}"
+                )
+            self.num_shared_experts = gate_up_rows // two_inter
+        else:
+            self.num_shared_experts = packed_weights.num_shared_experts
         if not self.use_activation_4bit:
             w13, w2, shared, shared_l1, shared_l2 = self._pack_weights(layer, deep_gemm.transform_weights_for_mega_moe)
         # The target loads before DSpark. All layers with the same shape use
         # one view; draft layouts reuse the target allocation through the
         # dependency's public base= API, which checks group and capacity.
-        key = (self.num_experts, self.topk, self.hidden, self.intermediate, self.max_tokens, self.num_shared_experts)
+        key: tuple[object, ...] = (
+            self.num_experts,
+            self.topk,
+            self.hidden,
+            self.intermediate,
+            self.max_tokens,
+            self.num_shared_experts,
+            *(() if self.mma_type == "fp8xfp4" else (self.mma_type,)),
+        )
         cache_name = "_pod_a4w4_buffers" if self.use_activation_4bit else "_deepgemm_mega_moe_buffers"
         buffers = getattr(group, cache_name, None)
         if buffers is None:
@@ -170,18 +195,29 @@ class DeepGemmExperts:
             if self.use_activation_4bit and base is None:
                 # Match the existing 32-block DeepGEMM launch grid.
                 moe_runtime.set_num_sms(32)
-            options = {"input_dtype": torch.int8} if self.use_activation_4bit and base is None else {}
-            buffer = moe_runtime.SymmBuffer(
-                group.device_group,
-                self.num_experts,
-                self.max_tokens,
-                self.topk,
-                self.hidden,
-                self.intermediate,
-                num_shared_experts=self.num_shared_experts,
-                base=base,
-                **options,
-            )
+            options: dict[str, object] = {}
+            if self.use_activation_4bit and base is None:
+                options["input_dtype"] = torch.int8
+            if self.mma_type != "fp8xfp4":
+                options["mma_type"] = self.mma_type
+            try:
+                buffer = moe_runtime.SymmBuffer(
+                    group.device_group,
+                    self.num_experts,
+                    self.max_tokens,
+                    self.topk,
+                    self.hidden,
+                    self.intermediate,
+                    num_shared_experts=self.num_shared_experts,
+                    base=base,
+                    **options,
+                )
+            except AssertionError as exc:
+                if self.mma_type == "fp8xfp8" and "fp8xfp4" in str(exc):
+                    raise RuntimeError(
+                        "W8A8 DeepGEMM MegaMoE requires a deep-gemm-ascend wheel with fp8xfp8 MegaMoE support."
+                    ) from exc
+                raise
         else:
             buffer = buffers[key]
         if self.use_activation_4bit:
@@ -224,13 +260,14 @@ class DeepGemmExperts:
         shared, shared_l1, shared_l2 = self._prepare_shared_weights(layer, transform)
         # Byte-paired UE8M0 is packed along K, not the NZ-transposed layout
         # used by the existing CANN grouped matmul backend.
+        routed_dtype = torch.float8_e4m3fn if self.mma_type == "fp8xfp8" else torch.int8
         w13, w2 = transform(
             (
-                layer.w13_weight.data.contiguous().view(torch.int8),
+                layer.w13_weight.data.contiguous().view(routed_dtype),
                 layer.w13_weight_scale.data.contiguous().view(torch.uint8).view(torch.int16),
             ),
             (
-                layer.w2_weight.data.contiguous().view(torch.int8),
+                layer.w2_weight.data.contiguous().view(routed_dtype),
                 layer.w2_weight_scale.data.contiguous().view(torch.uint8).view(torch.int16),
             ),
         )
@@ -295,7 +332,7 @@ class DeepGemmExperts:
         return shared, packed_l1, packed_l2
 
     def supports_mega_gate(self, layer, gate, hidden_states, image_token_mask=None):
-        if gate is None or layer.router is None:
+        if self.mega_gate is None or gate is None or layer.router is None:
             return False
         router = layer.router
         weight = gate.weight

@@ -25,7 +25,12 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
-from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
+from vllm_ascend.ascend_config import (
+    get_ascend_config,
+    is_deepgemm_mega_moe_requested,
+    is_mega_moe_supported,
+    is_optimized_deepgemm_mega_moe_requested,
+)
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -76,9 +81,10 @@ def setup_moe_comm_method(
     # The weight loader and the model's communication snapshot must agree per layer.
     moe_config.deepgemm_mega_moe = (
         moe_config.ep_size > 1
-        and quant_type == QuantType.W4A8MXFP
+        and quant_type in (QuantType.W4A8MXFP, QuantType.W8A8MXFP)
         and packed_weights is not None
         and is_deepgemm_mega_moe_requested()
+        and not (is_optimized_deepgemm_mega_moe_requested() and packed_weights.mma_type != "fp8xfp4")
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
         and deepgemm_device_supported(moe_config.ep_group)
     )
