@@ -1,63 +1,75 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Regression for the block-table shape used by padded GQA draft graphs."""
+"""The ordinary draft builder must retain the padded graph's block tables."""
 
-import ast
-from copy import copy
-from pathlib import Path
+from contextlib import nullcontext
 from types import SimpleNamespace
-from typing import Any
+from unittest.mock import MagicMock, patch
 
-SPECULATOR_PATH = (
-    Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py"
-)
+import numpy as np
+import torch
+from vllm.config.compilation import CUDAGraphMode
+
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
 
 
 def test_gqa_draft_block_table_matches_padded_batch():
-    """Execute the production initializer without importing the NPU runtime."""
-    tree = ast.parse(SPECULATOR_PATH.read_text(encoding="utf-8"))
-    speculator_class = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "AscendTargetDependentARSpeculator"
+    """Connect the real upstream uniform layout to Ascend's update and cache."""
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.attn_architecture = "GQA"
+    speculator.use_dcp = False
+    speculator.dcp_size = 1
+    speculator.supports_decode_metadata_update = False
+    speculator.input_batch = object()
+    speculator.model_state = object()
+    speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
+    speculator.draft_vllm_config = SimpleNamespace(parallel_config=object())
+    speculator.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=100))
+    speculator.draft_max_seq_len = 100
+    speculator.arange_np = np.arange(5, dtype=np.int32)
+    speculator.draft_is_prefilling = torch.zeros(4, dtype=torch.bool)
+    speculator.attn_groups = []
+    speculator.kv_cache_config = object()
+    block_table = torch.arange(20, dtype=torch.int32).reshape(4, 5)
+    slots = torch.zeros(1, 4, dtype=torch.int64)
+    speculator.block_tables = SimpleNamespace(input_block_tables=[block_table], slot_mappings=slots)
+    speculator.input_buffers = SimpleNamespace(
+        query_start_loc=torch.arange(5, dtype=torch.int32),
+        seq_lens=torch.tensor([15, 0, 0, 0], dtype=torch.int32),
+        positions=torch.zeros(4, dtype=torch.int64),
     )
-    method = next(
-        node
-        for node in speculator_class.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_init_decode_draft_attn_metadatas"
-    )
-    namespace: dict[str, Any] = {
-        "Any": Any,
-        "copy": copy,
-        "AscendAttentionState": SimpleNamespace(DecodeOnly="decode_only"),
-        "BatchExecutionDescriptor": lambda **kwargs: SimpleNamespace(**kwargs),
-        "CUDAGraphMode": SimpleNamespace(FULL="full"),
-        # The initializer reads the prepared count through the shared getter;
-        # the stub returns the live-batch fallback this fixture exercises.
-        "active_draft_request_count": lambda speculator: speculator.input_batch.num_reqs,
-    }
-    module = ast.Module(body=[method], type_ignores=[])
-    exec(compile(ast.fix_missing_locations(module), str(SPECULATOR_PATH), "exec"), namespace)
+    lengths = torch.tensor([14, 77, 88, 99], dtype=torch.int32)
+    speculator._get_seq_lens_cpu = MagicMock(return_value=lengths)
+    built = []
 
-    num_reqs = 1
-    num_reqs_padded = 4
-    max_blocks = 1000
-    # The initializer only passes block tables through, so shape stubs suffice.
-    target_metadata = SimpleNamespace(
-        block_tables=SimpleNamespace(shape=(num_reqs, max_blocks)),
-    )
-    speculator = SimpleNamespace(
-        attn_architecture="GQA",
-        use_dcp=False,
-        input_batch=SimpleNamespace(num_reqs=num_reqs, seq_lens_cpu_upper_bound=[14]),
-        input_buffers=SimpleNamespace(draft_seq_lens_cpus=[[0] * num_reqs_padded]),
-        _build_uniform_attn_metadata=lambda **kwargs: {
-            "draft_layer": SimpleNamespace(
-                block_tables=SimpleNamespace(shape=(kwargs["batch_desc"].num_reqs, max_blocks))
-            )
-        },
-    )
+    def backend_builder(**kwargs):
+        assert kwargs["num_reqs"] == 4
+        assert kwargs["num_tokens"] == 4
+        assert kwargs["block_tables"][0].shape == (4, 5)
+        assert kwargs["query_start_loc_cpu"].tolist() == [0, 1, 1, 1, 1]
+        metadata = SimpleNamespace(
+            block_tables=kwargs["block_tables"][0], seq_lens_cpu=kwargs["seq_lens_cpu_upper_bound"]
+        )
+        built.append(metadata)
+        return {"draft": metadata}
 
-    steps = namespace[method.name](speculator, {"draft_layer": target_metadata}, num_reqs_padded)
-
-    assert steps[0]["draft_layer"].block_tables.shape == (num_reqs_padded, max_blocks)
+    with (
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_wrapper",
+            return_value=nullcontext(),
+        ),
+        patch(
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.build_attn_metadata_factory",
+            return_value=nullcontext(),
+        ),
+        patch("vllm.v1.worker.gpu.spec_decode.speculator.build_attn_metadata", side_effect=backend_builder),
+    ):
+        desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_reqs=4, num_tokens=4)
+        for next_length in (14, 23):
+            lengths[0] = next_length
+            metadata = speculator._build_uniform_attn_metadata(desc, 1, 1, lengths[:1], 1)
+            assert metadata is speculator.draft_graph_replay_metadata
+            assert metadata["draft"].seq_lens_cpu.tolist() == [next_length + 1, 0, 0, 0]
+            assert metadata["draft"].block_tables.data_ptr() == block_table.data_ptr()
+    assert len(built) == 2
+    assert built[0].seq_lens_cpu.tolist() == [15, 0, 0, 0]
