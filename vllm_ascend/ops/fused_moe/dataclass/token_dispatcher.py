@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Generic, TypeVar
 
 import numpy as np
 import torch
-from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
@@ -101,7 +100,7 @@ def build_token_dispatch_input(
         quant=fused_experts_input.quant,
         prefer_cumulative_group_list=(
             fused_experts_input.quant.quant_type == QuantType.W8A8
-            and fused_experts_input.activation in (MoEActivation.SILU, "silu")
+            and getattr(fused_experts_input.activation, "value", fused_experts_input.activation) == "silu"
             and not fused_experts_input.dynamic_eplb
             and enable_fusion_gmmswigluquant()
         ),
