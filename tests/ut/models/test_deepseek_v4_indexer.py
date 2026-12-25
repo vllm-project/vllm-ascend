@@ -403,7 +403,8 @@ class TestIndexerForward:
 
 class TestIndexerOps:
     def test_quantize_scatter_then_select_topk(self):
-        indexer_ops = AscendIndexerOps(index_topk=3)
+        vllm_config = SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype="hif4"))
+        indexer_ops = AscendIndexerOps(index_topk=3, vllm_config=vllm_config)
         key_cache = torch.empty((1, 1, 1, 4), dtype=torch.int8)
         scale_cache = torch.empty((1, 1, 1, 1), dtype=torch.float16)
         full_cache = torch.empty((1, 1, 1, 4), dtype=torch.uint8)
@@ -438,13 +439,18 @@ class TestIndexerOps:
             patch.object(
                 DeviceOperator,
                 "prepare_dsa_indexer_query_scale",
-                side_effect=lambda value: value,
-            ),
+                side_effect=lambda value, **kwargs: value,
+            ) as prepare_query_scale,
             patch.object(
                 DeviceOperator,
                 "prepare_dsa_indexer_key_scale",
-                side_effect=lambda value: value,
-            ),
+                side_effect=lambda value, **kwargs: value,
+            ) as prepare_key_scale,
+            patch.object(
+                DeviceOperator,
+                "get_dsa_indexer_quant_mode",
+                return_value=6,
+            ) as get_quant_mode,
             patch.object(
                 torch.ops._C_ascend,
                 "npu_quant_lightning_indexer_v2",
@@ -471,7 +477,10 @@ class TestIndexerOps:
             scale_cache,
             full_cache,
             slot_mapping,
+            vllm_config=vllm_config,
         )
+        prepare_query_scale.assert_called_once_with(query_scale, vllm_config=vllm_config)
+        prepare_key_scale.assert_called_once_with(scale_cache, vllm_config=vllm_config)
         qli_kwargs = qli.call_args.kwargs
         assert qli_kwargs["query"] is quantized_query
         assert qli_kwargs["key"] is key_cache
@@ -482,7 +491,8 @@ class TestIndexerOps:
         assert qli_kwargs["block_table"] is metadata.block_table
         assert qli_kwargs["metadata"] is metadata.qli_metadata
         assert qli_kwargs["topk"] == 3
-        assert qli_kwargs["quant_mode"] == DeviceOperator.get_dsa_indexer_quant_mode()
+        assert qli_kwargs["quant_mode"] == 6
+        get_quant_mode.assert_called_once_with(vllm_config)
         assert qli_kwargs["layout_q"] == "TND"
         assert qli_kwargs["layout_k"] == "PA_BBND"
         assert qli_kwargs["mask_mode"] == 3

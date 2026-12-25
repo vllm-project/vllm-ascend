@@ -129,6 +129,7 @@ class TestDSAMetadataBuilders(TestCase):
                 return_value=(torch.ones((2, 1, 8), dtype=torch.int32), None),
             )
         )
+        self.indexer_quant_mode = Mock(return_value=0)
         stack.enter_context(
             patch.object(
                 dsa_v1,
@@ -136,7 +137,7 @@ class TestDSAMetadataBuilders(TestCase):
                 SimpleNamespace(
                     get_dsa_decode_cu_seqlens_ori_kv=lambda *args: None,
                     get_dsa_decode_cu_seqlens_cmp_kv=lambda *args: None,
-                    get_dsa_indexer_quant_mode=lambda: 0,
+                    get_dsa_indexer_quant_mode=self.indexer_quant_mode,
                 ),
             )
         )
@@ -273,6 +274,7 @@ class TestDSAMetadataBuilders(TestCase):
         torch.testing.assert_close(first.qli_cmp_residual_k, torch.tensor([2], dtype=torch.int32))
         self.assertTrue(torch.all(second_builder.qli_seqused_k == -1))
         self.qli_op.assert_called_once()
+        self.indexer_quant_mode.assert_called_once_with(first_builder.vllm_config)
         self.sas_op.assert_not_called()
         self.indices_op.assert_not_called()
 

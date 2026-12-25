@@ -106,14 +106,14 @@ def scale_dim(head_dim: int, vllm_config=None) -> int:
     return head_dim // block
 
 
-def scale_bytes(head_dim: int) -> int:
+def scale_bytes(head_dim: int, vllm_config=None) -> int:
     """Bytes of scales per row: float32 for HiFloat4, one E8M0 byte for MX."""
-    return scale_dim(head_dim) * (4 if cache_format() == "hif4" else 1)
+    return scale_dim(head_dim, vllm_config) * (4 if cache_format(vllm_config) == "hif4" else 1)
 
 
-def row_bytes(head_dim: int) -> int:
+def row_bytes(head_dim: int, vllm_config=None) -> int:
     """Packed 4-bit values plus their scales for one row."""
-    return head_dim // 2 + scale_bytes(head_dim)
+    return head_dim // 2 + scale_bytes(head_dim, vllm_config)
 
 
 def scale_dtype(vllm_config=None):
@@ -121,13 +121,13 @@ def scale_dtype(vllm_config=None):
     return torch.float32 if cache_format(vllm_config) == "hif4" else torch.float8_e8m0fnu
 
 
-def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize(x: torch.Tensor, vllm_config=None) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``[..., head_dim]`` activations to packed 4-bit + scales.
 
     HiFloat4 returns ``([..., head_dim // 2] uint8, [..., head_dim // 64] float32)``;
     MX returns ``([..., head_dim // 2] uint8, [..., head_dim // 64, 2] e8m0)``.
     """
-    if cache_format() == "hif4":
+    if cache_format(vllm_config) == "hif4":
         from vllm_ascend.quantization.utils import hif4_dynamic_quant
 
         head_dim = x.shape[-1]
@@ -136,7 +136,7 @@ def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         values, scales = hif4_dynamic_quant(x.reshape(-1, head_dim), axis=-1)
         return (
             values.view(*x.shape[:-1], head_dim // 2),
-            scales.reshape(*x.shape[:-1], scale_dim(head_dim)),
+            scales.reshape(*x.shape[:-1], scale_dim(head_dim, vllm_config)),
         )
 
     dst = fp4_dtype()
@@ -147,22 +147,22 @@ def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     values, scales = torch_npu.npu_dynamic_mx_quant(x, dst_type=dst)
     if values.dtype != torch.uint8:
         values = values.view(torch.uint8)
-    scales = scales.view(*x.shape[:-1], scale_dim(x.shape[-1]) // 2, 2)
+    scales = scales.view(*x.shape[:-1], scale_dim(x.shape[-1], vllm_config) // 2, 2)
     if scales.dtype != torch.float8_e8m0fnu:
         scales = scales.view(torch.float8_e8m0fnu)
     return values, scales
 
 
-def scale_view_for_cache(scales: torch.Tensor) -> torch.Tensor:
+def scale_view_for_cache(scales: torch.Tensor, vllm_config=None) -> torch.Tensor:
     """Flatten ``[..., d/64, 2]`` MX scales to the ``[..., d/32]`` cache layout."""
-    if cache_format() == "hif4":
+    if cache_format(vllm_config) == "hif4":
         return scales
     return scales.reshape(*scales.shape[:-2], scales.shape[-2] * scales.shape[-1])
 
 
-def scale_view_for_op(cache_scales: torch.Tensor) -> torch.Tensor:
+def scale_view_for_op(cache_scales: torch.Tensor, vllm_config=None) -> torch.Tensor:
     """Inverse of :func:`scale_view_for_cache` for the MX cache; HiFloat4 is a pass-through."""
-    if cache_format() == "hif4":
+    if cache_format(vllm_config) == "hif4":
         return cache_scales
     return cache_scales.reshape(*cache_scales.shape[:-1], cache_scales.shape[-1] // 2, 2)
 

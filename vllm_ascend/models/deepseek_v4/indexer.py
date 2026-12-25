@@ -222,17 +222,18 @@ class IndexerOverlapPlan:
 
 
 class AscendIndexerOps:
-    def __init__(self, index_topk: int) -> None:
+    def __init__(self, index_topk: int, vllm_config: VllmConfig | None = None) -> None:
         from vllm_ascend.device.device_op import DeviceOperator
 
         self.device_operator = DeviceOperator
         self.index_topk = index_topk
+        self.vllm_config = vllm_config
 
     def unpack_dsa_indexer_kv_cache(self, kv_cache: tuple[torch.Tensor, ...]):
         return self.device_operator.unpack_dsa_indexer_kv_cache(kv_cache)
 
     def quantize_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.device_operator.indexer_quantize_query(query)
+        return self.device_operator.indexer_quantize_query(query, vllm_config=self.vllm_config)
 
     def quantize_key_and_update_cache(
         self,
@@ -246,6 +247,7 @@ class AscendIndexerOps:
             key_cache,
             full_cache,
             slot_mapping,
+            vllm_config=self.vllm_config,
         )
 
     def update_scale_cache(
@@ -258,6 +260,7 @@ class AscendIndexerOps:
             key_scale,
             scale_cache,
             slot_mapping,
+            vllm_config=self.vllm_config,
         )
 
     def select_topk(
@@ -274,10 +277,14 @@ class AscendIndexerOps:
             query=query,
             key=key_cache,
             weights=self.device_operator.prepare_dsa_indexer_weights(weights),
-            query_dequant_scale=self.device_operator.prepare_dsa_indexer_query_scale(query_scale),
-            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache),
+            query_dequant_scale=self.device_operator.prepare_dsa_indexer_query_scale(
+                query_scale, vllm_config=self.vllm_config
+            ),
+            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(
+                scale_cache, vllm_config=self.vllm_config
+            ),
             topk=self.index_topk,
-            quant_mode=self.device_operator.get_dsa_indexer_quant_mode(),
+            quant_mode=self.device_operator.get_dsa_indexer_quant_mode(self.vllm_config),
             cu_seqlens_q=metadata.qli_cu_seqlens_q,
             seqused_k=metadata.qli_seqused_k,
             cmp_residual_k=metadata.qli_cmp_residual_k,
@@ -309,6 +316,7 @@ class AscendIndexerOps:
             scale_cache,
             full_cache,
             slot_mapping,
+            vllm_config=self.vllm_config,
         )
         return self.select_topk(
             query,
@@ -359,7 +367,7 @@ class DeepseekV4Indexer(nn.Module):
         self.topk_indices_buffer = topk_indices_buffer
         if self.skip_topk and self.topk_indices_buffer is None:
             raise ValueError("skip_topk requires topk_indices_buffer")
-        self.ops = AscendIndexerOps(index_topk=self.index_topk)
+        self.ops = AscendIndexerOps(index_topk=self.index_topk, vllm_config=vllm_config)
         self.weights_proj = ReplicatedLinear(
             config.hidden_size,
             self.n_heads,
