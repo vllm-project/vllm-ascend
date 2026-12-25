@@ -1,0 +1,10 @@
+pr: 28522
+entries:
+  - category: bugfix
+    text: >-
+      Fixed MemCache 1.5 configuration parsing in AscendStoreConnector: layered
+      `ock.mmc.local_service.protocol` values containing `device_sdma` (such as
+      `device_sdma:device_rdma`) are now recognized,
+      `ock.mmc.storage.prefetch.enabled` falls back to `MMC_LOCAL_CONFIG_PATH`
+      when `MMC_META_CONFIG_PATH` is unset, and A3 standalone worker validation
+      honors `MMC_LOCAL_SERVICE_DRAM_SIZE=0` for shared `mmc.conf` deployments.

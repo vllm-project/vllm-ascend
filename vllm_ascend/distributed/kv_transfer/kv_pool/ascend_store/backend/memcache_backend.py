@@ -41,6 +41,7 @@ _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
 _MEMCACHE_DRAM_SIZE = "ock.mmc.local_service.dram.size"
 _MEMCACHE_HBM_SIZE = "ock.mmc.local_service.hbm.size"
 _MEMCACHE_STORAGE_ENABLED = "ock.mmc.local_service.storage.enabled"
+_MEMCACHE_STORAGE_PREFETCH_ENABLED = "ock.mmc.storage.prefetch.enabled"
 _ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE | re.ASCII)
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
 
@@ -50,11 +51,11 @@ def _cp_layout_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig, block
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
 
-def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> dict[str, str]:
-    config_path = os.getenv("MMC_LOCAL_CONFIG_PATH")
-    if not config_path:
-        raise ValueError("The environment variable 'MMC_LOCAL_CONFIG_PATH' is not set.")
-
+def _read_memcache_settings_from_path(
+    config_path: str,
+    *keys: str,
+    reject_duplicates: bool,
+) -> dict[str, str]:
     settings: dict[str, str] = {}
     with open(config_path, encoding="utf-8") as config_file:
         for line in config_file:
@@ -66,25 +67,35 @@ def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> 
             if not separator or key not in keys:
                 continue
             if key in settings and reject_duplicates:
-                raise ValueError(f"MMC_LOCAL_CONFIG_PATH contains duplicate {key} entries.")
+                raise ValueError(f"MemCache config '{config_path}' contains duplicate {key} entries.")
             settings.setdefault(key, value.strip())
             if not reject_duplicates and len(settings) == len(keys):
                 break
     return settings
 
 
+def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> dict[str, str]:
+    config_path = os.getenv("MMC_LOCAL_CONFIG_PATH")
+    if not config_path:
+        raise ValueError("The environment variable 'MMC_LOCAL_CONFIG_PATH' is not set.")
+    return _read_memcache_settings_from_path(config_path, *keys, reject_duplicates=reject_duplicates)
+
+
 def memcache_meta_prefetch_configured() -> bool:
-    if not (path := os.getenv("MMC_META_CONFIG_PATH")):
+    # Prefer MMC_META_CONFIG_PATH for separated configs, and fall back to
+    # MMC_LOCAL_CONFIG_PATH for MemCache 1.5 unified mmc.conf deployments.
+    path = os.getenv("MMC_META_CONFIG_PATH") or os.getenv("MMC_LOCAL_CONFIG_PATH")
+    if not path:
         return False
     try:
-        with open(path, encoding="utf-8") as config:
-            for line in config:
-                key, _, value = line.partition("=")
-                if key.strip() == "ock.mmc.storage.prefetch.enabled":
-                    return value.split("#", 1)[0].strip().lower() == "true"
+        value = _read_memcache_settings_from_path(
+            path,
+            _MEMCACHE_STORAGE_PREFETCH_ENABLED,
+            reject_duplicates=False,
+        ).get(_MEMCACHE_STORAGE_PREFETCH_ENABLED)
     except OSError:
         return False
-    return False
+    return value is not None and value.lower() == "true"
 
 
 def validate_standalone_memcache_worker_config() -> None:
@@ -102,12 +113,21 @@ def validate_standalone_memcache_worker_config() -> None:
     if dram_size is None:
         raise ValueError(f"{error} Missing required field {_MEMCACHE_DRAM_SIZE}. Set it to 0GB in the worker config.")
 
+    # MemCache 1.5 allows sharing one mmc.conf across provider and worker by
+    # setting MMC_LOCAL_SERVICE_DRAM_SIZE=0 on the worker, which overrides
+    # dram.size and disables SSD storage for that process.
+    env_dram_size = os.getenv("MMC_LOCAL_SERVICE_DRAM_SIZE")
+    dram_zero_by_env = bool(env_dram_size and _ZERO_SIZE.fullmatch(env_dram_size.rstrip()))
+    if env_dram_size and not dram_zero_by_env:
+        raise ValueError(f"{error} Set MMC_LOCAL_SERVICE_DRAM_SIZE=0 or unset it.")
+
     # The SDK defaults to zero HBM and disabled SSD storage.
     hbm_size = settings.get(_MEMCACHE_HBM_SIZE, "0")
-    for key, size in ((_MEMCACHE_DRAM_SIZE, dram_size), (_MEMCACHE_HBM_SIZE, hbm_size)):
-        if not _ZERO_SIZE.fullmatch(size):
-            raise ValueError(f"{error} Set {key}=0GB in that config.")
-    if settings.get(_MEMCACHE_STORAGE_ENABLED, "false").lower() != "false":
+    if not dram_zero_by_env and not _ZERO_SIZE.fullmatch(dram_size):
+        raise ValueError(f"{error} Set {_MEMCACHE_DRAM_SIZE}=0GB in that config or set MMC_LOCAL_SERVICE_DRAM_SIZE=0.")
+    if not _ZERO_SIZE.fullmatch(hbm_size):
+        raise ValueError(f"{error} Set {_MEMCACHE_HBM_SIZE}=0GB in that config.")
+    if not dram_zero_by_env and settings.get(_MEMCACHE_STORAGE_ENABLED, "false").lower() != "false":
         raise ValueError(f"{error} Set {_MEMCACHE_STORAGE_ENABLED}=false in that config.")
 
 
@@ -115,6 +135,13 @@ def _get_memcache_protocol(*, reject_duplicates: bool = False) -> str | None:
     return read_memcache_local_settings(_MEMCACHE_PROTOCOL_KEY, reject_duplicates=reject_duplicates).get(
         _MEMCACHE_PROTOCOL_KEY
     )
+
+
+def _uses_memcache_device_sdma(protocol: str | None) -> bool:
+    """Return whether a single or layered MemCache protocol enables device_sdma."""
+    if not protocol:
+        return False
+    return any(layer.strip() == "device_sdma" for layer in protocol.split(":"))
 
 
 def require_hisparse_host_tcp() -> None:
@@ -379,7 +406,7 @@ class MemcacheBackend(Backend):
         _validate_device_ub_qos()
         self.device_id = torch.npu.current_device() if device_id is None else device_id
         self._init_bm = init_bm
-        self._lazy_init = lazy_init and _get_memcache_protocol() == "device_sdma"
+        self._lazy_init = lazy_init and _uses_memcache_device_sdma(_get_memcache_protocol())
 
         self.store: Any | None = None
         self._store_initialized = False
