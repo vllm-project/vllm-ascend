@@ -2044,201 +2044,121 @@ def test_dyntra_lb_pause_hides_lb_paused_req_from_connectors(monkeypatch):
     assert long_req.request_id not in step2.ec_connector_metadata.preempted_req_ids
 
 
-def _make_spec_dyntra_test_config(
+def _create_spec_scheduler(
+    scheduler_cls: type[DyntraLBScheduler] = DyntraLBScheduler,
     *,
-    speculative_method: str,
-    num_speculative_tokens: int = 3,
+    method: str = "draft_model",
+    num_spec_tokens: int = 3,
+    budget: int = 32,
     max_num_seqs: int = 16,
-    max_num_batched_tokens: int = 32,
-    block_size: int = 16,
-    async_scheduling: bool = False,
     policy: str = "fcfs",
     enable_chunked_prefill: bool = True,
     with_kv_transfer: bool = False,
-    watermark: float | None = None,
-) -> VllmConfig:
-    """Create a VllmConfig with a real SpeculativeConfig for DyntraLB budget tests."""
+    num_blocks: int = 10000,
+    extra_groups: tuple[KVCacheGroupSpec, ...] = (),
+) -> DyntraLBScheduler:
+    """Create a DyntraLB scheduler with a real SpeculativeConfig."""
     model_info = _fake_opt_model_info()
 
     def finalize_config(**kwargs):
-        model_config = kwargs["model_config"]
-        parallel_config = kwargs["parallel_config"]
-        scheduler_config = kwargs["scheduler_config"]
-        scheduler_config.async_scheduling = async_scheduling
+        model_config, scheduler_config = kwargs["model_config"], kwargs["scheduler_config"]
+        scheduler_config.async_scheduling = issubclass(scheduler_cls, AsyncScheduler)
         scheduler_config.policy = policy
         scheduler_config.enable_chunked_prefill = enable_chunked_prefill
         if not enable_chunked_prefill:
-            # The longest prompt and its drafting slot must fit in a single step.
-            model_config.max_model_len = max_num_batched_tokens
-        if watermark is not None:
-            scheduler_config.watermark = watermark
+            # The longest prompt and its drafting slot must fit in one step.
+            model_config.max_model_len = budget
         if not with_kv_transfer:
             kwargs["kv_transfer_config"] = None
         if kwargs["speculative_config"] is None:
-            with patch.object(
-                ModelRegistry,
-                "inspect_model_cls",
-                return_value=(model_info, model_info.architecture),
-            ):
+            with patch.object(ModelRegistry, "inspect_model_cls", return_value=(model_info, model_info.architecture)):
                 kwargs["speculative_config"] = SpeculativeConfig(
-                    method=speculative_method,
+                    method=method,
                     model=model_config.model,
-                    num_speculative_tokens=num_speculative_tokens,
+                    num_speculative_tokens=num_spec_tokens,
                     target_model_config=model_config,
-                    target_parallel_config=parallel_config,
+                    target_parallel_config=kwargs["parallel_config"],
                 )
         return VllmConfig(**kwargs)
 
     with patch("tests.ut.distributed.kv_transfer.kv_connector_utils.VllmConfig", new=finalize_config):
-        return create_vllm_config(
+        config = create_vllm_config(
             max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
-            block_size=block_size,
-            speculative_method="mtp" if speculative_method == "mtp" else None,
-            num_speculative_tokens=num_speculative_tokens,
+            max_num_batched_tokens=budget,
+            block_size=16,
+            speculative_method="mtp" if method == "mtp" else None,
+            num_speculative_tokens=num_spec_tokens,
         )
+    assert config.speculative_config is not None
+    assert config.speculative_config.max_num_new_slots_for_drafting == int(method == "draft_model")
+    return create_dyntra_lb_scheduler(config, scheduler_cls, num_blocks=num_blocks, extra_cache_groups=extra_groups)
 
 
 @pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, AsyncDyntraLBScheduler])
-@pytest.mark.parametrize(
-    ("speculative_method", "expected_draft_slots", "expected_widths"),
-    [
-        # draft_model adds 1 drafting slot per scheduled request:
-        # 6 * (4 + 1) + (1 + 1) = 32 <= 32, leaving the 8th request unscheduled.
-        ("draft_model", 1, [4, 4, 4, 4, 4, 4, 1]),
-        # MTP adds 0 drafting slots: all 8 requests keep full width (32 tokens).
-        ("mtp", 0, [4] * 8),
-    ],
-)
-def test_dyntra_lb_running_input_budget_accounts_for_draft_slots(
-    scheduler_cls,
-    speculative_method,
-    expected_draft_slots,
-    expected_widths,
-):
+@pytest.mark.parametrize(("method", "expected_widths"), [("draft_model", [4] * 6 + [1]), ("mtp", [4] * 8)])
+def test_dyntra_lb_running_input_budget_accounts_for_draft_slots(scheduler_cls, method, expected_widths):
     """RUNNING scheduling must reserve max_num_new_slots_for_drafting per request."""
-    vllm_config = _make_spec_dyntra_test_config(
-        speculative_method=speculative_method,
-        num_speculative_tokens=3,
-        max_num_seqs=16,
-        max_num_batched_tokens=32,
-        block_size=16,
-        async_scheduling=issubclass(scheduler_cls, AsyncScheduler),
-    )
-    assert vllm_config.speculative_config is not None
-    assert vllm_config.speculative_config.max_num_new_slots_for_drafting == expected_draft_slots
-    scheduler = create_dyntra_lb_scheduler(vllm_config, scheduler_cls=scheduler_cls)
-
-    reqs = [create_request(request_id=i, num_tokens=2, max_tokens=16, block_size=16) for i in range(1, 9)]
+    scheduler = _create_spec_scheduler(scheduler_cls, method=method)
+    reqs = [create_request(i, num_tokens=2, max_tokens=16) for i in range(1, 9)]
     for req in reqs:
         scheduler.add_request(req)
 
-    # Prefill all 8 requests in one step (8 * (2 + draft_slots) <= 24 <= 32).
-    prefill_output = scheduler.schedule()
-    assert len(prefill_output.num_scheduled_tokens) == 8
+    prefill = scheduler.schedule()
+    assert len(prefill.num_scheduled_tokens) == 8
     if not issubclass(scheduler_cls, AsyncScheduler):
-        scheduler.update_from_output(prefill_output, create_model_runner_output(reqs))
-        scheduler.update_draft_token_ids(DraftTokenIds([req.request_id for req in reqs], [[1, 2, 3] for _ in reqs]))
+        scheduler.update_from_output(prefill, create_model_runner_output(reqs))
+        scheduler.update_draft_token_ids(DraftTokenIds([r.request_id for r in reqs], [[1, 2, 3] for _ in reqs]))
 
-    decode_output = scheduler.schedule()
-
-    assert decode_output.num_scheduled_tokens == {f"id-{i}": width for i, width in enumerate(expected_widths, start=1)}
-    assert decode_output.total_num_scheduled_tokens == sum(expected_widths)
-    expanded_rows = (
-        decode_output.total_num_scheduled_tokens + len(decode_output.num_scheduled_tokens) * expected_draft_slots
-    )
-    assert expanded_rows <= vllm_config.scheduler_config.max_num_batched_tokens
-    if expected_draft_slots > 0:
-        assert reqs[-1].request_id not in decode_output.num_scheduled_tokens
+    decode = scheduler.schedule()
+    expected = {f"id-{i}": width for i, width in enumerate(expected_widths, 1)}
+    assert decode.num_scheduled_tokens == expected
+    assert decode.total_num_scheduled_tokens == sum(expected_widths)
+    drafts = {rid: len(ids) for rid, ids in decode.scheduled_spec_decode_tokens.items()}
+    assert drafts == {rid: width - 1 for rid, width in expected.items() if width > 1}
 
 
 def test_dyntra_lb_waiting_padded_pd_respects_input_budget(monkeypatch):
     """WAITING PD pad_spec_decode must check request_token_budget against input_budget."""
-    block_size = 16
-    vllm_config = _make_spec_dyntra_test_config(
-        speculative_method="draft_model",
-        num_speculative_tokens=3,
-        max_num_seqs=16,
-        max_num_batched_tokens=32,
-        block_size=block_size,
-        with_kv_transfer=True,
-    )
-    assert vllm_config.speculative_config is not None
-    assert vllm_config.speculative_config.max_num_new_slots_for_drafting == 1
-    scheduler = create_dyntra_lb_scheduler(vllm_config, scheduler_cls=DyntraLBScheduler)
+    scheduler = _create_spec_scheduler(with_kv_transfer=True)
     assert scheduler.connector is not None
-    monkeypatch.setattr(
-        scheduler.connector,
-        "get_num_new_matched_tokens",
-        lambda request, num_local_tokens: (block_size, False),
-    )
-
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", lambda req, local: (16, False))
     for req_id in range(1, 9):
-        scheduler.add_request(
-            create_request(request_id=req_id, num_tokens=block_size + 1, max_tokens=16, block_size=block_size)
-        )
+        scheduler.add_request(create_request(req_id, num_tokens=17, max_tokens=16))
 
     output = scheduler.schedule()
-
-    # Each padded PD request consumes 4 target tokens + 1 draft slot = 5 input rows:
-    # 6 requests take 30 rows; the 7th needs 4 > (32 - 30 - 1) = 1 and breaks cleanly.
+    # 6 padded requests use 6 * (4 + 1) = 30 rows; the 7th needs 4 > (32 - 30 - 1) and waits.
     assert output.num_scheduled_tokens == {f"id-{i}": 4 for i in range(1, 7)}
-    assert output.total_num_scheduled_tokens == 24
-    assert all(output.scheduled_spec_decode_tokens[f"id-{i}"] == [-1, -1, -1] for i in range(1, 7))
-    assert output.total_num_scheduled_tokens + len(output.num_scheduled_tokens) == 30
+    assert output.scheduled_spec_decode_tokens == {f"id-{i}": [-1, -1, -1] for i in range(1, 7)}
     assert len(scheduler.waiting) == 2
 
 
 @pytest.mark.parametrize("scheduler_cls", [DyntraLBScheduler, AsyncDyntraLBScheduler])
-@pytest.mark.parametrize(("budget", "expected_width"), [(4, 1), (5, 4)])
-def test_dyntra_lb_decode_progress_after_async_kv_load(scheduler_cls, budget, expected_width):
-    """After a remote hit, only pad if the full decode and its draft slot can fit."""
-    config = _make_spec_dyntra_test_config(
-        speculative_method="draft_model",
-        max_num_seqs=4,
-        max_num_batched_tokens=budget,
-        async_scheduling=issubclass(scheduler_cls, AsyncScheduler),
-        with_kv_transfer=True,
-    )
-    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls)
-    request = create_request(request_id=1, num_tokens=17, do_remote_prefill=True, num_remote_blocks=2)
-    scheduler.add_request(request)
+@pytest.mark.parametrize(("budget", "local_prompts", "expected_width"), [(4, [], 1), (5, [], 4), (32, [31], 4)])
+def test_dyntra_lb_decode_progress_after_async_kv_load(scheduler_cls, budget, local_prompts, expected_width):
+    """Async KV loads leave all rows free, and decode pads only when its draft slot fits."""
+    scheduler = _create_spec_scheduler(scheduler_cls, budget=budget, max_num_seqs=4, with_kv_transfer=True)
+    remote = create_request(1, num_tokens=17, do_remote_prefill=True, num_remote_blocks=2)
+    local = [create_request(i, num_tokens=n, max_tokens=1) for i, n in enumerate(local_prompts, 2)]
+    for request in [remote, *local]:
+        scheduler.add_request(request)
+
     load = scheduler.schedule()
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    scheduler.update_from_output(load, create_model_runner_output([], finished_recving={request.request_id}))
-
-    output = scheduler.schedule()
-
-    assert output.num_scheduled_tokens == {request.request_id: expected_width}
-    expected_drafts = {request.request_id: [-1, -1, -1]} if expected_width == 4 else {}
-    assert output.scheduled_spec_decode_tokens == expected_drafts
-
-
-def test_dyntra_lb_async_kv_load_does_not_consume_input_budget():
-    """A load-only request leaves all 32 input rows for the local prefill."""
-    config = _make_spec_dyntra_test_config(speculative_method="draft_model", with_kv_transfer=True)
-    scheduler = create_dyntra_lb_scheduler(config, DyntraLBScheduler)
-    remote = create_request(request_id=1, num_tokens=17, do_remote_prefill=True, num_remote_blocks=2)
-    local = create_request(request_id=2, num_tokens=31)
-    scheduler.add_request(remote)
-    scheduler.add_request(local)
-
-    output = scheduler.schedule()
-
     assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     assert remote in scheduler.kv_holding_waiting
-    assert output.num_scheduled_tokens == {local.request_id: 31}
+    assert load.num_scheduled_tokens == {r.request_id: r.num_prompt_tokens for r in local}
+    scheduler.update_from_output(load, create_model_runner_output(local, finished_recving={remote.request_id}))
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {remote.request_id: expected_width}
+    assert output.scheduled_spec_decode_tokens == ({remote.request_id: [-1, -1, -1]} if expected_width == 4 else {})
 
 
 @pytest.mark.parametrize(("budget", "expected_widths"), [(16, [15, 1, 15, 1, 1]), (17, [16, 16, 1])])
 def test_dyntra_lb_mamba_prefill_progress_with_draft_slots(budget, expected_widths):
     """A sub-block prefill must advance and still stop at each Mamba cache boundary."""
-    config = _make_spec_dyntra_test_config(speculative_method="draft_model", max_num_batched_tokens=budget)
     mamba = LegacyMambaSpec(block_size=16, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
-    scheduler = create_dyntra_lb_scheduler(
-        config, DyntraLBScheduler, extra_cache_groups=(KVCacheGroupSpec(["state"], mamba),)
-    )
-    request = create_request(request_id=1, num_tokens=33)
+    scheduler = _create_spec_scheduler(budget=budget, extra_groups=(KVCacheGroupSpec(["state"], mamba),))
+    request = create_request(1, num_tokens=33)
     scheduler.add_request(request)
 
     for width in expected_widths:
@@ -2252,106 +2172,35 @@ def test_dyntra_lb_mamba_prefill_progress_with_draft_slots(budget, expected_widt
     assert request.num_computed_tokens == request.num_prompt_tokens
 
 
-@pytest.mark.parametrize(
-    ("enable_chunked_prefill", "expected_scheduled"),
-    [
-        # Chunked prefill clips the 3rd request to input_budget - draft_slots (9)
-        # and breaks before the 4th (29 + 3 = 32 <= 32).
-        (True, {"id-1": 10, "id-2": 10, "id-3": 9}),
-        # Non-chunked prefill stops before admitting the 3rd request (10 > 9).
-        (False, {"id-1": 10, "id-2": 10}),
-    ],
-)
-def test_dyntra_lb_waiting_prefill_respects_input_budget(enable_chunked_prefill, expected_scheduled):
+@pytest.mark.parametrize(("chunked", "widths"), [(True, [10, 10, 9]), (False, [10, 10])])
+def test_dyntra_lb_waiting_prefill_respects_input_budget(chunked, widths):
     """WAITING prefill admission and chunking must respect input_budget - draft_slots."""
-    vllm_config = _make_spec_dyntra_test_config(
-        speculative_method="draft_model",
-        num_speculative_tokens=3,
-        max_num_seqs=16,
-        max_num_batched_tokens=32,
-        block_size=16,
-        enable_chunked_prefill=enable_chunked_prefill,
-    )
-    assert vllm_config.speculative_config is not None
-    assert vllm_config.speculative_config.max_num_new_slots_for_drafting == 1
-    scheduler = create_dyntra_lb_scheduler(vllm_config, scheduler_cls=DyntraLBScheduler)
-
+    scheduler = _create_spec_scheduler(enable_chunked_prefill=chunked)
     for req_id in range(1, 5):
-        scheduler.add_request(create_request(request_id=req_id, num_tokens=10, max_tokens=16, block_size=16))
+        scheduler.add_request(create_request(req_id, num_tokens=10, max_tokens=16))
 
-    output = scheduler.schedule()
-
-    assert output.num_scheduled_tokens == expected_scheduled
-    expanded_rows = output.total_num_scheduled_tokens + len(output.num_scheduled_tokens)
-    assert expanded_rows <= vllm_config.scheduler_config.max_num_batched_tokens
+    assert scheduler.schedule().num_scheduled_tokens == {f"id-{i}": w for i, w in enumerate(widths, 1)}
 
 
 def test_dyntra_lb_priority_preemption_restores_input_budget():
     """Preempting an already-scheduled RUNNING request must refund restored + draft_slots."""
-    block_size = 16
-    vllm_config = _make_spec_dyntra_test_config(
-        speculative_method="draft_model",
-        num_speculative_tokens=5,
-        max_num_seqs=4,
-        max_num_batched_tokens=14,
-        block_size=block_size,
-        policy="priority",
-        watermark=0.0,
-    )
-    assert vllm_config.speculative_config is not None
-    assert vllm_config.speculative_config.max_num_new_slots_for_drafting == 1
     # 1 null block + 4 usable blocks (one per running request before high_1 grows).
-    scheduler = create_dyntra_lb_scheduler(
-        vllm_config,
-        scheduler_cls=DyntraLBScheduler,
-        num_blocks=5,
-    )
-
-    low = create_request(request_id=1, num_tokens=2, max_tokens=16, block_size=block_size)
-    low.priority = 5
-    low.arrival_time = 1.0
-    scheduler.add_request(low)
-    step1 = scheduler.schedule()
-    scheduler.update_from_output(step1, create_model_runner_output([low]))
-
-    high_1 = create_request(request_id=2, num_tokens=6, max_tokens=16, block_size=block_size)
-    high_1.priority = 0
-    high_1.arrival_time = 2.0
-    scheduler.add_request(high_1)
-    step2 = scheduler.schedule()
-    scheduler.update_from_output(step2, create_model_runner_output([low, high_1]))
-
-    high_2 = create_request(request_id=3, num_tokens=2, max_tokens=16, block_size=block_size)
-    high_2.priority = 1
-    high_2.arrival_time = 3.0
-    high_3 = create_request(request_id=4, num_tokens=2, max_tokens=16, block_size=block_size)
-    high_3.priority = 2
-    high_3.arrival_time = 4.0
-    scheduler.add_request(high_2)
-    scheduler.add_request(high_3)
-    step3 = scheduler.schedule()
-    scheduler.update_from_output(step3, create_model_runner_output([low, high_1, high_2, high_3]))
-
-    assert scheduler.running == [low, high_1, high_2, high_3]
+    scheduler = _create_spec_scheduler(num_spec_tokens=5, max_num_seqs=4, budget=14, policy="priority", num_blocks=5)
+    active: list[Any] = []
+    for batch in ([(2, 5)], [(6, 0)], [(2, 1), (2, 2)]):
+        for num_tokens, priority in batch:
+            req = create_request(len(active) + 1, num_tokens=num_tokens, max_tokens=16)
+            req.priority, req.arrival_time = priority, float(len(active) + 1)
+            scheduler.add_request(req)
+            active.append(req)
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, create_model_runner_output(active))
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
 
-    # Step 4: each request wants 6 target tokens (+ 1 draft slot = 7 input rows).
-    # low is scheduled first (input_budget: 14 -> 7), then high_1 needs a 2nd KV
-    # block (7 + 6 + 5 = 18 > 16) and preempts low, refunding 6 + 1 = 7 to
-    # input_budget so high_2 keeps full width (6 + 1 = 7) while high_3 breaks cleanly.
-    scheduler.update_draft_token_ids(
-        DraftTokenIds(
-            [low.request_id, high_1.request_id, high_2.request_id, high_3.request_id],
-            [[1, 2, 3, 4, 5]] * 4,
-        )
-    )
+    # low (6+1=7) is scheduled first, then high_1 needs a 2nd KV block (7+6+5=18 > 16) and
+    # preempts low, refunding 6+1=7 so high_2 keeps full width 6 while high_3 breaks cleanly.
+    scheduler.update_draft_token_ids(DraftTokenIds([r.request_id for r in active], [[1, 2, 3, 4, 5] for _ in active]))
     step4 = scheduler.schedule()
-
-    assert low.status == RequestStatus.PREEMPTED
-    assert low.request_id in step4.preempted_req_ids
-    assert step4.num_scheduled_tokens == {
-        high_1.request_id: 6,
-        high_2.request_id: 6,
-    }
-    assert high_3.request_id not in step4.num_scheduled_tokens
-    assert step4.total_num_scheduled_tokens + len(step4.num_scheduled_tokens) == 14
+    assert active[0].status == RequestStatus.PREEMPTED
+    assert active[0].request_id in step4.preempted_req_ids
+    assert step4.num_scheduled_tokens == {active[1].request_id: 6, active[2].request_id: 6}
