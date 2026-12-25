@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
+import pytest
 import torch
 from PIL import Image
 from transformers import BatchFeature
@@ -136,6 +137,31 @@ def test_v027_prompt_updates_add_position_dependent_compress_pad():
         assert placeholder.tokens[pad:] == full
         assert placeholder.is_embed is not None
         assert placeholder.is_embed.tolist() == [token == base + IMAGE for token in placeholder.tokens]
+
+
+def test_pre_expanded_image_blocks_preserve_alignment_and_embedding_mask():
+    base = prep.IMAGE_SENTINEL_BASE_ID
+    info = _StubInfo()
+    info.tokenizer.convert_tokens_to_ids = lambda name: base + prep.IMAGE_SENTINEL_TOKEN_NAMES.index(name)
+    processor = DeepseekV4VLMultiModalProcessor(info, None)
+    block = [base + kind for kind in (IMAGE_PAD, prep.IMAGE_START, IMAGE, prep.IMAGE_END)]
+    prompt = [10, 11, *block, 12, 13, 14, 15, *block]
+    update = PromptReplacement(modality="image", target=[7], replacement=block)
+    updates = {"image": [[update.resolve(i)] for i in range(2)]}
+
+    tokens, placeholders = processor._apply_prompt_updates(prompt, updates)
+    assert tokens == prompt
+    assert [p.start_idx for p in placeholders["image"]] == [2, 10]
+    for i, item in enumerate(placeholders["image"]):
+        assert item.item_idx == i and item.tokens == block
+        assert item.is_embed.tolist() == [False, False, True, False]
+    with pytest.raises(ValueError, match="Incomplete image block"):
+        processor._apply_prompt_updates(prompt[:-1], updates)
+    with pytest.raises(ValueError, match="1 image sentinel blocks"):
+        processor._apply_prompt_updates(prompt[:6], updates)
+    for kind in (prep.IMAGE_END, IMAGE, prep.IMAGE_NEW_LINE):
+        with pytest.raises(ValueError, match="outside"):
+            processor._apply_prompt_updates([*prompt, base + kind], updates)
 
 
 def test_hf_tokenizer_call_is_thread_safe():
