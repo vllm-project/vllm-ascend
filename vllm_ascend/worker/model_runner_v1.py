@@ -851,7 +851,8 @@ class NPUModelRunner(GPUModelRunner):
                 # every TP participant, as well as across DP replicas.
                 sync_size, sync_rank = ep_group.world_size, ep_group.rank_in_group
                 sync_tp_size = tp_group.world_size
-                assert sync_rank == self.dp_rank * sync_tp_size + tp_group.rank_in_group
+                if sync_rank != self.dp_rank * sync_tp_size + tp_group.rank_in_group:
+                    raise RuntimeError(f"EP rank {sync_rank} does not follow the expected DP/TP order")
 
         packed_tensor = torch.zeros(2, sync_size, device="cpu", dtype=torch.int32)
         packed_tensor[0][sync_rank] = num_tokens

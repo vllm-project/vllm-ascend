@@ -468,7 +468,8 @@ class DeepseekV4OProjection(RowParallelLinear):
 
     def __init__(self, *args, reduce_results=True, **kwargs):
         super().__init__(*args, reduce_results=False, **kwargs)
-        assert not self.return_bias
+        if self.return_bias:
+            raise ValueError("DeepSeek V4 output projection does not support returning bias")
         self.reduce_o_projection = reduce_results
 
     def forward(self, input_):

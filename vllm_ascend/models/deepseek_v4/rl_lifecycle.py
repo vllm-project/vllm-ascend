@@ -2,12 +2,24 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Install the DeepSeek V4 Vision projection and KV-page adaptations."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
 from functools import partial
+from typing import TYPE_CHECKING
 
 import torch
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
 
-def vision_rl_enabled(vllm_config, ascend_config):
+    from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.worker.model_runner_v1 import NPUModelRunner as V1Runner
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner as V2Runner
+
+
+def vision_rl_enabled(vllm_config: VllmConfig, ascend_config: AscendConfig) -> bool:
     """Restrict the adapters to the BF16 Flash Vision rollout path."""
     model = vllm_config.model_config
     hf = getattr(model, "hf_config", None)
@@ -22,7 +34,9 @@ def vision_rl_enabled(vllm_config, ascend_config):
     )
 
 
-def image_ranges(req_ids, mm_features, modulus):
+def image_ranges(
+    req_ids: Sequence[str], mm_features: Mapping[str, Sequence[MultiModalFeatureSpec]], modulus: int
+) -> dict[int, list[tuple[int, int]]]:
     """Match V1's inclusive image intervals, excluding leading alignment tokens."""
     ranges = {}
     for i, req_id in enumerate(req_ids):
@@ -34,7 +48,8 @@ def image_ranges(req_ids, mm_features, modulus):
     return ranges
 
 
-def install(runner):
+def install(runner: V1Runner | V2Runner) -> None:
+    """Install projection and cache hooks on this runner and enable V2 DP synchronization."""
     from . import c4_pages, projection
     from .model import DeepseekV4DecoderLayer
 
@@ -43,7 +58,8 @@ def install(runner):
         impl = layer.self_attn.dsa_attn.dsa_attn.impl
         projection.install(layer)
         if impl.compress_ratio == 4:
-            assert impl.turboquant is None
+            if impl.turboquant is not None:
+                raise ValueError("Vision C4 decode does not support TurboQuant")
             impl.prepare_c4_pages = partial(c4_pages.prepare_c4_pages, runner)
     if runner.vllm_config.use_v2_model_runner:
         from vllm_ascend.patch.worker.patch_v2.patch_model_runner import install_vision_dp_sync
@@ -52,7 +68,8 @@ def install(runner):
     runner._vision_rl = True
 
 
-def restore_expert_checkpoint_layout(model):
+def restore_expert_checkpoint_layout(model: torch.nn.Module) -> None:
+    """Restore expert weight views in place before loading checkpoint buckets."""
     for module in model.modules():
         w13 = getattr(module, "w13_weight", None)
         w2 = getattr(module, "w2_weight", None)
