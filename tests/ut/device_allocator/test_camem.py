@@ -13,6 +13,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import ctypes
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -106,7 +107,7 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is None
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap):
         allocator = CaMemAllocator.get_instance()
 
@@ -130,6 +131,12 @@ class TestCaMem(PytestBase):
             return original_torch_empty(*args, **kwargs)
 
         with patch("vllm_ascend.device_allocator.camem.torch.empty", side_effect=mock_torch_empty):
+            mock_memcpy.return_value = 42
+            with pytest.raises(RuntimeError, match="D2H failed: rc=42"):
+                allocator.sleep(offload_tags="tag1")
+            mock_unmap.assert_not_called()
+            assert data1.cpu_backup_tensor is None
+            mock_memcpy.return_value = 0
             allocator.sleep(offload_tags="tag1")
 
         # only offload tag1, other tag2 call unmap_and_release
@@ -141,7 +148,7 @@ class TestCaMem(PytestBase):
         assert mock_memcpy.called
 
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_wake_up_loads_and_clears_cpu_backup(self, mock_memcpy, mock_create_and_map):
         allocator = CaMemAllocator.get_instance()
 
@@ -150,11 +157,48 @@ class TestCaMem(PytestBase):
         data = AllocationData(handle, "tag1", cpu_backup_tensor=tensor)
         allocator.pointer_to_data = {1000: data}
 
+        with patch("vllm_ascend.device_allocator.camem.unmap_and_release") as unmap:
+            mock_memcpy.return_value = 42
+            with pytest.raises(RuntimeError, match="H2D failed: rc=42"):
+                allocator.wake_up(tags=["tag1"])
+            unmap.assert_called_once_with(handle)
+            assert data.cpu_backup_tensor is tensor
+        mock_create_and_map.reset_mock()
+        mock_memcpy.return_value = 0
         allocator.wake_up(tags=["tag1"])
 
         mock_create_and_map.assert_called_once_with(handle)
         assert data.cpu_backup_tensor is None
         assert mock_memcpy.called
+
+    @patch("vllm_ascend.device_allocator.camem._STAGING_BYTES", 4)
+    @patch("vllm_ascend.device_allocator.camem.create_and_map")
+    @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
+    def test_pageable_sleep_round_trip(self, unmap, remap, monkeypatch):
+        allocator = CaMemAllocator.get_instance()
+        device = torch.arange(10, dtype=torch.uint8)
+        ptr = device.data_ptr()
+        data = AllocationData((0, device.numel(), ptr, 0), "weights")
+        monkeypatch.setattr(allocator, "pointer_to_data", {ptr: data})
+        original_empty = torch.empty
+
+        def copy(dst, limit, src, size, direction):
+            assert size == limit <= 4
+            ctypes.memmove(dst, src, size)
+            return 0
+
+        with (
+            patch("vllm_ascend.device_allocator.camem.memcpy", side_effect=copy) as dma,
+            patch.object(
+                torch, "empty", side_effect=lambda *a, **kw: original_empty(*a, **{**kw, "pin_memory": False})
+            ),
+        ):
+            allocator.sleep(offload_tags="weights", pageable=True)
+            device.zero_()
+            allocator.wake_up(tags=["weights"])
+        assert [call.args[3] for call in dma.call_args_list] == [4, 4, 2, 4, 4, 2]
+        assert torch.equal(device, torch.arange(10, dtype=torch.uint8))
+        assert data.cpu_backup_tensor is None
 
     def test_use_memory_pool_context_manager(self):
         allocator = CaMemAllocator.get_instance()
