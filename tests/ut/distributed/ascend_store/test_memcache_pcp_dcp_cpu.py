@@ -17,6 +17,7 @@ import unittest
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -58,6 +59,8 @@ def _load_production():
         "__name__": __name__,
         "np": np,
         "logger": logging.getLogger(__name__),
+        "Mapping": Mapping,
+        "Fraction": Fraction,
         "MambaSpec": _MambaSpec,
         "KVCacheGroup": _NativeKVCacheGroup,
         "resolve_dcp_kv_block_size": lambda group, dcp_world_size: (
@@ -99,7 +102,19 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
-    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
+    load(
+        "backend/layerwise_keys.py",
+        {
+            "_normalize_dtype",
+            "_iter_group_specs",
+            "_spec_format_signature",
+            "group_spec_format_signature",
+            "resolve_layout_groups",
+            "kv_cache_spec_format_signature",
+            "LayerwiseKeyBuilder",
+            "layerwise_cp_layout_digest",
+        },
+    )
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
@@ -523,6 +538,68 @@ class TestMemcachePCPDCP(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dcp_rank is required"):
             builder.make_partial_key("model", "r", 0, 1, 20, 0)
         self.assertNotIn("@dcp_rank:", builder.make_full_key(1, "hash", 0, 0, 3))
+
+    def test_indexer_spec_format_isolates_dtypes_and_matches_auto_resolution(self):
+        namespace = self.production["_cp_layout_namespace"]
+        infer_sizes = self.production["infer_group_block_sizes"]
+
+        def make_config(indexer_kv_dtype):
+            cfg = self.config()
+            cfg.attention_config = SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype)
+            return cfg
+
+        def make_kv(indexer_spec, *, empty_stage=False):
+            attn = _NativeKVCacheGroup(
+                kv_cache_specs={"attn.0": SimpleNamespace(block_size=16, head_size=576, dtype="torch.bfloat16")},
+                block_size=16,
+                dcp_sharded=True,
+            )
+            indexer = _NativeKVCacheGroup(
+                kv_cache_specs={"indexer.0": indexer_spec},
+                block_size=16,
+                dcp_sharded=True,
+            )
+            local_indexer = (
+                _NativeKVCacheGroup(kv_cache_specs={}, block_size=16, dcp_sharded=True) if empty_stage else indexer
+            )
+            return SimpleNamespace(kv_cache_groups=[attn, local_indexer], global_kv_cache_groups=(attn, indexer))
+
+        fp8_spec = SimpleNamespace(
+            block_size=16, head_size=128, dtype="torch.float8_e4m3fn", scale_dim=1, scale_dtype="torch.float32"
+        )
+        int8_spec = SimpleNamespace(
+            block_size=16, head_size=128, dtype="torch.int8", scale_dim=1, scale_dtype="torch.float16"
+        )
+        bf16_spec = SimpleNamespace(
+            block_size=16, head_size=128, dtype="torch.bfloat16", scale_dim=0, scale_dtype="torch.int8"
+        )
+        mxfp4_spec = SimpleNamespace(
+            block_size=16,
+            head_size=64,
+            dtype="torch.uint8",
+            scale_dim=4,
+            scale_dtype="torch.float8_e8m0fnu",
+            cache_sparse_li_c4=True,
+        )
+
+        kv_fp8 = make_kv(fp8_spec)
+        sizes = infer_sizes(16, kv_fp8.kv_cache_groups, dcp_size=8)
+        ns_a5_auto = namespace(make_config("auto"), kv_fp8, sizes)
+        ns_a5_explicit = namespace(make_config("fp8"), kv_fp8, sizes)
+        ns_a5_empty_stage = namespace(make_config("auto"), make_kv(fp8_spec, empty_stage=True), sizes)
+        ns_a3_auto = namespace(make_config("auto"), make_kv(int8_spec), sizes)
+        ns_a3_explicit = namespace(make_config("int8"), make_kv(int8_spec), sizes)
+        ns_bf16 = namespace(make_config("bf16"), make_kv(bf16_spec), sizes)
+        ns_mxfp4 = namespace(make_config("mxfp4"), make_kv(mxfp4_spec), sizes)
+
+        self.assertEqual(ns_a5_auto, ns_a5_explicit)
+        self.assertEqual(ns_a5_auto, ns_a5_empty_stage)
+        self.assertEqual(ns_a3_auto, ns_a3_explicit)
+        self.assertEqual(len({ns_a5_auto, ns_a3_auto, ns_bf16, ns_mxfp4}), 4)
+
+        # Without resolved specs, explicit attention_config.indexer_kv_dtype still isolates layouts.
+        fallback_namespaces = {namespace(make_config(mode), None, [128]) for mode in ("auto", "fp8", "int8", "bf16")}
+        self.assertEqual(len(fallback_namespaces), 4)
 
 
 if __name__ == "__main__":

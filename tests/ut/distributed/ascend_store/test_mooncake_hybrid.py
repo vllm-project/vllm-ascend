@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import torch
 from numpy.typing import NDArray
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
@@ -24,6 +25,11 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
+)
+from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import create_kv_pool_scheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
@@ -461,11 +467,112 @@ class TestMooncakeHybrid(unittest.TestCase):
         config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
             block_size=16, num_kv_heads=1, head_size=1, dtype="float16"
         )
-        self.assertEqual(original, hybrid_layout_id(config))
+        float16_layout = hybrid_layout_id(config)
+        self.assertNotEqual(original, float16_layout)
         config.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
             block_size=32, num_kv_heads=1, head_size=1, dtype="float16"
         )
+        self.assertNotEqual(float16_layout, hybrid_layout_id(config))
         self.assertNotEqual(original, hybrid_layout_id(config))
+
+    def test_layout_fingerprint_isolates_indexer_spec_formats(self):
+        mla_spec = AscendMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+        kpool_variants = [
+            AscendIndexerKPoolSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.float8_e4m3fn,
+                scale_dim=1,
+                scale_dtype=torch.float32,
+                tokens_per_state=4,
+            ),
+            AscendIndexerKPoolSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.int8,
+                scale_dim=1,
+                scale_dtype=torch.float16,
+                tokens_per_state=4,
+            ),
+            AscendIndexerKPoolSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.bfloat16,
+                scale_dim=0,
+                scale_dtype=torch.int8,
+                tokens_per_state=4,
+            ),
+        ]
+        kpool_layouts = [
+            hybrid_layout_id(
+                SimpleNamespace(
+                    kv_cache_groups=[
+                        KVCacheGroupSpec(["model.layers.0.mla"], mla_spec),
+                        KVCacheGroupSpec(["model.layers.0.indexer"], idx_spec),
+                    ]
+                )
+            )
+            for idx_spec in kpool_variants
+        ]
+        self.assertEqual(len(set(kpool_layouts)), 3)
+
+        # SFA indexer shares one group with the main MLA cache; each indexer format must isolate.
+        sfa_variants = [
+            AscendSFAIndexerCacheSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.float8_e4m3fn,
+                scale_dim=1,
+                scale_dtype=torch.float32,
+                cache_sparse_li_c8=True,
+            ),
+            AscendSFAIndexerCacheSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.int8,
+                scale_dim=1,
+                scale_dtype=torch.float16,
+                cache_sparse_li_c8=True,
+            ),
+            AscendSFAIndexerCacheSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.bfloat16,
+                scale_dim=0,
+                scale_dtype=torch.int8,
+            ),
+            AscendSFAIndexerCacheSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.uint8,
+                scale_dim=4,
+                scale_dtype=torch.float8_e8m0fnu,
+                cache_sparse_li_c4=True,
+            ),
+        ]
+        sfa_layouts = [
+            hybrid_layout_id(
+                SimpleNamespace(
+                    kv_cache_groups=[
+                        KVCacheGroupSpec(
+                            ["model.layers.0.mla", "model.layers.0.indexer"],
+                            UniformTypeKVCacheSpecs.from_specs(
+                                {"model.layers.0.mla": mla_spec, "model.layers.0.indexer": idx_spec}
+                            ),
+                        )
+                    ]
+                )
+            )
+            for idx_spec in sfa_variants
+        ]
+        self.assertEqual(len(set(sfa_layouts)), 4)
 
     def test_layout_fingerprint_normalizes_uniform_wrapper(self):
         spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
