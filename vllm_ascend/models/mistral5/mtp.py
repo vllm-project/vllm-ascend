@@ -11,6 +11,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, 
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.models.mistral.mistral5.nvidia import mtp  # type: ignore[import-not-found]
 
+from vllm_ascend.ascend_config import get_ascend_config
+
 from .attention import NanoMQA
 from .model import NanoMoE, load_nano_weights
 
@@ -66,6 +68,8 @@ class AscendMistral5NanoMTP(mtp.Mistral5MTP):
         self.logits_processor = LogitsProcessor(
             config.vocab_size, soft_cap=getattr(config, "softmax_tanh_gating", None)
         )
+        self.packed_mxfp4 = get_ascend_config().enable_mxfp4_expert_gmm
+        self._packed_experts_ready = False
         self.num_moe_layers = 1
         self.num_routed_experts = config.n_routed_experts
 
