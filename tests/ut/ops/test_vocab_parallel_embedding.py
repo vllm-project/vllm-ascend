@@ -37,6 +37,7 @@ from vllm_ascend.ops.triton.vocab_parallel_embedding import (
 from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendLogitsProcessor,
     AscendParallelLMHead,
+    AscendUnquantizedEmbeddingMethod,
     AscendVocabParallelEmbedding,
     VocabParallelMode,
     _resolve_vocab_parallel_plan,
@@ -1338,3 +1339,106 @@ def test_tp2_asymmetric_base_added_vocab_boundary_single_rank_added(monkeypatch)
     safe_ids = torch.where(in_bounds, boundary_ids, torch.zeros_like(boundary_ids))
     expected = F.embedding(safe_ids, full_weight).masked_fill((~in_bounds).unsqueeze(-1), 0)
     assert torch.equal(local0 + local1, expected)
+
+
+def test_quant_method_capability_dispatch_and_overrides(monkeypatch):
+    """Verify explicit capability dispatch on AscendUnquantizedEmbeddingMethod."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
+
+    vpe_mod = "vllm_ascend.ops.vocab_parallel_embedding"
+    tp_group = SimpleNamespace(rank_in_group=0, world_size=2, unique_name="ut_cap_tp2")
+    monkeypatch.setattr(f"{vpe_mod}.get_tp_group", lambda: tp_group)
+    monkeypatch.setattr(f"{vpe_mod}.enable_pcp_embedding_lmhead_weight_sharding", lambda: False)
+    monkeypatch.setattr(f"{vpe_mod}.embedding_tp_enable", lambda: False)
+    monkeypatch.setattr(f"{vpe_mod}.lmhead_tp_enable", lambda: False)
+
+    # 1. Default unquantized layer and quant_config returning plain UnquantizedEmbeddingMethod
+    #    both adopt AscendUnquantizedEmbeddingMethod.
+    default_layer = AscendVocabParallelEmbedding(16, 4, padding_size=4, prefix="model.embed")
+    assert isinstance(default_layer.quant_method, AscendUnquantizedEmbeddingMethod)
+
+    unquant_cfg = SimpleNamespace(get_quant_method=lambda _layer, prefix="": UnquantizedEmbeddingMethod())
+    cfg_layer = AscendVocabParallelEmbedding(16, 4, padding_size=4, quant_config=unquant_cfg, prefix="model.embed")
+    assert isinstance(cfg_layer.quant_method, AscendUnquantizedEmbeddingMethod)
+
+    # 2. Custom UnquantizedEmbeddingMethod subclass and explicit quant_method kwargs are preserved.
+    class CustomEmbeddingMethod(UnquantizedEmbeddingMethod):
+        pass
+
+    custom_cfg = SimpleNamespace(get_quant_method=lambda _layer, prefix="": CustomEmbeddingMethod())
+    custom_cfg_layer = AscendVocabParallelEmbedding(
+        16, 4, padding_size=4, quant_config=custom_cfg, prefix="model.embed"
+    )
+    assert type(custom_cfg_layer.quant_method) is CustomEmbeddingMethod
+
+    explicit_qm = UnquantizedEmbeddingMethod()
+    explicit_layer = AscendVocabParallelEmbedding(16, 4, padding_size=4, quant_method=explicit_qm, prefix="model.embed")
+    assert explicit_layer.quant_method is explicit_qm
+
+    # 3. Verify capability checks on AscendUnquantizedEmbeddingMethod.
+    method = AscendUnquantizedEmbeddingMethod()
+    monkeypatch.setattr(f"{vpe_mod}.HAS_TRITON", True)
+    monkeypatch.setattr(f"{vpe_mod}.get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _cap: False))
+
+    npu_dev = SimpleNamespace(type="npu", index=0)
+    other_npu_dev = SimpleNamespace(type="npu", index=1)
+    cpu_dev = SimpleNamespace(type="cpu", index=None)
+    fake_weight = SimpleNamespace(device=npu_dev, ndim=2, is_contiguous=lambda: True, dtype=torch.bfloat16)
+    fake_layer = SimpleNamespace(tp_size=2, weight=fake_weight)
+    fake_input = SimpleNamespace(device=npu_dev, dtype=torch.int64)
+
+    assert method.supports_fused_vocab_parallel_embedding(fake_layer, fake_input)
+    assert not method.supports_fused_vocab_parallel_embedding(
+        SimpleNamespace(tp_size=1, weight=fake_weight), fake_input
+    )
+    assert not method.supports_fused_vocab_parallel_embedding(
+        fake_layer, SimpleNamespace(device=cpu_dev, dtype=torch.int64)
+    )
+    assert not method.supports_fused_vocab_parallel_embedding(
+        fake_layer, SimpleNamespace(device=other_npu_dev, dtype=torch.int64)
+    )
+    assert not method.supports_fused_vocab_parallel_embedding(
+        fake_layer, SimpleNamespace(device=npu_dev, dtype=torch.int16)
+    )
+    assert not method.supports_fused_vocab_parallel_embedding(
+        SimpleNamespace(
+            tp_size=2,
+            weight=SimpleNamespace(device=npu_dev, ndim=2, is_contiguous=lambda: False, dtype=torch.bfloat16),
+        ),
+        fake_input,
+    )
+    monkeypatch.setattr(f"{vpe_mod}.get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _cap: True))
+    assert not method.supports_fused_vocab_parallel_embedding(fake_layer, fake_input)
+
+    # 4. Verify _forward_standard dispatches via supports_fused_vocab_parallel_embedding / fused_embedding.
+    ids = torch.tensor([0, 3], dtype=torch.int64)
+    fused_sentinel = torch.full((2, 4), 42.0)
+    fused_calls = 0
+
+    def _fake_fused(layer_arg, input_arg):
+        nonlocal fused_calls
+        assert layer_arg is default_layer
+        assert input_arg is ids
+        fused_calls += 1
+        return fused_sentinel
+
+    monkeypatch.setattr(default_layer.quant_method, "supports_fused_vocab_parallel_embedding", lambda _l, _x: True)
+    monkeypatch.setattr(default_layer.quant_method, "fused_embedding", _fake_fused)
+    monkeypatch.setattr(torch.ops.vllm, "all_reduce", lambda x, _name: x)
+    assert torch.equal(default_layer.forward(ids), fused_sentinel)
+    assert fused_calls == 1
+
+    # Opting out via capability falls back cleanly to quant_method.embedding.
+    embed_calls = 0
+    orig_embedding = default_layer.quant_method.embedding
+
+    def _spy_embedding(layer_arg, masked_arg):
+        nonlocal embed_calls
+        embed_calls += 1
+        return orig_embedding(layer_arg, masked_arg)
+
+    monkeypatch.setattr(default_layer.quant_method, "supports_fused_vocab_parallel_embedding", lambda _l, _x: False)
+    monkeypatch.setattr(default_layer.quant_method, "embedding", _spy_embedding)
+    _ = default_layer.forward(ids)
+    assert fused_calls == 1
+    assert embed_calls == 1
