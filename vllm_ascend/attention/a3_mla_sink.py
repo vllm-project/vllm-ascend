@@ -109,7 +109,7 @@ def supports_a3_mla(
         if spec is None or spec.method != "dspark":
             return False
         target_config = getattr(spec, "target_model_config", None) or cfg.model_config
-        if target_config.hf_config.model_type != "kimi_k3":
+        if target_config.architecture != "KimiK3ForConditionalGeneration":
             return False
         # DCP shards full history, including the current token for ordinary
         # decode. A window cannot be applied independently on each rank.
