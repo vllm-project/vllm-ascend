@@ -64,9 +64,12 @@ def make_config():
     )
 
 
-def make_decoder():
+def make_decoder(device="meta"):
     def tensor(shape, dtype=torch.bfloat16):
-        return torch.empty(shape, dtype=dtype, device="meta")
+        if device == "cpu" and dtype == torch.int32:
+            # The gamma test only needs the geometry of the large expert weights.
+            return torch.empty((), dtype=dtype).expand(shape)
+        return torch.empty(shape, dtype=dtype, device=device)
 
     routed = NS(
         w13_weight=tensor((256, 2048, 128), torch.int32),
@@ -128,6 +131,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
 
     def setUp(self):
         # CPU and meta tensors emulate the physical allocation with a regular view.
+        self.alias_nz_storage = self.op.alias_nz_storage
         alias = patch.object(self.op, "alias_nz_storage", side_effect=lambda owner, shape: owner.view(shape))
         self.alias = alias.start()
         self.addCleanup(alias.stop)
@@ -258,7 +262,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
             backend.assert_called_once_with(1, kernel_id="renamed")
             for candidates in ((), rejected, (kernel("first"), kernel("second")), (NS(),)):
                 registry.descriptors.return_value = candidates
-                with self.subTest(candidates=candidates), self.assertRaises(self.op.UnsupportedQwenMoE):
+                with self.subTest(candidates=candidates), self.assertRaises(ValueError):
                     self.op.load_backend()
 
     def test_capture_boundary_selects_fusion_or_original(self):
@@ -346,9 +350,9 @@ class TestQwenMoEAdapter(unittest.TestCase):
     def test_missing_alias_api(self):
         with (
             patch.dict(sys.modules, {"torch_npu": NS(_C=NS())}),
-            self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "raw_storage_alias_api_unavailable"),
+            self.assertRaisesRegex(ValueError, "raw_storage_alias_api_unavailable"),
         ):
-            self.op.raw_view_api()
+            self.alias_nz_storage(torch.empty(1, dtype=torch.int32), (1,))
 
     def test_failed_second_alias_preserves_original_layer(self):
         layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
@@ -356,7 +360,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
         model = NS(named_modules=lambda: [("layers.0", layer)])
         config = make_config()
         norm, mlp = layer.post_attention_layernorm.forward, layer.mlp.forward
-        self.alias.side_effect = [Mock(), self.op.UnsupportedQwenMoE("nz_storage_geometry")]
+        self.alias.side_effect = [Mock(), ValueError("nz_storage_geometry")]
         with (
             patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}),
             patch.object(self.op, "load_backend", return_value=Mock()),
@@ -380,8 +384,16 @@ class TestQwenMoEAdapter(unittest.TestCase):
         for shape in ((256, 2047, 128), (256, 2048, 127)):
             layer = make_decoder().mlp.experts.routed_experts
             layer.w13_weight = torch.empty(shape, dtype=torch.int32, device="meta")
-            with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "weight_alignment"):
+            with self.assertRaisesRegex(ValueError, "weight_alignment"):
                 self.op.ExpertCarriers(layer)
+        self.alias.assert_not_called()
+
+    def test_invalid_epsilon_skips_weight_binding(self):
+        decoder = make_decoder()
+        for epsilon in (0.0, -1.0, float("inf"), float("nan"), 2.0**-150, 2.0**128):
+            decoder.post_attention_layernorm.variance_epsilon = epsilon
+            with self.subTest(epsilon=epsilon), self.assertRaisesRegex(ValueError, "epsilon"):
+                self.op.QwenMoEAdapter(decoder, Mock())
         self.alias.assert_not_called()
 
     def test_invalid_quantization_metadata(self):
@@ -389,13 +401,16 @@ class TestQwenMoEAdapter(unittest.TestCase):
             decoder = make_decoder()
             routed = decoder.mlp.experts.routed_experts
             setattr(routed, attr, getattr(routed, attr).to(dtype))
-            with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "shape_dtype_device"):
+            with self.assertRaisesRegex(ValueError, "shape_dtype_device"):
                 self.op.QwenMoEAdapter(decoder, Mock())
 
     def test_gemma_gamma_matches_bf16_expression(self):
-        norm = NS(weight=torch.tensor([-1.0, -0.2, 0.0, 0.7], dtype=torch.bfloat16))
+        decoder = make_decoder(device="cpu")
+        norm = decoder.post_attention_layernorm
+        norm.weight = torch.tensor([-1.0, -0.2, 0.0, 0.7], dtype=torch.bfloat16).repeat(512)
         before = norm.weight.clone()
-        torch.testing.assert_close(self.op.norm_gamma(norm), 1.0 + norm.weight, rtol=0, atol=0)
+        adapter = self.op.QwenMoEAdapter(decoder, Mock())
+        torch.testing.assert_close(adapter.arg_0, 1.0 + before, rtol=0, atol=0)
         torch.testing.assert_close(norm.weight, before, rtol=0, atol=0)
 
     def test_argument_order_shapes_and_nonpersistent_buffers(self):
@@ -428,7 +443,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
     def test_d_local_i256_is_rejected(self):
         decoder = make_decoder()
         decoder.mlp.experts.routed_experts.w13_weight = torch.empty((256, 2048, 64), dtype=torch.int32, device="meta")
-        with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "parameter_2"):
+        with self.assertRaisesRegex(ValueError, "parameter_2"):
             self.op.QwenMoEAdapter(decoder, Mock())
 
     def test_instance_binding_preserves_fallback_and_sibling_modules(self):
@@ -477,6 +492,8 @@ class TestQwenMoEAdapter(unittest.TestCase):
             ("use_grouped_topk", True),
             ("top_k", 4),
             ("tid2eid", object()),
+            ("custom_routing_function", Mock()),
+            ("e_score_correction_bias", torch.zeros(3)),
         ):
             decoder = make_decoder()
             setattr(decoder.mlp.experts.router, attribute, value)
@@ -498,7 +515,6 @@ class TestQwenMoEAdapter(unittest.TestCase):
             x = torch.empty((t, 2048), dtype=torch.bfloat16, device="meta")
             self.assertFalse(adapter.can_run(x, x.clone()))
         x = torch.empty((112, 2048), dtype=torch.bfloat16, device="meta")
-        self.assertFalse(adapter.can_run(x, None))
         self.assertFalse(adapter.can_run(x.float(), x))
 
     def test_missing_residual_uses_single_output_norm(self):
@@ -545,54 +561,48 @@ class TestQwenMoEAdapter(unittest.TestCase):
             self.op.initialize_qwen_moe_adapters(model, make_config())
             backend.assert_not_called()
 
-    def test_reload_refreshes_weights_and_restores_forward_on_failure(self):
+    def test_backend_is_resolved_once_per_load(self):
         layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
-        layer = layer_type(**make_decoder().__dict__)
-        model = NS(named_modules=lambda: [("language_model.model.layers.0", layer)])
+        layers = [layer_type(**make_decoder().__dict__) for _ in range(2)]
+        layers[1].layer_idx = 1
+        model = NS(named_modules=lambda: [(f"layers.{layer.layer_idx}", layer) for layer in layers])
         config = make_config()
+        config.model_config.enforce_eager = False
         context = config.compilation_config.static_forward_context
-        norm, mlp = layer.post_attention_layernorm.forward, layer.mlp.forward
-        routed = layer.mlp.experts.routed_experts
+        originals = [(layer.post_attention_layernorm.forward, layer.mlp.forward) for layer in layers]
         with (
             patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}),
-            patch.object(self.op, "load_backend", return_value=Mock()) as backend,
+            patch.object(self.op, "load_backend") as load,
         ):
             self.op.initialize_qwen_moe_adapters(model, config)
-            name = layer._qwen_moe_adapter.layer_name
-            old = layer._qwen_moe_adapter
+            load.assert_called_once()
+            for layer in layers:
+                adapter = layer._qwen_moe_adapter
+                self.assertIs(adapter.backend, load.return_value)
+                self.assertIs(context[adapter.layer_name], layer)
+
+            load.reset_mock()
+            old = layers[0]._qwen_moe_adapter
+            routed = layers[0].mlp.experts.routed_experts
             routed.w13_weight = torch.empty_like(routed.w13_weight)
             self.op.initialize_qwen_moe_adapters(model, config)
-            adapter = layer._qwen_moe_adapter
+            load.assert_called_once()
+            adapter = layers[0]._qwen_moe_adapter
             self.assertIsNot(adapter, old)
             self.assertEqual(adapter.arg_2.untyped_storage()._cdata, routed.w13_weight.untyped_storage()._cdata)
             self.assertNotEqual(adapter.arg_2.untyped_storage()._cdata, old.arg_2.untyped_storage()._cdata)
-            self.assertIs(adapter.original_norm, norm)
-            self.assertIs(adapter.original_mlp, mlp)
-            self.assertEqual(context, {name: layer})
+            self.assertIs(adapter.original_norm, originals[0][0])
+            self.assertIs(adapter.original_mlp, originals[0][1])
 
-            backend.side_effect = self.op.UnsupportedQwenMoE("missing CAPTURE_SAFE")
+            load.reset_mock()
+            load.side_effect = ValueError("missing CAPTURE_SAFE")
             self.op.initialize_qwen_moe_adapters(model, config)
-            self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
-            self.assertIs(layer.post_attention_layernorm.forward, norm)
-            self.assertIs(layer.mlp.forward, mlp)
-            self.assertNotIn(name, context)
-
-    def test_automatic_binding_and_missing_backend(self):
-        layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
-        with patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}):
-            layer = layer_type(**make_decoder().__dict__)
-            model = NS(named_modules=lambda: [("layers.0", layer)])
-            with patch.object(self.op, "load_backend", return_value=Mock()):
-                config = make_config()
-                config.model_config.enforce_eager = False
-                self.op.initialize_qwen_moe_adapters(model, config)
-            self.assertIsInstance(layer._qwen_moe_adapter, self.op.QwenMoEAdapter)
-            self.assertIs(config.compilation_config.static_forward_context[layer._qwen_moe_adapter.layer_name], layer)
-            layer = layer_type(**make_decoder().__dict__)
-            model = NS(named_modules=lambda: [("layers.0", layer)])
-            with patch.object(self.op, "load_backend", side_effect=self.op.UnsupportedQwenMoE("missing CAPTURE_SAFE")):
-                self.op.initialize_qwen_moe_adapters(model, make_config())
+            load.assert_called_once()
+            self.assertEqual(context, {})
+            for layer, (norm, mlp) in zip(layers, originals):
                 self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
+                self.assertIs(layer.post_attention_layernorm.forward, norm)
+                self.assertIs(layer.mlp.forward, mlp)
 
 
 if __name__ == "__main__":

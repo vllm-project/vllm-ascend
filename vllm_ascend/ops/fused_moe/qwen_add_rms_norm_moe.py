@@ -20,8 +20,8 @@ from vllm_ascend.quantization.quant_type import QuantType
 
 MAX_TOKENS = 32768
 NZ_K = 16
-NZ_N = 64
 INT4_PER_INT32 = 8
+NZ_PACKED_N = 64 // INT4_PER_INT32
 
 
 def to_nd(tensor: torch.Tensor) -> torch.Tensor:
@@ -31,14 +31,6 @@ def to_nd(tensor: torch.Tensor) -> torch.Tensor:
         if torch_npu.get_npu_format(tensor) != 2:
             tensor = torch_npu.npu_format_cast(tensor, 2)
     return tensor.detach().contiguous()
-
-
-def norm_gamma(norm) -> torch.Tensor:
-    return to_nd(1.0 + norm.weight.detach())
-
-
-class UnsupportedQwenMoE(ValueError):
-    """An unsupported input detected before submitting the fused operator."""
 
 
 def configuration_reason(config) -> str | None:
@@ -95,11 +87,7 @@ def is_local_moe(moe_config) -> bool:
 def qwen_moe_capture(
     attention: torch.Tensor, residual: torch.Tensor, layer_name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Resolve the fixed layer path during eager execution or graph capture.
-
-    Replay runs the recorded device work, not these Python eligibility checks.
-    Weights, backend and routing policy must remain fixed for the graph lifetime.
-    """
+    """Resolve the path in eager or capture. Graph replay skips Python checks."""
     decoder = get_forward_context().no_compile_layers[layer_name]
     adapter = decoder._qwen_moe_adapter
     if adapter.can_run(attention, residual):
@@ -129,7 +117,7 @@ def load_backend() -> Callable:
     from vllm_ascend.device.hardware import AscendDeviceType
 
     if get_ascend_device_type() != AscendDeviceType.A3:
-        raise UnsupportedQwenMoE("unsupported_soc")
+        raise ValueError("unsupported_soc")
     from flashinfer.fused_moe import add_rms_norm_moe
     from flashinfer.runtime import Backend, GraphCapability, current_hardware, get_global_registry
 
@@ -144,33 +132,24 @@ def load_backend() -> Callable:
             and not desc.graph_param_updates
         ]
     except (AttributeError, KeyError) as exc:
-        raise UnsupportedQwenMoE("Missing FlashInfer kernel metadata") from exc
+        raise ValueError("Missing FlashInfer kernel metadata") from exc
     if len(kernel_ids) != 1:
-        raise UnsupportedQwenMoE(f"Expected one capture-safe AddRmsNormMoe kernel for {soc}, found {len(kernel_ids)}")
+        raise ValueError(f"Expected one capture-safe AddRmsNormMoe kernel for {soc}, found {len(kernel_ids)}")
     # Pin the checked implementation so capture cannot select a different one.
     return partial(add_rms_norm_moe, kernel_id=kernel_ids[0])
 
 
-def raw_view_api():
+def alias_nz_storage(weight: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
+    """Share the bytes, keeping the NZ descriptor intact for GMM fallback.
+
+    The ND descriptor does not own the allocation. ExpertCarriers keeps it alive.
+    """
     import torch_npu
 
     core = torch_npu._C
     names = ("_construct_storage_from_data_pointer", "_construct_NPU_Tensor_From_Storage_And_Metadata")
     if any(not callable(getattr(core, name, None)) for name in names):
-        raise UnsupportedQwenMoE("raw_storage_alias_api_unavailable")
-    return core
-
-
-def alias_nz_storage(weight: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
-    """Independent ND storage descriptor, same bytes, no allocator ownership.
-
-    Never set_ or format_cast the original NZ storage descriptor: TorchNPU
-    stores that metadata on StorageImpl, so doing so could corrupt fallback.
-    Callers must retain an owning Tensor for the entire alias lifetime.
-    """
-    import torch_npu
-
-    core = raw_view_api()
+        raise ValueError("raw_storage_alias_api_unavailable")
     expected_bytes = math.prod(shape) * weight.element_size()
     if (
         weight.dtype != torch.int32
@@ -180,11 +159,11 @@ def alias_nz_storage(weight: torch.Tensor, shape: tuple[int, ...]) -> torch.Tens
         or weight.untyped_storage().nbytes() != expected_bytes
         or torch_npu.get_npu_format(weight) != 29
     ):
-        raise UnsupportedQwenMoE("nz_storage_geometry")
+        raise ValueError("nz_storage_geometry")
     strides = tuple(math.prod(shape[index + 1 :]) for index in range(len(shape)))
     storage = core._construct_storage_from_data_pointer(weight.data_ptr(), weight.device, expected_bytes)
     if storage._cdata == weight.untyped_storage()._cdata:
-        raise UnsupportedQwenMoE("raw_alias_requires_independent_storage_descriptor")
+        raise ValueError("raw_alias_requires_independent_storage_descriptor")
     alias = core._construct_NPU_Tensor_From_Storage_And_Metadata(
         {"size": shape, "stride": strides, "dtype": torch.int32, "storage_offset": 0, "npu_format": 2}, storage
     )
@@ -199,29 +178,26 @@ def alias_nz_storage(weight: torch.Tensor, shape: tuple[int, ...]) -> torch.Tens
         or torch_npu.get_npu_format(alias) != 2
         or torch_npu.get_npu_format(weight) != 29
     ):
-        raise UnsupportedQwenMoE("nz_storage_alias_not_supported")
+        raise ValueError("nz_storage_alias_not_supported")
     return alias
 
 
+def nz_shape(experts: int, k: int, packed_n: int) -> tuple[int, ...]:
+    """Map the W4A8 loader's packed INT32 shape to physical NZ tiles."""
+    if k % NZ_K or packed_n % NZ_PACKED_N:
+        raise ValueError("weight_alignment")
+    return experts, packed_n // NZ_PACKED_N, k // NZ_K, NZ_K, NZ_PACKED_N
+
+
 class ExpertCarriers:
-    """Keep the original allocations alive for the lifetime of both ND aliases."""
+    """Keep both allocations alive even when a parameter's storage is replaced."""
 
     def __init__(self, layer):
-        self._owners = (layer.w13_weight.detach(), layer.w2_weight.detach())
-        self._sources = (weakref.ref(layer.w13_weight), weakref.ref(layer.w2_weight))
-        self.w13, self.w2 = (self._view(weight) for weight in self._owners)
-
-    @staticmethod
-    def _view(weight: torch.Tensor) -> torch.Tensor:
-        # The W4A8 loader packs eight INT4 channels per INT32 after the NZ cast.
-        e, k, packed_n = weight.shape
-        n = packed_n * INT4_PER_INT32
-        if k % NZ_K or n % NZ_N:
-            raise UnsupportedQwenMoE("weight_alignment")
-        return alias_nz_storage(weight, (e, n // NZ_N, k // NZ_K, NZ_K, NZ_N // INT4_PER_INT32))
+        self._weights = [(weakref.ref(w), w.detach()) for w in (layer.w13_weight, layer.w2_weight)]
+        self.w13, self.w2 = (alias_nz_storage(owner, nz_shape(*owner.shape)) for _, owner in self._weights)
 
     def is_current(self) -> bool:
-        for reference, owner in zip(self._sources, self._owners):
+        for reference, owner in self._weights:
             source = reference()
             if (
                 source is None
@@ -251,19 +227,16 @@ def layer_reason(decoder) -> str | None:
     if mlp.tp_size != 1 or mlp.ep_size != 1 or not is_local_moe(runner.moe_config):
         return "parallel_collective_required"
     router = runner.router
+    unsupported = ("e_score_correction_bias", "custom_routing_function", "tid2eid", "bias_vl", "_expert_pool_binding")
     if (
         router.scoring_func != "softmax"
         or not router.renormalize
         or getattr(router, "use_grouped_topk", False)
         or router.top_k not in (8, 10)
-        or getattr(router, "e_score_correction_bias", None) is not None
         or getattr(router, "num_expert_group", None) not in (None, 1)
         or getattr(router, "topk_group", None) not in (None, 1)
-        or getattr(router, "custom_routing_function", None) is not None
         or getattr(router, "routed_scaling_factor", 1.0) != 1.0
-        or getattr(router, "tid2eid", None) is not None
-        or getattr(router, "bias_vl", None) is not None
-        or getattr(router, "_expert_pool_binding", None) is not None
+        or any(getattr(router, field, None) is not None for field in unsupported)
     ):
         return "router_semantics"
     if (
@@ -281,13 +254,13 @@ def layer_reason(decoder) -> str | None:
     if shared is None:
         return "shared_layout"
     activation = getattr(routed.activation, "value", routed.activation)
-    if activation != "silu" or getattr(runner.moe_config, "swiglu_limit", 0.0):
-        return "activation"
-    if getattr(runner.moe_config, "swiglu_alpha", None) not in (None, 1.0):
-        return "activation"
-    if getattr(runner.moe_config, "swiglu_beta", None) not in (None, 0.0):
-        return "activation"
-    if shared.act_fn.__class__.__name__ not in ("SiluAndMul", "AscendSiluAndMul"):
+    if (
+        activation != "silu"
+        or getattr(runner.moe_config, "swiglu_limit", 0.0)
+        or getattr(runner.moe_config, "swiglu_alpha", None) not in (None, 1.0)
+        or getattr(runner.moe_config, "swiglu_beta", None) not in (None, 0.0)
+        or type(shared.act_fn).__name__ not in ("SiluAndMul", "AscendSiluAndMul")
+    ):
         return "activation"
     return None
 
@@ -298,105 +271,71 @@ class QwenMoEAdapter(torch.nn.Module):
     def __init__(self, decoder, backend: Callable):
         super().__init__()
         self.backend = backend
-        self._fallback_reasons: set[str] = set()
+        norm = decoder.post_attention_layernorm
         mlp = decoder.mlp
         routed = mlp.experts.routed_experts
-        carriers = ExpertCarriers(routed)
-        self._carrier_storage = carriers
         shared = mlp.shared_expert
         self.top_k = mlp.experts.router.top_k
-        self.epsilon = decoder.post_attention_layernorm.variance_epsilon
-        # Match the original Gemma norm's BF16 addition, not an FP32 rewrite.
-        gamma = norm_gamma(decoder.post_attention_layernorm)
-        tensors = (
-            gamma,
-            mlp.gate.weight,
-            carriers.w13,
-            routed.w13_weight_scale,
-            routed.w13_scale_bias,
-            carriers.w2,
-            routed.w2_weight_scale.squeeze(1),
-            routed.w2_scale_bias,
-            shared.gate_up_proj.weight,
-            shared.down_proj.weight,
-            mlp.shared_expert_gate.weight,
-        )
-        h = gamma.numel()
-        e = mlp.gate.weight.shape[0]
-        i = shared.down_proj.weight.shape[1]
-        shapes = (
-            (h,),
-            (e, h),
-            (e, 2 * i // NZ_N, h // NZ_K, NZ_K, NZ_N // INT4_PER_INT32),
-            (e, 2 * i),
-            (e, 2 * i),
-            (e, h // NZ_N, i // NZ_K, NZ_K, NZ_N // INT4_PER_INT32),
-            (e, h),
-            (e, h),
-            (2 * i, h),
-            (h, i),
-            (1, h),
-        )
-        dtypes = (
-            torch.bfloat16,
-            torch.bfloat16,
-            torch.int32,
-            torch.int64,
-            torch.float32,
-            torch.int32,
-            torch.int64,
-            torch.float32,
-            torch.bfloat16,
-            torch.bfloat16,
-            torch.bfloat16,
-        )
+        self.epsilon = norm.variance_epsilon
+        h, e, i = norm.weight.numel(), mlp.gate.weight.shape[0], shared.down_proj.weight.shape[1]
         if h not in (2048, 4096) or i not in (512, 1024) or e not in (256, 512):
-            raise UnsupportedQwenMoE("unsupported_shape")
-        if not math.isfinite(self.epsilon) or not 1.401298464324817e-45 <= self.epsilon <= 3.4028234663852886e38:
-            raise UnsupportedQwenMoE("epsilon")
-        for index, (tensor, shape, dtype) in enumerate(zip(tensors, shapes, dtypes)):
-            if tuple(tensor.shape) != shape or tensor.dtype != dtype or tensor.device != gamma.device:
-                raise UnsupportedQwenMoE(f"parameter_{index}_shape_dtype_device")
-            # Never format_cast the raw W4 aliases; that could allocate a copy
-            # or discard their independent descriptor. They were verified ND.
-            value = tensor.detach() if index in (2, 5) else to_nd(tensor)
-            self.register_buffer(f"arg_{index}", value, persistent=False)
+            raise ValueError("unsupported_shape")
+        # Include FP32 subnormals, down to the smallest positive value.
+        if not 2.0**-149 <= self.epsilon <= torch.finfo(torch.float32).max:
+            raise ValueError("epsilon")
         for linear in (mlp.gate, shared.gate_up_proj, shared.down_proj, mlp.shared_expert_gate):
             if getattr(linear, "bias", None) is not None:
-                raise UnsupportedQwenMoE("linear_bias")
-        self.hidden_size = h
+                raise ValueError("linear_bias")
 
-    def can_run(self, attention: torch.Tensor, residual: torch.Tensor | None) -> bool:
-        if not self._carrier_storage.is_current():
+        self.hidden_size = h
+        self.carriers = ExpertCarriers(routed)
+        # Preserve Gemma's BF16 addition. Keep the arguments in FlashInfer order.
+        gamma = 1.0 + norm.weight.detach()
+        params = (
+            (gamma, (h,), torch.bfloat16),
+            (mlp.gate.weight, (e, h), torch.bfloat16),
+            (self.carriers.w13, nz_shape(e, h, 2 * i // INT4_PER_INT32), torch.int32),
+            (routed.w13_weight_scale, (e, 2 * i), torch.int64),
+            (routed.w13_scale_bias, (e, 2 * i), torch.float32),
+            (self.carriers.w2, nz_shape(e, i, h // INT4_PER_INT32), torch.int32),
+            (routed.w2_weight_scale.squeeze(1), (e, h), torch.int64),
+            (routed.w2_scale_bias, (e, h), torch.float32),
+            (shared.gate_up_proj.weight, (2 * i, h), torch.bfloat16),
+            (shared.down_proj.weight, (h, i), torch.bfloat16),
+            (mlp.shared_expert_gate.weight, (1, h), torch.bfloat16),
+        )
+        for index, (tensor, shape, dtype) in enumerate(params):
+            if tensor.shape != shape or tensor.dtype != dtype or tensor.device != gamma.device:
+                raise ValueError(f"parameter_{index}_shape_dtype_device")
+            # A format cast would invalidate the shared W4 views.
+            is_alias = tensor is self.carriers.w13 or tensor is self.carriers.w2
+            value = tensor.detach() if is_alias else to_nd(tensor)
+            self.register_buffer(f"arg_{index}", value, persistent=False)
+
+    def can_run(self, attention: torch.Tensor, residual: torch.Tensor) -> bool:
+        if not self.carriers.is_current():
             reason = "weight_storage_changed"
-        elif residual is None:
-            reason = "missing_residual"
-        elif (
-            attention.ndim != 2
-            or attention.shape != residual.shape
-            or attention.shape[1] != self.hidden_size
-            or not 1 <= attention.shape[0] <= MAX_TOKENS
-            or attention.dtype != torch.bfloat16
-            or residual.dtype != torch.bfloat16
-            or attention.device != self.arg_0.device
-            or residual.device != attention.device
-            or not attention.is_contiguous()
-            or not residual.is_contiguous()
+        elif not (
+            attention.ndim == 2
+            and attention.shape == residual.shape
+            and attention.shape[1] == self.hidden_size
+            and 1 <= attention.shape[0] <= MAX_TOKENS
+            and attention.dtype == residual.dtype == torch.bfloat16
+            and attention.device == residual.device == self.arg_0.device
+            and attention.is_contiguous()
+            and residual.is_contiguous()
         ):
             reason = "call_layout"
-        else:
-            # This path is single-device only. Profile the fused operation with
-            # the same inputs as inference so vLLM measures its workspace.
-            reason = None
-            if attention.device.type == "npu":
-                import torch_npu
+        elif attention.device.type == "npu":
+            import torch_npu
 
-                if torch_npu.get_npu_format(attention) != 2 or torch_npu.get_npu_format(residual) != 2:
-                    reason = "call_storage_format"
-        if reason is not None and reason not in self._fallback_reasons:
-            self._fallback_reasons.add(reason)
-            logger.info("Qwen fused MoE call uses original path: %s", reason)
-        return reason is None
+            if torch_npu.get_npu_format(attention) == torch_npu.get_npu_format(residual) == 2:
+                return True
+            reason = "call_storage_format"
+        else:
+            return True
+        logger.info_once("Qwen fused MoE call uses original path: %s", reason)
+        return False
 
     def run(self, attention: torch.Tensor, residual: torch.Tensor | None = None):
         if residual is None:
@@ -422,11 +361,7 @@ def _passthrough_mlp(hidden_states: torch.Tensor) -> torch.Tensor:
 
 
 def bind_qwen_moe_adapter(decoder, adapter: QwenMoEAdapter) -> None:
-    """Fuse at the only call that sees both inputs, on this decoder instance.
-
-    The non-SP decoder calls norm and then MLP exactly once. Preserve the
-    original bound methods for fallback before replacing either entry point.
-    """
+    """Fuse at the norm call and bypass the following MLP on this layer only."""
     adapter.original_norm = decoder.post_attention_layernorm.forward
     adapter.original_mlp = decoder.mlp.forward
     decoder._qwen_moe_adapter = adapter
@@ -444,6 +379,8 @@ def initialize_qwen_moe_adapters(model, config) -> None:
     from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer
 
     context = config.compilation_config.static_forward_context
+    backend = None
+    backend_checked = False
     for name, decoder in list(model.named_modules()):
         if not isinstance(decoder, Qwen3_5DecoderLayer) or not hasattr(decoder.mlp, "experts"):
             continue
@@ -461,10 +398,15 @@ def initialize_qwen_moe_adapters(model, config) -> None:
             del decoder._qwen_moe_adapter
             del context[layer_name]
         try:
-            reason = layer_reason(decoder)
-            if reason:
-                raise UnsupportedQwenMoE(reason)
-            adapter = QwenMoEAdapter(decoder, load_backend())
+            if reason := layer_reason(decoder):
+                raise ValueError(reason)
+            # Resolve once per load. On failure still undo old bindings on later layers.
+            if not backend_checked:
+                backend_checked = True
+                backend = load_backend()
+            if backend is None:
+                continue
+            adapter = QwenMoEAdapter(decoder, backend)
         except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as exc:
             logger.info("Qwen fused MoE fallback for %s: %s", name, exc)
             continue
