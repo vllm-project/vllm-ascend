@@ -11,6 +11,8 @@ from vllm.distributed import divide, get_tp_group, tensor_model_parallel_all_red
 from vllm.forward_context import get_forward_context
 from vllm.ir.ops import rms_norm
 
+from vllm_ascend.device.device_config import is_950
+
 from .sconv import kv_conv
 
 _MAX_SCORE_ELEMENTS = 32 * 1024 * 1024
@@ -83,14 +85,24 @@ class AscendInkling2Attention(nn.Module):
 
         md = ctx.attn_metadata[owner.layer_name]
         kc, vc = owner.kv_cache
-        if owner.impl.use_bnsd_kv_cache:
+        head_major = owner.impl.use_bnsd_kv_cache
+        if head_major:
             kc, vc = kc.transpose(1, 2), vc.transpose(1, 2)
         # A request can hit a prefix page another request fills in this step.
-        active, blocks, cols = batch.write_indices(md.slot_mapping, kc.shape[1])
-        kc[blocks, cols] = k[active]
-        vc[blocks, cols] = v[active]
+        count = md.num_actual_tokens
+        if count and k.device.type == "npu" and k.dtype == torch.bfloat16 and is_950():
+            from vllm_ascend.device.device_op import DeviceOperator
 
-        out[md.num_actual_tokens :].zero_()
+            reshape_and_cache = getattr(DeviceOperator, "reshape_and_cache")
+            reshape_and_cache(
+                k[:count], v[:count], *owner.kv_cache, md.slot_mapping[:count], use_bnsd=head_major
+            )
+        else:
+            active, blocks, cols = batch.write_indices(md.slot_mapping, kc.shape[1])
+            kc[blocks, cols] = k[active]
+            vc[blocks, cols] = v[active]
+
+        out[count:].zero_()
         window = owner.sliding_window
         for rows, offset, read_indices in batch.requests:
             first = max(0, offset - window + 1) if window is not None else 0
