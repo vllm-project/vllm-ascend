@@ -15,7 +15,7 @@ import torch_npu  # noqa: F401
 from vllm_ascend.ops import cannbot_dsl as cbd
 from vllm_ascend.ops.cannbot_dsl import outputs
 from vllm_ascend.ops.cannbot_dsl.accuracy import check, check_accuracy, inputs, poison, stock
-from vllm_ascend.ops.cannbot_dsl.loader import HC_OP, OPS, artifact_path, build
+from vllm_ascend.ops.cannbot_dsl.loader import HC_OP, KV_OP, OPS, artifact_path, build
 
 
 def graph_check(fn, op, width, limit, eps):
@@ -130,7 +130,7 @@ def main():
     )
     failures = []
     for op, widths in OPS.items():
-        if op == HC_OP:
+        if op in (HC_OP, KV_OP):
             continue  # Requires the separate Wave S2 HC operator gate.
         for width in widths:
             path = artifact_path(op, width)

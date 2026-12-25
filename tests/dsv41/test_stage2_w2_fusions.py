@@ -92,9 +92,7 @@ def methods(path, names, **ns):
     return NS(**{k: ns[k] for k in names})
 
 
-@pytest.mark.parametrize(
-    "rows,k,v", [(1, 8, 129280), (8, 8, 129280), (32, 8, 129280), (64, 8, 129280), (1, 1, 4097), (2, 5, 8193)]
-)
+@pytest.mark.parametrize("rows,k,v", [(1, 8, 129280), (8, 8, 129280), (32, 8, 129280), (1, 1, 4097), (2, 5, 8193)])
 def test_split_topk_lse(rows, k, v):
     tl = Language()
     ops = methods(
@@ -104,8 +102,10 @@ def test_split_topk_lse(rows, k, v):
     )
     assert ops._split_geometry(1, v, 9) is None
     assert ops._split_geometry(32, 129280, 8) == (2, 2048)
-    assert ops._split_geometry(64, 131072, 8) == (2, 2048)
-    assert ops._split_geometry(64, 131073, 8) == (3, 2048)
+    assert ops._split_geometry(32, 131072, 8) == (2, 2048)
+    assert ops._split_geometry(32, 131073, 8) == (3, 2048)
+    for m in (33, 64, 88, 96):
+        assert ops._split_geometry(m, 129280, k) is None
     splits, block = ops._split_geometry(rows, v, k)
     x = np.random.default_rng(12).integers(-100, -2, size=(rows, v)).astype(np.float32)
     x[:, :128] = -np.inf
@@ -337,7 +337,7 @@ def test_capture_uses_preallocated_workspace():
 
 
 @pytest.mark.parametrize("live", [False, True])
-def test_hc_tile_delayed_collapse_with_masked_nan(live):
+def test_hc_row_delayed_collapse_with_masked_nan(live):
     # Model BF16 conversions with the same round-to-nearest-even boundaries.
     def narrow(x, mask=None):
         bits = x.astype(np.float32).view(np.uint32)
@@ -359,6 +359,7 @@ def test_hc_tile_delayed_collapse_with_masked_nan(live):
         vreduce_sum=lambda x, mask: x.sum(),
         vselect=lambda a, b, cond_mask: np.where(cond_mask, a, b),
         vmul=lambda a, b, mask: a * b,
+        vmadd=lambda x, w, acc, mask: (x.astype(np.float64) * w + acc).astype(np.float32),
         vadd=lambda a, b, mask: a + b,
         vstore_pack=store,
         vcast=lambda a, *args, **kwargs: a,
@@ -367,56 +368,42 @@ def test_hc_tile_delayed_collapse_with_masked_nan(live):
     )
     ops = methods(
         ROOT / "ops/cannbot_dsl/hc_post_collapse_rmsnorm_mxquant.py",
-        ["_post_tile", "_combine", "_coefficient"],
+        ["_post_row", "_combine", "_coefficient", "_madd"],
         vf=lambda **kw: nullcontext(),
         dsl=NS(range=range),
         reg=reg,
         dtypes=np,
         narrow=narrow,
         load32=lambda a, off, mask: a[off : off + 64],
-        _madd=lambda acc, x, w, mask: acc + x * w,
     )
     rng = np.random.default_rng(22)
-    x = narrow(rng.normal(size=512))
+    x = narrow(rng.normal(size=5120))
     if not live:
         x.fill(np.nan)
-    old = narrow(rng.normal(size=(4, 512)))
+    old = narrow(rng.normal(size=(4, 5120)))
     out = np.full_like(old, np.nan)
     collapsed = np.full(5120, np.nan, dtype=np.float32)
     pre, post, comb = rng.random((3, 64), dtype=np.float32)
-    packed = np.full(64, np.nan, dtype=np.float32)
-
-    class Control(np.ndarray):
-        def float(self):
-            return self.astype(np.float32)
-
-        def new_zeros(self, shape):
-            return np.zeros(shape, dtype=self.dtype)
-
-    torch = NS(cat=lambda tensors, dim: np.concatenate(tensors, axis=dim))
-    host = methods(ROOT / "ops/cannbot_dsl/__init__.py", ["pack_hc_controls"], torch=torch)
-    active = np.array([live], dtype=np.bool_).view(Control)
-    controls = host.pack_hc_controls(pre[None, :4].view(Control), post[None, :4], active)
-    assert controls.shape == (1, 16) and controls.dtype == np.float32
-    np.testing.assert_array_equal(controls[0, :4], pre[:4])
-    np.testing.assert_array_equal(controls[0, 4:8], post[:4])
-    assert controls[0, 8] == float(live)
-    np.testing.assert_array_equal(controls[:, 9:], 0)
-    packed[:16] = controls[0]
+    # Poison the other pair and the unused lanes of each UB register.
+    base = 4 if live else 0
+    flags = np.full(64, np.nan, dtype=np.float32)
+    flags[:8] = float(live)
+    for mix in (pre, post):
+        mix[:base] = np.nan
+        mix[base + 4 :] = np.nan
     comb[16:] = np.nan
-    ops._post_tile(x, old.ravel(), out.ravel(), packed, comb, collapsed, 9)
+    ops._post_row(x, old.ravel(), out.ravel(), pre, post, flags, comb, collapsed, base)
     expected = np.zeros_like(out)
     for i in (0, 3, 1, 2):
-        expected += comb[4 * i : 4 * i + 4, None] * old[i]
+        expected[:] = expected + comb[4 * i : 4 * i + 4, None].astype(np.float64) * old[i]
     if live:
-        expected += post[:4, None] * x
+        expected[:] = expected + post[base : base + 4, None].astype(np.float64) * x
     expected = narrow(expected)
     np.testing.assert_array_equal(out, expected)
-    y = np.zeros(512, dtype=np.float32)
+    y = np.zeros(5120, dtype=np.float32)
     for j in range(4):
-        y += expected[j] * pre[j]
-    np.testing.assert_array_equal(collapsed[-512:], narrow(y))
-    assert np.isnan(collapsed[:-512]).all()
+        y += expected[j] * pre[base + j]
+    np.testing.assert_array_equal(collapsed, narrow(y))
 
 
 @pytest.mark.parametrize("requests,tokens,rows", [(4, 32, 4), (None, 6, 6), (None, 32, 8)])
@@ -440,8 +427,7 @@ def test_dflash_capture_descriptor(monkeypatch, requests, tokens, rows):
         torch=NS(npu=NS(stream=nullcontext)),
     )
     assert ops._capture_stream(manager, desc) == "draft"
-    assert {call.args[1] for call in reserve.call_args_list} == {rows, rows * 7, rows * 8}
-    reserve.assert_any_call("npu", rows * 8, 8, 2)
+    assert {call.args[1] for call in reserve.call_args_list} == {m for m in (rows, rows * 7, rows * 8) if m <= 32}
 
 
 def test_hc_parameter_storage():
@@ -453,6 +439,7 @@ def test_hc_parameter_storage():
         torch=torch,
         envs=NS(VLLM_ASCEND_CBD_HC_POST_NORM=True),
         HC_OP="hc_post_collapse_rmsnorm_mxquant",
+        KV_OP="kv_norm_partial_rope",
         _supported=lambda _: True,
         lookup=lambda *_: fn,
     )
@@ -464,6 +451,127 @@ def test_hc_parameter_storage():
     with torch.inference_mode():
         cbd.hc_post_norm(x, residual, mixes, norm, torch.ones(1, dtype=torch.bool))
     args = fn.call_args.args
-    assert type(args[4]) is torch.Tensor
-    assert args[4].data_ptr() == weight.data_ptr()
+    assert type(args[6]) is torch.Tensor
+    assert args[6].data_ptr() == weight.data_ptr()
     assert all(type(arg) is torch.Tensor for arg in args if isinstance(arg, torch.Tensor))
+
+
+def test_hc_fma_cancellation():
+    reg = NS(vmadd=lambda a, b, c, mask: np.float32(np.float64(a) * b + c))
+    hc = methods(ROOT / "ops/cannbot_dsl/hc_post_collapse_rmsnorm_mxquant.py", ["_madd"], reg=reg)
+    assert hc._madd(-1, np.float32(1.5), np.float32(2 / 3), True) == 2**-25
+
+
+def test_kv_norm_interleaved_rotary_row():
+    def bf(x, *args):
+        bits = x.astype(np.float32).view(np.uint32)
+        return ((bits + 0x7FFF + ((bits >> 16) & 1)) & np.uint32(0xFFFF0000)).view(np.float32)
+
+    def divide(x, y, mask, precision_mode):
+        assert precision_mode
+        return x / y
+
+    def store(dst, off, src, *args, **kwargs):
+        dst[off : off + 64] = src
+
+    def interleave(a, b):
+        return np.column_stack((a, b)).reshape(2, 64)
+
+    reg = NS(
+        create_mask=lambda *args, **kw: True,
+        vdups=lambda a, t, mask: t(a),
+        vmul=lambda a, b, mask: a * b,
+        vadd=lambda a, b, mask: a + b,
+        vadds=lambda a, b, mask: a + b,
+        vdiv=divide,
+        vsqrt=lambda x, mask: np.sqrt(x),
+        vreduce_sum=lambda a, mask: a.sum(),
+        vdup=lambda a, mask: a,
+        vstore=store,
+        vstore_pack=store,
+        vmem_bar=lambda mode: None,
+        vload=lambda a, off: a[off : off + 64],
+        vload_deinterleave=lambda a, off: (a[off::2], a[off + 1 :: 2]),
+        vinterleave=interleave,
+        PackMode=NS(B32_TO_B16=0),
+    )
+    kv = methods(
+        ROOT / "ops/cannbot_dsl/kv_norm_partial_rope.py",
+        ["_row", "_rotate"],
+        vf=lambda **kw: nullcontext(),
+        dsl=NS(range=range),
+        reg=reg,
+        dtypes=np,
+        narrow=bf,
+        rounded=bf,
+        load32=lambda a, off, mask: a[off : off + 64],
+    )
+    rng = np.random.default_rng(34)
+    x, gamma = bf(rng.standard_normal((2, 512)))
+    angle = np.repeat(rng.standard_normal(32).astype(np.float32), 2)
+    cos, sin = np.cos(angle), np.sin(angle)
+    y = np.full(512, np.nan, dtype=np.float32)
+    eps = np.float32(1e-6)
+    kv._row(x, gamma, cos, sin, eps, np.full(128, np.nan, np.float32), y)
+    inv = np.float32(1) / np.sqrt((x * x).mean() + eps)
+    raw = x * inv * gamma
+    expected = bf(raw)
+
+    def rotate(tail):
+        pair = tail.reshape(-1, 2)
+        rotated = np.stack((-pair[:, 1], pair[:, 0]), axis=1).ravel()
+        return bf(tail * cos + rotated * sin)
+
+    expected[448:] = rotate(expected[448:])
+    assert (expected[448:] != rotate(raw[448:])).any()
+    np.testing.assert_array_equal(y, expected)
+
+
+def test_kv_rope_dispatch():
+    cbd = NS(kv_norm_rope=Mock(return_value=object()))
+    ops = methods(ROOT / "attention/dsa_v41.py", ["_normalize_kv", "_project_kv"], cbd=cbd)
+    cls = NS(_apply_rotary=Mock())
+    cls._normalize_kv = lambda *args: ops._normalize_kv(cls, *args)
+    attn = NS(
+        head_dim=512,
+        nope_head_dim=448,
+        rotary_emb=NS(is_neox_style=False),
+        wkv=Mock(return_value=NS(ndim=2, shape=(16, 512))),
+        kv_norm=Mock(),
+    )
+    args = (attn, object(), object(), object())
+    assert ops._project_kv(cls, *args) is cbd.kv_norm_rope.return_value
+    attn.kv_norm.assert_not_called()
+    attn.rotary_emb.is_neox_style = True
+    ops._project_kv(cls, *args)
+    cbd.kv_norm_rope.assert_called_once()
+    attn.kv_norm.assert_called_once()
+    cls._apply_rotary.assert_called_once()
+
+
+@pytest.mark.parametrize("n", [1, 7, 16, 43, 64])
+def test_hc_aligned_pairs(n):
+    class Mix(np.ndarray):
+        def view(self, rows, cols):
+            return self.reshape(rows, cols)
+
+    def pad(x, padding):
+        assert padding == (0, 0, 0, 1)
+        return np.pad(x, ((0, 1), (0, 0))).view(Mix)
+
+    host = methods(
+        ROOT / "ops/cannbot_dsl/__init__.py",
+        ["pack_hc_controls"],
+        torch=NS(nn=NS(functional=NS(pad=pad))),
+        _active_rows=lambda x: np.ones((len(x), 8), dtype=np.float32),
+    )
+    pre, post = (np.arange(n * 4, dtype=np.float32).reshape(n, 4).view(Mix) + i for i in (0, 100))
+    a, b, flags = host.pack_hc_controls(pre, post, None)
+    assert flags.shape == (n, 8)
+    for original, paired in ((pre, a), (post, b)):
+        assert paired.shape == ((n + 1) // 2, 8) and paired.strides == (32, 4)
+        np.testing.assert_array_equal(paired.reshape(-1, 4)[:n], original)
+        if n % 2:
+            np.testing.assert_array_equal(paired[-1, 4:], 0)
+        else:
+            assert np.shares_memory(paired, original)

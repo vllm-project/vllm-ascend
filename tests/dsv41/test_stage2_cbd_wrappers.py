@@ -37,14 +37,14 @@ class Tensor:
             return Tensor((self.shape[0], 1), self.dtype)
         return Tensor((rows.stop, *self.shape[1:]), self.dtype)
 
-    def view(self, dtype):
-        return Tensor((*self.shape[:-1], self.shape[-1] * 4), dtype)
+    def view(self, rows, cols):
+        return Tensor((self.shape[0] * self.shape[1] // cols if rows == -1 else rows, cols), self.dtype)
 
-    def float(self):
-        return Tensor(self.shape, "fp32")
+    def expand(self, rows, cols):
+        return Tensor((self.shape[0], cols), self.dtype)
 
-    def new_zeros(self, shape):
-        return Tensor(shape, self.dtype)
+    def to(self, dtype, memory_format):
+        return Tensor(self.shape, dtype)
 
     def new_ones(self, shape):
         return Tensor(shape)
@@ -65,13 +65,15 @@ def module(monkeypatch, name, path):
 def cbd(monkeypatch, tmp_path):
     envs = module(monkeypatch, "_test_envs", ROOT / "envs.py")
     monkeypatch.setenv("VLLM_ASCEND_CBD_CACHE_DIR", str(tmp_path))
-    for flag in ("ALLOW_LAZY_COMPILE", "CLIPPED_SWIGLU", "RMSNORM_MXQUANT", "HC_POST_NORM", "EAGER"):
+    for flag in ("ALLOW_LAZY_COMPILE", "CLIPPED_SWIGLU", "RMSNORM_MXQUANT", "HC_POST_NORM", "KV_NORM_ROPE", "EAGER"):
         monkeypatch.delenv("VLLM_ASCEND_CBD_" + flag, raising=False)
     torch = NS(
         Tensor=Tensor,
         zeros=Tensor,
         cat=lambda xs, dim: Tensor((xs[0].shape[0], sum(x.shape[dim] for x in xs)), xs[0].dtype),
-        ones=lambda size, dtype, device: Tensor((size,), dtype),
+        ones=lambda size, dtype, device: Tensor(size, dtype),
+        contiguous_format="contiguous",
+        nn=NS(functional=NS(pad=lambda x, pad: Tensor((x.shape[0] + pad[-1], x.shape[1]), x.dtype))),
         float32="fp32",
         bool="bool",
         bfloat16="bf16",
@@ -281,17 +283,21 @@ def test_preload_before_capture(cbd, monkeypatch):
     cbd.loader.build = Mock()
     cbd.torch.npu.is_current_stream_capturing = lambda: False
     cbd.preload_available_cbd_kernels()
-    assert load.call_count == 7
+    assert load.call_count == 8
     cbd.torch.npu.is_current_stream_capturing = lambda: True
     for op, widths in cbd.loader.OPS.items():
         for width in widths:
             fn = cbd.lookup(op, width)
             fn.assert_called_once()
             args = fn.call_args.args
+            if op == cbd.loader.KV_OP:
+                assert args[0].shape == args[-1].shape == (1, 512)
+                assert args[2].shape == args[3].shape == (1, 64)
+                continue
             if op == cbd.loader.HC_OP:
                 assert args[0].shape == (1, width)
-                assert args[1].shape == args[6].shape == (1, 4, width)
-                assert args[2].shape == (1, 16) and args[2].dtype == "fp32"
+                assert args[1].shape == args[8].shape == (1, 4, width)
+                assert all(a.shape == (1, 8) and a.dtype == "fp32" for a in args[2:5])
                 continue
             assert args[0].shape == (1, width if op == "rmsnorm_mxquant" else 2 * width)
             if op == "rmsnorm_mxquant":
@@ -302,7 +308,7 @@ def test_preload_before_capture(cbd, monkeypatch):
     cbd.clear_cbd_cache()
     cbd.loader.preload_all()
     assert cbd.lookup("rmsnorm_mxquant", 5120) is None
-    assert load.call_count == 7
+    assert load.call_count == 8
     cbd.loader.build.assert_not_called()
 
 
@@ -320,7 +326,7 @@ def test_extra_context_blocks_first_load(cbd, monkeypatch):
     load.assert_not_called()
     ctx.additional_kwargs["capturing"] = False
     cbd.loader.preload_all()
-    assert load.call_count == 5
+    assert load.call_count == 6
     ctx.additional_kwargs["capturing"] = True
     assert cbd.lookup("rmsnorm_mxquant", 5120) is load.return_value
 
@@ -369,7 +375,7 @@ def test_capture_cannot_lazy_compile(cbd, monkeypatch, probe):
 def test_artifact_identity(cbd, monkeypatch, tmp_path):
     loader = cbd.loader
     paths = {loader.artifact_path(op, h) for op, widths in loader.OPS.items() for h in widths}
-    assert len(paths) == 7
+    assert len(paths) == 8
     assert all(re.search(r"_[a-f0-9]{8}\.so$", path.name) for path in paths)
     monkeypatch.setattr(loader, "__file__", str(tmp_path / "loader.py"))
     for name in ("simd.py", "rmsnorm_mxquant.py"):
@@ -592,8 +598,9 @@ def test_hc_mask_fallback_and_mx_outputs(cbd, monkeypatch):
     mask = Tensor((16,), "bool")
     out = cbd.hc_post_norm(x, r, mixes, norm, mask)
     assert [v.shape for v in out] == [(16, 4, 5120), (16, 5120), (16, 5120), (16, 80, 2)]
-    controls = fn.call_args.args[2]
-    assert controls.shape == (16, 16) and controls.dtype == "fp32"
+    pre, post, flags = fn.call_args.args[2:5]
+    assert pre.shape == post.shape == (8, 8)
+    assert flags.shape == (16, 8) and flags.dtype == "fp32"
     assert cbd.hc_post_norm(x, r, mixes, norm, Tensor((15,), "bool")) is None
     cbd.torch.npu.is_current_stream_capturing = lambda: False
     assert cbd.hc_post_norm(x, r, mixes, norm) is None
@@ -640,3 +647,25 @@ def test_provider_normalizes_all_tensor_slots(cbd):
     a, b, eps, y = fn.call_args.args
     assert all(type(arg) is Tensor for arg in (a, b, y))
     assert (a.storage, b.storage, eps, y.storage) == (x, weight, 1e-6, out)
+
+
+def test_kv_wrapper_contract(cbd, monkeypatch):
+    x = Tensor((16, 512))
+    norm = NS(weight=Tensor((512,)), variance_epsilon=1e-6)
+    rope = Tensor((16, 1, 1, 64), "fp32")
+    fn = Mock()
+    cbd.lookup = Mock(return_value=fn)
+    assert cbd.kv_norm_rope(x, norm, rope, rope).shape == x.shape
+    assert fn.call_args.args[2].shape == fn.call_args.args[3].shape == (16, 64)
+    for bad in (Tensor((16, 64)), Tensor((15, 64), "fp32"), Tensor((16, 64), "fp32", contiguous=False)):
+        assert cbd.kv_norm_rope(x, norm, bad, rope) is None
+    norm.bias_loaded = True
+    assert cbd.kv_norm_rope(x, norm, rope, rope) is None
+    norm.bias_loaded = False
+    cbd.torch.npu.is_current_stream_capturing = lambda: False
+    assert cbd.kv_norm_rope(x, norm, rope, rope) is None
+    monkeypatch.setenv("VLLM_ASCEND_CBD_EAGER", "1")
+    assert cbd.kv_norm_rope(x, norm, rope, rope) is not None
+    monkeypatch.setenv("VLLM_ASCEND_CBD_KV_NORM_ROPE", "0")
+    assert cbd.kv_norm_rope(x, norm, rope, rope) is None
+    assert fn.call_count == 2

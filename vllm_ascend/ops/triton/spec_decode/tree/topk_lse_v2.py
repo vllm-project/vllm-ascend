@@ -206,7 +206,8 @@ def _get_lse_workspace(device: torch.device, m: int, splits: int) -> tuple[torch
 
 
 def _split_geometry(m, v, k):
-    if not (m > 0 and 1 <= k <= 8 and v >= 4096):
+    # Above 32 rows the stock A5 TopK wins even with its separate LSE pass.
+    if not (0 < m <= 32 and 1 <= k <= 8 and v >= 4096):
         return None
     splits, block = _choose_splits_block(m, v)
     chunk = (v + splits - 1) // splits

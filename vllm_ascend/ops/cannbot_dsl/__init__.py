@@ -8,7 +8,7 @@ import torch
 from vllm_ascend import envs
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
-from .loader import HC_OP, OPS, clear_cbd_cache, is_capturing, lookup, preload_all
+from .loader import HC_OP, KV_OP, OPS, clear_cbd_cache, is_capturing, lookup, preload_all
 
 __all__ = [
     "preload_available_cbd_kernels",
@@ -17,6 +17,7 @@ __all__ = [
     "clipped_swiglu_mxquant",
     "rmsnorm_mxquant",
     "hc_post_norm",
+    "kv_norm_rope",
 ]
 
 
@@ -63,7 +64,7 @@ def outputs(op, x, width):
     result = (x.new_empty((x.shape[0], 4, width)),) if op == HC_OP else ()
     if op != "clipped_swiglu_mxquant":
         result += (x.new_empty(shape),)
-    if op != "clipped_swiglu_bf16":
+    if op not in ("clipped_swiglu_bf16", KV_OP):
         result += (
             x.new_empty(shape, dtype=torch.float8_e4m3fn),
             x.new_empty((x.shape[0], width // 64, 2), dtype=torch.uint8),
@@ -78,17 +79,31 @@ def _active_rows(x):
     # One persistent, immutable all-live mask per device, primed outside capture.
     key = x.device.index
     if key not in _ACTIVE_ROWS:
-        _ACTIVE_ROWS[key] = torch.ones(65536, device=x.device, dtype=torch.uint8)
+        _ACTIVE_ROWS[key] = torch.ones((65536, 8), device=x.device, dtype=torch.float32)
     return _ACTIVE_ROWS[key][: x.shape[0]]
 
 
 def pack_hc_controls(pre, post, active):
-    """Pack two FP32 mixes and the MC2 flag into one aligned 64-byte row."""
-    return torch.cat((pre, post, active[:, None].float(), pre.new_zeros((pre.shape[0], 7))), dim=1)
+    """Alias even-length mixes as aligned pairs. Pad only the odd tail."""
+    n = pre.shape[0]
+    if n % 2:
+        pre = torch.nn.functional.pad(pre, (0, 0, 0, 1))
+        post = torch.nn.functional.pad(post, (0, 0, 0, 1))
+    if active is None:
+        flags = _active_rows(pre)[:n]
+    else:
+        # One aligned FP32 block per row, including short MC2 batches.
+        flags = active[:, None].expand(-1, 8).to(dtype=torch.float32, memory_format=torch.contiguous_format)
+    return pre.view(-1, 8), post.view(-1, 8), flags
 
 
 def _warmup(op, width, fn):
     # Use the active device and stream, bypassing the capture-only runtime gate.
+    if op == KV_OP:
+        x = torch.zeros((1, width), device="npu", dtype=torch.bfloat16)
+        rope = torch.zeros((1, 64), device="npu", dtype=torch.float32)
+        _invoke(fn, x, x.new_ones((width,)), rope, rope, 1e-6, x.new_empty(x.shape))
+        return
     if op == HC_OP:
         x = torch.zeros((1, width), device="npu", dtype=torch.bfloat16)
         residual = torch.zeros((1, 4, width), device="npu", dtype=x.dtype)
@@ -98,7 +113,7 @@ def _warmup(op, width, fn):
             fn,
             x,
             residual,
-            pack_hc_controls(mix, mix, _active_rows(x)),
+            *pack_hc_controls(mix, mix, None),
             comb,
             x.new_ones((width,)),
             1e-6,
@@ -214,7 +229,41 @@ def hc_post_norm(x, residual, mixes, norm, mc2_mask=None):
         for t, shape, dtype in tensors
     ):
         return None
-    active = _active_rows(x) if mc2_mask is None else mc2_mask
     out = outputs(HC_OP, x, width)
-    _invoke(fn, x, residual, pack_hc_controls(mixes.pre, mixes.post, active), mixes.comb, norm.weight, float(eps), *out)
+    _invoke(
+        fn, x, residual, *pack_hc_controls(mixes.pre, mixes.post, mc2_mask), mixes.comb, norm.weight, float(eps), *out
+    )
     return out
+
+
+def kv_norm_rope(x, norm, cos, sin):
+    if not envs.VLLM_ASCEND_CBD_KV_NORM_ROPE or not _supported(x) or x.shape[1] != 512:
+        return None
+    weight = getattr(norm, "weight", None)
+    eps = getattr(norm, "variance_epsilon", None)
+    if (
+        getattr(norm, "bias_loaded", False)
+        or not isinstance(eps, (float, int))
+        or weight is None
+        or weight.shape != (512,)
+        or weight.dtype != x.dtype
+        or weight.device != x.device
+        or not weight.is_contiguous()
+    ):
+        return None
+    n = x.shape[0]
+    for t in (cos, sin):
+        if (
+            t is None
+            or t.shape not in ((n, 64), (n, 1, 1, 64))
+            or t.dtype != torch.float32
+            or t.device != x.device
+            or not t.is_contiguous()
+        ):
+            return None
+    fn = lookup(KV_OP, 512)
+    if fn is None:
+        return None
+    y = x.new_empty(x.shape)
+    _invoke(fn, x, weight, cos.view(n, 64), sin.view(n, 64), float(eps), y)
+    return y

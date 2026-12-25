@@ -438,7 +438,22 @@ class AscendDSAV41Impl:
 
     @classmethod
     def _project_kv(cls, attn, hidden_states, cos, sin):
-        kv = attn.kv_norm(attn.wkv(hidden_states)).view(-1, 1, attn.head_dim)
+        return cls._normalize_kv(attn, attn.wkv(hidden_states), cos, sin)
+
+    @classmethod
+    def _normalize_kv(cls, attn, kv, cos, sin):
+        # Only forward interleaved KV RoPE. Inverse output RoPE stays separate.
+        if (
+            kv.ndim == 2
+            and kv.shape[-1] == attn.head_dim == 512
+            and attn.nope_head_dim == 448
+            and not getattr(attn.rotary_emb, "is_neox_style", False)
+            and getattr(attn.rotary_emb, "rotary_mode", "interleave") == "interleave"
+        ):
+            fused = cbd.kv_norm_rope(kv, attn.kv_norm, cos, sin)
+            if fused is not None:
+                return fused
+        kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
         cls._apply_rotary(attn, kv, cos, sin)
         return kv.squeeze(1)
 
@@ -664,16 +679,15 @@ class AscendDSAV41Impl:
         main_stream.wait_event(kv_matmul_done)
         with npu_stream_switch(aux_stream):
             aux_stream.wait_event(part3_start)
-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
-            self._apply_rotary(attn, kv, cos, sin)
+            kv = self._normalize_kv(attn, kv, cos, sin)
             if start_swa_cache_write is not None:
-                finish_swa_cache_write = start_swa_cache_write(kv.squeeze(1))
+                finish_swa_cache_write = start_swa_cache_write(kv)
             elif not write_cache_on_main:
-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+                self._write_swa_cache(attn, swa_metadata, kv)
         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
         main_stream.wait_stream(aux_stream)
         if write_cache_on_main and start_swa_cache_write is None:
-            self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
+            self._write_swa_cache(attn, swa_metadata, kv)
         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
             qr = (q_b_quant, q_b_scale)
         return q, qr, finish_swa_cache_write

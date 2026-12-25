@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Offline Wave S2 gate. Launch with the custom CANN vendor paths and one visible A5."""
+"""Offline Wave S2/S3 gate. Launch with the custom CANN vendor paths and one visible A5."""
 
 import argparse
 import json
@@ -16,9 +16,9 @@ import torch_npu
 import vllm_ascend.vllm_ascend_C  # noqa: F401
 from build_verify_stage2_cbd import parameter_graph_check, time_us
 
-from vllm_ascend.ops.cannbot_dsl import hc_post_norm, outputs, pack_hc_controls
+from vllm_ascend.ops.cannbot_dsl import hc_post_norm, kv_norm_rope, outputs, pack_hc_controls
 from vllm_ascend.ops.cannbot_dsl.accuracy import check, poison
-from vllm_ascend.ops.cannbot_dsl.loader import HC_OP, artifact_path, build
+from vllm_ascend.ops.cannbot_dsl.loader import HC_OP, KV_OP, artifact_path, build, lookup
 from vllm_ascend.ops.triton.quantize_mxfp4_indexer import quantize_mxfp4_indexer
 from vllm_ascend.ops.triton.spec_decode.tree import topk_lse_v2 as split
 from vllm_ascend.ops.triton.spec_decode.tree.a5_joint_topk import _private_workspace, merge_a5_tree_indexer_topk
@@ -110,21 +110,24 @@ def verify_hc(opts, fn):
             hc_eps=opts.hc_eps,
         )
 
-    def stock(args, masked):
+    def stock(args, masked, s1=None):
         x, r, pre, post, comb, mask, weight, eps = args
         if masked:
             x = x.masked_fill(mask[:, None] == 0, 0)
         updated = torch.ops._C_ascend.npu_hc_post(x[None], r[None], post[None], comb[None])[0]
         collapsed = mixes(updated, pre)[0]
+        if s1 is not None:
+            out = outputs("rmsnorm_mxquant", collapsed, H)
+            s1(collapsed, weight, eps, *out)
+            return updated, *out
         y = torch_npu.npu_rms_norm(collapsed, weight, eps)[0]
         q, scale = torch_npu.npu_dynamic_mx_quant(y, dst_type=torch.float8_e4m3fn, scale_alg=0)
         return updated, y, q, scale
 
-    def launch(args, out):
+    def launch(args, out, masked=True):
         x, r, pre, post, comb, mask, weight, eps = args
-        controls = pack_hc_controls(pre, post, mask)
-        assert controls.dtype == torch.float32 and controls.stride() == (16, 1)
-        fn(x, r, controls, comb, weight, eps, *out)
+        controls = pack_hc_controls(pre, post, mask if masked else None)
+        fn(x, r, *controls, comb, weight, eps, *out)
 
     def validate(args, out, masked, tag):
         ref = stock(args, masked)
@@ -155,7 +158,7 @@ def verify_hc(opts, fn):
             args = hc_inputs(n, 200 + n, masked, opts.eps)
             out = outputs(HC_OP, args[0], H)
             poison(out)
-            launch(args, out)
+            launch(args, out, masked)
             validate(args, out, masked, f"T={n} masked={masked}")
 
     args = hc_inputs(16, 0, False, opts.eps)
@@ -184,15 +187,22 @@ def verify_hc(opts, fn):
                 exact(bits, previous, "HC replay")
             previous = tuple(b.clone() for b in bits)
 
-    def fused(data):
+    def fused(data, masked):
         result = outputs(HC_OP, data[0], H)
-        launch(data, result)
+        launch(data, result, masked)
         # Include the mandatory Cube + Sinkhorn launch on both sides.
         mixes(result[0], data[2])
 
+    s1 = lookup("rmsnorm_mxquant", H)
+    if s1 is None:
+        raise RuntimeError("Build the S1 RMSNorm H=5120 DSO before benchmarking HC")
     for n in (16, 64):
-        data = hc_inputs(n, 5, False, opts.eps)
-        bench(f"HC boundary incl. HcPre T={n}", partial(stock, data, False), partial(fused, data), opts)
+        for masked in (False, True):
+            data = hc_inputs(n, 5, masked, opts.eps)
+            label = f"HC incl. HcPre + controls T={n} masked={masked}"
+            candidate = partial(fused, data, masked)
+            bench(label + " vs stock_full", partial(stock, data, masked), candidate, opts)
+            bench(label + " vs HC + S1 RMSNorm", partial(stock, data, masked, s1), candidate, opts)
 
 
 def build_and_check_hc(opts):
@@ -201,7 +211,7 @@ def build_and_check_hc(opts):
     mixes = SimpleNamespace(pre=pre, post=post, comb=comb)
     active = mask.bool()
     expected = outputs(HC_OP, x, H)
-    fn(x, residual, pack_hc_controls(pre, post, mask), comb, weight, eps, *expected)
+    fn(x, residual, *pack_hc_controls(pre, post, mask), comb, weight, eps, *expected)
 
     def run(parameter):
         norm = SimpleNamespace(weight=parameter, variance_epsilon=eps)
@@ -213,8 +223,90 @@ def build_and_check_hc(opts):
     )
 
 
+def kv_inputs(n, seed):
+    gen = torch.Generator().manual_seed(seed)
+    x = torch.randn(n, 512, generator=gen).bfloat16()
+    weight = torch.randn(512, generator=gen).bfloat16()
+    angle = torch.randn(n, 32, generator=gen).repeat_interleave(2, dim=-1)
+    return tuple(a.npu() for a in (x, weight, angle.cos(), angle.sin()))
+
+
+def stock_kv(inputs, eps):
+    x, weight, cos, sin = inputs
+    y = torch_npu.npu_rms_norm(x, weight, eps)[0]
+    torch.ops._C_ascend.inplace_partial_rotary_mul(
+        y[:, None, None, :],
+        cos[:, None, None, :],
+        sin[:, None, None, :],
+        rotary_mode="interleave",
+        partial_slice=[448, 512],
+    )
+    return (y,)
+
+
+def verify_kv(opts, fn):
+    for n in (16, 7, 43, 1, 32, 64):
+        args = kv_inputs(n, 100 + n)
+        out = (torch.empty_like(args[0]),)
+        poison(out)
+        fn(*args, opts.eps, *out)
+        check(KV_OP, out, stock_kv(args, opts.eps), f"T={n}")
+
+        verify_kv_replay(opts, fn, n)
+
+    for n in (16, 64):
+        args = kv_inputs(n, 5)
+        bench(
+            f"KV norm + partial RoPE T={n}",
+            partial(stock_kv, args, opts.eps),
+            lambda args=args: fn(*args, opts.eps, torch.empty_like(args[0])),
+            opts,
+        )
+
+
+def verify_kv_replay(opts, fn, n):
+    args = kv_inputs(n, 0)
+    out = (torch.empty_like(args[0]),)
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        fn(*args, opts.eps, *out)
+    for seed in (37, 83):
+        for dst, src in zip(args, kv_inputs(n, seed)):
+            dst.copy_(src)
+        expected = stock_kv(args, opts.eps)
+        previous = None
+        for replay in range(2):
+            poison(out)
+            stream.wait_stream(torch.npu.current_stream())
+            with torch.npu.stream(stream):
+                graph.replay()
+            torch.npu.current_stream().wait_stream(stream)
+            check(KV_OP, out, expected, f"graph T={n} seed={seed} replay={replay}")
+            bits = out[0].view(torch.uint8)
+            if previous is not None:
+                exact((bits,), (previous,), "KV deterministic replay")
+            previous = bits.clone()
+
+
+def build_and_check_kv(opts):
+    print(artifact_path(KV_OP, 512), flush=True)
+    build(KV_OP, 512, partial(verify_kv, opts))
+    args = kv_inputs(16, 37)
+    x, weight, cos, sin = args
+
+    def run(parameter):
+        norm = SimpleNamespace(weight=parameter, variance_epsilon=opts.eps)
+        y = kv_norm_rope(x, norm, cos[:, None, None, :], sin[:, None, None, :])
+        return None if y is None else (y,)
+
+    actual = parameter_graph_check(weight, run)
+    check(KV_OP, actual, stock_kv(args, opts.eps), "KV Parameter graph")
+
+
 def verify_topk(opts):
-    for m in (1, 8, 32, 64):
+    for m in (1, 8, 32, 33, 64, 88, 96):
         x = torch.randn((1, m, 129280), generator=torch.Generator().manual_seed(m)).bfloat16().npu()
         call = partial(split.select_candidates_topk_lse_v2, x, 8, keep_origin_chain=True)
         for tied in (None, False, True):
@@ -227,6 +319,12 @@ def verify_topk(opts):
             expected_lse = split.fast_logsumexp_triton(x)
             os.environ[TOPK] = "1"
             result = split._fused_candidates(x, 8, True)
+            if m > 32:
+                assert result is None, "large batch must stay on stock TopK"
+                exact(call(), (scores, ids, origin), f"stock fallback M={m} tied={tied}")
+                verify_replay(call, (scores, ids, origin), f"fallback graph M={m} tied={tied}")
+                print(f"PASS stock fallback M={m} tied={tied}", flush=True)
+                continue
             if result is None:
                 raise AssertionError("split kernel was bypassed")
             # torch.topk does not guarantee stable IDs for equal values. Check
@@ -244,7 +342,8 @@ def verify_topk(opts):
             if tied:
                 exact((result[1],), (indices[:8].npu().expand_as(ids),), "lower-id ties")
             print(f"PASS topk M={m} tied={tied} IDs, scores, LSE and origin", flush=True)
-        bench(f"Split-V M={m}", call, call, opts, TOPK)
+        if m <= 32:
+            bench(f"Split-V M={m}", call, call, opts, TOPK)
 
 
 def verify_private(opts):
@@ -309,10 +408,11 @@ def main():
     opts.sinkhorn = int(config.get("hc_sinkhorn_iters", 20))
     opts.hc_eps = float(config.get("hc_eps", 1e-6))
     torch.npu.set_device(0)
-    print("Wave S2", torch.npu.get_device_name(0), artifact_path(HC_OP, H), flush=True)
+    print("Wave S2.4 / S3", torch.npu.get_device_name(0), artifact_path(HC_OP, H), flush=True)
     failed = []
     for label, run in (
         ("HC", partial(build_and_check_hc, opts)),
+        ("KV norm + partial RoPE", partial(build_and_check_kv, opts)),
         ("Split-V", partial(verify_topk, opts)),
         ("private", partial(verify_private, opts)),
     ):

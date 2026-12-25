@@ -18,7 +18,9 @@ from vllm_ascend import envs
 logger = logging.getLogger(__name__)
 _ROOT = Path("/mnt/share/t00886357/dsv4.1_tree")
 HC_OP = "hc_post_collapse_rmsnorm_mxquant"
+KV_OP = "kv_norm_partial_rope"
 OPS = {
+    KV_OP: (512,),
     HC_OP: (5120,),
     "clipped_swiglu_bf16": (2304,),
     "clipped_swiglu_mxquant": (2304,),
@@ -35,7 +37,7 @@ def cache_dir():
 
 
 def _module(op):
-    return op if op in (HC_OP, "rmsnorm_mxquant") else "clipped_swiglu_mxquant"
+    return op if op in (HC_OP, KV_OP, "rmsnorm_mxquant") else "clipped_swiglu_mxquant"
 
 
 @cache
@@ -98,8 +100,8 @@ def _load(op, width, lazy, *, cached_only=False):
             import cannbot_dsl as dsl
 
             fn = dsl.load(str(path))
-        elif lazy and op != HC_OP:
-            # mHC requires the complete offline gate including custom HC operators.
+        elif lazy and op not in (HC_OP, KV_OP):
+            # HC and KV need the offline gate with the native custom operators.
             from .accuracy import check_accuracy
 
             fn = build(op, width, lambda fn: check_accuracy(fn, op, width), verify_existing=False)
@@ -133,6 +135,8 @@ def preload_all(warmup=None):
     for op, widths in OPS.items():
         if op == HC_OP:
             enabled = envs.VLLM_ASCEND_CBD_HC_POST_NORM
+        elif op == KV_OP:
+            enabled = envs.VLLM_ASCEND_CBD_KV_NORM_ROPE
         elif op == "rmsnorm_mxquant":
             enabled = envs.VLLM_ASCEND_CBD_RMSNORM_MXQUANT
         else:

@@ -71,7 +71,7 @@ def check(op, actual, expected, tag):
         raise AssertionError("output arity mismatch")
     mismatches = {}
     failed = False
-    norm = op == "rmsnorm_mxquant"
+    norm = op in ("rmsnorm_mxquant", "kv_norm_partial_rope")
     bf16_diff = None
     for got, ref in zip(actual, expected):
         if got.shape != ref.shape or got.dtype != ref.dtype:

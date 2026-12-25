@@ -24,56 +24,48 @@ def _coefficient(values, index, full):
     return reg.vdup(reg.vreduce_sum(isolated, mask=full), mask=full)
 
 
-# The offline gate compares every residual bit before publishing, including
-# on providers that only expose separate vector multiply and add operations.
-if hasattr(reg, "vmla"):
-
-    @jit
-    def _madd(acc, x, w, full):
-        return reg.vmla(acc, x, w, mask=full)
-else:
-
-    @jit
-    def _madd(acc, x, w, full):
-        return reg.vadd(acc, reg.vmul(x, w, mask=full), mask=full)
+@jit
+def _madd(acc, x, w, full):
+    return reg.vmadd(x, w, acc, mask=full)
 
 
 @jit
-def _combine(x, r0, r1, r2, r3, post, comb, j, full):
+def _combine(x, r0, r1, r2, r3, post, comb, j, base, full):
     # arch35 hc_post_bfloat16.h DoMulAndAdd uses 0,3,1,2,x in this order.
     acc = reg.vmul(r0, _coefficient(comb, j, full), mask=full)
     acc = _madd(acc, r3, _coefficient(comb, 12 + j, full), full)
     acc = _madd(acc, r1, _coefficient(comb, 4 + j, full), full)
     acc = _madd(acc, r2, _coefficient(comb, 8 + j, full), full)
-    return _madd(acc, x, _coefficient(post, 4 + j, full), full)
+    return _madd(acc, x, _coefficient(post, base + j, full), full)
 
 
 @jit
-def _post_tile(x, old, new, controls, matrix, source, block):
+def _post_row(x, old, new, pre_pair, post_pair, flags, matrix, source, base):
     with vf(mode="simd"):
         full = reg.create_mask("all", elem_bits=32)
         m16 = reg.create_mask("all", elem_bits=16)
-        mixes = reg.vload(controls, 0)
+        pre = reg.vload(pre_pair, 0)
+        post = reg.vload(post_pair, 0)
         comb = reg.vload(matrix, 0)
         # Select away stale NaNs before arithmetic on inactive MC2 rows.
-        skip = reg.veqs(_coefficient(mixes, 8, full), 0.0, mask=full)
+        skip = reg.veqs(reg.vdup(reg.vload(flags, 0), mask=full), 0.0, mask=full)
         zero = reg.vdups(0.0, dtypes.float32, mask=full)
-        for i in dsl.range(0, 8, 1):
+        for i in dsl.range(0, 80, 1):
             off = i * 64
             value = reg.vselect(zero, load32(x, off, m16), cond_mask=skip)
             r0 = load32(old, off, m16)
-            r1 = load32(old, off + 512, m16)
-            r2 = load32(old, off + 1024, m16)
-            r3 = load32(old, off + 1536, m16)
+            r1 = load32(old, off + 5120, m16)
+            r2 = load32(old, off + 10240, m16)
+            r3 = load32(old, off + 15360, m16)
             collapsed = reg.vdups(0.0, dtypes.float32, mask=full)
             for j in range(4):
-                updated = narrow(_combine(value, r0, r1, r2, r3, mixes, comb, j, full), full)
-                reg.vstore_pack(new, j * 512 + off, updated, full, pack_mode=reg.PackMode.B32_TO_B16)
+                updated = narrow(_combine(value, r0, r1, r2, r3, post, comb, j, base, full), full)
+                reg.vstore_pack(new, j * 5120 + off, updated, full, pack_mode=reg.PackMode.B32_TO_B16)
                 # hc_pre_m_split_core_premix_arch35.h uses separate Mul and Add.
                 rounded = reg.vcast(updated, dtypes.float32, mask=m16, reg_layout=reg.RegLayout.ZERO)
-                term = reg.vmul(rounded, _coefficient(mixes, j, full), mask=full)
+                term = reg.vmul(rounded, _coefficient(pre, base + j, full), mask=full)
                 collapsed = reg.vadd(collapsed, term, mask=full)
-            reg.vstore_pack(source, block * 512 + off, narrow(collapsed, full), full, pack_mode=reg.PackMode.B32_TO_B16)
+            reg.vstore_pack(source, off, narrow(collapsed, full), full, pack_mode=reg.PackMode.B32_TO_B16)
 
 
 @jit
@@ -99,7 +91,9 @@ def _normalize(source, gamma, eps, result):
 def hc_post_collapse_rmsnorm_mxquant(
     x: Tensor,
     residual: Tensor,
-    controls: Tensor,
+    pre: Tensor,
+    post: Tensor,
+    active: Tensor,
     comb: Tensor,
     weight: Tensor,
     eps: dtypes.float32,
@@ -112,29 +106,26 @@ def hc_post_collapse_rmsnorm_mxquant(
     gamma = ub(dtypes.bfloat16, 5120)
     source = ub(dtypes.bfloat16, 5120)
     result = ub(dtypes.bfloat16, 5120)
-    tile = ub(dtypes.bfloat16, 512)
-    old = ub(dtypes.bfloat16, 2048)
-    new = ub(dtypes.bfloat16, 2048)
-    # Reserve a full register for each 16-element GM copy.
-    packed = ub(dtypes.float32, 64)
+    # 120 KiB for the full BF16 rows, plus 1 KiB for controls and
+    # <13 KiB for MX scratch. Avoid ten separate residual DMA rounds.
+    row_x = ub(dtypes.bfloat16, 5120)
+    old = ub(dtypes.bfloat16, 20480)
+    new = ub(dtypes.bfloat16, 20480)
+    # Load both halves of each aligned 32-byte pair. Only select this row.
+    pre_pair = ub(dtypes.float32, 64)
+    post_pair = ub(dtypes.float32, 64)
+    flags = ub(dtypes.float32, 64)
     matrix = ub(dtypes.float32, 64)
     mem_copy(gamma, weight)
     for row in dsl.range(dsl.get_block_idx(), n, dsl.get_block_num()):
-        mem_copy(packed[0:16,].view(1, 16), tile_slice(controls, (1, 16), (row, 0)))
+        mem_copy(pre_pair[0:8,].view(1, 8), tile_slice(pre, (1, 8), (row // 2, 0)))
+        mem_copy(post_pair[0:8,].view(1, 8), tile_slice(post, (1, 8), (row // 2, 0)))
+        mem_copy(flags[0:8,].view(1, 8), tile_slice(active, (1, 8), (row, 0)))
         mem_copy(matrix[0:16,].view(1, 16), tile_slice(comb.view(n, 16), (1, 16), (row, 0)))
-        for block in dsl.range(0, 10, 1):
-            mem_copy(tile.view(1, 1, 512), tile_slice(x.view(n, 10, 512), (1, 1, 512), (row, block, 0)))
-            for j in range(4):
-                mem_copy(
-                    old[j * 512 : (j + 1) * 512,].view(1, 1, 1, 512),
-                    tile_slice(residual.view(n, 4, 10, 512), (1, 1, 1, 512), (row, j, block, 0)),
-                )
-            _post_tile(tile, old, new, packed, matrix, source, block)
-            for j in range(4):
-                mem_copy(
-                    tile_slice(updated.view(n, 4, 10, 512), (1, 1, 1, 512), (row, j, block, 0)),
-                    new[j * 512 : (j + 1) * 512,].view(1, 1, 1, 512),
-                )
+        mem_copy(row_x.view(1, 5120), tile_slice(x, (1, 5120), (row, 0)))
+        mem_copy(old.view(1, 20480), tile_slice(residual.view(n, 20480), (1, 20480), (row, 0)))
+        _post_row(row_x, old, new, pre_pair, post_pair, flags, matrix, source, (row % 2) * 4)
+        mem_copy(tile_slice(updated.view(n, 20480), (1, 20480), (row, 0)), new.view(1, 20480))
         _normalize(source, gamma, eps, result)
         mem_copy(tile_slice(y, (1, 5120), (row, 0)), result.view(1, 5120))
         quantize(result, q, scales.view(n, 160), row, 5120)
@@ -144,7 +135,9 @@ def hc_post_collapse_rmsnorm_mxquant(
 def _run(
     x: Tensor,
     residual: Tensor,
-    controls: Tensor,
+    pre: Tensor,
+    post: Tensor,
+    active: Tensor,
     comb: Tensor,
     weight: Tensor,
     eps: dtypes.float32,
@@ -153,20 +146,23 @@ def _run(
     q: Tensor,
     scales: Tensor,
 ):
-    hc_post_collapse_rmsnorm_mxquant[min(x.shape[0], 16)](
-        x, residual, controls, comb, weight, eps, updated, y, q, scales
+    hc_post_collapse_rmsnorm_mxquant[min(x.shape[0], 64)](
+        x, residual, pre, post, active, comb, weight, eps, updated, y, q, scales
     )
 
 
 def compile_op(op, width):
     tokens = dsl.Dim("tokens", min=1)
+    pair = TensorSpec((dsl.Dim("pairs", min=1), 8), dtypes.float32)
     bf = TensorSpec((tokens, width), dtypes.bfloat16)
     residual = TensorSpec((tokens, 4, width), dtypes.bfloat16)
     return dsl.compile(
         _run,
         bf,
         residual,
-        TensorSpec((tokens, 16), dtypes.float32),
+        pair,
+        pair,
+        TensorSpec((tokens, 8), dtypes.float32),
         TensorSpec((tokens, 4, 4), dtypes.float32),
         TensorSpec((width,), dtypes.bfloat16),
         dtypes.float32,
