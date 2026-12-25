@@ -58,11 +58,11 @@ _et = dict(_et_meta.get("estimated_times", {}) or {})
 _rm = dict(meta.get("runner_mapping", {}) or {})
 _part = dict(meta.get("partition", {}) or {})
 
-# Build NPU UT regex patterns from runner_mapping
-npu_ut_patterns = []
+# Compile the runner mappings for file-level checks.
+runner_patterns = []
 for pattern_str in _rm:
     with contextlib.suppress(re.error):
-        npu_ut_patterns.append(re.compile(pattern_str))
+        runner_patterns.append(re.compile(pattern_str))
 
 # Expand all E2E / NPU UT test files in the repo (file-level)
 e2e_files = {str(f) for f in Path("tests/e2e/pull_request").rglob("test_*.py")}
@@ -70,17 +70,21 @@ ut_files = {str(f) for f in Path("tests/ut").rglob("test_*.py")}
 npu_ut_files = set()
 cpu_ut_files = set()
 for p in ut_files:
-    if any(pat.search(p) for pat in npu_ut_patterns):
+    if any(pat.search(p) for pat in runner_patterns):
         npu_ut_files.add(p)
     else:
         cpu_ut_files.add(p)
 
-# Operator files share one scheduling group on a single runner, so
-# per-file time estimates are optional.
-_OPS_ET_PREFIX = "tests/e2e/pull_request/two_card/ops/"
-ops_files = {p for p in e2e_files if p.replace("\\", "/").startswith(_OPS_ET_PREFIX)}
+# Packed two-card tests share one scheduling group. Migrated operator
+# tests need estimates only once a runner mapping applies to them.
+ops_files = set()
+for p in e2e_files:
+    path = p.replace("\\", "/")
+    if path.startswith("tests/e2e/pull_request/two_card/ops/") or (
+        path.startswith("tests/e2e/pull_request/ops/") and not any(pat.search(path) for pat in runner_patterns)
+    ):
+        ops_files.add(p)
 
-# Need estimated_times: E2E + NPU UT (file-level), except the packed operator set.
 need_et_files = (e2e_files | npu_ut_files) - ops_files
 existing_et_keys = set(_et.keys())
 missing_et = sorted(need_et_files - existing_et_keys)
@@ -202,7 +206,7 @@ print("\n[2] estimated_times coverage (file-level):")
 e2e_need = e2e_files - ops_files
 print(f"    E2E: {len([p for p in e2e_need if p in existing_et_keys])}/{len(e2e_need)} covered")
 print(f"    NPU UT: {len([p for p in npu_ut_files if p in existing_et_keys])}/{len(npu_ut_files)} covered")
-print(f"    Operator tests (one runner): {len(ops_files)} exempt from the estimate requirement")
+print(f"    Operator tests (packed or unrouted): {len(ops_files)} exempt from the estimate requirement")
 print(f"    CPU UT (should be 0): {len(cpu_ut_leaked)} leaked")
 if missing_et:
     for p in missing_et:
