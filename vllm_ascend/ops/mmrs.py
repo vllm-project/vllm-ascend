@@ -221,18 +221,18 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         self, x: torch.Tensor, *, token_indices: torch.Tensor | slice | None = None
     ) -> bool:
         """Check whether the selected PCP rows can use the fused projection."""
-        if self._pcp_group is None or x.device.type != "npu" or torch.is_grad_enabled():
+        if not self.enabled or x.device.type != "npu" or torch.is_grad_enabled():
             return False
         weight = getattr(self.layer, "weight", None)
-        if weight is None or weight.device != x.device:
+        if getattr(weight, "device", None) != x.device:
             return False
         metadata = self._get_attention_metadata()
-        if metadata is None or getattr(metadata, "num_spec_decodes", 0) != 0:
+        if getattr(metadata, "num_spec_decodes", 0) != 0:
             return False
         batch = getattr(getattr(metadata, "pcp_context", None), "global_batch", None)
         if batch is not None and (batch.is_dummy or not batch.is_prefilling_np.all()):
             return False
-        if not self._can_fuse(x, metadata=metadata) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
+        if not self._can_fuse_with_metadata(x, metadata) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
             return False
         if isinstance(token_indices, torch.Tensor):
             if token_indices.ndim != 1 or token_indices.dtype not in (torch.int32, torch.int64):
@@ -250,11 +250,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         metadata = get_forward_context().attn_metadata
         return metadata.get(self.attention_layer_name) if isinstance(metadata, dict) else metadata
 
-    def _can_fuse(self, x: torch.Tensor, *, metadata=None) -> bool:
-        if self._static_reason is not None:
-            return False
-        if metadata is None:
-            metadata = self._get_attention_metadata()
+    def _can_fuse(self, x: torch.Tensor) -> bool:
+        return self.enabled and self._can_fuse_with_metadata(x, self._get_attention_metadata())
+
+    def _can_fuse_with_metadata(self, x: torch.Tensor, metadata) -> bool:
         # Missing metadata includes dummy/profile runs. Decode and mixed
         # batches stay on the existing path, including FULL_DECODE_ONLY capture.
         if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
