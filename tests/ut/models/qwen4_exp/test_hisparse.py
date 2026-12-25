@@ -17,50 +17,112 @@ from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    ("num_reqs", "num_actual_tokens", "is_prefilling"),
     [
-        {},
-        {"max_query_len": 2},
-        {"num_actual_tokens": 4},
-        {"is_prefilling": torch.tensor([True, False, False])},
-        {"is_prefilling": None},
-        {"is_prefilling": torch.empty(3, dtype=torch.bool, device="meta")},
-        {"query_start_loc": torch.arange(4)},
+        (1, 1, None),
+        (32, 32, torch.zeros(32, dtype=torch.bool)),
+        (33, 33, torch.zeros(33, dtype=torch.bool)),
+        (64, 128, torch.zeros(64, dtype=torch.bool)),
+        (128, 128, torch.zeros(128, dtype=torch.bool)),
+        (1024, 1024, torch.zeros(1024, dtype=torch.bool)),
+        (3, 9, torch.ones(3, dtype=torch.bool)),
+        (5, 8, torch.tensor([True, False, True, False, True])),
     ],
 )
-def test_triton_indexer_metadata_only_used_for_scoped_uniform_decode(monkeypatch, overrides):
+def test_triton_indexer_metadata_used_for_all_npu_requests(monkeypatch, num_reqs, num_actual_tokens, is_prefilling):
     common = SimpleNamespace(
-        num_reqs=3,
-        num_actual_tokens=3,
+        num_reqs=num_reqs,
+        num_actual_tokens=num_actual_tokens,
         max_query_len=1,
         query_start_loc=SimpleNamespace(device=SimpleNamespace(type="npu")),
-        query_start_loc_cpu=torch.arange(4),
-        is_prefilling=torch.zeros(3, dtype=torch.bool),
+        query_start_loc_cpu=torch.arange(num_reqs + 1),
+        is_prefilling=is_prefilling,
+    )
+    monkeypatch.setattr(qsa, "HAS_TRITON", True)
+    triton_mock = Mock(return_value=("triton",))
+    torch_mock = Mock(side_effect=AssertionError("torch fallback must not be used for NPU metadata"))
+    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata_triton", triton_mock)
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", torch_mock)
+
+    assert qsa.qsa_indexer.build_qsa_metadata(common, "buffer", storage_block_size=128) == ("triton",)
+    triton_mock.assert_called_once_with(common, "buffer", storage_block_size=128)
+    torch_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"num_reqs": 0, "num_actual_tokens": 0, "query_start_loc_cpu": torch.tensor([0])},
+        {"num_actual_tokens": 0},
+        {"query_start_loc": SimpleNamespace(device=SimpleNamespace(type="cpu"))},
+    ],
+)
+def test_torch_indexer_metadata_only_for_empty_or_cpu(monkeypatch, overrides):
+    common = SimpleNamespace(
+        num_reqs=33,
+        num_actual_tokens=33,
+        max_query_len=1,
+        query_start_loc=SimpleNamespace(device=SimpleNamespace(type="npu")),
+        query_start_loc_cpu=torch.arange(34),
+        is_prefilling=torch.zeros(33, dtype=torch.bool),
     )
     vars(common).update(overrides)
-    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata_triton", lambda batch: (torch.arange(batch.num_reqs),))
-    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", lambda _: None)
-    with qsa.qsa_metadata_build_scope(full_graph=True, use_triton_indexer=True):
-        if overrides:
-            assert qsa.qsa_indexer.build_qsa_metadata(common) is None
-            return
-        assert qsa.qsa_indexer.build_qsa_metadata(common_attn_metadata=common)[0].tolist() == [0, 1, 2]
-        # A padded MTP request has four device rows but no live CPU boundary.
-        common.num_reqs, common.max_query_len, common.num_actual_tokens = 2, 4, 8
-        common.query_start_loc_cpu = torch.tensor([0, 4])
-        common.is_prefilling = torch.zeros(2, dtype=torch.bool)
-        buffers = (
-            torch.tensor([0] * 4 + [1] * 4),
-            torch.tensor([4, 5, 6, 7, -4, -3, -2, -1]),
-            torch.tensor([1, 1, 1, 2, 0, 0, 0, 0]),
-            torch.tensor([-1, -1, -1, 9, -1, -1, -1, -1]),
-        )
-        monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata_triton", lambda _: tuple(t.clone() for t in buffers))
-        req_ids, positions, visible, slots = qsa.qsa_indexer.build_qsa_metadata(common)
-        assert req_ids.tolist() == [0] * 8
-        assert positions.tolist() == [4, 5, 6, 7, -1, -1, -1, -1]
-        assert torch.equal(visible, buffers[2]) and torch.equal(slots, buffers[3])
-    assert qsa.qsa_indexer.build_qsa_metadata(common) is None
+    monkeypatch.setattr(qsa, "HAS_TRITON", True)
+    triton_mock = Mock(side_effect=AssertionError("triton must not be used for empty or CPU metadata"))
+    torch_mock = Mock(return_value="torch")
+    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata_triton", triton_mock)
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", torch_mock)
+
+    assert qsa.qsa_indexer.build_qsa_metadata(common) == "torch"
+    triton_mock.assert_not_called()
+    torch_mock.assert_called_once_with(common)
+
+
+def test_torch_indexer_metadata_when_triton_unavailable(monkeypatch):
+    common = SimpleNamespace(
+        num_reqs=64,
+        num_actual_tokens=64,
+        query_start_loc=SimpleNamespace(device=SimpleNamespace(type="npu")),
+        query_start_loc_cpu=torch.arange(65),
+    )
+    monkeypatch.setattr(qsa, "HAS_TRITON", False)
+    triton_mock = Mock(side_effect=AssertionError("triton must not be used when unavailable"))
+    torch_mock = Mock(return_value="torch")
+    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata_triton", triton_mock)
+    monkeypatch.setattr(qsa.qsa_indexer, "_build_qsa_metadata_torch", torch_mock)
+
+    assert qsa.qsa_indexer.build_qsa_metadata(common) == "torch"
+    triton_mock.assert_not_called()
+    torch_mock.assert_called_once_with(common)
+
+
+def test_triton_indexer_metadata_pads_mtp_dummy_requests(monkeypatch):
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=8,
+        max_query_len=4,
+        query_start_loc=SimpleNamespace(device=SimpleNamespace(type="npu")),
+        query_start_loc_cpu=torch.tensor([0, 4]),
+        is_prefilling=torch.zeros(2, dtype=torch.bool),
+    )
+    buffers = (
+        torch.tensor([0] * 4 + [1] * 4),
+        torch.tensor([4, 5, 6, 7, -4, -3, -2, -1]),
+        torch.tensor([1, 1, 1, 2, 0, 0, 0, 0]),
+        torch.tensor([-1, -1, -1, 9, -1, -1, -1, -1]),
+    )
+    monkeypatch.setattr(qsa, "HAS_TRITON", True)
+    monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata_triton", lambda _: tuple(t.clone() for t in buffers))
+    monkeypatch.setattr(
+        qsa.qsa_indexer,
+        "_build_qsa_metadata_torch",
+        Mock(side_effect=AssertionError("torch fallback must not be used for NPU metadata")),
+    )
+
+    req_ids, positions, visible, slots = qsa.qsa_indexer.build_qsa_metadata(common)
+    assert req_ids.tolist() == [0] * 8
+    assert positions.tolist() == [4, 5, 6, 7, -1, -1, -1, -1]
+    assert torch.equal(visible, buffers[2]) and torch.equal(slots, buffers[3])
 
 
 @pytest.mark.parametrize(

@@ -43,6 +43,7 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -1434,7 +1435,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
         return result
 
 
-_qsa_metadata_options = ContextVar("qsa_metadata_options", default=(False, False))
+_qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
 
 
 def _qsa_cp_layout(
@@ -1451,13 +1452,13 @@ def _qsa_cp_layout(
 
 
 @contextmanager
-def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = False) -> Iterator[None]:
-    """Expose the Qwen model state's replay mode and Indexer builder choice."""
-    token = _qsa_metadata_options.set((full_graph, use_triton_indexer))
+def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
+    """Expose the Qwen model state's replay mode during the parent metadata build."""
+    token = _qsa_full_graph_replay.set(full_graph)
     try:
         yield
     finally:
-        _qsa_metadata_options.reset(token)
+        _qsa_full_graph_replay.reset(token)
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -1650,7 +1651,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
         for_capture: bool = False,
         is_runtime_idle_dp: bool = False,
     ):
-        full_graph_mode, _ = _qsa_metadata_options.get()
+        full_graph_mode = _qsa_full_graph_replay.get()
         use_dcp, pcp_context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             common_attn_metadata = common_attn_metadata.replace(num_actual_tokens=common_attn_metadata.graph_pad_size)
@@ -1921,21 +1922,30 @@ QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # t
 
 
 # The upstream builder resolves the metadata function from its module globals.
-# Scope the Triton path to the active model's attention preparation.
 def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *buffers, **kwargs):
+    """Build QSA indexer metadata on NPU with the upstream arbitrary-request Triton kernel."""
     common = common_attn_metadata
-    _, use_triton_indexer = _qsa_metadata_options.get()
     if (
-        use_triton_indexer
-        and 0 < common.num_actual_tokens == common.num_reqs * common.max_query_len
+        HAS_TRITON
+        and common.num_reqs > 0
+        and common.num_actual_tokens > 0
         and common.query_start_loc.device.type == "npu"
-        and common.is_prefilling is not None
-        # Only branch on host flags, including one-token prefills.
-        and common.is_prefilling.device.type == "cpu"
-        and not common.is_prefilling.any()
     ):
-        # Core disables CUDA PDL on Ascend. One launch fills positions, slots
-        # and compression work for this indexer cache group.
+        query_start_loc = getattr(common, "query_start_loc", None)
+        seq_lens = getattr(common, "seq_lens", None)
+        # Ascend Triton's gather rejects int64, and the kernel reads these
+        # vectors contiguously. Real common metadata is already int32/contiguous;
+        # normalize other index layouts before the Triton launch.
+        if (
+            getattr(query_start_loc, "dtype", torch.int32) != torch.int32
+            or getattr(seq_lens, "dtype", torch.int32) != torch.int32
+            or not getattr(query_start_loc, "is_contiguous", lambda: True)()
+            or not getattr(seq_lens, "is_contiguous", lambda: True)()
+        ):
+            common = common.replace(
+                query_start_loc=query_start_loc.to(torch.int32).contiguous(),
+                seq_lens=seq_lens.to(torch.int32).contiguous(),
+            )
         metadata = qsa_indexer.build_qsa_metadata_triton(common, *buffers, **kwargs)
         # FIA appends device boundaries for dummy requests. Match Core's Torch
         # padding even when an MTP dummy spans several query positions.
