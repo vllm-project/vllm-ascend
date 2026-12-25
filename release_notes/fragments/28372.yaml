@@ -2,9 +2,8 @@ pr: 28372
 entries:
   - category: feature
     text: >-
-      Added an experimental example for serving Inferact/GLM-5.4-MXFP4-FP8
-      on eight Ascend 950DT NPUs. Install the plugin from
-      `examples/quantization/glm54_mxfp4` and pass `--load-format glm54_mxfp4`
-      to use the original mixed-precision checkpoint.
+      vLLM Ascend now detects the mixed MXFP4 and FP8 weights in
+      Inferact/GLM-5.4-MXFP4-FP8 on Ascend 950DT. Serve the original
+      checkpoint with `--quantization` and `--load-format` left unset.
     model: GLM-5.4
     hardware: [A5]

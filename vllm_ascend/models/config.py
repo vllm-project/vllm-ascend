@@ -10,6 +10,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import is_pooled_pcp_pro
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.mistral5 import NANO_ARCHITECTURES
+from vllm_ascend.quantization.glm_mxfp4 import GLM_MXFP4
 from vllm_ascend.utils import dsv4_skips_indexer_topk, get_dsv4_compress_ratio
 
 if TYPE_CHECKING:
@@ -310,3 +311,15 @@ def validate_model_constraints(vllm_config: VllmConfig, ascend_config: AscendCon
 def apply_model_overrides(vllm_config: VllmConfig) -> None:
     """Setup hook: apply model-specific config overrides after validation."""
     _configure_minimax_m3_a5_mixed_kv_cache(vllm_config)
+    _configure_glm_mxfp4_loader(vllm_config)
+
+
+def _configure_glm_mxfp4_loader(vllm_config: VllmConfig) -> None:
+    """Pair the detected GLM quantization scheme with its weight conversion."""
+    if getattr(vllm_config.model_config, "quantization", None) != GLM_MXFP4:
+        return
+    load = vllm_config.load_config
+    if load.load_format in ("auto", "hf", "safetensors"):
+        load.load_format = GLM_MXFP4
+    elif load.load_format not in ("dummy", GLM_MXFP4):
+        raise ValueError(f"GLM Loop MXFP4 requires safetensors, got load_format={load.load_format!r}")

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from safetensors import safe_open
 
-from .format import GROUP_SIZE, PROJECTIONS, modelslim_description
+from vllm_ascend.quantization.glm_mxfp4 import GROUP_SIZE, PROJECTIONS, modelslim_description
 
 
 def check(root: Path, metadata_only: bool):

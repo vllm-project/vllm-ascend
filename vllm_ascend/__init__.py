@@ -95,6 +95,7 @@ def register_model_loader():
     _ensure_global_patch()
 
     from .model_loader.bigtensorloader import register_bigtensor_loader
+    from .model_loader.glm_mxfp4 import GlmMXFP4Loader  # noqa: F401
     from .model_loader.netloader import register_netloader
     from .model_loader.rfork import register_rforkloader
 
