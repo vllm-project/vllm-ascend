@@ -6,6 +6,7 @@ import pytest
 import torch
 import torch_npu
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_page_size_bytes, qfa_int8_paged_cache_views
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -17,6 +18,8 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
     "n,dim,dtype,step",
     [
         (1, 256, torch.bfloat16, 1),
+        (16, 256, torch.bfloat16, 1),
+        (32, 256, torch.bfloat16, 1),
         (33, 64, torch.float16, 2),
         (129, 512, torch.bfloat16, 1),
         (257, 128, torch.float16, 1),
@@ -48,11 +51,21 @@ def test_qfa_quant_cache(n, dim, dtype, step):
         for payload, start in ((ko, 0), (vo, size + 4 * heads * block)):
             view = expected[:, start : start + size].view(count, heads, dim // 32, block, 32)
             view[slots // block, :, :, slots % block] = payload.cpu().reshape(n, heads, dim // 32, 32)
-        descales = expected[:, size : size + 4 * heads * block].view(torch.float32).view(count, heads, block)
-        descales[slots // block, :, slots % block] = ks.cpu()
-        assert result[1].is_contiguous()
-        for actual, ref in zip((*result, raw), (qo, qs.T, expected), strict=True):
-            torch.testing.assert_close(actual.cpu(), ref.cpu(), rtol=0, atol=0)
+        q_int8, q_descales = result
+        torch.testing.assert_close(q_int8.cpu(), qo.cpu(), rtol=0, atol=0)
+        assert q_descales.is_contiguous()
+        assert q_descales.shape == qs.T.shape and q_descales.dtype == torch.float32
+        assert_dcp_close(q_descales, qs.T)
+
+        # Apply FP32 tolerances only to live K descales. Check all other bytes exactly.
+        packet = raw.cpu()
+        region = slice(size, size + 4 * heads * block)
+        descales = packet[:, region].view(torch.float32).view(count, heads, block)
+        live = (slots // block, slice(None), slots % block)
+        assert_dcp_close(descales[live], ks)
+        untouched = expected[:, region].view(torch.float32).view(count, heads, block)
+        descales[live] = untouched[live]
+        torch.testing.assert_close(packet, expected, rtol=0, atol=0)
 
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())

@@ -15,16 +15,25 @@ One launch distributes two kinds of work across the available vector cores.
 Each task processes one head. The wrapper estimates row storage from the
 padded head width, input element size, FP32 intermediates and output casts.
 It rounds the number of rows that fit the cached UB capacity down to a power
-of two. KV tiles share the budget between K and V and fit within a page.
-For example, a 192 KiB UB, 128 slots per page and BF16 inputs yield 64 Q
-and 32 KV rows at D=128, or 32 Q and 16 KV rows at D=256.
+of two. This gives the Q tile limit. K and V share the same UB budget,
+so their tile limit is half the Q limit, capped by the page size and token
+count and rounded down to a power of two.
+
+Both loops share the grid. Estimate the payload rows per vector core as
+`ceil(T * (H + 2 * K) / cores)`, counting Q once and K and V separately.
+Up to two rows per core, use single-slot KV tasks. Otherwise round the
+estimate up to a power of two to amortize tile setup, then apply the KV
+limit. For 48 vector cores, 192 KiB UB, 128 slots per page and BF16
+inputs with H=8, K=1 and D=256, batches of 8, 16, 32 and 64 tokens
+use 1, 4, 8 and 16 KV rows per task, respectively.
 
 After quantization, the kernel checks
 whether all slots form a consecutive run within one valid page. In that
 case it packs K and V into PA_NZ on chip and writes a run per fragment,
 plus the K descales. Otherwise it checks and writes individual slots.
 A partial tile masks its reads and uses an invalid page for padding.
-Short inputs, strided channels and padded widths use single-slot KV tasks and smaller Q tiles.
+Strided channels and padded widths always use single-slot KV tasks.
+Single-slot tasks halve the Q tile height, with a minimum of one row.
 
 For T tokens and tile heights Rq and Rkv, launch at most
 `ceil(T / Rq) * H + ceil(T / Rkv) * K` programs, capped at the device's
@@ -57,8 +66,10 @@ by 32. The kernel uses the actual input strides, including split QKV views.
 Live slots must be unique. Out-of-range destinations skip the KV writes.
 The caller maps negative padding slots to reserved slot zero. Empty steps
 launch no kernel. Warm up the input dtypes, head geometry, strides and packet
-layout before graph capture. Token count, task counts and number of pages are
-runtime values. A2 retains split preparation. KV-sharing consumers skip writes.
+layout before graph capture. Token count, task counts and page count are
+runtime values. Different token counts can still select different compile-time
+tile heights or full/tail variants. Warm up each required variant.
+A2 retains split preparation. KV-sharing consumers skip writes.
 
 ## Origin and Differences
 
@@ -73,13 +84,16 @@ A successful producer call notifies the transfer layer exactly once.
 Run on one A3 device with the repository's vLLM dependencies installed.
 
 ```bash
-python -m pytest -q tests/e2e/pull_request/one_card/test_qfa_quant_cache.py
+python -m pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qfa_quant_cache.py
 python -m pytest -q tests/ut/attention/test_qfa_impl_guards.py
 ```
 
-The device test compares both outputs and every packet byte with native
-quantization and CPU indexing. Replay changes the data and slots and checks
-that invalid destinations leave the packet untouched.
+The device test uses native quantization and CPU indexing as the reference.
+For Q and live K descales separately, at least 99% of FP32 values must satisfy
+`rtol=2^-10` and `atol=2^-16` combined, with maximum absolute error at most
+0.01. INT8 payloads, untouched slots and padding must match byte for byte.
+Replay changes the data and slots and checks that invalid destinations leave
+the packet untouched.
 
 ## Example
 

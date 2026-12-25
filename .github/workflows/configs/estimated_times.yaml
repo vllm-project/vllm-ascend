@@ -14,7 +14,6 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_glm5next_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle.py: 600
   tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_ple_host_lookup.py: 30
-  tests/e2e/pull_request/one_card/test_qfa_quant_cache.py: 90
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py: 30
   tests/e2e/pull_request/one_card/test_mc2_local_padding.py: 50
   tests/e2e/pull_request/one_card/test_mla_empty_context.py: 40

@@ -254,16 +254,23 @@ def _qfa_quant_cache_kernel(
         _quantize_q_tile(query_io, q_token, q_head, tokens, Q_HEADS, DIM, ROWS, WIDTH, FULL)
 
 
-def _tile_rows(width: int, input_bytes: int, block: int) -> tuple[int, int]:
-    """Estimate UB use per row and round down to power-of-two Triton tiles."""
+def _tile_rows(
+    width: int, input_bytes: int, block: int, tokens: int, heads: int, kv_heads: int, cores: int
+) -> tuple[int, int]:
+    """Balance the combined Q/K/V workload subject to UB and page limits."""
     # Budget FP32 conversion, abs, scaling and rounding, plus FP16 and INT8 casts.
     bytes_per_element = input_bytes + 4 * torch.float32.itemsize + torch.float16.itemsize + torch.int8.itemsize
     row_bytes = width * bytes_per_element + 2 * torch.float32.itemsize  # peak and gain
     capacity = max(1, get_ub_size_bytes() // row_bytes)
     rows = 1 << (capacity.bit_length() - 1)
-    # A KV task holds both payloads. A dense run cannot span two pages.
-    kv_capacity = max(1, min(rows // 2, block))
-    return rows, 1 << (kv_capacity.bit_length() - 1)
+    # Both loops share the grid. Counting only KV would over-split small GQA batches.
+    # A single slot already processes two rows (K and V) without tile/scatter overhead.
+    per_core = triton.cdiv(tokens * (heads + 2 * kv_heads), cores)
+    if per_core <= 2:
+        return rows, 1
+    # Round the work target up to amortize scatter setup, but never round UB or page limits up.
+    kv_capacity = max(1, min(rows // 2, block, tokens))
+    return rows, min(triton.next_power_of_2(per_core), 1 << (kv_capacity.bit_length() - 1))
 
 
 def qfa_quant_cache(q, k, v, v_scale, pages, offsets, kc, kd, vc):
@@ -284,14 +291,15 @@ def qfa_quant_cache(q, k, v, v_scale, pages, offsets, kc, kd, vc):
     if not tokens:
         return qo, qs
     width = triton.next_power_of_2(dim)
-    rows, kv_rows = _tile_rows(width, q.element_size(), block)
-    if width != dim or tokens < rows or q.stride(2) != 1 or k.stride(2) != 1 or v.stride(2) != 1:
+    cores = get_vectorcore_num()
+    rows, kv_rows = _tile_rows(width, q.element_size(), block, tokens, heads, kv_heads, cores)
+    if width != dim or q.stride(2) != 1 or k.stride(2) != 1 or v.stride(2) != 1:
         kv_rows = 1
     if kv_rows == 1:
         rows = max(1, rows // 2)
     nq = triton.cdiv(tokens, rows) * heads
     nk = triton.cdiv(tokens, kv_rows) * kv_heads
-    grid = (min(get_vectorcore_num(), nq + nk),)
+    grid = (min(cores, nq + nk),)
     _qfa_quant_cache_kernel[grid](
         q,
         k,
