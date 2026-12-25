@@ -209,45 +209,23 @@ class ResolvePlan:
 
     def __init__(self, requests: int, capacity: int, device: torch.device):
         self.cached_tokens = torch.full((requests, capacity), -1, dtype=torch.int32, device=device)
-        self._shared_box: list = [self.cached_tokens, False]
         self.vector_cores = int(torch.npu.get_device_properties(device).vector_core_num)
         self.peer_summaries = _get_shared_exchange(device, requests, self.vector_cores)
         self.resolve_op = getattr(torch.ops._C_ascend, "hisparse_resolve_plan", None)
 
-    def _ensure_shared_box(self) -> list:
-        box = self.__dict__.get("_shared_box")
-        if box is None:
-            box = [self.cached_tokens, True]
-            self._shared_box = box
-        return box
-
-    @property
-    def has_fused_state(self) -> bool:
-        return bool(self._ensure_shared_box()[1])
-
-    @has_fused_state.setter
-    def has_fused_state(self, value: bool) -> None:
-        self._ensure_shared_box()[1] = bool(value)
-
     def bind_shared_dgi(self, dgi: torch.Tensor) -> torch.Tensor:
         """Share `cached_tokens` across index groups that alias one `device_global_indices` table."""
-        own_box = self._ensure_shared_box()
-        box = getattr(dgi, "_ascend_resolve_plan_box", None)
+        shared = getattr(dgi, "_ascend_resolve_plan_cached_tokens", None)
         if (
-            isinstance(box, list)
-            and len(box) == 2
-            and isinstance(box[0], torch.Tensor)
-            and box[0].device == dgi.device
-            and box[0].shape == dgi.shape
+            isinstance(shared, torch.Tensor)
+            and shared.device == dgi.device
+            and shared.shape == dgi.shape
+            and shared.dtype == torch.int32
         ):
-            if box is not own_box:
-                box[1] = bool(box[1] or own_box[1])
-                self._shared_box = box
-                self.cached_tokens = box[0]
+            self.cached_tokens = shared
         else:
-            own_box[0] = self.cached_tokens
             with contextlib.suppress(AttributeError):
-                dgi._ascend_resolve_plan_box = own_box
+                dgi._ascend_resolve_plan_cached_tokens = self.cached_tokens
         return self.cached_tokens
 
     def cores_per_request(self, requests: int) -> int:
@@ -404,7 +382,6 @@ class ResolvePlan:
             args["max_union_rows"],
             args["resident_null_block"],
         )
-        self.has_fused_state = True
         return True
 
     def sync_after_fallback(self, args) -> None:
@@ -418,8 +395,6 @@ class ResolvePlan:
             cached = self.bind_shared_dgi(dgi)
         else:
             cached = self.cached_tokens
-        if not self.has_fused_state:
-            return
         states = args.get("request_state_indices")
         source = args.get("source_block_table")
         if (

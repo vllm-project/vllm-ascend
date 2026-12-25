@@ -2,6 +2,9 @@
 #pragma once
 
 #include <ATen/ATen.h>
+#include <acl/acl_base_rt.h>
+#include <tiling/platform/platform_ascendc.h>
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 
@@ -68,6 +71,7 @@ inline void resolve_plan(const at::Tensor& logical, const at::Tensor& starts, co
                 "Expected an attention view and one packed C8 refill plan per query with signed Host indices");
   }
   check(lru, at::kShort);
+  TORCH_CHECK(requests > 0 && requests <= INT32_MAX, "HiSparse resolve plan requires a positive int32 request count");
   TORCH_CHECK(team_size == 2 || team_size == 4, "HiSparse resolve plan requires team_size 2 or 4");
   TORCH_CHECK(tags.dim() == 2 && tags.sizes() == shadow.sizes() && tags.sizes() == lru.sizes() &&
                   tags.size(1) >= 4096 && tags.size(1) <= 16384 && tags.size(1) % 2048 == 0,
@@ -75,8 +79,13 @@ inline void resolve_plan(const at::Tensor& logical, const at::Tensor& starts, co
   TORCH_CHECK(max_union_rows >= logical.size(1) && max_union_rows <= tags.size(1),
               "HiSparse resolve plan requires TopK <= max_union_rows <= Hot capacity");
   constexpr int64_t kMaxFallbackTokensPerBlock = 32768;
+  auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance(aclrtGetSocName());
+  TORCH_CHECK(platform != nullptr, "HiSparse resolve plan failed to query the target platform");
+  const int64_t cores = static_cast<int64_t>(platform->GetCoreNumAiv());
+  TORCH_CHECK(cores >= team_size, "HiSparse resolve plan requires at least team_size AIV cores");
+  const int64_t blocks = std::min<int64_t>(requests, cores / team_size) * team_size;
   const int64_t min_exchange =
-      requests * team_size * (16 + 2 * (tags.size(1) / 32)) + team_size * kMaxFallbackTokensPerBlock;
+      requests * team_size * (16 + 2 * (tags.size(1) / 32)) + blocks * kMaxFallbackTokensPerBlock;
   TORCH_CHECK(exchange.dim() == 1 && exchange.numel() >= min_exchange,
               "Expected a contiguous int32 exchange buffer for participating AIVs and fallback tokens");
   // SFA's HMA stride includes padding between pages of the same layer.

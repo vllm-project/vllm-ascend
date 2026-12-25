@@ -119,7 +119,6 @@ def test_sync_after_fallback_reconstructs_cached_tokens_and_duplicate_pages():
     planner = object.__new__(ResolvePlan)
     planner.resolve_op = None
     planner.cached_tokens = torch.full((4, 16), -1, dtype=torch.int32)
-    planner.has_fused_state = False
     planner.cached_tokens[0, 0] = 999
     planner.cached_tokens[0, 1] = 133  # Logical page 1 * 128 + 5 -> physical block 7, offset 5 (tag 901).
     planner.cached_tokens[2, 3] = 777
@@ -148,11 +147,7 @@ def test_sync_after_fallback_reconstructs_cached_tokens_and_duplicate_pages():
         "source_block_table": source,
         "source_block_size": 128,
     }
-    # Before any fused Decode step runs (`has_fused_state=False`), fallback sync is a zero-cost no-op.
-    planner.sync_after_fallback(sync_args)
-    assert int(planner.cached_tokens[0, 0]) == 999
-
-    planner.has_fused_state = True
+    # The first fallback must seed `cached_tokens` immediately before the first fused Decode step runs.
     planner.sync_after_fallback(sync_args)
     assert int(planner.cached_tokens[0, 0]) == 273
     assert int(planner.cached_tokens[0, 1]) == 133
@@ -167,16 +162,12 @@ def test_bind_shared_dgi_shares_cached_tokens_across_kv_sharing_groups():
     dgi = torch.full((4, 4096), -1, dtype=torch.int32)
     owner = object.__new__(ResolvePlan)
     owner.cached_tokens = torch.full((4, 4096), -1, dtype=torch.int32)
-    owner.has_fused_state = False
 
     sharer = object.__new__(ResolvePlan)
     sharer.cached_tokens = torch.full((4, 4096), -1, dtype=torch.int32)
-    sharer.has_fused_state = False
 
     owner.bind_shared_dgi(dgi)
     sharer.bind_shared_dgi(dgi)
     assert sharer.cached_tokens.data_ptr() == owner.cached_tokens.data_ptr()
-    owner.has_fused_state = True
     owner.cached_tokens[0, 10] = 42
-    assert sharer.has_fused_state is True
     assert int(sharer.cached_tokens[0, 10]) == 42

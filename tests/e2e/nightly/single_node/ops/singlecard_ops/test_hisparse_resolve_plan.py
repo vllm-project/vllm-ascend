@@ -385,7 +385,7 @@ def test_resolve_plan_fallback_to_pure_decode_and_kv_sharing(hot_cap):
         qsl = torch.tensor([0, 1], dtype=torch.int32, device=device)
         ops_owner.plan_inputs = (qsl, None, None)
         ops_sharer.plan_inputs = (qsl, None, None)
-        # Step 1: Owner loads via HisparseResolvePlan (`has_fused_state` becomes True).
+        # Step 1: Owner loads via HisparseResolvePlan.
         ops_owner.hisparse_resolve_residency(
             host_cache,
             hot_cache,
@@ -517,13 +517,159 @@ def test_resolve_plan_fallback_to_pure_decode_and_kv_sharing(hot_cap):
 
 
 @_a5_only
+def test_resolve_plan_cold_fallback_seeds_first_fused_decode():
+    """Cold-start fallback before any fused Decode must seed `cached_tokens`, and adapter checks exact exchange."""
+    device = torch.device("npu")
+    hot_cap, source_cols = 4096, 64
+    host_cache = allocate_mapped_host(((source_cols + 4) * _BLOCK, C8_ROW_BYTES), torch.uint8)
+    hot_cache = torch.zeros((hot_cap // _BLOCK + 4, _BLOCK, C8_ROW_BYTES), dtype=torch.uint8, device=device)
+    ws = ResolverWorkspace(4, hot_cap, hot_cap, device, max_topk=_TOPK, overlap=True, resolve_plan_requests=4)
+    ops = HiSparseNPUOps(
+        host_cache._hisparse_registration,
+        ws,
+        attention_capacity=hot_cache.size(0) * _BLOCK,
+        attention_block_stride=_BLOCK,
+    )
+    assert ws.resolve_plan is not None
+    orig_op = ws.resolve_plan.resolve_op
+    plan_calls = 0
+
+    def _counting_resolve_op(*call_args):
+        nonlocal plan_calls
+        plan_calls += 1
+        return orig_op(*call_args)
+
+    ws.resolve_plan.resolve_op = _counting_resolve_op
+
+    tokens = [128 + i * 2 for i in range(_TOPK)]
+    logical_clean = torch.tensor([tokens], dtype=torch.int32, device=device)
+    logical_two_seg = _encode_two_segment_row(tokens[1::2], tokens[0::2]).unsqueeze(0).to(device)
+    hot_table = torch.arange(1, hot_cap // _BLOCK + 1, dtype=torch.int32, device=device).unsqueeze(0).repeat(4, 1)
+    dgi = torch.full((4, hot_cap), -1, dtype=torch.int32, device=device)
+    lru = torch.arange(hot_cap, dtype=torch.int32, device=device).to(torch.int16).unsqueeze(0).repeat(4, 1)
+    states = torch.tensor([0, -1, -1, -1], dtype=torch.int32, device=device)
+    req_ids = torch.zeros(1, dtype=torch.int32, device=device)
+    source = torch.arange(1, source_cols + 1, dtype=torch.int32, device=device).unsqueeze(0).repeat(4, 1)
+    resident = torch.zeros((4, source_cols), dtype=torch.int32, device=device)
+    valid_rows = torch.tensor([1], dtype=torch.int32, device=device)
+    hot_indices = torch.full((1, _TOPK), -1, dtype=torch.int32, device=device)
+    attn_indices = torch.full((1, _TOPK), -1, dtype=torch.int32, device=device)
+    plan = torch.full((1, _TOPK + HOST_PLAN_BITMAP_WORDS), -1, dtype=torch.int32, device=device)
+    stats = torch.zeros(2, dtype=torch.int64, device=device)
+    valid_counts_buf = torch.zeros(1, dtype=torch.int32, device=device)
+
+    try:
+        # Step 0 (Cold Start): Fallback runs FIRST before HisparseResolvePlan has ever executed.
+        ops.plan_inputs = None
+        ops.hisparse_resolve_residency(
+            host_cache,
+            hot_cache,
+            hot_table,
+            logical_clean,
+            hot_indices,
+            dgi,
+            lru,
+            states,
+            hot_cap,
+            hot_cap,
+            stats,
+            attn_indices,
+            _BLOCK,
+            req_ids,
+            source,
+            _BLOCK,
+            valid_counts_buf,
+            None,
+            None,
+            None,
+            resident,
+            _BLOCK,
+            valid_rows,
+            resident_null_block=0,
+            overlap_plan=None,
+        )
+        assert plan_calls == 0
+
+        # Step 1: First-ever HisparseResolvePlan call must see 100% hits and 0 spurious misses!
+        stats.zero_()
+        ops.plan_inputs = (torch.tensor([0, 1], dtype=torch.int32, device=device), None, None)
+        ops.hisparse_resolve_residency(
+            host_cache,
+            hot_cache,
+            hot_table,
+            logical_two_seg,
+            hot_indices,
+            dgi,
+            lru,
+            states,
+            hot_cap,
+            hot_cap,
+            stats,
+            attn_indices,
+            _BLOCK,
+            req_ids,
+            source,
+            _BLOCK,
+            None,
+            None,
+            None,
+            None,
+            resident,
+            _BLOCK,
+            valid_rows,
+            resident_null_block=0,
+            overlap_plan=plan,
+        )
+        torch.npu.synchronize()
+        assert plan_calls == 1
+        assert int(stats[0].item()) == _TOPK and int(stats[1].item()) == 0
+        assert torch.all(plan[0, :_TOPK] == -1)
+
+        # Adapter must validate the full exchange allocation (summary prefix + blocks * 32768) before launch.
+        prefix_only_exchange = torch.empty(2 * 4 * (16 + 2 * (hot_cap // 32)), dtype=torch.int32, device=device)
+        with pytest.raises(RuntimeError, match="exchange buffer"):
+            orig_op(
+                logical_two_seg.repeat(2, 1),
+                torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+                torch.tensor([0, 1], dtype=torch.int32, device=device),
+                source,
+                resident,
+                hot_table,
+                torch.tensor([2], dtype=torch.int32, device=device),
+                None,
+                None,
+                torch.tensor([0, 1], dtype=torch.int32, device=device),
+                dgi,
+                ws.resolve_plan.cached_tokens,
+                lru,
+                hot_indices.repeat(2, 1),
+                attn_indices.repeat(2, 1),
+                None,
+                None,
+                None,
+                stats,
+                host_cache.size(0),
+                hot_cache.size(0) * _BLOCK,
+                _BLOCK,
+                2,
+                prefix_only_exchange,
+                4,
+                plan.repeat(2, 1),
+                None,
+                hot_cap,
+                0,
+            )
+    finally:
+        host_cache._hisparse_registration.close()
+
+
+@_a5_only
 def test_resolve_plan_triton_duplicate_page_parity_with_cpu():
     """Regression for P3: Triton fallback sync matches CPU reference bit-for-bit on duplicate physical pages."""
     device = torch.device("npu")
     hot_cap = 4096
     ws = ResolverWorkspace(2, hot_cap, hot_cap, device, max_topk=_TOPK, overlap=False, resolve_plan_requests=2)
     assert ws.resolve_plan is not None
-    ws.resolve_plan.has_fused_state = True
     ws.resolve_plan.cached_tokens[0, 0] = 133  # Logical page 1 * 128 + 5 -> block 7, offset 5 (tag 901).
     ws.resolve_plan.cached_tokens[0, 1] = -1
 
