@@ -17,7 +17,7 @@ from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
-    KVCacheBlockSpan,
+    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     KVCacheTensor,
@@ -27,7 +27,6 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
@@ -148,7 +147,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool) -> str | 
         return DRAFT
     if (
         layer_name.endswith(_QSA_ROLE_SUFFIXES[QSA_MAIN])
-        and isinstance(spec, FullAttentionSpec)
+        and isinstance(spec, AttentionSpec)
         and not isinstance(spec, MLAAttentionSpec)
     ):
         return QSA_MAIN
@@ -300,7 +299,7 @@ def build_qwen4_kv_cache_layout(
         main_name, main_spec = qsa_by_role[QSA_MAIN][source]
         compressed_name, compressed_spec = qsa_by_role[QSA_COMPRESSED][source]
         raw_name, raw_spec = qsa_by_role[QSA_RAW][source]
-        assert isinstance(main_spec, FullAttentionSpec)
+        assert isinstance(main_spec, AttentionSpec)
         assert isinstance(compressed_spec, MLAAttentionSpec)
         assert isinstance(raw_spec, CircularBufferSpec)
         if main_spec.block_size % GBSA_PAGE_SIZE:
@@ -696,7 +695,7 @@ def _prepare_qsa_composite_groups(
         main_name, main_spec = main[source]
         compressed_name, compressed_spec = compressed[source]
         raw_name, raw_spec = raw[source]
-        assert isinstance(main_spec, FullAttentionSpec)
+        assert isinstance(main_spec, AttentionSpec)
         assert isinstance(compressed_spec, MLAAttentionSpec)
         assert isinstance(raw_spec, CircularBufferSpec)
         ratio = get_kv_cache_compression_ratio(compressed_spec)

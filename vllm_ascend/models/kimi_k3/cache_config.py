@@ -5,13 +5,13 @@
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
 )
 
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -78,7 +78,7 @@ def _get_kimi_k3_dspark_mixed_kv_cache_groups(
 
     def is_full_attention(name, spec):
         if layer_configs is None:
-            return isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
+            return isinstance(spec, (AttentionSpec, MLAAttentionSpec))
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
         return layer_configs[name].manager_cls is FullAttentionManager
