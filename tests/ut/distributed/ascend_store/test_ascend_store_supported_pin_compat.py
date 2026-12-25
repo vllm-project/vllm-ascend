@@ -229,3 +229,58 @@ def test_a_store_double_without_the_classifier_takes_the_plain_get_path():
             return [0, 0], False
 
     assert writer_state_getter(Declared()) is not None
+
+
+# ---------------------------------------------------------------------------
+# AUD-1 (V5): the default-configuration timeout window of the classifier
+# ---------------------------------------------------------------------------
+# The AscendStore connector never exports ASCEND_TRANSFER_TIMEOUT (only the p2p
+# connectors do), so the pinned Mooncake Ascend direct transport keeps its own
+# per-attempt default (transfer_executor_base.h:55, 10000 ms) and retries
+# kTransferRetryTimes = 2 times: a timeout-class failure returns after about
+# 20 s with its native transfer possibly still running. The classifier's bound
+# must therefore never exceed that transport default, whatever the HCCL-derived
+# fallback of get_transfer_timeout_value() says (33064 ms with default HCCL
+# knobs, i.e. above the whole retry budget).
+PINNED_MOONCAKE_TRANSFER_TIMEOUT_MS = 10_000.0
+PINNED_MOONCAKE_RETRY_ATTEMPTS = 2
+DEFAULT_CONFIG_WINDOW_S = (10.0, 20.0, 32.0)
+
+
+def test_default_configuration_bound_covers_the_transport_timeout_window(monkeypatch):
+    """With ASCEND_TRANSFER_TIMEOUT unset the classifier bound must be <= the
+    transport's real per-attempt timeout (10 s), and a failed GET that took a
+    timeout-window duration must be classified unknown. A definite fast failure
+    stays terminal."""
+    monkeypatch.delenv("ASCEND_TRANSFER_TIMEOUT", raising=False)
+    bound_s = mooncake_backend._transfer_timeout_s()
+    retry_budget_s = PINNED_MOONCAKE_TRANSFER_TIMEOUT_MS / 1000.0 * PINNED_MOONCAKE_RETRY_ATTEMPTS
+    assert bound_s <= PINNED_MOONCAKE_TRANSFER_TIMEOUT_MS / 1000.0, (
+        f"the default classifier bound {bound_s:.3f} s is above the pinned "
+        f"transport's per-attempt timeout {PINNED_MOONCAKE_TRANSFER_TIMEOUT_MS / 1000.0:.3f} s"
+    )
+    for elapsed_s in DEFAULT_CONFIG_WINDOW_S:
+        assert mooncake_backend.writer_state_unknown([-800], elapsed_s) is True, (
+            f"a failed GET of {elapsed_s:.1f} s (inside the {retry_budget_s:.1f} s "
+            "two-attempt transport budget) was classified terminal"
+        )
+    assert mooncake_backend.writer_state_unknown([-800], 0.05) is False
+
+
+def test_backend_classifies_a_default_config_timeout_as_unknown(monkeypatch):
+    """The real backend path with the environment unset: a failed GET whose
+    measured duration is inside the pinned transport's timeout window reports
+    the writer state as unknown."""
+    monkeypatch.delenv("ASCEND_TRANSFER_TIMEOUT", raising=False)
+    backend = mooncake_backend.MooncakeBackend.__new__(mooncake_backend.MooncakeBackend)
+    backend._lazy_init = False
+    backend._store_initialized = True
+    backend.store = _FakeMooncake([-800])
+    calls = {"n": 0}
+
+    def fake_clock():
+        calls["n"] += 1
+        return 100.0 if calls["n"] == 1 else 112.0  # the GET took 12 s
+
+    monkeypatch.setattr(mooncake_backend.time, "perf_counter", fake_clock)
+    assert backend.get_with_writer_state(["k"], [[1]], [[8]]) == ([-800], True)
