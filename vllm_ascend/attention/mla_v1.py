@@ -617,6 +617,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             if getattr(static_forward_context[name].impl, "use_pcp_flashmla", False) is True
         ]
         if pcp_impls:
+            if not self.is_pcp_decode_sharded or get_pcp_group().world_size != self.pcp_size:
+                raise ValueError("PCP FlashMLA requires request-sharded PCP with a matching process group")
             if len(pcp_impls) != len(layer_names) or len({(i.num_heads, i.scale, i.dtype) for i in pcp_impls}) != 1:
                 raise ValueError("PCP FlashMLA requires a homogeneous target MLA attention group")
             # Keep the non-PCP decode reorder in ModelRunner disabled. PCP
@@ -1479,7 +1481,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             and not cache_spec.is_draft
             and not cache_spec.non_causal_multi_token_decode
             and cache_spec.supports_single_raw_backing
-            and not cache_spec.store_on_host
+            and get_ascend_config().kvpp_config.size == 1
             and get_flashmla_ops() is not None
         )
 
@@ -4079,8 +4081,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         if workspace is None or rows > workspace[2].numel() or rows > hidden_states.shape[0]:
             raise RuntimeError("PCP FlashMLA local rows exceed the prepared Prolog capacity")
         group = get_pcp_group()
-        if flash.slots.numel() != rows * group.world_size:
-            raise ValueError("PCP FlashMLA slot count does not match the KV collective")
         nope, rope, indices = workspace
         pages = cdiv(rows, nope.shape[1])
         # Every rank publishes its current tokens, including padded rows.

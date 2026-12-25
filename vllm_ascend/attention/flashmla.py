@@ -774,15 +774,13 @@ class FlashMLAMetadataBuilder:
         causality starts the row at cache_lens[i] - used_q[i], even across a gap.
         Only the cache writes use the expanded, rank-major layout.
         """
-        if self.pcp_size <= 1 or self.dcp_size != 1 or not common.pcp_partitioned or not common.causal:
+        if not common.pcp_partitioned or not common.causal:
             raise ValueError("PCP FlashMLA requires causal, sharded PCP-only inputs")
         tokens = common.num_input_tokens
         if not 0 <= common.num_actual_tokens <= tokens or not tokens:
             raise ValueError("PCP FlashMLA requires a positive padded local token capacity")
         if common.slot_mapping.shape != (tokens * self.pcp_size,):
             raise ValueError("PCP FlashMLA requires one slot per gathered KV row")
-        if common.num_reqs + 1 > FLASHMLA_MAX_BATCH_SIZE:
-            raise ValueError("PCP fragments and padding exceed FlashMLA batch capacity")
         return self.build(
             common, common.num_reqs, common.num_actual_tokens, has_prefill, retain_for_graph=retain_for_graph
         )

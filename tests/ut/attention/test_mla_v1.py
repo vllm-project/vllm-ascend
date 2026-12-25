@@ -1192,6 +1192,20 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
     def tearDown(self):
         self.parent_init_patcher.stop()
 
+    @patch("vllm_ascend.attention.mla_v1.get_pcp_group")
+    def test_pcp_flashmla_rejects_invalid_parallel_config_at_init(self, get_group):
+        config = self.mock_vllm_config
+        config.compilation_config.static_forward_context = {
+            "layer_0": SimpleNamespace(impl=SimpleNamespace(use_pcp_flashmla=True, use_mla_rope=True))
+        }
+        config.parallel_config.prefill_context_parallel_size = 2
+        for sharded, world_size in ((False, 2), (True, 4)):
+            with self.subTest(sharded=sharded, world_size=world_size):
+                config.parallel_config.pcp_shard_decode_requests = sharded
+                get_group.return_value = SimpleNamespace(world_size=world_size)
+                with self.assertRaisesRegex(ValueError, "request-sharded PCP"):
+                    AscendMLAMetadataBuilder(self.kv_cache_spec, ["layer_0"], config, self.mock_device)
+
     def test_pcp_mode_is_initialized_from_config(self):
         builder = AscendMLAMetadataBuilder(
             self.kv_cache_spec,

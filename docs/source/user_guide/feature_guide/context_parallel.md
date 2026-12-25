@@ -115,7 +115,7 @@ With static W8A8 projections, prefill keeps the model's activation scales and
 offsets. Decode uses PrologV3. Both phases share the same FlashMLA schedule
 in a mixed batch.
 
-KV transfer, sliding windows and draft layers keep their existing paths.
+KVPP, KV transfer, sliding windows and draft layers keep their existing paths.
 Look for `PCP FlashMLA prefill and decode for group` in the startup log to
 confirm selection.
 

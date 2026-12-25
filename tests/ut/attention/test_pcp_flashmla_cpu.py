@@ -407,6 +407,19 @@ def test_invalid_pcp_inputs_fail_before_metadata_launch(runtime, field, value):
     runtime.metadata_op.assert_not_called()
 
 
+def test_decode_capacity_includes_padded_rows(runtime, monkeypatch):
+    state = make_builder(runtime).pcp_flashmla_state
+    data = local_batch([1], [1], [False], [0, -1, -1, -1], [0], [[0]])
+    # One live request, two graph tokens and the final padding row need three rows.
+    monkeypatch.setitem(state.build.__func__.__globals__, "FLASHMLA_MAX_BATCH_SIZE", 2)
+    with pytest.raises(ValueError, match="cache_seqlens"):
+        state.build_pcp(data, has_prefill=False)
+    runtime.metadata_op.assert_not_called()
+    monkeypatch.setitem(state.build.__func__.__globals__, "FLASHMLA_MAX_BATCH_SIZE", 3)
+    assert state.build_pcp(data, has_prefill=False).cache_lens.numel() == 3
+    runtime.metadata_op.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -430,6 +443,8 @@ def test_invalid_pcp_inputs_fail_before_metadata_launch(runtime, field, value):
         "static_w8a8",
         "nz",
         "connector",
+        "kvpp",
+        "indexer",
     ],
 )
 def test_post_load_selects_fused_cache_only_for_eligible_target(runtime, case):
@@ -442,9 +457,11 @@ def test_post_load_selects_fused_cache_only_for_eligible_target(runtime, case):
         supports_single_raw_backing=True,
         is_draft=case == "draft_spec",
         non_causal_multi_token_decode=case == "noncausal",
-        store_on_host=False,
     )
-    owner = SimpleNamespace(indexer=None, get_kv_cache_config=lambda cfg: SimpleNamespace(spec=spec))
+    owner = SimpleNamespace(
+        indexer=object() if case == "indexer" else None, get_kv_cache_config=lambda cfg: SimpleNamespace(spec=spec)
+    )
+    kvpp_config = SimpleNamespace(size=2 if case == "kvpp" else 1)
     cfg = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={"layer": owner}),
         kv_transfer_config=object() if case == "connector" else None,
@@ -461,6 +478,7 @@ def test_post_load_selects_fused_cache_only_for_eligible_target(runtime, case):
         NoopOffloader=object,
         get_offloader=object,
         enable_sfa=lambda _: False,
+        get_ascend_config=lambda: SimpleNamespace(kvpp_config=kvpp_config),
         supports_strided_mla_cache=lambda *_: False,
         use_component_major_mla_pd_layout=lambda _: True,
         get_current_hardware_profile=lambda: SimpleNamespace(supports=lambda _: case != "a3"),
@@ -526,7 +544,10 @@ def test_post_load_selects_fused_cache_only_for_eligible_target(runtime, case):
     impl._prepare_prolog_v3_weights_after_loading()
     single = load("vllm_ascend/worker/v2/attn_utils.py", "_uses_single_raw_mla_cache", scope)
     assert impl.use_pcp_flashmla is (case in ("target", "wide", "static_w8a8"))
-    if case in ("nope_dim", "q_rank"):
+    if case == "kvpp":
+        impl._prepare_prolog_v3_weights.assert_called_once()
+        impl._get_pcp_decode_workspace.assert_called_once()
+    if case in ("nope_dim", "q_rank", "indexer"):
         impl._prepare_prolog_v3_weights.assert_not_called()
     assert single(cfg, "layer", spec) is impl.use_pcp_flashmla
     if pcp_size > 1:
