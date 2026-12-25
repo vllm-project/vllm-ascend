@@ -2291,7 +2291,15 @@ def test_abort_after_deferred_load_is_released_before_worker_dispatch(_):
         worker.start_load_kv(meta)
         _, finished = worker.get_finished(set(), meta)
         worker_output = KVConnectorOutput(finished_recving=finished, failed_recving=worker.get_failed_requests())
-        completed = aggregator.aggregate([SimpleNamespace(kv_connector_output=worker_output)]).kv_connector_output
+        # The contract-present aggregator counts distinct rank voters, so the
+        # reporting rank's output must sit at its own index across the two
+        # polls; the legacy aggregator counts notifications and completes on
+        # the same two polls.
+        outputs = [
+            SimpleNamespace(kv_connector_output=worker_output if output_rank == rank else KVConnectorOutput())
+            for output_rank in range(2)
+        ]
+        completed = aggregator.aggregate(outputs).kv_connector_output
         core._update_from_kv_xfer_finished(completed)
         if rank == 0:
             assert "req" in core.requests
