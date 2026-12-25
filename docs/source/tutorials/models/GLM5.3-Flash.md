@@ -12,7 +12,7 @@
 
 This document shows the main verification steps of the model, including supported features, feature configuration, environment preparation, single-node deployment, Prefill-Decode (PD) disaggregated deployment, multi-node deployment, and accuracy and performance evaluation.
 
-`GLM-5.3-Flash` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** to update and validate the A3 and 950DT configurations for Prefill-Decode (PD) disaggregation and KV cache pooling.
+`GLM-5.3-Flash` has been supported since **[vLLM Ascend v0.30.0](../../user_guide/release_notes.md#v0300-20261029)**. This guide uses **vLLM Ascend v0.34.0** on A3 series and 950DT&950PR products for Prefill-Decode (PD) disaggregation and KV cache pooling.
 
 Section 4 lists the vLLM Ascend `{{ vllm_ascend_version }}` images for each platform.
 
@@ -33,9 +33,8 @@ Model Runner V2: configure `"method": "dflash"` and use a matching
 the [speculative decoding guide](../../user_guide/feature_guide/speculative_decoding.md)
 for details.
 
-All deployment examples on this page use Model Runner V2 with
-`VLLM_USE_V2_MODEL_RUNNER=1`. A3 PD deployments use TP1/PCP16 on Prefill.
-The 950DT and A2 PD deployments use TP1/PCP8 on Prefill. Decode uses PCP1.
+A3 PD deployments use TP1/PCP16 on Prefill.
+PD deployments on 950DT&950PR products and A2 series use TP1/PCP8 on Prefill. Decode uses PCP1.
 
 The [A3 series PD example](#glm53-flash-5-3-a3) uses Prefill Context
 Parallelism (PCP) and BF16 SSM state (`--mamba-ssm-cache-dtype bfloat16`).
@@ -82,11 +81,11 @@ configuration switch is needed.
 
 ### 3.1 Model Weight
 
-Download the checkpoint from ModelScope for the hardware shown below. A3 and 950DT products checkpoints use different quantization formats; do not interchange them. The scripts use `/root/.cache/modelscope/hub/models/vllm-ascend/<checkpoint-name>` as a local mount path, not as a download source. Preserve the exact case of the repository name when naming the local directory.
+Download the checkpoint from ModelScope for the hardware shown below. Checkpoints for A3 series and 950DT&950PR products use different quantization formats. Use the checkpoint for your hardware. The scripts use `/root/.cache/modelscope/hub/models/vllm-ascend/<checkpoint-name>` as a local mount path, not as a download source. Preserve the exact case of the repository name when naming the local directory.
 
 | Checkpoint | Hardware | Deployment | Download | Notes |
 | --- | --- | --- | --- | --- |
-| `GLM-5.3-Flash-w8a8-mxfp8` | 950DT products (96GB × 8 per node) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype fp8` in the serving command to enable FP8 KV cache; no separate C8 checkpoint is required. |
+| `GLM-5.3-Flash-w8a8-mxfp8` | 950DT&950PR products (96GB × 8 per node) | 1 node for colocated deployment on 950DT only. 2 nodes for PD on either product. | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype fp8` in the serving command to enable FP8 KV cache; no separate C8 checkpoint is required. |
 | `GLM-5.3-Flash-w8a8` | A3 series (64GB × 16) | 1 node for single-node deployment; 2 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | Supports a W8A8C8 configuration: C8 is dynamic KV-cache quantization. Set `--kv-cache-dtype int8` in the serving command to enable INT8 KV cache; no separate C8 checkpoint is required. |
 | `GLM-5.3-Flash-w8a8` | A2 series (64GB × 8 per node) | 2 nodes for colocated deployment; 4 nodes for PD | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | / |
 
@@ -131,7 +130,10 @@ The `--shm-size` values below are examples. Adjust the limit to suit your
 workload and available host memory. Run `df -h /dev/shm` inside the container
 to check the available space.
 
-=== "950DT products"
+=== "950DT&950PR products"
+
+    Use the same container command and PD scripts on both products.
+    The single-node example covers 950DT only.
 
     Start the Docker container on each node.
 
@@ -151,6 +153,11 @@ to check the available space.
     -v /lib/route.conf:/lib/route.conf \
     -itd $IMAGE bash
     ```
+
+    For [three-tier pooling](#glm53-flash-5-4-950dt), add
+    `--device=<DEDICATED_SSD_DEVICE>` before the image name in `docker run`
+    on both nodes. Use the absolute path of a dedicated, empty, unmounted
+    block device on each host. Two-tier pooling needs no disk device.
 
 === "A3 series"
 
@@ -245,17 +252,14 @@ are not interchangeable.
 
     - Quantized model `GLM-5.3-Flash-w8a8-mxfp8` can be deployed on 1 950DT products (96GB × 8).
 
-    Run the following script to execute online inference. AIV selects the HCCL
-    collective expansion mode. The target model uses decode graphs and the MTP
-    draft runs in eager mode.
+    Run the following script to execute online inference. The target model
+    uses decode graphs and the MTP draft runs in eager mode.
 
     ```shell
     # Replace with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=1024
-    export HCCL_OP_EXPANSION_MODE="AIV"
 
     vllm serve "$MODEL_PATH" \
       --host 0.0.0.0 \
@@ -294,10 +298,8 @@ are not interchangeable.
     ```shell
     #!/bin/sh
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export HCCL_BUFFSIZE=1024
     # Replace with the checkpoint path recorded in Section 3.1.
     MODEL_PATH="<YOUR_MODEL_PATH>"
@@ -369,9 +371,7 @@ Only the key parameters specific to this model/scenario are described below. `ma
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xx.xx.xx.1"
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -418,9 +418,7 @@ Only the key parameters specific to this model/scenario are described below. `ma
     # The value of node0_ip must be consistent with the value of local_ip set in node0 (master node)
     node0_ip="xx.xx.xx.1"
 
-    export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export VLLM_RPC_TIMEOUT=3600000
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -474,7 +472,7 @@ After starting all nodes of the selected deployment, open another terminal and r
 
 Before starting any role script, verify [Multi-node Communication Environment](../../getting_started/installation.md#installation-multi-node-interconnect), select the matching host IP and interface on every node, and allow the DP RPC, API, HCCL socket, Mooncake handshake/control, and transfer-engine ports through the firewall. Use the port settings in the selected hardware tab; allowing only the proxy port is insufficient. Physical node count and the number of DP engines are different: follow each tab's topology and endpoint mapping.
 
-The 950DT products, A3 series and A2 series deployments use the same `launch_online_dp.py` script to
+PD deployments on 950DT&950PR products, A3 series and A2 series use the same `launch_online_dp.py` script to
 start one vLLM process per local DP rank. Save it on every Prefill and Decode
 node before following the platform-specific instructions below. Save the
 code block below as `launch_online_dp.py` in the same working directory as the
@@ -580,9 +578,9 @@ script. These options enable external DP load balancing, which requires DP>1.
 Keep each option on its own line so other arguments are preserved when filtering.
 For DP>1, the launcher executes the role script without filtering.
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    #### 950DT products {: #glm53-flash-5-3-950dt }
+    #### 950DT&950PR products {: #glm53-flash-5-3-950dt }
 
     ##### Topology and Prerequisites
 
@@ -590,6 +588,10 @@ For DP>1, the launcher executes the role script without filtering.
     TP1/PCP1/DP8. Both roles use EP8.
     Both nodes use the same GLM-5.3-Flash W8A8-MXFP8 checkpoint and software build.
     Set the local IP, network interface and checkpoint path in each script.
+
+    Ordinary PD enables `fastokens` on both Prefill and Decode.
+    In both containers, install the version required by your vLLM build and
+    verify it with `python3 -c "import fastokens"`.
 
     ##### Prepare the Scripts
 
@@ -608,14 +610,13 @@ For DP>1, the launcher executes the role script without filtering.
             # Replace with the checkpoint path recorded in Section 3.1.
             MODEL_PATH="<YOUR_MODEL_PATH>"
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export HCCL_IF_IP=$local_ip
+            export VLLM_USE_FASTOKENS=1
             export GLOO_SOCKET_IFNAME=$nic_name
             export TP_SOCKET_IFNAME=$nic_name
             export HCCL_SOCKET_IFNAME=$nic_name
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
             export HCCL_BUFFSIZE=3072
-            export HCCL_OP_EXPANSION_MODE="AIV"
             export ASCEND_RT_VISIBLE_DEVICES="$1"
 
             vllm serve "$MODEL_PATH" \
@@ -673,14 +674,13 @@ For DP>1, the launcher executes the role script without filtering.
             # Replace with the checkpoint path recorded in Section 3.1.
             MODEL_PATH="<YOUR_MODEL_PATH>"
 
-            export VLLM_USE_V2_MODEL_RUNNER=1
             export HCCL_IF_IP=$local_ip
+            export VLLM_USE_FASTOKENS=1
             export GLOO_SOCKET_IFNAME=$nic_name
             export TP_SOCKET_IFNAME=$nic_name
             export HCCL_SOCKET_IFNAME=$nic_name
             export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
             export HCCL_BUFFSIZE=2048
-            export HCCL_OP_EXPANSION_MODE="AIV"
             export ASCEND_RT_VISIBLE_DEVICES="$1"
 
             vllm serve "$MODEL_PATH" \
@@ -871,8 +871,6 @@ For DP>1, the launcher executes the role script without filtering.
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_HOST_IP="$LOCAL_IP"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export PYTHONHASHSEED=0
@@ -956,8 +954,6 @@ For DP>1, the launcher executes the role script without filtering.
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_HOST_IP="$LOCAL_IP"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_BUFFSIZE=1024
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export PYTHONHASHSEED=0
@@ -1177,8 +1173,6 @@ For DP>1, the launcher executes the role script without filtering.
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=3000
@@ -1289,8 +1283,6 @@ For DP>1, the launcher executes the role script without filtering.
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=3000
@@ -1466,26 +1458,101 @@ PD topology in [PD Disaggregated Deployment](#53-1p1d-pd-disaggregated-deploymen
 For backend installation, hardware dependencies, memory sizing, eviction,
 and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md).
 
-=== "950DT products"
+=== "950DT&950PR products"
 
-    #### 950DT products {: #glm53-flash-5-4-950dt }
+    #### 950DT&950PR products {: #glm53-flash-5-4-950dt }
 
     Reuse the Prefill TP1/PCP8/DP1 and Decode TP1/PCP1/DP8 topology,
     launcher and proxy from [Section 5.3](#glm53-flash-5-3-950dt).
     Both roles use EP8, FP8 main KV cache and an FP8 indexer.
-    Keep the ordinary PD serving parameters on both roles, including the
-    context length, multimodal limits, scheduling limits, HCCL buffer sizes,
-    memory utilization, MTP and role-specific tuning options. Apply only the
-    pooling changes below.
-    Add `PYTHONHASHSEED=0` and `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`
-    on both roles for the Memcache backend.
+    Keep the serving parameters from Section 5.3, including `--use-replayssm`
+    and `--enable-prefix-caching` on both roles.
 
-    Follow [Scenario 2: Memcache Backend](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
-    for the Memcache backend configuration.
+    ##### Prepare Memcache
 
-    Keep `--use-replayssm` and `--enable-prefix-caching` on both roles,
-    as in ordinary PD. Set `use_layerwise=true` for the Prefill
-    `AscendStoreConnector` and `use_layerwise=false` for Decode.
+    Follow the [Memcache backend setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
+    to install Memcache and check device-side UB connectivity for `device_urma`.
+    This example uses one MetaService and an embedded LocalService in each
+    vLLM worker. Replace `<META_SERVICE_IP>` with the same reachable address
+    in both files. Use `<MEMCACHE_CONFIG_DIR>` for the directory containing
+    the configuration files inside each container.
+
+    **Two tiers (HBM and DRAM)**
+
+    Update `mmc-local.conf` on both Prefill and Decode nodes. Each node has
+    eight workers contributing 60 GB of DRAM each (480 GB per node).
+    vLLM keeps its local KV cache in HBM. Memcache reserves no additional HBM.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_urma
+    ock.mmc.local_service.dram.size = 60GB
+    ock.mmc.local_service.max.dram.size = 2048GB
+    ock.mmc.local_service.hbm.size = 0GB
+    ock.mmc.local_service.max.hbm.size = 0GB
+    ock.mmc.local_service.storage.enabled = false
+    ock.mmc.log_level = error
+    ```
+
+    Update `mmc-meta.conf` on the metadata host for both two-tier and
+    three-tier pooling.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:18000
+    ock.mmc.log_level = error
+    ```
+
+    **Optional third tier (SSD)**
+
+    On both nodes, replace the `storage.enabled = false` line in
+    `mmc-local.conf` with the settings below. Use the device passed to
+    the container in Section 4. For functional tests,
+    you can use a dedicated loop device as described in the
+    [Memcache setup guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+
+    **`force_new_disk = true` reinitializes the cache on every startup and
+    can erase data.** Check that the device has no mount points or filesystem
+    signatures. The eight LocalServices on each host share the device.
+    Reserve another 5 GB of DRAM per worker for UBS I/O (40 GB per node),
+    in addition to the 480 GB pool and memory for vLLM and the OS.
+
+    ```ini
+    ock.mmc.local_service.storage.enabled = true
+    ubsio.disk.path = <DEDICATED_SSD_DEVICE>
+    ubsio.mem.size_in_gb = 5
+    ubsio.standalone.device_count = 8
+    ubsio.standalone.force_new_disk = true
+    ```
+
+    ##### Start MetaService and configure the workers
+
+    Start one MetaService on the metadata host in a separate terminal.
+
+    ```shell
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
+
+    For both two-tier and three-tier pooling, replace the `VLLM_USE_FASTOKENS`
+    export from Section 5.3 in each `run_dp_template.sh` with the block below.
+    This disables `fastokens` on Prefill and Decode even if the container enables it.
+    The workers start their embedded LocalServices automatically.
+
+    ```shell
+    unset VLLM_USE_FASTOKENS
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
+    export PYTHONHASHSEED=0
+    export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
+    ```
+
+    ##### Configure KV transfer
+
+    Use the same connectors for both storage options. Set `use_layerwise=true`
+    for Prefill and `use_layerwise=false` for Decode.
 
     For cold traffic with a long shared prefix and different suffixes, try adding
     [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the Prefill command.
@@ -1507,7 +1574,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
                 {
                   "kv_connector": "MooncakeConnectorV2",
                   "kv_role": "kv_producer",
-                  "kv_port": "30100",
+                  "kv_port": 26010,
                   "kv_connector_extra_config": {
                     "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8},
                     "decode": {"dp_size": 8, "tp_size": 1, "pcp_size": 1}
@@ -1519,7 +1586,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
                   "kv_connector_extra_config": {
                     "backend": "memcache",
                     "use_layerwise": true,
-                    "lookup_rpc_port": '"$((37000 + $4))"'
+                    "lookup_rpc_port": "0"
                   }
                 }
               ]
@@ -1543,7 +1610,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
                 {
                   "kv_connector": "MooncakeConnectorV2",
                   "kv_role": "kv_consumer",
-                  "kv_port": "30800",
+                  "kv_port": 27010,
                   "kv_connector_extra_config": {
                     "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8},
                     "decode": {"dp_size": 8, "tp_size": 1, "pcp_size": 1}
@@ -1555,8 +1622,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
                   "kv_connector_extra_config": {
                     "backend": "memcache",
                     "use_layerwise": false,
-                    "enable_lookup": false,
-                    "lookup_rpc_port": '"$((37100 + $4))"'
+                    "lookup_rpc_port": "0"
                   }
                 }
               ]
@@ -1564,11 +1630,22 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
           }'
         ```
 
-    `$4` is the DP rank passed by the launcher. The Prefill lookup value
-    is `37000`; the Decode values are `37100-37107`. `lookup_rpc_port`
-    identifies the local IPC endpoint between the pooling scheduler and
-    worker. Prefill loads and saves pooled prefixes; Decode receives KV
-    cache through `MooncakeConnectorV2` and contributes DRAM pool memory.
+    `lookup_rpc_port` identifies a local IPC endpoint. AscendStore appends
+    the DP index, so the eight Decode ranks can use the same value.
+    Prefill loads and saves pooled prefixes. Decode receives KV cache
+    through `MooncakeConnectorV2` and contributes capacity to the pool.
+
+    ##### Start and verify the pool
+
+    After MetaService is ready, start both engines and the proxy using
+    [Section 5.3](#glm53-flash-5-3-950dt). Check that all LocalServices
+    register with the same MetaService.
+
+    To verify the third tier, send requests with distinct long prefixes
+    until the pool evicts an earlier prefix from DRAM to disk. Repeat that
+    prefix after it has left the local HBM cache. Check for a disk write
+    followed by a read from the cache device and a corresponding Prefill
+    cache hit. A hit in HBM or DRAM alone does not verify the SSD tier.
 
 === "A3 series"
 
@@ -1978,8 +2055,6 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=3000
@@ -2081,8 +2156,6 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     export ASCEND_RT_VISIBLE_DEVICES="$1"
     export ASCEND_LOCAL_COMM_RES='{"version":"1.2"}'
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-    export VLLM_USE_V2_MODEL_RUNNER=1
-    export HCCL_OP_EXPANSION_MODE=AIV
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=3000
@@ -2306,8 +2379,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
 
 ## 6 Functional Verification {: #6-functional-verification }
 
-Once the selected deployment is ready, query its service endpoint. For the
-950DT products PD deployment, use the separate proxy host and port `8000`.
+Once the selected deployment is ready, query its service endpoint. For PD on
+950DT&950PR products, use the separate proxy host and port `8000`.
 For the A3 series/A2 PD deployment, use the Prefill node IP and proxy
 port `8081`. For the A2 KV Cache Pool deployment, use the configured
 proxy host and port `28000`. For a
@@ -2398,9 +2471,9 @@ and role-specific settings when reproducing the deployment.
 ### 9.2 Tuning Guidelines {: #92-workload-specific-settings }
 
 The settings below refer to the [A3 series PD example](#glm53-flash-5-3-a3).
-Use the role-specific values in the 950DT products example when deploying on that hardware.
+For 950DT&950PR products, use the role-specific values in the [PD example](#glm53-flash-5-3-950dt).
 
-A3 W8A8/INT8 and 950DT MXFP8/FP8 use different execution and memory
+W8A8/INT8 on A3 series and MXFP8/FP8 on 950DT&950PR products use different execution and memory
 layouts, so do not copy all optimization switches between them. For supported
 options and constraints, see [Additional Configuration](../../user_guide/configuration/additional_config.md),
 [Context Parallelism](../../user_guide/feature_guide/context_parallel.md) and

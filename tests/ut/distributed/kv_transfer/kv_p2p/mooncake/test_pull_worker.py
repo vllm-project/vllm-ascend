@@ -72,10 +72,13 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.pull_transfer_mode = "batch"
     thread.tp_rank = 0
     thread.tp_size = 1
+    thread.pp_rank = 0
     thread.pcp_rank = 0
     thread.pcp_size = 1
     thread.dcp_rank = 0
     thread.dcp_size = 1
+    thread._dp_index = 0
+    thread._replica_selection_counters = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
     thread.num_key_value_heads = 0
     thread.num_speculative_tokens = 0
     thread.layer_names = ["model.layers.0.self_attn"]
@@ -3087,17 +3090,7 @@ def test_pull_modes_preserve_addresses_and_select_read_granularity(mode, read_co
     thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
     thread.engine = MagicMock()
     thread.engine.batch_transfer_sync_read.return_value = 0
-    thread.executor = MagicMock()
-
-    def submit(fn, *args, **kwargs):
-        future: Future[None] = Future()
-        try:
-            future.set_result(fn(*args, **kwargs))
-        except Exception as exc:
-            future.set_exception(exc)
-        return future
-
-    thread.executor.submit.side_effect = submit
+    thread.executor = _make_sync_executor()
     requests = {
         "a": make_req_meta(local=([1, 2],), remote=([3, 4],)),
         "b": make_req_meta(local=([5, 6],), remote=([7, 8],)),
@@ -3419,3 +3412,176 @@ def test_pull_read_arrays_api_and_legacy_fallback(api_mode: str) -> None:
         thread.engine.batch_transfer_sync_read_arrays = MagicMock(return_value=-5)
         with pytest.raises(RuntimeError, match="ret=-5"):
             thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+
+
+def _make_sync_executor() -> MagicMock:
+    executor = MagicMock()
+
+    def submit(fn, *args, **kwargs):
+        future: Future[None] = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+
+    executor.submit.side_effect = submit
+    return executor
+
+
+@pytest.mark.parametrize("mode", ["request", "batch"])
+def test_replica_round_robin_continues_per_engine_across_queue_items(mode: str) -> None:
+    """Counters persist per engine across queue items, start from worker rank offset, and skip failed lookups."""
+    thread = make_thread(pull_transfer_mode=mode, _dp_index=1, tp_rank=2)
+    thread._get_remote_metadata = MagicMock(side_effect=[None, RuntimeError("unavailable"), None, None, None])
+    indices: dict[str, int] = {}
+
+    def record_indices(_engine, _metadata, requests, selection_index_offset=0):
+        indices.update({rid: i for i, rid in enumerate(requests, start=selection_index_offset)})
+        return {}, None
+
+    thread._submit_transfer_group = MagicMock(side_effect=record_indices)
+    for engine, ids in [("p0", "a"), ("p0", "b"), ("p1", "c"), ("p0", "de"), ("p0", "f")]:
+        thread.add_requests(engine, {rid: make_req_meta(engine_id=engine) for rid in ids})
+        thread._process_next()
+
+    # Initial offset = _dp_index (1) + tp_rank (2) = 3; failed metadata lookup "b" consumes no index.
+    assert indices == {"a": 3, "c": 3, "d": 4, "e": 5, "f": 6}
+    assert thread.get_and_clear_finished_requests().failed_recving == {"b"}
+
+
+@pytest.mark.parametrize("mode", ["request", "batch"])
+def test_persistent_replica_rr_rotates_reads_across_producers(mode: str) -> None:
+    """Consecutive single-request pulls hit distinct producer URLs in both request and batch modes."""
+    thread = make_thread(pull_transfer_mode=mode)
+    remote = make_metadata_groups(
+        engine_id="engine-p",
+        pcp_size=4,
+        pp_metadata=make_pp_metadata(pcp_tp_base_addrs={pcp: {0: [[5000]]} for pcp in range(4)}),
+    )
+    thread._get_remote_metadata = MagicMock(return_value=remote)
+    thread.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0, 1, 2, 3]]}}}
+    thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
+    thread.engine = MagicMock()
+    thread.engine.batch_transfer_sync_read.return_value = 0
+    thread.executor = _make_sync_executor()
+
+    for i in range(4):
+        thread.add_requests("engine-p", {f"r{i}": make_req_meta(engine_id="engine-p")})
+        thread._process_next()
+
+    assert [call.args[0] for call in thread.engine.batch_transfer_sync_read.call_args_list] == [
+        "10.0.0.1:9000",
+        "10.1.0.1:9100",
+        "10.2.0.1:9200",
+        "10.3.0.1:9300",
+    ]
+
+
+@pytest.mark.parametrize(
+    "worker_overrides",
+    [
+        [{"_dp_index": 0}, {"_dp_index": 1}],  # PCP2 -> DP2
+        [{"tp_rank": 0, "tp_size": 2}, {"tp_rank": 1, "tp_size": 2}],  # PCP2 -> TP2 (same-DP TP workers)
+        [{"pp_rank": 0}, {"pp_rank": 1}],  # PP1/PCP2 -> PP2
+        [{"pcp_rank": 0, "pcp_size": 2}, {"pcp_rank": 1, "pcp_size": 2}],  # PCP2 -> PCP2
+    ],
+)
+def test_replica_selection_staggers_concurrent_workers(worker_overrides: list[dict[str, int]]) -> None:
+    """Competing workers start on disjoint replicas (0% intra-request collision) and stay balanced."""
+    remote = make_metadata_groups(
+        engine_id="engine-p",
+        pcp_size=2,
+        pp_metadata=make_pp_metadata(pcp_tp_base_addrs={pcp: {0: [[5000]]} for pcp in range(2)}),
+    )
+    workers = []
+    for overrides in worker_overrides:
+        w = make_thread(pull_transfer_mode="request", **overrides)
+        w._get_remote_metadata = MagicMock(return_value=remote)
+        w.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0, 1]]}}}
+        w.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
+        w.engine = MagicMock()
+        w.engine.batch_transfer_sync_read.return_value = 0
+        w.executor = _make_sync_executor()
+        workers.append(w)
+
+    for req_idx in range(4):
+        targets = []
+        for w in workers:
+            w.engine.batch_transfer_sync_read.reset_mock()
+            w.add_requests("engine-p", {f"r{req_idx}": make_req_meta(engine_id="engine-p")})
+            w._process_next()
+            targets.append(w.engine.batch_transfer_sync_read.call_args.args[0])
+        assert len(set(targets)) == 2
+
+
+def test_init_uses_data_parallel_index_and_handles_missing_parallel_config() -> None:
+    """__init__ preserves dense data_parallel_index when dp_rank is reset and handles minimal configs."""
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=False)])
+
+    dense_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_deepseek_mla=False, hf_text_config=SimpleNamespace()),
+        speculative_config=None,
+        kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda _k, default=None: default),
+        parallel_config=SimpleNamespace(data_parallel_index=3),
+    )
+    dense_thread = MooncakePullRecvingThread(
+        engine=MagicMock(),
+        vllm_config=dense_config,  # type: ignore[arg-type]
+        kv_cache_config=kv_cache_config,  # type: ignore[arg-type]
+        kv_cache_specs=[make_full_spec()],
+        layer_name_to_group_index={"model.layers.0.self_attn": 0},
+        layer_name_to_spec_index={"model.layers.0.self_attn": 0},
+        local_metadata=make_transfer_metadata(engine_id="engine-d"),
+        tp_rank=1,
+        tp_size=2,
+        pp_rank=0,
+        pp_size=1,
+        dp_rank=0,
+        dp_size=1,
+        pcp_rank=0,
+        pcp_size=1,
+        dcp_rank=0,
+        dcp_size=1,
+        device=0,
+        ready_event=threading.Event(),
+    )
+    try:
+        assert dense_thread._dp_index == 3
+        assert dense_thread._allocate_selection_index_offset("engine-p", 1) == 4
+        assert isinstance(dense_thread._replica_selection_counters, LRUCache)
+        assert dense_thread._replica_selection_counters.maxsize == REMOTE_ENGINE_CACHE_MAX_SIZE
+    finally:
+        dense_thread.executor.shutdown(wait=True)
+
+    minimal_config = SimpleNamespace(
+        model_config=SimpleNamespace(is_deepseek_mla=False, hf_text_config=SimpleNamespace()),
+        speculative_config=None,
+        kv_transfer_config=SimpleNamespace(get_from_extra_config=lambda _k, default=None: default),
+    )
+    minimal_thread = MooncakePullRecvingThread(
+        engine=MagicMock(),
+        vllm_config=minimal_config,  # type: ignore[arg-type]
+        kv_cache_config=kv_cache_config,  # type: ignore[arg-type]
+        kv_cache_specs=[make_full_spec()],
+        layer_name_to_group_index={"model.layers.0.self_attn": 0},
+        layer_name_to_spec_index={"model.layers.0.self_attn": 0},
+        local_metadata=make_transfer_metadata(engine_id="engine-sfa"),
+        tp_rank=0,
+        tp_size=1,
+        pp_rank=0,
+        pp_size=1,
+        dp_rank=2,
+        dp_size=4,
+        pcp_rank=0,
+        pcp_size=1,
+        dcp_rank=0,
+        dcp_size=1,
+        device="cpu",
+        ready_event=threading.Event(),
+    )
+    try:
+        assert minimal_thread._dp_index == 2
+        assert minimal_thread._allocate_selection_index_offset("engine-p", 1) == 2
+    finally:
+        minimal_thread.executor.shutdown(wait=True)

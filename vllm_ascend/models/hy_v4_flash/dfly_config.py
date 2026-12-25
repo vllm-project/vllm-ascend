@@ -1,15 +1,148 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
-from copy import copy
+from copy import copy, deepcopy
+from typing import TYPE_CHECKING, Any
 
 from vllm.models.hy_v4_flash.dfly_config import HYV4FlashDFlySpeculatorConfig
+from vllm.transformers_utils.configs.hy_v4 import HYV4Config
+
+from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedConfig
+
+FUSE012 = "fuse012"
+
+DFLY_CHECKPOINT_PREFIX = "model.dfly_layers."
+
+_FUSE012_DRAFT_FIELDS = (
+    ("dfly_target_kv_layers", "target_kv_layers"),
+    ("dfly_target_index_layer", "target_index_layer"),
+    ("dfly_num_hidden_layers", "num_hidden_layers"),
+    ("dfly_mtp_fusion", "mtp_fusion"),
+    ("dfly_intermediate_size", "dfly_intermediate_size"),
+    ("dfly_mask_token_id", "mask_token_id"),
+    ("dfly_target_index_topk", "target_index_topk"),
+    ("dfly_context_local_window", "context_local_window"),
+    ("dfly_attn_post_proj_norm", "attn_post_proj_norm"),
+    ("dfly_rms_norm_eps", "rms_norm_eps"),
+    ("dfly_enable_lm_head_fp32", "enable_lm_head_fp32"),
+    ("dfly_block_size", "dfly_block_size"),
+    ("dfly_logit_correction_num_slots", "dfly_logit_correction_num_slots"),
+    ("dfly_logit_correction_rank", "dfly_logit_correction_rank"),
+    ("dfly_logit_correction_intermediate_size", "dfly_logit_correction_intermediate_size"),
+    ("dfly_sample_from_anchor", "dfly_sample_from_anchor"),
+    ("dfly_enable_confidence_head", "dfly_enable_confidence_head"),
+    ("dfly_confidence_head_with_lc", "dfly_confidence_head_with_lc"),
+    ("dfly_enable_hidden_correction", "enable_hidden_correction"),
+    ("dfly_enable_ihc", "enable_ihc"),
+)
+
+_FUSE012_POSITIVE_FIELDS = {
+    "dfly_num_hidden_layers",
+    "dfly_intermediate_size",
+    "dfly_block_size",
+    "dfly_logit_correction_num_slots",
+    "dfly_logit_correction_rank",
+    "dfly_logit_correction_intermediate_size",
+}
+
+
+def extra_target_ignored_prefixes(config: "PreTrainedConfig") -> tuple[str, ...]:
+    """Return declared auxiliary modules consumed by the embedded draft loader."""
+    layers = getattr(config, "dfly_num_hidden_layers", 0)
+    if type(layers) is int and layers > 0 and getattr(config, "dfly_enable_logit_correction", False) is True:
+        return (f"{DFLY_CHECKPOINT_PREFIX}logit_correction.",)
+    return ()
+
+
+def _uses_fuse012(target: "PreTrainedConfig") -> bool:
+    return getattr(target, "dfly_mtp_fusion", None) == FUSE012
+
+
+def _positive_int(config: "PreTrainedConfig", field: str) -> int:
+    value = getattr(config, field, None)
+    if type(value) is not int or value < 1:
+        raise ValueError(f"HY4.1 DFly requires a positive {field}")
+    return value
+
+
+def _required_field(config: "PreTrainedConfig", field: str) -> Any:
+    try:
+        return getattr(config, field)
+    except AttributeError:
+        raise ValueError(f"HY4.1 DFly requires {field}") from None
+
+
+def _validate_fuse012_target(target: "PreTrainedConfig") -> dict[str, Any]:
+    text = target.get_text_config()
+    if text.model_type != "hy_v4_flash":
+        raise ValueError("HY4.1 DFly requires a HY4 Flash target")
+    fields = {
+        source: _positive_int(target, source) if source in _FUSE012_POSITIVE_FIELDS else _required_field(target, source)
+        for source, _ in _FUSE012_DRAFT_FIELDS
+    }
+    for field, expected in (
+        ("dfly_use_mtp_fuse012", True),
+        ("dfly_sample_from_anchor", True),
+        ("dfly_attn_causal", True),
+        ("dfly_enable_ihc", False),
+        ("dfly_has_own_lm_head", False),
+        ("dfly_enable_logit_correction", True),
+        ("dfly_enable_hidden_correction", False),
+    ):
+        value = fields[field] if field in fields else getattr(target, field, None)
+        if value is not expected:
+            raise ValueError(f"HY4.1 DFly requires {field}={expected}")
+    mask = fields["dfly_mask_token_id"]
+    if type(mask) is not int or not 0 <= mask < text.vocab_size:
+        raise ValueError("HY4.1 DFly mask token is outside the vocabulary")
+    if _required_field(target, "dfly_mlp_type") != "dense" or fields["dfly_target_index_topk"] != text.index_topk:
+        raise ValueError("HY4.1 DFly requires dense FFNs and the target index top-k")
+    window = fields["dfly_context_local_window"]
+    if window is not None and (type(window) is not int or window < 0):
+        raise ValueError("HY4.1 DFly requires a nonnegative dfly_context_local_window or None")
+    norm = fields["dfly_attn_post_proj_norm"]
+    if norm is not None and type(norm) is not bool:
+        raise ValueError("HY4.1 DFly requires a boolean dfly_attn_post_proj_norm or None")
+    return fields
+
+
+def _derive_fuse012_draft_config(target: "PreTrainedConfig") -> HYV4Config:
+    fields = _validate_fuse012_target(target)
+    text = target.get_text_config()
+    draft = deepcopy(text)
+    for source, destination in _FUSE012_DRAFT_FIELDS:
+        setattr(draft, destination, deepcopy(fields[source]))
+    draft.intermediate_size = draft.dfly_intermediate_size
+    draft.target_num_hidden_layers = text.num_hidden_layers
+    draft.target_hidden_size = text.hidden_size
+    draft.rope_parameters = AscendFlashDFlyConfig.target_rope_parameters(text, draft)
+    draft.hidden_correction_intermediate_size = None
+    draft.engram_layer_ids = None
+    draft.routed_expert_hidden_size = None
+    draft.n_routed_experts = draft.n_shared_experts = draft.num_experts = 0
+    draft.num_nextn_predict_layers = draft.n_predict = 0
+    draft.mlp_layer_types = ["dense"] * draft.num_hidden_layers
+    draft.layer_types = ["indexed_attention"] * draft.num_hidden_layers
+    draft.indexer_types = ["full"] * draft.num_hidden_layers
+    draft.architectures = ["HYV4DFlyModel"]
+    values = draft.to_dict()
+    values["model_type"] = "hy_v4_dfly"
+    return HYV4Config.from_dict(values)
 
 
 class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
-    """Use the upstream draft policy with an embedded ModelSlim draft."""
+    """Resolve the embedded HY4 Flash draft using the Ascend runtime."""
 
     speculator_class = "vllm_ascend.worker.v2.spec_decode.dfly.speculator.AscendFlashDFlySpeculator"
+
+    @classmethod
+    def derive_draft_hf_config(cls, hf_config, *, target_config):
+        if not hf_config.model_type.startswith("dummy_") and _uses_fuse012(target_config):
+            return _derive_fuse012_draft_config(target_config)
+        return super().derive_draft_hf_config(hf_config, target_config=target_config)
 
     @classmethod
     def apply_options(cls, spec) -> None:
@@ -25,6 +158,12 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
     @classmethod
     def adapt_draft_model_config(cls, spec):
         target, draft = spec.target_model_config, spec.draft_model_config
+        if _uses_fuse012(target.hf_config):
+            config = draft.hf_text_config
+            if target.quantization != "ascend":
+                raise ValueError("HY4.1 fuse012 DFly requires a ModelSlim checkpoint with a BF16 draft")
+            if config.dfly_logit_correction_intermediate_size % spec.target_parallel_config.tensor_parallel_size:
+                raise ValueError("HY4.1 DFly correction width must be divisible by TP")
         if target.quantization != "ascend":
             return super().adapt_draft_model_config(spec)
         if draft.quantization not in (None, "ascend") or spec.quantization not in (None, "ascend"):
@@ -42,3 +181,20 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
         super().adapt_draft_model_config(validation)
         draft.model_weights = target.model_weights
         draft.quantization = "ascend"
+
+    @classmethod
+    def resolve_num_speculative_tokens(cls, spec) -> None:
+        target = spec.target_model_config.hf_config
+        if _uses_fuse012(target):
+            limit = min(
+                _positive_int(target, "dfly_block_size"),
+                _positive_int(target, "dfly_logit_correction_num_slots"),
+                BATCH_VERIFY_MAX_QUERIES - 1,
+            )
+            if spec.num_speculative_tokens is None:
+                spec.num_speculative_tokens = limit
+            super().resolve_num_speculative_tokens(spec)
+            if spec.num_speculative_tokens > limit:
+                raise ValueError(f"HY4.1 DFly supports at most {limit} proposals from the anchor")
+        else:
+            super().resolve_num_speculative_tokens(spec)
