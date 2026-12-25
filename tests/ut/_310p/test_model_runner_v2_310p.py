@@ -232,6 +232,7 @@ def test_init_model_state_routes_qwen35_hybrid_to_310p() -> None:
 
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(is_hybrid=True),
+        compilation_config=SimpleNamespace(static_forward_context={}),
     )
     model = MagicMock(spec=["forward"])  # no get_model_state_cls
     encoder_cache = object()

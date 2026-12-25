@@ -15,6 +15,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridAttnMetadata,
     MambaHybridModelState,
@@ -29,6 +30,7 @@ from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.model_states.encoder_only import AscendEncoderOnlyModelState
+from vllm_ascend.worker.v2.model_states.hybrid_encoder import AscendHybridEncoderModelState
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 
 from .rejection_sampler import RejectionSampler310V2
@@ -311,6 +313,7 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
         kv_cache_config: KVCacheConfig,
         for_capture: bool = False,
         ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         """310P hybrid FULL: correct actual/padded token counts + uniform SpecDecoding pads.
 
@@ -526,3 +529,11 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
                 dst_column,
                 token_bias,
             )
+
+
+class Ascend310PHybridEncoderModelState(AscendHybridEncoderModelState, Ascend310PMambaHybridModelState):
+    """Let the encoder wrapper add uncached layers after 310P prepares the GDN groups.
+
+    Base order matters: the wrapper calls super().prepare_attn(), while the
+    310P state owns initialization, RoPE and the actual/padded token split.
+    """
