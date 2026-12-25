@@ -7,16 +7,16 @@ from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
-    MLAAttentionSpec,
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import (
     speculator_uses_target_hidden_states,
@@ -147,17 +147,18 @@ def map_kvpp_layers_to_owners(vllm_config: VllmConfig, local_layer_names: Iterab
 
 def create_kvpp_cache_allocation_plan(
     vllm_config: VllmConfig,
-    worker_spec: dict[str, KVCacheSpec],
+    worker_configs: Mapping[str, KVCacheLayerConfig],
     kvpp_rank: int,
 ) -> KVPPPhysicalCachePlan:
     """Keep upstream's logical group while budgeting actual allocations."""
-    logical_spec = dict(worker_spec)
+    logical_spec = {name: config.spec for name, config in worker_configs.items()}
 
-    def is_full_layout(spec: KVCacheSpec) -> bool:
-        return type(spec) is AttentionSpec or isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
+    def is_full_layout(config: KVCacheLayerConfig) -> bool:
+        # Accept bridged FullAttentionSpec subclasses until bridge_attention_layout() is removed.
+        return config.manager_cls is FullAttentionManager and isinstance(config.spec, AttentionSpec)
 
     if (
-        any(not is_full_layout(spec) for spec in logical_spec.values())
+        any(not is_full_layout(config) for config in worker_configs.values())
         or len({spec.block_size for spec in logical_spec.values()}) > 1
     ):
         raise ValueError("KVPP requires one full-attention cache group with a common block size.")

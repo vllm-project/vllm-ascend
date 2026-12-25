@@ -371,6 +371,8 @@ class HardwareProfile:
     requires_2d_nz_linear_input: bool = False
     # The MemCache KV pool must own its capacity in a separate LocalService.
     memcache_requires_standalone: bool = False
+    # Use uniform token counts and MC2 active masks when MegaMoE is enabled.
+    megamoe_requires_dp_sync: bool = False
     # A5 uses mixed softmax for compatibility with CANN GBSA packages that
     # reject BF16 precision 0. A3 retains FP32 online softmax.
     minimax_m3_gbsa_bf16_softmax_precision: int = 0
@@ -473,6 +475,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             device_addressing_mode=DeviceAddressingMode.DIRECT,
             weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
+            megamoe_requires_dp_sync=True,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_STANDARD_CAPABILITIES
@@ -509,6 +512,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
             moe_comm_policy=MoECommPolicy.FUSED_OR_CAPACITY,
             memcache_requires_standalone=True,
+            megamoe_requires_dp_sync=True,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES
@@ -624,25 +628,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.TRITON_BATCH_MEMCPY,
                     HardwareCapability.UNRESTRICTED_MLAPO,
                     HardwareCapability.NPU_TOP_K_TOP_P,
-                }
-            ),
-        ),
-        AscendDeviceType.A6: HardwareProfile(
-            _device_type=AscendDeviceType.A6,
-            attention_backend_family=AttentionBackendFamily.STANDARD,
-            cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
-            default_worker_cls=_DEFAULT_WORKER_CLS,
-            device_adaptor_family=DeviceAdaptorFamily.STANDARD,
-            device_addressing_mode=DeviceAddressingMode.DIRECT,
-            weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
-            moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
-            quantization_backend_family=QuantizationBackendFamily.STANDARD,
-            native_weight_formats=_FP8_WEIGHT_FORMATS,
-            capabilities=frozenset(
-                {
-                    HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
-                    HardwareCapability.STANDARD_MAMBA_PATCH,
-                    HardwareCapability.STANDARD_WORKER_PATCHES,
                 }
             ),
         ),
