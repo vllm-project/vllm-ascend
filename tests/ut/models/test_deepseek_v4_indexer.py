@@ -171,6 +171,7 @@ class TestIndexerCacheUpdate:
             key_cache,
             full_cache,
             slot_mapping,
+            scale_cache=scale_cache,
         )
         indexer.ops.update_scale_cache.assert_called_once_with(
             key_scale,
