@@ -417,9 +417,13 @@ def bind_ascend_kv_caches(
 ) -> dict[str, Any]:
     """Split Core 4D pages into backend component views once for layers and connectors.
 
-    Updates ``layer.kv_cache`` and writes the split component views back into
-    ``kv_caches`` when appropriate so connectors register the same views as layers.
+    Updates ``layer.kv_cache`` and returns a new dict containing the split
+    component views without mutating ``kv_caches`` in place, so callers such as
+    upstream ``GPUModelRunner.initialize_kv_cache()`` can keep inspecting
+    ``cache.device`` on the original tensors while connectors register the
+    split views.
     """
+    bound_kv_caches = dict(kv_caches)
     shared_targets = {
         name: target
         for name, layer in forward_context.items()
@@ -446,16 +450,17 @@ def bind_ascend_kv_caches(
                     spec = replace(spec, contiguous_cache_components=True)
             bind(layer, page, spec, kv_cache_config)
             bound = getattr(layer, "kv_cache", None)
-            if name in kv_caches and bound is not None and bound is not page:
-                # Keep kv_caches aligned with layer views so connectors share the
-                # exact component tuples. Exclude host-mirror/topk offload bundles.
+            if name in bound_kv_caches and bound is not None and bound is not page:
+                # Keep connector views aligned with layer views so connectors
+                # share the exact component tuples. Exclude host-mirror/topk
+                # offload bundles.
                 if not getattr(spec, "store_on_host", False):
-                    kv_caches[name] = bound
+                    bound_kv_caches[name] = bound
     # Keep KV-sharing readers pointing at their owner's split views.
     for reader, owner in shared_targets.items():
-        if reader in kv_caches and owner in kv_caches:
-            kv_caches[reader] = kv_caches[owner]
-    return kv_caches
+        if reader in bound_kv_caches and owner in bound_kv_caches:
+            bound_kv_caches[reader] = bound_kv_caches[owner]
+    return bound_kv_caches
 
 
 class KVCacheViewMixin:

@@ -524,3 +524,48 @@ def test_mrv2_block_copy_preserves_segmented_mamba_storage():
     torch.testing.assert_close(ssm[:2], before_ssm[:2])
     torch.testing.assert_close(ring_start, torch.tensor([10, 20, 10], dtype=torch.int32))
     torch.testing.assert_close(num_committed, torch.tensor([1, 2, 1], dtype=torch.int32))
+
+
+def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_to_connector():
+    from types import SimpleNamespace
+
+    from vllm_ascend.worker.kv_cache_placement import ascend_kv_cache_init
+
+    page = torch.empty((2, 1, 4, 8), dtype=torch.bfloat16)
+    split_views = (torch.empty((2, 4, 1, 4), dtype=torch.bfloat16), torch.empty((2, 4, 1, 4), dtype=torch.bfloat16))
+
+    class _FakeBackend:
+        @staticmethod
+        def bind_kv_cache(layer, _page, _spec, _cfg):
+            layer.kv_cache = split_views
+
+    layer = SimpleNamespace(kv_cache=page, get_attn_backend=lambda: _FakeBackend)
+    forward_context = {"layer.0": layer}
+    group = SimpleNamespace(kv_cache_specs={"layer.0": object()})
+    kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
+    vllm_config = SimpleNamespace(kv_transfer_config=None)
+    connector_seen: dict[str, object] = {}
+
+    def _fake_init_kv_cache(*args, **kwargs):
+        return {"layer.0": page}
+
+    def _fake_get_kv_connector(vcfg, cfg, caches, *args, **kwargs):
+        connector_seen.update(caches)
+        return "connector"
+
+    fake_runner_mod = SimpleNamespace(
+        init_kv_cache=_fake_init_kv_cache,
+        get_kv_connector=_fake_get_kv_connector,
+    )
+
+    with ascend_kv_cache_init(fake_runner_mod, vllm_config, kv_cache_config, page.device):
+        runner_caches = fake_runner_mod.init_kv_cache(forward_context, kv_cache_config, page.device, [4], vllm_config)
+        # Matches upstream GPUModelRunner.initialize_kv_cache() device filtering.
+        filtered = [cache for cache in runner_caches.values() if cache.device == page.device]
+        assert filtered == [page]
+        assert layer.kv_cache is split_views
+        fake_runner_mod.get_kv_connector(vllm_config, kv_cache_config, runner_caches)
+
+    assert connector_seen["layer.0"] is split_views
+    assert fake_runner_mod.init_kv_cache is _fake_init_kv_cache
+    assert fake_runner_mod.get_kv_connector is _fake_get_kv_connector
