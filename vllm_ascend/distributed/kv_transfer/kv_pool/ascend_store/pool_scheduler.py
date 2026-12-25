@@ -576,9 +576,13 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             # The scheduler rolls this back when speculative tokens are rejected.
             num_current_tokens = request.num_computed_tokens
             target_token_len = self.get_running_target_token_len(request, num_new_tokens)
-            new_token_ids = request.all_token_ids[num_current_tokens:target_token_len]
-            if request_tracker.token_ids is not None and new_token_ids:
-                request_tracker.token_ids.extend(new_token_ids)
+            if request_tracker.token_ids is not None:
+                # Speculative rejection can advance num_computed_tokens beyond
+                # the tracker's recorded token_ids. Append from the tracker's
+                # own length so accepted tokens are not skipped.
+                token_ids_len = len(request_tracker.token_ids)
+                if token_ids_len < target_token_len:
+                    request_tracker.token_ids.extend(request.all_token_ids[token_ids_len:target_token_len])
             request_tracker.token_len = target_token_len
         else:
             raise ValueError(f"Request {req_id} is not in _unfinished_requests, but it is scheduled to be cached")

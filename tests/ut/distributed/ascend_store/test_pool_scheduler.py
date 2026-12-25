@@ -1210,6 +1210,35 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         return sched_output
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_decode_event_ids_after_spec_accept(self, mock_client_cls):
+        config = self._make_config(kv_role="kv_both", extra_config={"save_decode_cache": True})
+        config.kv_events_config = MagicMock(enable_kv_cache_events=True)
+        scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+        req = SimpleNamespace(prompt_token_ids=list(range(29)), block_hashes=[b"h0"])
+        scheduler._unfinished_requests["r1"] = (req, [[1, 2]])
+        scheduler._request_trackers["r1"] = RequestTracker(
+            req_id="r1",
+            token_len=29,
+            token_ids=list(range(29)),
+            num_prompt_tokens=29,
+            num_saved_tokens=16,
+            allocated_block_ids=[1, 2],
+        )
+
+        def step(computed, new_blocks):
+            req.num_computed_tokens = computed
+            req.all_token_ids = list(range(computed + 1))
+            out = self._make_running_chunk_output(new_blocks, computed)
+            out.num_scheduled_tokens["r1"] = 4
+            return self._build_connector_meta(scheduler, out).requests
+
+        self.assertEqual(step(29, ([3],)), [])
+        req.block_hashes.append(b"h1")
+        (save,) = step(31, None)
+        self.assertEqual((save.save_start_token, save.save_end_token), (16, 32))
+        self.assertEqual(save.get_event_token_ids(16, 32), list(range(16, 32)))
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_running_chunk_passes_computed_tokens_to_tracker(self, mock_client_cls):
         scheduler = KVPoolScheduler(
             self._make_config(), kv_cache_config=make_resolved_cache_config(self._make_config()), use_layerwise=False
