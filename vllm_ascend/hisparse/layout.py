@@ -25,9 +25,8 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_pooled_hisparse_indexer
-from vllm_ascend.hisparse import supports_pooled_hisparse
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.35.0"):
@@ -171,42 +170,92 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         return specs
 
 
+_POOLED_HISPARSE_MAX_RECURRENT_LAYERS = 2
+_CANN_KPOOL_MAX_POOLED_ROWS = 2048
+
+
 class PooledSFAHiSparseLayout(HybridSFAHiSparseLayout):
-    """Use Core's MTP and tail managers with an unsplit pooled Indexer page."""
+    """Pack compact recurrent groups, fill pooled Indexer pages like Core, and
+    align recurrent blocks to the Indexer page for fine-grained prefix hits."""
 
     @staticmethod
-    def make_groups(vllm_config, layers, specs):
-        from vllm_ascend.hisparse.c8 import C8_NOPE_ROW_BYTES
+    def make_groups(vllm_config, layers):
+        from vllm.v1.hisparse.layout import _fill_hisparse_groups, _partition_hisparse_specs, get_hisparse_layers
 
-        if not supports_pooled_hisparse(vllm_config) or vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
-            raise ValueError("Pooled HiSparse requires A5 FP8 NoPE, KPool 4, hybrid KV management and DP/PP/PCP/DCP=1.")
-        transfer = vllm_config.kv_transfer_config
-        if transfer is not None and transfer.has_connector("AscendStoreConnector"):
-            raise ValueError("Pooled HiSparse does not support AscendStore.")
+        sparse_layers = get_hisparse_layers(layers)
+        host_specs, indexer_specs = _partition_hisparse_specs(
+            {name: lc.spec for name, lc in sparse_layers.items()}
+        )
+        if not all(
+            is_pooled_hisparse_indexer(spec)
+            and spec.tokens_per_state == 4
+            and spec.scale_dim == 1
+            and (spec.dtype, spec.scale_dtype) in ((torch.float8_e4m3fn, torch.float32), (torch.int8, torch.float16))
+            for spec in indexer_specs.values()
+        ):
+            raise ValueError("Pooled HiSparse requires FP8/FP32 or INT8/FP16 pooled indexer scales.")
 
-        # The manager uses a complete recurrent checkpoint, even if Core
-        # coalesced several indexer pages to fill a wider regular group.
-        padded = vllm_config.cache_config.mamba_page_size_padded
-        if not padded or padded % C8_NOPE_ROW_BYTES:
-            raise ValueError("Pooled HiSparse needs a recurrent page of whole NoPE rows.")
-        tokens = padded // C8_NOPE_ROW_BYTES
-        groups = get_hisparse_kv_cache_groups(vllm_config, layers)
-        assert groups is not None
-        # Keep Core's group membership and block tables. Only KPool needs its native page size.
-        for i, group in enumerate(groups):
-            if group.role is KVCacheGroupRole.HISPARSE_INDEXER:
-                if not all(
-                    is_pooled_hisparse_indexer(spec)
-                    and spec.tokens_per_state == 4
-                    and spec.dtype == torch.float8_e4m3fn
-                    and spec.scale_dim == 1
-                    and spec.scale_dtype == torch.float32
-                    for spec in (specs[name] for name in group.layer_names)
-                ):
-                    raise ValueError("Pooled HiSparse requires KPool 4 with FP8 keys and one FP32 scale.")
-                pages = {name: specs[name].copy_with_new_block_size(tokens) for name in group.layer_names}
-                groups[i] = replace(group, kv_cache_specs=pages, block_size=tokens)
-        return groups
+        # Bucket recurrent (KDA) layers by spec first, then slice each bucket into
+        # 2-layer groups so the shared device-pool stride stays compact (~1.1 MiB)
+        # while Core's _fill_hisparse_groups packs pooled Indexer pages to fill it.
+        other_layers = {
+            name: lc
+            for name, lc in layers.items()
+            if name not in sparse_layers and not isinstance(lc.spec, HiSparsePageSpec)
+        }
+        mamba_layers = {name: lc for name, lc in other_layers.items() if isinstance(lc.spec, MambaSpec)}
+        non_mamba_other = {name: lc for name, lc in other_layers.items() if name not in mamba_layers}
+
+        regular_groups: list[KVCacheGroup] = (
+            kv_cache_planning.get_kv_cache_groups(vllm_config, non_mamba_other) if non_mamba_other else []
+        )
+        for bucket in kv_cache_planning._bucket_layers(mamba_layers):
+            names = list(bucket)
+            for start in range(0, len(names), _POOLED_HISPARSE_MAX_RECURRENT_LAYERS):
+                chunk = {name: bucket[name] for name in names[start : start + _POOLED_HISPARSE_MAX_RECURRENT_LAYERS]}
+                regular_groups.append(KVCacheGroup.from_layers(chunk))
+
+        host_page_bytes = sum(spec.page_size_bytes for spec in host_specs.values())
+        block_bytes = max(host_page_bytes, max((g.page_size_bytes for g in regular_groups), default=0))
+        groups = _fill_hisparse_groups(
+            vllm_config,
+            sparse_layers,
+            regular_groups,
+            block_bytes,
+            spread_indexer_pages=False,
+        )
+
+        # Bound pooled Indexer pages to CANN PoolKeyIndexer's 2048-row ceiling.
+        indexer_groups = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
+        if len(indexer_groups) != 1:
+            raise ValueError(f"Pooled HiSparse expects one indexer group, got {len(indexer_groups)}.")
+        sample_base = next(iter(indexer_specs.values()))
+        max_tokens = (
+            _CANN_KPOOL_MAX_POOLED_ROWS * sample_base.tokens_per_state // sample_base.block_size
+        ) * sample_base.block_size
+        indexer_block_size = min(indexer_groups[0].block_size, max_tokens)
+
+        result: list[KVCacheGroup] = []
+        for group in groups:
+            if group.role is KVCacheGroupRole.HISPARSE_INDEXER and group.block_size > indexer_block_size:
+                pages = {
+                    name: indexer_specs[name].copy_with_new_block_size(indexer_block_size)
+                    for name in group.layer_names
+                }
+                group = replace(group, kv_cache_specs=pages, block_size=indexer_block_size)
+            elif (
+                vllm_config.cache_config.enable_prefix_caching
+                and group.layer_names[0] in mamba_layers
+                and group.block_size < indexer_block_size
+                and indexer_block_size % group.block_size == 0
+            ):
+                pages = {
+                    name: spec.copy_with_new_block_size(indexer_block_size)
+                    for name, spec in group.kv_cache_specs.items()
+                }
+                group = replace(group, kv_cache_specs=pages, block_size=indexer_block_size)
+            result.append(group)
+        return result
 
 
 def get_hisparse_layout(specs: Collection[KVCacheSpec]) -> HiSparseLayout:
@@ -324,7 +373,7 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
     layer_specs = {name: layer.spec for name, layer in layers.items()}
     layout = get_hisparse_layout(layer_specs.values())
     if isinstance(layout, PooledSFAHiSparseLayout):
-        return layout.make_groups(vllm_config, layers, layer_specs)
+        return layout.make_groups(vllm_config, layers)
     partition = layout.partition_layers(vllm_config, layers, layer_specs)
     if partition is None:
         return None

@@ -151,6 +151,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
                 # The connector keeps the raw page. Only the layer needs its state views.
                 if isinstance(layer.kv_cache, torch.Tensor):
                     layer.bind_kv_cache(layer.kv_cache)
+            # Keep worker add_request() aligned with the planner's resolved Mamba block size.
+            if isinstance(kv_cache_config, KVCacheConfig):
+                mamba_block_sizes = {spec.block_size for spec in get_mamba_groups(kv_cache_config)}
+                if len(mamba_block_sizes) == 1:
+                    self.cache_config.mamba_block_size = mamba_block_sizes.pop()
         super().initialize_kv_cache(kv_cache_config, block_tables)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:

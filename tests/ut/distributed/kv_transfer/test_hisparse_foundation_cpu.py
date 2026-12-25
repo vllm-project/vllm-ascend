@@ -111,56 +111,6 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     assert impl._fused_preprocess_type() is expected
 
 
-def test_pooled_release_waits_only_for_unpublished_prompt(monkeypatch):
-    from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.request import RequestStatus
-
-    from vllm_ascend.hisparse.scheduler import PooledHiSparseScheduler
-
-    req = NS(request_id="r", status=RequestStatus.FINISHED_LENGTH_CAPPED, num_prompt_tokens=32768)
-    state = NS(pending_publication=object(), in_flight_transfers={251: 1}, num_host_synced_prefix_pages=252)
-    coord = NS(request_states={"r": state}, host_manager=NS(block_size=128))
-    sched = object.__new__(PooledHiSparseScheduler)
-    sched.connector = NS(connector_scheduler=NS(coordinator=coord))
-    sched.ec_connector = None
-    sched.kv_cache_manager = NS(get_state_checkpoint_tokens=lambda n: 32256)
-    sched.requests = {"r": req}
-    sched._pending_publications = {}
-    sched._free_blocks = Mock()
-    monkeypatch.setattr(Scheduler, "_connector_finished", lambda *_: (False, None))
-    monkeypatch.setattr(Scheduler, "_update_from_kv_xfer_finished", lambda *_: None)
-
-    assert sched._connector_finished(req) == (False, None)
-    state.num_host_synced_prefix_pages = 251
-    assert sched._connector_finished(req) == (True, None)
-    sched._update_from_kv_xfer_finished(None)
-    sched._free_blocks.assert_not_called()
-    state.in_flight_transfers.clear()
-    sched._update_from_kv_xfer_finished(None)
-    sched._free_blocks.assert_called_once_with(req)
-    assert not sched._pending_publications
-
-
-@pytest.mark.parametrize("alignment", [128, 1152])
-def test_pooled_prefill_uses_hit_alignment_without_changing_worker_pages(monkeypatch, alignment):
-    from vllm.v1.core.sched.scheduler import Scheduler
-
-    from vllm_ascend.hisparse.scheduler import PooledHiSparseAsyncScheduler
-
-    pages = NS(block_size=128)
-
-    def init(scheduler):
-        scheduler.cache_config = pages
-        scheduler.parallel_config = NS(pipeline_parallel_size=1)
-        scheduler.kv_cache_config = NS(cache_hit_alignment_tokens=alignment)
-        scheduler.need_mamba_block_aligned_split = True
-
-    monkeypatch.setattr(Scheduler, "__init__", init)
-    scheduler = PooledHiSparseAsyncScheduler()
-    assert scheduler.cache_config.block_size == alignment
-    assert pages.block_size == 128
-
-
 @pytest.mark.parametrize("hisparse", [False, True], ids=["sfa", "hisparse"])
 def test_indexer_backend_choice_survives_model_construction_context(hisparse, monkeypatch):
     from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
@@ -1325,7 +1275,7 @@ def test_c8_overlap_does_not_retry_after_dispatch(monkeypatch):
     plan = mapped.new_full((1, 136), -1)
     lengths = (mapped.new_tensor([1]), mapped.new_tensor([128]))
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-    impl.kv_lora_rank, impl.scale = 512, 0.5
+    impl.kv_lora_rank, impl.qk_rope_head_dim, impl.sfa_qsfa_packed_kv_head_dim, impl.scale = 512, 64, C8_ROW_BYTES, 0.5
     fused = Mock(side_effect=RuntimeError("C8 execution failed"))
     native = NS(npu_fused_sparse_attention_overlap=NS(c8=fused), npu_kv_quant_sparse_flash_attention_vllm=Mock())
     monkeypatch.setattr(torch.ops, "_C_ascend", native)
@@ -1481,7 +1431,7 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     first.workspace.errors.fill_(17)
     for rows in (1, max_rows, 3, 1):
         torch.testing.assert_close(query[rows : rows + 1], torch.tensor([rows], dtype=torch.int32))
-    expected = (pages - 1) * stride_rows + 128
+    expected = pages * stride_rows if stride_rows % 128 == 0 else (pages - 1) * stride_rows + 128
     torch.testing.assert_close(key, torch.tensor([expected], dtype=torch.int32))
     second = bind(pages + 1)
     if prepare_workspaces is not None:

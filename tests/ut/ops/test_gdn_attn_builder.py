@@ -615,6 +615,22 @@ def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
     assert builder.supports_update_block_table is (pcp_size == 1)
 
 
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_gdn_block_table_reuse_opt_in_is_class_local(pcp_size):
+    from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBuilder
+
+    class _CustomHostBuilder(Glm5NextGDNHostMetadataBuilder):
+        pass
+
+    config = _make_vllm_config(num_speculative_tokens=3)
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    glm_builder = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
+    custom_builder = _CustomHostBuilder(spec, ["layer0"], config, torch.device("cpu"))
+    assert glm_builder.supports_update_block_table is (pcp_size == 1)
+    assert not custom_builder.supports_update_block_table
+
+
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("full_graph", [False, True])
 def test_zero_draft_static_decode_keeps_previous_accepted_state(builder_cls, full_graph):
@@ -3104,3 +3120,43 @@ def test_spec_padding_keeps_existing_token_limit() -> None:
     builder.decode_cudagraph_max_bs = 4
     assert builder._can_pad_spec_decode(4, 4)
     assert not builder._can_pad_spec_decode(4, 16)
+
+
+def test_host_update_block_table_batches_conv_finalizers_across_followers():
+    config = _make_vllm_config(
+        max_num_seqs=8,
+        num_speculative_tokens=3,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    config.cache_config.mamba_cache_mode = "none"
+    config.model_config.dtype = torch.bfloat16
+    config.compilation_config.static_forward_context = {
+        name: SimpleNamespace(
+            use_contiguous_conv_indices=True, use_shared_conv_output=True, local_projection_size=8
+        )
+        for name in ("layer0", "layer2", "layer4")
+    }
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
+    leader = AscendGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
+    followers = [
+        AscendGDNHostMetadataBuilder(spec, ["layer2"], config, torch.device("cpu")),
+        AscendGDNHostMetadataBuilder(spec, ["layer4"], config, torch.device("cpu")),
+    ]
+    common = create_common_attn_metadata(BatchSpec([24, 48, 0, 0], [4, 4, 4, 4]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(64, dtype=torch.int32).view(4, 16) + 1
+    source = leader.build(0, common, torch.ones(4, dtype=torch.int32), torch.full((4,), 3, dtype=torch.int32), num_actual_reqs=2)
+
+    updates: list = []
+    tables = [common.block_table_tensor + 1000, common.block_table_tensor + 2000]
+    results = [f.update_block_table(source, tbl, graph_state_updates=updates) for f, tbl in zip(followers, tables)]
+    for f in followers:
+        f._conv_output_buffer.fill_(7)
+        f._spec_conv_indices.fill_(-1)
+    leader.graph_state_updater.apply(updates)
+
+    for f, res, tbl in zip(followers, results, tables):
+        conv = res.spec_decode_metadata.spec_causal_conv1d
+        assert conv.output_buffer is f._conv_output_buffer
+        assert torch.count_nonzero(f._conv_output_buffer) == 0
+        assert conv.cache_indices.data_ptr() == f._spec_conv_indices.data_ptr()
+        assert conv.cache_indices.tolist() == [tbl[0, 0].item(), tbl[1, 0].item(), NULL_BLOCK_ID, NULL_BLOCK_ID]

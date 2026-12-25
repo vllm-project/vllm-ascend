@@ -242,11 +242,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
             raise ValueError("Ascend HiSparse does not support TurboQuant")
-        if self.qk_rope_head_dim == 0:
-            from vllm_ascend.hisparse import supports_pooled_hisparse
-
-            if not self.enable_sparse_sfa_c8 or not supports_pooled_hisparse(self.vllm_config):
-                raise ValueError("Ascend HiSparse with NoPE requires native C8 and a supported pooled indexer")
+        if self.qk_rope_head_dim == 0 and not self.enable_sparse_sfa_c8:
+            raise ValueError("Ascend HiSparse with NoPE requires native C8")
         if self.enable_sparse_sfa_c8:
             if (
                 self.c8_cache_dtype not in (torch.int8, torch.float8_e4m3fn)
@@ -293,6 +290,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.ascend_hisparse_cache_handle = None
         eligible = (
             self.enable_sparse_sfa_c8
+            and self.qk_rope_head_dim == 64
             and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
             and self.topk <= 2048
             and self.num_heads <= 64
@@ -633,6 +631,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         if query_rope is not None and rope_head_dim:
             query = torch.cat((query, query_rope), dim=-1)
+        packed_query = query.contiguous()
         if lengths is None:
             query_ends.fill_(rows)
             key_length.fill_(view.shape[0])
@@ -643,7 +642,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 packed_query, view, mapped.unsqueeze(1), host, plan.unsqueeze(1), query_ends, key_length, scale
             )[0]
         result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
-            query=query.contiguous(),
+            query=packed_query,
             key=view,
             value=view,
             sparse_indices=mapped.unsqueeze(1),
@@ -859,11 +858,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             valid_rows = metadata.query_start_loc[-1:]
             decode_query = ql_nope[:num_decode]
             decode_rope = q_pe[:num_decode] if q_pe is not None else None
-            physical_cache = (
-                cache.runtime.hot.cache
-                if self.enable_sparse_sfa_c8 and not self.qk_rope_head_dim
-                else self.index_group.physical_kv_cache(self.index_group_index)
-            )
+            physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths

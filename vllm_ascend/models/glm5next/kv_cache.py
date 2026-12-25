@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV cache layers and metadata helpers for the GLM-Next pooled indexer."""
 
+import math
+
 import torch
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
@@ -101,23 +103,26 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
     def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
         # Core needs the byte width of a pooled K and its scale to size the
         # shared slab. The two components are bound as separate page views.
-        pooled = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
-        if pooled and self.dtype != torch.float8_e4m3fn:
-            raise ValueError("Pooled HiSparse requires an FP8 indexer.")
+        from vllm_ascend.hisparse.utils import is_hisparse_enabled
+
+        use_hisparse = is_hisparse_enabled(vllm_config)
+        if use_hisparse and self.dtype not in (torch.float8_e4m3fn, torch.int8):
+            raise ValueError("Pooled HiSparse requires an FP8 or INT8 indexer.")
+        scale_dtype = {torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8)
         return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
             scale_dim=1 if self.dtype in (torch.float8_e4m3fn, torch.int8) else 0,
-            scale_dtype={torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8),
+            scale_dtype=scale_dtype,
             cache_dtype_str=None,
             model_version="glm5_next",
             indexes_kv_by_block_stride=True,
             tokens_per_state=self.compress_ratio,
-            cache_role=SparseCacheRole.INDEXER if pooled else None,
-            state_content_bytes=self.head_dim + torch.float32.itemsize if pooled else None,
-            block_stride_alignment=torch.float32.itemsize if pooled else None,
+            cache_role=SparseCacheRole.INDEXER if use_hisparse else None,
+            state_content_bytes=self.head_dim + scale_dtype.itemsize if use_hisparse else None,
+            block_stride_alignment=math.lcm(self.head_dim, scale_dtype.itemsize) if use_hisparse else None,
         )
 
     def get_attn_backend(self):

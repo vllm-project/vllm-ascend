@@ -57,6 +57,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
 # Below this many query rows per rank, keep every rank scoring the whole
@@ -360,7 +361,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         if not layer_names or any(not name.endswith(".indexer.k_cache") for name in layer_names):
             raise ValueError(f"Invalid Indexer KPool cache layer names: {layer_names}.")
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        use_hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
+        use_hisparse = is_hisparse_enabled(vllm_config)
         # The HiSparse indexer has its own packed manager pages; its table and
         # slot mapping are not split like the ordinary main/Indexer group.
         self.logical_block_size = kv_cache_spec.block_size if use_hisparse else vllm_config.cache_config.block_size
@@ -389,19 +390,13 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
                 "GLM-Next kernel block size must be divisible by the compression "
                 f"ratio: kernel={self.kernel_block_size}, ratio={self.compress_ratio}."
             )
-        if use_hisparse:
-            # CANN PoolKeyIndexer PA_BBND counts pooled rows per block.
-            pooled_rows = kv_cache_spec.num_states
-            if not 0 < pooled_rows <= 2048 or pooled_rows % 16:
-                raise ValueError(
-                    f"HiSparse KPool needs 16–2048 pooled rows per page in multiples of 16, got {pooled_rows}."
-                )
-            self.kernel_row_block_size = pooled_rows
-            self.kernel_blocks_per_logical_block = 1
-        else:
-            self.kernel_row_block_size = self.kernel_block_size // self.compress_ratio
-            # Ordinary MTP tables count expanded kernel pages.
-            self.kernel_blocks_per_logical_block = self.logical_block_size // self.kernel_block_size
+        self.kernel_row_block_size = self.kernel_block_size // self.compress_ratio
+        if use_hisparse and (not 0 < self.kernel_row_block_size <= 2048 or self.kernel_row_block_size % 16):
+            raise ValueError(
+                f"HiSparse KPool needs 16-2048 pooled rows per page in multiples of 16, got {self.kernel_row_block_size}."
+            )
+        # MTP tables count expanded kernel pages.
+        self.kernel_blocks_per_logical_block = self.logical_block_size // self.kernel_block_size
         self._dcp_local_cols = get_sfa_dcp_max_local_block_table_cols(
             vllm_config.model_config.max_model_len,
             self.logical_block_size,
@@ -782,6 +777,9 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         return self.build(0, common_attn_metadata, fast_build=True, **kwargs)
 
 
+_SUPPORTED_KV_CACHE_LAYOUTS = (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
+
+
 class AscendIndexerKPoolBackend(AttentionBackend):
     """Cache-only backend for the compressed indexer keys."""
 
@@ -813,7 +811,7 @@ class AscendIndexerKPoolBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+        return _SUPPORTED_KV_CACHE_LAYOUTS
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(
@@ -823,7 +821,7 @@ class AscendIndexerKPoolBackend(AttentionBackend):
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """Describe compressed indexer keys (and optional per-state scales) in physical [B, N, H, C] order."""
-        if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
+        if layout not in _SUPPORTED_KV_CACHE_LAYOUTS:
             raise ValueError(f"Indexer KPool cache does not support KV cache layout {layout.name}.")
         if spec.num_kv_heads != 1:
             raise ValueError(f"Indexer KPool cache requires one KV head, got {spec.num_kv_heads}.")
@@ -910,10 +908,6 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         self._tail_inputs: dict[int, dict[str, torch.Tensor]] = {}
         self._pool_size = kv_cache_spec.compress_ratio
         self._page_rows = kv_cache_spec.page_size_bytes // (2 * kv_cache_spec.head_size * 4)
-        use_hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None
-        self._hisparse_tail_layer = (
-            vllm_config.compilation_config.static_forward_context[layer_names[0]] if use_hisparse else None
-        )
         self._lookahead = self.block_size > self._pool_size
 
     def build(
@@ -963,8 +957,8 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
             max_query_len = max(max_query_len, max_decode_query_len(self.vllm_config))
         retained_width = min(self.block_size, max_query_len) if self._lookahead else 0
         page_rows = self._page_rows
-        if self._hisparse_tail_layer is not None:
-            (tail,) = self._hisparse_tail_layer.kv_cache
+        if is_hisparse_enabled(self.vllm_config):
+            (tail,) = self.vllm_config.compilation_config.static_forward_context[self.layer_names[0]].kv_cache
             # The logical ring lives inside a shared block-outermost slab.
             page_rows, remainder = divmod(tail.stride(0), tail.shape[-1])
             if remainder:
@@ -1038,7 +1032,7 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
+        return _SUPPORTED_KV_CACHE_LAYOUTS
 
     @staticmethod
     def get_runtime_shapes_and_dtypes(
@@ -1049,7 +1043,7 @@ class AscendIndexerKPoolTailBackend(AttentionBackend):
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """Describe the per-request FP32 [k | gate] tail ring over shared small pages."""
         del kernel_block_size
-        if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC):
+        if layout not in _SUPPORTED_KV_CACHE_LAYOUTS:
             raise ValueError(f"Indexer KPool tail cache does not support KV cache layout {layout.name}.")
         return ((num_blocks, spec.ring_capacity, 2 * spec.head_size),), (spec.dtype,)
 
@@ -1077,7 +1071,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
 
     _head_weight_f32: torch.Tensor | None
     _kg_weight: torch.Tensor | None
-    use_hisparse_topk = False
+    use_hisparse = False
 
     def __init__(self, vllm_indexer: nn.Module, qk_rope_head_dim: int) -> None:
         super().__init__()
@@ -1107,8 +1101,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self.kpool_int8 = getattr(self.k_cache, "dtype", torch.bfloat16) == torch.int8
         self.tail_cache: Any = vllm_indexer.tail_cache
         self.topk_indices_buffer: torch.Tensor | None = vllm_indexer.topk_indices_buffer
-        attention_config = getattr(vllm_indexer.vllm_config, "attention_config", None)
-        self.use_hisparse_topk = getattr(attention_config, "hisparse_config", None) is not None
+        self.use_hisparse = is_hisparse_enabled(vllm_indexer.vllm_config)
         # Reserve the shared exchange workspace at model-build time: backend
         # init runs before the memory profile on every runner, so the KV-cache
         # budget accounts for the worst sharded step even when profiling skips
@@ -1416,7 +1409,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 raise ValueError("GLM KPool output buffer requires int32 contiguous columns on the query device.")
             if self.topk_indices_buffer.shape[0] < num_tokens or self.topk_indices_buffer.shape[1] < output_width:
                 raise ValueError("GLM KPool output buffer must cover the token rows and top-k width.")
-            if self.use_hisparse_topk:
+            if self.use_hisparse:
                 result_width = self.topk_indices_buffer.shape[1]
         if self.index_kpool <= 0 or self.topk_tokens <= 0 or self.topk_tokens % self.index_kpool:
             raise ValueError("KPool top-k must be divisible by its positive pool size.")

@@ -1198,18 +1198,6 @@ def _setup_worker_and_scheduler(
                 "vllm_ascend.core.batch_job_aware_scheduler.BatchJobAwareScheduler"
             )
 
-    scheduler = vllm_config.scheduler_config
-    if (
-        scheduler.scheduler_cls is None
-        and getattr(vllm_config.kv_transfer_config, "kv_connector", None) == "HiSparseConnector"
-        and vllm_config.cache_config.enable_prefix_caching
-    ):
-        from vllm_ascend.hisparse import supports_pooled_hisparse
-
-        if supports_pooled_hisparse(vllm_config):
-            name = "PooledHiSparseAsyncScheduler" if scheduler.async_scheduling else "PooledHiSparseScheduler"
-            scheduler.scheduler_cls = f"vllm_ascend.hisparse.scheduler.{name}"
-
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
 
 

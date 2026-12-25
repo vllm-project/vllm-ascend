@@ -19,15 +19,14 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import (
     AlignedKVCacheTensor,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
-    is_pooled_hisparse_indexer,
 )
 from vllm_ascend.hisparse.layout import HISPARSE_PAGE_TYPES, get_hisparse_layout
+from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
 
 # Ascend PA_BSND requires block_size >= 16 and divisible by 16.
 PA_BLOCK_ALIGNMENT = 16
@@ -121,13 +120,7 @@ def prepare_hisparse_cache_views(
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
     _bind_dspark_views(kv_cache_config, prepared_caches, forward_context)
-    for group in kv_cache_config.kv_cache_groups:
-        for name, spec in get_group_layer_layouts(group).items():
-            if is_pooled_hisparse_indexer(spec):
-                prepared_caches[name] = _quantized_indexer_views(prepared_caches[name], spec)
-            elif isinstance(spec, AscendIndexerKPoolTailSpec):
-                prepared_caches[name] = (prepared_caches[name].squeeze(1),)
-    _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
+    _bind_indexer_views(prepared_caches, _get_indexer_view_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
         tensor.size = tensor.logical_size
@@ -191,7 +184,10 @@ def resolve_ascend_hisparse_specs(
     resolved_specs, resolved_configs = layout.resolve_specs(
         vllm_config, kv_cache_spec, attn_layers, configs, c8_sources
     )
-    row_bytes = next(iter(c8_sources.values())).head_size if c8_sources else None
+    row_widths = {spec.head_size for spec in c8_sources.values()}
+    if len(row_widths) > 1:
+        raise ValueError(f"Mixed HiSparse C8 row widths are not supported: {sorted(row_widths)}.")
+    row_bytes = next(iter(row_widths)) if row_widths else None
     aligned_specs = align_hisparse_indexer_specs(resolved_specs, packed_row_bytes=row_bytes)
     final_specs = layout.finalize_specs(vllm_config, aligned_specs)
     resolved_configs = {name: replace(config, spec=final_specs[name]) for name, config in resolved_configs.items()}
@@ -209,6 +205,17 @@ def get_hisparse_indexer_specs(
                 indexer_specs[name] = spec
 
     return indexer_specs
+
+
+def _get_indexer_view_specs(kv_cache_config: KVCacheConfig) -> dict[str, KVCacheSpec]:
+    """Collect Ascend SFA indexer, pooled KPool indexer, and KPool tail specs."""
+    return {
+        name: spec
+        for group in kv_cache_config.kv_cache_groups
+        for name, spec in group.kv_cache_specs.items()
+        if isinstance(spec, (AscendSFAIndexerCacheSpec, AscendIndexerKPoolTailSpec))
+        or is_pooled_hisparse_indexer(spec)
+    }
 
 
 def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) -> tuple[torch.Tensor, ...]:
@@ -306,11 +313,20 @@ def write_hisparse_indexer_c8(key, scale, values, scales, slots) -> None:
 
 
 def _bind_indexer_views(
-    kv_caches: dict[str, Any], indexer_specs: dict[str, AscendSFAIndexerCacheSpec], forward_context: dict[str, Any]
+    kv_caches: dict[str, Any],
+    indexer_specs: Mapping[str, KVCacheSpec],
+    forward_context: dict[str, Any],
 ) -> None:
     block_strides = []
     for name, spec in indexer_specs.items():
         cache = kv_caches[name]
+        if is_pooled_hisparse_indexer(spec):
+            kv_caches[name] = _quantized_indexer_views(cache, spec)
+            continue
+        if isinstance(spec, AscendIndexerKPoolTailSpec):
+            kv_caches[name] = (cache.squeeze(1),)
+            continue
+        assert isinstance(spec, AscendSFAIndexerCacheSpec)
         # The indexer kernels address dense pages. Expand the view over the
         # shared slab and let the layer scale its block IDs and write slots.
         if cache.ndim != 4 or cache.shape[1] != spec.num_kv_heads:
