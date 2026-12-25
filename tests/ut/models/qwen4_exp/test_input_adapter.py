@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import ast
 import sys
-from pathlib import Path
+from functools import partial
 from types import ModuleType, SimpleNamespace
 from typing import Any, TypedDict
 
 import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp import input_adapter
+from vllm_ascend.models.qwen4_exp import input_adapter, model_state
 
 
 class _MetadataCalls(TypedDict):
@@ -40,12 +39,13 @@ def _load_adapter(monkeypatch):
     monkeypatch.setitem(sys.modules, "cann_ops_transformer", ModuleType("cann_ops_transformer"))
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "lightning_indexer_metadata", lightning_metadata, raising=False)
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", gbsa_metadata)
-    return input_adapter.Qwen4ExpPreparedInputAdapter, calls
+    return partial(input_adapter.Qwen4ExpPreparedInputAdapter, max_num_tokens=16), calls
 
 
 class AscendQwen4ExpQSAAttention:
     def __init__(self):
         self.layer_name = "model.layers.0.self_attn"
+        self.hisparse_cache = None
         # The adapter attaches this fixed-address buffer before model replay.
         # Keep the annotation uninitialized so the stub matches that lifecycle.
         self._qsa_prepared_cos_sin: torch.Tensor
@@ -85,7 +85,7 @@ class _RotaryDelegate(torch.nn.Module):
 
 def test_qli_read64_refreshes_paired_pages_and_falls_back_for_strided_cache():
     layer = AscendQwen4ExpQSAAttention()
-    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer])
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=4)
     cache = layer.indexer.compressed_key_cache
     cache.cache_config = SimpleNamespace(block_size=1792)
     keys = torch.empty(56, 32, 1, 64, dtype=torch.uint8)
@@ -182,6 +182,60 @@ def test_one_dimensional_positions_keep_fixed_address(monkeypatch):
 
     assert layer._qsa_prepared_cos_sin.shape == (4, 8)
     assert layer._qsa_prepared_cos_sin.data_ptr() == pointer
+
+
+@pytest.mark.parametrize("axes", [1, 3])
+def test_rope_reuses_contiguous_storage_across_token_counts(axes):
+    first = AscendQwen4ExpQSAAttention()
+    second = AscendQwen4ExpQSAAttention()
+    second.rotary_emb = first.rotary_emb
+    cache = first.rotary_emb.cos_sin_cache
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([first, second], max_num_tokens=16)
+    positions = torch.arange(axes * 16, dtype=torch.int32).view(axes, 16).squeeze(0)
+    positions[..., 0] = -10
+    positions[..., -1] = cache.shape[0]
+    pointers = set()
+    for tokens in (2, 16, 1, 0, 9, 2):
+        positions = positions + 1
+        adapter.prepare_positions(positions, tokens)
+        prepared = first._qsa_prepared_cos_sin
+        assert second._qsa_prepared_cos_sin is prepared
+        assert prepared.is_contiguous()
+        torch.testing.assert_close(prepared, cache[positions[..., :tokens].clamp(0, cache.shape[0] - 1)])
+        pointers.add(prepared.untyped_storage().data_ptr())
+
+    assert len(pointers) == len(adapter._rope_buffers) == 1
+    assert prepared.untyped_storage().nbytes() == axes * 16 * cache.shape[-1] * cache.element_size()
+    for tokens in (-1, 16):
+        with pytest.raises(ValueError, match="position length"):
+            adapter.prepare_positions(positions[..., :15], tokens)
+    assert first._qsa_prepared_cos_sin is prepared
+
+
+def test_rope_rejects_mismatched_gather_shape_before_out_resize():
+    layer = AscendQwen4ExpQSAAttention()
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=4)
+    adapter.prepare_positions(torch.arange(2), 2)
+    storage = next(iter(adapter._rope_buffers.values()))
+    # Simulate an undersized view. index_select(out=...) would resize it.
+    storage.resize_(2, 8)
+    with pytest.raises(RuntimeError, match="RoPE gather shape"):
+        adapter.prepare_positions(torch.arange(4), 4)
+
+
+def test_rope_buffers_are_separate_for_distinct_caches_dtypes_and_layouts():
+    first, second, third = (AscendQwen4ExpQSAAttention() for _ in range(3))
+    second.rotary_emb.cos_sin_cache.add_(1)
+    third.rotary_emb = first.rotary_emb
+    third.q_norm.weight = third.q_norm.weight.half()
+    layers = [first, second, third]
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter(layers, max_num_tokens=8)
+    for positions in (torch.arange(8), torch.arange(24).view(3, 8)):
+        adapter.prepare_positions(positions, 8)
+        for layer in layers:
+            expected = layer.rotary_emb.cos_sin_cache[positions].to(layer.q_norm.weight.dtype)
+            torch.testing.assert_close(layer._qsa_prepared_cos_sin, expected)
+    assert len({storage.data_ptr() for storage in adapter._rope_buffers.values()}) == 6
 
 
 def test_full_graph_metadata_uses_padded_geometry_and_fixed_address(monkeypatch):
@@ -380,87 +434,51 @@ def test_persistent_metadata_shape_error_names_operator_kind(monkeypatch):
         adapter._persistent_metadata(("gbsa", "signature"), torch.zeros(3, dtype=torch.int32))
 
 
-def _load_model_state_prepare_inputs(base_cls):
-    source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/model_state.py"
-    module = ast.parse(source.read_text())
-    state = next(
-        node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "AscendQwen4ExpModelState"
+@pytest.mark.parametrize("budget,capture,tp,capacity", [(7, None, 4, 8), (16, 4, 1, 16), (7, 9, 4, 12)])
+def test_model_state_prepares_padded_positions_within_rope_capacity(monkeypatch, budget, capture, tp, capacity):
+    def init_parent(state, *args):
+        state.uses_ngram_embedding = False
+        state.max_num_tokens = budget
+
+    layer = AscendQwen4ExpQSAAttention()
+    monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {layer.layer_name: layer})
+    parent = model_state.Qwen4ExpModelState
+    monkeypatch.setattr(parent, "__init__", init_parent)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=capture),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
     )
-    method = next(node for node in state.body if isinstance(node, ast.FunctionDef) and node.name == "prepare_inputs")
-    wrapper = ast.parse("class _TestState(_Base):\n    pass\n").body[0]
-    assert isinstance(wrapper, ast.ClassDef)
-    wrapper.body = [method]
-    namespace = {"_Base": base_cls, "Any": object}
-    compiled = ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[]))
-    exec(compile(compiled, str(source), "exec"), namespace)
-    return namespace["_TestState"]
+    state = model_state.AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
+    batch = SimpleNamespace(positions=torch.arange(capacity + 1), num_tokens_after_padding=capacity)
+    model_inputs = {}
+    cache = layer.rotary_emb.cos_sin_cache
+    if capture is not None:
+        dummy = torch.zeros(3, capture, dtype=torch.long)
+        monkeypatch.setattr(parent, "prepare_dummy_inputs", lambda *_: {"positions": dummy})
+        state.prepare_dummy_inputs(1, capture)
+        captured = layer._qsa_prepared_cos_sin
+        torch.testing.assert_close(captured, cache[dummy])
+        model_inputs["positions"] = torch.arange(3 * (capacity + 1)).view(3, -1)
 
+    monkeypatch.setattr(parent, "prepare_inputs", lambda *_: model_inputs)
+    if capture is not None:
+        # Native replay gathers RoPE rows in the graph. After invalidation
+        # the ordinary path must refresh the same buffer with real positions.
+        monkeypatch.setattr(state, "_native_decode_cache", (("request", 0), 5, {}), raising=False)
+        assert state.prepare_inputs(batch, None) is model_inputs
+        torch.testing.assert_close(layer._qsa_prepared_cos_sin, cache[dummy])
+        monkeypatch.setattr(state, "_native_decode_cache", None)
 
-class _PreparedPositionRecorder:
-    def __init__(self):
-        self.call = None
+    assert state.prepare_inputs(batch, None) is model_inputs
+    positions = model_inputs.get("positions", batch.positions)
+    prepared = layer._qsa_prepared_cos_sin
+    torch.testing.assert_close(prepared, cache[positions[..., :capacity]])
+    if capture is not None:
+        assert prepared.data_ptr() == captured.data_ptr()
 
-    def prepare_positions(self, positions, num_tokens):
-        self.call = (positions, num_tokens)
-
-
-def test_model_state_prepares_forward_mrope_positions():
-    model_positions = torch.arange(12).reshape(3, 4)
-
-    class _Base:
-        def prepare_inputs(self, input_batch, req_states):
-            del input_batch, req_states
-            return {"positions": model_positions}
-
-    state = _load_model_state_prepare_inputs(_Base)()
-    state.qsa_prepared_input_adapter = _PreparedPositionRecorder()
-    raw_positions = torch.arange(4)
-    input_batch = SimpleNamespace(positions=raw_positions, num_tokens_after_padding=2)
-
-    result = state.prepare_inputs(input_batch, object())
-
-    assert result["positions"] is model_positions
-    assert state.qsa_prepared_input_adapter.call == (
-        model_positions,
-        2,
-    )
-
-
-def test_native_decode_skips_redundant_rope_rows_and_resumes_after_invalidation():
-    positions = torch.arange(3).reshape(3, 1)
-
-    class _Base:
-        def prepare_inputs(self, input_batch, req_states):
-            return {"positions": positions}
-
-    state = _load_model_state_prepare_inputs(_Base)()
-    state.qsa_prepared_input_adapter = _PreparedPositionRecorder()
-    batch = SimpleNamespace(positions=positions[0], num_tokens_after_padding=1)
-    state._native_decode_cache = (("request", 0), 5, {})
-    assert state.prepare_inputs(batch, object())["positions"] is positions
-    assert state.qsa_prepared_input_adapter.call is None
-    state._native_decode_cache = None
-    state.prepare_inputs(batch, object())
-    assert state.qsa_prepared_input_adapter.call == (positions, 1)
-
-
-def test_model_state_falls_back_to_scheduler_positions():
-    class _Base:
-        def prepare_inputs(self, input_batch, req_states):
-            del input_batch, req_states
-            return {}
-
-    state = _load_model_state_prepare_inputs(_Base)()
-    state.qsa_prepared_input_adapter = _PreparedPositionRecorder()
-    raw_positions = torch.arange(4)
-    input_batch = SimpleNamespace(positions=raw_positions, num_tokens_after_padding=2)
-
-    state.prepare_inputs(input_batch, object())
-
-    assert state.qsa_prepared_input_adapter.call == (
-        raw_positions,
-        2,
-    )
+    batch.num_tokens_after_padding = capacity + 1
+    with pytest.raises(ValueError, match="exceed the token capacity"):
+        state.prepare_inputs(batch, None)
 
 
 @pytest.mark.parametrize("full_graph", [False, True])

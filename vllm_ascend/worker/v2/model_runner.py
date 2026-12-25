@@ -343,6 +343,13 @@ class NPUModelRunner(GPUModelRunner):
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
         return AscendPCPManager
 
+    def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
+        from vllm_ascend.lora.utils import finalize_mla_lora
+
+        model = super().load_lora_model(model, vllm_config, device)
+        finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None)
+        return model
+
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)
         from vllm_ascend.model_executor.warmup.nz_warmup import (
@@ -821,6 +828,7 @@ class NPUModelRunner(GPUModelRunner):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
@@ -848,7 +856,9 @@ class NPUModelRunner(GPUModelRunner):
         if dummy_run and self.model_state.force_draft:
             scheduler_output.skip_drafts = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
-        profile_kwargs = {"randomize_inputs": randomize_inputs}
+        profile_kwargs: dict[str, Any] = {"randomize_inputs": randomize_inputs}
+        if not vllm_version_is("0.35.0"):
+            profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))

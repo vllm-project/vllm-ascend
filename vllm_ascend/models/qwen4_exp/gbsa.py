@@ -114,11 +114,18 @@ def qsa_gbsa_attention(
         )
         if output.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("QSA MX output must be FP16/BF16")
-        for scale, shape in zip((q_scale, k_scale, v_scale), expected_shapes):
+        for scale, shape, is_paged in zip((q_scale, k_scale, v_scale), expected_shapes, (False, True, True)):
             if scale.shape != shape:
                 raise ValueError("QSA MX scale shapes do not match the GBSA contract")
-            if scale.dtype != torch.float8_e8m0fnu or not scale.is_contiguous():
-                raise ValueError("QSA MX scales must be contiguous E8M0 tensors")
+            if scale.dtype != torch.float8_e8m0fnu:
+                raise ValueError("QSA MX scales must be E8M0 tensors")
+            if is_paged:
+                if not scale[:1].is_contiguous():
+                    raise ValueError("QSA MX paged scales must have contiguous page contents")
+            elif not scale.is_contiguous():
+                raise ValueError("QSA MX Q scale must be a contiguous E8M0 tensor")
+        if not v_scale.is_contiguous() and v_scale.shape[0] > 1 and (v_scale.stride(0) * v_scale.element_size()) % 512:
+            raise ValueError("QSA MX V scale page stride must be aligned to 512 bytes for CANN GBSA")
     elif k_scale is not None or v_scale is not None:
         raise ValueError("QSA MX GBSA requires all three scales")
     elif query.dtype not in (torch.float16, torch.bfloat16):

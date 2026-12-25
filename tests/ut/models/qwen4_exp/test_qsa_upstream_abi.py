@@ -722,7 +722,8 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
         ),
     )
     step_metadata = {"main": main_view, "raw": raw, "indexer": read}
-    input_adapter.Qwen4ExpPreparedInputAdapter([layer]).prepare_attention_metadata(step_metadata, full_graph=False)
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=len(indices))
+    adapter.prepare_attention_metadata(step_metadata, full_graph=False)
     assert not hasattr(read, "qsa_lightning_v2_metadata") and not hasattr(main_view, "qsa_gbsa_metadata")
     monkeypatch.delattr("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton.prepare_qsa_lengths")
     config.compilation_config.static_forward_context["main"] = layer
@@ -744,13 +745,15 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
 def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, speculative_config):
     def init_parent(state, *args):
         state.uses_ngram_embedding = False
+        state.max_num_tokens = 4
 
     monkeypatch.setattr(model_state.Qwen4ExpModelState, "__init__", init_parent)
     layer = SimpleNamespace(layer_name="qsa", rotary_emb=None, hisparse_cache=object())
     monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {"qsa": layer})
     config = SimpleNamespace(
         speculative_config=speculative_config,
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, data_parallel_size=1),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, data_parallel_size=1, tensor_parallel_size=1),
     )
     state = AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
     state.vllm_config = config
@@ -1219,7 +1222,7 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, lay
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", generate)
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
     monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
-    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([])
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([], max_num_tokens=query.shape[0])
     adapter._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
     impl = qsa.AscendQSAImpl(2, 128, 128**-0.5, 1, "auto")
     impl._dispatch_qsa(

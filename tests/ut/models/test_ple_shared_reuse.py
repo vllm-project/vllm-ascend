@@ -288,6 +288,7 @@ def test_remote_model_state_prepares_rows_before_graph(monkeypatch):
 
     def fake_upstream_init(self, *args, **kwargs):
         self.uses_ngram_embedding = False
+        self.max_num_tokens = 8
 
     monkeypatch.setattr(model_state.Qwen4ExpModelState, "__init__", fake_upstream_init)
     inputs = {"query_start_loc": "starts", "ngram_context": "context"}
@@ -307,7 +308,10 @@ def test_remote_model_state_prepares_rows_before_graph(monkeypatch):
     layer.eos_token_id, layer.heads_per_ngram = 9, 2
     model = torch.nn.Module()
     model.layer = layer
-    cfg = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}, max_cudagraph_capture_size=None),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
     state = model_state.AscendQwen4ExpModelState(cfg, model, None, torch.device("cpu"))
     batch = SimpleNamespace(num_reqs=1, input_ids=torch.tensor([[1, 2]]), positions=None, num_tokens_after_padding=1)
     assert state.prepare_inputs(batch, None) is inputs
