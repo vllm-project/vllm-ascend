@@ -20,7 +20,7 @@ hardware_notes:
   ascend_910b:
     title: vLLM Ascend A2 image required
     body: |-
-      Pin quay.io/ascend/vllm-ascend:qwen4-35b-a3b (A2) - the NVIDIA pip wheel cannot run on Ascend NPU.
+      Pin quay.io/ascend/vllm-ascend:nightly-main (A2) - the NVIDIA pip wheel cannot run on Ascend NPU.
       W4A8 (ModelSlim) served on Ascend NPU with TP2, checkpoint via ModelScope.
       Set HCCL_BUFFSIZE=1024 before launch.
 notes:
@@ -50,6 +50,16 @@ notes:
       ```bash
       curl --fail http://127.0.0.1:8062/v1/models
       ```
+  - title: Set a 1M-token context limit
+    when:
+      hardware: [ascend_910c, ascend_950dt]
+      strategies: [pd_cluster]
+      variants: [ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]
+    body: |-
+      For long requests, replace `--max-model-len 135168` (A3) or `--max-model-len 143360` (950DT)
+      with `--max-model-len 1000000` in both the Prefill and Decode commands.
+      This limit includes the prompt and generated tokens. Check that both roles
+      have enough KV cache for the target length before increasing concurrency.
   - when: {hardware: [ascend_910c, ascend_950dt], variants: [ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]}
     title: Optional static kernel for higher decode performance
     body: |-
@@ -135,13 +145,13 @@ presets:
       - '--master-port'
       - '29950'
       - '--block-size'
-      - '1024'
+      - '2048'
       - '--max-model-len'
       - '1048576'
       - '--max-num-seqs'
       - '8'
       - '--max-num-batched-tokens'
-      - '8192'
+      - '4096'
       - '--gpu-memory-utilization'
       - '0.9'
       - '--enable-chunked-prefill'
@@ -213,12 +223,14 @@ presets:
       - 'ascend'
       - '--kv-cache-dtype'
       - 'auto'
+      - '--block-size'
+      - '2048'
       - '--max-model-len'
       - '135168'
       - '--max-num-seqs'
       - '64'
       - '--max-num-batched-tokens'
-      - '8192'
+      - '4096'
       - '--gpu-memory-utilization'
       - '0.9'
       - '--async-scheduling'
@@ -231,7 +243,7 @@ presets:
       PYTHONHASHSEED: '0'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       VLLM_ASCEND_PLE_BACKEND: torch
-      VLLM_KV_CACHE_LAYOUT: BLHNC
+      VLLM_KV_CACHE_LAYOUT: LBHNC
       VLLM_LOGGING_LEVEL: INFO
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
       ACL_OP_INIT_MODE: '1'
@@ -553,13 +565,14 @@ presets:
          ```
 variants:
   ascend_w4a8:
-    model_id: Eco-Tech/Qwen4-35B-A3B-w4a8
+    model_id: Eco-Tech/Qwen4-35B-A3B-w4a8-mtp
     hub: modelscope
     precision: int4
     vram_minimum_gb: 48
     label: W4A8 (Ascend 910B)
     supported_hardware: [ascend_910b]
     supported_frontends: [python]
+    supported_features: [reasoning, tool_calling, spec_decoding]
     tp:
       ascend_910b: 2
     hardware_overrides:
@@ -591,7 +604,7 @@ variants:
           OMP_NUM_THREADS: '1'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           OPENBLAS_NUM_THREADS: '1'
-        docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b
+        docker_image: quay.io/ascend/vllm-ascend:nightly-main
         docker_serve_command: vllm serve
         docker_shm_size: "128g"
         install:
@@ -645,7 +658,7 @@ variants:
           OMP_NUM_THREADS: '1'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           OPENBLAS_NUM_THREADS: '1'
-        docker_image: quay.io/ascend/vllm-ascend:qwen4-35b-a3b
+        docker_image: quay.io/ascend/vllm-ascend:nightly-main
         docker_serve_command: vllm serve
         docker_shm_size: "128g"
         install:
@@ -689,7 +702,7 @@ variants:
       PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
-      VLLM_KV_CACHE_LAYOUT: 'BLHNC'
+      VLLM_KV_CACHE_LAYOUT: 'LBHNC'
       VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_950dt:
@@ -703,7 +716,7 @@ guide_sections:
   ascend: |-
     ### Huawei Atlas 800I A2 (Ascend 910B) W4A8 (vLLM Ascend)
 
-    Verified with `quay.io/ascend/vllm-ascend:qwen4-35b-a3b` (A2 image) on Atlas 800I A2 (Ascend 910B), TP2, W4A8 (ModelSlim) checkpoint via ModelScope. Reference: official A2 deployment tutorial.
+    Verified with `quay.io/ascend/vllm-ascend:nightly-main` (A2 image) on Atlas 800I A2 (Ascend 910B), TP2, W4A8 (ModelSlim) checkpoint via ModelScope. Reference: official A2 deployment tutorial.
 
     ```bash
     export VLLM_USE_MODELSCOPE=True
@@ -716,7 +729,7 @@ guide_sections:
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8 \
+    vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8-mtp \
       --quantization ascend \
       --enable-auto-tool-choice \
       --tool-call-parser qwen4 \

@@ -176,8 +176,6 @@ variants:
       - '--trust-remote-code'
       - '--quantization'
       - ascend
-    extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
     hardware_overrides:
       ascend_910b: *container_a2
       ascend_910c: *container_a3
@@ -210,31 +208,11 @@ variants:
       - ascend
       - '--enable-prefix-caching'
     extra_env:
-      VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_OP_EXPANSION_MODE: AIV
     hardware_overrides:
       ascend_950dt: *container_dt
 presets:
-  ascend_910b_core_python:
-    label: A2 core checkpoints (Python)
-    hardware: ascend_910b
-    variants: [default, bf16]
-    default: true
-    select: {frontend: python}
-  ascend_910c_core_python:
-    label: A3 core checkpoints (Python)
-    hardware: ascend_910c
-    variants: [default, bf16]
-    default: true
-    select: {frontend: python}
-  ascend_950dt_core_python:
-    label: 950DT core checkpoints (Python)
-    hardware: ascend_950dt
-    variants: [default, bf16]
-    default: true
-    select: {frontend: python}
-
   ascend_a2_w8a8_colocated:
     label: A2 W8A8 · 2 nodes · TP8 × DP2
     hardware: ascend_910b

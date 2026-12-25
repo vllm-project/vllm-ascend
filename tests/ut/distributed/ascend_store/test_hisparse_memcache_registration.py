@@ -12,6 +12,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheGroupRole,
     KVCacheLayout,
     KVCacheTensor,
@@ -19,7 +20,6 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
@@ -518,7 +518,6 @@ def test_register_hisparse_views_requires_sized_host_pool():
         from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager as HiSparseHostManager
     else:
         from vllm.v1.core.single_type_kv_cache_manager import HiSparseHostManager
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
     source = KVCacheGroup.from_layers({"source": HiSparseHostManager.layer_config(spec)}, host_resident=True)
     worker = KVPoolWorker.__new__(KVPoolWorker)
@@ -540,7 +539,9 @@ def test_hisparse_late_view_failure_leaves_all_bindings_untouched(failure):
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
     )
     tensors = [KVCacheTensor(size, names[:2], 32768, size), KVCacheTensor(size, names[2:], 32768, size)]
-    config = KVCacheConfig(1, tensors, [KVCacheGroupSpec(names, spec)])
+    config = KVCacheConfig(
+        1, tensors, [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in names})]
+    )
     slab = torch.zeros(padded_size, dtype=torch.int8)
     typed = slab[:size].view(torch.bfloat16).view(3, 1, 1, 128, 128)
     original = dict(zip(names, typed.unbind(), strict=True))
@@ -713,15 +714,9 @@ def test_hisparse_rejects_partial_chunk_saves():
         AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
 
 
-@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
-@pytest.mark.parametrize(
-    ("extra_config", "error"),
-    [
-        pytest.param({}, r"timed-out PUT.*backend=memcache.*host_tcp", id="default-mooncake"),
-        pytest.param({"backend": "yuanrong"}, "does not support mixed Host/Device bulk transfers", id="yuanrong"),
-    ],
-)
-def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, extra_config, error):
+@pytest.fixture
+def hisparse_pool(request):
+    extra_config = request.param
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(rank=1),
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True)),
@@ -736,8 +731,79 @@ def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, extra_
     with (
         patch(f"{module}.create_kv_pool_scheduler") as scheduler,
         patch(f"{module}.create_kv_pool_worker") as worker,
-        pytest.raises(ValueError, match=error),
     ):
+        yield config, cache, scheduler, worker
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize("hisparse_pool", [{}, {"backend": "mooncake"}], indirect=True, ids=["default", "explicit"])
+@pytest.mark.parametrize(
+    "resources",
+    [
+        '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub_ctp"}',
+        '{"comm_resource_config.protocol_desc":"ub_ctp"}',
+        '{"store":{"comm_resource_config.protocol_desc":"ub_ctp"}}',
+        '{"comm_resource_config.protocol_desc":"ub","store":{"comm_resource_config.protocol_desc":"ub_ctp"}}',
+        '{"comm_resource_config.protocol_desc":["ub_ctp:device","ub_ctp:host"]}',
+        '{"store":{"comm_resource_config.protocol_desc":["ub_ctp:host","ub_ctp:device"]}}',
+    ],
+)
+def test_hisparse_accepts_mooncake_ub_ctp(role, hisparse_pool, resources, monkeypatch):
+    monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", resources)
+    config, cache, scheduler, worker = hisparse_pool
+    with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger") as log:
+        connector = AscendStoreConnector(config, role, cache)
+    log.warning.assert_not_called()
+    assert connector.backend_name == "mooncake"
+    if role == KVConnectorRole.SCHEDULER:
+        assert connector.connector_scheduler is scheduler.return_value
+        worker.assert_not_called()
+    else:
+        assert connector.connector_worker is worker.return_value
+        scheduler.assert_not_called()
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize("hisparse_pool", [{}], indirect=True)
+@pytest.mark.parametrize(
+    "resources",
+    [
+        None,
+        "[]",
+        '{"store":null}',
+        '{"store":{"comm_resource_config.protocol_desc":["ub_ctp:device"]}}',
+        '{"comm_resource_config.link_priority":"PEER2PEER"}',
+        '{"comm_resource_config.protocol_desc":["ub_ctp:device"]}',
+        '{"comm_resource_config.protocol_desc":["ub_ctp:host"]}',
+        '{"comm_resource_config.protocol_desc":"ub_ctp","store":{"comm_resource_config.qos":4}}',
+        '{"comm_resource_config.link_priority":"PEER2PEER","comm_resource_config.protocol_desc":"ub"}',
+    ],
+)
+def test_hisparse_warns_on_other_mooncake_transports(role, hisparse_pool, resources, monkeypatch):
+    if resources is None:
+        monkeypatch.delenv("ASCEND_GLOBAL_RESOURCE_CONFIG", raising=False)
+    else:
+        monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", resources)
+    config, cache, scheduler, worker = hisparse_pool
+    with patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger") as log:
+        AscendStoreConnector(config, role, cache)
+    log.warning.assert_called_once()
+    assert "ub_ctp:host and ub_ctp:device" in log.warning.call_args.args[0]
+    (scheduler if role == KVConnectorRole.SCHEDULER else worker).assert_called_once()
+
+
+@pytest.mark.parametrize("role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER])
+@pytest.mark.parametrize(
+    ("hisparse_pool", "error"),
+    [
+        pytest.param({"backend": "mooncake_memfabric"}, "timed-out PUT", id="direct-memfabric"),
+        pytest.param({"backend": "yuanrong"}, "does not support mixed Host/Device bulk transfers", id="yuanrong"),
+    ],
+    indirect=["hisparse_pool"],
+)
+def test_hisparse_rejects_incompatible_backend_before_creating_pool(role, hisparse_pool, error):
+    config, cache, scheduler, worker = hisparse_pool
+    with pytest.raises(ValueError, match=error):
         AscendStoreConnector(config, role, cache)
     scheduler.assert_not_called()
     worker.assert_not_called()

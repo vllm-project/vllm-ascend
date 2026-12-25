@@ -4,14 +4,14 @@
 
 import torch
 import torch_npu
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import GroupCoordinator, get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import ColumnParallelLinear, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kMxfp8Dynamic
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.models.common.ops.fused_norm_quant import get_ascend_input_quant_key
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, AscendDeviceType, get_ascend_device_type
 
 try:
     from cann_ops_transformer import all_gather_quant_matmul
@@ -75,6 +75,27 @@ def is_agmm_supported(layer) -> bool:
     )
 
 
+def try_pcp_all_gather_matmul(layer, x: torch.Tensor, group: GroupCoordinator) -> torch.Tensor | None:
+    if not isinstance(layer, ColumnParallelLinear) or layer.gather_output or layer.bias is not None:
+        return None
+    if not isinstance(layer.quant_method, UnquantizedLinearMethod) or getattr(layer, "custom_op", None) is not None:
+        return None
+    if group.world_size not in (2, 4, 8) or not callable(getattr(torch_npu, "npu_all_gather_base_mm", None)):
+        return None
+    if torch.is_grad_enabled() or x.device.type != "npu" or x.dtype != torch.bfloat16:
+        return None
+    if x.ndim != 2 or not x.numel() or not 256 <= x.shape[1] < 65535:
+        return None
+    weight = getattr(layer, "weight", None)
+    if weight is None or weight.device != x.device or weight.dtype != x.dtype or weight.ndim != 2 or not weight.numel():
+        return None
+    if weight.shape[1] != x.shape[1] or not (weight.is_contiguous() or weight.t().is_contiguous()):
+        return None
+    if torch_npu.get_npu_format(x) == torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_ND:
+        return all_gather_matmul(x.contiguous(), weight.t(), group=group)
+    return None
+
+
 def is_agmm_v3_supported(layer) -> bool:
     """The caller checks MX fusion capability and the packed W8A8 MXFP8 scheme."""
     # The V3 kernel is optional and may be missing from the installed CANN package.
@@ -132,12 +153,23 @@ def init_agmm_v3_context(k: int, min_rows: int) -> int | None:
 
 
 def all_gather_matmul(
-    x: torch.Tensor, weight: torch.Tensor, x_scale: torch.Tensor, weight_scale: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    x_scale: torch.Tensor | None = None,
+    weight_scale: torch.Tensor | None = None,
+    group: GroupCoordinator | None = None,
 ) -> torch.Tensor:
     """Gather INT8 token shards and return this rank's BF16 output columns, including padding."""
-    group = get_tp_group()
+    group = get_tp_group() if group is None else group
     backend = group.device_group._get_backend(torch.device("npu"))
     hcom = backend.get_hccl_comm_name(group.rank_in_group)
+    if x_scale is None and weight_scale is None:
+        output, _ = torch_npu.npu_all_gather_base_mm(
+            x, weight, hcom, group.world_size, gather_output=True, comm_mode="aiv"
+        )
+        return output
+    if x_scale is None or weight_scale is None:
+        raise ValueError("x_scale and weight_scale must be provided together")
     output, _ = torch_npu.npu_all_gather_base_mm(
         x,
         weight,

@@ -1,0 +1,62 @@
+name: PR Labeler
+on:
+  push:
+    branches: ['**']
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  schedule:
+    # Revisit PRs whose mergeability was still unknown after the last scan.
+    - cron: '37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  main:
+    concurrency:
+      # Only coalesce work in the same scope. A PR update can run during a branch scan.
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || 'full' }}
+      cancel-in-progress: false
+    runs-on: linux-cpu-1
+    timeout-minutes: 15
+    steps:
+      - name: Reconcile merge conflict labels
+        # Labeling is best effort. The hourly scan can pick up missed changes.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Omit ref so the Contents API always serves the default branch, even for fork PRs.
+          curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/merge_conflict_label.py" \
+            -o "$RUNNER_TEMP/merge_conflict_label.py"
+          python3 -u "$RUNNER_TEMP/merge_conflict_label.py"
+
+      - name: Fetch path label rules from the PR base branch
+        id: labeler_config
+        if: github.event_name == 'pull_request_target'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            --get --data-urlencode "ref=$BASE_REF" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/labeler.yml" \
+            -o "$RUNNER_TEMP/labeler.yml"
+
+      - name: Sync PR path labels
+        # Avoid the action's default-branch fallback if the base rules could not be fetched.
+        if: steps.labeler_config.outcome == 'success'
+        continue-on-error: true
+        uses: actions/labeler@v7
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          configuration-path: ${{ runner.temp }}/labeler.yml
+          sync-labels: true
