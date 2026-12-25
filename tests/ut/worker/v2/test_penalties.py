@@ -4,13 +4,14 @@
 
 These run on CPU. ``_penalties_kernel`` is replaced by a fake that records the
 grid and arguments instead of launching, so what is under test is everything
-``apply_penalties`` decides before the launch -- the grid, the derived tile
-split, the empty-batch guard -- plus the partition arithmetic the kernel
-mirrors and the specialization policy of the kernel signature.
+``apply_penalties`` decides before the launch -- the adaptive tile size, the
+capped 1D persistent grid, the empty-batch guard, and the fallback switch --
+plus the balanced partition arithmetic the kernel mirrors and the
+specialization policy of the kernel signature.
 
 Device numerics (bit-exactness, dtypes, vocabulary tails, speculative decoding)
 are covered by
-``tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_penality.py``,
+``tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_apply_penalties.py``,
 which needs an NPU and so cannot live here.
 """
 
@@ -22,13 +23,12 @@ import pytest
 import torch
 
 from vllm_ascend.worker.v2.sample import penalties
-from vllm_ascend.worker.v2.sample.penalties import VOCAB_BLOCK_SIZE, apply_penalties
+from vllm_ascend.worker.v2.sample.penalties import _select_vocab_block_size, apply_penalties
 
 # Positional arguments the launcher passes, after the pointer/stride block.
-_VOCAB_SIZE_ARG = -3
-_TOTAL_TILES_ARG = -2
-_TILES_PER_WORKER_ARG = -1
-_NUM_POSITIONAL_ARGS = 15
+_VOCAB_SIZE_ARG = -2
+_TOTAL_TILES_ARG = -1
+_NUM_POSITIONAL_ARGS = 14
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -84,37 +84,48 @@ def fake_kernel(monkeypatch: pytest.MonkeyPatch) -> _FakeKernel:
 
 
 def _set_cores(monkeypatch: pytest.MonkeyPatch, num_cores: int) -> None:
-    """get_vectorcore_num() asserts unless device properties were initialised,
-    which does not happen on CPU, so pin it the way the other worker UTs do."""
+    """Pin VectorCore count on CPU where NPU device properties are unavailable."""
     monkeypatch.setattr(penalties, "get_vectorcore_num", lambda: num_cores)
 
 
 # --------------------------------------------------------------------------
 # Grid
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("num_cores", [1, 48, 64])
+@pytest.mark.parametrize("num_cores", [1, 40, 48, 64])
 @pytest.mark.parametrize("num_tokens", [1, 256])
-def test_grid_is_one_program_per_vector_core(
+def test_grid_is_capped_by_vector_cores_and_total_tiles(
     fake_kernel: _FakeKernel,
     monkeypatch: pytest.MonkeyPatch,
     num_cores: int,
     num_tokens: int,
 ) -> None:
-    """The grid is the core count, independent of batch size.
-
-    This is the property that makes the launch shape stable across serving
-    inputs; the work split moves into the kernel instead of the grid.
-    """
+    """Grid launches at most one persistent program per VectorCore, capped by total_tiles."""
     _set_cores(monkeypatch, num_cores)
-    apply_penalties(*_inputs(num_tokens, 151936))
-    assert fake_kernel.grid == (num_cores,)
+    vocab_size = 151936
+    apply_penalties(*_inputs(num_tokens, vocab_size))
+    block_size = _select_vocab_block_size(num_tokens, vocab_size, num_cores)
+    total_tiles = num_tokens * _cdiv(vocab_size, block_size)
+    assert fake_kernel.grid == (min(num_cores, total_tiles),)
 
 
 def test_empty_batch_does_not_launch(fake_kernel: _FakeKernel, monkeypatch: pytest.MonkeyPatch) -> None:
-    """num_tokens == 0 must return before launching, not launch zero work."""
+    """num_tokens == 0 or vocab_size == 0 must return before launching."""
     _set_cores(monkeypatch, 48)
     apply_penalties(*_inputs(0, 151936))
+    apply_penalties(*_inputs(4, 0))
     assert fake_kernel.calls == []
+
+
+def test_disable_penalties_opt_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Setting VLLM_ASCEND_DISABLE_PENALTIES_OPT=1 routes to the legacy kernel."""
+    opt_fake = _FakeKernel()
+    legacy_fake = _FakeKernel()
+    monkeypatch.setattr(penalties, "_penalties_kernel", opt_fake)
+    monkeypatch.setattr(penalties, "_penalties_kernel_legacy", legacy_fake)
+    monkeypatch.setenv("VLLM_ASCEND_DISABLE_PENALTIES_OPT", "1")
+    apply_penalties(*_inputs(2, 8192))
+    assert opt_fake.calls == []
+    assert len(legacy_fake.calls) == 1
 
 
 # --------------------------------------------------------------------------
@@ -123,12 +134,12 @@ def test_empty_batch_does_not_launch(fake_kernel: _FakeKernel, monkeypatch: pyte
 @pytest.mark.parametrize(
     "num_tokens,vocab_size",
     [
-        (1, 151936),  # 38 blocks, fewer tiles than cores
+        (1, 151936),
         (8, 151936),
         (256, 151936),
-        (8, 152064),  # 38 blocks, different tail
-        (8, 16384),  # 4 blocks, exact multiple of the tile width
-        (8, 1000),  # single block
+        (8, 152064),
+        (8, 16384),
+        (8, 1000),
     ],
 )
 def test_tile_split_matches_the_vocab_blocking(
@@ -140,14 +151,14 @@ def test_tile_split_matches_the_vocab_blocking(
     _set_cores(monkeypatch, 48)
     apply_penalties(*_inputs(num_tokens, vocab_size))
 
-    n_blocks = _cdiv(vocab_size, VOCAB_BLOCK_SIZE)
+    block_size = _select_vocab_block_size(num_tokens, vocab_size, 48)
+    n_blocks = _cdiv(vocab_size, block_size)
     args, kwargs = fake_kernel.args, fake_kernel.kwargs
     assert args is not None and kwargs is not None
     assert len(args) == _NUM_POSITIONAL_ARGS
     assert args[_VOCAB_SIZE_ARG] == vocab_size
     assert args[_TOTAL_TILES_ARG] == num_tokens * n_blocks
-    assert args[_TILES_PER_WORKER_ARG] == _cdiv(num_tokens * n_blocks, 48)
-    assert kwargs == {"NUM_VOCAB_BLOCKS": n_blocks, "BLOCK_SIZE": VOCAB_BLOCK_SIZE}
+    assert kwargs == {"NUM_VOCAB_BLOCKS": n_blocks, "BLOCK_SIZE": block_size}
 
 
 # --------------------------------------------------------------------------
@@ -166,7 +177,7 @@ def _worker_tiles(start: int, end: int, n_blocks: int) -> list[tuple[int, int]]:
     return out
 
 
-@pytest.mark.parametrize("num_cores", [1, 7, 48])
+@pytest.mark.parametrize("num_cores", [1, 7, 40, 48])
 @pytest.mark.parametrize("num_tokens,vocab_size", [(1, 151936), (5, 151936)])
 def test_the_launchers_split_covers_every_tile_exactly_once(
     fake_kernel: _FakeKernel,
@@ -175,31 +186,25 @@ def test_the_launchers_split_covers_every_tile_exactly_once(
     num_tokens: int,
     vocab_size: int,
 ) -> None:
-    """Replay the kernel's loops over the split the launcher actually chose.
-
-    Every tile must be owned by one program: that is why no atomics are needed.
-    The bounds are taken from the recorded launch rather than recomputed, so a
-    change to ``tiles_per_worker`` fails here. The kernel's own indexing is
-    still only mirrored, and is proven on device by the worker-invariance test
-    in tests/e2e/nightly.
-    """
+    """Replay the balanced quotient/remainder partition over the recorded launch."""
     _set_cores(monkeypatch, num_cores)
     apply_penalties(*_inputs(num_tokens, vocab_size))
 
     args, kwargs, grid = fake_kernel.args, fake_kernel.kwargs, fake_kernel.grid
     assert args is not None and kwargs is not None and grid is not None
-    # The recorded arguments are opaque, so narrow them before doing arithmetic.
     total_tiles = args[_TOTAL_TILES_ARG]
-    tiles_per_worker = args[_TILES_PER_WORKER_ARG]
     n_blocks = kwargs["NUM_VOCAB_BLOCKS"]
     assert isinstance(total_tiles, int)
-    assert isinstance(tiles_per_worker, int)
     assert isinstance(n_blocks, int)
 
+    programs = grid[0]
+    quotient = total_tiles // programs
+    remainder = total_tiles % programs
     covered: list[tuple[int, int]] = []
-    for program_idx in range(grid[0]):
-        lo = program_idx * tiles_per_worker
-        covered.extend(_worker_tiles(lo, min(lo + tiles_per_worker, total_tiles), n_blocks))
+    for pid in range(programs):
+        start = pid * quotient + min(pid, remainder)
+        end = start + quotient + (1 if pid < remainder else 0)
+        covered.extend(_worker_tiles(start, end, n_blocks))
 
     expected = {(t, b) for t in range(num_tokens) for b in range(n_blocks)}
     assert len(covered) == len(expected), "a tile is covered twice or not at all"
@@ -210,11 +215,7 @@ def test_the_launchers_split_covers_every_tile_exactly_once(
 # Specialization policy
 # --------------------------------------------------------------------------
 def _kernel_params() -> dict[str, str | None]:
-    """Argument name -> annotation source, read from the module's own AST.
-
-    Read from source rather than from the JITFunction so the assertion does
-    not depend on triton internals, which differ between versions.
-    """
+    """Argument name -> annotation source, read from the module's own AST."""
     tree = ast.parse(inspect.getsource(penalties))
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == "_penalties_kernel":
@@ -223,18 +224,13 @@ def _kernel_params() -> dict[str, str | None]:
 
 
 def test_only_structural_arguments_are_constexpr() -> None:
-    """Workload values stay runtime; only tile geometry is compile-time.
-
-    Every distinct ``tl.constexpr`` value compiles its own kernel, so a value
-    that moves with batch size must not be annotated. ``NUM_VOCAB_BLOCKS`` and
-    ``BLOCK_SIZE`` are fixed per model and shape the loops, so they stay.
-    """
+    """Workload values stay runtime; only tile geometry is compile-time."""
     params = _kernel_params()
     constexpr = {n for n, ann in params.items() if ann and ann.endswith("constexpr")}
     assert constexpr == {"NUM_VOCAB_BLOCKS", "BLOCK_SIZE"}
 
 
-@pytest.mark.parametrize("name", ["vocab_size", "total_tiles", "tiles_per_worker"])
+@pytest.mark.parametrize("name", ["vocab_size", "total_tiles"])
 def test_batch_dependent_arguments_are_runtime(name: str) -> None:
     """These change with the serving input; annotating one would recompile."""
     params = _kernel_params()
