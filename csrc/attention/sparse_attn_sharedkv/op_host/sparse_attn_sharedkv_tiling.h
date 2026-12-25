@@ -159,6 +159,7 @@ TILING_DATA_FIELD_DEF(uint32_t, bmm2ResUbSize);
 TILING_DATA_FIELD_DEF(uint32_t, mBaseSize)
 TILING_DATA_FIELD_DEF(uint32_t, s2BaseSize)
 TILING_DATA_FIELD_DEF(bool, returnSoftmaxLse)
+TILING_DATA_FIELD_DEF(bool, batchInvariant)
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(SparseAttnSharedkvSwaParamsOp, SparseAttnSharedkvSwaParams)
 
