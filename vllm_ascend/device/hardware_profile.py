@@ -164,11 +164,6 @@ class HardwareCapability(Enum):
     INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN = auto()
     # CANN FP8 indexer quantization plus separate page-strided K/scale writes.
     INDEXER_QUANT_CACHE = auto()
-    # Device contract for an indexer cache stored as packed MXFP4 (E2M1 rows with
-    # E8M0 scales): the quantize/write and quantized-indexer operators exist here.
-    # This says nothing about a model's cache layout; the model adapter keeps
-    # validating its own policy (for DeepSeek V4: DSV4_COMPRESSED_CACHE).
-    MXFP4_INDEXER = auto()
     # Prepare per-token INT8 KDA projection inputs before the BFG stream wait.
     KDA_INT8_QUANT_OVERLAP = auto()
     # ACLNN package includes the Kimi decode concat, gated RMSNorm and post-SFA gate.
@@ -611,7 +606,6 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.HISPARSE_URMA_PREFETCH,
                     HardwareCapability.INDEXER_QUANT_CACHE,
-                    HardwareCapability.MXFP4_INDEXER,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,

@@ -140,7 +140,7 @@ class TestDSAMetadataBuilders(TestCase):
                 SimpleNamespace(
                     get_dsa_decode_cu_seqlens_ori_kv=lambda *args: None,
                     get_dsa_decode_cu_seqlens_cmp_kv=lambda *args: None,
-                    get_dsa_lightning_indexer_metadata_op=self.qli_op,
+                    get_dsa_lightning_indexer_metadata=self.qli_op,
                 ),
             )
         )
@@ -329,7 +329,7 @@ class TestDSAMetadataBuilders(TestCase):
             dsa_v1,
             "DeviceOperator",
             SimpleNamespace(
-                get_dsa_lightning_indexer_metadata_op=packaged_op,
+                get_dsa_lightning_indexer_metadata=packaged_op,
             ),
         ):
             result = builder._build_qli_metadata(

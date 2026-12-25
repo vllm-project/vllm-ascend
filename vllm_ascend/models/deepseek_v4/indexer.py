@@ -39,6 +39,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
@@ -58,13 +59,8 @@ from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_dev
 
 INDEX_HEAD_DIM = 128
 # mxfp4 packs two E2M1 values per byte and stores four E8M0 scale bytes per row.
-MXFP4_DATA_BYTES = INDEX_HEAD_DIM // 2  # 64
-MXFP4_SCALE_BYTES = INDEX_HEAD_DIM // 32  # 4
-_INDEXER_KV_DTYPES = {
-    "fp8": torch.float8_e4m3fn,
-    "int8": torch.int8,
-    "mxfp4": torch.uint8,
-}
+MXFP4_INDEX_HEAD_DIM = INDEX_HEAD_DIM // 2  # 64
+MXFP4_SCALE_DIM = INDEX_HEAD_DIM // 32  # 4
 _INDEXER_QUANT_MODE_BY_DTYPE = {
     torch.uint8: 5,
     torch.float8_e4m3fn: 1,
@@ -119,10 +115,14 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
     ``indexer_kv_dtype="auto"`` keeps the historical default (fp8 on A5, int8
     elsewhere). ``mxfp4`` is the opt-in A5 format; it needs both the compressed
     cache flow and the packed-MXFP4 device contract.
+
+    The returned dtype is the cache storage dtype resolved through vLLM's
+    registered KV-cache dtype handlers; ``mxfp4`` stores its packed E2M1 data
+    in ``torch.uint8`` payload bytes.
     """
     profile = get_current_hardware_profile()
     if profile.supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
-        supported = ("fp8", "mxfp4") if profile.supports(HardwareCapability.MXFP4_INDEXER) else ("fp8",)
+        supported = ("fp8", "mxfp4")
         default = "fp8"
     else:
         supported = ("int8",)
@@ -133,7 +133,7 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
             f"indexer_kv_dtype={indexer_kv_dtype!r} is not supported by the DeepSeek V4 "
             f"indexer on this platform (expected one of {supported})."
         )
-    return _INDEXER_KV_DTYPES[indexer_kv_dtype]
+    return kv_cache_dtype_str_to_dtype(indexer_kv_dtype, vllm_config.model_config)
 
 
 class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
@@ -159,7 +159,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         block_sizes = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size]
         num_states = block_sizes[0][0]
         if indexer_k_dtype == torch.uint8:
-            data_head_size, scale_dim, scale_dtype = MXFP4_DATA_BYTES, MXFP4_SCALE_BYTES, torch.uint8
+            data_head_size, scale_dim, scale_dtype = MXFP4_INDEX_HEAD_DIM, MXFP4_SCALE_DIM, torch.uint8
             # Pad the compact MXFP4 page back to the C4 state page bucket so the
             # hybrid manager keeps one KV group; rows stay 68 B wide.
             padded_page = block_sizes[1][0]
@@ -379,7 +379,7 @@ class DeepseekV4Indexer(nn.Module):
 
         if self.compress_ratio == 4:
             self.k_cache = AscendDeepseekV4IndexerCache(
-                head_dim=MXFP4_DATA_BYTES if self.indexer_k_dtype == torch.uint8 else INDEX_HEAD_DIM,
+                head_dim=MXFP4_INDEX_HEAD_DIM if self.indexer_k_dtype == torch.uint8 else INDEX_HEAD_DIM,
                 dtype=self.indexer_k_dtype,
                 prefix=f"{prefix}.k_cache",
                 cache_config=cache_config,

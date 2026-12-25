@@ -894,7 +894,7 @@ class BaseDeviceAdaptor:
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2
 
     @staticmethod
-    def get_dsa_lightning_indexer_metadata_op(**kwargs):
+    def get_dsa_lightning_indexer_metadata(**kwargs):
         """Return metadata for the DeepSeek-V4 QLI operator."""
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**kwargs)
 
@@ -1830,7 +1830,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return quant_li_op
 
     @staticmethod
-    def get_dsa_lightning_indexer_metadata_op(**kwargs):
+    def get_dsa_lightning_indexer_metadata(**kwargs):
         kwargs.pop("device", None)
         metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
         return metadata_op(**kwargs)
