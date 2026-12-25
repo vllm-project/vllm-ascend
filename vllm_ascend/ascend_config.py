@@ -709,6 +709,8 @@ class AscendConfig:
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
+            "enable_moonep": false,
+            "mega_moe_low_latency": null,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
             "enable_fused_mc2": 0,
             "enable_mlapo": true,
@@ -861,6 +863,8 @@ class AscendConfig:
     # Plain MC2 (enable_fused_mc2=1): the same value is passed as
     # dispatch_ffn_combine's max_output_size; 0 falls back to 65536 there.
     mega_moe_max_tokens: int = 0
+    enable_moonep: bool = Field(default=False, strict=True)
+    mega_moe_low_latency: bool | None = Field(default=None, strict=True)
     ascend_log_path: str = dataclasses.field(
         default_factory=lambda: os.path.join(os.path.expanduser("~"), "ascend", "log", "vllm_ascend")
     )
@@ -968,6 +972,11 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.enable_moonep or self.mega_moe_low_latency is not None:
+            if _get_requested_moe_backend(vc) != "deep_gemm_mega_moe":
+                raise ValueError("enable_moonep and mega_moe_low_latency require the deep_gemm_mega_moe backend")
+        if self.enable_moonep and not vc.parallel_config.enable_expert_parallel:
+            raise ValueError("enable_moonep requires --enable-expert-parallel")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

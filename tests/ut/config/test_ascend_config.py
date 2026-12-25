@@ -336,6 +336,20 @@ class TestAscendConfig(TestBase):
         self.assertFalse(config.scheduler_config.short_request_first_config.enabled)
         self.assertFalse(config.rl_config.enabled)
 
+    def test_moonep_requires_standard_deepgemm_and_expert_parallelism(self):
+        config = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), enable_moonep=True)
+        for backend, ep, message in (
+            ("auto", True, "deep_gemm_mega_moe"),
+            ("deep_gemm_mega_moe_opt", True, "deep_gemm_mega_moe"),
+            ("deep_gemm_mega_moe", False, "enable-expert-parallel"),
+        ):
+            vc = SimpleNamespace(
+                kernel_config=SimpleNamespace(moe_backend=backend),
+                parallel_config=SimpleNamespace(enable_expert_parallel=ep),
+            )
+            with self.subTest(backend=backend, ep=ep), self.assertRaisesRegex(ValueError, message):
+                config.derive_and_validate(vc)
+
     def test_npu_op_timeout_seconds_requires_at_least_one(self):
         sparse_kv_offload_config = SimpleNamespace(enabled=False)
         self.assertEqual(
@@ -630,6 +644,8 @@ class TestAscendConfig(TestBase):
         self.assertEqual(ascend_config.weight_nz_mode, 1)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
+        self.assertFalse(ascend_config.enable_moonep)
+        self.assertIsNone(ascend_config.mega_moe_low_latency)
 
         ascend_compilation_config = ascend_config.ascend_compilation_config
         self.assertTrue(ascend_compilation_config.fuse_norm_quant)

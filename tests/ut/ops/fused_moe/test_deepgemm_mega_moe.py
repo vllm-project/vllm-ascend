@@ -42,6 +42,8 @@ def context(backend_module):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
         parallel_config=SimpleNamespace(use_ubatching=False),
         lora_config=None,
+        enable_moonep=False,
+        mega_moe_low_latency=None,
         rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False),
         kv_transfer_config=None,
         kernel_config=SimpleNamespace(moe_backend="deep_gemm_mega_moe"),
@@ -52,13 +54,17 @@ def context(backend_module):
     backend.get_ep_group = lambda: group
     backend.get_tensor_model_parallel_world_size = lambda: 1
     dependency = MagicMock()
+    dependency.__file__ = "deep_gemm/__init__.py"
     dependency._C.get_dry_run.return_value = False
     dependency.transform_weights_for_mega_moe.side_effect = lambda a, b: (a, b)
 
-    def buffer(group, experts, capacity, topk, hidden, intermediate, num_shared_experts, base=None):
+    def buffer(
+        group, experts, capacity, topk, hidden, intermediate, num_shared_experts, base=None, *, load_balance=False
+    ):
         return SimpleNamespace(
             buffer=torch.empty(1234, dtype=torch.int8),
             base=base,
+            load_balance=load_balance,
             num_shared_experts=num_shared_experts,
             x=torch.empty((capacity, hidden), dtype=torch.float8_e4m3fn),
             x_sf=torch.empty((capacity, hidden // 64), dtype=torch.int16),
@@ -169,6 +175,39 @@ def shared_module(count=1, block=32, fp32_scale=False):
     return owner
 
 
+@pytest.mark.parametrize(
+    "ep_size, error, message",
+    [(1, ValueError, "2 to 16"), (32, ValueError, "2 to 16"), (8, RuntimeError, "patched DeepGEMM-Ascend")],
+)
+def test_moonep_rejects_unsupported_runtime_before_allocating(context, ep_size, error, message):
+    backend, config, group, dependency = context
+    config.enable_moonep = True
+    group.world_size = ep_size
+    del dependency._C.get_mega_moe_balance_metrics
+    with pytest.raises(error, match=message):
+        backend.DeepGemmExperts(layer())
+    dependency.SymmBuffer.assert_not_called()
+
+
+def test_moonep_low_latency_rejects_excess_capacity(context):
+    backend, config, _, dependency = context
+    config.scheduler_config.max_num_batched_tokens = 4097
+    config.enable_moonep = config.mega_moe_low_latency = True
+    with pytest.raises(ValueError, match="4096"):
+        backend.DeepGemmExperts(layer())
+    dependency.SymmBuffer.assert_not_called()
+
+
+def test_moonep_does_not_reuse_plain_workspace(context):
+    backend, config, _, _ = context
+    plain = backend.DeepGemmExperts(layer())
+    config.enable_moonep = True
+    balanced = backend.DeepGemmExperts(layer())
+    assert balanced.buffer is not plain.buffer
+    assert balanced.buffer.base is None
+    assert balanced.buffer.load_balance
+
+
 def test_redundant_experts_require_an_eplb_router(context):
     backend, _, _, dependency = context
     target = layer(400)
@@ -229,8 +268,10 @@ def test_eplb_migrates_weights_in_the_native_packed_layout(context):
         assert view[0].is_contiguous()
 
 
-def test_target_draft_share_one_allocation_and_keep_layouts(context):
-    backend, _, group, dependency = context
+@pytest.mark.parametrize("moonep", [False, True])
+def test_target_draft_share_one_allocation_and_keep_layouts(context, moonep):
+    backend, config, group, dependency = context
+    config.enable_moonep = moonep
     allocate = dependency.SymmBuffer.side_effect
 
     def allocate_without_probe(*args, **kwargs):
@@ -246,6 +287,9 @@ def test_target_draft_share_one_allocation_and_keep_layouts(context):
     assert main.buffer is second_layer.buffer
     assert draft.buffer is not main.buffer
     assert draft.buffer.base is main.buffer
+    assert main.buffer.load_balance is draft.buffer.load_balance is moonep
+    if not moonep:
+        assert all("load_balance" not in c.kwargs for c in dependency.SymmBuffer.call_args_list)
     assert dependency.SymmBuffer.call_count == 2
     assert dependency.fp8_fp4_mega_moe.call_count == 2
     assert all(c.args[0].shape[0] == 0 for c in dependency.fp8_fp4_mega_moe.call_args_list)
@@ -590,24 +634,31 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
 
 
 @pytest.mark.parametrize(
-    ("role", "capacity", "force_low_latency"),
+    ("role", "capacity", "override", "selected"),
     [
-        (None, 1024, False),
-        ("kv_both", 1024, False),
-        ("kv_producer", 1024, False),
-        ("kv_consumer", 1024, True),
-        ("kv_consumer", 4095, True),
-        ("kv_consumer", 4096, False),
-        ("kv_consumer", 8192, False),
+        (None, 1024, None, None),
+        ("kv_both", 1024, None, None),
+        ("kv_producer", 1024, None, None),
+        ("kv_consumer", 1024, None, True),
+        ("kv_consumer", 4095, None, True),
+        ("kv_consumer", 4096, None, None),
+        ("kv_consumer", 8192, None, None),
+        ("kv_producer", 4096, True, True),
+        ("kv_consumer", 1024, False, False),
+        (None, 8192, False, False),
     ],
 )
-def test_compile_and_apply_use_pd_mega_moe_mode(context, role, capacity, force_low_latency):
+@pytest.mark.parametrize("moonep", [False, True])
+def test_compile_and_apply_use_pd_mega_moe_mode(context, role, capacity, override, selected, moonep):
     backend, config, _, dependency = context
     config.kv_transfer_config = SimpleNamespace(kv_role=role) if role is not None else None
     config.scheduler_config.max_num_batched_tokens = capacity
+    config.enable_moonep = moonep
+    config.mega_moe_low_latency = override
     item = layer()
     adapter = backend.DeepGemmExperts(item)
-    expected = {"low_latency": True} if force_low_latency else {}
+    assert adapter.buffer.load_balance is moonep
+    expected = {} if selected is None else {"low_latency": selected}
     assert {k: v for k, v in dependency.fp8_fp4_mega_moe.call_args.kwargs.items() if k == "low_latency"} == expected
     with (
         patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),

@@ -60,6 +60,8 @@ The following table lists additional configuration options available in vLLM Asc
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
+| `enable_moonep` | bool | `False` | Enable MoonEP expert replicas and weight prefetch with `deep_gemm_mega_moe`. Requires a MoonEP-enabled DeepGEMM-Ascend wheel, TP1 and 2–16 EP ranks. |
+| `mega_moe_low_latency` | bool or null | `null` | Select the `deep_gemm_mega_moe` kernel independently of MoonEP. Use `true` for low latency (maximum batch capacity 4096 tokens, distinct experts per token), `false` for streaming or `null` for automatic selection. |
 | `mega_moe_max_tokens`               | int  | `65536` | Reference per-rank token capacity after dispatch in the fused MC2/MegaMoe path. It is passed as `dispatch_ffn_combine`'s `max_output_size` and CANN MegaMoe buffer's `max_recv_token_num`. If a rank's actual MoE load exceeds this value, precision degradation may occur. The absolute safe upper bound is `num_max_tokens_per_rank * int(self.token_dispatcher.ep_world_size) * min(num_topk, expert_per_rank)`, but using it directly can consume very large device memory. Tune this value based on actual expert load distribution. |
 | `msmonitor_use_daemon`              | bool | `False` | Whether to use daemon mode for msmonitor. The legacy `MSMONITOR_USE_DAEMON` environment variable is no longer supported. |
 | `torch_npu_profiler_with_stack`     | bool | `False` | Enables operator-level call stacks by default when `torch_profiler_with_stack` is true in `--profiler-config`. For one session, set `profiler_kwargs.with_stack` in the `/start_profile` request. Call stack collection adds overhead. |
@@ -490,6 +492,20 @@ An example of additional configuration is as follows:
     "refresh": False
 }
 ```
+
+### MoonEP with DeepGEMM MegaMoE
+
+Install the MoonEP-enabled `deep-gemm-ascend` wheel on every worker. Use the following options for an EP8 deployment, merging the JSON fields into any existing configuration.
+
+```bash
+--tensor-parallel-size 1 --data-parallel-size 8 --enable-expert-parallel \
+--kernel-config '{"moe_backend":"deep_gemm_mega_moe"}' \
+--additional-config '{"enable_moonep":true,"mega_moe_low_latency":true}'
+```
+
+This example requires `--max-num-batched-tokens 4096` or less. Use a wheel supporting both modes. Automatic selection requests low latency for decode-only workers with capacity below 4096 and otherwise defers to DeepGEMM. All ranks must use the same settings. Allow JIT compilation or provide a cache containing the matching specialization. Check the worker log for `load_balance=True` and `low_latency` and the loaded module path. A bundled `vllm_ascend_kernels.deep_gemm` takes precedence over the standalone wheel. If that module lacks MoonEP, use an environment with a compatible runtime.
+
+Omit both options for the A4W4 `deep_gemm_mega_moe_opt` backend. To compare against the default backend, keep the same launch options and set `enable_moonep` to `false`.
 
 ### KV pipeline parallelism (KVPP)
 
