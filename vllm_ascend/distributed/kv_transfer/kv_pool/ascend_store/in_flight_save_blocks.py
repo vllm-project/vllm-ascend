@@ -82,17 +82,17 @@ class InFlightSaveBlockTracker:
     def has_pending_work(self) -> bool:
         return bool(self.sending_events)
 
-    def has_pending_block_frees(self, block_pool: BlockPool) -> bool:
+    def has_pending_block_frees(self) -> bool:
         """Can completing the pending saves return any block to the free queue?"""
-        if not self.sending_blocks:
-            return False
-
-        # Each save pins a block at most once. A shared block becomes free
-        # only when the pending saves own all of its remaining references.
+        # Host and device blocks can have the same block ID. Count pins on each live object.
         pins: Counter[int] = Counter()
-        for block_ids in self.sending_blocks.values():
-            pins.update(block_ids)
-        return any(block_pool.blocks[block_id].ref_cnt == count for block_id, count in pins.items())
+        for blocks in self.sending_blocks.values():
+            for block in blocks:
+                key = id(block)
+                pins[key] += 1
+                if pins[key] == block.ref_cnt:
+                    return True
+        return False
 
     def has_tracked_blocks(self) -> bool:
         return bool(self.sending_events or self.sending_blocks)
