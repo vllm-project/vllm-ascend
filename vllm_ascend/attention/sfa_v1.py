@@ -59,7 +59,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
-from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.device_op import DeviceOperator, get_sparse_flash_attention_op
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -298,7 +298,7 @@ def sparse_mla(
             **quant_kwargs,
         )
     else:
-        result = torch.ops._C_ascend.npu_sparse_flash_attention(
+        result = get_sparse_flash_attention_op()(
             query=query.contiguous(),
             key=cache,
             value=cache,

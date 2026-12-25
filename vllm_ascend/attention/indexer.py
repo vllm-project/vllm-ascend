@@ -100,16 +100,15 @@ class QLIMetadataConfig:
 
     num_heads_q: int
     head_dim: int
-    quant_mode: int
+    quant_mode: int | None
     topk: int = 2048
 
     def build(self, op: Callable[..., torch.Tensor], query_start_loc: torch.Tensor, seq_lens: torch.Tensor):
-        return op(
+        kwargs: dict[str, Any] = dict(
             num_heads_q=self.num_heads_q,
             num_heads_k=1,
             head_dim=self.head_dim,
             topk=self.topk,
-            quant_mode=self.quant_mode,
             cu_seqlens_q=query_start_loc,
             seqused_k=seq_lens,
             batch_size=seq_lens.numel(),
@@ -120,6 +119,9 @@ class QLIMetadataConfig:
             mask_mode=3,
             cmp_ratio=1,
         )
+        if self.quant_mode is not None:
+            kwargs["quant_mode"] = self.quant_mode
+        return op(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -1996,11 +1998,16 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         if self._qli_metadata_buffers is not None and num_reqs:
             # All layers in this group consume the same lengths and CANN
             # contract. Refresh before each forward, including graph replay.
+            metadata_op = (
+                DeviceOperator.get_bf16_indexer_metadata_op()
+                if self._qli_metadata_buffers.config.quant_mode is None
+                else DeviceOperator.get_indexer_metadata_op()
+            )
             metadata.qli_inputs = self._qli_metadata_buffers.build(
                 buffer_key,
                 query_start_loc,
                 actual_seq_lengths_key,
-                DeviceOperator.get_indexer_metadata_op(),
+                metadata_op,
             )
         if self._device_metadata_enabled and kv_gather_block_ids is None:
             self._defer_local_qli_metadata(metadata)
