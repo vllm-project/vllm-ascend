@@ -2,7 +2,7 @@ pr: 26180
 entries:
   - category: feature
     text: >-
-      Qwen3.6-35B users can opt into FlashInfer Mega GDN for pure prefill on Ascend A3
-      with enable_mega_gdn_prefill and a compatible FlashInfer wheel.
+      Qwen3.6-35B uses FlashInfer Mega GDN for pure prefill by default on Ascend A3
+      with tensor parallel size 1, RecoverSSM, FP32 SSM state, and a compatible FlashInfer wheel.
     model: Qwen3.6-35B
     hardware: [A3]

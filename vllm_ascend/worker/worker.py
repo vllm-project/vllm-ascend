@@ -603,11 +603,11 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
-        if get_ascend_config().enable_mega_gdn_prefill:
+        if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN_PREFILL):
             from vllm_ascend.ops.mega_gdn_prefill_aot import preload_mega_gdn_prefill_package
 
-            preload_mega_gdn_prefill_package()
-            from vllm_ascend.ops import mega_gdn_prefill_custom_op  # noqa: F401
+            if preload_mega_gdn_prefill_package(self.vllm_config):
+                from vllm_ascend.ops import mega_gdn_prefill_custom_op  # noqa: F401
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on

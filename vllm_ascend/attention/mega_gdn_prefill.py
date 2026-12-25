@@ -5,10 +5,9 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import flashinfer
 import torch
 import torch_npu
-from flashinfer import mega_gdn_prefill
+from flashinfer.qwen import mega_gdn_prefill, validate_mega_gdn_prefill_metadata
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -16,7 +15,7 @@ from vllm.logger import logger
 from vllm_ascend.attention.gdn_recoverssm_metadata import MegaPrefillGraphMetadata
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 
-_VALIDATE_PREFILL_METADATA = getattr(flashinfer, "validate_mega_gdn_prefill_metadata", None)
+_VALIDATE_PREFILL_METADATA = validate_mega_gdn_prefill_metadata
 
 
 def _nd(tensor):

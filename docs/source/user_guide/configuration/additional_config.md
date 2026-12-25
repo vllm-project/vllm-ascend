@@ -35,8 +35,6 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
-| `enable_mega_gdn_prefill` | bool | `False` | Enable experimental FlashInfer Mega GDN for pure prefill on Ascend A3 with Qwen3.6-35B TP1, RecoverSSM and FP32 SSM state. Requires an A3 wheel with the Mega GDN prefill package. Mixed batches and decode use the standard GDN path. |
-| `mega_gdn_prefill_graph_shapes` | list | `[]` | `[token capacity, request capacity]` pairs for pure prefill capture in `PIECEWISE` mode. Requires a graph-capable FlashInfer prefill package. For example, `[[128, 4]]` captures up to 128 tokens and four requests. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
