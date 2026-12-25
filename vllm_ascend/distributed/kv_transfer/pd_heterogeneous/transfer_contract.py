@@ -8,11 +8,19 @@ from typing import TYPE_CHECKING, Any, Protocol
 import msgspec
 import torch
 
-from .cache_schemas import BUILTIN_CACHE_LAYOUT_REGISTRY, CACHE_LAYOUT_PLUGINS, resolve_cache_layout
-from .layout_compatibility import LAYOUT_METADATA_VERSION, build_layout_kind, resolve_metadata_route
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schemas import (
+    BUILTIN_CACHE_LAYOUT_REGISTRY,
+    CACHE_LAYOUT_PLUGINS,
+    resolve_cache_layout,
+)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.layout_compatibility import (
+    LAYOUT_METADATA_VERSION,
+    build_layout_kind,
+    resolve_metadata_route,
+)
 
 if TYPE_CHECKING:
-    from ..kv_p2p.mooncake.metadata import (
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
         MooncakePPTransferMetadata,
         MooncakeTransferMetadata,
         MooncakeTransferMetadataGroups,
@@ -190,9 +198,14 @@ class LayoutOffer(msgspec.Struct, frozen=True):
         return msgspec.msgpack.encode((self, target, route.converter_key, metadata))
 
     def unwrap(self, reply: bytes) -> tuple[LayoutOffer, bytes]:
-        source, target, key, metadata = msgspec.msgpack.decode(
-            reply, type=tuple[LayoutOffer, LayoutOffer, str | None, bytes]
-        )
+        try:
+            source, target, key, metadata = msgspec.msgpack.decode(
+                reply, type=tuple[LayoutOffer, LayoutOffer, str | None, bytes]
+            )
+        except msgspec.DecodeError as exc:
+            raise ValueError(
+                "Mooncake peer rejected heterogeneous KV negotiation or does not support its metadata version"
+            ) from exc
         if self != target or source.route_to(self).converter_key != key:
             raise ValueError("Inconsistent Mooncake KV layout negotiation")
         return source, metadata

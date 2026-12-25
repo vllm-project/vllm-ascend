@@ -5,9 +5,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..cache_schema import CacheLayoutPlugin, generic_physical_encoding
-from ..layout_compatibility import CacheLayoutRegistry
-from .common import model_configs, normalized_model_types, primary_model_type
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schema import (
+    CacheLayoutPlugin,
+    generic_physical_encoding,
+)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schemas.common import (
+    model_configs,
+    normalized_model_types,
+    primary_model_type,
+)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.layout_compatibility import CacheLayoutRegistry
 
 LEGACY_DSA_INT8_BF16 = "DSA_INT8_BF16"
 LEGACY_DSA_FP8_PACKED = "DSA_FP8_PACKED"

@@ -94,7 +94,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         layouts = [worker.transfer_layout for worker in metadata.values()]
         offer = None
         if any(layout is not None for layout in layouts):
-            from ...pd_heterogeneous.transfer_contract import LayoutOffer, WorkerLayout
+            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import LayoutOffer, WorkerLayout
 
             if not all(layouts):
                 raise ValueError("Inconsistent heterogeneous KV opt-in across producer workers")
@@ -106,16 +106,17 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
                 raise ValueError("Inconsistent KV layout identities across producer workers")
             offer = offers.pop()
         super().update_metadata(metadata)
-        self.layout_offer = offer
+        self._metadata_snapshot = (offer, self.encoded_metadata)
 
     def _metadata_reply(self, message) -> bytes:
+        offer, encoded_metadata = self._metadata_snapshot
         rejected = msgspec.msgpack.encode((b"Mooncake heterogeneous negotiation required",))
-        if self.layout_offer is None:
-            return self.encoded_metadata
+        if offer is None:
+            return encoded_metadata
         if len(message) != 2 or not isinstance(message[1], bytes):
             return rejected
         try:
-            return self.layout_offer.reply(message[1], self.encoded_metadata)
+            return offer.reply(message[1], encoded_metadata)
         except (ValueError, msgspec.DecodeError) as exc:
             logger.warning("Rejected Mooncake layout handshake: %s", exc)
             return rejected

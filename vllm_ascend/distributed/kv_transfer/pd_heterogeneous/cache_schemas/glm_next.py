@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..cache_schema import CacheLayoutPlugin
-from .common import normalized_model_types
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schema import CacheLayoutPlugin
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schemas.common import normalized_model_types
 
 
 class GLMNextLayoutPlugin(CacheLayoutPlugin):

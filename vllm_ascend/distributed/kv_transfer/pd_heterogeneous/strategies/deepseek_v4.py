@@ -8,14 +8,26 @@ from dataclasses import dataclass
 import msgspec
 import torch
 
-from ..cache_schemas.deepseek_v4 import DEEPSEEK_V4_FLASH_FP8_PACKED, DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8
-from ..transfer_contract import Bucket, KVCacheTensorLayout, LayerPair, PeerLayout, Rank, WorkerLayout
-from .deepseek_v4_executor import (
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schemas.deepseek_v4 import (
+    DEEPSEEK_V4_FLASH_FP8_PACKED,
+    DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8,
+)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.strategies.deepseek_v4_executor import (
     DSA_CANONICAL_KV_DIM,
     HETEROGENEOUS_STAGING_BATCH_BLOCKS,
     HETEROGENEOUS_STAGING_BUFFER_COUNT,
     DeepSeekV4CacheMaterializer,
     DeepSeekV4PeerPayload,
+)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import (
+    Bucket,
+    CacheTransferStrategy,
+    KVCacheTensorLayout,
+    LayerPair,
+    PeerLayout,
+    Rank,
+    TransferPlan,
+    WorkerLayout,
 )
 
 INDEXER_KEY_DIM = 128
@@ -77,7 +89,7 @@ def _select_payload(source, target, source_rows, target_rows, target_bases):
 
 
 @dataclass(frozen=True)
-class DeepSeekV4TransferPlan:
+class DeepSeekV4TransferPlan(TransferPlan):
     peer: PeerLayout
     converter: DeepSeekV4CacheMaterializer
     payloads: dict[Rank, dict[LayerPair, DeepSeekV4PeerPayload]]
@@ -141,7 +153,7 @@ class DeepSeekV4TransferPlan:
 
 
 @dataclass(frozen=True)
-class DeepSeekV4TransferStrategy:
+class DeepSeekV4TransferStrategy(CacheTransferStrategy):
     """Describe DeepSeek V4-Flash cache conversion and plan construction."""
 
     target_kind: str = DEEPSEEK_V4_FLASH_FP8_PACKED
@@ -182,6 +194,11 @@ class DeepSeekV4TransferStrategy:
                     raise ValueError(f"DSA conversion requires a complete unsharded page for {name}")
                 local_group = peer.local.group_indices[local_index]
                 remote_group = stage.group_indices[remote_index]
+                if local_group != remote_group:
+                    raise ValueError(
+                        f"DSA conversion requires matching local and remote KV group indices for {name}: "
+                        f"local={local_group}, remote={remote_group}"
+                    )
                 source_rows = source.group_sizes[remote_group]
                 target_rows = peer.target.group_sizes[local_group]
                 components = source.layers[name]
@@ -194,10 +211,7 @@ class DeepSeekV4TransferStrategy:
                 )
                 bases = worker.kv_caches_base_addr[remote_index]
                 strides = stage.block_strides[remote_index]
-                views = [
-                    msgspec.structs.replace(component, group_ids=[local_group], region_index=component.tensor_index)
-                    for component in components
-                ]
+                views = [msgspec.structs.replace(component, group_ids=[local_group]) for component in components]
                 payloads[rank][pair] = DeepSeekV4PeerPayload(
                     bases, strides, views, source.group_sizes, worker.te_rpc_port
                 )

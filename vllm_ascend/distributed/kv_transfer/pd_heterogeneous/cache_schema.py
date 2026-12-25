@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .layout_compatibility import LAYOUT_VERSION
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.layout_compatibility import LAYOUT_VERSION
 
 
 @dataclass(frozen=True)
@@ -84,20 +84,14 @@ class CacheLayoutPlugin:
     def group_schema(self, model_family: str, cache_schema: str) -> str:
         return cache_schema
 
-    def group_physical_layout(
-        self, group_layouts: list[Any], model_family: str
-    ) -> str:
+    def group_physical_layout(self, group_layouts: list[Any], model_family: str) -> str:
         return self.physical_encoding(group_layouts, model_family)
 
     def describe_groups(
         self, tensor_layouts: list[Any], model_family: str, cache_schema: str
     ) -> tuple[CacheGroupLayout, ...]:
         group_ids = sorted(
-            {
-                str(group_id)
-                for layout in tensor_layouts
-                for group_id in getattr(layout, "group_ids", ())
-            }
+            {str(group_id) for layout in tensor_layouts for group_id in getattr(layout, "group_ids", ())}
         )
         groups = []
         for group_id in group_ids:
@@ -120,9 +114,7 @@ class CacheLayoutPlugin:
         if not descriptor.model_family or not descriptor.cache_schema or not descriptor.physical_encoding:
             raise ValueError("Cache layout provider returned an incomplete descriptor.")
 
-    def describe(
-        self, vllm_config: Any, tensor_layouts: list[Any]
-    ) -> CacheLayoutDescriptor:
+    def describe(self, vllm_config: Any, tensor_layouts: list[Any]) -> CacheLayoutDescriptor:
         self.validate_context(vllm_config, tensor_layouts)
         model_family = self.model_family(vllm_config)
         cache_schema = self.cache_schema(vllm_config, model_family)

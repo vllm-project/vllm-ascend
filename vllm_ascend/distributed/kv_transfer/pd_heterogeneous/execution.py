@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .transfer_contract import Bucket, TransferPlan
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import Bucket, TransferPlan
 
 
 class TransferPlanExecutor:

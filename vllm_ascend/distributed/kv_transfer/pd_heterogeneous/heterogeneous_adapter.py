@@ -1,4 +1,4 @@
-"""Mooncake adapter for heterogeneous staging registration and plan creation."""
+"""Bridge Mooncake lifecycle hooks to heterogeneous KV transfer strategies."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ class MooncakeHeterogeneousAdapter:
     @staticmethod
     def allocate_staging(device: torch.device, staging_size: int, buffer_count: int) -> HeterogeneousStagingAllocation:
         if staging_size <= 0 or buffer_count <= 0:
-            raise ValueError('Invalid heterogeneous staging dimensions')
+            raise ValueError("Invalid heterogeneous staging dimensions")
         total_staging_size = staging_size * buffer_count
         storage = torch.empty(
             total_staging_size + STAGING_ALIGNMENT_BYTES,
@@ -53,13 +53,10 @@ class MooncakeHeterogeneousAdapter:
         aligned_staging = storage[staging_offset : staging_offset + total_staging_size]
         if aligned_staging.data_ptr() % STAGING_ALIGNMENT_BYTES != 0:
             raise RuntimeError(
-                f'Heterogeneous KV staging region is not aligned: addr=0x{aligned_staging.data_ptr():x}, '
-                f'alignment={STAGING_ALIGNMENT_BYTES}'
+                f"Heterogeneous KV staging region is not aligned: addr=0x{aligned_staging.data_ptr():x}, "
+                f"alignment={STAGING_ALIGNMENT_BYTES}"
             )
-        buffers = [
-            aligned_staging[index * staging_size : (index + 1) * staging_size]
-            for index in range(buffer_count)
-        ]
+        buffers = [aligned_staging[index * staging_size : (index + 1) * staging_size] for index in range(buffer_count)]
         return HeterogeneousStagingAllocation(
             storage=storage,
             buffers=buffers,
@@ -73,7 +70,7 @@ class MooncakeHeterogeneousAdapter:
         if config.kv_transfer_config.is_kv_consumer:
             matches = [strategy for strategy in self.strategies if strategy.target_kind == self.target.kind]
             if len(matches) > 1:
-                raise ValueError(f'Multiple transfer strategies for {self.target.kind}')
+                raise ValueError(f"Multiple transfer strategies for {self.target.kind}")
             if matches:
                 self.strategy = matches[0]
                 first = caches[names[0]]
@@ -81,9 +78,7 @@ class MooncakeHeterogeneousAdapter:
                 self.staging = self.allocate_staging(device, *self.strategy.workspace(self.target))
                 regions.ptrs.append(self.staging.registered_base_addr)
                 regions.lengths.append(self.staging.registered_size_bytes)
-                self.converter = self.strategy.create_converter(
-                    engine, caches, self.target, self.staging.buffers
-                )
+                self.converter = self.strategy.create_converter(engine, caches, self.target, self.staging.buffers)
         return msgspec.msgpack.encode(self.target)
 
     def resolve_peer_plan(

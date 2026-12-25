@@ -50,9 +50,7 @@ class CacheLayoutRegistry:
         if self._frozen:
             raise RuntimeError("Cache layout registry is frozen.")
 
-    def register_converter_route(
-        self, source_layout_kind: str, target_layout_kind: str, converter_key: str
-    ) -> None:
+    def register_converter_route(self, source_layout_kind: str, target_layout_kind: str, converter_key: str) -> None:
         self._check_mutable()
         route = (source_layout_kind, target_layout_kind)
         if route in self._converter_routes:
@@ -81,23 +79,16 @@ class CacheLayoutRegistry:
         self._frozen = True
         return self
 
-    def normalize_legacy_layout(
-        self, layout_kind: str, target_layout_kind: str
-    ) -> str:
+    def normalize_legacy_layout(self, layout_kind: str, target_layout_kind: str) -> str:
         alias = self._legacy_aliases.get(layout_kind)
         if alias is None or not target_layout_kind:
             return layout_kind
         target_prefix = target_layout_kind.rsplit(".", 2)[0]
         if target_prefix != alias.target_prefix:
             return layout_kind
-        return (
-            f"{alias.target_prefix}.{alias.physical_encoding}."
-            f"v{alias.layout_version}"
-        )
+        return f"{alias.target_prefix}.{alias.physical_encoding}.v{alias.layout_version}"
 
-    def get_converter_key(
-        self, source_layout_kind: str, target_layout_kind: str
-    ) -> str | None:
+    def get_converter_key(self, source_layout_kind: str, target_layout_kind: str) -> str | None:
         return self._converter_routes.get((source_layout_kind, target_layout_kind))
 
 

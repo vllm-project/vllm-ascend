@@ -13,15 +13,15 @@ import threading
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 from vllm.logger import logger
 
-if TYPE_CHECKING:
-    from typing import Protocol
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.layout_compatibility import KVCacheConverter
 
-    from ..transfer_contract import KVCacheTensorLayout
+if TYPE_CHECKING:
+    from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import KVCacheTensorLayout
 
     class _TransferReader(Protocol):
         def batch_transfer_sync_read(
@@ -142,7 +142,7 @@ class _StagingBufferState:
     stream: Any | None = None
 
 
-class DeepSeekV4CacheMaterializer:
+class DeepSeekV4CacheMaterializer(KVCacheConverter):
     """Convert peer KV layouts while keeping staging reuse safe and batched."""
 
     def __init__(
