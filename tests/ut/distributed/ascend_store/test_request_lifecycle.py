@@ -28,6 +28,7 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.ut.distributed.ascend_store._evidence_contract import terminal_identity_output_kwargs
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     assert_scheduler_empty,
@@ -308,6 +309,7 @@ class BytePoolingSession:
         self.worker.bind_connector_metadata(meta)
         self.worker.start_load_kv(SimpleNamespace() if output.total_num_scheduled_tokens else None)
         sending, recving = set(), set()
+        recving_generations: dict = {}
         if request is not None and request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             deadline = time.monotonic() + 5
             while request.request_id not in recving:
@@ -317,6 +319,7 @@ class BytePoolingSession:
                 done_sending, done_recving = self.worker.get_finished(output.finished_req_ids)
                 sending |= done_sending
                 recving |= done_recving
+                recving_generations.update(self.pool.get_last_recv_generations())
         scheduled = output.num_scheduled_tokens.get(request.request_id, 0) if request else 0
         if before_compute is not None and not self.worker.use_layerwise:
             before_compute(output)
@@ -344,6 +347,7 @@ class BytePoolingSession:
         done_sending, done_recving = self.worker.get_finished(output.finished_req_ids)
         sending |= done_sending
         recving |= done_recving
+        recving_generations.update(self.pool.get_last_recv_generations())
         errors = self.worker.get_block_ids_with_load_errors()
         self.reported_errors.append(errors)
         result = create_model_runner_output([request] if scheduled else [])
@@ -354,6 +358,7 @@ class BytePoolingSession:
             finished_recving=recving,
             invalid_block_ids=errors,
             kv_connector_worker_meta=self.worker.build_connector_worker_meta(),
+            **terminal_identity_output_kwargs(recving_generations),
         )
         self.scheduler.update_from_output(output, result)
         self.worker.clear_connector_metadata()
@@ -939,6 +944,7 @@ def test_raw_sequence_lifecycle(
                 finished_sending=sending,
                 finished_recving=recving,
                 kv_connector_worker_meta=worker.build_connector_worker_meta(),
+                **terminal_identity_output_kwargs(pool.get_last_recv_generations()),
             )
             computed_before_update = request.num_computed_tokens
             output_tokens_before_update = request.num_output_tokens

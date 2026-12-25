@@ -90,3 +90,21 @@ def install() -> None:
     _ev.KVLoadAttestation = KVLoadAttestation
     _ev.KVLoadFailureReport = KVLoadFailureReport
     _ev._CONTRACT_AVAILABLE = True
+
+
+def terminal_identity_output_kwargs(generations: dict | None) -> dict:
+    """Extra KVConnectorOutput kwargs for a Core with the terminal contract.
+
+    The lifecycle harnesses drive the worker-role connector directly
+    (get_finished) instead of through get_transfer_results, so they must
+    forward the attempt generations beside the finished set exactly as the
+    real worker output does. On a pin without the additive field the kwargs
+    stay empty (legacy positional construction unchanged).
+    """
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
+        terminal_identity_contract_available,
+    )
+
+    if not terminal_identity_contract_available():
+        return {}
+    return {"finished_recving_generations": generations or None}
