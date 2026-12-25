@@ -1573,13 +1573,21 @@ class NPUModelRunner(GPUModelRunner):
         if getattr(self, "_skip_fa3_cpu_length_sync", False):
             architecture = getattr(self.model_config, "architecture", None)
             if architecture in QWEN_FA3_TARGETS:
-                # Only this Qwen hybrid has been validated without the runner's CPU length snapshot.
+                # Both colocated FA3 drafts consume corrected device lengths.
                 return (
                     architecture == "Qwen3_5ForConditionalGeneration"
                     and spec is not None
-                    and spec.method == "dflash"
                     and spec.draft_model_config is not None
-                    and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+                    and (
+                        (
+                            spec.method == "dflash"
+                            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+                        )
+                        or (
+                            spec.method == "dspark"
+                            and "Qwen3DSparkModel" in (spec.draft_model_config.architectures or ())
+                        )
+                    )
                     and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
                     and self.vllm_config.kv_transfer_config is None
                 )

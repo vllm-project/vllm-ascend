@@ -364,9 +364,23 @@ def test_fa3_draft_cpu_sync_policy(fa3_runner, case):
     assert runner._can_skip_spec_cpu_length_sync() is (case == "fa3")
 
 
-def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner):
+@pytest.mark.parametrize("method", ["mtp", "dspark", "dflash"])
+def test_fa3_skips_cpu_snapshot_and_wait(fa3_runner, mamba_state_cls, method):
     runner = fa3_runner
+    if method != "mtp":
+        runner.model_config.architecture = "Qwen3_5ForConditionalGeneration"
+        runner.model_config.hf_text_config = SimpleNamespace(model_type="qwen3_5_text")
+        runner.model_state = mamba_state_cls()
+        runner.vllm_config = SimpleNamespace(kv_transfer_config=None)
+        draft = "Qwen3DSparkModel" if method == "dspark" else "DFlash2DraftModel"
+        runner.speculative_config = SimpleNamespace(
+            method=method, draft_model_config=SimpleNamespace(architectures=[draft])
+        )
     runner.initialize_spec_cpu_length_sync()
+    if method != "mtp":
+        runner.vllm_config.kv_transfer_config = object()
+        assert not runner._can_skip_spec_cpu_length_sync()
+        runner.vllm_config.kv_transfer_config = None
     backend = runner.speculator.attn_groups[0][0].backend
     backend.full_cls_name.reset_mock()
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/model_runner.py"
