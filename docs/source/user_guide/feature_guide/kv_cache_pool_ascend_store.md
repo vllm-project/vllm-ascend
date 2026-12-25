@@ -1334,6 +1334,47 @@ For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM
 - For each process, we recommend `50` GB in standalone mode and `10` GB in embedded mode.
 - To use L2.5 memory caching, increase `ubsio.mem.size_in_gb` within the limit and adjust [ubsio.wcache.evict_water_level](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md#ubsiowcacheevict_water_level).
 
+### Tuning shared-pool prefill and decode
+
+For `LayerwisePoolConnector` with the MemCache backend, add the following entries
+to the producer's existing `kv_connector_extra_config`. These options target eager
+layerwise prefill with replicated MLA caches. Keep the existing model-specific
+`cache_prefix` and producer `store_tp_size`.
+
+```json
+{
+  "use_layerwise": true,
+  "balance_replica_writes": true,
+  "prefer_local_allocation": true,
+  "coalesce_layer_writes": true,
+  "producer_save_layers": 3,
+  "producer_fused_precopy": true,
+  "producer_prefix_overlap": true
+}
+```
+
+All new switches default to `false`. The group size defaults to one layer.
+
+- `balance_replica_writes` selects one TP writer per replicated MLA object using its key.
+  All producer ranks must use the same settings. Sharded caches retain their original ownership.
+- `prefer_local_allocation` tries the local MemCache service first and retries unallocated
+  objects with the default placement. Explicit session placement takes precedence.
+- `coalesce_layer_writes` combines adjacent source and destination ranges within
+  a single object, owner and registered buffer.
+- `producer_save_layers` accepts integers from 1 through 64. Larger groups reduce
+  submissions but delay the first send. The last group can be shorter.
+- `producer_fused_precopy` copies all pending Mamba states together when the
+  required source pages are ready. Otherwise the runner copies each layer separately.
+- `producer_prefix_overlap` allows the next tail of the same request to start
+  while the preceding prefix is published. It requires PP=1. A conflicting
+  write or block reuse waits for the previous publication. Steps that load
+  cached state retain per-layer ordering.
+
+On the decode side, set `poll_pd_receive` to `true` to poll for background
+receives in the V2 model runner. This requires a bulk consumer with
+`background_pd_receive=true`, `use_layerwise=false` and `save_decode_cache=false`.
+The producer and consumer can enable their respective optimizations independently.
+
 ## Scenario 3: Yuanrong Backend
 
 ### Configuration Examples

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import math
 import threading
+import zlib
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -341,17 +342,29 @@ def _disjoint_buffer_owners(caches, shared_slots=None):
     return {owner for _, _, owner in intervals} - overlapping
 
 
+@dataclass(frozen=True)
+class _ObservedStoreLayerTask(StoreLayerTask):
+    consumed: threading.Event
+
+
 class SharedPoolTransfer:
     def __init__(self, worker):
         self.worker = worker
         extra = worker.vllm_config.kv_transfer_config.kv_connector_extra_config
         self.layerwise = shared_pool_uses_layerwise(worker.vllm_config)
         self.io = MemcacheStoreLayoutIO(worker.m_store, int(extra.get("store_lease_ttl_ms", 600000)))
-        self._coalesce_prefix_reads = (
-            extra.get("coalesce_prefix_reads", False)
-            and self.layerwise
-            and worker.vllm_config.kv_transfer_config.kv_role == "kv_producer"
-        )
+        producer = self.layerwise and getattr(worker.vllm_config.kv_transfer_config, "kv_role", None) == "kv_producer"
+        self._balance_mla_writes = producer and extra.get("balance_replica_writes") is True
+        self._coalesce_layer_writes = producer and extra.get("coalesce_layer_writes") is True
+        self._mla_candidates = self._mla_selected = 0
+        if self._coalesce_layer_writes or self._balance_mla_writes:
+            logger.info(
+                "Shared PD write options tp=%d balance=%s coalesce=%s",
+                worker.tp_rank,
+                self._balance_mla_writes,
+                self._coalesce_layer_writes,
+            )
+        self._coalesce_prefix_reads = producer and extra.get("coalesce_prefix_reads", False)
         self.layouts = {}
         self.draft_layouts = {}
         self.request_states = {}
@@ -365,6 +378,14 @@ class SharedPoolTransfer:
         self.step = None
         self.completed_events = {}
         self.layer_bundles = {}
+        self._pending_owners: set[str] = set()
+        self._pending_count = 0
+        self._pending_sessions = ()
+        self._group_size = 1
+        self._bulk_precopy = False
+        self._hold_for_prefix: list[StoreLayerTask] | None = None
+        self._read_done: dict[str, threading.Event] | None = None
+        self._guarded_reads = None
         self._executing_owner = None
         self._registered = False
         self._sender = None
@@ -431,6 +452,8 @@ class SharedPoolTransfer:
         )
         if self._coalesce_prefix_reads:
             self.io.set_coalesced_read_regions(self.regions)
+        if self._coalesce_layer_writes:
+            self.io.set_coalesced_write_regions(self.regions, worker.tp_rank)
         layouts = [layout for _, layout, _ in self.prefix_layouts()] + [
             layout for _, layout in self.request_state_layouts()
         ]
@@ -574,12 +597,38 @@ class SharedPoolTransfer:
             ),
         }
 
+    def _rotate_mla(self, layout):
+        # Only MLA has exactly one logical shard replicated across the entire TP group.
+        return (
+            getattr(self, "_balance_mla_writes", False)
+            and getattr(layout, "mla", False)
+            and layout.local_tp == layout.store_tp == 1
+            and self.worker.tp_size > 1
+        )
+
+    def owns_mla_digest(self, layout, digest):
+        # Use the wire key so prefix, tail and soft-pin planning elect the same owner.
+        # No cross-rank GVA sharing: one rank writes every layer of the object.
+        writer = zlib.crc32(layout.key(0, digest).encode("utf-8")) % self.worker.tp_size
+        selected = layout.writer_rank == writer
+        self._mla_candidates += 1
+        self._mla_selected += int(selected)
+        if self._mla_candidates % 64 == 0:
+            logger.info(
+                "Shared MLA selection tp=%d owned=%d candidates=%d",
+                self.worker.tp_rank,
+                self._mla_selected,
+                self._mla_candidates,
+            )
+        return selected
+
     def _chunks(self, request, *, writing):
         load = request.load_spec
         # Ordinary loads (including preemption recovery) must read the same
         # keys lookup() checked. PD restores use PoolPDWorker._plans directly.
         for gid, layout, draft in self.prefix_layouts(request.store_tp if writing else None):
-            if writing and layout.replicated and layout.writer_rank != 0:
+            rotate = writing and self._rotate_mla(layout)
+            if writing and layout.replicated and layout.writer_rank != 0 and not rotate:
                 continue
             length = request.save_end_token if writing else load.kvpool_cached_tokens
             start = request.save_start_token if writing else load.vllm_cached_tokens
@@ -636,6 +685,8 @@ class SharedPoolTransfer:
                         raise ValueError("Shared MTP prefix is missing its prefill lookahead")
                 else:
                     digest = block_hash_to_str(request.block_hashes[hash_index])
+                if rotate and not self.owns_mla_digest(layout, digest):
+                    continue
                 yield layout, index * layout.chunk_size, block, digest
 
     def _plans(self, request, *, writing):
@@ -842,7 +893,49 @@ class SharedPoolTransfer:
             assert self._receiver is not None
             self._receiver.drain()
 
+    def _precopy_ready(self, owners) -> bool:
+        if self._guarded_reads is None:
+            return True
+        previous, done = self._guarded_reads
+        if previous.done():
+            previous.result()
+            return True
+        # No waits here. Fall back to guarded per-layer copies on any
+        # unknown owner, unfinished group, or incomplete layer bundle.
+        for layer in owners:
+            for name in self.layer_bundles.get(layer, (layer,)):
+                event = done.get(name)
+                if event is None or not event.is_set():
+                    return False
+        return True
+
+    def _wait_for_previous_reads(self, owner):
+        if self._guarded_reads is None:
+            return
+        previous, done = self._guarded_reads
+        owners = self.layer_bundles.get(owner, (owner,))
+        for name in owners:
+            consumed = done.get(name)
+            if consumed is None or previous.done():
+                # An unknown layer or an earlier error takes the conservative path.
+                previous.result()
+                self._guarded_reads = None
+                return
+            # Each signal covers the final use of this owner's source ranges
+            # on the FIFO sender. The device is always free to make progress.
+            while not consumed.wait(timeout=0.05):
+                if previous.done():
+                    previous.result()
+                    self._guarded_reads = None
+                    return
+                self._sender.raise_if_failed()
+                if not self._sender.is_alive():
+                    raise RuntimeError("Layer sender stopped before releasing source pages")
+            self._sender.raise_if_failed()
+
     def load_layer(self, owner, *, execution=True):
+        if execution:
+            self._wait_for_previous_reads(owner)
         # Some recurrent layers report readiness with an unnamed save hook.
         # Bind it to the preceding execution wait, never to a layer counter.
         # KVPP's advisory waits must not change the current execution owner.
@@ -887,6 +980,23 @@ class SharedPoolTransfer:
         sessions = tuple(session for _, session in self.saves) + tuple(extra_sessions)
         if not sessions:
             return owner
+        if self._pending_sessions and tuple(map(id, sessions)) != tuple(map(id, self._pending_sessions)):
+            self._flush_save_group()
+        self._pending_owners.update(self.layer_bundles.get(owner, (owner,)))
+        self._pending_count += 1
+        self._pending_sessions = sessions
+        if self._pending_count >= self._group_size:
+            self._flush_save_group()
+        return owner
+
+    def _flush_save_group(self):
+        if not self._pending_count:
+            return
+        sessions = self._pending_sessions
+        owners = frozenset(self._pending_owners)
+        self._pending_sessions = ()
+        self._pending_owners.clear()
+        self._pending_count = 0
         if self._sender is None:
             worker = self.worker
             self._sender = KVCacheStoreLayerSendingThread(
@@ -906,11 +1016,19 @@ class SharedPoolTransfer:
         self._sender.raise_if_failed()
         event = torch.npu.Event()
         event.record()
-        self._sender.add_request(
-            StoreLayerTask(event, self.io, sessions, frozenset(self.layer_bundles.get(owner, (owner,))))
-        )
+        if self._read_done is not None:
+            consumed = threading.Event()
+            for name in owners:
+                self._read_done[name] = consumed
+            task = _ObservedStoreLayerTask(event, self.io, sessions, owners, consumed)
+        else:
+            task = StoreLayerTask(event, self.io, sessions, owners)
+        if self._hold_for_prefix is None:
+            self._sender.add_request(task)
+        else:
+            # Do not let the preceding queue drain wait on the next step.
+            self._hold_for_prefix.append(task)
         self._sender.raise_if_failed()
-        return owner
 
     def drain_saves(self):
         # KDA and circular pages are live views, not private snapshots. Drain
@@ -920,6 +1038,7 @@ class SharedPoolTransfer:
 
     def finish_step(self):
         try:
+            self._flush_save_group()
             self._drain_prefetch()
             self.drain_saves()
             for request, session in self.loads:
@@ -1013,6 +1132,9 @@ class SharedPoolTransfer:
         return 0
 
     def _abort_all(self):
+        self._pending_count = 0
+        self._pending_sessions = ()
+        self._pending_owners.clear()
         errors = []
         try:
             self._drain_prefetch()

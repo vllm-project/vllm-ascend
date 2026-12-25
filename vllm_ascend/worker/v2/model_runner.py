@@ -448,6 +448,10 @@ class NPUModelRunner(GPUModelRunner):
         self._finalize_dump_data()
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
+        if has_kv_transfer_group():
+            binder = getattr(get_kv_transfer_group(), "bind_prefix_output", None)
+            if binder is not None:
+                binder(output)
         return output
 
     def pool(self):
@@ -840,7 +844,11 @@ class NPUModelRunner(GPUModelRunner):
         if has_kv_transfer_group():
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
-            get_kv_transfer_group().handle_preemptions(kv_connector_metadata)
+            connector = get_kv_transfer_group()
+            reuse_guard = getattr(connector, "prepare_prefix_block_reuse", None)
+            if reuse_guard is not None:
+                reuse_guard(scheduler_output)
+            connector.handle_preemptions(kv_connector_metadata)
 
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
         # Eager PrecisionDebugger is started only for real scheduler steps.

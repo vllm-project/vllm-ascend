@@ -318,6 +318,7 @@ def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
     resident_only = False
+    _prefer_local_allocation = False
 
     @classmethod
     def bind_layerwise_keys(
@@ -374,6 +375,9 @@ class MemcacheBackend(Backend):
         lazy_init: bool = False,
         extra_config: dict[str, Any] | None = None,
     ):
+        self._prefer_local_allocation = (extra_config or {}).get("prefer_local_allocation", False)
+        if not isinstance(self._prefer_local_allocation, bool):
+            raise ValueError("prefer_local_allocation must be a boolean")
         _inject_device_ub_qos(extra_config)
         _validate_device_ub_qos()
         self.device_id = torch.npu.current_device() if device_id is None else device_id
@@ -698,7 +702,32 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         if session_ids is not None:
             return _call_with_session_placement(session_ids, self.store.batch_alloc, keys, sizes, 1, lease_ttl_ms)
-        return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
+        if not self._prefer_local_allocation or not keys:
+            return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
+        if len(keys) != len(sizes):
+            raise ValueError("sizes must have the same length as keys")
+
+        # Keep the sender's layer-wise writes local while its service has space.
+        # Explicit session placement above takes precedence. Readers still use
+        # the global keys and can fetch the objects from any service.
+        from memcache_hybrid import ReplicateConfig  # type: ignore
+
+        placement = ReplicateConfig()
+        placement.preferredLocalServiceIDs = [self.store.get_local_service_id()]
+        gvas = list(self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms, placement))
+        if len(gvas) != len(keys):
+            raise BatchResultShapeError("local batch_alloc returned an unexpected number of GVAs")
+
+        # A zero GVA is a failed allocation. Never retry an existing lease or
+        # the UINT64_MAX SSD sentinel, even on a partially successful batch.
+        missing = [i for i, gva in enumerate(gvas) if gva == 0]
+        if missing:
+            retry = self.store.batch_alloc([keys[i] for i in missing], [sizes[i] for i in missing], 1, lease_ttl_ms)
+            if len(retry) != len(missing):
+                raise BatchResultShapeError("fallback batch_alloc returned an unexpected number of GVAs")
+            for i, gva in zip(missing, retry, strict=True):
+                gvas[i] = gva
+        return gvas
 
     def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
         """Temporary mock until the native soft-pin API is generally available.

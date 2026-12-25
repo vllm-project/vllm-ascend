@@ -241,6 +241,22 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         if callable(finish_mamba_state_copy):
             finish_mamba_state_copy()
 
+    def try_bulk_precopy(self, can_copy) -> bool:
+        pending = self._layerwise_mamba_copy
+        if pending is None or pending.pending_layers != (self._layer_state_ranges or {}).keys():
+            return False
+        if not can_copy(pending.pending_layers):
+            return False
+        pending.ctx.run_fused_precopy(
+            pending.num_reqs,
+            self._mamba_state_idx_gpu,
+            self._mamba_src_col_gpu,
+            self._mamba_src_off_gpu,
+            pending.idx_mapping,
+        )
+        pending.pending_layers.clear()
+        return True
+
     def do_mamba_copy_for_layer(self, layer_name: str) -> None:
         """Execute one layer's deferred align pre-copy.
 
