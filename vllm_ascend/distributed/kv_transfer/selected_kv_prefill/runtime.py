@@ -365,29 +365,38 @@ class SelectedKVRuntime:
             self._state = HookState.ABORTED
             raise
 
+    def _require_unfailed_transfers(self) -> None:
+        pool_worker = self.pool_worker
+        pool_worker._require_active_transfers()
+        for thread in (pool_worker.kv_recv_thread, pool_worker.kv_send_thread):
+            if thread is not None:
+                thread.raise_if_failed()
+        if pool_worker._step_cancelled.is_set():
+            raise RuntimeError("Layerwise load aborted")
+        pool_worker._require_live_read_lease()
+
     def bind(self, scheduler_output: Any, input_batch: Any) -> bool:
         pool_worker = self.pool_worker
         pool_worker._require_active_transfers()
         if self._state != HookState.READY or self.step is not None or self._completed_slot is not None:
             raise RuntimeError("Selected KV runtime is not ready for binding")
-        pool_worker._require_live_read_lease()
+        self._require_unfailed_transfers()
         try:
             if pool_worker.next_layer_to_submit != 0:
                 return False
-            with pool_worker._invalid_block_ids_lock:
-                if pool_worker._invalid_block_ids:
-                    return False
+            if pool_worker.has_preparation_load_errors():
+                return False
             leased = pool_worker._step_leased_gva_meta
             if not leased:
                 return False
             candidate = self._planner.prepare(scheduler_output, input_batch, pool_worker, leased, self.exporter)
         except Exception as exc:
-            # An expired address is unsafe even on the native fallback.
-            pool_worker._require_live_read_lease()
+            # An expired address, fatal transfer error, or hard cancellation is unsafe even on the native fallback.
+            self._require_unfailed_transfers()
             logger.warning_once("Selected KV prefill declined step and fell back to native SDMA load: %s", exc)
             return False
 
-        pool_worker._require_live_read_lease()
+        self._require_unfailed_transfers()
         if candidate is None:
             return False
         # Once staging starts, a failure must go through the abort fence.
@@ -447,6 +456,17 @@ class SelectedKVRuntime:
             follower.copy_done = step.ring.main_evs[follower.entry.layer_name]
             follower.copy_done.record(stream)
 
+    def _is_transfer_healthy(self, layer: int) -> bool:
+        w = self.pool_worker
+        recv = w.kv_recv_thread
+        return (
+            not w._transfers_stopped
+            and not w._direct_reads_unsynced
+            and not w._step_cancelled.is_set()
+            and (recv is None or not recv.is_fatal_or_cancelled())
+            and not w.is_layer_get_failed(layer)
+        )
+
     def on_layer_load_ready(self, local_layer: int) -> None:
         # Dual-trigger path B (SDMA finishes after owner attention): once wait_for_layer_load confirms
         # local_layer's HBM slot is ready, launch any pending shared-owner follower copy on _copy_stream.
@@ -454,6 +474,8 @@ class SelectedKVRuntime:
             self._require_ready_when_idle()
             return
         with self._guard_step(step):
+            if not self._is_transfer_healthy(local_layer):
+                return
             step.slots_ready.add(local_layer)
             f = step.follower
             if f is not None and f.entry.local_layer == local_layer and f.copy_done is None:
@@ -462,15 +484,13 @@ class SelectedKVRuntime:
     def _recv_ready(self, layer: int) -> bool:
         w = self.pool_worker
         if not w.layer_load_tasks[layer] and layer not in w.prefetch_layer_map:
-            return True
+            return self._is_transfer_healthy(layer)
         return (
             layer < w.next_layer_to_submit
             and w.layer_load_finished_events is not None
             and w.layer_load_finished_events[layer].is_set()
             and w.kv_recv_thread is not None
-            and not w.kv_recv_thread.has_load_error_or_abort()
-            and not w._layer_load_aborted.is_set()
-            and not w._save_disabled.is_set()
+            and self._is_transfer_healthy(layer)
         )
 
     @staticmethod
@@ -503,35 +523,44 @@ class SelectedKVRuntime:
             ):
                 raise ValueError(f"Selected layer {layer_name!r} received an unexpected main cache view")
             stream = self._compute_stream(s)
-            table = s.block_table
-            if table is None:
-                if (
-                    not isinstance(block_table, torch.Tensor)
-                    or (block_table.device, block_table.dtype, block_table.ndim) != (self.device, torch.int32, 2)
-                    or block_table.shape[0] <= host.indices[-1]
-                    or block_table.shape[1] < host.max_hist_pages
-                    or block_table.stride(1) != 1
-                ):
-                    raise ValueError("Selected loading requires a 2D int32 block_table covering selected history")
-                s.block_table = block_table
+            if s.cursor == 0:
                 stream.wait_event(s.ring.h2d_ev)
                 if self._prev_compute_done is not None:
                     stream.wait_event(self._prev_compute_done)
-            elif block_table is not table and (
-                not isinstance(block_table, torch.Tensor)
-                or (block_table.data_ptr(), block_table.shape, block_table.stride(), block_table.dtype)
-                != (table.data_ptr(), table.shape, table.stride(), table.dtype)
-            ):
-                raise ValueError("Selected loading requires a stable block_table across target sparse layers")
+
+            failed = self.pool_worker.is_layer_get_failed(entry.local_layer)
+            if not failed:
+                table = s.block_table
+                if table is None:
+                    if (
+                        not isinstance(block_table, torch.Tensor)
+                        or (block_table.device, block_table.dtype, block_table.ndim) != (self.device, torch.int32, 2)
+                        or block_table.shape[0] <= host.indices[-1]
+                        or block_table.shape[1] < host.max_hist_pages
+                        or block_table.stride(1) != 1
+                    ):
+                        raise ValueError("Selected loading requires a 2D int32 block_table covering selected history")
+                    s.block_table = block_table
+                elif block_table is not table and (
+                    not isinstance(block_table, torch.Tensor)
+                    or (block_table.data_ptr(), block_table.shape, block_table.stride(), block_table.dtype)
+                    != (table.data_ptr(), table.shape, table.stride(), table.dtype)
+                ):
+                    raise ValueError("Selected loading requires a stable block_table across target sparse layers")
 
             if (f := s.follower) is not None:
                 # Shared-owner follower: reuse the union plan and join the overlapped _copy_stream
                 # inplace_copy (launched by after_attention or on_layer_load_ready) onto compute_stream.
-                if f.entry is not entry or f.copy_done is None:
+                if f.entry is not entry:
                     raise RuntimeError("Selected follower ran before its slot was released")
-                stream.wait_event(f.copy_done)
-                s.follower = None
-            else:
+                if f.copy_done is not None:
+                    stream.wait_event(f.copy_done)
+                    s.follower = None
+                elif failed:
+                    s.follower = None
+                else:
+                    raise RuntimeError("Selected follower ran before its slot was released")
+            elif not failed:
                 # First target layer for this TopK owner: compute the batch union plan and copy
                 # selected Main-KV rows directly on compute_stream.
                 if (
@@ -563,7 +592,8 @@ class SelectedKVRuntime:
         with self._guard_step(expected_step or self.step) as s:
             if not s.in_attention or self.entries[s.cursor].layer_name != layer_name:
                 raise RuntimeError("Selected attention completion is out of order")
-            name = self.entries[s.cursor].layer_name
+            cur_entry = self.entries[s.cursor]
+            name = cur_entry.layer_name
             s.in_attention = False
             s.cursor += 1
             if (follower := self._followers.get(name)) is not None:
@@ -573,12 +603,17 @@ class SelectedKVRuntime:
                 # inplace_copy immediately if its SDMA slot is already ready; otherwise leave
                 # s.follower pending for on_layer_load_ready() to launch once SDMA finishes that slot.
                 entry, aliases_current = follower
-                done = s.ring.attn_evs[name]
-                done.record(self._compute_stream(s))
-                s.follower = _Follower(entry, done)
                 layer = entry.local_layer
-                if layer in s.slots_ready or (not aliases_current and self._recv_ready(layer)):
-                    self._submit_follower(s, s.follower)
+                if not self.pool_worker.is_layer_get_failed(cur_entry.local_layer) and not (
+                    self.pool_worker.is_layer_get_failed(layer)
+                ):
+                    done = s.ring.attn_evs[name]
+                    done.record(self._compute_stream(s))
+                    s.follower = _Follower(entry, done)
+                    if (layer in s.slots_ready and self._is_transfer_healthy(layer)) or (
+                        not aliases_current and self._recv_ready(layer)
+                    ):
+                        self._submit_follower(s, s.follower)
 
     def finish(self) -> None:
         if (step := self.step) is None:

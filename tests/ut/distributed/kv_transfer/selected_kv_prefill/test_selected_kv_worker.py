@@ -3,6 +3,7 @@
 import importlib.util
 import subprocess
 import sys
+import threading
 from contextlib import nullcontext
 from dataclasses import replace
 from unittest.mock import MagicMock, Mock, call, patch
@@ -707,10 +708,9 @@ def test_short_group_extent_rejects_only_affected_request_before_publication(gro
     requests, results = ([good, bad], [valid, invalid]) if alias == "small-first" else ([bad, good], [invalid, valid])
     backend, public = worker.m_store, [_info(g) for g in addresses[:2]]
     backend.batch_get_key_info.side_effect = [public, *results] if private else [results[0] + results[1]]
-    with pytest.raises(RuntimeError, match="refusing incomplete KV/state") if private else nullcontext():
-        worker.process_layer_data(requests)
-    if private:
-        raises(RuntimeError, "retired", worker._submit_ready_layer_loads)
+    worker.process_layer_data(requests)
+    assert not worker._loads_retired and not worker._step_cancelled.is_set()
+    assert worker._layer_load_aborted.is_set() is private and worker.has_preparation_load_errors()
     assert worker.get_failed_requests() == {"bad"} and not bad.load_spec.can_load
     assert bad.transfer.load_block_gvas_by_group_np is None and not bad.transfer.partial_load_gva_per_group
     tr = good.transfer
@@ -753,10 +753,11 @@ def test_aborted_preparation_cannot_submit_until_next_dual_group_step(grouped_wo
     raises(RuntimeError, "scheduler_gva_read_lease", w.prepare_layerwise_step, meta)
     assert w.current_layer == 1 and w._scheduler_gva_read_lease is None
     meta.scheduler_gva_read_lease = None
-    w._layer_load_aborted.set()
-    abort = lambda *a, **kw: w._layer_load_aborted.set()
+    w._step_cancelled.set()
+    abort = lambda *a, **kw: w._step_cancelled.set()
     with patch.object(LayerwiseKVPoolWorker, "process_layer_data", abort):
         raises(RuntimeError, "load aborted", w.prepare_layerwise_step, meta)
+    assert w._loads_retired and w._step_cancelled.is_set()
     raises(RuntimeError, "retired", w._submit_ready_layer_loads)
     assert not (w.kv_recv_thread.request_queue.unfinished_tasks or w.selected_kv_runtime.on_layer_load_ready.called)
     meta.add_request(RM("load", 129, r := [[1, 3], [2, 3]], [b"h"], load_spec=LS(0, 128, True), ids_source=r))
@@ -772,6 +773,7 @@ def test_aborted_preparation_cannot_submit_until_next_dual_group_step(grouped_wo
     be.batch_get_key_info.side_effect, be.batch_is_exist.return_value = lookup, [0]
     be.batch_alloc.side_effect, be.batch_write_finish.return_value = [[GVA + (2 << 20)], [GVA + (3 << 20)]], [0, 0]
     w.prepare_layerwise_step(meta)
+    assert not w._loads_retired and not w._step_cancelled.is_set()
     be.batch_remove_lease.assert_called_once_with(["previous"])
     leased = set(meta.requests[0].transfer.load_keys)
     assert not be.close.called and len(leased) == 2 and w._step_load_keys == leased
@@ -916,3 +918,116 @@ def test_shutdown_retains_owners_until_join_and_sync(monkeypatch, patched_npu_en
         assert pool.m_store.batch_remove_lease.call_args_list == ([] if case == "idle" else [call(["native"])])
         pool.m_store.close.assert_called_once()
     assert order == (["join"] if case == "timeout" else ["join", "sync"])
+
+
+def test_preparation_soft_errors_and_unretired_state_separation(grouped_worker):
+    w = grouped_worker
+    w.selected_kv_runtime.has_unretired_step = False
+    assert not w.has_preparation_load_errors() and not w._has_unretired_step()
+    signals = [
+        (lambda: w._invalid_block_ids.add(1), w._invalid_block_ids.clear),
+        (lambda: w._failed_requests.add("bad"), w._failed_requests.clear),
+        (w._save_disabled.set, w._save_disabled.clear),
+        (w._layer_load_aborted.set, w._layer_load_aborted.clear),
+        (w.kv_recv_thread.load_disabled.set, w.kv_recv_thread.load_disabled.clear),
+    ]
+    for trigger, clear in signals:
+        trigger()
+        assert w.has_preparation_load_errors() and not w._has_unretired_step()
+        clear()
+        assert not w.has_preparation_load_errors()
+
+    w._layer_load_aborted.set()
+    with patch.object(w, "reclaim_aborted_step_leases") as reclaim:
+        w.wait_for_previous_save()
+    reclaim.assert_not_called()
+
+    w._layer_load_aborted.clear()
+    w._step_cancelled.set()
+    assert not w.has_preparation_load_errors() and w._has_unretired_step()
+    with patch.object(w, "reclaim_aborted_step_leases", wraps=w.reclaim_aborted_step_leases) as reclaim:
+        w.wait_for_previous_save()
+    reclaim.assert_called_once_with()
+
+    w.kv_recv_thread._fatal_error = RuntimeError("fatal")
+    assert not w.has_preparation_load_errors()
+
+
+def test_selected_recv_thread_put_only_isolation_and_monotonic_suffix(grouped_worker):
+    w = grouped_worker
+    builder = w.kv_recv_thread.group_builders[0]
+    recv = store.SelectedLayerRecvingThread(
+        MagicMock(),
+        w.token_database,
+        128,
+        0,
+        1,
+        builder.page_size_bytes,
+        threading.Event(),
+        [threading.Event() for _ in range(3)],
+        [threading.Event() for _ in range(3)],
+        [ct.FakeEvent() for _ in range(3)],
+        3,
+        group_builders=[builder],
+        load_abort_event=w._layer_load_aborted,
+    )
+    recv.check_read_lease = lambda *_: None
+    recv.save_disabled = save_disabled = threading.Event()
+    assert not recv._cancelled() and not recv.is_fatal_or_cancelled() and not recv.layer_load_failed(0)
+
+    save_disabled.set()
+    recv._load_abort_event.set()
+    assert not recv._cancelled() and not recv.is_fatal_or_cancelled() and not recv.has_load_error_or_abort()
+
+    req = RM("r", 129, [[1], [1]], [b"k"], load_spec=LS(0, 128, True), ids_source=[[1], [1]])
+    shared = ct.make_shared(np.array([1]), np.array([GVA], dtype=np.uint64))
+    t0 = ct.lw_meta.LayerLoadTask([], [ct.make_task(0, shared, [ct.lw_meta.LayerBlockRange(req, 0, 1)])], 0)
+    t1 = ct.lw_meta.LayerLoadTask([], [ct.make_task(1, shared, [ct.lw_meta.LayerBlockRange(req, 0, 1)])], 1)
+    recv._batch_copy = Mock(side_effect=[0, -1])
+    recv.request_queue.put(t0)
+    recv._handle_request(recv.request_queue.get_nowait())
+    assert recv._batch_copy.call_count == 1 and not recv.load_disabled.is_set() and not recv.layer_load_failed(0)
+
+    recv.request_queue.put(t1)
+    recv._handle_request(recv.request_queue.get_nowait())
+    assert recv._batch_copy.call_count == 2 and recv.load_disabled.is_set()
+    assert [recv.layer_load_failed(i) for i in range(4)] == [False, True, True, True]
+
+    recv._step_cancelled.set()
+    assert recv._cancelled() and recv.is_fatal_or_cancelled()
+    recv.reset_step_state()
+    assert not recv._step_cancelled.is_set() and not any(recv.layer_load_failed(i) for i in range(4))
+
+
+def test_ineligible_step_preserves_non_raising_policy_and_runs_native_loads(patched_npu_env, monkeypatch):
+    monkeypatch.setattr(attention_fence, "_attention_load_gate", None)
+    case = ct.registered_sfa(selected=True)
+    w, cache, be = case.worker, case.worker.kv_cache_config, case.worker.m_store
+    entries, owners, _ = spec.discover_selected_main_entries(case, w, cache)
+    rt = ct.make_rt(w, entries, owner_by_layer=owners, min_history_tokens=1024)
+    w.attach_selected_kv_runtime(rt)
+    w.layerwise_offload = True
+    w.m_store.batch_add_lease.side_effect = lambda keys, ttl: [0] * len(keys)
+
+    bad = RM("bad", 129, [[1]], [b"b"], load_spec=LS(0, 128, True), ids_source=[[1]])
+    good = RM("good", 129, [[2]], [b"g"], load_spec=LS(0, 128, True), ids_source=[[2]])
+    be.batch_get_key_info.return_value = [_info(GVA, 1), _info(GVA + (1 << 20), 1 << 20)]
+    meta = ACM(set())
+    meta.add_request(bad)
+    meta.add_request(good)
+
+    w.prepare_layerwise_step(meta)
+    assert w._layer_load_aborted.is_set() and not w._step_cancelled.is_set() and w.has_preparation_load_errors()
+    assert not rt.bind(*ct.make_inputs((good, 1))) and rt.step is None
+
+    recv = w.kv_recv_thread
+    recv._batch_copy = Mock(return_value=0)
+    w.num_prefetch_layers = 0
+    w._submit_ready_layer_loads()
+    recv._handle_request(recv.request_queue.get_nowait())
+    w.wait_for_layer_load()
+    assert recv._batch_copy.call_count == 1 and w._layer_load_aborted.is_set() and not w._step_cancelled.is_set()
+    rt.finish()
+    assert w.get_finished(set(), meta) == (set(), set())
+    assert not w._has_unretired_step() and be.batch_remove_lease.called
+    rt.close()

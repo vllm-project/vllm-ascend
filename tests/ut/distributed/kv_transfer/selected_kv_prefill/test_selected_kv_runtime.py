@@ -404,7 +404,7 @@ def test_sdma_rechecks_step_after_waits(step, lease_clock, mock_ops, wait, outco
         elif outcome == "stale":
             w.layer_load_tasks[1] = []
         elif outcome in ("abort", "stop"):
-            cancel = recv.stop if outcome == "stop" else w._layer_load_aborted.set
+            cancel = recv.stop if outcome == "stop" else w._step_cancelled.set
             cancel()
         return -1
 
@@ -423,6 +423,7 @@ def test_sdma_rechecks_step_after_waits(step, lease_clock, mock_ops, wait, outco
         recv._handle_request(data)
         recv.raise_if_failed()
     assert w.layer_load_finished_events[1].is_set() and not recv.request_queue.unfinished_tasks
+    assert recv.layer_load_failed(1) == (outcome == "failed") and not recv.layer_load_failed(0)
     assert recv._batch_copy.call_count == int(wait == "copy") and w._save_disabled.is_set() == (outcome == "failed")
     assert w._invalid_block_ids == (set(req.block_ids_by_group[0]) if outcome == "failed" else set())
     if outcome == "stop":
@@ -430,7 +431,7 @@ def test_sdma_rechecks_step_after_waits(step, lease_clock, mock_ops, wait, outco
         mock_ops.selected_kv_inplace_copy.assert_called_once()
 
 
-@P("fault", ["abort-only", "abort-during-wait", "receiver-stop", "timeout", "callback"])
+@P("fault", ["soft-get-fail", "step-cancelled", "abort-during-wait", "receiver-stop", "timeout", "callback"])
 def test_failed_final_load_cancels_gate_before_follower_read(step, mock_ops, monkeypatch, fault):
     w, rt, req = step
     assert rt.bind(*ct.make_inputs((req, 1)))
@@ -440,16 +441,27 @@ def test_failed_final_load_cancels_gate_before_follower_read(step, mock_ops, mon
     w._submit_ready_layer_loads()
     data = recv.request_queue.get_nowait()
     data.transfer_tasks[0].block_ranges = [LayerBlockRange(req, 0, 2)]
-    recv._batch_copy = MagicMock(return_value=-1 if fault == "abort-only" else 0)
+    recv._batch_copy = MagicMock(return_value=-1 if fault in ("soft-get-fail", "step-cancelled") else 0)
     recv._handle_request(data)
     notify = rt.on_layer_load_ready = MagicMock(wraps=rt.on_layer_load_ready)
-    if fault == "abort-only":
+    if fault == "soft-get-fail":
+        assert recv.load_disabled.is_set() and not w._layer_load_aborted.is_set() and w.is_layer_get_failed(1)
+        w.layerwise_offload = True
+        w.wait_for_layer_load()
+        assert w._layer_load_aborted.is_set() and not w._step_cancelled.is_set()
+        assert notify.call_count == 0 and gate.cancel.call_count == 0
+        assert rt.step.follower is not None and rt.step.follower.copy_done is None
+        _attend(rt, 1, table=torch.zeros(1, 2, dtype=i32))
+        rt.finish()
+        assert rt.step is None and mock_ops.selected_kv_inplace_copy.call_count == 1
+        return
+    if fault == "step-cancelled":
         assert recv.load_disabled.is_set() and not w._layer_load_aborted.is_set()
-        w.layerwise_offload, w._check_hybrid_load_errors = True, w._layer_load_aborted.set
+        w.layerwise_offload, w._check_hybrid_load_errors = True, w._step_cancelled.set
     elif fault == "callback":
         notify.side_effect = RuntimeError("callback")
     else:
-        interrupt = w._layer_load_aborted.set if fault == "abort-during-wait" else recv.stop
+        interrupt = w._step_cancelled.set if fault == "abort-during-wait" else recv.stop
 
         def wait(timeout):
             interrupt()
@@ -469,7 +481,13 @@ def test_aborted_queues_drain_before_release(patched_npu_env, monkeypatch, attac
     recv, send = w.kv_recv_thread, w.kv_send_thread
     monkeypatch.setattr(pool_worker, "reset_attention_load_gate", lambda: None)
     monkeypatch.setattr(attention_fence, "_attention_load_gate", None)
-    evs = (*w.layer_load_finished_events, w._layer_load_aborted, w._save_disabled, recv.load_disabled)
+    evs = (
+        *w.layer_load_finished_events,
+        w._step_cancelled,
+        w._layer_load_aborted,
+        w._save_disabled,
+        recv.load_disabled,
+    )
     w.next_layer_to_submit, w._step_load_keys = 1, {"inflight"}
     for ev in (evs[0], w._save_disabled, recv.load_disabled):
         ev.set()
@@ -491,7 +509,7 @@ def test_aborted_queues_drain_before_release(patched_npu_env, monkeypatch, attac
 
     def drain(queue):
         waited = waiting[queue].wait(5)
-        aborted = recv._load_abort_event.is_set()
+        aborted = recv._step_cancelled.is_set() and recv._load_abort_event.is_set()
         queue.get_nowait()
         queue.task_done()  # Unblock the worker even if the wait timed out.
         assert waited and aborted
@@ -528,10 +546,12 @@ def test_hybrid_load_error_at_get_finished_releases_leases_without_poisoning(ste
     if mode == "hybrid":
         w.layerwise_offload = True
         w._save_disabled.set()
+        _finish(w)
+        assert w._layer_load_aborted.is_set() and not w._step_cancelled.is_set() and not w._has_unretired_step()
     else:
         w.kv_recv_thread.request_queue.put("queued")
         w.kv_recv_thread._fatal_error = RuntimeError("boom")
-    RE("refusing incomplete KV/state" if mode == "hybrid" else "asynchronous transfer", _finish, w)
+        RE("asynchronous transfer", _finish, w)
     assert not w.kv_recv_thread.request_queue.unfinished_tasks
     assert not (w._direct_reads_unsynced or rt.is_unsynced or w._step_load_keys)
     w.m_store.batch_remove_lease.assert_called_once_with(["held"])
@@ -1029,3 +1049,222 @@ def test_failed_sync_quarantines_workspace_leases_and_store(mock_ops, patched_np
     for fn in (*q1, w.wait_for_previous_save, w.shutdown):
         RE("unsynchronized", fn)
     assert not (w.m_store.batch_remove_lease.called or w.m_store.close.called) and w._step_load_keys == {"held"}
+
+
+@P("signal", ["failed_requests", "save_disabled", "layer_load_aborted", "load_disabled"])
+def test_bind_declines_soft_preparation_errors(step, signal):
+    w, rt, req = step
+    native = w.layer_load_tasks
+    so, batch = ct.make_inputs((req, 1))
+    rt.exporter = MagicMock(side_effect=AssertionError("unexpected export"))
+    {
+        "failed_requests": lambda: w._failed_requests.add("bad"),
+        "save_disabled": w._save_disabled.set,
+        "layer_load_aborted": w._layer_load_aborted.set,
+        "load_disabled": w.kv_recv_thread.load_disabled.set,
+    }[signal]()
+    assert not rt.bind(so, batch) and rt.step is None and not rt.is_unsynced and w._step_load_keys == {"held"}
+    rt.exporter.assert_not_called()
+    assert w.layer_load_tasks is native
+
+
+@P("trigger", ["fatal_before", "send_fatal_before", "cancel_before", "fatal_export", "cancel_export"])
+def test_bind_propagates_fatal_and_hard_cancel(step, trigger):
+    w, rt, req = step
+    so, batch = ct.make_inputs((req, 1))
+    if trigger == "fatal_before":
+        w.kv_recv_thread._fatal_error = RuntimeError("boom")
+    elif trigger == "send_fatal_before":
+        w.kv_send_thread._fatal_error = RuntimeError("boom")
+    elif trigger == "cancel_before":
+        w._step_cancelled.set()
+    else:
+
+        def fail_export(*_):
+            if trigger == "fatal_export":
+                w.kv_recv_thread._fatal_error = RuntimeError("boom")
+            else:
+                w._step_cancelled.set()
+            raise ValueError("export failed")
+
+        rt.exporter = fail_export
+    RE("asynchronous transfer" if "fatal" in trigger else "Layerwise load aborted", rt.bind, so, batch)
+    assert rt.step is None
+
+
+def test_mid_step_put_only_failure_keeps_selected_and_next_step_healthy(step, mock_ops, lease_clock):
+    w, rt, req = step
+    w.layerwise_offload = True
+    native, leases = w.layer_load_tasks, w._step_leased_gva_meta.copy()
+    so, batch = ct.make_inputs((req, 1))
+    table = torch.zeros(1, 2, dtype=i32)
+    assert rt.bind(so, batch)
+    recv = w.kv_recv_thread
+    recv._batch_copy = MagicMock(return_value=0)
+    w.num_prefetch_layers = 0
+    w._submit_ready_layer_loads()
+    recv._handle_request(recv.request_queue.get_nowait())
+    w.wait_for_layer_load()
+    _attend(rt, 0, table=table)
+
+    w._save_disabled.set()
+    w._layer_load_aborted.set()
+    w.current_layer = 1
+    w._submit_ready_layer_loads()
+    recv._handle_request(recv.request_queue.get_nowait())
+    assert rt._recv_ready(1) and not w.is_layer_get_failed(1)
+    w.wait_for_layer_load()
+    assert mock_ops.selected_kv_inplace_copy.call_count == 2
+    _attend(rt, 1, table=table)
+    rt.finish()
+    _finish(w)
+    assert not w._has_unretired_step()
+
+    w.prepare_layerwise_step(_EMPTY)
+    w.layer_load_tasks, w._step_leased_gva_meta, w._step_load_keys = native, leases, {"next"}
+    w._step_lease_deadline = lease_clock.now + LEASE_TTL
+    assert rt.bind(so, batch)
+    _attend(rt, 0, table=table)
+    rt.on_layer_load_ready(1)
+    _attend(rt, 1, table=table)
+    rt.finish()
+    _finish(w)
+    assert mock_ops.selected_kv_inplace_copy.call_count == 4
+
+
+def test_mid_step_owner_get_failure_suppresses_kernels_and_recovers(step, patched_npu_env, mock_ops, lease_clock):
+    w, rt, req = step
+    w.layerwise_offload = True
+    native, leases = w.layer_load_tasks, w._step_leased_gva_meta.copy()
+    prev_ev = rt._prev_compute_done = ct.FakeEvent(False)
+    so, batch = ct.make_inputs((req, 1))
+    table = torch.zeros(1, 2, dtype=i32)
+    assert rt.bind(so, batch)
+    ring, recv = rt.step.ring, w.kv_recv_thread
+    w.num_prefetch_layers = 0
+    w._submit_ready_layer_loads()
+    assert prev_ev.synchronized == 1 and rt._prev_compute_done is None
+    data0 = recv.request_queue.get_nowait()
+    data0.transfer_tasks[0].block_ranges = [LayerBlockRange(req, 0, 2)]
+    recv._batch_copy = MagicMock(return_value=-1)
+    recv._handle_request(data0)
+    assert w.is_layer_get_failed(0) and w.is_layer_get_failed(1)
+    w.wait_for_layer_load()
+
+    patched_npu_env.event_log.clear()
+    prev_ev2 = rt._prev_compute_done = ct.FakeEvent(False)
+    _attend(rt, 0, table=table)
+    cp = patched_npu_env.compute_stream.npu_stream
+    assert (cp, "wait", ring.h2d_ev) in patched_npu_env.event_log
+    assert (cp, "wait", prev_ev2) in patched_npu_env.event_log
+    assert rt.step.follower is None
+    _attend(rt, 1, table=table)
+    assert (cp, "record", ring.ddr_done) in patched_npu_env.event_log
+    assert mock_ops.selected_kv_union_plan.call_count == mock_ops.selected_kv_inplace_copy.call_count == 0
+    rt.finish()
+    _finish(w)
+    w.m_store.batch_remove_lease.assert_called_once_with(["held"])
+    assert not w._has_unretired_step()
+
+    assert w.get_failed_requests() == set()
+    assert w.get_block_ids_with_load_errors() == set(req.block_ids_by_group[0])
+    w.prepare_layerwise_step(_EMPTY)
+    w.layer_load_tasks, w._step_leased_gva_meta, w._step_load_keys = native, leases, {"next"}
+    w._step_lease_deadline = lease_clock.now + LEASE_TTL
+    assert rt.bind(so, batch)
+    _attend(rt, 0, table=table)
+    rt.on_layer_load_ready(1)
+    _attend(rt, 1, table=table)
+    rt.finish()
+    _finish(w)
+    assert mock_ops.selected_kv_union_plan.call_count == 1 and mock_ops.selected_kv_inplace_copy.call_count == 2
+
+
+def test_mid_step_pending_follower_get_failure_drops_follower(step, mock_ops):
+    w, rt, req = step
+    w.layerwise_offload = True
+    table = torch.zeros(1, 2, dtype=i32)
+    assert rt.bind(*ct.make_inputs((req, 1)))
+    recv = w.kv_recv_thread
+    recv._batch_copy = MagicMock(side_effect=[0, -1])
+    w.num_prefetch_layers = 0
+    w._submit_ready_layer_loads()
+    recv._handle_request(recv.request_queue.get_nowait())
+    w.wait_for_layer_load()
+    _attend(rt, 0, table=table)
+    assert rt.step.follower is not None and rt.step.follower.copy_done is None
+
+    w.current_layer = 1
+    w._submit_ready_layer_loads()
+    data1 = recv.request_queue.get_nowait()
+    data1.transfer_tasks[0].block_ranges = [LayerBlockRange(req, 0, 2)]
+    recv._handle_request(data1)
+    assert w.is_layer_get_failed(1) and not w.is_layer_get_failed(0)
+    w.wait_for_layer_load()
+    rt.on_layer_load_ready(1)
+    assert 1 not in rt.step.slots_ready and rt.step.follower.copy_done is None
+    _attend(rt, 1, table=table)
+    assert rt.step.follower is None and mock_ops.selected_kv_inplace_copy.call_count == 1
+    rt.finish()
+    _finish(w)
+
+
+def test_mid_step_launched_follower_joins_copy_done_when_failed(step, patched_npu_env, mock_ops):
+    w, rt, req = step
+    table = torch.zeros(1, 2, dtype=i32)
+    assert rt.bind(*ct.make_inputs((req, 1)))
+    recv, ring = w.kv_recv_thread, rt.step.ring
+    recv._batch_copy = MagicMock(return_value=0)
+    w.num_prefetch_layers = 0
+    for layer in range(2):
+        w.current_layer = layer
+        w._submit_ready_layer_loads()
+        recv._handle_request(recv.request_queue.get_nowait())
+        w.wait_for_layer_load()
+    _attend(rt, 0, table=table)
+    assert rt.step.follower is not None and (copy_done := rt.step.follower.copy_done) is not None
+
+    recv._record_failed_get_layer(1)
+    patched_npu_env.event_log.clear()
+    _attend(rt, 1, table=table)
+    cp = patched_npu_env.compute_stream.npu_stream
+    wait_idx = patched_npu_env.event_log.index((cp, "wait", copy_done))
+    ddr_idx = patched_npu_env.event_log.index((cp, "record", ring.ddr_done))
+    assert wait_idx < ddr_idx and rt.step.follower is None
+    rt.finish()
+    _finish(w)
+    assert mock_ops.selected_kv_inplace_copy.call_count == 2
+
+
+def test_mid_step_prefetched_follower_succeeds_when_later_layer_fails(mock_ops, lease_clock):
+    w, rt, req = ct.make_step(layers=3)
+    w._step_load_keys, w._step_lease_deadline = {"held"}, LEASE_TTL
+    w.layerwise_offload = True
+    table = torch.zeros(1, 2, dtype=i32)
+    assert rt.bind(*ct.make_inputs((req, 1)))
+    recv = w.kv_recv_thread
+    recv._batch_copy = MagicMock(side_effect=[0, 0, -1])
+    w.num_prefetch_layers = 2
+    w._submit_ready_layer_loads()
+    for _ in range(3):
+        data = recv.request_queue.get_nowait()
+        data.transfer_tasks[0].block_ranges = [LayerBlockRange(req, 0, 2)]
+        if data.load_gate is not None:
+            data.load_gate.record()
+        recv._handle_request(data)
+    assert recv.load_disabled.is_set() and rt._recv_ready(1)
+    assert not w.is_layer_get_failed(0) and not w.is_layer_get_failed(1) and w.is_layer_get_failed(2)
+
+    w.wait_for_layer_load()
+    _attend(rt, 0, table=table)
+    assert mock_ops.selected_kv_inplace_copy.call_count == 2 and rt.step.follower is not None
+    w.current_layer = 1
+    w.wait_for_layer_load()
+    _attend(rt, 1, table=table)
+    assert rt.step.follower is None
+    w.current_layer = 2
+    w.wait_for_layer_load()
+    _attend(rt, 2, table=table)
+    assert mock_ops.selected_kv_inplace_copy.call_count == 2
+    rt.finish()
+    _finish(w)

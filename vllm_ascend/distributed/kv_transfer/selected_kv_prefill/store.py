@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -165,12 +166,32 @@ class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
 
     check_read_lease: Callable[[LayerLoadTask], None]
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._step_cancelled = threading.Event()
+        self._first_failed_get_layer: int | None = None
+
     def _cancelled(self) -> bool:
-        return self._stopping.is_set() or self._load_abort_event.is_set()
+        return self._stopping.is_set() or self._step_cancelled.is_set()
+
+    def is_fatal_or_cancelled(self) -> bool:
+        return self._fatal_error is not None or self._cancelled()
 
     def has_load_error_or_abort(self) -> bool:
         """A failed, disabled or cancelled receive can signal completion without loading the slot."""
         return self._fatal_error is not None or self.load_disabled.is_set() or self._cancelled()
+
+    def reset_step_state(self) -> None:
+        self._step_cancelled.clear()
+        self._first_failed_get_layer = None
+
+    def _record_failed_get_layer(self, layer_id: int) -> None:
+        if self._first_failed_get_layer is None or layer_id < self._first_failed_get_layer:
+            self._first_failed_get_layer = layer_id
+
+    def layer_load_failed(self, layer_id: int) -> bool:
+        first = self._first_failed_get_layer
+        return first is not None and layer_id >= first
 
     def _wait_for_event(
         self,
@@ -187,11 +208,19 @@ class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
     def _copy_gva_layers(self, data: LayerLoadTask) -> bool:
         # The native handler reports False as a failed load. Cancellation
         # only needs its completion event and queue accounting in finally.
+        layer_id = data.layer_id
         if self._cancelled():
             return True
-        if not self._wait_for_reuse_saves(data) or self.load_disabled.is_set():
-            return self._cancelled()
-        layer_id = data.layer_id
+        if not self._wait_for_reuse_saves(data):
+            if self._cancelled():
+                return True
+            self._record_failed_get_layer(layer_id)
+            return False
+        if self.load_disabled.is_set():
+            if self._cancelled():
+                return True
+            self._record_failed_get_layer(layer_id)
+            return False
 
         all_gvas, all_addrs, all_sizes = [], [], []
         assert self.group_builders is not None
@@ -210,7 +239,10 @@ class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
 
         if all_gvas:
             if data.load_gate is not None and not self._wait_for_event(data.load_gate):
-                return self._cancelled()
+                if self._cancelled():
+                    return True
+                self._record_failed_get_layer(layer_id)
+                return False
             gvas = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
             addrs = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
             sizes = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
@@ -225,7 +257,10 @@ class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
                 )
             if res != 0:
                 # An abort may have arrived while SDMA was in flight.
-                return self._cancelled()
+                if self._cancelled():
+                    return True
+                self._record_failed_get_layer(layer_id)
+                return False
 
         if self._cancelled():
             return True
@@ -386,6 +421,7 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
         self.async_scheduling = bool(getattr(vllm_config.scheduler_config, "async_scheduling", False))
         if not self.use_layerwise_transfer or not self.can_put:
             raise ValueError("Selected Main-KV requires a producer GVA layerwise data plane")
+        self._step_cancelled = threading.Event()
         self._data_plane = SelectedGvaDataPlane(self)
         self._step_leased_gva_meta: dict[int, int] = {}
         self._layerwise_columns: dict[tuple[int, str], tuple[int, tuple[range, ...]]] = {}
@@ -467,6 +503,20 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
         super()._start_kv_transfer_threads()
         assert self.kv_recv_thread is not None
         self.kv_recv_thread.check_read_lease = self._check_sdma_read_lease
+        self.kv_recv_thread._step_cancelled = self._step_cancelled
+
+    def has_preparation_load_errors(self) -> bool:
+        with self._invalid_block_ids_lock:
+            if self._invalid_block_ids or self._failed_requests:
+                return True
+        return (
+            self._save_disabled.is_set()
+            or self._layer_load_aborted.is_set()
+            or (self.kv_recv_thread is not None and self.kv_recv_thread.load_disabled.is_set())
+        )
+
+    def is_layer_get_failed(self, local_layer: int) -> bool:
+        return bool(self.kv_recv_thread is not None and self.kv_recv_thread.layer_load_failed(local_layer))
 
     def set_external_slot_release_waiter(self, waiter: Callable[[int], None]) -> bool:
         raise ValueError("Selected KV does not support external slot waiters")
@@ -517,10 +567,11 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
         if not any(t is not None and t.is_alive() for t in (recv, send)):
             return
         events = self.layer_load_finished_events or ()
-        unblock = recv is not None and (self._layer_load_aborted.is_set() or recv.request_queue.unfinished_tasks)
+        unblock = recv is not None and (self._step_cancelled.is_set() or recv.request_queue.unfinished_tasks)
         if not (unblock or self._step_load_keys or any(ev.is_set() for ev in events)):
             return
         # The receiver and waiting consumers share this flag until next prepare.
+        self._step_cancelled.set()
         self._layer_load_aborted.set()
         if unblock:
             record_attention_load_kv()
@@ -691,7 +742,7 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
             or self._step_load_keys
             or self._step_lease_deadline is not None
             or self._step_leased_gva_meta
-            or self._layer_load_aborted.is_set()
+            or self._step_cancelled.is_set()
             or (not self._loads_retired and self.next_layer_to_submit)
             or (recv is not None and recv.request_queue.unfinished_tasks)
             or any(ev.is_set() for ev in self.layer_load_finished_events or ())
@@ -716,11 +767,13 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
             raise ValueError("Selected KV does not support first-layer prefetch during metadata bind")
         self._loads_retired = True
         self._step_leased_gva_meta.clear()
-        # Reset the previous step's cancellation before preparation. A failed
-        # restore can set the same flag without raising.
+        # Reset the previous step's cancellation and per-layer GET failure state before preparation.
+        self._step_cancelled.clear()
         self._layer_load_aborted.clear()
+        if self.kv_recv_thread is not None:
+            self.kv_recv_thread.reset_step_state()
         super().process_layer_data(requests, store_masks=store_masks, prefetch_first_layer=False)
-        if self._layer_load_aborted.is_set():
+        if self._step_cancelled.is_set():
             raise RuntimeError("Layerwise load aborted")
         self._loads_retired = False
 
@@ -734,7 +787,7 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
             raise RuntimeError("Layerwise load aborted or already retired")
         if self.next_layer_to_submit == 0 and self.selected_kv_runtime is not None:
             self.selected_kv_runtime.fence_before_initial_recv_submit()
-        if self._layer_load_aborted.is_set():
+        if self._step_cancelled.is_set():
             raise RuntimeError("Layerwise load aborted")
         super()._submit_ready_layer_loads(compute_boundary)
 
@@ -750,7 +803,7 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
             # in-flight task also signals in finally, including on cancellation.
             if self._transfers_stopped or self._direct_reads_unsynced or recv._stopping.is_set():
                 raise RuntimeError("Layerwise KV transfer threads stopped or unsynchronized")
-            if self._layer_load_aborted.is_set():
+            if self._step_cancelled.is_set():
                 raise RuntimeError("Layerwise load aborted")
             if done:
                 return
@@ -772,8 +825,8 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
                 self._wait_for_layer_load_event(layer_id)
             if self.layerwise_offload:
                 self._check_hybrid_load_errors()
-                if self._layer_load_aborted.is_set():
-                    raise RuntimeError("Layerwise load aborted")
+            if self._step_cancelled.is_set():
+                raise RuntimeError("Layerwise load aborted")
             if (
                 self._enable_early_tail_save
                 and layer_id == num_local - 1
@@ -782,10 +835,11 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
             ):
                 load_gate.on_attention_enter = lambda: self._submit_tail_save_at_attention(layer_id)
             self.layer_load_finished_events[layer_id].clear()
-            if self.selected_kv_runtime is not None:
+            if self.selected_kv_runtime is not None and not self.is_layer_get_failed(layer_id):
                 # Notify the runtime that layer_id's HBM slot finished SDMA and can accept a pending follower copy.
                 self.selected_kv_runtime.on_layer_load_ready(layer_id)
         except Exception:
+            self._step_cancelled.set()
             self._layer_load_aborted.set()
             load_gate.cancel()
             raise
