@@ -2006,7 +2006,7 @@ ls "${MEMCACHE_TEMPLATE_DIR}"
 
 Set `MEMCACHE_EVICT_HIGH` and `MEMCACHE_EVICT_LOW` to integer percentages of the MemCache DRAM pool capacity, with `1 <= MEMCACHE_EVICT_LOW < MEMCACHE_EVICT_HIGH <= 99`. For example, with a high watermark of 70 and a low watermark of 60, eviction to SSD starts when DRAM usage exceeds 70% and stops when it falls to 60%. Choose both values based on the available DRAM and SSD capacity.
 
-On **A2 series**, use the templates shipped inside the selected image (`/usr/local/python3.11.10/lib/python3.11/site-packages/memcache_hybrid/config/` is an example; the actual path varies with the Python version and installation location): set `MEMCACHE_TEMPLATE_DIR` to that directory, copy its files into your personal mounted `MEMCACHE_CONFIG_DIR` (`cp -n` leaves existing personal files unchanged), and edit only the keys listed in the A2 tab (`<MEMCACHE_...>` placeholders; INI files do not expand shell variables). On **A3 series** and **950DT products**, create the INI files shown directly in each tab under `MEMCACHE_CONFIG_DIR`.
+On **A2 series**, use the unified `mmc.conf` template shipped inside the selected image (`/usr/local/python3.11.10/lib/python3.11/site-packages/memcache_hybrid/config/mmc.conf` is an example; the actual path varies with the Python version and installation location): set `MEMCACHE_TEMPLATE_DIR` to that directory, copy `mmc.conf` into your personal mounted `MEMCACHE_CONFIG_DIR` (`cp -n` leaves existing personal files unchanged; custom separated `mmc-meta.conf` and `mmc-local.conf` files remain supported), and edit only the keys listed in the A2 tab (`<MEMCACHE_...>` placeholders; INI files do not expand shell variables). On **A3 series** and **950DT products**, create the INI files shown directly in each tab under `MEMCACHE_CONFIG_DIR`.
 
 **Choose a new or existing pool before editing configuration:**
 
@@ -2054,7 +2054,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     Prepare LocalService files on both hosts and MetaService only on the prefill host. Set the same reachable MetaService/ConfigStore endpoints and pool `world_size` on both hosts; choose storage values for each host separately.
 
     ```bash
-    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-local.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
+    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc.conf" "${MEMCACHE_CONFIG_DIR}/mmc-local.conf"
     export MEMCACHE_META_URL="tcp://<META_SERVICE_IP>:<META_SERVICE_PORT>"
     export MEMCACHE_CONFIG_STORE_URL="tcp://<CONFIG_STORE_IP>:<CONFIG_STORE_PORT>"
     ```
@@ -2062,7 +2062,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     On the prefill host only, prepare MetaService:
 
     ```bash
-    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc-meta.conf" "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+    cp -n "${MEMCACHE_TEMPLATE_DIR}/mmc.conf" "${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
     export MEMCACHE_METRICS_URL="http://<METRICS_IP>:<METRICS_PORT>"
     export MEMCACHE_EVICT_HIGH="<HIGH_EVICTION_THRESHOLD_PERCENT>"
     export MEMCACHE_EVICT_LOW="<LOW_EVICTION_THRESHOLD_PERCENT>"
@@ -2091,10 +2091,11 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
     export MEMCACHE_FORCE_NEW_DISK="<true_OR_false_FOR_THIS_DEPLOYMENT>"
     ```
 
-    In the copied `${MEMCACHE_CONFIG_DIR}/mmc-local.conf`, edit the following keys:
+    In the copied `${MEMCACHE_CONFIG_DIR}/mmc-local.conf`, edit the following keys (keep `ock.mmc.meta_service.config_store_url` matching `ock.mmc.local_service.config_store_url` when copying from unified `mmc.conf`, because MemCache 1.5 gives Meta precedence):
 
     ```ini
     ock.mmc.meta_service_url = <MEMCACHE_META_URL>
+    ock.mmc.meta_service.config_store_url = <MEMCACHE_CONFIG_STORE_URL>
     ock.mmc.local_service.config_store_url = <MEMCACHE_CONFIG_STORE_URL>
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = <MEMCACHE_WORLD_SIZE>
