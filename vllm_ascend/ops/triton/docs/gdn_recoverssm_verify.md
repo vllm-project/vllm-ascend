@@ -179,10 +179,11 @@ verify reads checkpoint page 1 and returns three token outputs.
 It writes records into `replay_cache[1, :, :3, :]` and leaves checkpoint page 1
 unchanged. The records are available to commit after sampling.
 
-## Optional Qwen packed verification
+## Qwen packed verification
 
-On Ascend 950, `ascend_fusion_config.qwen_gdn_packed_verify` enables the
-Qwen3.6-35B path for pure speculative verification with TP1 or TP2.
+On Ascend 950, Qwen3.6-35B with RecoverSSM automatically uses packed GDN
+for eligible pure speculative verification batches. Prefill, mixed batches
+and unsupported layouts follow the existing path.
 The preparation kernel packs the QKV input for native CausalConv1d and
 gathers the first column of the state table. A and B retain their projection
 strides. The convolution output is split into strided views for RecoverSSM.

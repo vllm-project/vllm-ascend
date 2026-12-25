@@ -2,7 +2,5 @@ pr: 27032
 entries:
   - category: performance
     text: >-
-      Qwen3.6-35B users on Ascend 950 with RecoverSSM can enable
-      `ascend_fusion_config.qwen_gdn_packed_verify` for TP1 or TP2
-      to reduce intermediate copies during speculative verification.
-      The experimental option defaults to false.
+      On Ascend 950, Qwen3.6-35B with RecoverSSM automatically uses packed
+      GDN verification for eligible speculative batches to reduce intermediate copies.

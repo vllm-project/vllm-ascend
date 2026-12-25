@@ -38,7 +38,6 @@ except ImportError:
     IntermediateTensors = None
 from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -343,7 +342,6 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
             and not hasattr(gdn, "in_proj_qkv")
             and not (getattr(gdn, "disable_tp_for_ba_proj", False) and gdn.tp_size > 1)
             and getattr(gdn.out_proj, "pcp_group", None) is None
-            and get_ascend_config().ascend_fusion_config.qwen_gdn_packed_verify
         ):
             gdn.use_packed_gdn = True
             gdn.use_packed_verify = True

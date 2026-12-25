@@ -569,14 +569,3 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
-
-## Qwen GDN packed verification on Ascend 950
-
-For Qwen3.6-35B with RecoverSSM and speculative decoding, set
-`--additional-config '{"ascend_fusion_config":{"qwen_gdn_packed_verify":true}}'`.
-This experimental option defaults to false. It supports BF16 TP1 and TP2 projections, head
-dimension 128, convolution width 4 and TP-local B/A. Pure verification batches
-pack QKV and convolution state indices in one launch, then use the configured
-convolution backend. RecoverSSM reads strided Q/K/V views and writes directly
-to the gated RMSNorm input. The normalization kernel reads Z from the original
-projection. Mixed batches keep the existing fallback.

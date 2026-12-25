@@ -395,3 +395,22 @@ def test_gdn_norm_reload_preserves_buffer_and_raw_weight():
     assert "qwen_offset_weight" not in norm.state_dict()
     torch.testing.assert_close(norm.weight, replacement)
     torch.testing.assert_close(first, replacement + 1)
+
+
+@pytest.mark.parametrize("is_950, recover, expected", [(True, True, True), (False, True, False), (True, False, False)])
+def test_packed_verify_automatic_selection(is_950, recover, expected):
+    config = _make_vllm_config(model_type="qwen3_5_moe_text", enable_flashcomm1=None)
+    layer = SimpleNamespace(linear_attn=SimpleNamespace(out_proj=SimpleNamespace()))
+    gdn = layer.linear_attn
+    gdn.use_gdn_recoverssm = recover
+    gdn.tp_size = config.parallel_config.tensor_parallel_size
+    gdn.num_k_heads, gdn.num_v_heads = 16, 32
+    gdn.head_k_dim = gdn.head_v_dim = 128
+    gdn.conv_kernel_size = 4
+    gdn.gqa_interleaved_layout = False
+    layer.input_layernorm = torch.nn.RMSNorm(128)
+    layer.post_attention_layernorm = torch.nn.RMSNorm(128)
+    with patch.object(patch_qwen3_5, "is_950", return_value=is_950):
+        _run_layer_init(layer, config, "linear_attention", dense_sp=False)
+    assert getattr(gdn, "use_packed_verify", False) is expected
+    assert getattr(gdn, "use_packed_gdn", False) is expected
