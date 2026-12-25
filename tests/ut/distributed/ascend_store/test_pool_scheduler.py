@@ -516,6 +516,19 @@ class TestKVPoolScheduler(unittest.TestCase):
                 with self.assertRaisesRegex(NotImplementedError, "requires prefix caching"):
                     KVPoolScheduler(config, False, cache)
 
+    def test_discard_partial_chunks_resolves_default_true(self):
+        for use_layerwise in (False, True):
+            for extra_config, expected in (({}, True), ({"discard_partial_chunks": False}, False)):
+                with self.subTest(use_layerwise=use_layerwise, extra_config=extra_config):
+                    config = self._make_config(extra_config=extra_config)
+                    config.kv_transfer_config.get_from_extra_config.side_effect = (
+                        lambda key, default=None, _extra=extra_config: _extra.get(key, default)
+                    )
+                    scheduler = create_kv_pool_scheduler(
+                        config, use_layerwise=use_layerwise, kv_cache_config=make_resolved_cache_config(config)
+                    )
+                    self.assertIs(scheduler._discard_partial_chunks, expected)
+
     def test_enable_lookup_role_defaults_and_overrides(self):
         cases: tuple[tuple[str, dict[str, bool], bool], ...] = (
             ("kv_producer", {}, True),
@@ -576,7 +589,12 @@ class TestKVPoolScheduler(unittest.TestCase):
 
     def test_layerwise_rejects_unsupported_data_plane_before_backend_init(self):
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
-        for backend_name, data_plane in (("unknown", None), ("yuanrong", None), ("yuanrong", "unsupported")):
+        for backend_name, data_plane in (
+            ("unknown", None),
+            ("yuanrong", None),
+            ("yuanrong", "unsupported"),
+            ("mooncake_memfabric", None),
+        ):
             with self.subTest(backend=backend_name, data_plane=data_plane):
                 config = self._make_config(extra_config={"backend": backend_name})
                 backend = None if backend_name == "unknown" else SimpleNamespace(layerwise_data_plane=data_plane)

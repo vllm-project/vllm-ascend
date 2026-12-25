@@ -487,6 +487,56 @@ def test_sync_load_only_reads_pool_suffix_and_tracks_failed_block(hbm_hit_tokens
     assert worker.get_block_ids_with_load_errors() == set()
 
 
+class TestLayerwiseConfigContract(unittest.TestCase):
+    def test_prefetch_defaults_and_overrides_per_data_plane(self):
+        # Defaults differ per plane; both accept digit strings.
+        cases = (
+            ("mooncake", 2, None, 1),
+            ("mooncake", 2, {"layerwise_prefetch_layers": 3}, 3),
+            ("mooncake", 2, {"layerwise_prefetch_layers": "3"}, 3),
+            ("memcache", 2, None, 2),
+            ("memcache", 12, None, 8),
+            ("memcache", 12, {"layerwise_prefetch_layers": "5"}, 5),
+        )
+        for backend, num_layers, extra, expected in cases:
+            with self.subTest(backend=backend, num_layers=num_layers, extra=extra):
+                worker = make_worker(
+                    self,
+                    use_layerwise=True,
+                    num_layers=num_layers,
+                    extra_config={"backend": backend, **(extra or {})},
+                )
+                self.assertEqual(worker.num_prefetch_layers, expected)
+
+    def test_invalid_prefetch_rejected_before_backend_init(self):
+        # The raise is in _init_kv_transfer_config, before _init_backend.
+        for invalid in (True, 1.5, 0, -1, "", "abc", "1.5"):
+            with self.subTest(invalid=invalid):
+                with (
+                    patch.object(LayerwiseKVPoolWorker, "_init_backend") as init_backend,
+                    self.assertRaises((TypeError, ValueError)),
+                ):
+                    make_worker(self, use_layerwise=True, extra_config={"layerwise_prefetch_layers": invalid})
+                init_backend.assert_not_called()
+
+    def test_worker_rejects_unsupported_layerwise_backend(self):
+        for backend in ("yuanrong", "mooncake_memfabric", "unknown_backend"):
+            with (
+                self.subTest(backend=backend),
+                self.assertRaisesRegex(ValueError, "does not support layerwise KV pooling"),
+            ):
+                make_worker(self, use_layerwise=True, extra_config={"backend": backend})
+
+    def test_pd_dcp_mismatch_rejected_at_construction(self):
+        with self.assertRaisesRegex(ValueError, "Decode-context-parallel mismatch"):
+            make_worker(
+                self,
+                kv_role="kv_consumer",
+                use_layerwise=True,
+                extra_config={"backend": "memcache", "prefill_dcp_size": 2},
+            )
+
+
 class TestPCPPoolWorker(unittest.TestCase):
     @patch(
         "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend."

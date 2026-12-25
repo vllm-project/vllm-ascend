@@ -1,0 +1,32 @@
+pr: 26704
+entries:
+  - category: breaking
+    text: >-
+      Mooncake block-key layerwise KV pooling without buffer reuse now defaults
+      `layerwise_prefetch_layers` to `1`, down from `2`; a configured value is
+      unaffected. Set `"layerwise_prefetch_layers": 2` to keep the old depth.
+      Load merging is bounded by the prefetch depth, so
+      `kv_pool_get_merge_layers` does nothing at the new default.
+  - category: breaking
+    text: >-
+      `layerwise_prefetch_layers` is now validated by one parser on both data
+      planes. Floats such as `1.5` were truncated to `1` on both planes and are
+      rejected now. Strings must be ASCII digits, so `"+3"` and `"1_0"` no
+      longer pass where `int()` accepted them.
+  - category: breaking
+    text: >-
+      A shared pool (`store_tp_size`) is now rejected when
+      `layerwise_num_shared_buffers` or `layerwise_prefetch_layers` is present
+      at all, `0` included. Remove the key to upgrade.
+  - category: bugfix
+    text: >-
+      `use_layerwise=true` on a backend with no layerwise data plane, such as
+      `yuanrong`, now fails at startup with an error naming the backend,
+      instead of a late data-plane error.
+  - category: documentation
+    text: >-
+      Mooncake block-key layerwise pooling with PCP and DCP stacked credits no
+      external prefix cache hits on any model but DeepSeek V4.1, with nothing
+      raised or logged, because the stacked key namespace is derived per
+      process. Either one alone still transfers. Set `"use_layerwise": false`
+      if you need both.

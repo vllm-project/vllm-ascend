@@ -27,7 +27,7 @@ KV Cache supports the following three external storage backends, choose the stor
 | Hardware | Supported hardware A2/A3/950PR&950DT Products. |
 | Software Dependencies | For HDK/CANN requirements of each series, see the [HDK and CANN Version Compatibility Reference](#hdk-and-cann-version-compatibility-reference). |
 | Model | `kv_load_failure_policy=recompute` does not yet support hybrid attention models (e.g., DeepSeek-V4, Qwen 3.5). |
-| Feature Dependencies | On Mooncake and Memcache, `use_layerwise` on Decode requires `save_decode_cache=true`; otherwise, `use_layerwise` is supported only on Prefill. |
+| Feature Dependencies | On Mooncake and Memcache, *saving* KV on Decode with `use_layerwise` requires `save_decode_cache=true`, and *loading* on Decode requires `enable_lookup=true`, because `kv_consumer` defaults that option to `false`. See the [layerwise support matrix](#layerwise-support-matrix). |
 
 **Backend-specific**
 
@@ -1102,7 +1102,7 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
     echo "vLLM started. Log file: log_${ROLE}.log"
     ```
 
-    `use_layerwise` can be set to `true` to enable per-layer KV access, supported by both the Mooncake and Memcache backends. Decode nodes can use it with `save_decode_cache` to save generated KV. Set `enable_lookup: true` separately if Decode should load from the pool.
+    `use_layerwise` can be set to `true` to enable per-layer KV access; see the [layerwise support matrix](#layerwise-support-matrix) for the supported backends and combinations. Decode nodes can use it with `save_decode_cache` to save generated KV. Set `enable_lookup: true` separately if Decode should load from the pool.
 
     To start proxy_server and run inference, refer to the corresponding sub-steps in "PD Disaggregation Scenario" of [Scenario 1: Mooncake Backend](#scenario-1-mooncake-backend).
 
@@ -1656,6 +1656,84 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 ## Reference
 
+### Layerwise Support Matrix {: #layerwise-support-matrix }
+
+Layerwise KV pooling (`use_layerwise=true`) on `AscendStoreConnector` supports the combinations below. Most rejected combinations fail during connector initialization and the error names the conflicting option. In a worker that rejection is raised before the backend client and the transfer threads exist. In the scheduler process only the unsupported-backend rejection precedes the scheduler's store client; the Mooncake TP-mismatch, DCP and PP group checks run after it. Buffer reuse is the exception: its checks run earlier, during KV cache planning, before any connector object exists. Per-model availability is in the [supported models matrix](../support_matrix/supported_models.md).
+
+**Backend**
+
+| Backend | Layerwise data plane | `use_layerwise=true` |
+| :--- | :--- | :--- |
+| `memcache` | GVA | Supported |
+| `mooncake` | block-key | Supported |
+| `yuanrong` | None | Rejected at initialization |
+| `mooncake_memfabric` | None | Rejected at initialization |
+
+**KV role** (on both supported backends)
+
+| KV role | Layerwise load | Layerwise save |
+| :--- | :--- | :--- |
+| `kv_producer` | Supported (`enable_lookup` defaults to `true`) | Supported |
+| `kv_consumer` | Supported (`enable_lookup` defaults to `false`) | Needs `save_decode_cache=true`, otherwise load-only |
+| `kv_both` | Supported | Supported |
+
+**Attention backend**
+
+| Attention backend | Layerwise |
+| :--- | :--- |
+| `mla_v1`, including its context-parallel variants | Supported |
+| `sfa_v1` | Supported |
+| DSA (`dsa_v1`, `dsa_v41`, `dsa_v41_flashmla`) | Supported |
+| GDN / QSA / KDA hybrid-model hooks | Supported for the models in [Layerwise and Sparse KV Cache Offloading](layerwise_and_sparse_kv_cache_offloading.md) |
+| `attention_v1`, `attention_int8_gqa` (plain GQA/MHA) | Supported |
+
+Plain GQA and MHA backends carry no save or load hook calls of their own; their per-layer hooks come from vLLM's `unified_attention_with_output` wrapper. Every other backend in this table calls `wait_for_kv_layer_from_connector` and `maybe_save_kv_layer_to_connector` directly: MLA in `attention/mla_v1.py`, SFA in `attention/sfa_v1.py`, DSA in `attention/dsa_v1.py`, `attention/dsa_v41.py` and `attention/dsa_v41_flashmla.py`, GDN in `attention/gdn.py`, KDA in `ops/kimi_kda.py` and `models/glm5next/kda.py`, and QSA in `models/qwen4_exp/qsa.py`. The MLA path does not go through vLLM's decorated `unified_mla_attention_with_output`; vllm-ascend routes it through its own `mla_forward` op, so the hooks fire once per layer, not twice.
+
+End-to-end coverage for the rows that need a full checkpoint lives in the four-card suite: `tests/e2e/pull_request/four_card/test_deepseek_v4.py` exercises DSA with `use_layerwise` on the Mooncake plane, and `tests/e2e/pull_request/four_card/test_glm5_3_flash.py` exercises the KDA family with `use_layerwise` on Memcache.
+
+**Cache layout**
+
+| Cache layout | Layerwise |
+| :--- | :--- |
+| Single KV cache group | Supported |
+| Hybrid / multiple cache groups | Supported |
+| MTP draft caches | Supported |
+| Sparse / non-`AttentionSpec` caches | Supported where the model reuse policy allows them |
+| Buffer reuse (`layerwise_num_shared_buffers`) | Supported on `kv_producer` with a registered model reuse policy |
+
+- Mooncake block-key hybrid layouts follow [Mooncake Layerwise Hybrid Attention](mooncake_hybrid_attention.md). Memcache/GVA shares buffers per the model reuse policy.
+- MTP draft caches are dedicated resident layers and never share a buffer.
+- SFA indexer caches are a reusable sparse spec. Other specs keep native buffers. HiSparse needs `use_layerwise=false`.
+- Buffer reuse on any other role trips an `assert` in the cache planner, so `python -O` drops that check. The shared-pool refusal is a `ValueError` and fires whenever `store_tp_size` is set and `layerwise_num_shared_buffers` or `layerwise_prefetch_layers` is present at all, `0` included.
+- The reuse-policy lookup runs after that role check, so a non-producer role is refused even for a model with no policy. On `kv_producer` without a registered policy the layout is skipped instead: Mooncake block-key then falls back to a prefetch default of `1`, while Memcache/GVA keeps deriving its default from `layerwise_num_shared_buffers`.
+- On the shared pool, `use_layerwise` takes effect only together with `enforce_eager`. Full graph replay does not run the Python layer callbacks, so without eager mode the pool falls back to step-boundary I/O and logs nothing.
+
+**Parallelism**
+
+| Parallel configuration | Layerwise |
+| :--- | :--- |
+| Matching TP between pool peers | Supported |
+| TP mismatch between Prefill and Decode | Rejected for head-sharded KV caches |
+| PCP or DCP alone, with matching sizes across P/D | Supported |
+| PCP and DCP enabled together | Rejected unless the model is MLA and DCP spans PCP or PCP x TP; an accepted geometry then pools nothing |
+| PCP / DCP mismatch across P/D | Rejected at initialization |
+| PP, including uneven layer partitions | Supported |
+| KVPP | Experimental, see [KVPP](kvpp.md) |
+
+- The TP check fires when the declared peer TP differs from the local TP and the model's KV heads divide evenly across the larger of the two. Models with `use_mla=true`, which covers MLA, SFA and DSA, are not head-sharded, so a differing `prefill_tp_size` or `decode_tp_size` is accepted and changes nothing. Hybrid models are exempt from the scheduler's Mooncake check, but not from the worker's, which refuses a TP mismatch on either data plane.
+- Under DCP, Mooncake block-key also validates cache-group shapes and rejects sliding-window and align-state groups.
+- Stacking PCP and DCP has its own validation and its own key namespace on the block-key plane. It is rejected unless
+  the model sets `use_mla=true` and `decode_context_parallel_size` equals either `prefill_context_parallel_size` or
+  `prefill_context_parallel_size` x `tensor_parallel_size`; both errors name the sizes. A geometry that clears those two
+  checks is not rejected, and it also does not pool: the layerwise run credits no external prefix cache hits while the
+  same geometry with `use_layerwise=false` credits them, with nothing raised and nothing logged. The stacked namespace
+  hashes the model config, and that hash is not stable across processes, so the scheduler and the workers derive
+  different namespaces and the all-present hit check matches nothing. DeepSeek V4.1 escapes this because it pins a
+  stable hash on the model object; no other model does. Each of PCP and DCP on its own transfers normally. Prefer
+  `use_layerwise=false` if you need both until that pin is generic.
+- Under PP, Mooncake block-key also rejects a cache group with no layers and no recorded owner stage. Memcache GVA does no PP group validation.
+- KVPP covers non-hybrid MLA/SFA models with `load_async=false`. Mooncake layerwise DCP cannot be combined with `enable_kvpp`.
+
 ### kv-transfer-config Common Parameters {: #kv-transfer-config-common-parameters }
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
@@ -1663,10 +1741,12 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeek-V4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
-| `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
+| `backend` | str | mooncake | No | mooncake / memcache / yuanrong / mooncake_memfabric | KV Pool storage backend. |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
-| `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
+| `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load. Decode saving needs `save_decode_cache=true`. See the [layerwise support matrix](#layerwise-support-matrix). |
+| `layerwise_prefetch_layers` | int | `min(stage layer count, 8)` on Memcache/GVA, `1` on Mooncake block-key. `min(layerwise_num_shared_buffers, 8)` whenever that option is set, on either plane with a reuse layout and on Memcache/GVA even without one | No | Positive integer, or a string of ASCII digits naming a positive integer | How many layers ahead layerwise loading submits KV fetches. Load merging is bounded by this value, so `kv_pool_get_merge_layers` does nothing while it is `1`. |
+| `discard_partial_chunks` | bool | true | No | true / false | Whether trailing tokens shorter than the cache granularity are dropped from pool writes. Applies in both normal and layerwise modes. |
 | `use_scheduler_lookup`{: #use-scheduler-lookup } | bool | false | No | true / false | Scheduler-side KV lookup reduces worker preparation before the forward pass. Requires `backend=memcache`, `use_layerwise=true`, the `mp` executor, and synchronized clocks across hosts. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |

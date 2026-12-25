@@ -433,6 +433,39 @@ class TestAscendStoreConnector(unittest.TestCase):
                 AscendStoreConnector(config, KVConnectorRole.WORKER)
                 worker.assert_called_once()
 
+    def test_hisparse_rejects_layerwise_before_creating_a_worker(self):
+        """The matrix records HiSparse as requiring ``use_layerwise=false``."""
+        module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
+        stub_backend = types.SimpleNamespace(
+            layerwise_data_plane="block_key",
+            validate_hisparse_colocated_config=lambda: None,
+        )
+        for use_layerwise, expect_rejection in ((True, True), (False, False)):
+            with self.subTest(use_layerwise=use_layerwise):
+                config = self._make_vllm_config(
+                    kv_role="kv_both",
+                    extra_config={"backend": "mooncake", "use_layerwise": use_layerwise, "load_async": True},
+                )
+                config.model_config.hf_text_config = types.SimpleNamespace(
+                    num_hidden_layers=28, kv_source_layer_ids=None
+                )
+                with (
+                    patch(f"{module}.has_hisparse_cache_layout", return_value=True),
+                    patch(f"{module}.get_backend_class", return_value=stub_backend),
+                    patch(f"{module}.create_kv_pool_worker") as worker,
+                    patch(f"{module}.LookupKeyServer"),
+                ):
+                    if expect_rejection:
+                        with self.assertRaisesRegex(
+                            ValueError, "HiSparse with AscendStore has incompatible configuration"
+                        ) as caught:
+                            AscendStoreConnector(config, KVConnectorRole.WORKER, None)
+                        self.assertIn("requires whole-block transfers with kv_role=kv_both", str(caught.exception))
+                        worker.assert_not_called()
+                    else:
+                        AscendStoreConnector(config, KVConnectorRole.WORKER, None)
+                        worker.assert_called_once()
+
     def test_sleep_wake_reaches_worker_store(self):
         connector = AscendStoreConnector.__new__(AscendStoreConnector)
         connector.connector_worker = MagicMock()

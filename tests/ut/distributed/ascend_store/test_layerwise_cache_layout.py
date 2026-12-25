@@ -32,6 +32,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_cache_views,
     get_layerwise_reuse_layout,
     get_physical_layer_index,
+    parse_layerwise_prefetch_layers,
 )
 
 
@@ -133,16 +134,65 @@ def test_invalid_layout_config_is_rejected():
         LayerwiseCacheConfig.parse(27, {"layerwise_independent_layers": "1,4"})
 
 
-def test_prefetch_count_can_be_overridden():
-    layout = LayerwiseCacheConfig.parse(
-        27,
-        {
-            "layerwise_num_shared_buffers": 6,
-            "layerwise_prefetch_layers": 3,
-        },
-    )
+@pytest.mark.parametrize(
+    ("extra_config", "expected"),
+    [
+        ({"layerwise_num_shared_buffers": 6, "layerwise_prefetch_layers": 3}, 3),
+        ({"layerwise_prefetch_layers": "3"}, 3),
+        ({"layerwise_prefetch_layers": " 12 "}, 12),
+    ],
+)
+def test_prefetch_count_can_be_overridden(extra_config, expected):
+    layout = LayerwiseCacheConfig.parse(27, extra_config)
 
-    assert layout.num_prefetch_layers == 3
+    assert layout.num_prefetch_layers == expected
+
+
+@pytest.mark.parametrize(
+    ("extra_config", "stage_layers", "expected"),
+    [
+        # min(layerwise_num_shared_buffers, 8); without buffer reuse the
+        # stage layer count takes the buffer count's place.
+        ({"layerwise_num_shared_buffers": 5}, None, 5),
+        ({"layerwise_num_shared_buffers": 12}, None, 8),
+        (None, range(3), 3),
+    ],
+)
+def test_prefetch_count_defaults_follow_shared_buffer_budget(extra_config, stage_layers, expected):
+    layout = LayerwiseCacheConfig.parse(27, extra_config, stage_layers=stage_layers)
+
+    assert layout.num_prefetch_layers == expected
+
+
+@pytest.mark.parametrize(
+    ("invalid_value", "expected_error"),
+    [
+        (True, TypeError),
+        (False, TypeError),
+        (1.5, TypeError),
+        (2.0, TypeError),
+        (float("inf"), TypeError),
+        (float("nan"), TypeError),
+        ([2], TypeError),
+        (0, ValueError),
+        (-1, ValueError),
+        ("", ValueError),
+        (" ", ValueError),
+        ("abc", ValueError),
+        ("1.5", ValueError),
+        ("-1", ValueError),
+        ("+3", ValueError),
+    ],
+)
+def test_prefetch_count_rejects_non_positive_integers(invalid_value, expected_error):
+    with pytest.raises(expected_error, match="layerwise_prefetch_layers must be"):
+        parse_layerwise_prefetch_layers(invalid_value, default=1)
+
+
+def test_prefetch_config_forwards_invalid_values_to_the_parser():
+    # The value matrix above covers the parser; this pins the wiring only.
+    with pytest.raises(ValueError, match="layerwise_prefetch_layers must be at least 1"):
+        LayerwiseCacheConfig.parse(27, {"layerwise_prefetch_layers": 0})
 
 
 def test_reuse_config_is_scoped_to_layerwise_backend_connector():
