@@ -271,6 +271,11 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def _process_hit_without_alloc(self, hit_tokens: int) -> bool:
         return hit_tokens > 0
 
+    def _process_async_load_request(self, request_id: str, request: Request, block_ids: list[list[int]]) -> None:
+        # Layerwise loads run with the forward pass. An unscheduled request is
+        # waiting on a different connector, so discard this hit before it resumes.
+        self.load_specs.pop(request_id, None)
+
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
