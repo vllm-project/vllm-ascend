@@ -319,7 +319,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
     @staticmethod
     def _gmm_weight(weight: torch.Tensor) -> torch.Tensor:
         # Only direct reload has a stable NZ allocation behind an ND parameter.
-        # Offloading may rebind the parameter or supply a detached slot tensor.
         view = getattr(weight, "_mxfp4_gmm", None)
         return view if view is not None else weight.transpose(1, 2)
 
@@ -356,7 +355,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             weight._mxfp4_gmm = nz_weight.transpose(1, 2)
         else:
             weight.data = nz_weight
-            weight._mxfp4_nz_spec = spec
 
     @staticmethod
     def _restore_batched_weight_layout(weight: torch.nn.Parameter) -> None:
@@ -368,8 +366,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if hasattr(weight, "_mxfp4_nz"):
             del weight._mxfp4_nz
             del weight._mxfp4_gmm
-        else:
-            del weight._mxfp4_nz_spec
 
     @classmethod
     def get_eplb_weight_views(cls, layer: torch.nn.Module) -> list:

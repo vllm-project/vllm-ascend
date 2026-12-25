@@ -293,9 +293,6 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
         self.assertEqual(layer.w13_weight.shape, (8, 256, 64))
         self.assertEqual(layer.w2_weight.shape, (8, 128, 128))
-        # Prefetch rebinds the same parameters to shared static slots after loading.
-        for param in (layer.w13_weight, layer.w2_weight):
-            param.data = torch.full_like(param, 77)
         w1, _, w2, _ = self.scheme._get_mlp_weights(layer)
         mc2 = self.scheme.get_fused_mc2_weights(layer)
         eplb = self.scheme.get_eplb_weight_views(layer)
