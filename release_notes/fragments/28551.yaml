@@ -1,0 +1,11 @@
+pr: 28551
+entries:
+  - category: hardware
+    text: >-
+      DeepSeek V4.1 decode on 28-core Ascend 950PR now supports FlashMLA
+      attention, MegaMHC, and MegaMoE automatically without requiring 32-core
+      kernels. When FlashInfer Ascend DeepSeek V4.1 kernels are installed,
+      28-core workers select the fused FlashInfer decode path automatically and
+      fall back to DeepInfer otherwise.
+    model: DeepSeek-V4.1
+    hardware: [A5]
