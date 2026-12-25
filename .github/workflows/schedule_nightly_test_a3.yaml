@@ -113,7 +113,12 @@ defaults:
 
 concurrency:
   group: ascend-nightly-${{ github.ref }}-a3-${{ inputs.vllm_ascend_branch }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}${{ inputs.image_repo_suffix }}
-  cancel-in-progress: true
+  # Only cancel in-progress runs for PR-triggered / manual rerun requests (which
+  # carry a request_id). Scheduled nightly runs must not be preempted by a newer
+  # scheduled run with the same parameters: with recent runner-pool congestion the
+  # newer run can start first and then be fully cancelled by the older queued
+  # request (run 51401392843 lost 14 jobs this way on Dec 23).
+  cancel-in-progress: ${{ inputs.request_id != '' }}
 
 env:
   # Single source of truth for all shared variables across jobs.
@@ -378,7 +383,7 @@ jobs:
       vllm_ascend_ref: ${{ inputs.vllm_ascend_ref || needs.parse-trigger.outputs.ref }}
       vllm_ref: ${{ inputs.vllm_ref || '' }}
       aop_multi_enabled: ${{ inputs.aop_enabled && !(needs.setup-vars.outputs.run_on_recipe == 'true' && matrix.test_config['run-on-recipe'] == true) }}
-      testcase_timeout: 120
+      testcase_timeout: ${{ matrix.test_config.testcase_timeout || 120 }}
       job_timeout: 360
       profile_options_json: ${{ needs.setup-vars.outputs.profile_options }}
       bisect_good_commit: ${{ fromJSON(inputs.bisect_args_json || '{}').good_commit || '' }}
