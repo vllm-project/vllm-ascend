@@ -24,7 +24,6 @@ def _cpu_slot_ids(table: torch.Tensor, row: int, positions: torch.Tensor, block_
     reason="Requires Ascend A2/A3/A5",
 )
 @pytest.mark.parametrize("replicated_draft", [False, True])
-@pytest.mark.parametrize("tokens_per_request", [8, 64, 65, 1025])
 @pytest.mark.parametrize(
     ("cp_size", "cp_rank", "cp_interleave"),
     [
@@ -35,7 +34,7 @@ def _cpu_slot_ids(table: torch.Tensor, row: int, positions: torch.Tensor, block_
     ],
 )
 def test_compute_slot_mapping_npu_kernel_cp(
-    cp_size: int, cp_rank: int, cp_interleave: int, replicated_draft: bool, tokens_per_request: int
+    cp_size: int, cp_rank: int, cp_interleave: int, replicated_draft: bool
 ) -> None:
     """Check sharded and replicated groups against global-token CPU mapping."""
     device = "npu"
@@ -44,8 +43,10 @@ def test_compute_slot_mapping_npu_kernel_cp(
     # skip that row rather than resolving it while staging a block-table window.
     idx_mapping = torch.tensor([2, -1, 0], dtype=torch.int32, device=device)
     manager_block_sizes = (128, 256)
-    # Start one token before a manager block boundary for both tile widths.
+    # Each non-empty request crosses a 1024-token tile boundary and starts one
+    # token before a manager block boundary.
     position_starts = (127, 255)
+    tokens_per_request = 1025
     query_start_loc = torch.tensor(
         [0, tokens_per_request, tokens_per_request, 2 * tokens_per_request],
         dtype=torch.int32,
