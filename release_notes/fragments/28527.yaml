@@ -1,0 +1,8 @@
+pr: 28527
+entries:
+  - category: performance
+    text: >-
+      Mistral 5 Nano and Flash fuse three-stream BF16 residual writes on
+      Ascend 950. With a single 16K-token prompt in TP4 eager mode on Ascend
+      950DT, median time to first token fell by 3.1% for Nano with BF16
+      experts and 1.5% for Flash with packed MXFP4 experts.
