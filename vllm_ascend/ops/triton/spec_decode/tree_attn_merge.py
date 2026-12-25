@@ -298,25 +298,23 @@ def split_kv_tree_attn_fav3(
     attention (e.g., ``window_size=(2047, -1)`` for ``W = 2048``) without requiring
     custom-mask FAV3 extensions or writing rejected draft tokens into paged KV.
     """
-    from flash_attn_npu_3 import flash_attn_varlen_func
+    from flash_attn_npu_3 import flash_attn_with_kvcache
 
-    out_p, lse_p = flash_attn_varlen_func(
+    out_p, lse_p, *_ = flash_attn_with_kvcache(
         q=q,
-        k=k_cache,
-        v=v_cache,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        cache_seqlens=prefix_seq_lens,
+        page_table=block_table,
         cu_seqlens_q=query_start_loc,
-        cu_seqlens_k=None,
         max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_k,
-        seqused_k=prefix_seq_lens,
         softmax_scale=scale,
         causal=False,
         window_size=window_size,
-        block_table=block_table,
-        return_softmax_lse=True,
         scheduler_metadata=scheduler_metadata,
+        return_softmax_lse=True,
     )
-    # flash_attn_varlen_func returns lse_p with shape [H, T]; transpose to [T, H].
+    # flash_attn_with_kvcache returns lse_p with shape [H, T]; transpose to [T, H].
     lse_th = lse_p.transpose(0, 1).contiguous() if lse_p.ndim == 2 and lse_p.shape[0] == q.shape[1] else lse_p
     return fused_tree_attn_merge(
         q=q,
