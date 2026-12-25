@@ -29,12 +29,12 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
-    SlidingWindowSpec,
     get_group_layer_layouts,
     legacy_group_view,
 )
@@ -170,14 +170,21 @@ def _plan_shared_backing(
         for name, s in specs.items()
     }
     backing = layout.backing_layers
-    windows = {name: s for name, s in aligned.items() if isinstance(s, SlidingWindowSpec)}
+    windows = {
+        name: s for name, s in aligned.items() if layer_configs[name].manager_cls is SlidingWindowManager
+    }
     if not windows or windows.keys() != backing.keys():
         return None
 
     owners = {}
     for name in backing.values():
         owner = aligned.get(name)
-        if not isinstance(owner, FullAttentionSpec) or layer_configs[name].is_draft or name in owners:
+        if (
+            owner is None
+            or layer_configs[name].manager_cls is not FullAttentionManager
+            or layer_configs[name].is_draft
+            or name in owners
+        ):
             return None
         owners[name] = owner
     full, draft = next(iter(owners.values())), next(iter(windows.values()))
