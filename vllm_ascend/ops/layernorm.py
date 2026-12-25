@@ -162,7 +162,18 @@ class LayerNormFn(torch.autograd.Function):
             x = x.contiguous()
         if z is not None:
             assert z.shape == x_shape_og
-            keep_3d_gate = out is not None and z.ndim == 3 and z.stride(-1) == 1
+            # Preserve non-contiguous 3-D gating views [T, H, D] with unit last
+            # stride and non-negative outer/head strides (e.g. packed qkvz split
+            # slices or [H, T, D].transpose(0, 1)) for both out=None and caller-
+            # owned out paths so layer_norm_fwd_npu consumes them zero-copy.
+            keep_3d_gate = (
+                z.ndim == 3
+                and not z.is_contiguous()
+                and z.shape[1] > 0
+                and z.stride(-1) == 1
+                and z.stride(0) >= 0
+                and z.stride(1) >= 0
+            )
             if not keep_3d_gate:
                 z = z.reshape(-1, z.shape[-1])
                 if z.stride(-1) != 1:

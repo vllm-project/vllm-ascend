@@ -1,0 +1,19 @@
+pr: 23771
+entries:
+  - category: performance
+    text: >-
+      Added wave-aware vector-core tiling (hoisting weight/bias loads across
+      persistent row waves) in `layer_norm_fwd_npu` and generalized zero-copy
+      3-D strided `z` passthrough in `LayerNormFn.forward` to cover both
+      `out=None` and caller-owned `out` paths with explicit non-negative stride
+      guards (+19.5% to +102.1% faster than fixed `BLOCK_M=64` strided `z` on
+      Ascend 910B2C).
+    hardware: [A2, A3]
+  - category: bugfix
+    text: >-
+      Bounded `BLOCK_M` in `layer_norm_fwd_npu` to an 8192-element (32 KiB fp32
+      tile) UB budget so wide normalization groups (`D >= 512`) compile cleanly
+      on Atlas A2/A3 without Unified Buffer overflow errors, added `M == 0`
+      early return, and lazily initialized Triton device properties for
+      cold-process standalone calls.
+    hardware: [A2, A3]
