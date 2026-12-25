@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.models.hy_v4_flash.dfly_config import HYV4FlashDFlySpeculatorConfig
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import BATCH_VERIFY_MAX_QUERIES
 
 if TYPE_CHECKING:
@@ -160,7 +161,10 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
         target, draft = spec.target_model_config, spec.draft_model_config
         if _uses_fuse012(target.hf_config):
             config = draft.hf_text_config
-            if target.quantization != "ascend":
+            a3_block_fp8 = target.quantization == "fp8" and get_current_hardware_profile().supports(
+                HardwareCapability.FP8_TO_W8A8
+            )
+            if target.quantization != "ascend" and not a3_block_fp8:
                 raise ValueError("HY4.1 fuse012 DFly requires a ModelSlim checkpoint with a BF16 draft")
             if config.dfly_logit_correction_intermediate_size % spec.target_parallel_config.tensor_parallel_size:
                 raise ValueError("HY4.1 DFly correction width must be divisible by TP")

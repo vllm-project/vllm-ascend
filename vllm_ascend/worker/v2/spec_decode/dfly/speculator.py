@@ -36,6 +36,11 @@ from .target_reuse import AscendDFlyTargetReuse
 
 def _get_draft_quant_config(config: VllmConfig):
     """Load checkpoint quantization metadata before mapping the draft namespace."""
+    model = config.model_config
+    if model.quantization == "fp8" and getattr(model.hf_text_config, "mtp_fusion", None) == FUSE012:
+        # The A3 checkpoint pairs an FP8 target with the original BF16 draft.
+        # The draft loader checks tensor storage against the unquantized model.
+        return None
     quant = VllmConfig.get_quantization_config(config.model_config, config.load_config)
     if quant is not None:
         overrides = {
