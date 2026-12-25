@@ -40,13 +40,10 @@ from vllm.config.profiler import validate_profile_prefix
 from vllm.distributed import ensure_model_parallel_initialized, get_pcp_group, init_distributed_environment
 from vllm.distributed.ec_transfer import (
     ensure_ec_transfer_initialized,
-    ensure_ec_transfer_shutdown,
     get_ec_transfer,
     has_ec_transfer,
 )
 from vllm.distributed.kv_transfer import (
-    ensure_kv_transfer_initialized,
-    ensure_kv_transfer_shutdown,
     get_kv_transfer_group,
     has_kv_transfer_group,
 )
@@ -418,44 +415,14 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
-        if not vllm_version_is("0.35.0"):
-            aux_connector = getattr(self.model_runner, "aux_output_connector", None)
-            if aux_connector is not None:
-                aux_connector.flush()
-        # Resolve the backend before cleanup or KV unregistration so a bad
-        # backend configuration leaves the worker state intact.
-        backend = self.sleep_mode_backend
-        self.synchronize_device()
-        free_bytes_before_sleep = torch.npu.mem_get_info()[0]
-        # Level 2 keeps everything the weight update does not rewrite; the
-        # allocator backs up mixed/non-parameter weights-pool allocations.
-        discardable = self._discardable_parameters(self.model_runner.model) if level == 2 else set()
-
         rl_config = get_ascend_config().rl_config
-        cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
-        if cleanup_enabled:
-            # Set first so the worker-side pending state survives a partial
-            # teardown failure and is ready for wake_up() recovery once the
-            # caller invokes it.
+        if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
+            self.synchronize_device()
             self._extra_cleanup_pending = True
             self.sleep_wakeup_manager.sleep()
-        self.synchronize_device()
 
-        if has_kv_transfer_group():
-            get_kv_transfer_group().unregister_kv_caches()
-        backend.suspend(discardable)
+        super().sleep(level)
         self._kv_cache_suspended = True
-        free_bytes_after_sleep, total = torch.npu.mem_get_info()
-        freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
-        used_bytes = total - free_bytes_after_sleep
-        assert freed_bytes >= 0, "Memory usage increased after sleeping."
-
-        logger.info(
-            "Sleep mode (level=%s) freed %.2f GiB memory, %.2f GiB memory is still in use.",
-            level,
-            freed_bytes / GiB_bytes,
-            used_bytes / GiB_bytes,
-        )
 
     def disconnect_kv_transfer_peers(self) -> None:
         self._drain_store_send_queues()
@@ -486,7 +453,7 @@ class NPUWorker(GPUWorker):
         wake_weights = tags is None or "weights" in tags
         if wake_weights:
             self._check_nz_disabled()
-        self.sleep_mode_backend.resume(tags)
+        super().wake_up(tags)
         wake_kv = tags is None or "kv_cache" in tags
         clear_null_block = wake_kv and isinstance(self.model_runner, NPUModelRunner)
         if clear_null_block and not wake_weights:
@@ -499,8 +466,6 @@ class NPUWorker(GPUWorker):
         restore_mxfp_v_scales(self._forward_context_layers(), tags)
         if wake_kv:
             self._kv_cache_suspended = False
-            if has_kv_transfer_group():
-                get_kv_transfer_group().restore_kv_caches()
             if clear_null_block:
                 self.model_runner._zero_null_block()
 
@@ -566,25 +531,8 @@ class NPUWorker(GPUWorker):
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
-        if ensure_kv_transfer_shutdown is not None:
-            ensure_kv_transfer_shutdown()
-        if ensure_ec_transfer_shutdown is not None:
-            ensure_ec_transfer_shutdown()
-
-        if (profiler := self.profiler) is not None:  # type: ignore[has-type]
-            profiler.shutdown()
-
-        if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
-            weight_transfer_engine.shutdown()
-
-        if model_runner := getattr(self, "model_runner", None):
-            shutdown_fn = getattr(model_runner, "shutdown", None)
-            if callable(shutdown_fn):
-                shutdown_fn()
-        if not vllm_version_is("0.35.0"):
-            # Release graphs before draining communicator cleanup, as in GPUWorker.
-            if (sentinel := getattr(self, "worker_sentinel", None)) is not None:
-                sentinel.shutdown()
+        super().shutdown()
+        # All runners must release their graphs before the static kernel barrier.
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
         if engram_error is not None:
@@ -1451,7 +1399,7 @@ class NPUWorker(GPUWorker):
 
         from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
-        configs = self.model_runner.get_kv_cache_layer_configs()
+        configs = super().get_kv_cache_layer_configs()
         layouts = {name: config.spec for name, config in configs.items()}
         if KVPPConfig.from_vllm_config(self.vllm_config).size > 1:
             register_kvpp_draft_layers(
@@ -1503,17 +1451,9 @@ class NPUWorker(GPUWorker):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
-        # EngineCore resolves these after planning the cache groups. Adopt the
-        # final values before building worker attention metadata.
-        kv_cache_layout = getattr(kv_cache_config, "kv_cache_layout", None)
-        if isinstance(kv_cache_layout, str):
-            record_kv_cache_layout(self.cache_config, kv_cache_layout)
-        self.cache_config.hash_block_size = kv_cache_config.hash_block_size
-        self.cache_config.cache_hit_alignment_tokens = kv_cache_config.cache_hit_alignment_tokens
-
         speculator = getattr(self.model_runner, "speculator", None)
         if speculator is not None:
-            resolved_layout = getattr(self.cache_config, "kv_cache_layout", None)
+            resolved_layout = kv_cache_config.kv_cache_layout or getattr(self.cache_config, "kv_cache_layout", None)
             if isinstance(resolved_layout, str):
                 # Draft loaders (DFlash/DSpark/EAGLE/target_dependent_ar) may copy
                 # CacheConfig via replace() during load_model(), before the
@@ -1574,25 +1514,11 @@ class NPUWorker(GPUWorker):
                     kv_cache_config.kv_cache_tensors[0].size,
                     kvpp_plan.kvpp_rank,
                 )
-        ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
-        allocation_context = self._maybe_get_memory_pool_context(tag="kv_cache")
-        with self._maybe_get_memory_pool_context(tag="runtime"):
-            self.model_runner.initialize_kv_cache(
-                kv_cache_config,
-                kv_cache_allocation_context=allocation_context,
-            )
+        super().initialize_from_config(kv_cache_config)
 
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 
         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
-
-        # MRV2's scheduler emits new_block_ids_to_zero whenever this flag is
-        # set, so its worker-side consumer must use the same condition.
-        should_init_kv_zeroer = kv_cache_config.needs_kv_cache_zeroing
-        # Keep bookkeeping buffers outside the sleep-mode KV-cache pool so they
-        # survive sleep/wake cycles.
-        if should_init_kv_zeroer and hasattr(self.model_runner, "_init_kv_zero_meta"):
-            self.model_runner._init_kv_zero_meta()
 
     def profile(
         self,
@@ -1732,7 +1658,7 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
-        self.model_runner.reload_weights(*args, **kwargs)
+        super().reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 
     def check_health(self) -> None:

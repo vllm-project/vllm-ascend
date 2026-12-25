@@ -377,6 +377,10 @@ jobs:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b4"
 
+      - name: Install FlashInfer Ascend for A5 selected tests
+        if: ${{ matrix.group.npu_type == 'a5' }}
+        run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.dev20261223
+
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
         timeout-minutes: 10
