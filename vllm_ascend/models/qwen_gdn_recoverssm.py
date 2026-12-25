@@ -73,16 +73,20 @@ def _validate_qwen4_memcache_pd(transfer: "KVTransferConfig") -> None:
     if not isinstance(children, list) or len(children) != len(remaining):
         raise ValueError("Qwen4 RecoverSSM MemCache PD requires exactly MooncakeConnectorV2 and AscendStoreConnector")
 
-    for child in children:
-        if not isinstance(child, dict) or child.get("kv_role") != role or child.get("kv_connector_module_path"):
-            raise ValueError("Qwen4 RecoverSSM MemCache PD requires built-in connectors with matching P/D roles")
+    for index, child in enumerate(children):
+        if not isinstance(child, dict):
+            raise ValueError(f"connectors[{index}] must be a dictionary")
+        if child.get("kv_role") != role:
+            raise ValueError(f"connectors[{index}].kv_role must match the parent role {role!r}")
+        if child.get("kv_connector_module_path"):
+            raise ValueError(f"connectors[{index}].kv_connector_module_path must be unset for built-in connectors")
         name = child.get("kv_connector")
         if not isinstance(name, str) or name not in remaining:
             raise ValueError(f"Unexpected or duplicate Qwen4 RecoverSSM MemCache connector: {name!r}")
         remaining.remove(name)
         extra = child.get("kv_connector_extra_config", {})
         if not isinstance(extra, dict):
-            raise ValueError("Qwen4 RecoverSSM MemCache PD requires connector options to be dictionaries")
+            raise ValueError(f"connectors[{index}].kv_connector_extra_config must be a dictionary")
         if name == "AscendStoreConnector":
             if str(extra.get("backend", "")).lower() != "memcache":
                 raise ValueError("Qwen4 RecoverSSM requires the MemCache backend for AscendStore")

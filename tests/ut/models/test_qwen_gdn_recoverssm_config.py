@@ -163,31 +163,29 @@ def test_pd_configuration_preserves_the_same_state_layout(connector, role, metho
     ],
 )
 def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type):
-    config = make_config()
-    config.cache_config.enable_prefix_caching = True
-    config.model_config.hf_config = NS(architectures=[architecture])
-    config.model_config.hf_text_config.model_type = model_type
-    if role == "kv_producer":
-        store = {"backend": "MemCache", "enable_lookup": False}
-    else:
-        store = {"backend": "memcache", "use_layerwise": True, "enable_lookup": True, "save_decode_cache": True}
-    children = [
-        {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
-        {"kv_connector": "AscendStoreConnector", "kv_role": role, "kv_connector_extra_config": store},
-    ]
-    config.kv_transfer_config = KVTransferConfig(
-        kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": children}
-    )
-    validate = helpers["validate_qwen_gdn_recoverssm"]
-    validate(config)
+    def validate(**store):
+        config = make_config()
+        config.cache_config.enable_prefix_caching = True
+        config.model_config.hf_config = NS(architectures=[architecture])
+        config.model_config.hf_text_config.model_type = model_type
+        children = [
+            {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+            {"kv_connector": "AscendStoreConnector", "kv_role": role, "kv_connector_extra_config": store},
+        ]
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": children}
+        )
+        helpers["validate_qwen_gdn_recoverssm"](config)
 
-    options = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]["kv_connector_extra_config"]
     if role == "kv_producer":
-        options["backend"] = "mooncake"
+        validate(backend="MemCache", enable_lookup=False)
+        with pytest.raises(ValueError, match="MemCache backend"):
+            validate(backend="mooncake", enable_lookup=False)
     else:
-        options["store_tp_size"] = 1
-    with pytest.raises(ValueError, match="MemCache"):
-        validate(config)
+        options = {"backend": "memcache", "use_layerwise": True, "enable_lookup": True, "save_decode_cache": True}
+        validate(**options)
+        with pytest.raises(ValueError, match="store_tp_size"):
+            validate(**options, store_tp_size=1)
 
 
 @pytest.mark.parametrize("connector", ["AscendStoreConnector", "MooncakeLayerwiseConnector", "MultiConnector", None])
