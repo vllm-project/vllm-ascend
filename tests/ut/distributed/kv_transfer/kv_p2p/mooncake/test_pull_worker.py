@@ -3585,3 +3585,201 @@ def test_init_uses_data_parallel_index_and_handles_missing_parallel_config() -> 
         assert minimal_thread._allocate_selection_index_offset("engine-p", 1) == 2
     finally:
         minimal_thread.executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("tail_padding", [0, 64])
+def test_pull_coalesces_adjacent_packed_full_attention_components_for_equal_tp(tail_padding: int) -> None:
+    # Simulate 4-component block-packed QSA MXFP8 pages: [K | V | K_scale | V_scale].
+    # Equal-TP transfers all heads, so adjacent components merge into one span per page;
+    # when tail_padding == 0, contiguous blocks also coalesce into a single transfer.
+    k_len, v_len, ks_len, vs_len = 512, 512, 32, 32
+    merged_len = k_len + v_len + ks_len + vs_len
+    page_stride = merged_len + tail_padding
+    local_raw = torch.full((4 * page_stride,), 255, dtype=torch.uint8)
+    remote_raw = torch.arange(4 * page_stride, dtype=torch.int64).remainder(251).to(torch.uint8)
+    offsets = (0, k_len, k_len + v_len, k_len + v_len + ks_len)
+    lens = (k_len, v_len, ks_len, vs_len)
+    shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+    local_base = local_raw.data_ptr()
+    remote_base = remote_raw.data_ptr()
+
+    spec = make_full_spec(block_size=16, num_kv_heads=2)
+    thread = make_thread(
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[[local_base + off for off in offsets]],
+        block_strides=[[page_stride] * 4],
+        block_lens=[list(lens)],
+        block_shapes=[shapes],
+        tp_size=1,
+        tp_rank=0,
+    )
+    remote = make_pp_metadata(
+        block_strides=[[page_stride] * 4],
+        block_lens=[list(lens)],
+        block_shapes=[shapes],
+        tp_base_addrs={0: [[remote_base + off for off in offsets]]},
+    )
+    src_chunks: list[npt.NDArray[np.uint64]] = []
+    dst_chunks: list[npt.NDArray[np.uint64]] = []
+    length_chunks: list[npt.NDArray[np.uint64]] = []
+    thread._append_spec_transfer_addresses(
+        0, 0, 0, 1, 1, 1, {(0, 0): [("req", [2, 3], [0, 1])]}, remote, src_chunks, dst_chunks, length_chunks
+    )
+    src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
+    if tail_padding == 0:
+        assert src == [local_base + 2 * page_stride]
+        assert dst == [remote_base]
+        assert lengths == [2 * merged_len]
+    else:
+        assert src == [local_base + 2 * page_stride, local_base + 3 * page_stride]
+        assert dst == [remote_base, remote_base + page_stride]
+        assert lengths == [merged_len, merged_len]
+
+    expected = local_raw.clone()
+    for local_block, remote_block in ((2, 0), (3, 1)):
+        for off, comp_len in zip(offsets, lens):
+            expected[local_block * page_stride + off : local_block * page_stride + off + comp_len].copy_(
+                remote_raw[remote_block * page_stride + off : remote_block * page_stride + off + comp_len]
+            )
+    for local_addr, remote_addr, length in zip(src, dst, lengths):
+        l_off = local_addr - local_base
+        r_off = remote_addr - remote_base
+        local_raw[l_off : l_off + length].copy_(remote_raw[r_off : r_off + length])
+    torch.testing.assert_close(local_raw, expected, atol=0, rtol=0)
+
+
+def test_pull_keeps_unequal_tp_packed_components_separate() -> None:
+    # Unequal TP (remote TP1 with 2 heads -> local TP2 rank 1 with 1 head) must slice
+    # each component by head and must not merge adjacent components across head gaps.
+    local_lens = [256, 256, 16, 16]
+    remote_lens = [512, 512, 32, 32]
+    local_stride = sum(local_lens)
+    remote_stride = sum(remote_lens)
+    local_offsets = [0, 256, 512, 528]
+    remote_offsets = [0, 512, 1024, 1056]
+    local_shapes: list[tuple[int, ...]] = [(1, 16, 16), (1, 16, 16), (1, 16, 1), (1, 2, 8)]
+    remote_shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+
+    spec = make_full_spec(block_size=16, num_kv_heads=1)
+    thread = make_thread(
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[[10000 + off for off in local_offsets]],
+        block_strides=[[local_stride] * 4],
+        block_lens=[local_lens],
+        block_shapes=[local_shapes],
+        tp_size=2,
+        tp_rank=1,
+    )
+    remote = make_pp_metadata(
+        block_strides=[[remote_stride] * 4],
+        block_lens=[remote_lens],
+        block_shapes=[remote_shapes],
+        tp_base_addrs={0: [[20000 + off for off in remote_offsets]]},
+    )
+    src_chunks: list[npt.NDArray[np.uint64]] = []
+    dst_chunks: list[npt.NDArray[np.uint64]] = []
+    length_chunks: list[npt.NDArray[np.uint64]] = []
+    thread._append_spec_transfer_addresses(
+        0, 0, 0, 1, 1, 1, {(0, 0): [("req", [0], [0])]}, remote, src_chunks, dst_chunks, length_chunks
+    )
+    src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
+    assert src == [10000 + off for off in local_offsets]
+    assert dst == [20000 + off + length for off, length in zip(remote_offsets, local_lens)]
+    assert lengths == local_lens
+
+
+def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
+    # 4 total KV heads: P TP4 (1 head/rank) -> D TP2 rank 0 (2 heads/rank).
+    # P rank 0 has local_head_offset == remote_head_offset == 0, yet transfers only
+    # 1 of D's 2 heads, so all 4 packed components must remain separate and P ranks 0
+    # and 1 must populate disjoint, exact head slices on D rank 0.
+    p_lens = [256, 256, 16, 16]
+    d_lens = [512, 512, 32, 32]
+    p_stride = sum(p_lens)
+    d_stride = sum(d_lens)
+    p_offsets = [0, 256, 512, 528]
+    d_offsets = [0, 512, 1024, 1056]
+    p_shapes: list[tuple[int, ...]] = [(1, 16, 16), (1, 16, 16), (1, 16, 1), (1, 2, 8)]
+    d_shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
+
+    d_raw = torch.full((3 * d_stride,), 255, dtype=torch.uint8)
+    p0_raw = torch.arange(2 * p_stride, dtype=torch.int64).remainder(251).to(torch.uint8)
+    p1_raw = (torch.arange(2 * p_stride, dtype=torch.int64) + 73).remainder(251).to(torch.uint8)
+    d_base = d_raw.data_ptr()
+    p0_base = p0_raw.data_ptr()
+    p1_base = p1_raw.data_ptr()
+
+    spec = make_full_spec(block_size=16, num_kv_heads=2)
+    thread = make_thread(
+        kv_cache_specs=[spec],
+        kv_caches_base_addr=[[d_base + off for off in d_offsets]],
+        block_strides=[[d_stride] * 4],
+        block_lens=[d_lens],
+        block_shapes=[d_shapes],
+        tp_size=2,
+        tp_rank=0,
+    )
+    assert thread._get_attention_remote_tp_rank_groups(4, 1, 1, 1, 4) == [[0], [1]]
+
+    remote = make_pp_metadata(
+        block_strides=[[p_stride] * 4],
+        block_lens=[p_lens],
+        block_shapes=[p_shapes],
+        tp_base_addrs={
+            0: [[p0_base + off for off in p_offsets]],
+            1: [[p1_base + off for off in p_offsets]],
+        },
+    )
+
+    written_intervals: list[tuple[int, int]] = []
+    for remote_tp_rank, p_raw, p_base in ((0, p0_raw, p0_base), (1, p1_raw, p1_base)):
+        src_chunks: list[npt.NDArray[np.uint64]] = []
+        dst_chunks: list[npt.NDArray[np.uint64]] = []
+        length_chunks: list[npt.NDArray[np.uint64]] = []
+        thread._append_spec_transfer_addresses(
+            0,
+            0,
+            remote_tp_rank,
+            1,
+            4,
+            1,
+            {(0, 0): [("req", [1, 2], [0, 1])]},
+            remote,
+            src_chunks,
+            dst_chunks,
+            length_chunks,
+        )
+        src, dst, lengths = _flatten_chunks(src_chunks, dst_chunks, length_chunks)
+        assert lengths == [256, 256, 256, 256, 16, 16, 16, 16]
+        expected_src = [
+            d_base + d_blk * d_stride + d_off + remote_tp_rank * p_len
+            for d_off, p_len in zip(d_offsets, p_lens)
+            for d_blk in (1, 2)
+        ]
+        expected_dst = [p_base + p_blk * p_stride + p_off for p_off in p_offsets for p_blk in (0, 1)]
+        assert src == expected_src
+        assert dst == expected_dst
+        for local_addr, remote_addr, length in zip(src, dst, lengths):
+            l_off = local_addr - d_base
+            r_off = remote_addr - p_base
+            written_intervals.append((l_off, l_off + length))
+            d_raw[l_off : l_off + length].copy_(p_raw[r_off : r_off + length])
+
+    written_intervals.sort()
+    assert len(written_intervals) == 16
+    assert written_intervals[0][0] == d_stride
+    assert written_intervals[-1][1] == 3 * d_stride
+    assert all(
+        prev_end == next_start for (_, prev_end), (next_start, _) in zip(written_intervals, written_intervals[1:])
+    )
+
+    expected = torch.full((3 * d_stride,), 255, dtype=torch.uint8)
+    for d_blk, p_blk in ((1, 0), (2, 1)):
+        for d_off, p_off, p_len in zip(d_offsets, p_offsets, p_lens):
+            expected[d_blk * d_stride + d_off : d_blk * d_stride + d_off + p_len].copy_(
+                p0_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
+            )
+            expected[d_blk * d_stride + d_off + p_len : d_blk * d_stride + d_off + 2 * p_len].copy_(
+                p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
+            )
+    torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)
