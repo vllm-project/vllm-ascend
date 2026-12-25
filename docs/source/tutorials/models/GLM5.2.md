@@ -4945,7 +4945,7 @@ Select the tab that matches your deployment hardware.
                 }' \
             --trust-remote-code \
             --max-num-seqs 40 \
-            --gpu-memory-utilization 0.95 \
+            --gpu-memory-utilization 0.92 \
             --async-scheduling \
             --enable-prefix-caching \
             --quantization ascend \
@@ -5067,7 +5067,7 @@ Select the tab that matches your deployment hardware.
                 }' \
             --trust-remote-code \
             --max-num-seqs 40 \
-            --gpu-memory-utilization 0.95 \
+            --gpu-memory-utilization 0.92 \
             --async-scheduling \
             --enable-prefix-caching \
             --quantization ascend \
@@ -5167,7 +5167,7 @@ Select the tab that matches your deployment hardware.
     - Prefill enables KVPP. Decode uses block size and CP KV interleave
       size `128`. Both roles use a `1048576` model length.
     - Prefill sets 500 sequences and 16384 batched tokens with memory
-      utilization `0.83`; Decode sets 40 and 240 with utilization `0.95`.
+      utilization `0.83`; Decode sets 40 and 240 with utilization `0.92`.
     - MTP uses one speculative token on Prefill and five on Decode,
       with an eager draft. Prefill is eager; Decode uses `FULL_DECODE_ONLY`.
     - `MooncakeConnectorV2` uses pull mode (`use_layerwise: false`).
