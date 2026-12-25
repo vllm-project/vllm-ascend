@@ -22,7 +22,10 @@ constexpr int64_t kDmaAlignmentBytes = 32;
 constexpr int64_t kStatusWords = kDmaAlignmentBytes / sizeof(int32_t);
 constexpr int64_t kScratchWords = 9216 / sizeof(int32_t);
 constexpr int64_t kRowWords = kStatusWords + kScratchWords;
-constexpr int64_t kWideRowWords = kStatusWords + 4096 + 2 * 160;
+// Match the group maxima and recovery packet in moon_wide.cpp.
+constexpr int64_t kWideGroupCount = 4096;
+constexpr int64_t kWidePacketPairs = 160;
+constexpr int64_t kWideRowWords = kStatusWords + kWideGroupCount + 2 * kWidePacketPairs;
 using Result = std::tuple<at::Tensor, at::Tensor>;
 
 int64_t vector_cores() {

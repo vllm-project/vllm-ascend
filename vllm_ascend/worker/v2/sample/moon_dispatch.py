@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from threading import get_ident
 from typing import Any
 
@@ -16,7 +17,16 @@ _MAX_BATCH_SIZE = 128
 _VOCAB_SIZE = 248320
 _DMA_ALIGNMENT_BYTES = 32
 
-_active: ContextVar[tuple[torch.device, int, int] | None] = ContextVar("moon_route", default=None)
+
+@dataclass(slots=True)
+class _BatchRoute:
+    device: torch.device
+    rows: int
+    limit: int
+    owner: int | None
+
+
+_active: ContextVar[_BatchRoute | None] = ContextVar("moon_route", default=None)
 
 
 def supports_moon_config(config) -> bool:
@@ -94,11 +104,15 @@ class MoonRoute:
             and getattr(batch, "num_draft_tokens", 0) == 0
             and (limit := select_k_limit(getattr(sampler, "sampling_states", None), mapping)) is not None
         ):
-            route = (self.device, mapping.size, limit)
+            route = _BatchRoute(self.device, mapping.size, limit, self.owner)
         token = _active.set(route)
         try:
             yield
         finally:
+            # Reset only affects this context. Invalidate the shared decision
+            # in any context copied while this batch was being sampled.
+            if route is not None:
+                route.owner = None
             _active.reset(token)
 
 
@@ -106,12 +120,13 @@ def try_moon_filter(logits, k, p):
     if k is None or torch.compiler.is_compiling():
         return None
     route = _active.get()
-    if route is None or is_moon_tracing(logits, k, p):
+    if route is None or route.owner != get_ident() or is_moon_tracing(logits, k, p):
         return None
-    device, b, limit = route
-    if not supports_moon_inputs(logits, k, p, device, b) or torch.npu.is_current_stream_capturing():
+    if not supports_moon_inputs(logits, k, p, route.device, route.rows):
         return None
-    if limit == _WIDE_MAX_K:
-        op = getattr(torch.ops._C_ascend, "_moon_wide", None)
-        return op(logits, k, p)[0] if op is not None else None
-    return torch.ops._C_ascend._moon_device(logits, k, p)[0]
+    # The capture query describes only the current device.
+    if torch.npu.current_device() != route.device.index or torch.npu.is_current_stream_capturing():
+        return None
+    name = "_moon_wide" if route.limit == _WIDE_MAX_K else "_moon_device"
+    op = getattr(torch.ops._C_ascend, name, None)
+    return op(logits, k, p)[0] if op is not None else None

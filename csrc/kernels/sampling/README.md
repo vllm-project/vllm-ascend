@@ -4,6 +4,15 @@ Moon filters 248,320 FP32 logits per row. It preserves the input and returns a f
 
 ## Automatic V2 route on Ascend 910B3 and 910_9382
 
+The registered filter receives device tensors, not the active request slots.
+Tensor shapes cannot tell us whether every K fits Small or Wide. The V2
+runner has the active slots and published CPU parameters, so it selects
+the capacity for one sampler call without changing the model or upstream
+filter signature. The device operator still reads each row's own K and P.
+Recheck slot ordering and parameter publication if MRV2 changes how it
+expands rows or reuses slots. A copied context cannot reuse the decision
+on another thread or after the sampler returns.
+
 For a single 910B3 or 910_9382 running FULL_DECODE_ONLY, the worker enables a separate device operator when the model vocabulary has 248,320 entries. It excludes speculative decoding, grammar masks, batch-invariant mode, additional ranks (including data parallel replicas), compilation, TorchScript and FX tracing, and active stream capture. Request slots must publish matching host and device metadata. The runner checks the active host indices on the owner thread. A mixed batch with a disabled K or a K outside 1 to 128 uses the stock filter. Standalone Top-P, custom fill values and unsupported layouts also keep the stock path.
 
 The operator handles 1 to 128 contiguous FP32 rows with finite maxima, no NaNs or positive infinities, and 32-byte aligned inputs. It uses int32 K and optional FP32 P. For batches with K up to 31, it re-reads the original row on the NPU when the 32nd score equals the Kth score. With K alone it keeps all boundary ties. With P it counts the tied entries and reconstructs the prefix before selecting IDs. All launches use the caller stream. No device status is copied to the host for dispatch.
@@ -39,12 +48,17 @@ Run the following on an idle 910B3 or 910_9382 with the installed wheel and its 
 
 ```bash
 TASK_QUEUE_ENABLE=1 python benchmarks/benchmark_moon.py
-TASK_QUEUE_ENABLE=1 python benchmarks/benchmark_moon.py --batches 64 --profile ./moon-traces
+TASK_QUEUE_ENABLE=1 python benchmarks/benchmark_moon.py --top-k 128 --batches 64 --profile ./moon-traces
 ```
 
-Arm A calls the stock NPU operator. Arm B calls the device operator including recovery. The script checks outputs and input preservation before timing. Each batch uses K=20, with P either absent or 0.95. It measures normal random scores, one all-equal row and an all-equal batch. The JSON reports the number of rows sent to repair, median host submission and synchronized wall time in microseconds per call, and peak allocated NPU bytes above the input baseline for one call. Each timed block queues eight calls. Optional traces use separate calls after timing. Model execution and the Python routing check are outside these operator measurements.
+Arm A calls the stock NPU operator. Arm B calls Small or Wide including recovery. The script checks outputs and input preservation before timing. Each batch uses the chosen K (default 20), with P either absent or 0.95. It measures normal random scores, one all-equal row and an all-equal batch. The JSON reports the number of rows sent to repair, median host submission and synchronized wall time in microseconds per call, and peak allocated NPU bytes above the input baseline for one call. The inactive split byte delta describes the warmed allocator before and after that call, not long-term fragmentation. It is null when the counter is unavailable. Each timed block queues eight calls. Optional traces use separate calls after timing. Model execution and the Python routing check are outside these operator measurements.
 
 ### Reproduce offline generation on one NPU
+
+Pass `--check-only` to `benchmark_moon_generation.py` for the worker
+regression check. It compares token IDs against stock and checks the
+operator calls for Small, mixed Wide, two bypass batches and Small again.
+It does not produce a throughput summary.
 
 Install the wheel containing both Moon operators in a V2 environment that
 can already serve Qwen3.5. Initialize CANN, ATB and the model's FLA custom

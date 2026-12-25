@@ -236,6 +236,12 @@ def run(args, output):
     llm = vllm.LLM(**config)
     records = []
     try:
+        if args.check_only:
+            # Exercise the installed worker, including slot reuse across
+            # capacities and stock batches. Never report these as timings.
+            for keys in ((20,), (20, 40), (20, 129), (20, -1), (20,)):
+                pair(llm, 8, keys, -1, True)
+            return records
         for case in schedule():
             result = pair(llm, *case)
             print(json.dumps(result), file=output, flush=True)
@@ -249,9 +255,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="Local Qwen3.5 model directory")
     parser.add_argument("--output", type=Path, required=True, help="New JSONL file for configuration and pairs")
+    parser.add_argument("--check-only", action="store_true", help="Validate worker dispatch without timed repetitions")
     args = parser.parse_args()
     with args.output.open("x", encoding="utf-8") as output:
         records = run(args, output)
+        if args.check_only:
+            print(json.dumps({"dispatch_check": "passed"}), file=output)
+            return
         summary = list(summarize(records))
         print(json.dumps({"summary": summary}), file=output)
     print(json.dumps(summary, indent=2))
