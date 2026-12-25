@@ -53,13 +53,10 @@ def parse_mxfp_quant_params(**kwargs):
 
 
 def parse_quant_moe_down_proj_params(rollback_quant_type, parsed_round_mode):
-    # TODO(hif4): modelslim spells the quant type "W4A4_HIFP4"; normalize to
-    # the framework-side "W4A4_HIF4" until modelslim aligns.
-    if rollback_quant_type == "W4A4_HIFP4":
-        rollback_quant_type = "W4A4_HIF4"
     quant_type_mapping = QuantTypeMapping.get_quant_settings()
     cur_rollback_quant_config = quant_type_mapping[rollback_quant_type]
-    if rollback_quant_type in ["W4A4_MXFP4", "W4A4_HIF4"]:  # w4a4mxfp4/w4a4hif4 round mode support round、rint
+    # w4a4mxfp4/w4a4hif4 round mode support round、rint
+    if rollback_quant_type in ["W4A4_MXFP4", "W4A4_HIF4", "W4A4_HIFP4"]:
         round_mode = parsed_round_mode
     else:  # mxfp8 only support rint
         round_mode = "rint"
