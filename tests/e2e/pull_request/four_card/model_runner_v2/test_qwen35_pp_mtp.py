@@ -51,7 +51,7 @@ def test_qwen35_pp_mtp_full_decode_only() -> None:
         "--gpu-memory-utilization",
         "0.88",
         "--speculative-config",
-        json.dumps({"method": "mtp", "num_speculative_tokens": 3, "enforce_eager": True}),
+        json.dumps({"method": "mtp", "num_speculative_tokens": 3}),
         "--compilation-config",
         json.dumps({"mode": 3, "cudagraph_mode": "FULL_DECODE_ONLY"}),
         "--additional-config",

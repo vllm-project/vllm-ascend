@@ -16,13 +16,12 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-import copy
 import inspect
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
-from vllm.config import CompilationMode, VllmConfig
+from vllm.config import VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.worker.gpu.spec_decode import init_speculator as init_vllm_speculator
 
@@ -79,11 +78,9 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
 
 
 def can_reuse_speculator(vllm_config: VllmConfig) -> bool:
-    """Keep vLLM's instance when Ascend changes neither its class nor its compilation mode."""
+    """Keep vLLM's instance when Ascend does not replace its speculator class."""
     spec = vllm_config.speculative_config
     assert spec is not None
-    if spec.enforce_eager and vllm_config.compilation_config.mode != CompilationMode.NONE:
-        return False
     qualname = spec.speculator_config.speculator_class
     assert qualname is not None
     target = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
@@ -100,10 +97,6 @@ def init_speculator(
     """Build the Ascend or upstream MRV2 speculator selected by vllm_config."""
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
-    if speculative_config.enforce_eager:
-        vllm_config = copy.copy(vllm_config)
-        vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)
-        vllm_config.compilation_config.mode = CompilationMode.NONE
 
     speculator_config = speculative_config.speculator_config
     qualname = speculator_config.speculator_class

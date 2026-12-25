@@ -211,7 +211,7 @@ The A2 capabilities have not changed in this release and remain consistent with 
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -268,7 +268,7 @@ The A2 capabilities have not changed in this release and remain consistent with 
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":8,"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -402,7 +402,7 @@ The A2 capabilities have not changed in this release and remain consistent with 
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -459,7 +459,7 @@ The A2 capabilities have not changed in this release and remain consistent with 
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":16,"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -712,7 +712,7 @@ Please refer to the [KV Cache Pool (Ascend Store) Deployment Guide](https://docs
 
 On 950DT products, use CCU communication on both Prefill and Decode by setting `HCCL_OP_EXPANSION_MODE="CCU_SCHED"`, with `HCCL_BUFFSIZE=800`. On A3, Prefill uses AI CPU by default, so leave `HCCL_OP_EXPANSION_MODE` unset in the Prefill command; Decode uses `HCCL_OP_EXPANSION_MODE=AIV`. Both A3 roles use `HCCL_BUFFSIZE=1024`.
 
-This deployment supports DSpark speculative decoding. Select the DSpark checkpoint for your platform from [Section 3.1](#31-model-weight), and configure the same draft-model path and `num_speculative_tokens` on both Prefill and Decode nodes. The configuration uses draft TP8 on 950DT products or draft TP16 on A3, greedy drafting, and seven speculative tokens. On both platforms, Prefill keeps eager execution, while Decode sets the draft model's `enforce_eager` to `false` and retains `FULL_DECODE_ONLY` for the target model. The seventh argument of the engine template is the tensor-parallel size: `8` for 950DT products and `16` for A3.
+This deployment supports DSpark speculative decoding. Select the DSpark checkpoint for your platform from [Section 3.1](#31-model-weight), and configure the same draft-model path and `num_speculative_tokens` on both Prefill and Decode nodes. The configuration uses draft TP8 on 950DT products or draft TP16 on A3, greedy drafting, and seven speculative tokens. On both platforms, Prefill keeps eager execution, while Decode retains `FULL_DECODE_ONLY` for the target model; drafts follow each role's runner graph mode. The seventh argument of the engine template is the tensor-parallel size: `8` for 950DT products and `16` for A3.
 
 Kimi K3 on Atlas 800I A3 and 950DT products does not support jemalloc.
 
@@ -760,7 +760,7 @@ The basic templates leave DCP disabled (its default size is `1`).
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -839,7 +839,7 @@ The basic templates leave DCP disabled (its default size is `1`).
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":false}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -929,7 +929,7 @@ The basic templates leave DCP disabled (its default size is `1`).
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1009,7 +1009,7 @@ The basic templates leave DCP disabled (its default size is `1`).
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":false}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1124,7 +1124,7 @@ Key PD settings:
 | `enable_shared_expert_dp` | `true` | Omitted | `true` | Omitted |
 | `multistream_overlap_shared_expert` | `false` | `true` | `false` | `true` |
 | `scheduler_config.recompute_scheduler_enable` | Omitted | `true` | Omitted | `true` |
-| Draft `enforce_eager` | `true` | `false` | `true` | `false` |
+| Draft execution | Eager (follows target) | Graph (follows target) | Eager (follows target) | Graph (follows target) |
 | KV connector | `MooncakeConnectorV2` | `MooncakeConnectorV2` | `MooncakeConnectorV2` | `MooncakeConnectorV2` |
 
 ### 5.3 Long-Context and 1M PD Separation Deployment
@@ -1169,7 +1169,7 @@ Use the platform-specific DSpark weights from [Section 3.1](#31-model-weight). T
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1248,7 +1248,7 @@ Use the platform-specific DSpark weights from [Section 3.1](#31-model-weight). T
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":false}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1339,7 +1339,7 @@ Use the platform-specific DSpark weights from [Section 3.1](#31-model-weight). T
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1419,7 +1419,7 @@ Use the platform-specific DSpark weights from [Section 3.1](#31-model-weight). T
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":false}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1535,7 +1535,7 @@ Key PD settings:
 | `enable_shared_expert_dp` | `true` | Omitted | `true` | Omitted |
 | `multistream_overlap_shared_expert` | `false` | `true` | `false` | `true` |
 | `scheduler_config.recompute_scheduler_enable` | Omitted | `true` | Omitted | `true` |
-| Draft `enforce_eager` | `true` | `false` | `true` | `false` |
+| Draft execution | Eager (follows target) | Graph (follows target) | Eager (follows target) | Graph (follows target) |
 | KV connector | `MooncakeConnectorV2` | `MooncakeConnectorV2` | `MooncakeConnectorV2` | `MooncakeConnectorV2` |
 
 #### 5.3.3 Verify the long-context service
@@ -1695,7 +1695,7 @@ Reuse `launch_online_dp.py` from Section 5.2. Prefill uses DP1/PP4, so the fourt
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1793,7 +1793,7 @@ Reuse `launch_online_dp.py` from Section 5.2. Prefill uses DP1/PP4, so the fourt
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":false}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -1902,7 +1902,7 @@ Reuse `launch_online_dp.py` from Section 5.2. Prefill uses DP1/PP4, so the fourt
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":true}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 
@@ -2001,7 +2001,7 @@ Reuse `launch_online_dp.py` from Section 5.2. Prefill uses DP1/PP4, so the fourt
 
         SPECULATIVE_CONFIG="$(
           printf \
-          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy","enforce_eager":false}' \
+          '{"method":"dspark","model":"%s","num_speculative_tokens":7,"draft_tensor_parallel_size":'"$7"',"draft_sample_method":"greedy"}' \
           "$DRAFT_MODEL_PATH"
         )"
 

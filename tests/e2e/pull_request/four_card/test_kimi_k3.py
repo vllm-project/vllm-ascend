@@ -354,7 +354,6 @@ def _engine_args(models: dict[str, str], variant: str, tp: int = 4) -> dict:
             "model": models[variant],
             "num_speculative_tokens": steps,
             "draft_sample_method": "greedy",
-            "enforce_eager": True,
             "draft_load_config": {"load_format": "dummy"},
         },
         "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": graph_sizes},
@@ -531,7 +530,6 @@ def run_k3_mtp_image_tp4(k3_models: dict[str, str]) -> None:
     args["speculative_config"] = {
         "method": "mtp",
         "num_speculative_tokens": 1,
-        "enforce_eager": True,
         "draft_load_config": {"load_format": "dummy"},
     }
     args["limit_mm_per_prompt"] = {"image": 1}
@@ -549,10 +547,7 @@ def run_k3_mla_pd_tp2(k3_models: dict[str, str]) -> None:
     prefill_port, decode_port = get_open_port(), get_open_port()
     transfer_config = {
         "kv_connector": "MooncakeConnectorV1",
-        "kv_connector_extra_config": {
-            "prefill": {"dp_size": 1, "tp_size": 2},
-            "decode": {"dp_size": 1, "tp_size": 2},
-        },
+        "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 2}, "decode": {"dp_size": 1, "tp_size": 2}},
     }
     prefill_args = _engine_args(k3_models, "mla", tp=2)
     # P also builds the draft KV that D consumes; both peers need the same

@@ -311,41 +311,34 @@ def test_mtp_load_records_expert_layouts(monkeypatch, tmp_path, mixed, resolve_l
     assert get_mrv2_draft_routing_config() is None
 
 
-def test_init_cudagraph_manager_enforce_eager():
-    """Test CUDA graph manager initialization in eager mode."""
+@pytest.mark.parametrize("runner_mode", [CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE])
+@pytest.mark.parametrize("spec_enforce_eager", ["omitted", None, True, False])
+def test_init_cudagraph_manager_follows_runner_mode(runner_mode, spec_enforce_eager):
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.speculative_config = SimpleNamespace(enforce_eager=True)
+    speculator.speculative_config = SimpleNamespace()
+    if spec_enforce_eager != "omitted":
+        speculator.speculative_config.enforce_eager = spec_enforce_eager
     speculator.draft_vllm_config = object()
     speculator.prefill_cudagraph_manager = MagicMock()
     speculator.decode_cudagraph_manager = MagicMock()
     speculator.update_stream = object()
-    with patch.object(TargetDependentARSpeculator, "init_cudagraph_manager") as parent_init:
-        speculator.init_cudagraph_manager(CUDAGraphMode.FULL)
-    parent_init.assert_called_once_with(CUDAGraphMode.NONE)
-    assert speculator.prefill_cudagraph_manager.speculator is speculator
-    assert speculator.decode_cudagraph_manager.speculator is speculator
-    assert speculator.prefill_cudagraph_manager.update_stream is speculator.update_stream
-    assert speculator.decode_cudagraph_manager.update_stream is speculator.update_stream
+    modes = []
 
-
-def test_init_cudagraph_manager_keeps_graph_mode():
-    """Test preserving CUDA graph mode when eager mode is disabled."""
-    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.speculative_config = SimpleNamespace(enforce_eager=False)
-    speculator.draft_vllm_config = object()
-    speculator.prefill_cudagraph_manager = MagicMock()
-    speculator.decode_cudagraph_manager = MagicMock()
-    speculator.update_stream = object()
-
-    def check_draft_config(_mode):
+    def check_draft_config(mode):
         assert get_mrv2_draft_routing_config() is speculator.draft_vllm_config
+        modes.append(mode)
 
     with patch.object(
         TargetDependentARSpeculator, "init_cudagraph_manager", side_effect=check_draft_config
     ) as parent_init:
-        speculator.init_cudagraph_manager(CUDAGraphMode.FULL)
-    parent_init.assert_called_once_with(CUDAGraphMode.FULL)
+        speculator.init_cudagraph_manager(runner_mode)
+    parent_init.assert_called_once_with(runner_mode)
+    assert modes == [runner_mode]
     assert get_mrv2_draft_routing_config() is None
+    assert speculator.prefill_cudagraph_manager.speculator is speculator
+    assert speculator.decode_cudagraph_manager.speculator is speculator
+    assert speculator.prefill_cudagraph_manager.update_stream is speculator.update_stream
+    assert speculator.decode_cudagraph_manager.update_stream is speculator.update_stream
 
 
 def test_run_model_scopes_draft_routing_before_upstream_forward():
@@ -976,30 +969,30 @@ def test_capture_multi_step_respects_target_verification(verification_width, sup
 
 
 @pytest.mark.parametrize(
-    "adaptive,enforce_eager,dummy,sync_uniform,clear_uniform",
+    "adaptive,cudagraph_mode,spec_enforce_eager,dummy,sync_uniform,clear_uniform",
     [
-        (True, False, True, 6, True),
-        (True, False, False, 6, False),
-        (False, False, True, 6, False),
-        (False, False, False, 6, False),
-        (True, False, True, None, False),
-        (False, True, True, 2, True),
-        (False, True, False, 2, False),
+        (True, CUDAGraphMode.FULL_DECODE_ONLY, False, True, 6, True),
+        (True, CUDAGraphMode.FULL_DECODE_ONLY, False, False, 6, False),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, False, True, 6, False),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, False, False, 6, False),
+        (True, CUDAGraphMode.FULL_DECODE_ONLY, False, True, None, False),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, True, True, 2, False),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, True, False, 2, False),
+        (False, CUDAGraphMode.NONE, False, True, 2, True),
+        (False, CUDAGraphMode.NONE, True, False, 2, False),
     ],
 )
 def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
-    adaptive, enforce_eager, dummy, sync_uniform, clear_uniform
+    adaptive, cudagraph_mode, spec_enforce_eager, dummy, sync_uniform, clear_uniform
 ):
     # vLLM #60754 renamed the DP-sync argument to `dp_sync_state` on main and
     # vLLM #60335 added `num_speculative_tokens`; both are keyword-only upstream.
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
-    speculator.vllm_config = SimpleNamespace(
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
-    )
+    speculator.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode))
     speculator.dp_size = 2
     speculator.pcp_manager = None
     speculator.enable_adaptive_verification = adaptive
-    speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
+    speculator.speculative_config = SimpleNamespace(enforce_eager=spec_enforce_eager)
     input_batch = object()
     attn_metadata = {"draft": object()}
     args = [object() for _ in range(9)]
@@ -1040,10 +1033,10 @@ def test_propose_accepts_main_dp_sync_state_and_num_speculative_tokens(
 
 
 @pytest.mark.parametrize(
-    "mode,enforce_eager,logical_tokens,tp_size,padded",
+    "mode,adaptive,logical_tokens,tp_size,padded",
     [(CUDAGraphMode.FULL_DECODE_ONLY, True, 2, 16, 16), (CUDAGraphMode.NONE, False, 3, 2, 4)],
 )
-def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement(mode, enforce_eager, logical_tokens, tp_size, padded):
+def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement(mode, adaptive, logical_tokens, tp_size, padded):
     num_reqs = 1
     parallel_config = SimpleNamespace(tensor_parallel_size=tp_size, use_sequence_parallel_moe=True)
     vllm_config = SimpleNamespace(
@@ -1071,8 +1064,8 @@ def test_eager_mtp_dummy_reuses_sp_padded_dp_agreement(mode, enforce_eager, logi
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.dp_size, speculator.dp_rank = 2, 1
     speculator.pcp_manager = None
-    speculator.enable_adaptive_verification = False
-    speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
+    speculator.enable_adaptive_verification = adaptive
+    speculator.speculative_config = SimpleNamespace(enforce_eager=False)
     vllm_config.model_config = SimpleNamespace(max_model_len=padded_tokens * 2)
     speculator.vllm_config = vllm_config
     speculator.max_num_reqs = num_reqs

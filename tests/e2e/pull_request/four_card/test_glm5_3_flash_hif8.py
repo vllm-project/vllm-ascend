@@ -154,17 +154,10 @@ def test_glm53flash_hif8_tp4(tmp_path, monkeypatch, prefix_caching):
         enforce_eager=False,
         # The dummy weights carry no acceptance signal; this exercises the
         # HIF8 path under speculative decoding, not draft acceptance.
-        speculative_config={
-            "method": "deepseek_mtp",
-            "num_speculative_tokens": NUM_SPECULATIVE_TOKENS,
-            "enforce_eager": False,
-        },
+        speculative_config={"method": "deepseek_mtp", "num_speculative_tokens": NUM_SPECULATIVE_TOKENS},
         additional_config={"enable_cpu_binding": False, "enable_fused_mc2": 0, "enable_flashcomm1": True},
     )
-    settings["compilation_config"] = {
-        "cudagraph_mode": "FULL_DECODE_ONLY",
-        "cudagraph_capture_sizes": [6, 12, 24],
-    }
+    settings["compilation_config"] = {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12, 24]}
     with VllmRunner(str(model), **settings) as runner:
         assert runner.model.collective_rpc("check_hif8_paths") == [True] * TP_SIZE
         params = SamplingParams(temperature=0, max_tokens=OUTPUT_TOKENS, ignore_eos=True, detokenize=False)

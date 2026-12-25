@@ -1573,7 +1573,6 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
 
     # Update cudagraph_mode in some cases (read ascend_config.xlite_graph_config)
     if (xlite_config := ascend_config.xlite_graph_config).enabled:
-        spec_config = vllm_config.speculative_config
         mixed_mode = CUDAGraphMode.NONE if xlite_config.full_mode else compilation_config.cudagraph_mode.mixed_mode()
         # TODO(SijieFu): properly resolve cudagraph_mode when xlite is enabled
         # V2 always uses NONE for the decode graph mode in this path.
@@ -1582,8 +1581,6 @@ def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConf
             compilation_config.cudagraph_mode = cudagraph_mode = mixed_mode
         else:
             compilation_config.cudagraph_mode = cudagraph_mode = CUDAGraphMode((decode_mode.value, mixed_mode.value))
-        if spec_config and spec_config.enforce_eager is None and cudagraph_mode:
-            spec_config.enforce_eager = enforce_eager
         enforce_eager = enforce_eager or not cudagraph_mode or xlite_config.full_mode or not cudagraph_mode.mixed_mode()
         model_config.enforce_eager = enforce_eager
         logger.info_once(

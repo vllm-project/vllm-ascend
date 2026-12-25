@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import TypeAdapter
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
 from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
@@ -38,6 +39,7 @@ def make_configs():
         ),
         lora_config=None,
         speculative_config=None,
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE),
         kv_transfer_config=None,
         offload_config=SimpleNamespace(
             uva=SimpleNamespace(cpu_offload_gb=0), prefetch=SimpleNamespace(offload_group_size=0)
@@ -92,12 +94,45 @@ def test_async_multi_request_and_checkpoint_drafting(method, async_scheduling):
 
 
 def test_full_decode_graph_configuration():
-    from vllm.config.compilation import CompilationMode, CUDAGraphMode
-
     vc, ac = make_configs()
     vc.model_config.enforce_eager = False
     vc.compilation_config = SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
     validate_expert_offload_config(ExpertOffloadConfig(enabled=True, num_device_experts=68), vc, ac)
+
+
+@pytest.mark.parametrize(
+    "model_eager,cudagraph_mode,spec_enforce_eager,allowed",
+    [
+        (True, CUDAGraphMode.NONE, None, True),
+        (True, CUDAGraphMode.FULL_DECODE_ONLY, False, True),
+        (False, CUDAGraphMode.NONE, False, True),
+        (False, CUDAGraphMode.NONE, None, True),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, True, False),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, False, False),
+        (False, CUDAGraphMode.FULL_DECODE_ONLY, None, False),
+    ],
+)
+def test_speculative_eager_drafting_uses_effective_mode(model_eager, cudagraph_mode, spec_enforce_eager, allowed):
+    vc, ac = make_configs()
+    vc.model_config.enforce_eager = model_eager
+    vc.compilation_config = SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=cudagraph_mode)
+    vc.model_config.hf_text_config.model_type = "deepseek_v4"
+    vc.speculative_config = SimpleNamespace(
+        method="dspark",
+        num_speculative_tokens=5,
+        enforce_eager=spec_enforce_eager,
+        enable_adaptive_verification=False,
+        draft_model_config=SimpleNamespace(
+            model=vc.model_config.model,
+            hf_config=SimpleNamespace(model_type="deepseek_v4", architectures=["DSparkDraftModel"]),
+        ),
+    )
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=84)
+    if allowed:
+        validate_expert_offload_config(config, vc, ac)
+    else:
+        with pytest.raises(ValueError, match="eager drafting"):
+            validate_expert_offload_config(config, vc, ac)
 
 
 def make_pool_configs(protected=2, suffix=2, *, method="dspark", draft_tokens=5):

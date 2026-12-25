@@ -235,7 +235,7 @@ vllm serve "$MODEL_PATH" \
     --tensor-parallel-size 16 \
     --enable-expert-parallel \
     --speculative-config \
-      '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+      '{"method":"mtp","num_speculative_tokens":3}' \
     --additional-config \
       '{"enable_fused_mc2":1}' \
     --max-model-len 32768 \
@@ -312,7 +312,7 @@ vllm serve "$MODEL_PATH" \
     --tensor-parallel-size 16 \
     --enable-expert-parallel \
     --speculative-config \
-      '{"method":"mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+      '{"method":"mtp","num_speculative_tokens":3}' \
     --additional-config \
       '{"enable_fused_mc2":1}' \
     --max-model-len 4096 \

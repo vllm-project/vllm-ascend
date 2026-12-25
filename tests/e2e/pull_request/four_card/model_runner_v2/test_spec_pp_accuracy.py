@@ -74,11 +74,7 @@ POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
     "kv_role": "kv_both",
-    "kv_connector_extra_config": {
-        "backend": "mooncake",
-        "lookup_rpc_port": "1",
-        "use_layerwise": False,
-    },
+    "kv_connector_extra_config": {"backend": "mooncake", "lookup_rpc_port": "1", "use_layerwise": False},
 }
 
 
@@ -159,11 +155,7 @@ def _leg(use_pool: bool, case_name: str):
             enable_prefix_caching=not use_pool,
             disable_log_stats=False,
             attention_config={"indexer_kv_dtype": "int8"},
-            speculative_config={
-                "method": "dspark",
-                "num_speculative_tokens": 5,
-                "enforce_eager": True,
-            },
+            speculative_config={"method": "dspark", "num_speculative_tokens": 5},
             additional_config={"enable_fused_mc2": 0},
         )
         if use_pool:

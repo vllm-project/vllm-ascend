@@ -66,11 +66,7 @@ def test_qwen35_27b_acl_graph(enable_batch_sharded_sampling):
         gpu_memory_utilization=0.9,
         distributed_executor_backend="mp",
         cudagraph_capture_sizes=[1, 2, 4, 8],
-        speculative_config={
-            "method": "mtp",
-            "num_speculative_tokens": 3,
-            "enforce_eager": True,
-        },
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as vllm_model:
         outputs = vllm_model.generate_greedy(example_prompts, max_tokens)
         assert outputs[0][1]

@@ -291,7 +291,7 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       --kv-cache-dtype int8 \
       --attention_config.indexer_kv_dtype int8 \
       --additional-config '{"scheduler_config": {"enable_balance_scheduling": true}, "multistream_overlap_shared_expert": true, "enable_flashcomm1": true}' \
-      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}'
+      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}'
     ```
 
     **Key Parameter Descriptions — A3 series**
@@ -405,7 +405,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
       --reasoning-parser glm47 \
       --async-scheduling \
       --enable-prefix-caching \
-      --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp", "enforce_eager":true}' \
+      --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp"}' \
       --kv-cache-dtype fp8 \
       --attention_config.indexer_kv_dtype fp8 \
       --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "enable_fused_mc2": 1}'
@@ -490,7 +490,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
       --reasoning-parser glm47 \
       --async-scheduling \
       --enable-prefix-caching \
-      --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp", "enforce_eager":true}' \
+      --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp"}' \
       --kv-cache-dtype fp8 \
       --attention_config.indexer_kv_dtype fp8 \
       --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true, "enable_fused_mc2": 1}' \
@@ -521,8 +521,8 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
     - `--kv-cache-dtype fp8` and `--attention_config.indexer_kv_dtype fp8`
       enable FP8 attention and indexer KV caches.
     - `--speculative-config` enables `deepseek_mtp` with five speculative
-      tokens and an eager draft. `--enforce-eager` also keeps the main
-      engine in eager mode.
+      tokens. Global `--enforce-eager` keeps both the target and the
+      draft in eager mode.
     - `--additional-config` enables FlashComm1, CPU binding and
       `enable_fused_mc2: 1`. Both PP nodes use the same configuration.
 
@@ -587,7 +587,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
         --additional-config '{"scheduler_config": {"enable_balance_scheduling": true}, "enable_fused_mc2": 1, "enable_flashcomm1": true}'  \
-        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}'
+        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}'
     ```
 
     ###### node 1
@@ -645,7 +645,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
         --additional-config '{"scheduler_config": {"enable_balance_scheduling": true}, "enable_fused_mc2": 1, "enable_flashcomm1": true}' \
-        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}'
+        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}'
     ```
 
 === "A2 series"
@@ -702,7 +702,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --trust-remote-code \
         --quantization ascend \
         --gpu-memory-utilization 0.92 \
-        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}' \
+        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}' \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
@@ -768,7 +768,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --trust-remote-code \
         --quantization ascend \
         --gpu-memory-utilization 0.92 \
-        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}' \
+        --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}' \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
@@ -1013,7 +1013,7 @@ layerwise setting and topology.
               --reasoning-parser glm47 \
               --async-scheduling \
               --enable-prefix-caching \
-              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager":true}' \
+              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp"}' \
               --kv-transfer-config  \
                 '{"kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
@@ -1118,7 +1118,7 @@ layerwise setting and topology.
               --reasoning-parser glm47 \
               --async-scheduling \
               --enable-prefix-caching \
-              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager":true}' \
+              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp"}' \
               --kv-transfer-config  \
                 '{"kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
@@ -1224,7 +1224,7 @@ layerwise setting and topology.
               --reasoning-parser glm47 \
               --async-scheduling \
               --enable-prefix-caching \
-              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager":true}' \
+              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp"}' \
               --kv-transfer-config  \
                 '{"kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
@@ -1329,7 +1329,7 @@ layerwise setting and topology.
               --reasoning-parser glm47 \
               --async-scheduling \
               --enable-prefix-caching \
-              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager":true}' \
+              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp"}' \
               --kv-transfer-config  \
                 '{"kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_producer",
@@ -1429,7 +1429,7 @@ layerwise setting and topology.
               --async-scheduling \
               --enable-prefix-caching \
               --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-              --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}' \
+              --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
               --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_consumer",
@@ -1529,7 +1529,7 @@ layerwise setting and topology.
               --async-scheduling \
               --enable-prefix-caching \
               --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-              --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}' \
+              --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
               --kv-transfer-config '{
                 "kv_connector": "MooncakeConnectorV2",
                 "kv_role": "kv_consumer",
@@ -1687,7 +1687,7 @@ layerwise setting and topology.
     - `enable_fused_mc2: 2` selects MegaMoE when `cann_ops_transformer`
       is installed. In the selected maintenance branch, MTP draft MoE
       layers with an unsupported quantization layout use the non-fused
-      communication path. Keep the draft model's `enforce_eager: true`.
+      communication path. Prefill's global `--enforce-eager` keeps the draft eager as well.
 
 === "A3 series"
 
@@ -1886,7 +1886,7 @@ layerwise setting and topology.
                     "enable_fused_mc2": 3,
                     "eplb_config": {"load_collection_phase": "prefill"}
                 }' \
-                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp"}' \
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_producer",
@@ -1988,7 +1988,7 @@ layerwise setting and topology.
                     "enable_fused_mc2": 3,
                     "eplb_config": {"load_collection_phase": "prefill"}
                 }' \
-                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp"}' \
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
                     "kv_role": "kv_producer",
@@ -2071,7 +2071,7 @@ layerwise setting and topology.
                     "enable_fused_mc2": 3,
                     "enable_shared_expert_dp": true
                 }' \
-                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":false}' \
+                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp"}' \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
@@ -2154,7 +2154,7 @@ layerwise setting and topology.
                     "enable_fused_mc2": 3,
                     "enable_shared_expert_dp": true
                 }' \
-                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":false}' \
+                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp"}' \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
@@ -2257,7 +2257,7 @@ layerwise setting and topology.
       Prefill loads over a 200-step window every 200 steps.
     - Decode uses DP16/TP2, a 288-token batch budget, 48 sequences and
       memory utilization `0.92`. It uses `FULL_DECODE_ONLY` with five MTP
-      tokens and `enforce_eager: false` in `--speculative-config`.
+      tokens; the draft follows `FULL_DECODE_ONLY` decode graph execution.
       `scheduler_config.recompute_scheduler_enable=true` enables recomputation scheduling.
     - Both roles use `enable_fused_mc2: 3`, prefix caching, async scheduling,
       `glm47` parsers and the served model name `glm5`.
@@ -2451,7 +2451,7 @@ layerwise setting and topology.
         "use_async": true,
         "policy": "stair"
       }' \
-      --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp"}' \
       --additional-config '{
         "enable_fused_mc2": 2,
         "eplb_config": {"load_collection_phase": "prefill"}
@@ -2548,7 +2548,7 @@ layerwise setting and topology.
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
       --additional-config '{
         "enable_fused_mc2": 2,
         "enable_shared_expert_dp": true,
@@ -2921,7 +2921,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
               --reasoning-parser glm47 \
               --enable-prefix-caching \
               --async-scheduling \
-              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager":true}' \
+              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp"}' \
                 --kv-transfer-config '{
                   "kv_connector": "MultiConnector",
                   "kv_role": "kv_producer",
@@ -3055,7 +3055,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
               --reasoning-parser glm47 \
               --enable-prefix-caching \
               --async-scheduling \
-              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp", "enforce_eager":true}' \
+              --speculative-config '{"num_speculative_tokens": 1,"method": "deepseek_mtp"}' \
                 --kv-transfer-config '{
                   "kv_connector": "MultiConnector",
                   "kv_role": "kv_producer",
@@ -3184,7 +3184,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
               --async-scheduling \
               --enable-prefix-caching \
               --compilation-config '{"cudagraph_mode": "PIECEWISE"}' \
-              --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp", "enforce_eager":true}' \
+              --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp"}' \
                 --kv-transfer-config '{
                   "kv_connector": "MultiConnector",
                   "kv_role": "kv_consumer",
@@ -3322,7 +3322,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
               --async-scheduling \
               --enable-prefix-caching \
               --compilation-config '{"cudagraph_mode": "PIECEWISE"}' \
-              --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp", "enforce_eager":true}' \
+              --speculative-config '{"num_speculative_tokens": 5,"method": "deepseek_mtp"}' \
                 --kv-transfer-config '{
                   "kv_connector": "MultiConnector",
                   "kv_role": "kv_consumer",
@@ -3641,7 +3641,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                     "enable_fused_mc2": 3,
                     "eplb_config": {"load_collection_phase": "prefill"}
                 }' \
-                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp"}' \
                 --data-parallel-size 1 \
                 --prefill-context-parallel-size 16 \
                 --api-server-count 1 \
@@ -3769,7 +3769,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                     "enable_fused_mc2": 3,
                     "eplb_config": {"load_collection_phase": "prefill"}
                 }' \
-                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp"}' \
                 --data-parallel-size 1 \
                 --prefill-context-parallel-size 16 \
                 --headless \
@@ -3882,7 +3882,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                     "enable_fused_mc2": 3,
                     "enable_shared_expert_dp": true
                 }' \
-                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":false}' \
+                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp"}' \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
                 --kv-transfer-config '{
                     "kv_connector": "MultiConnector",
@@ -3991,7 +3991,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
                     "enable_fused_mc2": 3,
                     "enable_shared_expert_dp": true
                 }' \
-                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":false}' \
+                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp"}' \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
                 --kv-transfer-config '{
                     "kv_connector": "MultiConnector",
@@ -4301,7 +4301,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
       --enforce-eager \
-      --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp"}' \
       --additional-config '{
         "enable_fused_mc2": 2,
         "enable_cpu_binding": false
@@ -4414,7 +4414,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --speculative-config '{"num_speculative_tokens": 5, "method": "deepseek_mtp"}' \
       --additional-config '{
         "enable_fused_mc2": 2,
         "enable_shared_expert_dp": true,
@@ -4668,7 +4668,7 @@ Select the tab that matches your deployment hardware.
             --node-rank 0 \
             --enable-expert-parallel \
             --prefill-context-parallel-size 8 \
-            --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp","enforce_eager":true}' \
+            --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
             --served-model-name glm \
             --max-model-len 1048576 \
             --additional-config '{
@@ -4789,7 +4789,7 @@ Select the tab that matches your deployment hardware.
             --headless \
             --enable-expert-parallel \
             --prefill-context-parallel-size 8 \
-            --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp","enforce_eager":true}' \
+            --speculative-config '{"num_speculative_tokens": 1, "method":"deepseek_mtp"}' \
             --served-model-name glm \
             --max-model-len 1048576 \
             --additional-config '{
@@ -4908,7 +4908,7 @@ Select the tab that matches your deployment hardware.
             --max-model-len 1048576 \
             --max-num-batched-tokens 240 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --speculative-config '{"num_speculative_tokens": 5,  "method":"deepseek_mtp","enforce_eager":true}' \
+            --speculative-config '{"num_speculative_tokens": 5,  "method":"deepseek_mtp"}' \
             --additional-config '{
                   "weight_nz_mode": 1,
                   "enable_cpu_binding": true,
@@ -5029,7 +5029,7 @@ Select the tab that matches your deployment hardware.
             --max-model-len 1048576 \
             --max-num-batched-tokens 240 \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-            --speculative-config '{"num_speculative_tokens": 5,  "method":"deepseek_mtp","enforce_eager":true}' \
+            --speculative-config '{"num_speculative_tokens": 5,  "method":"deepseek_mtp"}' \
             --additional-config '{
                   "weight_nz_mode": 1,
                   "enable_cpu_binding": true,
@@ -5244,8 +5244,7 @@ Select the tab that matches your deployment hardware.
               --enable-prefix-caching \
               --speculative-config '{
                 "num_speculative_tokens": 1,
-                "method": "deepseek_mtp",
-                "enforce_eager": true
+                "method": "deepseek_mtp"
               }' \
               --kv-transfer-config '{
                 "kv_connector": "MultiConnector",
@@ -5368,8 +5367,7 @@ Select the tab that matches your deployment hardware.
               --enable-prefix-caching \
               --speculative-config '{
                 "num_speculative_tokens": 1,
-                "method": "deepseek_mtp",
-                "enforce_eager": true
+                "method": "deepseek_mtp"
               }' \
               --kv-transfer-config '{
                 "kv_connector": "MultiConnector",
@@ -5487,8 +5485,7 @@ Select the tab that matches your deployment hardware.
               }' \
               --speculative-config '{
                 "num_speculative_tokens": 5,
-                "method": "deepseek_mtp",
-                "enforce_eager": true
+                "method": "deepseek_mtp"
               }' \
               --kv-transfer-config '{
                 "kv_connector": "MultiConnector",
@@ -5613,8 +5610,7 @@ Select the tab that matches your deployment hardware.
               }' \
               --speculative-config '{
                 "num_speculative_tokens": 5,
-                "method": "deepseek_mtp",
-                "enforce_eager": true
+                "method": "deepseek_mtp"
               }' \
               --kv-transfer-config '{
                 "kv_connector": "MultiConnector",
@@ -5828,7 +5824,7 @@ Select the tab that matches your deployment hardware.
                 --prefill-context-parallel-size 1 \
                 --decode-context-parallel-size 16 \
                 --cp-kv-cache-interleave-size 128 \
-                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp"}' \
                 --seed 1024 \
                 --served-model-name glm5 \
                 --max-model-len 1048576 \
@@ -5926,7 +5922,7 @@ Select the tab that matches your deployment hardware.
                 --prefill-context-parallel-size 1 \
                 --decode-context-parallel-size 16 \
                 --cp-kv-cache-interleave-size 128 \
-                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 1,  "method":"mtp"}' \
                 --seed 1024 \
                 --served-model-name glm5 \
                 --max-model-len 1048576 \
@@ -6026,7 +6022,7 @@ Select the tab that matches your deployment hardware.
                 --safetensors-load-strategy 'prefetch' \
                 --max-num-batched-tokens 288 \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp"}' \
                 --additional-config '{
                     "scheduler_config": {"recompute_scheduler_enable": true},
                     "enable_fused_mc2": 2,
@@ -6112,7 +6108,7 @@ Select the tab that matches your deployment hardware.
                 --safetensors-load-strategy 'prefetch' \
                 --max-num-batched-tokens 288 \
                 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens": 5,  "method":"mtp"}' \
                 --additional-config '{
                     "scheduler_config": {"recompute_scheduler_enable": true},
                     "enable_fused_mc2": 2,
@@ -6355,7 +6351,7 @@ Select the tab that matches your deployment hardware.
         "use_async": true,
         "policy": "stair"
       }' \
-      --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --speculative-config '{"num_speculative_tokens": 1, "method": "deepseek_mtp"}' \
       --additional-config '{
         "enable_fused_mc2": 2,
         "eplb_config": {"load_collection_phase": "prefill"}
@@ -6456,7 +6452,7 @@ Select the tab that matches your deployment hardware.
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}' \
+      --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp"}' \
       --additional-config '{
         "enable_fused_mc2": 2,
         "enable_shared_expert_dp": true,

@@ -1,0 +1,10 @@
+pr: 28021
+entries:
+  - category: breaking
+    text: >-
+      Users should be aware that --speculative-config no longer honors draft-only
+      "enforce_eager": drafts follow the resolved cudagraph_mode, whereas
+      "enforce_eager": true previously kept drafting eager alongside graphed targets.
+      To run drafting eagerly, set cudagraph_mode=NONE in --compilation-config or
+      pass global --enforce-eager (both also make the target eager). If you do
+      nothing, drafts on a graphed target run with graph capture.

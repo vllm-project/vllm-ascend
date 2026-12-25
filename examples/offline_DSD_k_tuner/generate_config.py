@@ -23,10 +23,7 @@ DEFAULT_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 6, 8, 16, 24, 32, 64, 96, 128, 256, 
 def build_compilation_config(
     cudagraph_capture_sizes: Sequence[int],
 ) -> dict[str, object]:
-    return {
-        "cudagraph_mode": "FULL_DECODE_ONLY",
-        "cudagraph_capture_sizes": list(cudagraph_capture_sizes),
-    }
+    return {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": list(cudagraph_capture_sizes)}
 
 
 def build_serve_params(
@@ -45,12 +42,7 @@ def build_serve_params(
     records: list[dict[str, object]] = []
 
     # Vanilla config (no speculative decoding)
-    records.append(
-        {
-            "_benchmark_name": "vanilla",
-            "max_num_seqs": max_vllm_batch_size,
-        }
-    )
+    records.append({"_benchmark_name": "vanilla", "max_num_seqs": max_vllm_batch_size})
 
     # Speculative decoding configs with varying num_speculative_tokens
     if method == "ngram":
@@ -87,10 +79,7 @@ def build_serve_params(
                 {
                     "_benchmark_name": f"mtp-k-{k}",
                     "max_num_seqs": max_vllm_batch_size,
-                    "speculative_config": {
-                        "method": "mtp",
-                        "num_speculative_tokens": k,
-                    },
+                    "speculative_config": {"method": "mtp", "num_speculative_tokens": k},
                 }
             )
 
@@ -104,13 +93,7 @@ def build_bench_params(batch_size_list, num_batches):
     records = []
     for bs in batch_size_list:
         num_prompts = num_batches * bs
-        records.append(
-            {
-                "_benchmark_name": f"bs-{bs}",
-                "max_concurrency": bs,
-                "num_prompts": num_prompts,
-            }
-        )
+        records.append({"_benchmark_name": f"bs-{bs}", "max_concurrency": bs, "num_prompts": num_prompts})
     return ParameterSweep.from_records(records)
 
 
@@ -275,15 +258,11 @@ def get_acceptance_rate_per_pos(args):
             "method": args.method,
             "model": args.draft_model,
             "num_speculative_tokens": args.num_spec_tokens,
-            "enforce_eager": args.enforce_eager,
             "max_model_len": args.max_model_len,
             "parallel_drafting": args.parallel_drafting,
         }
     elif args.method == "mtp":
-        speculative_config = {
-            "method": "mtp",
-            "num_speculative_tokens": args.num_spec_tokens,
-        }
+        speculative_config = {"method": "mtp", "num_speculative_tokens": args.num_spec_tokens}
     else:
         raise ValueError(f"unknown method: {args.method}")
 

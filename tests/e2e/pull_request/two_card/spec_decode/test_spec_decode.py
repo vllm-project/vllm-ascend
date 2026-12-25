@@ -35,27 +35,14 @@ from tests.e2e.conftest import VllmRunner
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
-MODELS = {
-    "eagle3": {
-        "main": "Qwen/Qwen3-8B",
-        "spec": "RedHatAI/Qwen3-8B-speculator.eagle3",
-    },
-}
+MODELS = {"eagle3": {"main": "Qwen/Qwen3-8B", "spec": "RedHatAI/Qwen3-8B-speculator.eagle3"}}
 
-DFLASH2_MODELS = {
-    "dflash2": {
-        "main": "Qwen/Qwen3.8-27B",
-        "spec": "z-lab/Qwen3.8-27B-DFlash2",
-    },
-}
+DFLASH2_MODELS = {"dflash2": {"main": "Qwen/Qwen3.8-27B", "spec": "z-lab/Qwen3.8-27B-DFlash2"}}
 
 # NOTE: golden may change (eagle_proposer only runs in eager mode currently),
 # thus please update it if ci fails but you have better acceptance
 
-BASELINES_SP = {
-    "eagle3": [0.68, 0.40, 0.18],
-    "dflash2": [0.855, 0.593, 0.359, 0.290, 0.193, 0.152, 0.076, 0.007],
-}
+BASELINES_SP = {"eagle3": [0.68, 0.40, 0.18], "dflash2": [0.855, 0.593, 0.359, 0.290, 0.193, 0.152, 0.076, 0.007]}
 
 
 @pytest.mark.skip(reason="skip test_eagle3_sp_acceptance")
@@ -89,22 +76,10 @@ def test_eagle3_sp_acceptance(
 
     # sp will only be enabled when query_lens > 1000
     prompts = [
-        {
-            "role": "user",
-            "content": " " * 1000 + "Hello, my name is",
-        },
-        {
-            "role": "user",
-            "content": " " * 1000 + "The president of the United States is",
-        },
-        {
-            "role": "user",
-            "content": " " * 1000 + "The capital of France is",
-        },
-        {
-            "role": "user",
-            "content": " " * 1000 + "The future of AI is",
-        },
+        {"role": "user", "content": " " * 1000 + "Hello, my name is"},
+        {"role": "user", "content": " " * 1000 + "The president of the United States is"},
+        {"role": "user", "content": " " * 1000 + "The capital of France is"},
+        {"role": "user", "content": " " * 1000 + "The future of AI is"},
     ]
     prompts = [
         tokenizer.apply_chat_template(
@@ -116,7 +91,6 @@ def test_eagle3_sp_acceptance(
     ]
 
     speculative_config = {
-        "enforce_eager": True,
         "method": method,
         "num_speculative_tokens": num_speculative_tokens,
         # Main removed this MRv1 option; the parameter now only drives the
@@ -181,10 +155,7 @@ def test_dflash2_v2_acceptance(
     )
 
     prompts = [
-        {
-            "role": "user",
-            "content": "What is your name, please provide a detailed introduction.",
-        },
+        {"role": "user", "content": "What is your name, please provide a detailed introduction."},
     ]
     prompts = [
         tokenizer.apply_chat_template(
@@ -200,7 +171,6 @@ def test_dflash2_v2_acceptance(
         "method": "dflash",
         "model": spec_model_name,
         "num_speculative_tokens": num_speculative_tokens,
-        "enforce_eager": False,
     }
 
     # Keep decode within the FULL graph buckets; vary only the prefill length

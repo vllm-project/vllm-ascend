@@ -62,7 +62,6 @@ def test_qwen3_eagle3_dsd() -> None:
             "method": "eagle3",
             "model": EAGLE3_SPECULATOR,
             "num_speculative_tokens": num_speculative_tokens,
-            "enforce_eager": True,
             "num_speculative_tokens_per_batch_size": [
                 [1, 6, 3],
                 [7, 11, 2],

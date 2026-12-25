@@ -164,7 +164,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        if not cudagraph_mode.has_full_cudagraphs() or self.speculative_config.enforce_eager:
+        if not cudagraph_mode.has_full_cudagraphs():
             return
         if self.dp_size > 1 and not DFlyAclGraphManager.supports_dp_graph(self):
             logger.warning_once(

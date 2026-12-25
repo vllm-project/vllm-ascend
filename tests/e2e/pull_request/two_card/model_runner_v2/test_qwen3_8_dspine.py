@@ -38,7 +38,6 @@ def test_qwen38_dspine_tp2(record_property):
         "draft_tensor_parallel_size": 2,
         "draft_sample_method": "greedy",
         "enable_adaptive_verification": False,
-        "enforce_eager": False,
     }
     with VllmRunner(
         TARGET_MODEL,

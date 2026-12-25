@@ -226,8 +226,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         return draft_model
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        if self.speculative_config.enforce_eager:
-            cudagraph_mode = CUDAGraphMode.NONE
         with mrv2_draft_routing_context(self.draft_vllm_config):
             super().init_cudagraph_manager(cudagraph_mode)
         assert self.prefill_cudagraph_manager is not None
@@ -307,7 +305,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         # TODO: Remove this workaround once the supported vLLM version preserves
         # uniform query lengths when rebuilding idle DP dummy batches:
         # https://github.com/vllm-project/vllm/pull/64878.
-        # Graphs can be disabled without setting enforce_eager on the drafter.
         # Eager dispatch only needs the agreed padded token count.
         if (
             dummy_run
@@ -315,7 +312,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             and sync_state.uniform_token_count is not None
             and (
                 self.enable_adaptive_verification
-                or self.speculative_config.enforce_eager
                 or self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
             )
         ):

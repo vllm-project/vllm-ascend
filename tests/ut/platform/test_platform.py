@@ -3552,3 +3552,28 @@ def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
     _force_fx_aot_cache()
 
     assert warned and MEGA_AOT_ENV in warned[0]
+
+
+@pytest.mark.parametrize("spec_enforce_eager", [None, True, False])
+def test_xlite_compilation_modes_do_not_write_speculative_enforce_eager(spec_enforce_eager):
+    compilation_config = SimpleNamespace(
+        mode=CompilationMode.VLLM_COMPILE,
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        splitting_ops=None,
+    )
+    model_config = SimpleNamespace(enforce_eager=False, is_encoder_decoder=False)
+    vllm_config = SimpleNamespace(
+        compilation_config=compilation_config,
+        model_config=model_config,
+        additional_config={},
+        speculative_config=SimpleNamespace(enforce_eager=spec_enforce_eager),
+    )
+    ascend_config = SimpleNamespace(
+        ascend_compilation_config=None,
+        xlite_graph_config=SimpleNamespace(enabled=True, full_mode=False),
+    )
+
+    platform._update_compilation_modes(vllm_config, ascend_config)
+
+    assert vllm_config.speculative_config.enforce_eager is spec_enforce_eager
+    assert compilation_config.cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE)

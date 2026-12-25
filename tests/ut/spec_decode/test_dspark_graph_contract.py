@@ -15,6 +15,7 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 import vllm_ascend.worker.v2.spec_decode.dflash.aclgraph as aclgraph_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
+import vllm_ascend.worker.v2.spec_decode.dflash2.speculator as dflash2_module
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as speculator_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -257,13 +258,22 @@ def test_v41_full_replay_builds_draft_metadata_once(monkeypatch, mixed):
     np.testing.assert_array_equal(args["query_start_loc_np"], [0, 8, 16, 24])
 
 
-@pytest.mark.parametrize("module", [speculator_module, dflash_module], ids=["dspark", "dflash"])
-@pytest.mark.parametrize("enforce_eager", [False, True])
-def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, module, enforce_eager):
-    cls = module.AscendDSparkSpeculator if module is speculator_module else module.AscendDFlashSpeculator
-    parent = DSparkSpeculator if module is speculator_module else dflash_module.DFlashSpeculator
+@pytest.mark.parametrize("runner_mode", [CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE])
+@pytest.mark.parametrize("enforce_eager", [None, False, True, "omitted"])
+@pytest.mark.parametrize(
+    "cls,parent",
+    [
+        (speculator_module.AscendDSparkSpeculator, DSparkSpeculator),
+        (dflash_module.AscendDFlashSpeculator, dflash_module.DFlashSpeculator),
+        (dflash2_module.AscendDFlash2Speculator, dflash_module.DFlashSpeculator),
+    ],
+    ids=["dspark", "dflash", "dflash2"],
+)
+def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, cls, parent, enforce_eager, runner_mode):
     speculator = cls.__new__(cls)
-    speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
+    speculator.speculative_config = SimpleNamespace()
+    if enforce_eager != "omitted":
+        speculator.speculative_config.enforce_eager = enforce_eager
     speculator.update_stream = object()
     modes = []
 
@@ -272,9 +282,9 @@ def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, mod
         self.query_cudagraph_manager = SimpleNamespace()
 
     monkeypatch.setattr(parent, "init_cudagraph_manager", init_manager)
-    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    speculator.init_cudagraph_manager(runner_mode)
 
-    assert modes == [CUDAGraphMode.NONE if enforce_eager else CUDAGraphMode.FULL_DECODE_ONLY]
+    assert modes == [runner_mode]
     assert speculator.query_cudagraph_manager.speculator is speculator
     assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
 

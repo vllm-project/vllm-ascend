@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from copy import copy
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -493,6 +493,42 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
     assert result.tolist() == [[1, 1], [-1, -1]]
     assert all(module is not spec.target for module in query.modules())
     assert [call.args[0].shape for call in logits.call_args_list] == [(3, 1), (3, 1)]
+
+
+@pytest.mark.parametrize("enforce_eager", [None, False, True, "omitted"])
+@pytest.mark.parametrize(
+    "mode,expect_manager",
+    [
+        (CUDAGraphMode.FULL_DECODE_ONLY, True),
+        (CUDAGraphMode.NONE, False),
+        (CUDAGraphMode.PIECEWISE, False),
+    ],
+)
+def test_dfly_init_cudagraph_manager_follows_runner_mode(monkeypatch, mode, expect_manager, enforce_eager):
+    spec = dfly_speculator.AscendFlashDFlySpeculator.__new__(dfly_speculator.AscendFlashDFlySpeculator)
+    spec.speculative_config = SimpleNamespace()
+    if enforce_eager != "omitted":
+        spec.speculative_config.enforce_eager = enforce_eager
+    spec.dp_size = 1
+    spec.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(decode_cudagraph_capture_request_sizes=[1, 4])
+    )
+    spec.num_query_per_req = 6
+    spec.query_capacity = 8
+    spec._draft_vllm_config = object()
+    spec.device = torch.device("cpu")
+    spec.cudagraph_manager = None
+    built = MagicMock(return_value=object())
+    monkeypatch.setattr(dfly_speculator, "DFlyAclGraphManager", built)
+
+    spec.init_cudagraph_manager(mode)
+
+    if expect_manager:
+        assert spec.cudagraph_manager is built.return_value
+        assert built.call_args.args[2] == CUDAGraphMode.FULL_DECODE_ONLY
+    else:
+        assert spec.cudagraph_manager is None
+        built.assert_not_called()
 
 
 @pytest.mark.parametrize("width", [1, 2, 3, 5])

@@ -248,7 +248,6 @@ The examples enable graph execution for the target model on both platforms. A3 a
       --speculative-config '{
           "method":"dspark",
           "num_speculative_tokens":7,
-          "enforce_eager":false,
           "kv_cache_dtype":"bfloat16"
       }' \
       --safetensors-load-strategy prefetch
@@ -313,7 +312,6 @@ The examples enable graph execution for the target model on both platforms. A3 a
       --speculative-config '{
           "method":"dspark",
           "num_speculative_tokens":7,
-          "enforce_eager":true,
           "kv_cache_dtype":"bfloat16"
       }' \
       --safetensors-load-strategy prefetch
@@ -415,8 +413,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
         --data-parallel-address "$LOCAL_IP" \
         --speculative-config '{
             "method":"dspark",
-            "num_speculative_tokens":7,
-            "enforce_eager":true
+            "num_speculative_tokens":7
         }'
     ```
 
@@ -490,8 +487,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
         --data-parallel-address "$HEAD_NODE_IP" \
         --speculative-config '{
             "method":"dspark",
-            "num_speculative_tokens":7,
-            "enforce_eager":true
+            "num_speculative_tokens":7
         }'
     ```
 
@@ -741,7 +737,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --disable-hybrid-kv-cache-manager \
         --enforce-eager \
         --kv-cache-dtype bfloat16 \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16"}' \
         --reasoning-parser minimax_m3 \
         --additional-config '{
             "enable_cpu_binding":true,
@@ -829,7 +825,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16"}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
@@ -997,7 +993,6 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
             "method":"dspark",
             "num_speculative_tokens":7,
             "rejection_sample_method":"standard",
-            "enforce_eager":true,
             "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
         }' \
         --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
@@ -1141,7 +1136,6 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
             "method":"dspark",
             "num_speculative_tokens":7,
             "rejection_sample_method":"standard",
-            "enforce_eager":false,
             "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
         }' \
         --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
@@ -1261,7 +1255,6 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
             "method":"dspark",
             "num_speculative_tokens":7,
             "rejection_sample_method":"standard",
-            "enforce_eager":false,
             "kv_cache_dtype":"'"$M31_DRAFT_KV"'"
         }' \
         --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
@@ -1432,7 +1425,6 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --speculative-config '{
             "method":"dspark",
             "num_speculative_tokens":7,
-            "enforce_eager":true,
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
@@ -2117,7 +2109,6 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
         --speculative-config '{
             "method":"dspark",
             "num_speculative_tokens":7,
-            "enforce_eager":true,
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
@@ -2556,7 +2547,7 @@ On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 
     | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
     | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
 
-    All roles use Model Runner V2, `--kv-cache-dtype fp8`, `MAX_MODEL_LEN=1048576`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. For DSpark graph settings on shorter contexts, see [Section 5.3](#53-pd-disaggregation-1p1d).
+    All roles use Model Runner V2, `--kv-cache-dtype fp8`, `MAX_MODEL_LEN=1048576`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and follows each role's graph mode. Prefill is eager, keeping its draft eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. For DSpark graph settings on shorter contexts, see [Section 5.3](#53-pd-disaggregation-1p1d).
 
     Prefill uses `gpu-memory-utilization=0.85` and `HCCL_BUFFSIZE=512`; both Decode hosts use `0.92` and `1024`, respectively. KV memory is allocated from that budget, without an explicit `--kv-cache-memory-bytes` or CPU weight offload.
 
@@ -2894,7 +2885,6 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --speculative-config '{
             "method":"dspark",
             "num_speculative_tokens":7,
-            "enforce_eager":true,
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
@@ -2999,7 +2989,6 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --speculative-config '{
             "method":"dspark",
             "num_speculative_tokens":7,
-            "enforce_eager":true,
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
@@ -3103,7 +3092,6 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --speculative-config '{
             "method":"dspark",
             "num_speculative_tokens":7,
-            "enforce_eager":true,
             "kv_cache_dtype":"bfloat16"
         }' \
         --kv-transfer-config '{
@@ -3674,15 +3662,15 @@ Use the commands in [Section 5](#5-online-service-deployment) as starting config
 
 #### 9.2.1 DSpark and KV Cache Configuration {: #921-dspark-and-kv-cache-configuration }
 
-The single-node examples in Section 5.1 and Decode examples in Sections 5.3 and 5.4 use platform-specific DSpark draft execution modes:
+DSpark drafts follow each role's runner graph mode; the nested `enforce_eager` field in `--speculative-config` is ignored:
 
 | Setting | A2 | A3 | 950DT products |
 | --- | --- | --- | --- |
 | Target `--compilation-config` | `"cudagraph_mode":"FULL_DECODE_ONLY"` (Decode; Prefill uses `--enforce-eager`) | `"cudagraph_mode":"FULL_DECODE_ONLY"` | `"cudagraph_mode":"FULL_DECODE_ONLY"` |
-| Draft `--speculative-config` | `"enforce_eager":true` | `"enforce_eager":false` | `"enforce_eager":true` in Section 5.1. Omit `enforce_eager` on Decode in Sections 5.3.1 and 5.4. |
+| Effective draft mode | Eager on Prefill, `FULL_DECODE_ONLY` on Decode | Eager on Prefill, `FULL_DECODE_ONLY` on Decode | Eager on Prefill, `FULL_DECODE_ONLY` on Decode |
 | `ascend_compilation_config` inside `--additional-config` | Not set. | Keep the existing fusion settings. | Keep the original fusion settings. |
 
-In Sections 5.3.1 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true`. Decode draft execution is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 six-host PD and two-node colocation examples use eager drafts. The 950DT 1M profile also uses an eager draft. The A3 1M profile disables speculative decoding.
+In Sections 5.3.1 and 5.4, keep Prefill's `--enforce-eager` for eager Prefill execution. Decode drafts follow the Decode target's `FULL_DECODE_ONLY` graph mode and no longer run eagerly on a graphed target. To run an eager draft on Decode as well, set `cudagraph_mode=NONE` in `--compilation-config` or pass global `--enforce-eager`, which also disables target graphs. The 950DT 1M Decode profile likewise runs its draft in decode graphs while Prefill stays eager. The A3 1M profile disables speculative decoding.
 
 The six-host A2 example uses `enable_fused_mc2=2` on Prefill and Decode. A3 uses `3` on both roles in Sections 5.3.1 and 5.4. On 950DT, Prefill uses `3` for both input lengths. Decode uses `0` for 128K and `3` for 16K. See [950DT Decode settings](#950dt-decode-settings).
 

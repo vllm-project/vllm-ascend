@@ -203,7 +203,7 @@ def _read_verification_cost_probe(worker):
     {
         # collective_rpc transports the test-only cost probe callable across
         # the engine boundary; this fallback is needed only for this test.
-        "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
+        "VLLM_ALLOW_INSECURE_SERIALIZATION": "1"
     },
 )
 def test_qwen36_dspark_adaptive_gdn_full_to_zero_graph_replay():
@@ -279,7 +279,6 @@ def test_qwen36_dspark_adaptive_gdn_full_to_zero_graph_replay():
             "model": QWEN36_DSPARK_DRAFT_MODEL,
             "num_speculative_tokens": num_speculative_tokens,
             "enable_adaptive_verification": False,
-            "enforce_eager": True,
         },
     ) as runner:
         fixed_reference = runner.model.generate(prompts, sampling)
@@ -293,7 +292,6 @@ def test_qwen36_dspark_adaptive_gdn_full_to_zero_graph_replay():
             "model": QWEN36_DSPARK_DRAFT_MODEL,
             "num_speculative_tokens": num_speculative_tokens,
             "enable_adaptive_verification": True,
-            "enforce_eager": reproduce_server,
         },
     ) as runner:
         runner.model.collective_rpc(_install_natural_verification_budget_probe)

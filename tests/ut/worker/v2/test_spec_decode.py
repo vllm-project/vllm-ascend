@@ -60,10 +60,13 @@ def _mock_speculator_module(monkeypatch, module_name, class_name):
     return speculator_cls
 
 
-def test_eager_ngram_forwards_current_request_state(monkeypatch):
+@pytest.mark.parametrize("enforce_eager", [True, False, None])
+def test_ngram_speculator_shares_runner_config(monkeypatch, enforce_eager):
     config = _make_config("ngram", NgramSpeculatorConfig.speculator_class)
-    config.speculative_config.enforce_eager = True
-    config.compilation_config = SimpleNamespace(mode=CompilationMode.VLLM_COMPILE)
+    config.speculative_config.enforce_eager = enforce_eager
+    config.compilation_config = SimpleNamespace(
+        mode=CompilationMode.VLLM_COMPILE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY
+    )
     device = torch.device("cpu")
     req_states = object()
     speculator_cls = _mock_speculator_module(
@@ -71,17 +74,15 @@ def test_eager_ngram_forwards_current_request_state(monkeypatch):
         "vllm.v1.worker.gpu.spec_decode.ngram.speculator",
         "NgramGPUSpeculator",
     )
-    assert not v2_spec_decode.can_reuse_speculator(config)
+    assert v2_spec_decode.can_reuse_speculator(config)
     result = init_speculator(config, device, req_states)
     assert result is speculator_cls.return_value
     speculator_cls.assert_called_once()
     draft_config, draft_device, draft_states = speculator_cls.call_args.args
+    assert draft_config is config
     assert draft_device == device
     assert draft_states is req_states
     assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
-    assert draft_config is not config
-    assert draft_config.compilation_config is not config.compilation_config
-    assert draft_config.compilation_config.mode == CompilationMode.NONE
 
 
 def test_init_speculator_ngram_requires_request_state():
@@ -95,7 +96,7 @@ def test_init_speculator_suffix_requires_request_state():
 
 
 @pytest.mark.parametrize("enforce_eager", [True, False, None])
-def test_draft_compilation_config_respects_enforce_eager(monkeypatch, enforce_eager):
+def test_draft_compilation_config_ignores_speculative_enforce_eager(monkeypatch, enforce_eager):
     config = _make_config("mtp", MTPSpeculatorConfig.speculator_class)
     config.speculative_config.enforce_eager = enforce_eager
     config.compilation_config = CompilationConfig(
@@ -116,11 +117,7 @@ def test_draft_compilation_config_respects_enforce_eager(monkeypatch, enforce_ea
 
     draft_config = speculator_cls.call_args.args[0]
     draft_compilation = draft_config.compilation_config
-    if enforce_eager:
-        assert draft_config is not config
-        assert draft_compilation.mode == CompilationMode.NONE
-    else:
-        assert draft_config is config
+    assert draft_config is config
     assert config.compilation_config is target_compilation
     assert target_compilation.mode == CompilationMode.VLLM_COMPILE
     assert draft_compilation.cudagraph_mode == target_compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
@@ -149,12 +146,13 @@ def _install_310p_spec_decode_patch(monkeypatch):
     runpy.run_path(str(path))
 
 
-def test_310p_plain_mtp_uses_shared_factory(monkeypatch):
+@pytest.mark.parametrize("enforce_eager", [True, False, None])
+def test_310p_plain_mtp_uses_shared_factory(monkeypatch, enforce_eager):
     from vllm_ascend.worker.v2 import model_runner
 
     _install_310p_spec_decode_patch(monkeypatch)
     config = _make_config("mtp", MTPSpeculatorConfig.speculator_class)
-    config.speculative_config.enforce_eager = True
+    config.speculative_config.enforce_eager = enforce_eager
     config.compilation_config = SimpleNamespace(mode=CompilationMode.VLLM_COMPILE)
     constructor = _mock_speculator_module(
         monkeypatch, "vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator", "AscendMTPSpeculator310"
@@ -165,8 +163,8 @@ def test_310p_plain_mtp_uses_shared_factory(monkeypatch):
     draft_config, draft_device = constructor.call_args.args
     assert draft_device == device
     assert config.compilation_config.mode == CompilationMode.VLLM_COMPILE
-    assert draft_config.compilation_config.mode == CompilationMode.NONE
-    assert draft_config.compilation_config is not config.compilation_config
+    assert draft_config is config
+    assert draft_config.compilation_config is config.compilation_config
 
 
 @pytest.mark.parametrize("use_310p", [False, True])
@@ -435,11 +433,11 @@ def test_init_speculator_main_supports_custom_speculator(custom_speculators):
     with pytest.raises(ValueError, match="requires request states"):
         init_speculator(cfg_with_req, device, None)
 
-    cfg_with_req.speculative_config.enforce_eager = True
-    cfg_with_req.compilation_config = SimpleNamespace(mode=CompilationMode.NONE)
-    assert v2_spec_decode.can_reuse_speculator(cfg_with_req)
-    cfg_with_req.compilation_config.mode = CompilationMode.VLLM_COMPILE
-    assert not v2_spec_decode.can_reuse_speculator(cfg_with_req)
+    for spec_enforce_eager in (None, True, False):
+        cfg_with_req.speculative_config.enforce_eager = spec_enforce_eager
+        for mode in (CompilationMode.NONE, CompilationMode.VLLM_COMPILE):
+            cfg_with_req.compilation_config = SimpleNamespace(mode=mode)
+            assert v2_spec_decode.can_reuse_speculator(cfg_with_req)
 
     cfg_invalid = _make_config(
         "eagle",

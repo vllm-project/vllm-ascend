@@ -41,8 +41,6 @@ def _speculative_config():
     config.speculator_config = SimpleNamespace(
         speculator_class="vllm.v1.worker.gpu.spec_decode.gemma4.speculator.Gemma4Speculator"
     )
-    # Falsy: init_speculator's enforce_eager branch copies compilation_config,
-    # which the stub vllm_config does not carry.
     config.enforce_eager = None
     config.use_gemma4_mtp.return_value = True
     config.use_step3p5_mtp.return_value = False

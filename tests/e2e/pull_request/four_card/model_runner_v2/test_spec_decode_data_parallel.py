@@ -61,11 +61,7 @@ POOL_BATCHED_TOKENS = 4096
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
     "kv_role": "kv_both",
-    "kv_connector_extra_config": {
-        "backend": "memcache",
-        "lookup_rpc_port": "1",
-        "use_layerwise": False,
-    },
+    "kv_connector_extra_config": {"backend": "memcache", "lookup_rpc_port": "1", "use_layerwise": False},
 }
 
 
@@ -109,16 +105,9 @@ def _leg(use_pool: bool, case_name: str):
             async_scheduling=True,
             enable_prefix_caching=not use_pool,
             disable_log_stats=False,
-            speculative_config={
-                "method": "dspark",
-                "num_speculative_tokens": 5,
-                "enforce_eager": True,
-            },
+            speculative_config={"method": "dspark", "num_speculative_tokens": 5},
             attention_config={"indexer_kv_dtype": "int8"},
-            compilation_config={
-                "cudagraph_mode": "FULL_DECODE_ONLY",
-                "cudagraph_capture_sizes": [6, 12],
-            },
+            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [6, 12]},
             additional_config={"enable_fused_mc2": 0},
         )
         if use_pool:
@@ -142,10 +131,7 @@ def _leg(use_pool: bool, case_name: str):
 )
 @patch.dict(
     os.environ,
-    {
-        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
-    },
+    {"VLLM_WORKER_MULTIPROC_METHOD": "spawn", "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"},
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_deepseek_v4_dspark_spec_decoding_dp4_full_graph() -> None:

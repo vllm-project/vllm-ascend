@@ -34,7 +34,11 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
         if parallel.pipeline_parallel_size > 1:
             raise RuntimeError("Static kernel compilation during graph warmup requires PP=1")
         spec = vllm_config.speculative_config
-        if spec is not None and not spec.enforce_eager:
+        draft_eager = (
+            vllm_config.model_config.enforce_eager
+            or vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
+        )
+        if spec is not None and not draft_eager:
             draft_parallel = spec.draft_parallel_config
             if draft_parallel is not None and draft_parallel.tensor_parallel_size != parallel.tensor_parallel_size:
                 raise RuntimeError("Static kernel compilation requires target and draft to use the same TP ranks")

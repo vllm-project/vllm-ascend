@@ -255,7 +255,7 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
       --trust-remote-code \
       --gpu-memory-utilization 0.90 \
       --enable-prefix-caching \
-      --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3, "enforce_eager": true}' \
+      --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --additional-config '{"enable_cpu_binding": true, "enable_fused_mc2": 1, "enable_flashcomm1": true}'
     ```
@@ -335,7 +335,7 @@ Single-node deployment runs both Prefill and Decode on the same node. It is suit
       --trust-remote-code \
       --gpu-memory-utilization 0.90 \
       --enable-prefix-caching \
-      --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3, "enforce_eager": true}' \
+      --speculative-config '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}' \
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
     ```
@@ -1140,7 +1140,7 @@ vllm serve "${MODEL_PATH}" \
   --mm-encoder-tp-mode data \
   --distributed-executor-backend mp \
   --no-disable-hybrid-kv-cache-manager \
-  --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+  --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
   --additional-config '{
     "enable_flashcomm1": true,
     "ascend_compilation_config": {
@@ -1356,7 +1356,7 @@ C8 KV cache is part of this performance recipe, not just a model-name convention
 - Use `MooncakeConnectorV2` and the standard Pull proxy in [Section 5.7](#57-request-forwarding).
 - Use a Model Runner V2 build verified to preserve MXFP8 KV scales during Mooncake V2 transfers.
 - Keep the connector topology consistent with P DP1/TP8 and D DP4/TP2.
-- Use the same MTP method and `num_speculative_tokens` on P and D. Prefill sets `"enforce_eager": true` in `--speculative-config`, and Decode uses the default. To run an MTP-off comparison, remove `--speculative-config` from both commands.
+- Use the same MTP method and `num_speculative_tokens` on P and D. Drafts follow each node's execution mode: eager on Prefill and `FULL_DECODE_ONLY` decode graphs on Decode. To run an MTP-off comparison, remove `--speculative-config` from both commands.
 - Prefix caching is enabled on Prefill and disabled on Decode. Asynchronous scheduling is enabled on both nodes.
 - Prefill uses eager execution. Decode uses `FULL_DECODE_ONLY` and enables NPU graph extensions.
 - `enable_fused_mc2=0` and `enable_prefill_mc2=false` reproduce this performance case. Do not infer the active setting from a profiling directory name.
@@ -1812,7 +1812,7 @@ Create `run_p_pool.sh` on Prefill and `run_d_pool.sh` on Decode. Set the NIC, se
       --mm-encoder-tp-mode data \
       --distributed-executor-backend mp \
       --no-disable-hybrid-kv-cache-manager \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3,"enforce_eager":true}' \
+      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":3}' \
       --additional-config '{
         "enable_flashcomm1": true,
         "ascend_compilation_config": {

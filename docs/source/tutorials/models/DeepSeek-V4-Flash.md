@@ -205,7 +205,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --port 8000 \
         --block-size 32 \
         --attention_config.indexer_kv_dtype int8 \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7}' \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --additional-config '{
             "ascend_compilation_config": {
@@ -250,7 +250,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --port 8000 \
         --block-size 128 \
         --attention_config.indexer_kv_dtype int8 \
-        --speculative-config '{"method": "dspark", "num_speculative_tokens": 7, "enforce_eager": true}'  \
+        --speculative-config '{"method": "dspark", "num_speculative_tokens": 7}'  \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
     ```
 
@@ -267,7 +267,7 @@ Key Parameter Descriptions:
 - `--block-size` sets the KV cache block size. To enable the experimental 4k prefix cache hit support, change it from `128` to `32`.
 - `--quantization ascend` enables Ascend quantization for the W8A8 model.
 - `--kv-cache-dtype turboquant_4bit_nc` enables 4-bit TurboQuant quantization for DeepSeek-V4's Compress-4-Attention KV cache to reduce memory usage. It is suited to ultra-long-context workloads such as AI coding, especially when KV cache memory limits concurrency. It is independent of weight and indexer cache quantization and requires compatible TurboQuant and fused attention operators. P/D disaggregated deployments are not currently supported.
-- `--speculative-config` configures speculative decoding to accelerate inference. Use `dspark` for DSpark models. When using DSpark, `num_speculative_tokens` must be at least 5 (check the checkpoint's `config.json`). In the A3 and A2 examples, `"enforce_eager": true` inside `--speculative-config` applies only to the DSpark draft model. The target model still uses `FULL_DECODE_ONLY` for decode. Leave the top-level `--enforce-eager` unset to keep graph execution enabled.
+- `--speculative-config` configures speculative decoding to accelerate inference. Use `dspark` for DSpark models. When using DSpark, `num_speculative_tokens` must be at least 5 (check the checkpoint's `config.json`). Draft execution follows the runner graph mode, so the DSpark draft also uses `FULL_DECODE_ONLY` for decode. Leave the top-level `--enforce-eager` unset to keep graph execution enabled for both target and draft.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full ACL graph execution in the decode phase to reduce scheduling latency.
 - `--additional-config` enables Ascend-specific optimizations. `enable_npugraph_ex` enables enhanced ACL graph execution, `enable_static_kernel: false` keeps static-kernel compilation disabled, `enable_cpu_binding` enables Ascend-native CPU binding, `multistream_overlap_shared_expert` overlaps shared expert computation for better MoE throughput.
 
@@ -469,7 +469,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 --max-num-seqs 16 \
                 --no-disable-hybrid-kv-cache-manager \
                 --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-                --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+                --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
                 --trust-remote-code \
                 --block-size 32 \
                 --kv-cache-dtype fp8 \
@@ -552,7 +552,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 --enable-auto-tool-choice \
                 --reasoning-parser deepseek_v4 \
                 --gpu-memory-utilization 0.9 \
-                --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":false}' \
+                --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
                 --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
                 --kv-transfer-config '{
                     "kv_connector": "MooncakeConnectorV2",
@@ -617,7 +617,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
 
     - `scheduler_config.recompute_scheduler_enable: true` enables the recomputation scheduler. When the Decode node has insufficient KV cache space, requests are sent to Prefill for KV cache recomputation. Enable it only on PD Decode nodes; the legacy top-level key is deprecated.
 
-    - `--speculative-config`: Prefill and Decode must use the same DSpark `num_speculative_tokens` value. Use the value declared by the checkpoint; this example uses `5`. The nested `enforce_eager` applies to DSpark draft execution, while the top-level `--enforce-eager` keeps the Prefill target model in eager mode.
+    - `--speculative-config`: Prefill and Decode must use the same DSpark `num_speculative_tokens` value. Use the value declared by the checkpoint; this example uses `5`. Drafts follow each role's runner graph mode: top-level `--enforce-eager` keeps the Prefill target and draft in eager mode, while Decode's `FULL_DECODE_ONLY` applies to both Decode target and draft.
 
     - `--kv-cache-dtype fp8` and `--attention_config.indexer_kv_dtype fp8` use FP8 KV cache. The P and D sides must use the same KV data types so that the transferred KV cache is directly reusable.
 
@@ -801,7 +801,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 --max-num-seqs 16 \
                 --no-disable-hybrid-kv-cache-manager \
                 --model-loader-extra-config='{"enable_multithread_load": true, "num_threads": 128}' \
-                --speculative-config '{"num_speculative_tokens": 5,"method": "dspark","enforce_eager": true}' \
+                --speculative-config '{"num_speculative_tokens": 5,"method": "dspark"}' \
                 --trust-remote-code \
                 --block-size 32 \
                 --attention_config.indexer_kv_dtype int8 \
@@ -1054,7 +1054,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
       --trust-remote-code \
       --seed 1024 \
       --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-      --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+      --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
       --additional-config '{"enable_cpu_binding":true}' \
       --kv-transfer-config "$kv_config"
     ```
@@ -1280,7 +1280,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --max-num-seqs 16 \
             --no-disable-hybrid-kv-cache-manager \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-            --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+            --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
             --trust-remote-code \
             --block-size 32 \
             --kv-cache-dtype fp8 \
@@ -1388,7 +1388,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --enable-auto-tool-choice \
             --reasoning-parser deepseek_v4 \
             --gpu-memory-utilization 0.9 \
-            --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":false}' \
+            --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
             --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
             --kv-transfer-config '{
                 "kv_connector": "MultiConnector",
@@ -1690,7 +1690,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --max-num-seqs 16 \
             --no-disable-hybrid-kv-cache-manager \
             --model-loader-extra-config='{"enable_multithread_load": true, "num_threads": 128}' \
-            --speculative-config '{"num_speculative_tokens": 5,"method": "dspark","enforce_eager": true}' \
+            --speculative-config '{"num_speculative_tokens": 5,"method": "dspark"}' \
             --trust-remote-code \
             --block-size 32 \
             --attention_config.indexer_kv_dtype int8 \
@@ -2129,7 +2129,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
           --trust-remote-code \
           --seed 1024 \
           --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-          --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+          --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
           --additional-config '{"enable_cpu_binding":true}' \
           --kv-transfer-config "$kv_config"
         ```
@@ -2238,7 +2238,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
           --trust-remote-code \
           --seed 1024 \
           --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
-          --speculative-config '{"method":"dspark","num_speculative_tokens":5,"enforce_eager":true}' \
+          --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
           --additional-config '{"enable_cpu_binding":true}' \
           --kv-transfer-config "$kv_config"
         ```

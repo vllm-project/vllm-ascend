@@ -202,16 +202,9 @@ def serve_args(model, port, kv_port, producer, eager, prefix_caching, comm_resou
         "--use-replayssm",
         "--enable-prefix-caching" if prefix_caching else "--no-enable-prefix-caching",
         "--speculative-config",
-        json.dumps(
-            {"method": "deepseek_mtp", "num_speculative_tokens": MTP_TOKENS, "enforce_eager": producer or eager}
-        ),
+        json.dumps({"method": "deepseek_mtp", "num_speculative_tokens": MTP_TOKENS}),
         "--additional-config",
-        json.dumps(
-            {
-                "enable_cpu_binding": False,
-                "enable_fused_mc2": 0,
-            }
-        ),
+        json.dumps({"enable_cpu_binding": False, "enable_fused_mc2": 0}),
         "--kv-transfer-config",
         json.dumps(
             {

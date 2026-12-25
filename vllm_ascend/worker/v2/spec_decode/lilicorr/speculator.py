@@ -24,8 +24,10 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         # DFlash2 supports ACL graphs, but LiLiCorr's scoring path still
         # requires eager execution. Keep this restriction local to LiLiCorr.
-        if not self.context_kv_only and not self.speculative_config.enforce_eager:
-            raise NotImplementedError("LiLiCorr does not currently support graph mode; please enable enforce_eager.")
+        if not self.context_kv_only and cudagraph_mode != CUDAGraphMode.NONE:
+            raise NotImplementedError(
+                "LiLiCorr does not currently support graph mode; set cudagraph_mode=NONE or use global --enforce-eager."
+            )
         super().init_cudagraph_manager(CUDAGraphMode.NONE)
 
     def load_draft_model(
