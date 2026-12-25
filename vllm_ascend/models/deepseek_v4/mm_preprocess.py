@@ -243,21 +243,45 @@ def _split_image_sentinel_blocks(token_ids: Sequence[int]) -> list[tuple[int, in
     start = None
     for i, token in enumerate(token_ids):
         kind = token - IMAGE_SENTINEL_BASE_ID
-        if kind == IMAGE_START:
-            if start is not None:
-                raise ValueError("Nested image start in a pre-expanded prompt")
-            start = i
-            while start and token_ids[start - 1] == IMAGE_SENTINEL_BASE_ID + IMAGE_PAD:
-                start -= 1
-        elif start is not None:
-            if kind == IMAGE_END:
-                blocks.append((start, i + 1))
-                start = None
-            elif kind not in (IMAGE, IMAGE_PAD, IMAGE_NEW_LINE):
-                raise ValueError("Unexpected token inside a pre-expanded image block")
+        if start is None:
+            if kind in (IMAGE_END, IMAGE, IMAGE_NEW_LINE):
+                raise ValueError("Unexpected image token outside a pre-expanded image block")
+            if kind == IMAGE_START:
+                start = i
+                while start and token_ids[start - 1] == IMAGE_SENTINEL_BASE_ID + IMAGE_PAD:
+                    start -= 1
+            continue
+        if kind == IMAGE_END:
+            blocks.append((start, i + 1))
+            start = None
+        elif kind == IMAGE_START:
+            raise ValueError("Nested image start in a pre-expanded prompt")
+        elif kind not in (IMAGE, IMAGE_PAD, IMAGE_NEW_LINE):
+            raise ValueError("Unexpected token inside a pre-expanded image block")
     if start is not None:
         raise ValueError("Incomplete image block in a pre-expanded prompt")
     return blocks
+
+
+def _expanded_image_placeholders(token_ids: list[int], num_images: int) -> list[PlaceholderFeaturesInfo]:
+    """Preserve the offsets of existing blocks and mark only the image embedding rows."""
+    blocks = _split_image_sentinel_blocks(token_ids)
+    if len(blocks) != num_images:
+        raise ValueError(
+            f"DeepSeek-V4 pre-expanded prompt: found {len(blocks)} image sentinel blocks but "
+            f"{num_images} images were provided."
+        )
+    images = []
+    image_embed_id = IMAGE_SENTINEL_BASE_ID + IMAGE
+    for item_idx, (start, end) in enumerate(blocks):
+        tokens = token_ids[start:end]
+        is_embed = torch.tensor([t == image_embed_id for t in tokens], dtype=torch.bool)
+        images.append(
+            PlaceholderFeaturesInfo(
+                modality="image", item_idx=item_idx, start_idx=start, tokens=tokens, is_embed=is_embed
+            )
+        )
+    return images
 
 
 class DeepseekV4VLImageProcessor:
@@ -516,22 +540,7 @@ class DeepseekV4VLMultiModalProcessor(BaseMultiModalProcessor[DeepseekV4VLProces
             match for update in image_updates[0] for match in update.iter_token_matches(token_ids)
         ):
             validate_image_sentinel_ids(self.info.get_tokenizer())
-            blocks = _split_image_sentinel_blocks(token_ids)
-            if len(blocks) != len(image_updates):
-                raise ValueError(
-                    f"DeepSeek-V4 pre-expanded prompt: found {len(blocks)} image sentinel blocks but "
-                    f"{len(image_updates)} images were provided."
-                )
-            images = []
-            image_embed_id = IMAGE_SENTINEL_BASE_ID + IMAGE
-            for item_idx, (start, end) in enumerate(blocks):
-                tokens = token_ids[start:end]
-                is_embed = torch.tensor([t == image_embed_id for t in tokens], dtype=torch.bool)
-                images.append(
-                    PlaceholderFeaturesInfo(
-                        modality="image", item_idx=item_idx, start_idx=start, tokens=tokens, is_embed=is_embed
-                    )
-                )
+            images = _expanded_image_placeholders(token_ids, len(image_updates))
             return token_ids, {"image": images}
 
         new_token_ids, base_placeholders = super()._apply_prompt_updates(

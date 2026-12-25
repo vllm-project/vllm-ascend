@@ -159,6 +159,9 @@ def test_pre_expanded_image_blocks_preserve_alignment_and_embedding_mask():
         processor._apply_prompt_updates(prompt[:-1], updates)
     with pytest.raises(ValueError, match="1 image sentinel blocks"):
         processor._apply_prompt_updates(prompt[:6], updates)
+    for kind in (prep.IMAGE_END, IMAGE, prep.IMAGE_NEW_LINE):
+        with pytest.raises(ValueError, match="outside"):
+            processor._apply_prompt_updates([*prompt, base + kind], updates)
 
 
 def test_hf_tokenizer_call_is_thread_safe():
