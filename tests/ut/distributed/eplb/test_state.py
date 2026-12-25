@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.utils import hash_config_cached
+from vllm.distributed.eplb import async_worker
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
 
 from vllm_ascend.ascend_config import StairConfig
@@ -352,6 +353,54 @@ def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
     refresh.assert_not_called()
 
 
+def test_elastic_from_mapping_uses_ascend_model_state(monkeypatch):
+    monkeypatch.setattr(torch, "Event", MagicMock)
+    group = SimpleNamespace(world_size=2)
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: group)
+    monkeypatch.setattr(upstream_eplb_state, "get_ep_group", lambda: group)
+    monkeypatch.setattr(upstream_eplb_state, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(upstream_eplb_state, "copy_rows", MagicMock())
+    monkeypatch.setattr(
+        AscendEplbState, "create_model_communicator", lambda *args, **kw: SimpleNamespace(owned_expert_buffer=None)
+    )
+    monkeypatch.setattr(AscendEplbState, "create_policy", lambda _: object())
+    model_config = MagicMock(model="target")
+    model_config.compute_hash.return_value = "target"
+    model_config.compile_factors.return_value = {"identity": "target"}
+    model = SimpleNamespace(
+        num_logical_experts=2,
+        num_routed_experts=2,
+        num_redundant_experts=0,
+        num_physical_experts=2,
+        num_local_physical_experts=1,
+        num_moe_layers=1,
+        moe_layers=[],
+        set_eplb_state=MagicMock(),
+        expert_weights=[[torch.ones(1, 2)]],
+    )
+    config = SimpleNamespace(
+        enable_elastic_ep=True,
+        elastic_ep_max_dp_size=2,
+        data_parallel_size=2,
+        num_ubatches=1,
+        eplb_config=SimpleNamespace(
+            policy="default",
+            use_async=True,
+            rebalance=True,
+            window_size=2,
+            initial_placement=None,
+            step_interval=8,
+            communicator="torch_gloo",
+        ),
+    )
+    mapping = torch.tensor([[1, 0]])
+    state = AscendEplbState.from_mapping(model, model_config, torch.device("cpu"), config, mapping)
+    restored = state.model_states[hash_config_cached(model_config)]
+    assert isinstance(restored, eplb_state.AscendEplbModelState)
+    torch.testing.assert_close(restored.physical_to_logical_map, mapping)
+    torch.testing.assert_close(restored._allgather_physical_map, mapping)
+
+
 def test_from_mapping_refreshes_final_mapping(monkeypatch):
     # from_mapping also snapshots the placement, so the stand-in needs the map.
     model_state = SimpleNamespace(physical_to_logical_map=torch.zeros(1, 4, dtype=torch.int32))
@@ -478,20 +527,28 @@ def _shutdown_state():
 
 
 @pytest.mark.parametrize("entry", ["stop_async_loop", "close"])
-def test_close_wakes_idle_worker_without_fake_device_event(entry):
+def test_close_wakes_idle_worker_without_fake_device_event(entry, monkeypatch):
     state = _shutdown_state()
-    recorded = threading.Event()
-    event_wait = MagicMock()
-    state.rearrange_event = SimpleNamespace(_recorded=recorded, wait=event_wait)
-    state.async_worker = threading.Thread(target=state.wait_for_rearrangement, args=(None,))
+    state.async_worker_stop = state._stop_async
+    monkeypatch.setattr(async_worker, "get_eplb_group", MagicMock())
+    waiting = threading.Event()
+
+    def idle_wait(*args, **kwargs):
+        waiting.set()
+        state.async_worker_stop.wait(timeout=0.1)
+        return False
+
+    state.rearrange_event = MagicMock(wait_for_record=idle_wait, wait=idle_wait)
+    state.async_worker = threading.Thread(
+        target=async_worker.transfer_run_periodically, args=(state, None), daemon=True
+    )
     state.async_worker.start()
+    assert waiting.wait(timeout=5)
     getattr(state, entry)()
     assert state.async_worker is None
     assert state._suspended == (entry == "close")
-    assert not recorded.is_set()
-    recorded.set()
-    assert not state.wait_for_rearrangement(None)
-    event_wait.assert_not_called()
+    state.rearrange_event.record.assert_not_called()
+    state.rearrange_event.wait_on_device.assert_not_called()
 
 
 def test_close_failure_keeps_communicator_owner():
@@ -766,6 +823,7 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
         _placement_export_map=torch.tensor([[0, 1, 0, 2]]),
     )
     state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state._suspended, state.is_async, state.policy = False, False, None
     state.expert_load_window_size = 2
     state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
@@ -846,6 +904,7 @@ def _dummy_batch_state(*, recording: bool | None):
         _observed_load_mapping_generation=0,
     )
     state.model_states = {"model": model_state}
+    state.ft_reset_epoch = state._load_stats_epoch = 0
     state._should_record_value = recording
     state._has_fresh_recorded_load = False
     state._initialize_load_stats_state(model_state)
