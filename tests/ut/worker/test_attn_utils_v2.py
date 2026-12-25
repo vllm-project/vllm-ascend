@@ -3386,6 +3386,34 @@ def _packed_c8_layout(head_size_v: int = 64):
     return attn_utils.bridge_attention_layout(KVCacheLayerConfig(FullAttentionManager.config(), spec))
 
 
+def test_mxfp_target_preserves_dense_draft_allocation(monkeypatch):
+    config = _c8_mxfp_vllm_config()
+    config.additional_config = {}
+    config.model_config.hf_config = SimpleNamespace()
+    target = _packed_c8_layout()
+    draft = FullAttentionSpec(block_size=512, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, is_draft=True)
+    specs = {"target": target, "draft": draft}
+    cache = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            _make_kv_cache_tensor(2 * spec.page_size_bytes, [name], spec.page_size_bytes)
+            for name, spec in specs.items()
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()],
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_: False)
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_: False)
+    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_: True)
+    raw = attn_utils._allocate_kv_cache(cache, {}, torch.device("cpu"))
+    assert isinstance(raw["target"], torch.Tensor)
+    assert raw["target"].numel() == 2 * target.page_size_bytes
+    key, value = raw["draft"]
+    assert key.numel() == value.numel() == draft.page_size_bytes
+    assert key.data_ptr() != value.data_ptr()
+
+
 def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec, backend=AscendAttentionBackend) -> dict:
     attn_module = SimpleNamespace(
         is_draft_layer=False,
