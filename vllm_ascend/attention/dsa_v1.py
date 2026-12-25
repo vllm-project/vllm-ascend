@@ -60,7 +60,11 @@ from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
-from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
+from vllm_ascend.models.deepseek_v4.indexer import (
+    INDEXER_QUANT_MODE_BY_DTYPE,
+    AscendIndexerMetadata,
+    IndexerOverlapPlan,
+)
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_dspark_rope_views, get_full_cos_and_sin_dsa
@@ -102,9 +106,8 @@ else:
 
 
 SAS_METADATA_BUFFER_SIZE = 1024
-QLI_METADATA_BUFFER_SIZE = 1024
 # Current release metadata operators (in-tree and packaged) publish 1024 int32 words.
-_INDEXER_QUANT_MODE_BY_DTYPE = {torch.uint8: 5, torch.float8_e4m3fn: 1, torch.int8: 2}
+QLI_METADATA_BUFFER_SIZE = 1024
 
 
 class OProjBufferPool:
@@ -792,10 +795,6 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
 
     _request_capacity_factor: ClassVar[int] = 1
 
-    def _get_indexer_quant_mode(self):
-        """QLI quant_mode directly from the bound indexer cache dtype."""
-        return _INDEXER_QUANT_MODE_BY_DTYPE[self.kv_cache_spec.dtype]
-
     def _use_specialized_metadata(self) -> bool:
         # Deferred device tasks and vision models keep their existing metadata path.
         # A concrete request builder defines the role; no per-role feature flags
@@ -1175,52 +1174,15 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         max_seqlen_q: int,
         max_seqlen_kv: int,
     ) -> torch.Tensor:
-        use_specialized_metadata = self._use_specialized_metadata()
-        if use_specialized_metadata and "qli_output" in metadata_cache:
-            return metadata_cache["qli_output"][0]
-        # Share the tiling output AND its length/residual buffers for this batch.
-        seq_lens_i32 = seq_lens
-        if seq_lens_i32.dtype != torch.int32:
-            seq_lens_i32 = seq_lens_i32.to(torch.int32)
-        num_reqs = seq_lens_i32.shape[0]
-        qli_seqused_k = self.qli_seqused_k[:num_reqs]
-        qli_cmp_residual_k = self.qli_cmp_residual_k[:num_reqs]
-        torch.div(seq_lens_i32, 4, rounding_mode="floor", out=qli_seqused_k)
-        torch.remainder(seq_lens_i32, 4, out=qli_cmp_residual_k)
-
-        quant_mode = self._get_indexer_quant_mode()
-        qli_metadata = metadata_cache.get("qli")
-        if qli_metadata is None:
-            qli_metadata_kwargs = dict(
-                num_heads_q=self.model_config.hf_config.index_n_heads,
-                num_heads_k=1,
-                head_dim=self.model_config.hf_config.index_head_dim,
-                topk=self.model_config.hf_config.index_topk,
-                quant_mode=quant_mode,
-                cu_seqlens_q=query_start_loc,
-                seqused_k=qli_seqused_k,
-                cmp_residual_k=qli_cmp_residual_k,
-                batch_size=len(seq_lens),
-                max_seqlen_q=max_seqlen_q,
-                max_seqlen_k=max_seqlen_kv // 4,
-                layout_q="TND",
-                layout_k="PA_BBND",
-                mask_mode=3,
-                cmp_ratio=4,
-                device=str(self.seqused_q.device),
-            )
-            qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata(**qli_metadata_kwargs)
-            metadata_cache["qli"] = qli_metadata
-
-        metadata_size = qli_metadata.numel()
-        if metadata_size > self.qli_metadata_buffer.numel():
-            raise ValueError(
-                f"QLI metadata size {metadata_size} exceeds buffer capacity {self.qli_metadata_buffer.numel()}."
-            )
-        self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
-        if use_specialized_metadata:
-            metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
-        return self.qli_metadata_buffer
+        """Compatibility entry for generic and drafting metadata consumers."""
+        return AscendDSAIndexerMetadataBuilder._build_qli_metadata(
+            self,
+            metadata_cache=metadata_cache,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_kv=max_seqlen_kv,
+        )
 
     def enable_device_metadata(self) -> None:
         self._device_metadata_enabled = True
@@ -2069,6 +2031,61 @@ class AscendDSASWAMetadataBuilder(AscendDSAAttentionMetadataBuilder):
 
 class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
     """Indexer: QLI query/length metadata and compressor cache writes."""
+
+    def _build_qli_metadata(
+        self,
+        metadata_cache: dict,
+        query_start_loc: torch.Tensor,
+        seq_lens: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_kv: int,
+    ) -> torch.Tensor:
+        use_specialized_metadata = self._use_specialized_metadata()
+        if use_specialized_metadata and "qli_output" in metadata_cache:
+            return metadata_cache["qli_output"][0]
+        # Share the tiling output AND its length/residual buffers for this batch.
+        seq_lens_i32 = seq_lens
+        if seq_lens_i32.dtype != torch.int32:
+            seq_lens_i32 = seq_lens_i32.to(torch.int32)
+        num_reqs = seq_lens_i32.shape[0]
+        qli_seqused_k = self.qli_seqused_k[:num_reqs]
+        qli_cmp_residual_k = self.qli_cmp_residual_k[:num_reqs]
+        torch.div(seq_lens_i32, 4, rounding_mode="floor", out=qli_seqused_k)
+        torch.remainder(seq_lens_i32, 4, out=qli_cmp_residual_k)
+
+        quant_mode = INDEXER_QUANT_MODE_BY_DTYPE[self.kv_cache_spec.dtype]
+        qli_metadata = metadata_cache.get("qli")
+        if qli_metadata is None:
+            qli_metadata_kwargs = dict(
+                num_heads_q=self.model_config.hf_config.index_n_heads,
+                num_heads_k=1,
+                head_dim=self.model_config.hf_config.index_head_dim,
+                topk=self.model_config.hf_config.index_topk,
+                quant_mode=quant_mode,
+                cu_seqlens_q=query_start_loc,
+                seqused_k=qli_seqused_k,
+                cmp_residual_k=qli_cmp_residual_k,
+                batch_size=len(seq_lens),
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_kv // 4,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=4,
+                device=str(self.seqused_q.device),
+            )
+            qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata(**qli_metadata_kwargs)
+            metadata_cache["qli"] = qli_metadata
+
+        metadata_size = qli_metadata.numel()
+        if metadata_size > self.qli_metadata_buffer.numel():
+            raise ValueError(
+                f"QLI metadata size {metadata_size} exceeds buffer capacity {self.qli_metadata_buffer.numel()}."
+            )
+        self.qli_metadata_buffer[:metadata_size].copy_(qli_metadata)
+        if use_specialized_metadata:
+            metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
+        return self.qli_metadata_buffer
 
     def build_req_metadata(
         self,
