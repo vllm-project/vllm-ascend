@@ -12,7 +12,6 @@ from dataclasses import dataclass, field, fields, replace
 from vllm.v1 import kv_cache_interface as kvi
 
 KVCacheBlockSpan = getattr(kvi, "KVCacheBlockSpan", None)
-_MULTI_COMPONENT_SPEC_TYPES: tuple[type, ...] = (kvi.MultiComponentSpec,) if hasattr(kvi, "MultiComponentSpec") else ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -302,7 +301,7 @@ def bridge_attention_layout(
         if config.manager_cls is FullAttentionManager:
             return replace(spec, is_draft=True) if config.is_draft and not spec.is_draft else spec
     elif type(spec) not in (kvi.AttentionSpec, SlidingWindowSpec) and not (
-        isinstance(spec, kvi.AttentionSpec) and isinstance(spec, _MULTI_COMPONENT_SPEC_TYPES)
+        isinstance(spec, kvi.AttentionSpec) and isinstance(spec, kvi.MultiComponentSpec)
     ):
         return spec
     params = config.manager_config.params
