@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the shared Host lifetime without replacing Core worker methods."""
 
+from inspect import unwrap
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -93,16 +95,25 @@ def test_registered_connector_factory_does_not_replace_core_methods(monkeypatch)
         ("pd", False, 8, 1, False),
         ("pd", True, 1, 1, False),
         ("pd", True, 16, 2, True),
+        ("pd_memfabric_false", True, 1, 1, False),
+        ("pd_auto_urma", True, 1, 1, False),
+        ("pd_auto_zero_groups", True, 1, 1, False),
+        ("pd_auto_fallback", True, 1, 1, False),
+        ("pd_shared_urma", True, 1, 1, False),
+        ("pd_shared_urma", True, 2, 1, True),
+        ("pd_shared_fallback", True, 1, 1, False),
     ],
 )
 def test_core_host_pool_selection(
     monkeypatch, config, core_hisparse_backend, connector, memfabric, tp_size, nodes, shared
 ):
     import vllm.distributed as distributed
+    from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.hisparse import layout, runtime
     from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+    from vllm_ascend.hisparse import urma_group
     from vllm_ascend.platform import NPUPlatform
 
     transfer = config.kv_transfer_config
@@ -110,6 +121,8 @@ def test_core_host_pool_selection(
     extra: dict[str, int | str] = {"host_pool_gib": 1}
     if memfabric:
         extra["transfer_backend"] = "memfabric"
+    if connector in ("pd_shared_urma", "pd_shared_fallback", "pd_memfabric_false"):
+        children[1]["kv_connector_extra_config"]["hisparse_shared_urma"] = connector != "pd_memfabric_false"
     if connector == "standalone":
         transfer.kv_connector = "HiSparseConnector"
         transfer.kv_connector_extra_config = extra
@@ -120,8 +133,19 @@ def test_core_host_pool_selection(
         children[1].pop("kv_connector_extra_config")
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
     config.parallel_config.nnodes_within_dp = nodes
+    config.model_config = NS(max_model_len=128, enforce_eager=False)
     config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
-    config.model_config = NS(max_model_len=128)
+    if connector in ("pd_auto_urma", "pd_auto_zero_groups", "pd_auto_fallback"):
+        rt = NS()
+        bank = None if connector == "pd_auto_zero_groups" else object()
+        rt.index_group = NS(leader=rt, _ascend_urma_profiled=True, _ascend_urma_bank=bank)
+        static_ctx = {"0": NS(hisparse_cache=NS(runtime=rt))}
+    else:
+        static_ctx = {}
+    config.compilation_config = NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY, static_forward_context=static_ctx)
+    # Keep private allocator cases independent of the host's optional URMA SDK.
+    monkeypatch.setattr(urma_group, "_select_urma_mode", unwrap(urma_group._select_urma_mode))
+    monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: "no SDK")
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
     private_backend = core_hisparse_backend.get_hisparse_backend()
     assert not private_backend.supports_shared_host_pool
@@ -143,9 +167,8 @@ def test_core_host_pool_selection(
     region = NS(base_tensor=backing if memfabric else backing.view_as(backing))
     tp_group = NS(rank_in_group=0)
 
-    def allocate_memfabric(sizes, *, group, retain_until_exit):
-        assert retain_until_exit == (connector == "pd")
-        assert memfabric
+    def allocate_memfabric(sizes, *, group, retain_until_exit=True):
+        assert memfabric and retain_until_exit == connector.startswith("pd")
         assert sizes == [64]
         assert group is (tp_group if shared else None)
         return region
@@ -154,14 +177,36 @@ def test_core_host_pool_selection(
         assert shared and not memfabric
         return [backing], region
 
-    def allocate_private(shape, dtype):
-        assert not shared and not memfabric
+    private_memfabric = memfabric and not connector.startswith("pd")
+
+    def allocate_private(shape, dtype, *, memfabric):
+        assert not shared and memfabric == private_memfabric
         assert shape == (64,) and dtype == torch.int8
         return backing
 
     monkeypatch.setattr("vllm_ascend.cpu_binding.register_pinned_host_memory", lambda: None)
     monkeypatch.setattr(runtime, "allocate_hisparse_host_pools", allocate_mmap)
-    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", allocate_memfabric)
+    owners: list[object] = []
+    if connector in ("pd_shared_urma", "pd_shared_fallback", "pd_auto_urma", "pd_auto_zero_groups", "pd_auto_fallback"):
+        monkeypatch.setattr(host_pool, "_pd_urma_owners", owners)
+        monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: None)
+
+        def allocate_singleton(size):
+            assert tp_size == 1 and size == 64
+            if connector in ("pd_shared_fallback", "pd_auto_fallback"):
+                raise RuntimeError("missing SHARED DVA")
+            return NS(tensor=backing[:size], _memfabric_cleanup=object(), _urma_pool=object())
+
+        alloc_mock = Mock(side_effect=allocate_singleton)
+        monkeypatch.setattr(host_pool, "allocate_urma_host", alloc_mock)
+    else:
+        alloc_mock = None
+        if shared and connector == "ascendstore":
+            # A rank-local URMA arena cannot replace the shared TP pool.
+            monkeypatch.setattr(urma_group, "_urma_runtime_error", lambda: None)
+            monkeypatch.setattr(host_pool, "allocate_urma_host", Mock(side_effect=AssertionError("private pool")))
+    mte = Mock(side_effect=allocate_memfabric)
+    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
     monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_private)
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
@@ -171,12 +216,36 @@ def test_core_host_pool_selection(
         4, [], [], hisparse_shared_host_pool=shared, hisparse_host_num_blocks=4, hisparse_host_block_stride=16
     )
     pool = runtime.HiSparseHostPool(config, cache_config)
+    if connector == "pd_shared_fallback" or (shared and connector == "pd_shared_urma"):
+        error = ValueError if shared else RuntimeError
+        with pytest.raises(error, match="TP=PP=PCP=DCP=1" if shared else "missing SHARED DVA"):
+            pool.allocate(64)
+        mte.assert_not_called()
+        assert not owners and pool.backing is None and pool.registered is None
+        return
     source = pool.allocate(64)
+    if connector == "pd_auto_zero_groups":
+        assert alloc_mock is not None
+        alloc_mock.assert_not_called()
+        mte.assert_called_once()
+        assert not owners
+    elif connector == "pd_auto_fallback":
+        assert alloc_mock is not None
+        alloc_mock.assert_called_once_with(64)
+        mte.assert_called_once()
+        assert not owners
+    if connector in ("pd_shared_urma", "pd_auto_urma"):
+        assert owners and pool.registered._hisparse_registration._memfabric_cleanup is None
+        mte.assert_not_called()
+    else:
+        assert pool.registered._hisparse_registration is backing._hisparse_registration
     assert pool.pinned[0] is pool.registered
-    assert pool.registered._hisparse_registration is backing._hisparse_registration
     assert pool.shared_region is (region if shared else None)
+    assert cache_config.hisparse_shared_host_pool is shared
     assert pool.allocate(64) is source
-    assert pool.registered.numel() == 256 and source.numel() == 64
+    assert pool.registered.data_ptr() == backing.data_ptr()
+    expected_bytes = 64 if connector in ("pd_shared_urma", "pd_auto_urma") and not shared else 256
+    assert pool.registered.numel() == expected_bytes and source.numel() == 64
     source.fill_(7)
     assert backing[:64].eq(7).all() and backing[64:].eq(-1).all()
 

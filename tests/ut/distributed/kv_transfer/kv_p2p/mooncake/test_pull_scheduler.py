@@ -5,6 +5,7 @@ import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, call
 
 import msgspec
@@ -75,6 +76,27 @@ def make_sending_thread(
         ready_event=threading.Event(),
         kv_lease_duration=30,  # Explicit short lease for boundary tests.
     )
+
+
+def test_tp1_nhd_handshake_preserves_kvpp_layer_union():
+    workers: dict[int | tuple[int, ...], Any] = {}
+    for rank, name in enumerate(("attention.a", "attention.b")):
+        metadata = make_transfer_metadata(
+            layer_names=[name],
+            block_shapes=[[(16, 2, 4)]],
+            block_lens=[[256]],
+            block_strides=[[256]],
+        )
+        workers[(0, rank, 0)] = replace(metadata, nhd_layers=(name,))
+    thread = make_sending_thread(workers, pcp_size=len(workers), use_kv_pp=True)
+    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    pp = decoded.metadata_by_pp_rank[0]
+    assert pp.nhd_layers == tuple(pp.layer_names) == ("attention.a", "attention.b")
+    with pytest.raises(ValueError, match="nhd_layers"):
+        make_sending_thread(
+            {(0, 0, 0): workers[(0, 0, 0)], (0, 1, 0): replace(workers[(0, 0, 0)], nhd_layers=())},
+            pcp_size=len(workers),
+        )
 
 
 def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:

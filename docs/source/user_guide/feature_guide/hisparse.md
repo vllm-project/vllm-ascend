@@ -4,11 +4,9 @@ This document introduces HiSparse on Ascend, which keeps a Host mirror of sparse
 
 ## Feature Introduction
 
-HiSparse keeps a Host mirror of sparse MLA KV rows and refills only the missing
+HiSparse keeps a Host mirror of KV rows and refills only the missing
 rows selected by attention. This reduces the NPU cache capacity needed for long
-contexts. The experimental Ascend backend supports A3 through the arch22
-resolver and 950PR&950DT Products through the SIMT resolver. 950PR&950DT Products require a SIMT-capable CANN 9.2
-toolchain; build the custom operators for the target architecture.
+contexts. The Ascend backend is experimental.
 
 ### Working Principle
 
@@ -22,12 +20,10 @@ together before evicting Hot rows.
 
 ### Usage Scenarios
 
-Use HiSparse with Model Runner V2 for sparse RoPE MLA/SFA models serving long
-contexts. A3 supports INT8 C8 KV: Main KV stores INT8 values, BF16 RoPE and
-FP32 scales; Indexer KV stores INT8 values with FP16 scales. 950PR&950DT Products retain BF16 KV
-and native C8 (E4M3FN values with FP32 scales), with independent Main and
-Indexer KV dtype selection. The A3 extension does not add a BF16 HiSparse
-serving path or change the existing non-HiSparse BF16 path.
+Use HiSparse with Model Runner V2 for long-context serving. For sparse MLA on
+A3, Main KV uses INT8 values, BF16 RoPE and FP32 scales. Indexer KV uses INT8
+values and FP16 scales. On 950PR&950DT Products, you can select BF16 or native
+C8 (E4M3FN values with FP32 scales) independently for Main and Indexer KV.
 
 On a single A3 or Ascend 950PR&950DT node with colocated Prefill and Decode, you can
 [combine HiSparse with AscendStore](#colocated-prefill-and-decode)
@@ -36,19 +32,45 @@ supports experimental [Mooncake Store transfers over HIXL](#experimental-direct-
 
 ### Constraints and Limitations
 
-| Category | Constraint |
-| --- | --- |
-| Hardware and software | A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
-| A3 L1 switch | For both colocated and disaggregated serving over HCCS, HiSparse requires LingQu Computing Network 1.5.0 or later on the L1 switch. Version 1.5.1 is recommended. This requirement does not apply to RoCE. |
-| Cache formats | A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
-| Parallelism and transport | Single-instance serving supports PCP request sharding; DCP is unsupported on HiSparse instances. For P/D Pull, Decode requires PCP=1 and DCP=1, while Prefill may enable DCP. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. |
-| Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
-| Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
-| TopK | The existing SFA requirement of divisibility by 128 applies. |
-| Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
+**A3 L1 switch.** For both colocated and disaggregated serving over HCCS,
+HiSparse requires LingQu Computing Network 1.5.0 or later on the L1 switch.
+Version 1.5.1 is recommended. This requirement does not apply to RoCE.
 
-If HiSparse host pool initialization fails, check the MemFabric logs for
-`Try HalMemCreate failed ret:6`.
+#### KV cache formats
+
+| Device | Attention backend | KV cache format | Example model |
+| --- | --- | --- | --- |
+| A3 | Sparse MLA (SFA) | INT8 C8 | [GLM-5.4](../../tutorials/models/GLM5.4.md#glm54-1m-a3) |
+| A3 | QSA (P/D) | BF16 | [Qwen4-35B-A3B](../../tutorials/models/Qwen4-35B-A3B.md) |
+| 950PR & 950DT | Sparse MLA (SFA) | BF16 or native E4M3FN C8 | [GLM-5.4 (950DT, C8)](../../tutorials/models/GLM5.4.md#glm54-1m-950dt) |
+
+SFA requires a TopK divisible by 128. HiSparse does not support C4 or TurboQuant.
+
+#### Parallelism and P/D transfer
+
+Single-instance SFA supports PCP request sharding. HiSparse instances do not
+support DCP.
+
+For disaggregated Prefill/Decode (P/D), enable HiSparse only on **Decode** and
+set `PP=1`, `PCP=1` and `DCP=1` there. Choose the **Prefill** settings below.
+
+| Attention backend | Prefill for Pull | Prefill for layerwise Push |
+| --- | --- | --- |
+| SFA | [Optional DCP](#prefill-dcp-with-hisparse-on-decode) | Eager mode, `DCP=1` |
+| QSA | `PCP=1`, `DCP=1` | Eager mode, `PCP=1`, `DCP=1` |
+
+- For **layerwise Push**, use the same TP size on Prefill and Decode.
+- **QSA** supports one or more KV heads per rank. Multi-head transfer requires matching TP sizes and does not support quantized KV.
+- **Mooncake** requires `TP=1` on both endpoints for multi-head NHD. Use HND for unequal TP sizes.
+
+#### Host memory and feature compatibility
+
+- Enable eager Host mirroring. With `PCP > 1`, each worker has a private Host pool.
+- Do not enable `additional_config.sparse_kv_offload_config.enabled` with HiSparse.
+
+Concurrent MemFabric Host pool initialization can exhaust contiguous physical
+pages even when the host has enough free memory. If `offload.initialize()`
+fails, check the MemFabric logs for `Try HalMemCreate failed ret:6`.
 
 On A3, if `free -h` shows little free host memory and a large `buff/cache`
 value, you can release clean page cache and reclaimable filesystem metadata
@@ -209,6 +231,9 @@ The `FULL` graph mode is unsupported.
 Reuse existing external cache entries with PCP=1, and warm the cache after enabling PCP or changing TP or PCP size.
 
 ### Prefill and Decode Disaggregation
+
+For QSA P/D with TP1, set `tp_size` to `1` in both the `prefill` and `decode`
+sections of Mooncake's `kv_connector_extra_config`. Leave `VLLM_KV_CACHE_LAYOUT` unset.
 
 For SFA serving, start Prefill and Decode on separate hosts with the same
 checkpoint and KV formats. These examples use layerwise Push with eager Prefill.

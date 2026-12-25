@@ -139,7 +139,10 @@ def worker():
             "get_spec_dcp_rank": load_helper("utils.py", "get_spec_dcp_rank"),
         },
     )
+    mixin = load_class("base_worker.py", "MooncakeTransferAddressMixin", {"_validate_nhd_tp"})
+    cls._validate_nhd_tp = mixin._validate_nhd_tp
     worker = cls()
+    worker.layer_names = ["attention"]
     worker.tp_size = 4
     worker.tp_rank = 0
     worker.pcp_size = 1
@@ -179,6 +182,7 @@ def test_routing_and_block_mapping_follow_layout(
     spec = FullAttentionSpec(dcp_sharded=local_sharded)
     worker.block_shapes = [[(local_heads, 16, 4)]]
     remote = SimpleNamespace(layer_dcp_sizes=[2 if remote_sharded else 1], block_shapes=[[(remote_heads, 16, 4)]])
+    remote.layer_names, remote.nhd_layers = ["attention"], ()
     groups = worker._get_layer_remote_tp_rank_groups(0, 0, spec, remote, 1, 4, 2)
     assert groups == expected
     local_size, remote_size = worker._get_attention_dcp_sizes(spec, 0, remote)
