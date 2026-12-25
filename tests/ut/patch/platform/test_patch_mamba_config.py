@@ -392,3 +392,52 @@ def test_kv_store_without_prefix_caching_keeps_native_mamba_policy(disable_hybri
 def test_cache_config_rejects_removed_mamba_cache_mode(legacy_mode):
     with pytest.raises(ValidationError, match="mamba_cache_mode"):
         CacheConfig(**{"mamba_cache_mode": legacy_mode})
+
+def test_stale_derived_mamba_block_size_is_realigned_without_prefix_caching():
+    """#28144: a reused/re-validated VllmConfig can carry a derived
+    mamba_block_size from a pass that had prefix caching enabled (e.g. PD
+    decode nodes disabling prefix caching after the producer template enabled
+    it, with try_verify_and_update_config's config_updated guard skipping
+    re-derivation). The patch must re-align the derived value to max_model_len
+    so validate_mamba_block_size does not reject the config."""
+    config = _config(prefix_caching=False)
+    # Simulate the stale derived value left by the earlier prefix-caching pass
+    # (mamba_block_size == block_size at that time).
+    config.cache_config.mamba_block_size = config.cache_config.block_size
+
+    HybridAttentionMambaModelConfig.verify_and_update_config(config)
+
+    assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+
+def test_stale_derived_mamba_block_size_follows_block_size_realignment():
+    """#28144 variant: the kpool/C8 branch may rewrite block_size during the
+    same call, so a stale derived value can equal neither the current nor the
+    entry block size only when it was written by a different pass. A stale
+    value equal to the entry block size is still re-derived."""
+    config = _config(prefix_caching=False)
+    config.cache_config.mamba_block_size = 2048
+    config.cache_config.block_size = 2048
+
+    HybridAttentionMambaModelConfig.verify_and_update_config(config)
+
+    assert config.cache_config.mamba_block_size == config.model_config.max_model_len
+
+def test_explicit_mamba_block_size_is_preserved_without_prefix_caching():
+    """An explicit user value is not silently re-derived; the upstream
+    validator owns reporting that configuration error."""
+    config = _config(prefix_caching=False)
+    config.cache_config.mamba_block_size = 512  # neither block_size nor None
+
+    HybridAttentionMambaModelConfig.verify_and_update_config(config)
+
+    assert config.cache_config.mamba_block_size == 512
+
+def test_stale_derived_mamba_block_size_untouched_with_prefix_caching():
+    """With prefix caching enabled the existing behaviour is unchanged: a
+    derived value stays aligned to the (current) block size."""
+    config = _config(prefix_caching=True)
+    config.cache_config.mamba_block_size = config.cache_config.block_size
+
+    HybridAttentionMambaModelConfig.verify_and_update_config(config)
+
+    assert config.cache_config.mamba_block_size == config.cache_config.block_size
