@@ -107,7 +107,7 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is None
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap):
         allocator = CaMemAllocator.get_instance()
 
@@ -131,6 +131,12 @@ class TestCaMem(PytestBase):
             return original_torch_empty(*args, **kwargs)
 
         with patch("vllm_ascend.device_allocator.camem.torch.empty", side_effect=mock_torch_empty):
+            mock_memcpy.return_value = 42
+            with pytest.raises(RuntimeError, match="D2H failed: rc=42"):
+                allocator.sleep(offload_tags="tag1")
+            mock_unmap.assert_not_called()
+            assert data1.cpu_backup_tensor is None
+            mock_memcpy.return_value = 0
             allocator.sleep(offload_tags="tag1")
 
         # only offload tag1, other tag2 call unmap_and_release
@@ -142,7 +148,7 @@ class TestCaMem(PytestBase):
         assert mock_memcpy.called
 
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_wake_up_loads_and_clears_cpu_backup(self, mock_memcpy, mock_create_and_map):
         allocator = CaMemAllocator.get_instance()
 
@@ -151,6 +157,14 @@ class TestCaMem(PytestBase):
         data = AllocationData(handle, "tag1", cpu_backup_tensor=tensor)
         allocator.pointer_to_data = {1000: data}
 
+        with patch("vllm_ascend.device_allocator.camem.unmap_and_release") as unmap:
+            mock_memcpy.return_value = 42
+            with pytest.raises(RuntimeError, match="H2D failed: rc=42"):
+                allocator.wake_up(tags=["tag1"])
+            unmap.assert_called_once_with(handle)
+            assert data.cpu_backup_tensor is tensor
+        mock_create_and_map.reset_mock()
+        mock_memcpy.return_value = 0
         allocator.wake_up(tags=["tag1"])
 
         mock_create_and_map.assert_called_once_with(handle)

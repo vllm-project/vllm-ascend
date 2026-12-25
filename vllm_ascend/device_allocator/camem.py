@@ -32,22 +32,30 @@ _ACL_HOST_TO_DEVICE = 1
 _ACL_DEVICE_TO_HOST = 2
 
 
-def _copy_with_staging(device_ptr: int, backup: torch.Tensor, staging: torch.Tensor | None, *, to_host: bool):
-    """Copy a uint8 backup via one pinned buffer shared by all allocations in this pass."""
+def _copy_chunk(device_ptr: int, host: torch.Tensor, *, to_host: bool, offset: int = 0) -> None:
+    """Copy one pinned buffer and report ACL errors before either side is released."""
+    size = host.nbytes
+    if to_host:
+        rc = memcpy(host.data_ptr(), size, device_ptr + offset, size, _ACL_DEVICE_TO_HOST)
+    else:
+        rc = memcpy(device_ptr + offset, size, host.data_ptr(), size, _ACL_HOST_TO_DEVICE)
+    if rc != 0:
+        direction = "D2H" if to_host else "H2D"
+        raise RuntimeError(f"CaMem {direction} failed: rc={rc}, offset={offset}, bytes={size}")
+
+
+def _copy_with_staging(
+    device_ptr: int, backup: torch.Tensor, staging: torch.Tensor | None, *, to_host: bool
+) -> torch.Tensor:
+    """Reuse one pinned buffer across all pageable backups in this pass."""
     if staging is None:
         staging = torch.empty(_STAGING_BYTES, dtype=torch.uint8, device="cpu", pin_memory=True)
     for offset in range(0, backup.numel(), staging.numel()):
         host = backup[offset : offset + staging.numel()]
-        size = host.numel()
-        chunk = staging[:size]
-        if to_host:
-            rc = memcpy(chunk.data_ptr(), size, device_ptr + offset, size, _ACL_DEVICE_TO_HOST)
-        else:
+        chunk = staging[: host.numel()]
+        if not to_host:
             chunk.copy_(host)
-            rc = memcpy(device_ptr + offset, size, chunk.data_ptr(), size, _ACL_HOST_TO_DEVICE)
-        if rc != 0:
-            direction = "D2H" if to_host else "H2D"
-            raise RuntimeError(f"CaMem staged {direction} failed: rc={rc}, offset={offset}, bytes={size}")
+        _copy_chunk(device_ptr, chunk, to_host=to_host, offset=offset)
         if to_host:
             host.copy_(chunk)
     return staging
@@ -246,7 +254,7 @@ class CaMemAllocator:
                 if pageable:
                     staging = _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=True)
                 else:
-                    memcpy(cpu_backup_tensor.data_ptr(), size_in_bytes, ptr, size_in_bytes, _ACL_DEVICE_TO_HOST)
+                    _copy_chunk(ptr, cpu_backup_tensor, to_host=True)
                 data.cpu_backup_tensor = cpu_backup_tensor
                 data.pageable = pageable
             unmap_and_release(handle)
@@ -276,11 +284,14 @@ class CaMemAllocator:
                 create_and_map(handle)
                 if data.cpu_backup_tensor is not None:
                     cpu_backup_tensor = data.cpu_backup_tensor
-                    if data.pageable:
-                        staging = _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=False)
-                    else:
-                        size = cpu_backup_tensor.nbytes
-                        memcpy(ptr, size, cpu_backup_tensor.data_ptr(), size, _ACL_HOST_TO_DEVICE)
+                    try:
+                        if data.pageable:
+                            staging = _copy_with_staging(ptr, cpu_backup_tensor, staging, to_host=False)
+                        else:
+                            _copy_chunk(ptr, cpu_backup_tensor, to_host=False)
+                    except Exception:
+                        unmap_and_release(handle)
+                        raise
                     data.cpu_backup_tensor = None
 
     @contextmanager
