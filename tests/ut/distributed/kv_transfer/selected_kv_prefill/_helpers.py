@@ -111,6 +111,7 @@ def sh_worker(nb, nl, gvas, p_str, pages, *, save_shared=None):
     sh = make_shared(np.array(pages, np.int64), np.array(gvas[pages], np.int64))
     w = make_worker_stub(nb, nl, sh, save_shared)
     w._step_leased_gva_meta = dict.fromkeys(map(int, sh.block_gvas_arr), p_str)
+    w._step_lease_deadline = float("inf")
     return w
 
 
