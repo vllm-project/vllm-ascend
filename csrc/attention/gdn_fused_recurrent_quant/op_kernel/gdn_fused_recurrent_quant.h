@@ -226,6 +226,18 @@ public:
         betaInUb = tmpBuff.GetWithOffset<float>(static_cast<uint32_t>(betaUbSize), buffOffset);
         buffOffset += betaUbSize;
         maskUb = tmpBuff.GetWithOffset<uint8_t>(static_cast<uint32_t>(alignK_ * vStep_), buffOffset);
+        // 6.2 OPT: hoisted requant constant rows (zero / +0.5 / -0.5, one
+        // 64-lane fp32 row each = 768B; mirrored in op_host fixedBytesFor and
+        // ubRestBytes).  RequantState reads them with srcRepStride=0
+        // broadcast repeats instead of rebuilding a count-wide zero vector
+        // (one full Duplicate pass) every token.
+        buffOffset += static_cast<uint32_t>(alignK_ * vStep_);
+        conZeroUb = tmpBuff.GetWithOffset<float>(REPEAT_LENTH, buffOffset);
+        buffOffset += REPEAT_LENTH * sizeof(float);
+        conPosHalfUb = tmpBuff.GetWithOffset<float>(REPEAT_LENTH, buffOffset);
+        buffOffset += REPEAT_LENTH * sizeof(float);
+        conNegHalfUb = tmpBuff.GetWithOffset<float>(REPEAT_LENTH, buffOffset);
+        buffOffset += REPEAT_LENTH * sizeof(float);
 
         // NORM-MASK DOMAIN PIN (race-hardening, see RequantState).  The whole
         // kernel is restricted to norm-mask ops: program the scalar mask
@@ -237,6 +249,18 @@ public:
         // run-ahead depth, every V op always reads (norm, high=0, low=full).
         SetMaskNorm();
         SetVectorMask<uint16_t>(0ULL, 0xFFFFFFFFFFFFFFFFULL);
+        // 6.2 OPT: write the requant constant rows once, after the pin -- the
+        // pin's scalar mask writes are unbarriered, so any V op issued before
+        // them could race the config (mask-domain note above).  These are the
+        // kernel's first V ops, so nothing can race them either way; the
+        // trailing barrier keeps the rows defined before any consumer runs.
+        // The rows must survive the whole kernel lifetime (all per-unit
+        // scratch regions are recycled every token), hence the dedicated
+        // slices above rather than a scratch reuse.
+        Duplicate(conZeroUb, 0.0f, REPEAT_LENTH, 1, 1, 8);
+        Duplicate(conPosHalfUb, 0.5f, REPEAT_LENTH, 1, 1, 8);
+        Duplicate(conNegHalfUb, -0.5f, REPEAT_LENTH, 1, 1, 8);
+        AscendC::PipeBarrier<PIPE_V>();
     }
 
     __aicore__ inline void ComputeAvgload()
@@ -912,62 +936,96 @@ private:
         // 5) clamp to +-qmax (values are exact integers), then
         //    fp32->half->int8 (both CAST_RINT): integers in [-127,127] are
         //    exactly representable in half, so the two-step cast is
-        //    bit-exact.  halfTmp aliases quantTmpInUb (free after the sign
-        //    select consumed r): the fp32->half cast reads broadTmpInUb (a
-        //    different tensor) and writes quantTmpInUb; the half->int8 cast
-        //    then reads quantTmpInUb and writes the queue tensor.
+        //    bit-exact.  halfTmp aliases quantTmpInUb (dead after the clamp
+        //    moved into broadTmpInUb): the fp32->half cast reads broadTmpInUb
+        //    (a different tensor) and writes quantTmpInUb; the half->int8
+        //    cast then reads quantTmpInUb and writes the queue tensor.
         // All steps are norm-mask repeat form (mask-domain note at step 1).
         //
-        // 3.1 TUNING (profiling: vec pipe 81% busy at bs32; the historical
-        // per-64-lane loops here -- 128 repeat-1 Compares, 128 x
-        // {Select, Mins, Maxs, Cast} into the 64-float rowTmpInUb scratch,
-        // and 128 repeat-1 int8 casts -- were the single largest V-instruction
-        // block of the kernel).  Every step below is the SAME instruction
-        // sequence with the loops replaced by repeat-batched issue:
-        //   count = alignK_ * curSingleV is always a multiple of REPEAT_LENTH
-        //   (reps = count/64 in [1, 255]), so each batched op covers exactly
-        //   the same elements as the loop it replaces.  The sign Select now
-        //   runs with the canonical repeat-form tensor-mask pattern used by
-        //   built-in ops (angle_v2): Compare writes one 64-byte mask line per
-        //   repeat into maskUb (sized count bytes, 1 byte per element) and
-        //   Select consumes the same lines with the same repeatTimes /
-        //   BinaryRepeatParams.  The in-place dst==src0 Select matches the
-        //   production precedent (angle_v2_complex DoSelect).  Data flow per
-        //   element is bit-identical:
-        //     d -> Compare(d<0) -> |d| -> +0.5 -> floor -> r (quantTmpInUb)
-        //        -> -r (broadTmpInUb) -> Select(-r if d<0 else r) -> clamp
-        //        -> fp32->half->int8.
-        //   The historical rowTmpInUb per-chunk scratch existed only because
-        //   the batched form used to write past its 64-float region (2.2
-        //   defect 8); with full-width dst regions the scratch is no longer
-        //   needed.
+        // 3.1 TUNING: the historical per-64-lane loops here were repeat-
+        // batched (reps = count/64 in [1, 255]; count = alignK_ * curSingleV
+        // is always a multiple of REPEAT_LENTH), with the canonical repeat-
+        // form tensor-mask pattern (Compare writes one 64-byte mask line per
+        // repeat into maskUb, Select consumes the same lines).
+        //
+        // 6.2 OPT: trunc-form requant -- 8 elementwise passes, was 11:
+        //   mask = (d < 0): Compare vs the hoisted zero row (conZeroUb,
+        //      src1RepStride = 0 broadcast row; vcmpv passes the src rep
+        //      strides straight through to the hardware intrinsic).
+        //   signHalf = d < 0 ? -0.5 : +0.5: Select from the hoisted -/+0.5
+        //      rows (both srcs broadcast; vsel likewise passes them through).
+        //   t = d + signHalf (in-place dst==src0, same class as the in-place
+        //      Div/Abs forms already in this kernel).
+        //   q = trunc(t): fp32->fp32 CAST_TRUNC (vconv_f322f32z, supported on
+        //      dav_c220; a direct f32->i8 vconv is NOT, so the fp32->half->i8
+        //      pair stays).
+        //   Math identity vs the golden half-away-from-zero form
+        //   q = where(d >= 0, floor(d + 0.5), ceil(d - 0.5)), per case:
+        //     d >= 0 (incl +0.0): t > 0 -> trunc(t) = floor(d + 0.5);
+        //     d < 0: t < 0 -> trunc(t) = ceil(d - 0.5);
+        //     d = -0.0: (-0.0 < 0) is false -> +0.5 branch, matching the
+        //        golden's d >= 0 test (-0.0 >= 0 is true);
+        //     |d| < 0.5: trunc(+/-small + 0.5) -> -/+0 -> int8 0 == golden;
+        //     d = -/+0.5/1.5/2.5: t is an exact integer, trunc == floor/ceil;
+        //     subnormals: |d| << ulp(0.5) so t rounds to -/+0.5 exactly,
+        //        trunc -> -/+0 -> int8 0 == golden;
+        //     NaN (scale == 1.0 fallback rows, the repeat100 step-20 window):
+        //        (NaN < 0) is false -> NaN + 0.5 = NaN, and the f32->f32
+        //        vconv propagates NaN identically for every rounding mode, so
+        //        Mins/Maxs/the casts see the same NaN the old Abs/floor chain
+        //        produced; L1 repeat100 (step-19 inf -> step-20 NaN amax ->
+        //        step-21 recovery) is the empirical parity gate (6.1 §6-G);
+        //     -/+inf: trunc(inf) = inf, Mins/Maxs clamp to -/+127 exactly
+        //        like the golden clamp of floor/ceil(inf).
+        //   The clamp stays: 6.1 §4.2 bounds |d| <= 127.00005 only for
+        //   finite-amax rows; NaN-amax rows take the scale = 1.0 fallback
+        //   where d is the raw state (up to ~3e38) and clamp is spec.
         Div(broadTmpInUb, stateInUb, broadTmpInUb, REPEAT_LENTH, reps, binCon);
         AscendC::PipeBarrier<PIPE_V>();
-        Duplicate(quantTmpInUb, 0.0f, REPEAT_LENTH, reps, 1, 8);
-        // sign mask: one 64-byte line per 64-lane repeat, contiguous in maskUb
-        Compare(maskUb, broadTmpInUb, quantTmpInUb, CMPMODE::LT, REPEAT_LENTH, reps, binCon);
+        // sign mask: one 64-byte line per 64-lane repeat, contiguous in
+        // maskUb; src1 is the hoisted zero row broadcast (rep stride 0).
+        BinaryRepeatParams binConSrc1Bcast{1, 1, 1, 8, 8, 0};
+        Compare(maskUb, broadTmpInUb, conZeroUb, CMPMODE::LT, REPEAT_LENTH, reps, binConSrc1Bcast);
         AscendC::PipeBarrier<PIPE_V>();
-        Abs(broadTmpInUb, broadTmpInUb, REPEAT_LENTH, reps, uniCon);
-        Adds(broadTmpInUb, broadTmpInUb, 0.5f, REPEAT_LENTH, reps, uniCon);
-        // floor via the fp32->fp32 CAST_FLOOR vconv directly: the adv_api
-        // Floor() lowers to the same cast but wraps it in count-mode mask
-        // toggles with unbarriered restores (race note at step 1).
-        // dst = quantTmpInUb (r); src broadTmpInUb (|d|+0.5) -- no overlap.
-        Cast(quantTmpInUb, broadTmpInUb, AscendC::RoundMode::CAST_FLOOR, REPEAT_LENTH, reps, uniCon);
-        AscendC::PipeBarrier<PIPE_V>();
-        // -r into broadTmpInUb (dst != src; |d|+0.5 is dead after the floor)
-        Muls(broadTmpInUb, quantTmpInUb, -1.0f, REPEAT_LENTH, reps, uniCon);
-        AscendC::PipeBarrier<PIPE_V>();
-        // sign select, in-place dst==src0 (production precedent
-        // angle_v2_complex): mask true (d<0) -> -r, else r (quantTmpInUb).
-        Select(broadTmpInUb, maskUb, broadTmpInUb, quantTmpInUb, SELMODE::VSEL_TENSOR_TENSOR_MODE,
-               REPEAT_LENTH, reps, binCon);
-        AscendC::PipeBarrier<PIPE_V>();
-        Mins(broadTmpInUb, broadTmpInUb, QUANT_QMAX, REPEAT_LENTH, reps, uniCon);
+        // signHalf = d<0 ? -0.5 : +0.5 from the hoisted constant rows (both
+        // srcs broadcast, rep stride 0); dst = quantTmpInUb, free since the
+        // old chain's per-token zero vector moved to conZeroUb.
+        BinaryRepeatParams binConSrcsBcast{1, 1, 1, 8, 0, 0};
+        Select(quantTmpInUb, maskUb, conNegHalfUb, conPosHalfUb, SELMODE::VSEL_TENSOR_TENSOR_MODE,
+               REPEAT_LENTH, reps, binConSrcsBcast);
+        // 6.2 measured barrier topology (optPath diag matrix, all L1 11/11):
+        // the four back-to-back RAW pairs below issue with no explicit
+        // drain, each in the class of an existing 3.1 precedent:
+        //   Select->Add reads quantTmpInUb = the Select dst (same class as
+        //     the 3.1 Dup0->Compare back-to-back RAW pair);
+        //   Add->CastTrunc reads broadTmpInUb = the Add dst (in-place, same
+        //     class as Div);
+        //   CastTrunc->Mins reads quantTmpInUb = the trunc dst;
+        //   Mins->Maxs is the verbatim 3.1 in-place clamp pair.
+        // The three retained barriers keep their 3.1 precedents verbatim:
+        // after Compare (WAR on broadTmpInUb vs Add), after Maxs (clamp
+        // -> cast-tail), after the fp32->half cast.
+        // t = d + signHalf into broadTmpInUb (in-place dst==src0; d is dead
+        // afterwards).
+        Add(broadTmpInUb, broadTmpInUb, quantTmpInUb, REPEAT_LENTH, reps, binCon);
+        // q = trunc(t) via the fp32->fp32 CAST_TRUNC vconv directly
+        // (vconv_f322f32z); the adv_api Trunc() would wrap the same cast in
+        // count-mode mask toggles with unbarriered restores (race note at
+        // step 1).
+        // dst = quantTmpInUb (dead signHalf); src broadTmpInUb -- no overlap.
+        // NOTE: an fp32->half CAST_TRUNC variant was tried and REJECTED:
+        // RTZ f32->f16 truncates onto the f16 grid, not to integers
+        // (126.99995 -> 126.9375), so the follow-up RINT cast flips
+        // 126.99995 to 127 vs the golden 126 -- recursion16/repeat100 FAIL.
+        Cast(quantTmpInUb, broadTmpInUb, AscendC::RoundMode::CAST_TRUNC, REPEAT_LENTH, reps, uniCon);
+        // clamp into broadTmpInUb (dst != src on the Mins: the fp32->half
+        // cast below needs dst=quantTmp-alias vs src=broadTmp to stay
+        // overlap-free, so the clamped value must end up in broadTmpInUb).
+        Mins(broadTmpInUb, quantTmpInUb, QUANT_QMAX, REPEAT_LENTH, reps, uniCon);
         Maxs(broadTmpInUb, broadTmpInUb, -QUANT_QMAX, REPEAT_LENTH, reps, uniCon);
         AscendC::PipeBarrier<PIPE_V>();
-        // fp32 -> half: dst quantTmpInUb (2B/elem, holds dead r), src
-        // broadTmpInUb (4B/elem) -- regions do not overlap.
+        // fp32 -> half: dst quantTmpInUb (2B/elem, holds the dead sign/trunc
+        // result), src broadTmpInUb (4B/elem) -- regions do not overlap.
         // strides: dst 64 half = 4 blocks, src 64 fp32 = 8 blocks.
         LocalTensor<half> halfTmp = quantTmpInUb.ReinterpretCast<half>();
         UnaryRepeatParams castF32H{1, 1, 4, 8};
@@ -1306,6 +1364,13 @@ private:
     LocalTensor<float> rowTmpInUb;
     LocalTensor<float> stateInUb;
     LocalTensor<uint8_t> maskUb;
+    // 6.2 OPT: hoisted requant constants, one 64-lane fp32 row each (768B
+    // total, mirrored in op_host fixedBytesFor/ubRestBytes).  Written once in
+    // InitLocalBuffers after the norm-mask pin; read every RequantState via
+    // srcRepStride=0 broadcast rows.
+    LocalTensor<float> conZeroUb;
+    LocalTensor<float> conPosHalfUb;
+    LocalTensor<float> conNegHalfUb;
     uint32_t B_;
     uint32_t T_;
     uint32_t NK_;

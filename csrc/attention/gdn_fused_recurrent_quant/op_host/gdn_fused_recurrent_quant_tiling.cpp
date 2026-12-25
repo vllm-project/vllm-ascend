@@ -183,6 +183,7 @@ static ge::graphStatus GdnFusedRecurrentQuantTilingFunc(gert::TilingContext *con
             + 2 * 64;                                       // stateOutQueue +64B pad per slot
         const uint64_t tmpFixed =
             3 * padRows * 4                                 // delta/attn/rowTmp row-scratch pads
+            + 3 * 256                                       // 6.2 requant constant rows (zero, +-0.5)
             + 32 * alignV                                   // vInUb
             + 32 * alignK + 32 * alignK                     // qInUb / kInUb
             + CeilDiv(8 * nv, 64) * 64 * 4;                 // betaInUb
@@ -212,9 +213,11 @@ static ge::graphStatus GdnFusedRecurrentQuantTilingFunc(gert::TilingContext *con
     tilingData.ubCalSize = static_cast<uint32_t>(vStep * alignK * 4);
     // exact kernel tmpBuff size: per row 13 * alignK (stateIn/broadTmp/quantTmp
     // fp32 + maskUb) plus fixed 3 * 256B row-scratch pads (RGDRQPadRows, valid
-    // while vStep <= 64) + vInUb + qInUb + kInUb + betaInUb.
+    // while vStep <= 64) + 3 * 256B hoisted requant constant rows (6.2:
+    // conZeroUb/conPosHalfUb/conNegHalfUb, read via rep-stride-0 broadcast)
+    // + vInUb + qInUb + kInUb + betaInUb.
     tilingData.ubRestBytes = static_cast<uint32_t>(
-        vStep * 13 * alignK + 768 + 32 * alignV + 64 * alignK + CeilDiv(8 * nv, 64) * 64 * 4);
+        vStep * 13 * alignK + 768 + 768 + 32 * alignV + 64 * alignK + CeilDiv(8 * nv, 64) * 64 * 4);
     tilingData.vStep = static_cast<uint32_t>(vStep);
     // int8 state/scale queues are small; always double-buffer the outputs.
     tilingData.stateOutBufferNum = 2;
