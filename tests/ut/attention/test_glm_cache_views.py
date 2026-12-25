@@ -1113,7 +1113,14 @@ def test_glm5_next_layerwise_buffer_reuse_routes_to_unified_allocator():
     reuse_layout = plan_layerwise_cache_reuse(config, runtime)
     assert reuse_layout is not None
     assert reuse_layout.prefetch_layer_map == {3: (1,), 4: (2,)}
-    assert any(t.layer_stride == 0 and len(t.layers) == 4 for t in reuse_layout.kv_cache_tensors)
+    assert all(
+        len(t.layers) == 1 and t.layer_stride == config.num_blocks * t.block_stride > 0
+        for t in reuse_layout.kv_cache_tensors
+    )
+    slot_counts: dict[tuple[int, int], int] = {}
+    for t in reuse_layout.kv_cache_tensors:
+        slot_counts[(t.offset, t.block_stride)] = slot_counts.get((t.offset, t.block_stride), 0) + 1
+    assert 4 in slot_counts.values()
 
     worker_config = apply_layerwise_kv_cache_plan(config, runtime.kv_transfer_config, reuse_layout)
     raw, caches = _allocate_unified(worker_config, runtime, kernel_block_sizes=[4, 2, 8])

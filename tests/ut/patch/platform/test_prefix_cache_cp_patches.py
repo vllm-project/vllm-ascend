@@ -1286,7 +1286,7 @@ def test_deepseek_v4_main_rank_replan_preserves_num_blocks() -> None:
 
     mtp_tensor = tensors_by_layers[("mtp_attn",)]
     assert mtp_tensor.offset == tuple_stride + large_page_offset
-    assert mtp_tensor.layer_stride == 0
+    assert mtp_tensor.layer_stride == tuple_stride
     assert mtp_tensor.block_stride == large_page_spec.page_size_bytes
 
 

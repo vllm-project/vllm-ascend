@@ -261,11 +261,20 @@ class LayerwiseCachePlanner:
                 next_slot = (slot_index + 1) % slot_count
         kv_cache_tensors: tuple[KVCacheTensor, ...] = ()
         if save_dependencies_by_layer:
+            # Emit one singleton descriptor per entry sharing each physical
+            # slot's offset with a positive layer stride so upstream Core
+            # (segments, layer_spans, prepare_kernel_block_sizes) sees dense
+            # layer-outermost aliases directly without layer_stride == 0.
             kv_cache_tensors = tuple(
                 KVCacheTensor(
-                    size=backing_bytes, layers=entry_names, layer_stride=0, block_stride=block_stride, offset=offset
+                    size=backing_bytes,
+                    layers=[entry_name],
+                    layer_stride=num_blocks * block_stride,
+                    block_stride=block_stride,
+                    offset=offset,
                 )
                 for offset, block_stride, entry_names in slot_layouts
+                for entry_name in entry_names
             )
         return LayerwiseReuseLayout(
             layers=self.target_layer_ids,

@@ -714,7 +714,7 @@ def _place_deepseek_v4_cache(vllm_config, groups, layouts, num_blocks: int) -> K
                 size=stride * slots,
                 layers=[name],
                 offset=(slots - len(draft_names) + idx) * stride + offsets[draft_size],
-                layer_stride=0,
+                layer_stride=stride,
                 block_stride=draft_size,
             )
             for idx, name in enumerate(draft_names)

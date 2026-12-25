@@ -137,7 +137,10 @@ def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
 
     assert len({tensor.size for tensor in worker_config.kv_cache_tensors}) == 1
     assert worker_config.kv_cache_tensors[0].size == 3 * probe_layout.kv_cache_tensors[0].size < 3 * cost
-    assert all(tensor.layer_stride == 0 for tensor in worker_config.kv_cache_tensors)
+    assert all(
+        len(tensor.layers) == 1 and tensor.layer_stride == native.num_blocks * tensor.block_stride > 0
+        for tensor in worker_config.kv_cache_tensors
+    )
     allocations = []
 
     def allocate(size):

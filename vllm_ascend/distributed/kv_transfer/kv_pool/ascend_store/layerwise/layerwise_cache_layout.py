@@ -108,8 +108,8 @@ def get_cache_views(
             continue
         if not tensor.layers or tensor.size <= 0:
             raise ValueError("Cache descriptors require layers and positive backing capacity")
-        if tensor.layer_stride < 0 or tensor.block_stride <= 0 or tensor.offset < 0:
-            raise ValueError("Cache descriptors require nonnegative offsets and positive block strides")
+        if tensor.layer_stride <= 0 or tensor.block_stride <= 0 or tensor.offset < 0:
+            raise ValueError("Cache descriptors require nonnegative offsets and positive layer and block strides")
         for ordinal, name in enumerate(tensor.layers):
             start = tensor.offset + ordinal * tensor.layer_stride
             spec = specs[name]

@@ -36,7 +36,10 @@ def test_deepseek_v4_native_groups_keep_every_cache_entry(components):
             specs[name] = spec
             tensors.append(
                 KVCacheTensor(
-                    size=spec.page_size_bytes, layers=[name], layer_stride=0, block_stride=spec.page_size_bytes
+                    size=spec.page_size_bytes,
+                    layers=[name],
+                    layer_stride=spec.page_size_bytes,
+                    block_stride=spec.page_size_bytes,
                 )
             )
     config = KVCacheConfig(num_blocks=1, kv_cache_tensors=tensors, kv_cache_groups=groups)

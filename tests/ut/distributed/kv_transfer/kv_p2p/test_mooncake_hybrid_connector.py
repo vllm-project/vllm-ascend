@@ -804,50 +804,22 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
             )
             self.assertEqual(page.block_stride, (80, 96)[slot])
 
-    def test_zero_layer_stride_uses_descriptor_layers_as_shared_by(self):
-        num_blocks = 2
-        block_stride = 80
-        layer_names = [
-            "long_kv_cache",
-            "indexer.k_cache",
-            "state_cache",
-        ]
-        backing = torch.empty((num_blocks, block_stride), dtype=torch.uint8)
-        other_backing = torch.empty((num_blocks, block_stride), dtype=torch.uint8)
-        kv_caches = {
-            layer_names[0]: backing.as_strided((num_blocks, 64), (block_stride, 1)),
-            layer_names[1]: backing[:, 64:72],
-            layer_names[2]: backing,
-            "other_cache": other_backing,
-        }
-
-        pages = _reconstruct_shared_pages(
-            types.SimpleNamespace(
-                kv_cache_tensors=[
-                    types.SimpleNamespace(
-                        layers=layer_names,
-                        layer_stride=0,
-                        block_stride=block_stride,
-                        offset=0,
-                    ),
-                    types.SimpleNamespace(
-                        layers=["other_cache"],
-                        layer_stride=0,
-                        block_stride=block_stride,
-                        offset=0,
-                    ),
-                ]
-            ),
-            kv_caches,
-        )
-
-        self.assertEqual(len(pages), 2)
-        self.assertEqual(
-            pages[0].placements,
-            ((layer_names[0], 0), (layer_names[1], 64), (layer_names[2], 0)),
-        )
-        self.assertEqual(pages[0].block_stride, block_stride)
-        self.assertEqual(pages[1].placements, (("other_cache", 0),))
+    def test_zero_layer_stride_is_rejected_in_shared_page_reconstruction(self):
+        backing = torch.empty((2, 80), dtype=torch.uint8)
+        with self.assertRaisesRegex(ValueError, "positive layer_stride"):
+            _reconstruct_shared_pages(
+                types.SimpleNamespace(
+                    kv_cache_tensors=[
+                        types.SimpleNamespace(
+                            layers=["long_kv_cache"],
+                            layer_stride=0,
+                            block_stride=80,
+                            offset=0,
+                        )
+                    ]
+                ),
+                {"long_kv_cache": backing},
+            )
 
     def test_reconstruct_shared_pages_uses_indexed_descriptor_placement(self):
         num_blocks = 2
@@ -1014,11 +986,12 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
             kv_cache_tensors=[
                 types.SimpleNamespace(
                     size=backing_size,
-                    layers=[long_layer, indexer_layer, state_layer],
-                    layer_stride=0,
+                    layers=[layer_name],
+                    layer_stride=backing_size,
                     block_stride=block_stride,
-                    offset=0,
+                    offset=layer_offset,
                 )
+                for layer_name, layer_offset in ((long_layer, 0), (indexer_layer, 64), (state_layer, 0))
             ],
         )
         worker.use_hybrid = True
@@ -1065,7 +1038,7 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
                 types.SimpleNamespace(
                     size=num_blocks * block_stride,
                     layers=[name],
-                    layer_stride=0,
+                    layer_stride=num_blocks * block_stride,
                     block_stride=block_stride,
                     offset=0,
                 )

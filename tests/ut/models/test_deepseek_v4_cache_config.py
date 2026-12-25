@@ -223,7 +223,7 @@ def test_mtp_trailing_slot_materializes_after_ordinary_descriptors():
     mtp_tensor = tensors_by_layers[("model.mtp.layers.0.self_attn",)]
     # Trailing slot 1 (slot 0 is the one ordinary tuple), at the MTP page size's offset.
     assert mtp_tensor.offset == tuple_stride + 128 * expected_num_blocks
-    assert mtp_tensor.layer_stride == 0
+    assert mtp_tensor.layer_stride == tuple_stride
     assert mtp_tensor.block_stride == 256
 
 
@@ -300,7 +300,7 @@ def test_aliased_groups_materialize_the_same_tuple_slot(entry_point):
         ("small",): (3840, 0, 1920, 128),
         ("large",): (3840, 640, 1920, 256),
         ("large_alias",): (3840, 640, 1920, 256),
-        (mtp_layer,): (3840, 2560, 0, 256),
+        (mtp_layer,): (3840, 2560, 1920, 256),
     }
 
 
@@ -350,7 +350,7 @@ def test_mtp_only_worker_preserves_canonical_buckets():
     assert config.num_blocks == 5
     (tensor,) = config.kv_cache_tensors
     assert tensor.layers == [mtp]
-    assert (tensor.size, tensor.offset, tensor.layer_stride, tensor.block_stride) == (1920, 640, 0, 256)
+    assert (tensor.size, tensor.offset, tensor.layer_stride, tensor.block_stride) == (1920, 640, 1920, 256)
 
 
 def test_unequal_rank_budgets_share_admission_and_descriptor_geometry():
@@ -387,7 +387,7 @@ def test_unequal_rank_budgets_share_admission_and_descriptor_geometry():
             ("large",): (3840, 640, 1920, 256),
             ("large_alias",): (3840, 640, 1920, 256),
             ("swa",): (3840, 0, 1920, 128),
-            (mtp,): (3840, 1920, 0, 128),
+            (mtp,): (3840, 1920, 1920, 128),
         }
 
 

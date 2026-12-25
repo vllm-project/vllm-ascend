@@ -177,6 +177,11 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
         ),
     )
     num_blocks, descriptors = cache.cache_config(groups, num_blocks=3)
+    specs_by_name = {**specs, "swa": swa}
+    assert all(
+        d.layer_stride == specs_by_name[d.layers[0]].page_size_bytes and 0 < d.layer_stride < d.block_stride
+        for d in descriptors
+    )
     config = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=descriptors, kv_cache_groups=groups)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
@@ -189,6 +194,14 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
     caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 32])
     assert allocations == [descriptors[0].size]
+    memory = getattr(caches, "memory", None)
+    if memory is not None:
+        stride = descriptors[0].block_stride
+        assert memory.segments == ((0, 0, stride, stride),)
+        assert all(
+            memory.layer_spans[d.layers[0]] == ((0, d.offset, stride, specs_by_name[d.layers[0]].page_size_bytes),)
+            for d in descriptors
+        )
     views = {}
     for d in descriptors:
         name = d.layers[0]
@@ -229,7 +242,7 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
         num_blocks=blocks,
         kv_cache_tensors=[
             KVCacheTensor(size=pool_size, layers=names, offset=0, layer_stride=layer_span, block_stride=stride),
-            KVCacheTensor(size=pool_size, layers=[alias_name], offset=0, layer_stride=0, block_stride=stride),
+            KVCacheTensor(size=pool_size, layers=[alias_name], offset=0, layer_stride=layer_span, block_stride=stride),
         ],
         kv_cache_groups=[
             KVCacheGroupSpec(

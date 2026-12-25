@@ -831,19 +831,18 @@
 #
 #   3. `vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes`
 #    Why:
-#       vLLM #57169 stops splitting a cache group whose KV tensors are
-#       block-outermost packed (`block_stride > layer_stride`). Ascend layerwise
-#       reuse aliases layers inside one physical slot (`layer_stride == 0`), so
-#       the group silently keeps the manager block size while NoPE SFA
-#       addresses 256-token blocks although its backend, metadata builder and
-#       block table all expect 128-token kernel blocks, so KV is read wrong.
+#       QSA cache groups can contain attention backends with different exact
+#       page sizes and select kernel block sizes per AttentionGroup rather than
+#       once per cache group.
 #    How：
-#       Re-run the selection with an alias-aware packing check
-#       (`0 < layer_stride < block_stride`) so alias layouts still split.
+#       Pass the manager block size through for groups whose backend declares
+#       `selects_kernel_blocks_per_attention_group`, delegating all other groups
+#       to upstream `prepare_kernel_block_sizes`.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/57169
 #    Future Plan:
-#       Remove this patch once upstream stops treating alias layouts as packed.
+#       Remove this patch once upstream supports per-AttentionGroup kernel
+#       block size selection natively.
 #
 #   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
 #      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`

@@ -568,7 +568,7 @@ def test_prefetch_checks_cross_owner_byte_ranges():
     assert _disjoint_buffer_owners({"first": storage[:9], "second": storage[8:12], "third": storage[12:]}) == {"third"}
 
 
-@pytest.mark.parametrize("overlay_style", ["positive_layer_stride", "legacy_zero_stride"])
+@pytest.mark.parametrize("overlay_style", ["positive_layer_stride", "singleton_positive_layer_stride"])
 def test_shared_slot_prefetch_requires_distinct_groups_and_exact_page_stride(overlay_style):
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 
@@ -599,11 +599,10 @@ def test_shared_slot_prefetch_requires_distinct_groups_and_exact_page_stride(ove
     else:
         kv_cache_tensors = [
             SimpleNamespace(
-                layers=["first_0", "second_0"], block_stride=stride, layer_stride=0, offset=0, size=total_bytes
-            ),
-            SimpleNamespace(
-                layers=["first_1", "second_1"], block_stride=stride, layer_stride=0, offset=slot_bytes, size=total_bytes
-            ),
+                layers=[name], block_stride=stride, layer_stride=slot_bytes, offset=slot_offset, size=total_bytes
+            )
+            for slot_offset, names in ((0, ("first_0", "second_0")), (slot_bytes, ("first_1", "second_1")))
+            for name in names
         ]
     config = SimpleNamespace(
         kv_cache_groups=[

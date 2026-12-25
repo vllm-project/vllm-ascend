@@ -7,14 +7,10 @@ import torch
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheConfig,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.utils import (
     AttentionGroup,
     prepare_kernel_block_sizes,
-    select_common_block_size,
 )
 
 
@@ -255,42 +251,16 @@ def _prepare_grouped_kv_cache_copies(
     return plan
 
 
-def _group_tensor_strides(
-    kv_cache_config: KVCacheConfig,
-    layer_names: Sequence[str],
-) -> list[tuple[int, int]]:
-    """``(layer_stride, block_stride)`` of every tensor holding ``layer_names``."""
-    return [
-        (tensor.layer_stride, tensor.block_stride)
-        for tensor in kv_cache_config.kv_cache_tensors
-        if not set(tensor.layers).isdisjoint(layer_names)
-    ]
-
-
 def prepare_ascend_kernel_block_sizes(
     kv_cache_config: KVCacheConfig,
     attn_groups: list[list[AttentionGroup]],
 ) -> list[int]:
-    """Upstream ``prepare_kernel_block_sizes`` with an alias-aware packing check.
+    """Upstream ``prepare_kernel_block_sizes`` with per-attention-group pass-through.
 
-    vLLM #57169 refuses to split a cache group whose KV tensors are
-    block-outermost packed, detected as ``block_stride > layer_stride``. Ascend
-    layerwise reuse aliases several layers inside one physical slot, so those
-    tensors carry ``layer_stride == 0`` and trip that test although their pages
-    stay dense and contiguous. The group then keeps the manager block size,
-    leaving NoPE SFA addressing 256-token blocks while its backend, metadata
-    builder and block table all address 128-token kernel blocks. Re-split the
-    groups whose only evidence of packing is aliasing.
-
-    Args:
-        kv_cache_config: The KV cache configuration.
-        attn_groups: Attention groups indexed by KV cache group id.
-
-    Returns:
-        List of kernel block sizes for each cache group.
+    A QSA cache group can contain backends with different exact page sizes;
+    pass its manager block size through so each ``AttentionGroup`` can select
+    its own kernel block size.
     """
-    # A QSA cache group can contain backends with different exact page sizes.
-    # Pass its manager size through so each AttentionGroup can select its own.
     per_attention_groups = {
         group_id
         for group_id, groups in enumerate(attn_groups)
@@ -309,34 +279,10 @@ def prepare_ascend_kernel_block_sizes(
             [groups for group_id, groups in enumerate(attn_groups) if group_id not in per_attention_groups],
         )
     )
-    kernel_block_sizes = []
-    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = next(iter(group.kv_cache_specs.values()), None)
-        manager_block_size = group.block_size
-        if group_id in per_attention_groups:
-            kernel_block_sizes.append(manager_block_size)
-            continue
-        kernel_block_size = next(shared_block_sizes)
-        strides = _group_tensor_strides(kv_cache_config, group.layer_names)
-        block_outermost_packed = any(0 < layer_stride < block_stride for layer_stride, block_stride in strides)
-        aliases_layers = any(layer_stride == 0 and block_stride > 0 for layer_stride, block_stride in strides)
-        if (
-            isinstance(spec, AttentionSpec)
-            and spec.has_layer_views
-            and aliases_layers
-            and not block_outermost_packed
-            and kernel_block_size == manager_block_size
-            and group_id < len(attn_groups)
-            and attn_groups[group_id]
-        ):
-            kernel_block_size = select_common_block_size(
-                manager_block_size,
-                [attn_group.backend for attn_group in attn_groups[group_id]],
-                [attn_group.kv_cache_spec for attn_group in attn_groups[group_id]],
-                layer_names=[attn_group.layer_names for attn_group in attn_groups[group_id]],
-            )
-        kernel_block_sizes.append(kernel_block_size)
-    return kernel_block_sizes
+    return [
+        group.block_size if group_id in per_attention_groups else next(shared_block_sizes)
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+    ]
 
 
 def get_single_raw_mla_backing(raw_cache: object) -> torch.Tensor | None:
