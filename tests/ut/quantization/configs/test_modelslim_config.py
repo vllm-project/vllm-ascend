@@ -24,7 +24,7 @@ from vllm_ascend.quantization.configs.modelslim_config import (
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
 )
-from vllm_ascend.utils import get_rotation_path
+from vllm_ascend.utils import get_rotation_path, vllm_version_is
 
 
 class TestAscendModelSlimConfig(TestBase):
@@ -543,9 +543,13 @@ class TestAscendModelSlimConfig(TestBase):
     @patch("vllm_ascend.quantization.configs.modelslim_config.get_current_vllm_config")
     def test_bailing_text_uses_mapped_attention_names(self, current):
         from vllm.model_executor.model_loader.utils import configure_quant_config
-        from vllm.models.bailing_v3 import BailingMoeV3ForCausalLM
 
         from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
+
+        if vllm_version_is("0.35.0"):
+            from vllm.model_executor.models import bailing_moe_v3 as bailing_v3  # type: ignore[import-not-found]
+        else:
+            from vllm.models import bailing_v3
 
         current.return_value.model_config.hf_config.model_type = "bailing_hybrid"
         layer = MagicMock(spec=LinearBase)
@@ -559,7 +563,7 @@ class TestAscendModelSlimConfig(TestBase):
             with self.subTest(module=module):
                 desc = {f"model.layers.{layer_id}.attention.{name}.weight": "W8A8_DYNAMIC" for name in weights}
                 config = AscendModelSlimConfig(desc)
-                configure_quant_config(config, BailingMoeV3ForCausalLM)
+                configure_quant_config(config, bailing_v3.BailingMoeV3ForCausalLM)
                 method = config.get_quant_method(layer, f"model.layers.{layer_id}.self_attn.{module}")
                 self.assertIsInstance(method.quant_method, AscendW8A8DynamicLinearMethod)
 

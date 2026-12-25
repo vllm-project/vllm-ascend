@@ -45,7 +45,7 @@ from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8LinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8fp8_dynamic import AscendW8A8FP8DynamicLinearMethod
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, vllm_version_is
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -1203,6 +1203,9 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.parent_init_patcher.stop()
 
     def _bailing_state(self):
+        if vllm_version_is("0.35.0"):
+            self.skipTest("The Ascend Bailing VL model requires vllm.models.bailing_v3")
+
         from vllm.config import set_current_vllm_config
         from vllm.model_executor.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
 

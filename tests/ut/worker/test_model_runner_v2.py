@@ -1022,6 +1022,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.pp_handler = None
     runner.vllm_config.load_config = runner.load_config
     runner.model_config.dtype = torch.bfloat16
+    runner.model_config.is_hybrid = False
     runner.model_config.logits_processors = None
     runner.model_config.hf_config = SimpleNamespace()
     runner.model_config.hf_text_config = SimpleNamespace()

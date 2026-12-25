@@ -23,6 +23,8 @@ def configure_kv_transfer(config) -> None:
 def register_model():
     from vllm import ModelRegistry
 
+    from vllm_ascend.utils import vllm_version_is
+
     # Keep the plugin usable with vLLM pins predating vllm-project/vllm#75716.
     if "Mistral5ForCausalLM" in ModelRegistry.get_supported_archs():
         from .mistral5.config import register_mistral5_config
@@ -49,10 +51,11 @@ def register_model():
         "Inkling2LoopForConditionalGeneration",
         "vllm_ascend.models.inkling2.loop:AscendInkling2LoopForConditionalGeneration",
     )
-    ModelRegistry.register_model(
-        "BailingMoeV3VLForConditionalGeneration",
-        "vllm_ascend.models.bailing_moe_v3:AscendBailingMoeV3VLForConditionalGeneration",
-    )
+    if not vllm_version_is("0.35.0"):
+        ModelRegistry.register_model(
+            "BailingMoeV3VLForConditionalGeneration",
+            "vllm_ascend.models.bailing_moe_v3:AscendBailingMoeV3VLForConditionalGeneration",
+        )
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",

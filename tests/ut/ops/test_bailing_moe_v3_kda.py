@@ -6,16 +6,23 @@ from unittest.mock import patch
 import pytest
 import torch
 from vllm.forward_context import override_forward_context
-from vllm.models.bailing_v3.common.kda import BailingMoeV3KimiDeltaAttention
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
 from vllm_ascend import utils
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
-from vllm_ascend.ops import bailing_moe_v3_kda as kda
-from vllm_ascend.ops.bailing_moe_v3_kda import AscendBailingMoeV3KimiDeltaAttention
+
+if not utils.vllm_version_is("0.35.0"):
+    from vllm.models.bailing_v3.common.kda import BailingMoeV3KimiDeltaAttention
+
+    from vllm_ascend.ops import bailing_moe_v3_kda as kda
+    from vllm_ascend.ops.bailing_moe_v3_kda import AscendBailingMoeV3KimiDeltaAttention
 
 
 def test_bailing_kda_registration():
+    if utils.vllm_version_is("0.35.0"):
+        assert "BailingMoeV3KimiDeltaAttention" not in utils.REGISTERED_ASCEND_OPS
+        return
+
     assert utils.REGISTERED_ASCEND_OPS[BailingMoeV3KimiDeltaAttention.__name__] is AscendBailingMoeV3KimiDeltaAttention
     layer = BailingMoeV3KimiDeltaAttention.__new__(BailingMoeV3KimiDeltaAttention)
     assert type(layer) is AscendBailingMoeV3KimiDeltaAttention
@@ -25,6 +32,9 @@ def test_bailing_kda_registration():
 
 @pytest.fixture
 def layer(monkeypatch):
+    if utils.vllm_version_is("0.35.0"):
+        pytest.skip("Ascend Bailing KDA requires the upstream dispatch added in vllm#75175")
+
     def init(self):
         torch.nn.Module.__init__(self)
         self.num_speculative_tokens = 2
