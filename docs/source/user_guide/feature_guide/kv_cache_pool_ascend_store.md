@@ -1627,6 +1627,7 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `lookup_rpc_port` | str | No default | Yes | Distinct service identifier (e.g., "0", "1") | Local IPC identifier between pooling scheduler and worker processes. DP replicas within a service are isolated automatically; independently launched services sharing the RPC base directory need unique values. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
+| `kv_pool_key_format` | str | legacy | No | legacy / compact-template-sha256-128 | Object key format for supported AscendStore backends. See [KV pool object key formats](#kv-pool-object-key-formats). |
 | `save_decode_cache` | bool | false | No | true / false | Save complete Decode KV blocks on a consumer. Prefill writes are skipped until Decode saving starts, when missing Prefill ancestors can be filled. Supports blockwise and layerwise transfer. |
 | `enable_lookup` | bool | true on `kv_producer` and `kv_both`; false on `kv_consumer` | No | true / false | Whether this node queries KV Pool for reusable KV. |
 | `use_layerwise` | bool | false | No | true / false | Layer-by-layer KV save/load, supported by both Mooncake and Memcache backends. Decode saving requires `save_decode_cache=true`. |
@@ -1640,6 +1641,56 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
 
 **NOTE:** When using `AscendStoreConnector` together with `MooncakeConnector` (V1) or `MooncakeConnectorV2`, the current TCP port allocations may still overlap ports reserved by other workers or components. This includes V1 worker handshake ports and V2 scheduler control ports. Distinct DP indices do not guarantee disjoint TCP port ranges; check these allocations against worker and component port reservations before deployment. `lookup_rpc_port` only identifies the local IPC endpoint and does not resolve these TCP port conflicts.
+
+### KV pool object key formats
+
+The default `kv_pool_key_format: "legacy"` preserves existing object names. To
+reduce repeated key-template text without maintaining a template-to-ID mapping
+on every scheduler and worker, set the following option in
+`kv_connector_extra_config` on every AscendStore participant that shares a
+pool:
+
+```json
+{
+  "kv_connector": "AscendStoreConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "backend": "memcache",
+    "kv_pool_key_format": "compact-template-sha256-128"
+  }
+}
+```
+
+Any other value raises a configuration error at startup. This option applies
+to MemCache, Mooncake, and Mooncake MemFabric backends constructed through the
+AscendStore scheduler and worker paths. In an ordinary or layerwise full-block
+key, the codec locates exactly one complete `@`-delimited 64-character
+lowercase hash field. Everything before and after that field forms the physical
+key template; individual model, group, rank, PP, layout, PCP, DCP, or future
+coordinate fields are not separately whitelisted. This includes Mooncake plain,
+PP/KVPP, stacked-CP, and hybrid full-key families. It derives a 16-byte shard
+fingerprint from a versioned, domain-separated SHA-256 hash of the complete
+physical key template. The wire key is `~` followed by unpadded Base64URL of
+that fingerprint and the full 32-byte block digest (65 ASCII bytes). Independent
+processes and restarted instances derive the same fingerprint without
+registration RPCs or a block-indexed logical-to-wire key cache.
+
+Partial keys (including hash-looking request IDs), request-scoped tail and
+offload keys, DSpark and other multi-digest keys, keys without a standalone
+digest field, and noncanonical hashes remain unchanged. A fingerprint collision
+observed by one codec instance fails instead of aliasing two templates.
+Detection is neither shared between codec instances nor pool-wide; deployments
+that require an explicit uniqueness guarantee rather than a 128-bit fingerprint
+should retain the legacy format.
+
+Switch every reader and writer together. Existing legacy objects do not match
+compact lookups, so enabling the option requires a cache warm-up and may
+temporarily leave objects in both formats until eviction. Returning to `legacy`
+addresses the original object names again. Native consumers that parse model
+names or hexadecimal hashes from object names must continue using `legacy`
+until they support the compact representation. Directly constructed EC
+MemCache connectors and unrelated KV-P2P Mooncake connectors are not covered
+and continue using their existing keys.
 
 ### ASCEND_GLOBAL_RESOURCE_CONFIG
 

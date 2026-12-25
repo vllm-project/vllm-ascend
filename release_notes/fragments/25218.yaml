@@ -1,0 +1,4 @@
+pr: 25218
+entries:
+  - category: feature
+    text: Users can now opt in to 65-byte object keys for AscendStore MemCache, Mooncake, and Mooncake MemFabric pools by setting `kv_connector_extra_config.kv_pool_key_format` to `"compact-template-sha256-128"` in `--kv-transfer-config` on every pool participant, without manually assigning template IDs; the default `"legacy"` preserves existing behavior. Switch readers and writers together and warm the cache after changing formats.

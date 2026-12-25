@@ -40,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     Backend,
     parse_qos_from_extra_config,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     MemcacheBackend,
@@ -60,6 +61,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_b
     _ssd_setup_kwargs,
     _validate_store_qos,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_layerwise import make_block_key
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_backend import (
     YuanrongBackend,
     YuanrongConfig,
@@ -1512,6 +1514,68 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         results = b.batch_get_start(["a", "b"])
         self.assertEqual(results, [0, -1])
         self.assertIs(type(results[1]), int)
+
+    def test_compact_keys_reach_all_native_store_calls(self):
+        b = self._make_backend()
+        b._key_codec = KVPoolKeyCodec()
+        key = make_block_key("model", "ab" * 32, 0)
+        expected = b._key_codec.encode(key)
+        store = b.store
+        store.batch_is_exist.return_value = [1]
+        store.batch_put_from_multi_buffers.return_value = [0]
+        store.batch_get_into_multi_buffers.return_value = [0]
+        for name in mooncake_module.MOONCAKE_LAYERWISE_CLIENT_METHODS:
+            getattr(store, name).return_value = 0 if name == "batch_get_session_end" else [0]
+
+        b.exists([key])
+        options = object()
+        b._prefetch_conf = SsdPrefetchConf(enabled=True, options=options, knobs={}, use_dict_setup=False)
+        b.exists([key])
+        self.assertEqual(store.batch_is_exist.call_args_list, [call([expected]), call([expected], options)])
+
+        b.put([key], [[100]], [[16]])
+        b.get([key], [[100]], [[16]])
+        b.batch_put_start([key], [16])
+        b.batch_copy_put([key], [[100]], [[16]], [[0]])
+        b.batch_commit([key])
+        b.batch_revoke([key])
+        b.batch_get_start([key])
+        b.batch_copy_get([key], [[100]], [[16]], [[0]])
+        b.batch_get_end([key])
+
+        native_methods = (
+            store.batch_put_from_multi_buffers,
+            store.batch_get_into_multi_buffers,
+            store.batch_put_session_start,
+            store.batch_put_from_multi_buffer_ranges,
+            store.batch_put_session_end,
+            store.batch_put_session_revoke,
+            store.batch_get_session_start,
+            store.batch_get_into_multi_buffer_ranges,
+            store.batch_get_session_end,
+        )
+        for method in native_methods:
+            with self.subTest(native_method=method):
+                self.assertEqual(method.call_args.args[0], [expected])
+
+    def test_compact_collision_escapes_before_native_calls(self):
+        key = make_block_key("model", "ab" * 32, 0)
+        cases = [
+            ("put", ([key], [[100]], [[16]]), "batch_put_from_multi_buffers"),
+            ("get", ([key], [[100]], [[16]]), "batch_get_into_multi_buffers"),
+            ("batch_commit", ([key],), "batch_put_session_end"),
+            ("batch_get_end", ([key],), "batch_get_session_end"),
+        ]
+        for method_name, args, store_method_name in cases:
+            with self.subTest(method=method_name):
+                b = self._make_backend()
+                b._key_codec = KVPoolKeyCodec()
+                with (
+                    patch.object(b._key_codec, "encode", side_effect=ValueError("fingerprint collision")),
+                    self.assertRaisesRegex(ValueError, "fingerprint collision"),
+                ):
+                    getattr(b, method_name)(*args)
+                getattr(b.store, store_method_name).assert_not_called()
 
     def test_layerwise_batch_result_shape_is_rejected(self):
         b = self._make_backend()

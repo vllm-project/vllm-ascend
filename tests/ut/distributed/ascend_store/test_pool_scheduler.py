@@ -59,6 +59,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map, get_backend_class
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
@@ -412,6 +413,19 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
     config.model_config.get_total_num_kv_heads.return_value = 1
     config.model_config.get_num_layers.return_value = 2
     return config
+
+
+@pytest.mark.parametrize("backend_name", ["MemCache", "mooncake", "mooncake_memfabric"])
+def test_scheduler_constructs_store_with_key_codec(backend_name):
+    config = make_config(extra_config={"backend": backend_name})
+    config.kv_transfer_config.kv_connector_extra_config["kv_pool_key_format"] = "compact-template-sha256-128"
+
+    KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+
+    backend_class = get_backend_class(backend_name)
+    call = backend_class.create_scheduler_client.call_args
+    assert call.args == (config.parallel_config,)
+    assert isinstance(call.kwargs["key_codec"], KVPoolKeyCodec)
 
 
 @pytest.mark.parametrize("num_speculative_blocks", [None, 0, 3])

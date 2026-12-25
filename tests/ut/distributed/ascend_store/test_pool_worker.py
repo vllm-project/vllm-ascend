@@ -5778,6 +5778,7 @@ class TestLazyInitGate(unittest.TestCase):
             cache_config=SimpleNamespace(cache_dtype=cache_dtype),
         )
         backend_cls = MagicMock()
+        backend_cls.bind_key_codec.return_value = None
         fake_module = SimpleNamespace(Backend=backend_cls)
         driver = mock_open(read_data=f"Innerversion=99.0.0\nVersion={version}\n")
         if isinstance(version, Exception):
@@ -5807,11 +5808,57 @@ class TestLazyInitGate(unittest.TestCase):
             with self.subTest(version=version), self.assertRaisesRegex(AssertionError, "Decode KV pooling"):
                 self._run_init_backend(False, False, "auto", role="kv_consumer", version=version)
 
+    def test_key_codec_is_injected_during_backend_construction(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.kv_pool_keys import KVPoolKeyCodec
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+
+        backend_types = {
+            "memcache": "MemcacheBackend",
+            "mooncake": "MooncakeBackend",
+            "mooncake_memfabric": "MooncakeMemFabricBackend",
+        }
+        for backend_name, class_name in backend_types.items():
+            with self.subTest(backend=backend_name):
+                worker = KVPoolWorker.__new__(KVPoolWorker)
+                worker.backend = backend_name
+                worker.use_compress = False
+                worker.use_sparse = False
+                worker.hf_config = SimpleNamespace(architectures=[])
+                worker.vllm_config = SimpleNamespace(
+                    kv_transfer_config=SimpleNamespace(
+                        kv_connector_extra_config={"kv_pool_key_format": "compact-template-sha256-128"}
+                    ),
+                    cache_config=SimpleNamespace(cache_dtype="auto"),
+                )
+                backend_cls = MagicMock()
+                codec = KVPoolKeyCodec()
+                backend_cls.bind_key_codec.return_value = codec
+                parallel_config = object()
+                fake_module = SimpleNamespace(**{class_name: backend_cls})
+
+                with (
+                    patch(self.PW + ".backend_map", {backend_name: {"path": "fake_backend", "name": class_name}}),
+                    patch(
+                        self.PW + ".importlib",
+                        SimpleNamespace(import_module=lambda _path, module=fake_module: module),
+                    ),
+                ):
+                    worker._init_backend(parallel_config=parallel_config, extra_config={})
+
+                backend_cls.bind_key_codec.assert_called_once_with(worker.vllm_config)
+                backend_cls.assert_called_once_with(
+                    parallel_config,
+                    lazy_init=False,
+                    extra_config={},
+                    key_codec=codec,
+                )
+
     def test_a5_or_new_hdk_disables_lazy_init(self):
         for a5, version in ((True, "25.5.1"), (False, "26.1.0"), (False, "26.10.0")):
             with self.subTest(a5=a5, version=version):
                 backend = self._run_init_backend(True, False, "auto", role="kv_consumer", a5=a5, version=version)
                 self.assertFalse(backend.call_args.kwargs["lazy_init"])
+                self.assertNotIn("key_codec", backend.call_args.kwargs)
 
     def test_unknown_driver_keeps_model_gate(self):
         for version in ("", OSError("driver unavailable")):

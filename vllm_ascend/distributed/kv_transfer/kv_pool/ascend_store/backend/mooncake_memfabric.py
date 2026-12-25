@@ -97,11 +97,12 @@ class MooncakeMemFabricBackend(MooncakeBackend):
         store = self.store
         if store is None:
             raise RuntimeError("Open the Mooncake Store before submitting a transfer")
+        wire_keys = self._wire_keys(keys)
         try:
             if put:
-                raw = store.batch_put_from_multi_buffers(keys, addrs, sizes, self._build_replicate_config())
+                raw = store.batch_put_from_multi_buffers(wire_keys, addrs, sizes, self._build_replicate_config())
             else:
-                raw = store.batch_get_into_multi_buffers(keys, addrs, sizes)
+                raw = store.batch_get_into_multi_buffers(wire_keys, addrs, sizes)
             values = require_aligned_batch_results("MemFabric Store transfer", keys, raw)
             if any(value < 0 or (put and value != 0) for value in values):
                 raise RuntimeError(f"Unconfirmed MemFabric transfer results: {values}")
