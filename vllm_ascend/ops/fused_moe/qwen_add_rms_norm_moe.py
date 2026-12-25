@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Automatic Qwen residual/norm/MoE fusion for dedicated prefill nodes.
 
-Fingerprint physical bytes while weights are logical ND; after normal NZ
-conversion expose verified, non-owning ND descriptors over the same allocation.
-The original GMM descriptors and parameters remain intact for fallback.
+Use the W4A8 loader's final NZ storage for FlashInfer and keep the original
+GMM parameters and descriptors intact for fallback.
 """
 
-import hashlib
 import math
 import weakref
 from collections.abc import Callable
-from dataclasses import dataclass
 from functools import partial
 
 import torch
@@ -24,8 +21,7 @@ from vllm_ascend.quantization.quant_type import QuantType
 MAX_TOKENS = 32768
 NZ_K = 16
 NZ_N = 64
-INT4_PER_BYTE = 2
-INT4_OFFSET = 8
+INT4_PER_INT32 = 8
 QWEN_A3_KERNEL = "ascendc/fused_moe/add_rms_norm_moe/catlass/op_package/Ascend910C"
 
 
@@ -148,79 +144,6 @@ def load_backend() -> Callable:
     return partial(add_rms_norm_moe, kernel_id=QWEN_A3_KERNEL)
 
 
-def pack_nz(packed: torch.Tensor) -> torch.Tensor:
-    """Logical [E,K,N/2] packed INT4 bytes -> ND INT32 physical NZ."""
-    if packed.dtype != torch.int8 or packed.ndim != 3:
-        raise UnsupportedQwenMoE("weight_layout")
-    experts, k, half_n = packed.shape
-    n = INT4_PER_BYTE * half_n
-    if k % NZ_K or n % NZ_N:
-        raise UnsupportedQwenMoE("weight_alignment")
-    return (
-        packed.reshape(experts, k // NZ_K, NZ_K, n // NZ_N, NZ_N // INT4_PER_BYTE)
-        .permute(0, 3, 1, 2, 4)
-        .contiguous()
-        .view(torch.int32)
-    )
-
-
-def validate_assist(
-    packed: torch.Tensor, scale: torch.Tensor, assist: torch.Tensor, *, fingerprint: bool = False
-) -> tuple[str, ...]:
-    """Copy each weight once and unpack one expert at a time on the CPU."""
-    experts, _, half_n = packed.shape
-    n = INT4_PER_BYTE * half_n
-    if scale.dtype != torch.int64 or assist.dtype != torch.float32:
-        raise UnsupportedQwenMoE("scale_dtype")
-    if scale.numel() != experts * n or assist.numel() != experts * n:
-        raise UnsupportedQwenMoE("scale_shape")
-    bits = scale.detach().reshape(experts, n).cpu()
-    actual = assist.detach().reshape(experts, n).cpu()
-    if torch.any(bits >> 32):
-        raise UnsupportedQwenMoE("scale_bits")
-    scales = bits.to(torch.int32).view(torch.float32)
-    if not torch.isfinite(scales).all() or not torch.all(scales > 0):
-        raise UnsupportedQwenMoE("scale_values")
-    packed_cpu = packed.detach().cpu()
-    digests = []
-    for expert in range(experts):
-        cpu_bytes = packed_cpu[expert]
-        raw = cpu_bytes.to(torch.int32)
-        low, high = raw & 15, (raw >> 4) & 15
-        low = torch.where(low >= INT4_OFFSET, low - 16, low)
-        high = torch.where(high >= INT4_OFFSET, high - 16, high)
-        sums = torch.stack((low.sum(0), high.sum(0)), dim=-1).reshape(n).float()
-        expected = INT4_OFFSET * sums * scales[expert]
-        if not torch.allclose(actual[expert], expected, rtol=1e-4, atol=1e-5):
-            raise UnsupportedQwenMoE("assist_semantics")
-        if fingerprint:
-            physical = pack_nz(cpu_bytes.unsqueeze(0))
-            digests.append(byte_digest(physical))
-    return tuple(digests)
-
-
-def byte_digest(cpu_tensor: torch.Tensor) -> str:
-    return hashlib.sha256(cpu_tensor.contiguous().numpy().tobytes()).hexdigest()
-
-
-@dataclass(frozen=True)
-class WeightLayout:
-    shape: tuple[int, ...]
-    digests: tuple[str, ...]
-
-
-def capture_expert_layouts(layer) -> dict[str, WeightLayout]:
-    layouts = {}
-    for stem, weight, scale, assist in (
-        ("w13", layer.w13_weight, layer.w13_weight_scale, layer.w13_scale_bias),
-        ("w2", layer.w2_weight, layer.w2_weight_scale, layer.w2_scale_bias),
-    ):
-        experts, k, half_n = weight.shape
-        shape = (experts, 2 * half_n // NZ_N, k // NZ_K, NZ_K, NZ_N // 8)
-        layouts[stem] = WeightLayout(shape, validate_assist(weight, scale, assist, fingerprint=True))
-    return layouts
-
-
 def raw_view_api():
     import torch_npu
 
@@ -241,10 +164,11 @@ def alias_nz_storage(weight: torch.Tensor, shape: tuple[int, ...]) -> torch.Tens
     import torch_npu
 
     core = raw_view_api()
-    expected_bytes = math.prod(shape) * torch.empty((), dtype=torch.int32).element_size()
+    expected_bytes = math.prod(shape) * weight.element_size()
     if (
         weight.dtype != torch.int32
         or weight.device.type != "npu"
+        or not weight.is_contiguous()
         or weight.storage_offset() != 0
         or weight.untyped_storage().nbytes() != expected_bytes
         or torch_npu.get_npu_format(weight) != 29
@@ -272,22 +196,22 @@ def alias_nz_storage(weight: torch.Tensor, shape: tuple[int, ...]) -> torch.Tens
     return alias
 
 
-class ExpertCarriers(torch.nn.Module):
-    def __init__(self, layer, layouts: dict[str, WeightLayout]):
-        super().__init__()
-        # Raw aliases have no deleter. Detached owners retain the allocator's
-        # original allocations even if the parameter's .data is replaced.
+class ExpertCarriers:
+    """Keep the original allocations alive for the lifetime of both ND aliases."""
+
+    def __init__(self, layer):
         self._owners = (layer.w13_weight.detach(), layer.w2_weight.detach())
         self._sources = (weakref.ref(layer.w13_weight), weakref.ref(layer.w2_weight))
-        for stem, owner in zip(("w13", "w2"), self._owners):
-            layout = layouts[stem]
-            alias = alias_nz_storage(owner, layout.shape)
-            if len(layout.digests) != layout.shape[0]:
-                raise UnsupportedQwenMoE("nz_fingerprint_shape")
-            # Stage one weight at a time and compare every expert on the CPU.
-            if any(byte_digest(expert) != expected for expert, expected in zip(alias.detach().cpu(), layout.digests)):
-                raise UnsupportedQwenMoE("nz_physical_bytes_mismatch")
-            self.register_buffer(stem, alias, persistent=False)
+        self.w13, self.w2 = (self._view(weight) for weight in self._owners)
+
+    @staticmethod
+    def _view(weight: torch.Tensor) -> torch.Tensor:
+        # The W4A8 loader packs eight INT4 channels per INT32 after the NZ cast.
+        e, k, packed_n = weight.shape
+        n = packed_n * INT4_PER_INT32
+        if k % NZ_K or n % NZ_N:
+            raise UnsupportedQwenMoE("weight_alignment")
+        return alias_nz_storage(weight, (e, n // NZ_N, k // NZ_K, NZ_K, NZ_N // INT4_PER_INT32))
 
     def is_current(self) -> bool:
         for reference, owner in zip(self._sources, self._owners):
@@ -301,46 +225,6 @@ class ExpertCarriers(torch.nn.Module):
             ):
                 return False
         return True
-
-
-def prepare_expert_carriers(layer, config) -> None:
-    """Called after logical weight processing, BEFORE the existing NZ cast."""
-    # A failed reload must not reuse the previous weights' verified aliases.
-    if hasattr(layer, "_qwen_moe_carriers"):
-        del layer._qwen_moe_carriers
-    if configuration_reason(config) is not None:
-        return
-    try:
-        if not is_local_moe(layer.moe_config):
-            return
-        load_backend()
-        raw_view_api()
-        # Do not allocate for a sharded/draft shape that cannot use this ABI.
-        e, h, half_gu = layer.w13_weight.shape
-        i = half_gu
-        if h not in (2048, 4096) or i not in (512, 1024) or e not in (256, 512):
-            raise UnsupportedQwenMoE("unsupported_shape")
-        if tuple(layer.w2_weight.shape) != (e, i, h // INT4_PER_BYTE):
-            raise UnsupportedQwenMoE("weight_shape")
-        # Host metadata only. Actual aliases are bound AFTER original GMM NZ
-        # conversion, so that they point at the exact fallback allocations.
-        layer._qwen_moe_layouts = capture_expert_layouts(layer)
-    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as exc:
-        # Never disturb normal weight loading when an optional prerequisite is missing.
-        layer._qwen_moe_prepare_error = str(exc)
-
-
-def finalize_expert_carriers(layer) -> None:
-    layouts = getattr(layer, "_qwen_moe_layouts", None)
-    if layouts is None:
-        return
-    try:
-        layer._qwen_moe_carriers = ExpertCarriers(layer, layouts)
-    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as exc:
-        layer._qwen_moe_prepare_error = str(exc)
-        # No persistent duplicate is retained; original GMM stays usable.
-    finally:
-        del layer._qwen_moe_layouts
 
 
 def layer_reason(decoder) -> str | None:
@@ -359,8 +243,6 @@ def layer_reason(decoder) -> str | None:
         return "sequence_parallel"
     if mlp.tp_size != 1 or mlp.ep_size != 1 or not is_local_moe(runner.moe_config):
         return "parallel_collective_required"
-    if not hasattr(routed, "_qwen_moe_carriers"):
-        return "weight_layout: " + getattr(routed, "_qwen_moe_prepare_error", "carriers not prepared")
     router = runner.router
     if (
         router.scoring_func != "softmax"
@@ -412,7 +294,7 @@ class QwenMoEAdapter(torch.nn.Module):
         self._fallback_reasons: set[str] = set()
         mlp = decoder.mlp
         routed = mlp.experts.routed_experts
-        carriers = routed._qwen_moe_carriers
+        carriers = ExpertCarriers(routed)
         self._carrier_storage = carriers
         shared = mlp.shared_expert
         self.top_k = mlp.experts.router.top_k
@@ -438,10 +320,10 @@ class QwenMoEAdapter(torch.nn.Module):
         shapes = (
             (h,),
             (e, h),
-            (e, 2 * i // NZ_N, h // NZ_K, NZ_K, NZ_N // 8),
+            (e, 2 * i // NZ_N, h // NZ_K, NZ_K, NZ_N // INT4_PER_INT32),
             (e, 2 * i),
             (e, 2 * i),
-            (e, h // NZ_N, i // NZ_K, NZ_K, NZ_N // 8),
+            (e, h // NZ_N, i // NZ_K, NZ_K, NZ_N // INT4_PER_INT32),
             (e, h),
             (e, h),
             (2 * i, h),
@@ -578,9 +460,6 @@ def initialize_qwen_moe_adapters(model, config) -> None:
             adapter = QwenMoEAdapter(decoder, load_backend())
         except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as exc:
             logger.info("Qwen fused MoE fallback for %s: %s", name, exc)
-            routed = getattr(decoder.mlp.experts, "routed_experts", None)
-            if routed is not None and hasattr(routed, "_qwen_moe_carriers"):
-                del routed._qwen_moe_carriers
             continue
         adapter.layer_name = layer_name
         bind_qwen_moe_adapter(decoder, adapter)

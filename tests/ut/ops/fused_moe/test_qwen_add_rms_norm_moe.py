@@ -68,13 +68,9 @@ def make_decoder():
     def tensor(shape, dtype=torch.bfloat16):
         return torch.empty(shape, dtype=dtype, device="meta")
 
-    carriers = NS(
-        w13=tensor((256, 16, 128, 16, 8), torch.int32),
-        w2=tensor((256, 32, 32, 16, 8), torch.int32),
-        is_current=lambda: True,
-    )
     routed = NS(
-        _qwen_moe_carriers=carriers,
+        w13_weight=tensor((256, 2048, 128), torch.int32),
+        w2_weight=tensor((256, 512, 256), torch.int32),
         quant_type="W4A8",
         activation="silu",
         apply_router_weight_on_input=False,
@@ -131,6 +127,10 @@ class TestQwenMoEAdapter(unittest.TestCase):
         cls.op = load_adapter()
 
     def setUp(self):
+        # CPU and meta tensors emulate the physical allocation with a regular view.
+        alias = patch.object(self.op, "alias_nz_storage", side_effect=lambda owner, shape: owner.view(shape))
+        self.alias = alias.start()
+        self.addCleanup(alias.stop)
         self.op.get_ascend_config.return_value = NS(
             enable_force_eplb=False, enable_fused_mc2=0, expert_offload_config=NS(enabled=False)
         )
@@ -175,11 +175,9 @@ class TestQwenMoEAdapter(unittest.TestCase):
 
     def assert_skips_fusion(self, config):
         model = Mock()
-        layer = NS(moe_config=make_decoder().mlp.experts.moe_config)
         with patch.object(self.op, "load_backend") as backend:
-            self.op.prepare_expert_carriers(layer, config)
             self.op.initialize_qwen_moe_adapters(model, config)
-        self.assertFalse(hasattr(layer, "_qwen_moe_layouts"))
+        self.alias.assert_not_called()
         self.assertEqual(config.compilation_config.static_forward_context, {})
         model.named_modules.assert_not_called()
         backend.assert_not_called()
@@ -213,8 +211,6 @@ class TestQwenMoEAdapter(unittest.TestCase):
                     patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}),
                     patch.object(self.op, "load_backend") as backend,
                 ):
-                    if target == "moe":
-                        self.op.prepare_expert_carriers(NS(moe_config=moe), config)
                     self.op.initialize_qwen_moe_adapters(model, config)
                 backend.assert_not_called()
                 self.assertIs(layer.post_attention_layernorm.forward, norm)
@@ -296,113 +292,96 @@ class TestQwenMoEAdapter(unittest.TestCase):
         self.assertEqual(len(graphs), 1)
         self.assertEqual(sum(n.target == op for n in graphs[0].graph.nodes), 1)
 
-    def test_nz_round_trip_including_signed_nibbles(self):
-        # Multiple E/K/N blocks detect permutations a uniform tensor cannot.
-        packed = torch.arange(2 * 32 * 64).to(torch.int8).reshape(2, 32, 64)
-        original = packed.clone()
-        carrier = self.op.pack_nz(packed)
-        self.assertEqual(carrier.shape, (2, 2, 2, 16, 8))
-        recovered = carrier.view(torch.int8).permute(0, 2, 3, 1, 4).contiguous().reshape_as(packed)
-        torch.testing.assert_close(recovered, packed, rtol=0, atol=0)
-        torch.testing.assert_close(packed, original, rtol=0, atol=0)
-
-    def shared_storage_layer(self):
+    def test_packed_nz_views_preserve_signed_values_and_scale_bias(self):
+        # Reference layout for two experts with multiple K and N tiles.
         layer = torch.nn.Module()
-        for stem, k, n in (("w13", 32, 128), ("w2", 16, 64)):
-            signed = (torch.arange(2 * k * n).reshape(2, k, n) % 16 - 8).to(torch.int8)
+        expected = {}
+        for stem, k, n in (("w13", 32, 128), ("w2", 64, 64)):
+            signed = torch.randint(-8, 8, (2, k, n), dtype=torch.int8, generator=torch.Generator().manual_seed(k))
             packed = (signed[..., ::2] & 15) | (signed[..., 1::2] << 4)
-            scale = torch.full((2, n), 0.125).view(torch.int32).to(torch.int64)
-            assist = signed.sum(1).float()
-            layer.register_parameter(stem + "_weight", torch.nn.Parameter(packed, requires_grad=False))
-            setattr(layer, stem + "_weight_scale", scale)
-            setattr(layer, stem + "_scale_bias", assist)
-        layouts = self.op.capture_expert_layouts(layer)
-        # Emulate the GMM's final physical bytes using CPU tensors. The NPU
-        # descriptor reconstruction itself is exercised by the A3 test.
-        for stem in ("w13", "w2"):
-            parameter = getattr(layer, stem + "_weight")
-            parameter.data = self.op.pack_nz(parameter.data).flatten()
-        return layer, layouts
+            physical = packed.reshape(2, k // 16, 16, n // 64, 32).permute(0, 3, 1, 2, 4)
+            weight = physical.contiguous().view(torch.int32).reshape(2, k, n // 8)
+            layer.register_parameter(stem + "_weight", torch.nn.Parameter(weight, requires_grad=False))
+            scale = torch.linspace(0.125, 1.0, n).repeat(2, 1)
+            setattr(layer, stem + "_weight_scale", scale.view(torch.int32).to(torch.int64))
+            setattr(layer, stem + "_scale_bias", 8 * (signed.float() * scale[:, None, :]).sum(1))
+            expected[stem] = signed
 
-    def test_weights_are_copied_once_per_tensor(self):
-        copies = []
-        original_cpu = torch.Tensor.cpu
-
-        def record_copy(tensor):
-            if tensor.dtype in (torch.int8, torch.int32):
-                copies.append(tuple(tensor.shape))
-            return original_cpu(tensor)
-
-        with (
-            patch.object(torch.Tensor, "cpu", record_copy),
-            patch.object(self.op, "alias_nz_storage", side_effect=lambda owner, shape: owner.view(shape)),
-        ):
-            layer, layouts = self.shared_storage_layer()
-            self.op.ExpertCarriers(layer, layouts)
-        self.assertEqual(copies, [(2, 32, 64), (2, 16, 32), layouts["w13"].shape, layouts["w2"].shape])
-
-    def test_carriers_share_original_allocation_and_keep_it_alive(self):
-        layer, layouts = self.shared_storage_layer()
-        with patch.object(self.op, "alias_nz_storage", side_effect=lambda owner, shape: owner.view(shape)):
-            carriers = self.op.ExpertCarriers(layer, layouts)
+        carriers = self.op.ExpertCarriers(layer)
         self.assertTrue(carriers.is_current())
-        for stem in ("w13", "w2"):
+        for stem, signed in expected.items():
             original, alias = getattr(layer, stem + "_weight"), getattr(carriers, stem)
             self.assertEqual(original.data_ptr(), alias.data_ptr())
-            self.assertEqual(original.untyped_storage().nbytes(), alias.untyped_storage().nbytes())
-        self.assertEqual(carriers.state_dict(), {})
+            e, k, n = signed.shape
+            self.assertEqual(alias.shape, (e, n // 64, k // 16, 16, 8))
+            packed = alias.view(torch.int8).permute(0, 2, 3, 1, 4).reshape(e, k, n // 2)
+            unpacked = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
+            unpacked = torch.where(unpacked >= 8, unpacked - 16, unpacked)
+            torch.testing.assert_close(unpacked, signed)
+            scale = getattr(layer, stem + "_weight_scale").to(torch.int32).view(torch.float32)
+            torch.testing.assert_close(
+                8 * unpacked.sum(1) * scale, getattr(layer, stem + "_scale_bias"), atol=1e-4, rtol=1e-5
+            )
+
         original_bytes = carriers.w13.clone()
-        # Changing a source parameter's storage must force call-time fallback,
-        # while the old alias remains safe (its detached owner is retained).
         layer.w13_weight.data = layer.w13_weight.data.clone()
         self.assertFalse(carriers.is_current())
         torch.testing.assert_close(carriers.w13, original_bytes, rtol=0, atol=0)
 
-    def test_last_expert_mismatch_disables_aliases_without_touching_original(self):
-        layer, layouts = self.shared_storage_layer()
-        layer.w2_weight.data[-1] ^= 1
-        before = layer.w2_weight.clone()
-        pointer = layer.w2_weight.data_ptr()
-        layer._qwen_moe_layouts = layouts
-        with patch.object(self.op, "alias_nz_storage", side_effect=lambda owner, shape: owner.view(shape)):
-            self.op.finalize_expert_carriers(layer)
-        self.assertFalse(hasattr(layer, "_qwen_moe_carriers"))
-        self.assertFalse(hasattr(layer, "_qwen_moe_layouts"))
-        self.assertIn("nz_physical_bytes_mismatch", layer._qwen_moe_prepare_error)
-        self.assertEqual(layer.w2_weight.data_ptr(), pointer)
-        torch.testing.assert_close(layer.w2_weight, before, rtol=0, atol=0)
+    def test_no_host_transfer_during_binding(self):
+        decoder = make_decoder()
+        with patch.object(torch.Tensor, "cpu", side_effect=AssertionError("unexpected host copy")):
+            self.op.QwenMoEAdapter(decoder, Mock())
+        self.assertEqual(self.alias.call_count, 2)
 
-    def test_alias_api_unavailable_falls_back_without_weight_copy(self):
-        layer, layouts = self.shared_storage_layer()
-        layer._qwen_moe_layouts = layouts
-        with patch.dict(sys.modules, {"torch_npu": NS(_C=NS())}):
-            with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "raw_storage_alias_api_unavailable"):
-                self.op.raw_view_api()
-            self.op.finalize_expert_carriers(layer)
-        self.assertFalse(hasattr(layer, "_qwen_moe_carriers"))
-        self.assertFalse(hasattr(layer, "_qwen_moe_layouts"))
+    def test_missing_alias_api(self):
+        with (
+            patch.dict(sys.modules, {"torch_npu": NS(_C=NS())}),
+            self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "raw_storage_alias_api_unavailable"),
+        ):
+            self.op.raw_view_api()
+
+    def test_failed_second_alias_preserves_original_layer(self):
+        layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
+        layer = layer_type(**make_decoder().__dict__)
+        model = NS(named_modules=lambda: [("layers.0", layer)])
+        config = make_config()
+        norm, mlp = layer.post_attention_layernorm.forward, layer.mlp.forward
+        self.alias.side_effect = [Mock(), self.op.UnsupportedQwenMoE("nz_storage_geometry")]
+        with (
+            patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}),
+            patch.object(self.op, "load_backend", return_value=Mock()),
+        ):
+            self.op.initialize_qwen_moe_adapters(model, config)
+        self.assertEqual(self.alias.call_count, 2)
+        self.assertIs(layer.post_attention_layernorm.forward, norm)
+        self.assertIs(layer.mlp.forward, mlp)
+        self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
+        self.assertEqual(config.compilation_config.static_forward_context, {})
 
     def test_changed_weight_storage_uses_original_path(self):
         decoder = make_decoder()
-        decoder.mlp.experts.routed_experts._qwen_moe_carriers.is_current = lambda: False
         adapter = self.op.QwenMoEAdapter(decoder, Mock())
+        decoder.mlp.experts.routed_experts.w2_weight = torch.empty(0, dtype=torch.int32, device="meta")
         x = torch.empty((4, 2048), device="meta", dtype=torch.bfloat16)
         self.assertFalse(adapter.can_run(x, x))
         adapter.backend.assert_not_called()
 
     def test_invalid_weight_layout(self):
-        for tensor in (torch.empty(2, 16, 32), torch.empty(2, 15, 32, dtype=torch.int8)):
-            with self.assertRaises(self.op.UnsupportedQwenMoE):
-                self.op.pack_nz(tensor)
+        for shape in ((256, 2047, 128), (256, 2048, 127)):
+            layer = make_decoder().mlp.experts.routed_experts
+            layer.w13_weight = torch.empty(shape, dtype=torch.int32, device="meta")
+            with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "weight_alignment"):
+                self.op.ExpertCarriers(layer)
+        self.alias.assert_not_called()
 
-    def test_assist_checks_signed_int4_and_scale_bits(self):
-        packed = torch.tensor([[[0x78, -15]]], dtype=torch.int8)  # [-8,7,1,-1]
-        scale = torch.full((1, 4), 0.125).view(torch.int32).to(torch.int64)
-        assist = torch.tensor([[-8, 7, 1, -1]], dtype=torch.float32)
-        self.op.validate_assist(packed, scale, assist)
-        for bad_scale, bad_assist in ((scale | (1 << 32), assist), (scale, assist + 1)):
-            with self.assertRaises(self.op.UnsupportedQwenMoE):
-                self.op.validate_assist(packed, bad_scale, bad_assist)
+    def test_invalid_quantization_metadata(self):
+        for attr, dtype in (("w13_weight_scale", torch.float32), ("w2_scale_bias", torch.int32)):
+            decoder = make_decoder()
+            routed = decoder.mlp.experts.routed_experts
+            setattr(routed, attr, getattr(routed, attr).to(dtype))
+            with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "shape_dtype_device"):
+                self.op.QwenMoEAdapter(decoder, Mock())
 
     def test_gemma_gamma_matches_bf16_expression(self):
         norm = NS(weight=torch.tensor([-1.0, -0.2, 0.0, 0.7], dtype=torch.bfloat16))
@@ -423,9 +402,11 @@ class TestQwenMoEAdapter(unittest.TestCase):
         self.assertIs(args[1], residual)
         self.assertEqual(args[8].shape, (256, 2048))  # down scale, not assist
         self.assertEqual(args[9].dtype, torch.float32)
-        carriers = decoder.mlp.experts.routed_experts._qwen_moe_carriers
-        self.assertEqual(args[4].untyped_storage()._cdata, carriers.w13.untyped_storage()._cdata)
-        self.assertEqual(args[7].untyped_storage()._cdata, carriers.w2.untyped_storage()._cdata)
+        routed = decoder.mlp.experts.routed_experts
+        for start, stem in ((4, "w13"), (7, "w2")):
+            for offset, suffix in enumerate(("_weight", "_weight_scale", "_scale_bias")):
+                source = getattr(routed, stem + suffix)
+                self.assertEqual(args[start + offset].untyped_storage()._cdata, source.untyped_storage()._cdata)
         y, r = kwargs.pop("out")
         self.assertIsNot(y, r)
         for output in (y, r):
@@ -437,9 +418,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
 
     def test_d_local_i256_is_rejected(self):
         decoder = make_decoder()
-        decoder.mlp.experts.routed_experts._qwen_moe_carriers.w13 = torch.empty(
-            (256, 8, 128, 16, 8), dtype=torch.int32, device="meta"
-        )
+        decoder.mlp.experts.routed_experts.w13_weight = torch.empty((256, 2048, 64), dtype=torch.int32, device="meta")
         with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "parameter_2"):
             self.op.QwenMoEAdapter(decoder, Mock())
 
@@ -501,7 +480,8 @@ class TestQwenMoEAdapter(unittest.TestCase):
         self.assertEqual(self.op.layer_reason(decoder), "quant_scheme")
 
     def test_dynamic_guards(self):
-        adapter = self.op.QwenMoEAdapter(make_decoder(), Mock())
+        decoder = make_decoder()
+        adapter = self.op.QwenMoEAdapter(decoder, Mock())
         for t in (1, 4, 112, 120, 128, 32768):
             x = torch.empty((t, 2048), dtype=torch.bfloat16, device="meta")
             self.assertTrue(adapter.can_run(x, x.clone()))
@@ -523,7 +503,8 @@ class TestQwenMoEAdapter(unittest.TestCase):
         adapter.backend.assert_not_called()
 
     def test_profile_includes_fused_workspace(self):
-        adapter = self.op.QwenMoEAdapter(make_decoder(), Mock(return_value=("y", "r")))
+        decoder = make_decoder()
+        adapter = self.op.QwenMoEAdapter(decoder, Mock(return_value=("y", "r")))
         context = NS(_EXTRA_CTX=NS(in_profile_run=True), get_mrv2_in_profile_run=lambda: True)
         self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": NS(_qwen_moe_adapter=adapter)})
         x = torch.empty((32768, 2048), dtype=torch.bfloat16, device="meta")
@@ -538,14 +519,10 @@ class TestQwenMoEAdapter(unittest.TestCase):
             adapter(torch.empty(0), torch.empty(0))
         backend.assert_called_once()
 
-    def test_standalone_weight_conversion_does_not_require_worker_config(self):
-        with (
-            patch.object(self.op, "get_ascend_config", side_effect=RuntimeError("not initialized")),
-            patch.object(self.op, "load_backend") as backend,
-        ):
-            self.op.prepare_expert_carriers(NS(), None)
-            self.op.prepare_expert_carriers(NS(), make_config())
-        backend.assert_not_called()
+    def test_missing_worker_config_skips_binding(self):
+        with patch.object(self.op, "get_ascend_config", side_effect=RuntimeError("not initialized")):
+            self.assert_skips_fusion(make_config())
+            self.assertEqual(self.op.configuration_reason(None), "not_prefill_node")
 
     def test_initialization_does_not_prepare_mtp(self):
         layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
@@ -567,24 +544,24 @@ class TestQwenMoEAdapter(unittest.TestCase):
         context = config.compilation_config.static_forward_context
         norm, mlp = layer.post_attention_layernorm.forward, layer.mlp.forward
         routed = layer.mlp.experts.routed_experts
-        routed.moe_config = layer.mlp.experts.moe_config
         with (
             patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}),
             patch.object(self.op, "load_backend", return_value=Mock()) as backend,
         ):
             self.op.initialize_qwen_moe_adapters(model, config)
             name = layer._qwen_moe_adapter.layer_name
-            routed._qwen_moe_carriers = make_decoder().mlp.experts.routed_experts._qwen_moe_carriers
+            old = layer._qwen_moe_adapter
+            routed.w13_weight = torch.empty_like(routed.w13_weight)
             self.op.initialize_qwen_moe_adapters(model, config)
             adapter = layer._qwen_moe_adapter
-            self.assertIs(adapter._carrier_storage, routed._qwen_moe_carriers)
+            self.assertIsNot(adapter, old)
+            self.assertEqual(adapter.arg_2.untyped_storage()._cdata, routed.w13_weight.untyped_storage()._cdata)
+            self.assertNotEqual(adapter.arg_2.untyped_storage()._cdata, old.arg_2.untyped_storage()._cdata)
             self.assertIs(adapter.original_norm, norm)
             self.assertIs(adapter.original_mlp, mlp)
             self.assertEqual(context, {name: layer})
 
             backend.side_effect = self.op.UnsupportedQwenMoE("missing CAPTURE_SAFE")
-            self.op.prepare_expert_carriers(routed, config)
-            self.assertFalse(hasattr(routed, "_qwen_moe_carriers"))
             self.op.initialize_qwen_moe_adapters(model, config)
             self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
             self.assertIs(layer.post_attention_layernorm.forward, norm)
@@ -607,7 +584,6 @@ class TestQwenMoEAdapter(unittest.TestCase):
             with patch.object(self.op, "load_backend", side_effect=self.op.UnsupportedQwenMoE("missing CAPTURE_SAFE")):
                 self.op.initialize_qwen_moe_adapters(model, make_config())
                 self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
-                self.assertFalse(hasattr(layer.mlp.experts.routed_experts, "_qwen_moe_carriers"))
 
 
 if __name__ == "__main__":
