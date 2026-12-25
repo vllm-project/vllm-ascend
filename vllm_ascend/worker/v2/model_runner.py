@@ -42,6 +42,7 @@ from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
@@ -79,7 +80,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -140,6 +141,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
+    build_extensible_committed_views,
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
@@ -497,6 +499,22 @@ class NPUModelRunner(GPUModelRunner):
         )
         scale_pages = MXFPScalePages(layers.values(), num_blocks)
         self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
+
+    def build_extensible_committed_views(self, layout: KVCacheLayout) -> dict[str, Any]:
+        assert self.extensible_kv_cache is not None
+        return build_extensible_committed_views(
+            self.extensible_kv_cache, self.kv_cache_config, layout, self.kernel_block_sizes, self.vllm_config
+        )
+
+    def get_extensible_kv_cache_bind_attn_groups(self):
+        # Ascend component views already use kernel blocks.
+        if self.vllm_config.attention_config.hisparse_config is None:
+            return ()
+        return [
+            group
+            for group in super().get_extensible_kv_cache_bind_attn_groups()
+            if not isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec)
+        ]
 
     def _initialize_kv_cache_upstream(
         self,

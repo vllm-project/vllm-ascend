@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
 from contextlib import AbstractContextManager
-from dataclasses import replace
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -203,12 +202,12 @@ def initialize_kv_cache(
 
         layout = self.cache_config.get_resolved_kv_cache_layout()
         _, _, groups = _resolve_cache_attention_groups(self.vllm_config, kv_cache_config, self.kernel_block_sizes)
-        layers, segments = plan_extensible_segments(
+        placement = plan_extensible_segments(
             kv_cache_config, layout, groups, self.kernel_block_sizes, granule_size(self.device.index)
         )
-        kv_cache_config.kv_cache_tensors = layers
+        kv_cache_config.kv_cache_tensors = placement.kv_cache_tensors
         self.extensible_kv_cache = upstream.ExtensibleKVCache(
-            replace(kv_cache_config, kv_cache_tensors=segments),
+            placement,
             self.device,
             layout,
             export_handle_types=upstream.kv_cache_export_handle_types(self.vllm_config),

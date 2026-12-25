@@ -1511,7 +1511,7 @@ def _resolve_cache_attention_groups(
 
 
 if not vllm_version_is("0.35.0"):
-    from vllm.v1.kv_cache_interface import KVCacheMemory, KVCacheViews
+    from vllm.v1.kv_cache_interface import KVCacheBlockSpan, KVCacheMemory, KVCacheViews
     from vllm.v1.worker.utils import layer_kernel_block_size
 
     class _SplitKVCacheViews(KVCacheViews):
@@ -1575,6 +1575,27 @@ class _ComponentTensor(KVCacheTensor):
     """Runner placement for one layer with independently mapped component planes."""
 
     component_offsets: tuple[int, ...] = ()
+    component_strides: tuple[int, ...] = ()
+
+
+class _ComponentPlacement(KVCacheConfig):
+    """Physical spans of the layer-compact, device-only Ascend reservation."""
+
+    def layer_spans(self, layout: KVCacheLayout) -> dict[str, tuple["KVCacheBlockSpan", ...]]:
+        spans = {}
+        for tensor in self.kv_cache_tensors:
+            # Each descriptor represents one layer. Its planes may be padded apart.
+            (name,) = tensor.layers
+            if isinstance(tensor, _ComponentTensor):
+                parts = tuple(zip(tensor.component_offsets, tensor.component_strides, strict=True))
+            else:
+                parts = ((0, tensor.block_stride),)
+            spans[name] = tuple(KVCacheBlockSpan(0, tensor.offset + offset, stride, stride) for offset, stride in parts)
+        return spans
+
+    def segments(self, layout: KVCacheLayout) -> tuple["KVCacheBlockSpan", ...]:
+        # Aliases share one set of physical segments.
+        return tuple(sorted({span for spans in self.layer_spans(layout).values() for span in spans}))
 
 
 def plan_extensible_segments(
@@ -1583,8 +1604,8 @@ def plan_extensible_segments(
     groups: Sequence[AttentionGroup],
     kernel_block_sizes: Sequence[int],
     granule: int,
-) -> tuple[list[KVCacheTensor], list[KVCacheTensor]]:
-    """Return logical layer placements and physical VMM segments for the same reservation.
+) -> KVCacheConfig:
+    """Plan logical layer placements and physical VMM segments for the same reservation.
 
     GPUWorker has already padded layer starts. Only split planes need additional
     padding. Keep aliases of a physical slot together and count its bytes once.
@@ -1609,27 +1630,25 @@ def plan_extensible_segments(
 
     tensors = config.kv_cache_tensors
     if not strides:
-        return tensors, tensors
-    slots: dict[int, tuple[str, tuple[int, ...]]] = {}
+        return config
+    slots: dict[int, tuple[int, ...]] = {}
     for tensor in tensors:
         for i, name in enumerate(tensor.layers):
             start = tensor.offset + i * tensor.layer_stride
             parts = strides.get(name, (tensor.block_stride,))
-            if sum(parts) != tensor.block_stride or slots.setdefault(start, (name, parts))[1] != parts:
+            if sum(parts) != tensor.block_stride or slots.setdefault(start, parts) != parts:
                 raise ValueError(f"Incompatible contiguous KV cache strides at shared slot for {name}.")
-    if all(len(parts) == 1 for _, parts in slots.values()):
-        return tensors, tensors
+    if all(len(parts) == 1 for parts in slots.values()):
+        return config
 
     placements: dict[int, tuple[int, int, tuple[int, ...]]] = {}
-    segments: list[KVCacheTensor] = []
     end = 0
-    for start, (owner, parts) in sorted(slots.items()):
+    for start, parts in sorted(slots.items()):
         base = end
         offsets = []
         for stride in parts:
             offsets.append(end - base)
             capacity = round_up(config.num_blocks * stride, granule)
-            segments.append(KVCacheTensor(0, [owner], capacity, stride, offset=end))
             end += capacity
         placements[start] = base, end - base, tuple(offsets)
 
@@ -1639,11 +1658,19 @@ def plan_extensible_segments(
             base, span, relative = placements[tensor.offset + i * tensor.layer_stride]
             if len(relative) > 1:
                 layers.append(
-                    _ComponentTensor(end, [name], span, tensor.block_stride, offset=base, component_offsets=relative)
+                    _ComponentTensor(
+                        end,
+                        [name],
+                        span,
+                        tensor.block_stride,
+                        offset=base,
+                        component_offsets=relative,
+                        component_strides=strides[name],
+                    )
                 )
             else:
                 layers.append(replace(tensor, size=end, layers=[name], offset=base, layer_stride=span))
-    return layers, [replace(segment, size=end) for segment in segments]
+    return _ComponentPlacement(config.num_blocks, layers, config.kv_cache_groups)
 
 
 def build_extensible_committed_views(
@@ -1754,7 +1781,11 @@ def unified_allocate_kv_cache(
     # Core requires a positive stride. Give each alias a singleton descriptor
     # at the same offset without mutating the planner's sharing information.
     placement = kv_cache_config
-    if any(t.layer_stride == 0 for t in kv_cache_config.kv_cache_tensors):
+    if any(isinstance(t, _ComponentTensor) for t in kv_cache_config.kv_cache_tensors):
+        placement = _ComponentPlacement(
+            kv_cache_config.num_blocks, kv_cache_config.kv_cache_tensors, kv_cache_config.kv_cache_groups
+        )
+    elif any(t.layer_stride == 0 for t in kv_cache_config.kv_cache_tensors):
         tensors = []
         for tensor in kv_cache_config.kv_cache_tensors:
             if tensor.layer_stride:

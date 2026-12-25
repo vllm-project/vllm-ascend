@@ -21,7 +21,6 @@ import pytest
 from vllm import SamplingParams
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
-from vllm_ascend.utils import vllm_version_is
 
 MODELS = ["Qwen/Qwen3-0.6B"]
 
@@ -133,7 +132,6 @@ def test_qwen3_dense_graph_mode(
     assert misses == 0
 
 
-@pytest.mark.skipif(not vllm_version_is("0.35.0"), reason="Ascend extensible cache adapter targets vLLM 0.35")
 @pytest.mark.parametrize("model", MODELS)
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_extensible_cache_graph_sleep(model: str, monkeypatch: pytest.MonkeyPatch) -> None:

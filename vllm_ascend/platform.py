@@ -32,7 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.backend_selector import _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
     from vllm_ascend.ascend_config import AscendConfig
+    from vllm_ascend.device_allocator.vmm_driver import AscendVmmDriver
 else:
     ModelConfig = None
     VllmConfig = None
@@ -606,6 +607,65 @@ class NPUPlatform(Platform):
         super().update_block_size_for_backend(vllm_config)
 
     @classmethod
+    def supports_extensible_kv_cache(cls) -> bool:
+        return True
+
+    @classmethod
+    def get_vmm_driver(cls) -> AscendVmmDriver:
+        from vllm_ascend.device_allocator.vmm_driver import get_ascend_vmm_driver
+
+        return get_ascend_vmm_driver()
+
+    @classmethod
+    def set_per_process_memory_fraction(cls, fraction: float, device: torch.device) -> None:
+        torch.npu.set_per_process_memory_fraction(fraction, device)
+
+    @classmethod
+    def extensible_kv_cache_unsupported_reason(cls, vllm_config: VllmConfig) -> str | None:
+        if vllm_config.cache_config.enable_extensible_kv_cache is False:
+            return None
+        if vllm_config.cache_config.kv_cache_memory_bytes is not None:
+            return "kv_cache_memory_bytes"
+        if vllm_config.cache_config.num_gpu_blocks_override is not None:
+            return "num_gpu_blocks_override"
+        if vllm_config.parallel_config.enable_elastic_ep:
+            return "enable_elastic_ep"
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None:
+            if transfer.uses_custom_mem_pool():
+                return "custom_mem_pool"
+            if (
+                transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector")
+                or transfer.kv_connector_module_path
+            ):
+                return f"kv_transfer_config for {transfer.kv_connector} (only built-in Mooncake V2 pull is supported)"
+            # Importing vllm.config during platform discovery creates a cycle.
+            from vllm.config.kv_transfer import KVCacheAccess
+
+            access = transfer.kv_cache_access()
+            if KVCacheAccess.LEGACY_IPC in access:
+                return "legacy IPC"
+            if access != KVCacheAccess.REGISTERS:
+                return "Mooncake without registration-only KV cache access"
+            extra = transfer.kv_connector_extra_config
+            if extra.get("use_layerwise") or extra.get("layerwise_num_shared_buffers") is not None:
+                return "layerwise Mooncake transfer"
+            if extra.get("transfer_backend", "mooncake") != "mooncake":
+                return "Mooncake transfer_backend other than mooncake"
+        if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+            return "non-standard Ascend workers"
+        if KVPPConfig.from_vllm_config(vllm_config).size > 1:
+            return "KVPP"
+        ascend = get_ascend_config()
+        if ascend.sparse_kv_offload_config.enabled:
+            return "sparse_kv_offload_config"
+        if ascend.xlite_graph_config.enabled:
+            return "xlite_graph_config"
+        if vllm_config.attention_config.hisparse_config is not None:
+            return "hisparse_config"
+        return None
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
@@ -615,6 +675,9 @@ class NPUPlatform(Platform):
         additional_config = vllm_config.additional_config or {}
         configure_ascend_file_logging(additional_config.get("ascend_log_path"))
         configure_ascend_logging()
+
+        if vllm_config.cache_config.enable_extensible_kv_cache is None:
+            vllm_config.cache_config.enable_extensible_kv_cache = False
 
         device_config = getattr(vllm_config, "device_config", None)
         if device_config is not None and getattr(device_config, "device_type", cls.device_type) != cls.device_type:

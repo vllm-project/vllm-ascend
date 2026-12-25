@@ -9,24 +9,35 @@ from unittest.mock import MagicMock, patch
 import torch
 from vllm.config import CacheConfig, KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.utils import extensible_tensor, vmm_driver
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import extensible_kv_cache, gpu_worker
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend import platform as npu_platform
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
-from vllm_ascend.patch.platform import patch_extensible_kv_cache as adapter
+from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.worker import NPUWorker
 
 
 class TestExtensibleConfig(unittest.TestCase):
+    def test_cpu_scheduler_defaults_off_without_ascend_config(self):
+        config = SimpleNamespace(
+            additional_config={}, cache_config=CacheConfig(), device_config=SimpleNamespace(device_type="cpu")
+        )
+        NPUPlatform.check_and_update_config(config)
+        self.assertIs(config.cache_config.enable_extensible_kv_cache, False)
+
     def test_resolution(self):
+        self.assertTrue(NPUPlatform.supports_extensible_kv_cache())
         for feature in (
             None,
             "default",
@@ -44,14 +55,11 @@ class TestExtensibleConfig(unittest.TestCase):
         ):
             with (
                 self.subTest(feature=feature),
-                patch.object(adapter, "current_platform", device_type="npu"),
-                patch("vllm.platforms.current_platform") as platform,
-                patch.object(adapter, "get_current_hardware_profile") as profile,
-                patch.object(adapter.KVPPConfig, "from_vllm_config") as kvpp,
-                patch.object(adapter, "get_ascend_config") as ascend,
+                patch("vllm.platforms.current_platform", NPUPlatform()),
+                patch.object(npu_platform, "get_current_hardware_profile") as profile,
+                patch.object(npu_platform.KVPPConfig, "from_vllm_config") as kvpp,
+                patch.object(npu_platform, "get_ascend_config") as ascend,
             ):
-                platform.is_cuda_alike.return_value = False
-                platform.is_rocm.return_value = False
                 profile.return_value.supports.return_value = feature != "non-standard"
                 kvpp.return_value.size = 2 if feature == "KVPP" else 1
                 ascend.return_value.sparse_kv_offload_config.enabled = feature == "sparse_kv_offload_config"
@@ -71,16 +79,22 @@ class TestExtensibleConfig(unittest.TestCase):
                     transfer.uses_custom_mem_pool.return_value = feature == "custom_mem_pool"
                 config = SimpleNamespace(
                     cache_config=cache,
+                    additional_config={},
+                    model_config=None,
                     kv_transfer_config=transfer,
                     parallel_config=SimpleNamespace(enable_elastic_ep=feature == "enable_elastic_ep"),
                     attention_config=SimpleNamespace(hisparse_config={} if feature == "hisparse_config" else None),
                 )
+                NPUPlatform.check_and_update_config(config)
                 if feature in (None, "default"):
                     VllmConfig._resolve_extensible_kv_cache(config)
                     self.assertIs(cache.enable_extensible_kv_cache, feature is None)
                     self.assertEqual(cache.resolved_gpu_memory_utilization, 1.0 if feature is None else 0.92)
                 else:
-                    with self.assertRaisesRegex(ValueError, feature):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        {"legacy IPC": "legacy CUDA IPC", "enable_elastic_ep": "elastic EP"}.get(feature, feature),
+                    ):
                         VllmConfig._resolve_extensible_kv_cache(config)
 
     def test_mooncake_access_and_gates(self):
@@ -106,17 +120,17 @@ class TestExtensibleConfig(unittest.TestCase):
                     "vllm.distributed.kv_transfer.kv_connector.factory.KVConnectorFactory.get_connector_class",
                     return_value=MooncakeSFACompatibleConnector,
                 ),
-                patch.object(adapter, "get_current_hardware_profile"),
-                patch.object(adapter.KVPPConfig, "from_vllm_config", return_value=SimpleNamespace(size=1)),
-                patch.object(adapter, "get_ascend_config") as ascend,
+                patch.object(npu_platform, "get_current_hardware_profile"),
+                patch.object(npu_platform.KVPPConfig, "from_vllm_config", return_value=SimpleNamespace(size=1)),
+                patch.object(npu_platform, "get_ascend_config") as ascend,
             ):
                 ascend.return_value.sparse_kv_offload_config.enabled = False
                 ascend.return_value.xlite_graph_config.enabled = False
                 if reason is None:
                     self.assertEqual(transfer.kv_cache_access(), KVCacheAccess.REGISTERS)
-                    self.assertIsNone(adapter._unsupported_feature(config))
+                    self.assertIsNone(NPUPlatform.extensible_kv_cache_unsupported_reason(config))
                 else:
-                    self.assertIn(reason, adapter._unsupported_feature(config))
+                    self.assertIn(reason, NPUPlatform.extensible_kv_cache_unsupported_reason(config))
 
     def test_other_rank_rejects_cache(self):
         worker = object.__new__(NPUWorker)
@@ -132,15 +146,17 @@ class TestExtensibleConfig(unittest.TestCase):
         reduce.assert_called_once_with(world.return_value.cpu_group, 0, torch.distributed.ReduceOp.MAX)
 
     def test_tensor_dispatch_preserves_device_index(self):
+        vmm_driver.get_vmm_driver.cache_clear()
+        self.addCleanup(vmm_driver.get_vmm_driver.cache_clear)
         with (
-            patch.object(adapter, "current_platform", device_type="npu"),
-            patch.object(adapter, "get_ascend_vmm_driver") as get_driver,
+            patch("vllm.platforms.current_platform", NPUPlatform()),
+            patch("vllm_ascend.device_allocator.vmm_driver.get_ascend_vmm_driver") as get_driver,
         ):
             get_driver.return_value.granularity.return_value = 2 << 20
-            tensor = adapter.extensible_tensor.ExtensibleTensor(4096, device="npu:3")
+            tensor = extensible_tensor.ExtensibleTensor(4096, device="npu:3")
             self.assertEqual(tensor.device, torch.device("npu:3"))
             get_driver.return_value.ensure_context.assert_called_once_with(3)
-            self.assertIs(adapter.vmm_driver.get_vmm_driver(), get_driver.return_value)
+            self.assertIs(vmm_driver.get_vmm_driver(), get_driver.return_value)
             tensor.free()
 
     def test_allocator_cap_lift_and_restore(self):
@@ -150,6 +166,7 @@ class TestExtensibleConfig(unittest.TestCase):
         cache.num_committed_blocks = 3
         cache.commit = MagicMock()
         with (
+            patch.object(extensible_kv_cache, "current_platform", NPUPlatform()),
             patch.object(torch.accelerator, "get_memory_info", return_value=(50, 100)),
             patch.object(torch.npu, "set_per_process_memory_fraction") as set_limit,
         ):
@@ -169,7 +186,21 @@ class TestExtensibleViews(unittest.TestCase):
         self.names = ["layer0", "layer1"]
         self.group = AttentionGroup(AscendAttentionBackend, self.names, self.spec, 0)
         self.tensor = KVCacheTensor(20 * self.page, self.names, 10 * self.page, self.page)
-        self.config = KVCacheConfig(8, [self.tensor], [])
+        self.config = KVCacheConfig(
+            8, [self.tensor], [KVCacheGroup(dict.fromkeys(self.names, self.spec), MagicMock(), 16)]
+        )
+
+    def test_bind_attn_groups(self):
+        runner = object.__new__(NPUModelRunner)
+        runner.vllm_config = MagicMock()
+        runner.vllm_config.attention_config.hisparse_config = None
+        runner.attn_groups = [[self.group]]
+        runner.speculator = SimpleNamespace(
+            attn_groups=[[replace(self.group, kv_cache_spec=MagicMock(spec=AscendSFAIndexerCacheSpec))]]
+        )
+        self.assertEqual(runner.get_extensible_kv_cache_bind_attn_groups(), ())
+        runner.vllm_config.attention_config.hisparse_config = {}
+        self.assertEqual(runner.get_extensible_kv_cache_bind_attn_groups(), [self.group])
 
     def test_eligibility(self):
         eligible = attn_utils.can_use_extensible_unified_kv_cache
@@ -222,9 +253,12 @@ class TestExtensibleViews(unittest.TestCase):
         with patch.object(
             attn_utils, "_resolve_cache_attention_groups", return_value=({}, {"alias": "layer0"}, [self.group])
         ):
-            committed = cache.committed_views(
-                replace(self.config, num_blocks=3), self.layout, [16], vllm_config=MagicMock()
-            )
+            runner = object.__new__(NPUModelRunner)
+            runner.extensible_kv_cache = cache
+            runner.kv_cache_config = replace(self.config, num_blocks=3)
+            runner.kernel_block_sizes = [16]
+            runner.vllm_config = MagicMock()
+            committed = runner.build_extensible_committed_views(self.layout)
         self.assertIs(committed["alias"], committed["layer0"])
         for name in self.names:
             self.assertEqual(len(committed[name]), 2)
@@ -257,6 +291,8 @@ class TestExtensibleViews(unittest.TestCase):
                 self._check_components(backend, spec, strides)
 
     def _check_components(self, backend, spec, strides):
+        vmm_driver.get_vmm_driver.cache_clear()
+        self.addCleanup(vmm_driver.get_vmm_driver.cache_clear)
         granule = 512
         group = AttentionGroup(backend, self.names, spec, 0)
         page = spec.page_size_bytes
@@ -265,25 +301,24 @@ class TestExtensibleViews(unittest.TestCase):
         config = extensible_kv_cache.pad_kv_cache_segments(
             KVCacheConfig(9, [tensor], [cache_group]), self.layout, granule
         )
-        layers, segments = attn_utils.plan_extensible_segments(config, self.layout, [group], [8], granule)
-        config.kv_cache_tensors = layers
-        backing = torch.empty(layers[0].size, dtype=torch.uint8)
+        placement = attn_utils.plan_extensible_segments(config, self.layout, [group], [8], granule)
+        engine_config = config
+        config = replace(config, kv_cache_tensors=placement.kv_cache_tensors)
+        backing = torch.empty(config.kv_cache_tensors[0].size, dtype=torch.uint8)
 
         def wrap(ptr, size, device):
             return torch.frombuffer(backing.numpy(), dtype=torch.uint8, count=size, offset=ptr - backing.data_ptr())
 
         with (
-            patch.object(adapter, "current_platform", device_type="npu"),
-            patch.object(adapter, "get_ascend_vmm_driver") as driver,
-            patch.object(adapter.extensible_tensor, "granule_size", return_value=granule),
-            patch.object(adapter.extensible_tensor, "uint8_tensor_from_ptr", side_effect=wrap),
+            patch("vllm.platforms.current_platform", NPUPlatform()),
+            patch("vllm_ascend.device_allocator.vmm_driver.get_ascend_vmm_driver") as driver,
+            patch.object(extensible_tensor, "granule_size", return_value=granule),
+            patch.object(extensible_tensor, "uint8_tensor_from_ptr", side_effect=wrap),
             patch.object(torch.accelerator, "synchronize"),
             patch.object(attn_utils, "_resolve_cache_attention_groups", return_value=({}, {}, [group])),
         ):
             driver.return_value.reserve.return_value = backing.data_ptr()
-            cache = extensible_kv_cache.ExtensibleKVCache(
-                replace(config, kv_cache_tensors=segments), torch.device("npu:0"), self.layout
-            )
+            cache = extensible_kv_cache.ExtensibleKVCache(placement, torch.device("npu:0"), self.layout)
             self.assertEqual(cache.segment_strides, strides * 2)
             self.assertEqual(cache.buffer.segment_capacities, [((9 * s + 511) // 512) * 512 for s in strides] * 2)
             captured = attn_utils.unified_allocate_kv_cache(
@@ -303,14 +338,37 @@ class TestExtensibleViews(unittest.TestCase):
             committed = cache.committed_kv_cache_tensors(replace(config, num_blocks=3), self.layout, 3)
             self.assertEqual([t.layers for t in committed], [[name] for name in self.names])
             self.assertEqual([(t.offset, t.layer_stride, t.size) for t in committed], [(0, 3 * page, 6 * page)] * 2)
-            cache.commit(3, shrink=True)
+            runner = object.__new__(NPUModelRunner)
+            runner.device = backing.device
+            runner.extensible_kv_cache = cache
+            runner.kv_cache_config = config
+            runner.kernel_block_sizes = [8]
+            runner.kv_caches_by_layer = captured
+            runner.cache_config = MagicMock()
+            runner.cache_config.get_resolved_kv_cache_layout.return_value = self.layout
+            runner.compilation_config = SimpleNamespace(static_forward_context={})
+            runner.vllm_config = SimpleNamespace(
+                compilation_config=runner.compilation_config,
+                attention_config=SimpleNamespace(hisparse_config=None),
+                kv_transfer_config=None,
+            )
+            runner.output_copy_stream = None
+            extensible_kv_cache.extend_kv_cache(runner, engine_config, 3)
+            self.assertEqual(engine_config.num_blocks, 9)
             self.assertEqual(cache.physical_bytes, cache.physical_bytes_for(3))
+            views = runner.kv_caches_by_layer
+            self.assertEqual(len(runner.kv_caches), 2 * len(strides))
+            self.assertEqual(views.kernel_block_sizes, (8,))
+            memory = views.memory
+            self.assertEqual([s.block_stride for s in memory.segments], strides * 2)
+            self.assertEqual([s.offset for s in memory.segments], cache.segment_offsets)
+            self.assertEqual([t.nbytes for t in memory.registration_tensors[0]], [3 * s for s in strides] * 2)
             for wake in (False, True):
                 if wake:
                     cache.release_physical()
                     self.assertEqual(cache.physical_bytes, 0)
                     cache.recommit()
-                views = cache.committed_views(replace(config, num_blocks=3), self.layout, [8], vllm_config=MagicMock())
+                    views = runner.build_extensible_committed_views(self.layout)
                 for idx, name in enumerate(self.names):
                     for k, (old, new, stride) in enumerate(zip(captured[name], views[name], strides, strict=True)):
                         self.assertTrue(new.is_contiguous())
@@ -326,8 +384,9 @@ class TestExtensibleViews(unittest.TestCase):
     def test_mooncake_hnd_planes_are_contiguous(self):
         layout = KVCacheLayout.LBHNC
         config = replace(self.config, num_blocks=10)
-        layers, segments = attn_utils.plan_extensible_segments(config, layout, [self.group], [16], self.page * 2)
-        self.assertEqual([s.block_stride for s in segments], [self.page // 2] * 4)
+        placement = attn_utils.plan_extensible_segments(config, layout, [self.group], [16], self.page * 2)
+        layers = placement.kv_cache_tensors
+        self.assertEqual([s.block_stride for s in placement.segments(layout)], [self.page // 2] * 4)
         backing = torch.empty(layers[0].size, dtype=torch.uint8)
         views = attn_utils.create_kv_cache_runtime_views(
             replace(config, kv_cache_tensors=layers), backing, [self.group], [16], {}, layout
@@ -346,9 +405,10 @@ class TestExtensibleViews(unittest.TestCase):
         tensors = [KVCacheTensor(9 * page, [name], 9 * page, page) for name in self.names]
         config = KVCacheConfig(9, tensors, [])
         group = AttentionGroup(AscendSFAIndexerBackend, self.names, spec, 0)
-        layers, segments = attn_utils.plan_extensible_segments(config, self.layout, [group], [16], 512)
+        placement = attn_utils.plan_extensible_segments(config, self.layout, [group], [16], 512)
+        layers = placement.kv_cache_tensors
         self.assertEqual([t.offset for t in layers], [0, 0])
-        self.assertEqual([t.block_stride for t in segments], [128, 64])
+        self.assertEqual([t.block_stride for t in placement.segments(self.layout)], [128, 64])
         # The same total page size cannot make incompatible planes overlap safely.
         other = replace(spec, head_size=12, scale_dim=0)
         groups = [replace(group, layer_names=["layer0"]), replace(group, layer_names=["layer1"], kv_cache_spec=other)]
@@ -390,6 +450,8 @@ class TestExtensibleViews(unittest.TestCase):
         runner = worker.model_runner = MagicMock(
             device=torch.device("npu:0"), cache_config=worker.cache_config, adaptive_verification=None
         )
+        runner.vllm_config.attention_config.hisparse_config = None
+        runner.get_extensible_kv_cache_bind_attn_groups.return_value = ()
         runner.kv_caches_by_layer = {}
         runner.vllm_config.kv_transfer_config.registers_kv_cache_memory.return_value = True
         worker._kv_cache_config.num_blocks = 8
@@ -405,10 +467,10 @@ class TestExtensibleViews(unittest.TestCase):
         cache = runner.extensible_kv_cache
         cache.num_committed_blocks = 3
         cache.physical_bytes = 1024
-        cache.committed_views.return_value = views
+        runner.build_extensible_committed_views.return_value = views
         cache.commit.side_effect = lambda *a, **kw: events.append("commit")
 
-        def register(config, bound):
+        def register(config, kv_cache_config, bound, output_copy_stream):
             self.assertEqual(bound, views)
             events.append("register")
             return "final"
@@ -431,7 +493,7 @@ class TestExtensibleViews(unittest.TestCase):
         self.assertEqual(events, ["init", "init", "commit", "register"])
         cache.commit.assert_called_once_with(3, defragment=True, shrink=True)
         self.assertIs(gpu_worker.extend_kv_cache, extensible_kv_cache.extend_kv_cache)
-        self.assertEqual(bind.call_args.kwargs["attn_groups"], ())
+        self.assertEqual(bind.call_args.args[-1], ())
         self.assertEqual(runner.kv_connector, "final")
         self.assertEqual(worker.cache_config.num_gpu_blocks, 3)
         runner._init_kv_zero_meta.assert_called_once()
