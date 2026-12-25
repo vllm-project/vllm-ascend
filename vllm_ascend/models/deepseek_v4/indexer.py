@@ -144,7 +144,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+        from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
         from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
 
         num_states = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size][0][0]

@@ -64,7 +64,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear

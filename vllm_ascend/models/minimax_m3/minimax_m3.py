@@ -111,10 +111,10 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
 )
-from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,

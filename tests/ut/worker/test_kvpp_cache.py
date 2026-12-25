@@ -17,7 +17,7 @@ from tests.ut.kvpp_utils import (
     make_kvpp_specs,
     make_layer_cache_configs,
 )
-from vllm_ascend.core.kv_cache_placement import (
+from vllm_ascend.worker.kv_cache_placement import (
     apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
 )

@@ -18,7 +18,7 @@ from vllm.distributed.parallel_state import all_gather_fake
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 
 
 def patch_distributed_groups(dcp_size=1, dcp_rank=0, needs_mocks=True):

@@ -24,7 +24,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (  # noqa: E402
 from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec  # noqa: E402
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import (  # noqa: E402
     MAX_REQUESTS_PER_PEER_HANDLER,
     KVCacheRecvingThread,

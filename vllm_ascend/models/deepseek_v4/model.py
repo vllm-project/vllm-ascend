@@ -91,7 +91,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.lora.custom_layer import AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.lora.utils import register_lora_wrappers
 from vllm_ascend.models.common.ops.sequence_parallel import (

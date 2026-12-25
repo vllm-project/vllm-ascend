@@ -9,7 +9,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.binding import _quantized_indexer_views, write_hisparse_indexer_c8
 from vllm_ascend.hisparse.c8 import pack_c8_components
 from vllm_ascend.utils import AscendDeviceType, bootstrap_custom_op_env, get_ascend_device_type, vllm_version_is

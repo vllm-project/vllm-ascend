@@ -17,7 +17,7 @@ from zmq.constants import SocketOption, SocketType
 from zmq.sugar.context import Context
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_sliding_spec
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -104,7 +104,7 @@ def metaserver(monkeypatch):
 def test_push_publishes_only_decode_logical_prompt_blocks(scheduler, tp, split):
     import torch
 
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     block_size = 128 * tp
     common = dict(num_kv_heads=1, head_size=128, dtype=torch.bfloat16)

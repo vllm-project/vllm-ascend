@@ -25,14 +25,14 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     create_legacy_cache_groups as create_kv_cache_group_specs,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,

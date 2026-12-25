@@ -12,7 +12,7 @@ from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.kv_cache_interface import AttentionSpec, HiddenStateCacheSpec, KVCacheSpec, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -20,7 +20,7 @@ from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.qwen4_exp.cache_config import (
     _merge_mamba_state_groups,
     _merge_qsa_composite_groups,
@@ -536,9 +536,9 @@ def test_mx_hybrid_block_alignment_and_grouping(
     layout,
     include_skipped_bf16_target,
 ):
-    import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
-    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    import vllm_ascend.quantization.kv_cache_dtype_handlers  # noqa: F401
+    from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend, AscendQwen4ExpQSAAttention
 
@@ -713,7 +713,7 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
 
 def test_platform_builder_uses_qwen_pool_accounting() -> None:
     pytest.importorskip("vllm.v1.core.kv_cache_planning")
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     groups = _groups()
     expected = get_qwen4_exp_pool_bytes_per_block(groups)
@@ -1007,7 +1007,7 @@ def _create_qsa_metadata_builders(group, cache_group, runtime_config, device, ke
         from vllm.v1.kv_cache_interface import KVCacheGroup
 
         from tests.ut.kvpp_utils import make_layer_cache_configs
-        from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+        from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts
 
         kwargs["kv_cache_group"] = KVCacheGroup.from_layers(
             make_layer_cache_configs(get_group_layer_layouts(cache_group))

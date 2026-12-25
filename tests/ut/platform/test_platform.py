@@ -29,7 +29,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     adjust_dcp_kv_cache_interleave_size,
     validate_dcp_kv_interleave,
 )
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import (
     _validate_adaptive_verification_config,
@@ -278,7 +278,7 @@ def test_dcp_kernel_interleave_uses_declared_geometry():
     [("fp8", "MooncakeConnectorV2"), ("int8", "MooncakeConnectorV2"), ("fp8", "AscendStoreConnector")],
 )
 def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
-    import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+    import vllm_ascend.quantization.kv_cache_dtype_handlers  # noqa: F401
 
     cache_config = CacheConfig()
     # This test starts after Ascend's cache dtype registration and validation.
@@ -301,7 +301,7 @@ def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
     groups = [layout]
     grouping_method = "AscendKVCacheConfigBuilder._get_native_groups"
     with (
-        patch(f"vllm_ascend.core.kv_cache_config_builder.{grouping_method}", return_value=groups),
+        patch(f"vllm_ascend.models.kv_cache_config_builder.{grouping_method}", return_value=groups),
     ):
         _validate_initial_dcp_kv_interleave(config)
         assert config.parallel_config.cp_kv_cache_interleave_size == 1

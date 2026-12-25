@@ -21,8 +21,8 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolTailBackend,
     AscendIndexerKPoolTailMetadataBuilder,
 )
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, legacy_manager_config, register_all_kvcache_specs
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, legacy_manager_config, register_all_kvcache_specs
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,

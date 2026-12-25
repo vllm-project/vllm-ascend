@@ -84,13 +84,13 @@ from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
-from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.quantization import kv_cache_dtype_handlers  # noqa: F401
+from vllm_ascend.attention.kv_cache_compat import (
     KVCacheGroupSpec,
     get_group_layer_layouts,
 )
-from vllm_ascend.core.kv_cache_interface import get_shared_backing_layers
-from vllm_ascend.core.kv_cache_placement import (
+from vllm_ascend.attention.kv_cache_interface import get_shared_backing_layers
+from vllm_ascend.worker.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
@@ -157,7 +157,7 @@ def get_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     builder = get_kv_cache_config_builder(vllm_config)
     if isinstance(builder, AscendKVCacheConfigBuilder):
@@ -1407,7 +1407,7 @@ class NPUWorker(GPUWorker):
         """Return native declarations to Core after Ascend profiles the layouts."""
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
-        from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
+        from vllm_ascend.attention.kv_cache_compat import bridge_attention_layout
 
         configs = super().get_kv_cache_layer_configs()
         layouts = {name: config.spec for name, config in configs.items()}

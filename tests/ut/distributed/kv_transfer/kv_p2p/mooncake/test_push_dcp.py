@@ -15,7 +15,7 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_push_sending import (
     remote_metadata,
     target_params,
 )
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 

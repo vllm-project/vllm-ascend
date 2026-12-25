@@ -31,7 +31,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBuilder,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder

@@ -60,15 +60,15 @@ from vllm_ascend.attention.dsa_v1 import (
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm_ascend.core.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.models.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
@@ -2739,7 +2739,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
         make_cache_config,
         make_layer_cache_configs,
     )
-    from vllm_ascend.core import kv_cache_placement
+    from vllm_ascend.worker import kv_cache_placement
     from vllm_ascend.patch.worker import patch_attn_utils
 
     dense_mla = mla_cache_layout is not None

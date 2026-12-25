@@ -96,7 +96,7 @@ PRODUCTION_LONG_PREFILL_QUERY_LEN = 64
 
 
 def _make_prepared_gbsa_builder(kv_dtype):
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+    from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3SparseMetadataBuilder
 
     config = SimpleNamespace(

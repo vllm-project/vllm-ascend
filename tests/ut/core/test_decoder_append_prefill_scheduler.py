@@ -29,7 +29,7 @@ from vllm.v1.request import RequestStatus
 from vllm_ascend import platform
 from vllm_ascend.core import decoder_append_prefill_scheduler as append_sched_mod
 from vllm_ascend.core import recompute_scheduler as recompute_sched_mod
-from vllm_ascend.core.kv_cache_interface import FullAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.manager import (
     PreemptOffloadScheduler,
 )

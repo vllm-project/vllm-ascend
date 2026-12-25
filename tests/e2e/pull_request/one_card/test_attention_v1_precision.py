@@ -17,7 +17,7 @@ from tests.e2e.pull_request.one_card.attention_utils import (
     create_vllm_config,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import EncoderOnlyAttentionSpec, FullAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import EncoderOnlyAttentionSpec, FullAttentionSpec
 
 
 @pytest.fixture(autouse=True)

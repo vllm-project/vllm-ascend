@@ -65,7 +65,7 @@ def ast_method(path, owner, name, scope):
 
 
 supports_component_major_mla_pd = ast_symbols(
-    "vllm_ascend/core/kv_cache_interface.py",
+    "vllm_ascend/attention/kv_cache_interface.py",
     {"supports_component_major_mla_pd"},
     {"VllmConfig": object},
 )["supports_component_major_mla_pd"]

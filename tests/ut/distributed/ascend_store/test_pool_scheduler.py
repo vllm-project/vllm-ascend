@@ -46,7 +46,7 @@ from zmq.sugar.context import Context
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
@@ -327,7 +327,7 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
 
 
 def _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_pp_layers):
-    from vllm_ascend.core import kv_cache_config_builder
+    from vllm_ascend.models import kv_cache_config_builder
 
     kv_config = SimpleNamespace(
         num_blocks=4,
@@ -359,7 +359,7 @@ def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_laye
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
     from tests.ut.kvpp_utils import make_layer_cache_configs
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     layer_configs = make_layer_cache_configs(
         {**layer_specs, "draft-only": draft, "target-only": target, "draft-hidden": draft}

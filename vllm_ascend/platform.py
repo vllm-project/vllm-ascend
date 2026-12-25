@@ -146,7 +146,7 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
-        return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
+        return "vllm_ascend.models.kv_cache_config_builder.AscendKVCacheConfigBuilder"
 
     @property
     def pass_key(self) -> str:
@@ -412,7 +412,7 @@ class NPUPlatform(Platform):
         # process, so CacheConfig._validate_cache_dtype sees the registered
         # dtypes. Worker processes re-run the registration through the eager
         # import in vllm_ascend/worker/worker.py.
-        from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
+        from vllm_ascend.quantization import kv_cache_dtype_handlers  # noqa: F401
 
         # For online serving, "ascend" quantization method is not a choice natively,
         # so we need to add "ascend" quantization method to quantization methods list
@@ -1812,7 +1812,7 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
 
     cache_config.swa_bounded_replay = False
 
-    from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
+    from vllm_ascend.attention.kv_cache_interface import supports_bounded_replay
 
     if not supports_bounded_replay(vllm_config.model_config):
         # Nothing would have replayed: the feature belongs to the DeepSeek-V4.1

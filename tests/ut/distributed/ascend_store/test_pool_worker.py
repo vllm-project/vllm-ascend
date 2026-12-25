@@ -39,7 +39,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncCalcu
 from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
@@ -123,7 +123,7 @@ class TestSharedPoolConnector(unittest.TestCase):
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
         from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+        from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import SharedPoolTransfer
 
         from .test_shared_io import MemoryBackend
@@ -1426,7 +1426,7 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         self.assertEqual(worker._recurrent_layers, {0})
 
     def test_pp_maps_global_mamba_layer_to_local_post_compute_save(self):
-        from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+        from vllm_ascend.attention.kv_cache_compat import UniformTypeKVCacheSpecs
 
         full_spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
         mamba_spec = LegacyMambaSpec(

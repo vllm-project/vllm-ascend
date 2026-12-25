@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
+from vllm_ascend.attention.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 

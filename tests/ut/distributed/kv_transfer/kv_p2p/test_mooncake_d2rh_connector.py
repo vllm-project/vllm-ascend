@@ -27,7 +27,7 @@ if "mooncake.engine" not in sys.modules:
         _fake_engine.__dict__["TransferEngine"] = MagicMock()
         sys.modules["mooncake.engine"] = _fake_engine
 
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec  # noqa: E402
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector as d2rh  # noqa: E402
 
 

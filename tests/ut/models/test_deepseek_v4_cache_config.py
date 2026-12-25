@@ -21,14 +21,14 @@ import torch
 from vllm.v1.core import kv_cache_planning
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMLAAttentionSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
-from vllm_ascend.core.kv_cache_config_builder import (
+from vllm_ascend.models.kv_cache_config_builder import (
     AscendKVCacheConfigBuilder,
     _get_kv_cache_config_deepseek_v4_main,
     get_ascend_kv_cache_config_from_groups,
