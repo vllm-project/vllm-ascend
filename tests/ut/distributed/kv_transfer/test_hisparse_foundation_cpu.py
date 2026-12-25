@@ -638,8 +638,7 @@ def test_expanded_indexer_alias_preserves_shared_slab_offsets(indexer_spec, bloc
     original = backing.as_strided((blocks, 1, 4, 4), (stride * page, page, 4, 1), storage_offset=page)
     layer = NS()
     caches = {"indexer": original}
-    layer.cache_spec = spec
-    AscendHiSparseIndexerBackend.bind_kv_cache(layer, caches["indexer"])
+    AscendHiSparseIndexerBackend.bind_kv_cache(layer, caches["indexer"], spec)
     view = layer.kv_cache[0]
     assert view.data_ptr() == original.data_ptr()
     assert view.storage_offset() == original.storage_offset()
@@ -1524,8 +1523,7 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     assert cache.shape == (pages, 1, 128, 128 + scale_size)
     layer = NS()
     caches = {"indexer": cache}
-    layer.cache_spec = spec
-    AscendHiSparseIndexerBackend.bind_kv_cache(layer, caches["indexer"])
+    AscendHiSparseIndexerBackend.bind_kv_cache(layer, caches["indexer"], spec)
     key, scale = layer.kv_cache
     assert key.untyped_storage().data_ptr() == scale.untyped_storage().data_ptr() == raw.data_ptr()
     assert layer.hisparse_block_stride == 1

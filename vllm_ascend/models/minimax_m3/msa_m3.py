@@ -389,17 +389,19 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
-    bind_kv_cache = KVCacheViewMixin.bind_kv_cache
+    def bind_kv_cache(self, page):
+        self.kv_cache = self.get_attn_backend().get_kv_cache_view(self._indexer_spec(page.shape[2], 1), page)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        self.cache_spec = spec
-        return FullAttentionManager.layer_config(spec)
+        return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         shards = get_indexer_cp_size(vllm_config)
+        return self._indexer_spec(vllm_config.cache_config.block_size, shards)
+
+    def _indexer_spec(self, block_size, shards):
         return AscendSFAIndexerCacheSpec(
-            block_size=vllm_config.cache_config.block_size * shards,
+            block_size=block_size * shards,
             indexer_cp_size=shards,
             max_tp_shards=shards,
             num_kv_heads=1,

@@ -953,15 +953,18 @@ def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, r
     assert spec.page_size_bytes == replicas * 128 * (68 if c4 else 130 if c8 else 256)
 
     prefix = "model.layers.0.self_attn.indexer.k_cache"
-    old_owner = SimpleNamespace(head_dim=132, prefix=prefix, kv_cache=torch.empty(0), cache_config=config.cache_config)
+    old_owner = SimpleNamespace(
+        dtype=torch.uint8, head_dim=132, prefix=prefix, kv_cache=torch.empty(0), cache_config=config.cache_config
+    )
     config.compilation_config.static_forward_context[prefix] = old_owner
-    owner = AscendSFAIndexerCache(old_owner, spec, backend_cls=AscendSFAIndexerBackend)
+    owner = AscendSFAIndexerCache(old_owner, backend)
     assert config.compilation_config.static_forward_context[prefix] is owner
-    assert owner.get_kv_cache_spec(config) == spec
+    assert owner.get_kv_cache_config(config).spec == replace(spec, is_draft=False, max_tp_shards=1)
     owner.cache_enabled = False
-    assert owner.get_kv_cache_spec(config) is None
+    assert owner.get_kv_cache_config(config) is None
     owner.cache_enabled = True
-    assert owner.get_kv_cache_spec(config) == spec
+    config.cache_config = SimpleNamespace(block_size=256, cache_dtype="auto")
+    assert owner.get_kv_cache_config(config).spec.block_size == 256
     assert owner.get_attn_backend() is AscendSFAIndexerBackend
 
 
@@ -979,9 +982,12 @@ def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
     spec = AscendSFAIndexerCacheSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     # Deliberately use a name that cannot be mapped to an attention layer.
     source = SimpleNamespace(
-        prefix="cache_owner", head_dim=128, kv_cache=torch.empty(0), cache_config=config.cache_config
+        prefix="cache_owner", dtype=spec.dtype, head_dim=128, kv_cache=torch.empty(0), cache_config=config.cache_config
     )
-    owner = AscendSFAIndexerCache(source, spec, backend_cls=AscendSFAIndexerBackend)
+    backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend._build_cache_spec = MagicMock(return_value=spec)
+    owner = AscendSFAIndexerCache(source, backend)
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.indexer = SimpleNamespace(k_cache=owner)
     impl.has_indexer = True
@@ -995,7 +1001,7 @@ def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
         assert ("cache_owner" in specs) is enabled
         if enabled:
             assert specs["cache_owner"] == replace(spec, block_stride_alignment=MultipleOf(_KERNEL_BLOCK_SIZE))
-            assert owner.cache_spec == spec
+            assert not hasattr(owner, "cache_spec")
 
 
 @pytest.mark.parametrize("quant_mode", [1, 5])

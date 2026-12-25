@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from importlib.util import find_spec
 from typing import Any
+from weakref import ref
 
 import numpy as np
 import scipy.linalg  # type: ignore
@@ -24,7 +25,6 @@ from vllm.v1.attention.backend import (
     max_decode_query_len,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
@@ -245,35 +245,31 @@ class AscendSFAIndexerMetadata:
 class AscendSFAIndexerCache(DeepseekV32IndexerCache):
     """Cache owner whose storage spec is supplied by its indexer backend."""
 
-    def __init__(self, source: nn.Module, spec: AscendSFAIndexerCacheSpec, backend_cls: type[AttentionBackend]) -> None:
+    def __init__(self, source: nn.Module, backend: "AscendSFAIndexerBackend") -> None:
         nn.Module.__init__(self)
         self.prefix = source.prefix
         self.kv_cache = source.kv_cache
         self.cache_config = source.cache_config
         self.head_dim = source.head_dim
-        self.dtype = spec.dtype
-        self.cache_spec = spec
-        # Metadata discovery must use the same backend as the indexer impl,
-        # including after the model construction config context has exited.
-        self.backend_cls = backend_cls
+        self.dtype = source.dtype
+        self.backend_cls = type(backend)
+        self._backend = ref(backend)
         self.cache_enabled = True
-        get_current_vllm_config().compilation_config.static_forward_context[self.prefix] = self
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec | None:
-        if not self.cache_enabled:
-            return None
-        # mypy --follow-imports skip cannot see the upstream dataclass fields.
-        return replace(self.cache_spec, block_size=vllm_config.cache_config.block_size)  # type: ignore[call-arg]
+        self.vllm_config = get_current_vllm_config()
+        self.vllm_config.compilation_config.static_forward_context[self.prefix] = self
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
-        spec = self.get_kv_cache_spec(vllm_config)
-        if spec is None:
+        if not self.cache_enabled:
             return None
-        self.cache_spec = spec
-        return FullAttentionManager.layer_config(spec)
+        config = super().get_kv_cache_config(vllm_config)
+        backend = self._backend()
+        assert backend is not None
+        return replace(config, spec=backend._build_cache_spec(config.spec, vllm_config))
 
     def bind_kv_cache(self, page):
-        self.backend_cls.bind_kv_cache(self, page)
+        config = self.get_kv_cache_config(self.vllm_config)
+        assert config is not None
+        self.backend_cls.bind_kv_cache(self, page, config.spec)
 
     def get_attn_backend(self):
         return self.backend_cls
@@ -401,14 +397,10 @@ class AscendSFAIndexerBackend(nn.Module, SFACacheBackendMixin, AttentionBackend)
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
-        config = self.k_cache.get_kv_cache_config(vllm_config)
-        assert config is not None
-        source = config.spec
-        spec = self._build_cache_spec(source, vllm_config)
         # TODO: Make upstream DeepseekV32IndexerCache a PluggableLayer so the
         # Ascend cache layer can be selected directly and create its backend,
         # instead of the backend replacing an already-created cache layer.
-        self.k_cache = AscendSFAIndexerCache(self.k_cache, spec, backend_cls=type(self))
+        self.k_cache = AscendSFAIndexerCache(self.k_cache, self)
         vllm_indexer.k_cache = self.k_cache
 
         model_type = vllm_config.model_config.hf_config.model_type
@@ -496,6 +488,7 @@ class AscendSFAIndexerBackend(nn.Module, SFACacheBackendMixin, AttentionBackend)
 
         return self.customize_spec(
             source,
+            block_size=vllm_config.cache_config.block_size,
             head_size=head_size,
             dtype=dtype,
             cache_dtype_str=cache_dtype_str,
@@ -1314,8 +1307,7 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
         return AscendHiSparseIndexerMetadataBuilder
 
     @staticmethod
-    def bind_kv_cache(layer, page):
-        spec = layer.cache_spec
+    def bind_kv_cache(layer, page, spec: AscendSFAIndexerCacheSpec):
         if page.ndim != 4 or page.shape[1] != spec.num_kv_heads:
             raise ValueError(f"Unexpected HiSparse indexer cache shape: {tuple(page.shape)}")
         if spec.cache_sparse_li_c8:

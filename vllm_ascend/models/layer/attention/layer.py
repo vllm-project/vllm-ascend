@@ -217,7 +217,6 @@ class DSAAttention(nn.Module, AttentionLayerBase):
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)
-        self.cache_spec = spec
         if spec is None:
             return None
         return FullAttentionManager.layer_config(spec)

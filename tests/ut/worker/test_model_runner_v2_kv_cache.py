@@ -129,8 +129,9 @@ def test_hisparse_maps_target_and_draft_once_and_preserves_indexer_tuple():
         patch.object(core_attn, "init_hisparse_kv_cache", return_value=pages),
         patch.object(core_attn, "get_shared_kv_cache_layers", return_value={}),
     ):
-        layers["indexer"].cache_spec = indexer.kv_cache_spec
-        layers["indexer"].bind_kv_cache = AscendHiSparseIndexerBackend.bind_kv_cache.__get__(layers["indexer"])
+        layers["indexer"].bind_kv_cache = lambda page: AscendHiSparseIndexerBackend.bind_kv_cache(
+            layers["indexer"], page, indexer.kv_cache_spec
+        )
         indexer.map_kv_cache_to_kernel_blocks.side_effect = lambda page: page
         caches = core_attn.init_kv_cache(
             layers,
@@ -260,8 +261,7 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     if not vllm_version_is("0.35.0"):
         assert views.memory.registration_tensors[1][0] is host
     assert views["source"].shape == (3, 1, 128, 128)
-    context["indexer"].cache_spec = indexer
-    AscendHiSparseIndexerBackend.bind_kv_cache(context["indexer"], views["indexer"])
+    AscendHiSparseIndexerBackend.bind_kv_cache(context["indexer"], views["indexer"], indexer)
     (view,) = context["indexer"].kv_cache
     base = backing.data_ptr() + (-backing.data_ptr() % alignment)
     assert view.untyped_storage().data_ptr() == base

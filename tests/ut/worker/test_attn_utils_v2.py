@@ -1,5 +1,6 @@
 import sys
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -4217,11 +4218,20 @@ def test_packed_spec_binds_without_a_backend_layout_or_model_name(monkeypatch):
     config, _, groups, _ = _build_runtime_view_fixture([("packed", spec, object)])
     runtime = SimpleNamespace(model_config=SimpleNamespace(), kv_transfer_config=None)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
-    layer = SimpleNamespace(cache_spec=spec, get_attn_backend=lambda: KVCacheViewMixin)
-    layer.bind_kv_cache = KVCacheViewMixin.bind_kv_cache.__get__(layer)
+    layer, reader = (SimpleNamespace(get_attn_backend=lambda: KVCacheViewMixin) for _ in range(2))
+    for owner in (layer, reader):
+        owner.bind_kv_cache = partial(KVCacheViewMixin.bind_kv_cache, owner, spec=spec)
     caches = allocate_cache(
-        config, torch.device("cpu"), KVCacheLayout.LBNHC, [128], attn_groups=groups, context={"packed": layer}
+        config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [128],
+        attn_groups=groups,
+        context={"packed": layer, "reader": reader},
+        shared_layers={"reader": "packed"},
     )
+    for source, alias in zip(layer.kv_cache, reader.kv_cache, strict=True):
+        assert alias.data_ptr() == source.data_ptr() and alias.stride() == source.stride()
     assert caches["packed"] is layer.kv_cache
     key, value, scale = layer.kv_cache
     assert key.shape == value.shape == (4, 128, 2, 64)
