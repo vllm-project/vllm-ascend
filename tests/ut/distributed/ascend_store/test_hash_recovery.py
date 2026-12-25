@@ -167,15 +167,30 @@ def test_checkpoint_probe_reuses_kv_hits_on_shorter_prefix():
 
     def query(group_id, blocks, mask):
         keys = [h for i, h in enumerate(blocks) if mask is None or mask[i]]
-        queries.append((group_id, len(keys)))
+        queries.append((group_id, keys))
         return [h for h in keys if (group_id, h) not in missing]
 
     assert coord.find_reachable_hit_tokens(hashes, 35, query) == 32
-    assert queries == [(1, 2), (2, 2), (0, 1), (3, 1)]
+    full = [(1, hashes[3::4]), (2, hashes[3::4]), (0, [hashes[7]]), (3, [hashes[7]])]
+    assert queries == full
     queries.clear()
     missing.add((3, hashes[-1]))
     assert coord.find_reachable_hit_tokens(hashes, 35, query) == 16
-    assert queries == [(1, 2), (2, 2), (0, 1), (3, 1), (0, 1), (3, 1)]
+    assert queries == full + [(0, [hashes[3]]), (3, [hashes[3]])]
+
+
+@pytest.mark.parametrize("probe", [False, True])
+def test_short_prefix_ignores_future_checkpoint(probe):
+    coord = coordinator.AscendStoreCoordinator(
+        groups(), 16, 4, [16, 16], ["default"] * 2, probe_replay_checkpoint=probe
+    )
+    hashes = [BlockHash(bytes([i]) * 8) for i in range(8)]
+
+    def query(group_id, blocks, mask):
+        assert not blocks
+        return []
+
+    assert coord.find_reachable_hit_tokens(hashes, 15, query) == 0
 
 
 @pytest.mark.parametrize(
