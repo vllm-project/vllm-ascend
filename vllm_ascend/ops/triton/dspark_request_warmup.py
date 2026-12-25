@@ -37,6 +37,7 @@ class _Key:
     capacity: int = 0
     vocab: int = 0
     dtype: torch.dtype | None = None
+    mask_sliding_window: bool = False
 
 
 class _RequestWarmup(AscendTritonJitKernel[_Key]):
@@ -134,6 +135,11 @@ class _GatherWarmup(_RequestWarmup):
         device = compile_key.device
         counts = torch.empty((groups, compile_key.capacity), device=device, dtype=torch.int32)
         reach = torch.empty(groups, device=device, dtype=torch.int32)
+        computed = (
+            torch.empty(compile_key.capacity, device=device, dtype=torch.int32)
+            if compile_key.mask_sliding_window
+            else reach
+        )
         return dict(
             batch_idx_to_req_idx=torch.empty(_ACTIVE_ROWS, device=device, dtype=torch.int64),
             src_block_table_ptrs=torch.empty(groups, device=device, dtype=torch.uint64),
@@ -142,10 +148,10 @@ class _GatherWarmup(_RequestWarmup):
             num_blocks_ptr=counts,
             num_blocks_stride=counts.stride(0),
             num_reqs=_ACTIVE_ROWS,
-            num_computed_tokens_ptr=reach,
+            num_computed_tokens_ptr=computed,
             sliding_window_reach_ptr=reach,
             block_sizes_ptr=torch.empty_like(reach),
-            MASK_SLIDING_WINDOW=False,
+            MASK_SLIDING_WINDOW=compile_key.mask_sliding_window,
             BLOCK_SIZE=compile_key.tile,
         )
 
@@ -178,7 +184,10 @@ def register_dspark_request_kernels(runner: Any) -> None:
         _LOGITS.register_warmup(_Key(device, (16, width), _VOCAB_TILE, capacity, vocab, torch.float32))
 
     if runner.speculative_config.enable_adaptive_verification:
+        # V2 prepare_attn supplies per-request token counts. Match the
+        # constexpr selected by BlockTables.gather_block_tables.
         groups = runner.block_tables.num_kv_cache_groups
+        mask = getattr(runner.block_tables, "has_sliding_window_groups", False)
         for rows in _TABLE_ROWS:
             if groups > 0 and rows <= capacity:
-                _GATHER.register_warmup(_Key(device, (groups, rows), _TABLE_TILE, capacity))
+                _GATHER.register_warmup(_Key(device, (groups, rows), _TABLE_TILE, capacity, mask_sliding_window=mask))

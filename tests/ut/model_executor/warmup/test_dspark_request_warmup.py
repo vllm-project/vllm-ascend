@@ -80,6 +80,27 @@ class TestDSparkRequestWarmup(TestCase):
         entries = self.registry._registrations[ops._GATHER]
         self.assertEqual([args[0].grid for args, _ in entries], [(6, 16)])
 
+    def test_gather_sliding_window(self):
+        self.runner.block_tables.has_sliding_window_groups = True
+        self.register()
+        entries = self.registry._registrations[ops._GATHER]
+        self.assertEqual(len(entries), 2)
+        for args, _ in entries:
+            inputs = ops._GATHER.warmup_inputs(args[0])
+            self.assertTrue(inputs["MASK_SLIDING_WINDOW"])
+            self.assertEqual(inputs["num_computed_tokens_ptr"].shape, (self.runner.max_num_reqs,))
+            self.assertEqual(inputs["sliding_window_reach_ptr"].shape, (6,))
+
+    def test_gather_without_sliding_window(self):
+        self.runner.block_tables.has_sliding_window_groups = False
+        self.register()
+        entries = self.registry._registrations[ops._GATHER]
+        self.assertEqual(len(entries), 2)
+        for args, _ in entries:
+            inputs = ops._GATHER.warmup_inputs(args[0])
+            self.assertFalse(inputs["MASK_SLIDING_WINDOW"])
+            self.assertIs(inputs["num_computed_tokens_ptr"], inputs["sliding_window_reach_ptr"])
+
     def test_disable(self):
         self.worker.vllm_config = SimpleNamespace(kernel_config=SimpleNamespace(enable_jit_warmup=False))
         kw.kernel_warmup(self.worker)
