@@ -1518,6 +1518,19 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         build_decode.assert_called_once_with(0, common_attn_metadata)
         build_prefill.assert_called_once_with(0, common_attn_metadata)
 
+        # Neither the builder config nor the current PD context may reclassify
+        # the one-token prefill fragment after PCP applied the decode mask.
+        builder.use_dcp = True
+        with (
+            patch("vllm_ascend.attention.mla_v1.is_pd_decode_recompute_scheduler_enabled", return_value=True),
+            patch("vllm_ascend.attention.utils.is_pd_decode_recompute_scheduler_enabled", return_value=True),
+            patch.object(builder, "build_decode_metadata", return_value=decode_metadata),
+            patch.object(builder, "build_prefill_metadata", return_value=prefill_metadata),
+        ):
+            metadata = builder.build(0, common_attn_metadata)
+        self.assertEqual(metadata.num_decode_tokens, 2)
+        self.assertEqual(builder.num_prefill_tokens, 1)
+
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     def test_build_for_graph_capture_decode_only(self, mock_get_cos_and_sin_mla):
         torch.Tensor.pin_memory = lambda x: x  # noqa
