@@ -122,7 +122,7 @@ def get_step5_kv_cache_groups(
     # Summary layers -> the group owning their DSA parent layer. Keep the
     # parent layers first in the merged group so the scheduler-side
     # flattening (generate_scheduler_kv_cache_config keeps only the first
-    # spec of a UniformTypeKVCacheSpecs) lands on the DSA FullAttentionSpec.
+    # spec of a UniformTypeKVCacheSpecs) lands on the DSA AttentionSpec.
     summary_specs = {name: spec for name, spec in kv_cache_spec.items() if name.endswith(_STEP5_SUMMARY_SUFFIX)}
     unmerged: dict[str, KVCacheSpec] = {}
     if summary_specs:
