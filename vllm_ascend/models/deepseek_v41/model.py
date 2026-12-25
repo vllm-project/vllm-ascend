@@ -1243,7 +1243,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         # and MoE paths then stay sharded between attention calls.
         if self.use_sequence_parallel:
             self.self_attn.wo_b.reduce_results = False
-        self.fuse_o_proj_mm_reduce_scatter = self._enable_wo_b_mm_reduce_scatter()
+        self.fuse_o_proj_mm_reduce_scatter = (
+            parallel_config.prefill_context_parallel_size == 1 and self._enable_wo_b_mm_reduce_scatter()
+        )
         has_engram = _engram_enabled_for_runtime(config, vllm_config)
         self.engram: AscendEngram | None
         if has_engram and not is_draft_layer and self.layer_idx in config.engram_layer_ids:

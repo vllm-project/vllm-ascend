@@ -306,7 +306,7 @@ def test_non_parallel_input_is_split_before_fallback(harness):
     h.fused.assert_not_called()
 
 
-@pytest.mark.parametrize("gate", ["lora", "decode_node", "pcp", "dcp", "hardware", "megamoe"])
+@pytest.mark.parametrize("gate", ["lora", "decode_node", "dcp", "hardware", "megamoe"])
 def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
     # Every former install-time rejection now means: installed, but the
     # dynamic gate never leaves the fallback path.
@@ -318,8 +318,6 @@ def test_config_and_hardware_gates_only_disable_fusion(harness, gate):
         config.lora_config = object()
     elif gate == "decode_node":
         config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
-    elif gate == "pcp":
-        config.parallel_config.prefill_context_parallel_size = 2
     elif gate == "dcp":
         config.parallel_config.decode_context_parallel_size = 2
     elif gate == "hardware":

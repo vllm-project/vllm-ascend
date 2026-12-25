@@ -51,18 +51,16 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     def __init__(
         self,
         layer,
-        attention_layer_name: str,
+        attention_layer_name: str | None,
         *,
         min_tokens: int,
         max_tokens: int,
-        allow_prefill_context_parallel: bool = False,
     ):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
         self.min_tokens = min_tokens
         self.max_tokens = max_tokens
-        self.allow_prefill_context_parallel = allow_prefill_context_parallel
         # A custom op already owning the layer's communication (e.g.
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = getattr(layer, "custom_op", None)
@@ -77,6 +75,8 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         layer = self.layer
         if self._previous_op is not None:
             return "an existing custom linear op owns the communication"
+        if self.attention_layer_name is None:
+            return "no attention layer configured for fusion"
         if layer.reduce_results or not layer.input_is_parallel or layer.disable_tp:
             return "requires a TP-partitioned input and an external ReduceScatter"
         if layer.bias is not None:
@@ -102,11 +102,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return "a pure decode node never runs a prefill batch"
         if config.lora_config is not None:
             return "LoRA owns the projection weights"
-        # Existing callers keep their context-parallel eligibility policy.
-        # Explicit opt-in means the caller has packed rows for standard TP.
-        if config.parallel_config.decode_context_parallel_size != 1 or (
-            config.parallel_config.prefill_context_parallel_size != 1 and not self.allow_prefill_context_parallel
-        ):
+        if config.parallel_config.decode_context_parallel_size != 1:
             return "context parallelism owns the TP group"
         if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_BF16):
             return "hardware does not support the BF16 MM ReduceScatter kernel"

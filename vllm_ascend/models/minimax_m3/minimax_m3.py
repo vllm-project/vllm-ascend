@@ -1411,7 +1411,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 max_tokens = _A3_PREFILL_MAX_TOKENS + 1
             self.self_attn.o_proj.custom_op = SequenceParallelMMReduceScatterOp(
                 self.self_attn.o_proj,
-                attention_layer_name=f"{prefix}.self_attn.attn",
+                # PCP keeps the unfused TP projection and ReduceScatter.
+                attention_layer_name=(
+                    f"{prefix}.self_attn.attn" if parallel_config.prefill_context_parallel_size == 1 else None
+                ),
                 min_tokens=_MMRS_MIN_TOKENS,
                 max_tokens=max_tokens,
             )
