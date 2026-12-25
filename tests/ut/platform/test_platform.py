@@ -1573,6 +1573,8 @@ class TestNPUPlatform(TestBase):
             ("disabled", AscendDeviceType.A2, True, False, CUDAGraphMode.NONE, None),
             ("base", AscendDeviceType.A2, False, False, None, None),
             ("other hardware", AscendDeviceType.A3, True, False, None, None),
+            ("missing text config", AscendDeviceType.A2, True, False, None, None),
+            ("null text config", AscendDeviceType.A2, True, False, None, None),
         ):
             with self.subTest(name=name):
                 config = self.mock_vllm_config()
@@ -1580,7 +1582,12 @@ class TestNPUPlatform(TestBase):
                 config.optimization_level = OptimizationLevel.O2
                 config.compilation_config = CompilationConfig(cudagraph_mode=mode)
                 config.model_config.architecture = "Qwen4MoeForConditionalGeneration"
-                config.model_config.hf_text_config.indexer_n_heads = 4
+                if name == "missing text config":
+                    del config.model_config.hf_text_config
+                elif name == "null text config":
+                    config.model_config.hf_text_config = None
+                else:
+                    config.model_config.hf_text_config.indexer_n_heads = 4
                 config.model_config.enforce_eager = False
                 config.model_config.quantization = None
                 config.model_config.dtype = torch.bfloat16

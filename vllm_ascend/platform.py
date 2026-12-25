@@ -1551,7 +1551,7 @@ def _apply_qwen4_graph_default(vllm_config: VllmConfig) -> None:
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
     from vllm.config.vllm import OptimizationLevel
 
-    model = vllm_config.model_config
+    model = getattr(vllm_config, "model_config", None)
     if (
         model is None
         or model.enforce_eager
@@ -1569,7 +1569,7 @@ def _apply_qwen4_graph_default(vllm_config: VllmConfig) -> None:
         or compilation.mode == CompilationMode.NONE
         or model.dtype != torch.bfloat16
         or model.quantization is not None
-        or not getattr(model.hf_text_config, "indexer_n_heads", None)
+        or not getattr(getattr(model, "hf_text_config", None), "indexer_n_heads", None)
         or vllm_config.parallel_config.tensor_parallel_size != 2
         or (vllm_config.lora_config is None and getattr(vllm_config.speculative_config, "method", None) != "mtp")
     ):
