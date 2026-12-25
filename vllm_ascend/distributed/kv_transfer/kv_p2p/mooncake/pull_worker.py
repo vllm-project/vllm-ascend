@@ -152,6 +152,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.decoder: msgspec.msgpack.Decoder[MooncakeTransferMetadataGroups] = msgspec.msgpack.Decoder(
             MooncakeTransferMetadataGroups
         )
+        # Dense DP may reset dp_rank while retaining the original data_parallel_index.
+        dp_index = getattr(getattr(vllm_config, "parallel_config", None), "data_parallel_index", None)
+        self._dp_index: int = dp_rank if dp_index is None else dp_index
+        self._replica_selection_counters: LRUCache[str, int] = LRUCache(maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE)
         self.remote_metadata_lock = threading.Lock()
         self.remote_metadata: LRUCache[str, MooncakeTransferMetadataGroups] = LRUCache(
             maxsize=REMOTE_ENGINE_CACHE_MAX_SIZE
@@ -223,6 +227,17 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         while True:
             self._process_next()
 
+    def _allocate_selection_index_offset(self, remote_engine_id: str, count: int) -> int:
+        """Reserve consecutive replica indices on the receiving thread across queue items."""
+        # Stagger co-DP workers by rank to reduce intra-request collisions on a single producer replica.
+        # TODO: With asymmetric dual-DCP (e.g. remote_dcp=2, local_dcp=4), workers sharing the same
+        # remote stripe parity (e.g. dcp_rank 0 and 2) can still map to the same replica under linear
+        # rank staggering; revisit with stripe-aware grouping if asymmetric dual-DCP becomes common.
+        initial_offset = self._dp_index + self.tp_rank + self.pcp_rank + getattr(self, "pp_rank", 0)
+        start = self._replica_selection_counters.get(remote_engine_id, initial_offset)
+        self._replica_selection_counters[remote_engine_id] = start + count
+        return start
+
     def _process_next_request(self) -> None:
         """Process one queue item with independent request completion."""
         remote_engine_id, requests = self.request_queue.get()
@@ -231,6 +246,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
                 remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                start = self._allocate_selection_index_offset(remote_engine_id, len(requests))
             except Exception:
                 # No READs have been submitted, so all requests can finish immediately.
                 logger.exception("Mooncake request metadata lookup failed for remote engine %s", remote_engine_id)
@@ -238,7 +254,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     self._finish_request(request_id, request, True)
                 return
 
-            for selection_index, (request_id, request) in enumerate(requests.items()):
+            for selection_index, (request_id, request) in enumerate(requests.items(), start=start):
                 try:
                     futures, error = self._submit_transfer_group(
                         remote_engine_id, remote_metadata, {request_id: request}, selection_index
@@ -268,8 +284,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 endpoints = {(request.remote_host, request.remote_port) for request in requests.values()}
                 remote_host, remote_port = self._get_remote_endpoint(endpoints)
                 remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
+                start = self._allocate_selection_index_offset(remote_engine_id, len(requests))
                 future_to_task, submission_error = self._submit_transfer_group(
-                    remote_engine_id, remote_metadata, requests
+                    remote_engine_id, remote_metadata, requests, start
                 )
                 for future in as_completed(future_to_task):
                     remote_pp_rank, remote_pcp_rank, remote_tp_rank, request_ids = future_to_task[future]

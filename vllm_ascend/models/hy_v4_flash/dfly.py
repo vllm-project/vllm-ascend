@@ -12,6 +12,7 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.models.hy_v4.common.dfly_speculator import HYV4DFlyQueryModel
 from vllm.models.hy_v4.nvidia.dfly import (
     HYV4DFlyFeedForward,
     HYV4DFlyForCausalLM,
@@ -23,17 +24,18 @@ from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.hy_v4_flash.dfly_attention import FP8, DFlyAttention, get_mxfp8_scale_alg
+from vllm_ascend.models.hy_v4_flash.dfly_config import DFLY_CHECKPOINT_PREFIX
 from vllm_ascend.ops.triton.hy_v4_flash.gated_residual import gated_residual
 from vllm_ascend.ops.triton.linearnorm.fused_eh_norm import fused_eh_norm
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import rounded_add_rms_norm
 from vllm_ascend.ops.vocab_parallel_embedding import AscendLogitsProcessor, project_fp32_lm_head
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 
-CHECKPOINT_PREFIX = HYV4DFlyForCausalLM.checkpoint_prefix
+CHECKPOINT_PREFIX = DFLY_CHECKPOINT_PREFIX
 MODEL_PREFIX = "dfly"
 
 
-def _dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a: RMSNorm, norm_b: RMSNorm) -> torch.Tensor:
+def dual_rms_concat(a: torch.Tensor, b: torch.Tensor, norm_a: RMSNorm, norm_b: RMSNorm) -> torch.Tensor:
     """Normalize strided [T, H] inputs and return a fresh [T, 2H] tensor.
 
     Each norm supplies a contiguous weight [H] and variance_epsilon. Both
@@ -114,19 +116,20 @@ class DFlyLayer(nn.Module):
 
 class DFlyFusion(HYV4DFlyFusion):
     def forward(self, anchor: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
-        fused, _ = self.eh_proj(_dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
+        fused, _ = self.eh_proj(dual_rms_concat(anchor, hidden, self.enorm, self.hnorm))
         return gated_residual(anchor, fused, self.gate)
 
 
 class DFlyHiddenCorrection(HYV4DFlyHiddenCorrection):
     def forward(self, hidden: torch.Tensor, previous_embed: torch.Tensor) -> torch.Tensor:
-        combined = _dual_rms_concat(hidden, previous_embed, self.hidden_norm, self.embed_norm)
+        combined = dual_rms_concat(hidden, previous_embed, self.hidden_norm, self.embed_norm)
         gate_up, _ = self.gate_up_proj(combined)
         correction, _ = self.down_proj(torch_npu.npu_swiglu(gate_up, dim=-1))
         return hidden + correction
 
 
 class FlashDFlyDraft(nn.Module):
+    sample_from_anchor = False
     fall_back_to_pt_during_load = False
     allow_patterns_overrides = ["*.safetensors"]
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
@@ -138,24 +141,34 @@ class FlashDFlyDraft(nn.Module):
         super().__init__()
         self._vllm_config = vllm_config
         self.config = config = vllm_config.model_config.hf_text_config
-        self.query_width = vllm_config.speculative_config.num_speculative_tokens + 1
+        self.query_width = self.query_width_for(vllm_config.speculative_config.num_speculative_tokens)
         self.quant_config = vllm_config.quant_config
         self.layers = nn.ModuleList(DFlyLayer(vllm_config, config, i) for i in range(config.num_hidden_layers))
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.logits_processor = AscendLogitsProcessor(config.vocab_size)
+        self.logits_processor.use_all_gather = True
+        self._lm_head: ref[nn.Module] | None = None
+        self.ffn_width: int | None = None
+        self._init_prediction(config)
+
+    @classmethod
+    def query_width_for(cls, steps: int) -> int:
+        return steps if cls.sample_from_anchor else steps + 1
+
+    def _init_prediction(self, config: HYV4Config) -> None:
         self.mtp_fusion = DFlyFusion(config, prefix=f"{MODEL_PREFIX}.mtp_fusion", quant_config=self.quant_config)
         self.hidden_correction = DFlyHiddenCorrection(
             config, prefix=f"{MODEL_PREFIX}.hidden_correction", quant_config=self.quant_config
         )
-        self._lm_head: ref[nn.Module] | None = None
-        self.logits_processor = AscendLogitsProcessor(config.vocab_size)
-        self.logits_processor.use_all_gather = True
-        transfer = vllm_config.kv_transfer_config
+        transfer = self._vllm_config.kv_transfer_config
         if is_950() and (transfer is None or transfer.kv_role != "kv_producer"):
             self.logits_processor.projection_hook = project_fp32_lm_head
-        self.ffn_width: int | None = None
 
     def bind_lm_head(self, head: nn.Module) -> None:
         self._lm_head = ref(head)
+
+    def create_query_model(self, target, draft_tokens, sample_fn, confidence=None):
+        return HYV4DFlyQueryModel(FlashDFlyQueryAdapter(self, target), draft_tokens, sample_fn)
 
     @contextmanager
     def use_attention_metadata(self, metadata: dict) -> Iterator[None]:
@@ -168,11 +181,14 @@ class FlashDFlyDraft(nn.Module):
             for attention, previous in contexts:
                 attention.context = previous
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _get_lm_head(self) -> nn.Module:
         head = self._lm_head() if self._lm_head is not None else None
         if head is None:
             raise RuntimeError("HY4 Flash DFly target LM head is not bound.")
-        return self.logits_processor(head, hidden_states)
+        return head
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self._get_lm_head(), hidden_states)
 
     def forward(self, embeddings: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         hidden, residual = embeddings, None
@@ -180,7 +196,9 @@ class FlashDFlyDraft(nn.Module):
             hidden, residual = layer(positions, hidden, residual)
         return _draft_add_rms_norm(hidden, residual, self.norm)[0]
 
-    is_unused_checkpoint_weight = staticmethod(HYV4DFlyForCausalLM.is_unused_checkpoint_weight)
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        return HYV4DFlyForCausalLM.is_unused_checkpoint_weight(name)
 
     @staticmethod
     def _normalize_weight_name(name: str) -> str:

@@ -993,7 +993,11 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
             max_cudagraph_capture_size=None,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=2),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, cp_kv_cache_interleave_size=1),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
+        ),
         speculative_config=None,
         num_speculative_tokens=0,
     )
@@ -1183,7 +1187,7 @@ def test_compressed_qsa_large_pages_require_explicit_block_size_under_kv_transfe
         ),
     )
     spec = groups[2].kv_cache_spec
-    layers = [
+    layers: list[qsa.AscendQSACompressedKeyCache | qsa.AscendPCPQSACompressedKeyCache] = [
         qsa.AscendQSACompressedKeyCache(
             head_size=spec.head_size,
             dtype=spec.dtype,
