@@ -80,11 +80,16 @@ class TestDSparkRequestWarmup(TestCase):
         entries = self.registry._registrations[ops._GATHER]
         self.assertEqual([args[0].grid for args, _ in entries], [(6, 16)])
 
+    def test_block_table_too_small(self):
+        self.runner.max_num_reqs = 15
+        self.register()
+        self.assertNotIn(ops._GATHER, self.registry._registrations)
+
     def test_gather_sliding_window(self):
         self.runner.block_tables.has_sliding_window_groups = True
         self.register()
         entries = self.registry._registrations[ops._GATHER]
-        self.assertEqual(len(entries), 2)
+        self.assertEqual(len(entries), 1)
         for args, _ in entries:
             inputs = ops._GATHER.warmup_inputs(args[0])
             self.assertTrue(inputs["MASK_SLIDING_WINDOW"])
@@ -95,7 +100,7 @@ class TestDSparkRequestWarmup(TestCase):
         self.runner.block_tables.has_sliding_window_groups = False
         self.register()
         entries = self.registry._registrations[ops._GATHER]
-        self.assertEqual(len(entries), 2)
+        self.assertEqual(len(entries), 1)
         for args, _ in entries:
             inputs = ops._GATHER.warmup_inputs(args[0])
             self.assertFalse(inputs["MASK_SLIDING_WINDOW"])
@@ -109,14 +114,14 @@ class TestDSparkRequestWarmup(TestCase):
     def test_static(self):
         self.runner.speculative_config.enable_adaptive_verification = False
         self.register()
-        self.assertEqual(len(self.registry), 13)
+        self.assertEqual(len(self.registry), 4)
         self.assertNotIn(ops._GATHER, self.registry._registrations)
 
     def test_missing_components(self):
         self.runner.kv_block_zeroer = None
         self.runner.rejection_sampler = None
         self.register()
-        self.assertEqual(len(self.registry), 2)
+        self.assertEqual(len(self.registry), 1)
 
     def test_no_draft_sampler_signatures(self):
         self.register()
@@ -136,10 +141,15 @@ class TestDSparkRequestWarmup(TestCase):
     def test_keys_and_compile_only(self):
         self.register()
         self.register()
-        self.assertEqual(len(self.registry), 15)
+        self.assertEqual(len(self.registry), 5)
+        kv_grids = {args[0].grid for args, _ in self.registry._registrations[ops._KV]}
+        self.assertEqual(kv_grids, {(2955, 46, 5), (2955, 21, 1)})
+        keys = [args[0] for args, _ in self.registry._registrations[ops._LOGITS]]
+        self.assertEqual({key.dtype for key in keys}, {torch.bfloat16, torch.float32})
+        self.assertEqual({key.grid for key in keys}, {(16, 16)})
         with patch.object(kw, "HAS_TRITON", True):
             self.assertEqual(kw._prune_unlaunchable_registrations(self.registry), 0)
-        for wrapper, count in [(ops._KV, 4), (ops._LOGITS, 9), (ops._GATHER, 2)]:
+        for wrapper, count in [(ops._KV, 2), (ops._LOGITS, 2), (ops._GATHER, 1)]:
             self.assertFalse(wrapper.supports_parallel_compile)
             entries = self.registry._registrations[wrapper]
             self.assertEqual(len(entries), count)

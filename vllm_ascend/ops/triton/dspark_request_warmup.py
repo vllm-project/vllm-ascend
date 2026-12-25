@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Precompile eager DSpark request kernels before graph capture on A5.
 
-Triton-Ascend 3.6.0.post3 evaluates block batching using the grid and tensor
+Triton-Ascend evaluates block batching using the grid and tensor
 layouts. Use the runtime JITFunction objects and compile-only warmup with
 real tensor descriptors. No live KV, block-table or sampler state is written.
 """
@@ -21,9 +21,9 @@ from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 # Observed launch domains for DeepSeek V4 Flash K15. These are representatives,
 # not dimensions to impose on the scheduler or the runtime kernels.
-_KV_COUNTS = (2955, 8448)
-_BF16_ROWS = (16, 17, 18, 19, 33, 34, 35, 36)
-_TABLE_ROWS = (16, 64)
+_KV_COUNT = 2955
+_LOGITS_ROWS = 16
+_TABLE_ROWS = 16
 _VOCAB_TILE = 8192
 _TABLE_TILE = 1024
 _ACTIVE_ROWS = 4
@@ -52,7 +52,7 @@ class _RequestWarmup(AscendTritonJitKernel[_Key]):
         return [key]
 
     def compile(self, compile_key: _Key) -> None:
-        # The generic helper substitutes grid=(1,), bypassing Auto on post3.
+        # The generic helper substitutes grid=(1,), which can bypass Auto.
         # These are compile-only descriptors. Never launch kernel[grid] on them.
         result = self.kernel.warmup(grid=compile_key.grid, **self.warmup_inputs(compile_key))
         selection = getattr(result, "block_auto_selection", None) or {}
@@ -172,22 +172,21 @@ def register_dspark_request_kernels(runner: Any) -> None:
         if meta is None:
             continue
         _, _, _, chunks, tile, segments = meta
-        for count in _KV_COUNTS:
-            _KV.register_warmup(_Key(device, (count, segments, chunks), tile))
+        _KV.register_warmup(_Key(device, (_KV_COUNT, segments, chunks), tile))
 
     if getattr(runner, "rejection_sampler", None) is not None:
         vocab = runner.vocab_size
         width = (vocab + _VOCAB_TILE - 1) // _VOCAB_TILE
-        for rows in _BF16_ROWS:
-            _LOGITS.register_warmup(_Key(device, (rows, width), _VOCAB_TILE, capacity, vocab, torch.bfloat16))
-        # The functional check uses a distinct FP32 specialization.
-        _LOGITS.register_warmup(_Key(device, (16, width), _VOCAB_TILE, capacity, vocab, torch.float32))
+        # Sampling parameters can promote target logits to FP32.
+        for dtype in (torch.bfloat16, torch.float32):
+            _LOGITS.register_warmup(_Key(device, (_LOGITS_ROWS, width), _VOCAB_TILE, capacity, vocab, dtype))
 
     if runner.speculative_config.enable_adaptive_verification:
         # V2 prepare_attn supplies per-request token counts. Match the
         # constexpr selected by BlockTables.gather_block_tables.
         groups = runner.block_tables.num_kv_cache_groups
         mask = getattr(runner.block_tables, "has_sliding_window_groups", False)
-        for rows in _TABLE_ROWS:
-            if groups > 0 and rows <= capacity:
-                _GATHER.register_warmup(_Key(device, (groups, rows), _TABLE_TILE, capacity, mask_sliding_window=mask))
+        if groups > 0 and capacity >= _TABLE_ROWS:
+            _GATHER.register_warmup(
+                _Key(device, (groups, _TABLE_ROWS), _TABLE_TILE, capacity, mask_sliding_window=mask)
+            )
