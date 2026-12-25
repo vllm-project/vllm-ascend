@@ -338,12 +338,13 @@ def uses_contiguous_cache_components(backend, spec: KVCacheSpec) -> bool:
 class KVCacheViewMixin:
     """Interpret Core pages at binding time without changing the manager tensors."""
 
-    def bind_kv_cache(self: Any, page):
-        """AttentionLayerBase hook for layers consuming a tuple of physical components."""
+    def bind_kv_cache(self: Any, page, spec=None):
         if isinstance(page, torch.Tensor) and page.ndim == 4:
-            # Core's logical axes are [block, head, token, content].
-            layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
-            page = self.get_attn_backend().get_kv_cache_view(self.cache_spec, page, layout=layout)
+            if spec is None:
+                page = (page.transpose(1, 2),)
+            else:
+                layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
+                page = self.get_attn_backend().get_kv_cache_view(spec, page, layout=layout)
         self.kv_cache = page
 
     @classmethod

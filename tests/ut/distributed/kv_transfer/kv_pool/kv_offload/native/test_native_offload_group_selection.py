@@ -156,8 +156,7 @@ def test_hisparse_bf16_offloading_preserves_shared_slab_stride(
     caches = {name: slab[:, layer_id].view(NUM_BLOCKS, 1, BLOCK_SIZE, HEAD_SIZE) for layer_id, name in enumerate(names)}
     for name in names:
         layer = forward_context[name]
-        layer.cache_spec = spec
-        AscendHiSparseIndexerBackend.bind_kv_cache(layer, caches[name])
+        AscendHiSparseIndexerBackend.bind_kv_cache(layer, caches[name], spec)
         caches[name] = layer.kv_cache
     assert [forward_context[name].hisparse_block_stride for name in names] == [3, 3]
     worker.register_kv_caches(caches)

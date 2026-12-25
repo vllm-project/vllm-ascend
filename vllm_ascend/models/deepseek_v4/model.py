@@ -145,7 +145,6 @@ class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         spec = self.get_kv_cache_spec(vllm_config)
-        self.cache_spec = spec
         return SlidingWindowManager.layer_config(spec, sliding_window=spec.sliding_window)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:

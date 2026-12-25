@@ -3,6 +3,7 @@
 """CPU cache fixtures for callers without a ModelRunner or metadata builders."""
 
 from copy import copy
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -133,9 +134,8 @@ def allocate_cache(
             elif isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):
                 if backend is AscendAttentionBackend and is_dense_kv_spec(spec):
                     continue
-                layer.cache_spec = spec
                 layer.get_attn_backend = lambda backend=backend: backend
-                layer.bind_kv_cache = backend.bind_kv_cache.__get__(layer)
+                layer.bind_kv_cache = partial(backend.bind_kv_cache, layer, spec=spec)
     with patch.object(core_attn, "get_shared_kv_cache_layers", return_value=shared_layers):
         caches = core_attn.init_kv_cache(
             context, config, device, kernel_block_sizes, runtime, attn_groups=groups, allocate=allocate
