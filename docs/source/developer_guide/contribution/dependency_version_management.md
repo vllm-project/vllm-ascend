@@ -9,7 +9,7 @@ is installed from. The example versions below follow the pins on the development
 | Component | Example version | Files to update | Installed from |
 |---|---|---|---|
 | torch | 2.13.0+cpu | `requirements.txt`<br>`pyproject.toml` `[build-system]`<br>`CMakeLists.txt` | PyTorch CPU index <https://download.pytorch.org/whl/cpu/> |
-| torch-npu | 2.13.0.post1+dev20261216 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
+| torch-npu | 2.13.0.post2 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | PyPI <https://pypi.org/simple> |
 | torchvision / torchaudio | 0.28.0 / 2.11.0 | `requirements.txt` | PyTorch CPU index (images), PyPI (CI) |
 | triton-ascend | 3.6.0+dev20261215 | `requirements.txt`<br>`pyproject.toml` `[build-system]`<br>`.github/workflows/_selected_tests.yaml`<br>`.github/workflows/schedule_main2main.yaml` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
 | memfabric-hybrid / memcache-hybrid | 1.5.0.dev20261221 | `requirements.txt`<br>`pyproject.toml` `[build-system]` | Ascend mirror (nightly) <https://repo.huaweicloud.com/ascend/repos/pypi/nightly> |
@@ -35,7 +35,7 @@ file. The `-` lines use the example versions from the table; replace
 
 ```diff
 -torch==2.13.0+cpu
--torch-npu==2.13.0.post1+dev20261216
+-torch-npu==2.13.0.post2
 -torchvision==0.28.0
 -torchaudio==2.11.0
 -triton-ascend===3.6.0+dev20261215
@@ -53,7 +53,7 @@ file. The `-` lines use the example versions from the table; replace
 ### `pyproject.toml` `[build-system]`
 
 ```diff
--    "torch-npu==2.13.0.post1+dev20261216",
+-    "torch-npu==2.13.0.post2",
 -    "torch==2.13.0+cpu",
 -    "memfabric-hybrid===1.5.0.dev20261221",
 -    "memcache-hybrid===1.5.0.dev20261221",
