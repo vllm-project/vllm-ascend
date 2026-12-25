@@ -4,6 +4,7 @@ import importlib
 
 import pytest
 import torch
+import torch_npu
 
 from tests.e2e.pull_request.one_card.model_runner_v2.utils import fp32_boundary_inputs
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
@@ -181,12 +182,23 @@ def test_capture_routes_to_stock(moon):
             assert_same_bits(out, ref)
 
 
-def test_per_row_fp32_boundary(moon):
+@pytest.mark.parametrize("op_name", ["_try_moon", "_moon_device", "_moon_wide"])
+def test_per_row_fp32_boundary(moon, op_name):
     logits, k, p = fp32_boundary_inputs(-torch.inf)
+    if op_name != "_try_moon":
+        if not get_current_hardware_profile().supports_moon_sampling(torch.npu.get_device_name()):
+            pytest.skip("Device recovery targets Ascend 910B3 or 910_9382")
+        moon = getattr(torch.ops._C_ascend, op_name)
+    if op_name == "_moon_wide":
+        # Route through Wide without changing the sensitive K20 row.
+        k[3] = 40
+        logits[3, 20:40] = torch.arange(-47, -67, -1, dtype=torch.float32)
     x = logits.npu()
+    reference = torch_npu.npu_top_k_top_p(x.clone(), k=k, p=p)
     out, state = moon(x, k, p)
-    assert (state[:32].cpu() > 0).all()
-    assert_same_bits(out, apply_top_k_top_p(x, k=k, p=p))
+    if op_name == "_try_moon":
+        assert (state[:32].cpu() > 0).all()
+    assert_same_bits(out, reference)
 
 
 def test_explicit_one_drops_underflowed_probability(moon):

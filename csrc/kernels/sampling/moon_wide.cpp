@@ -11,6 +11,17 @@ constexpr uint32_t scratchBytes = scratchWords * sizeof(float);
 constexpr int vectorWords = 64;
 constexpr int scanBufferWords = groupCount;
 constexpr int finishBufferWords = 24576;
+constexpr int gatherSize = 2048;
+constexpr int sortWords = 2 * scratchWords;
+constexpr int mergeWords = 4 * pairs * 2;  // Four sorted lists of (score, ID).
+constexpr int sortOffset = scratchWords;  // The leading words hold token IDs.
+constexpr int mergeOffset = sortOffset + sortWords;
+constexpr int groupsOffset = mergeOffset + sortWords;
+constexpr int rankedOffset = groupsOffset + mergeWords;
+constexpr int statusOffset = rankedOffset + mergeWords;
+// Gather reuses the second sort buffer for up to four merged runs.
+static_assert(5 * gatherSize <= mergeOffset && 4 * mergeWords <= sortWords);
+static_assert(statusOffset + statusWords <= finishBufferWords && span <= rankedOffset);
 static_assert(lanes * groupCount == scratchWords && span <= 16384);
 __aicore__ inline void rankLane(int lane, ScanQueue& in, LocalTensor<float> peaks) {
     auto scores = in.DeQue<float>();
@@ -64,7 +75,6 @@ __aicore__ inline uint32_t selectCount(LocalTensor<float> t, float bound,
         stableSplit<pairs>(t, count, k);
     return count;
 }
-constexpr int gatherSize = 2048;
 
 __aicore__ inline void merge160(LocalTensor<float> dst, LocalTensor<float> src, int step) {
     const uint16_t lens[4] = {pairs, pairs, pairs, pairs};
@@ -81,7 +91,7 @@ __aicore__ inline void gatherRank(GM_ADDR input, int k, LocalTensor<float> group
     auto ids = work.ReinterpretCast<uint32_t>();
     auto sorted = work[gatherSize];
     auto merged = sorted[2*gatherSize];
-    auto runs = work[12288];
+    auto runs = work[mergeOffset];
     for (int first = 0; first < k; first += 32) {
         auto scores = gather.AllocTensor<float>();
         int n = 0;
@@ -105,7 +115,7 @@ __aicore__ inline void gatherRank(GM_ADDR input, int k, LocalTensor<float> group
         PipeBarrier<PIPE_V>();
         mergeFour<32,16>(merged, sorted);
         mergeFour<128,4>(sorted, merged);
-        merge160(runs[(first/32)*1280], sorted, 1024);
+        merge160(runs[(first/32)*mergeWords], sorted, 1024);
         PipeBarrier<PIPE_ALL>();
         gather.FreeTensor(live);
     }
@@ -114,7 +124,7 @@ __aicore__ inline void gatherRank(GM_ADDR input, int k, LocalTensor<float> group
         DataCopy(ranked, runs, 2*pairs);
     } else {
         const uint16_t sizes[4] = {pairs,pairs,uint16_t(nr >= 3 ? pairs : 0),uint16_t(nr == 4 ? pairs : 0)};
-        MrgSort(ranked, MrgSortSrcList<float>(runs,runs[1280],runs[2560],runs[3840]),
+        MrgSort(ranked, MrgSortSrcList<float>(runs,runs[mergeWords],runs[2*mergeWords],runs[3*mergeWords]),
                 MrgSort4Info(sizes,false,(1 << nr)-1,1));
     }
     PipeBarrier<PIPE_ALL>();
@@ -138,11 +148,11 @@ __aicore__ inline void finishLane(GM_ADDR input, GM_ADDR scratch, GM_ADDR output
     if (k < 1 || k > 128) return;
     auto work = tmp.Get<float>();
     auto ids = work.ReinterpretCast<int32_t>();
-    auto a = work[4096];
-    auto b = work[12288];
-    auto groups = work[20480];
-    auto ranked = work[21760];
-    auto flag = work[23040];
+    auto a = work[sortOffset];
+    auto b = work[mergeOffset];
+    auto groups = work[groupsOffset];
+    auto ranked = work[rankedOffset];
+    auto flag = work[statusOffset];
     auto outputTile = work;
     auto load = in.AllocTensor<float>();
     DataCopy(load, ws, scratchWords);
@@ -155,9 +165,9 @@ __aicore__ inline void finishLane(GM_ADDR input, GM_ADDR scratch, GM_ADDR output
     mergeFour<32,32>(b,a);
     mergeFour<128,8>(a,b);
     merge160(b,a,1024);
-    merge160(b[1280],a[4096],1024);
+    merge160(b[mergeWords],a[sortWords/2],1024);
     const uint16_t lens[4] = {pairs,pairs,0,0};
-    MrgSort(groups,MrgSortSrcList<float>(b,b[1280],b,b),MrgSort4Info(lens,false,3,1));
+    MrgSort(groups,MrgSortSrcList<float>(b,b[mergeWords],b,b),MrgSort4Info(lens,false,3,1));
     PipeBarrier<PIPE_ALL>();
     const float bound = groups.GetValue(2*k);
     gatherRank(input,k,groups,gather,work,ranked);

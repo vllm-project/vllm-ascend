@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from contextvars import copy_context
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -42,10 +44,30 @@ class TestMoonDispatch(TestCase):
         if not hasattr(torch, "npu"):
             patches.enter_context(patch.object(torch, "npu", npu, create=True))
         patches.enter_context(patch.object(npu, "is_current_stream_capturing", lambda: False, create=True))
+        patches.enter_context(patch.object(npu, "current_device", return_value=self.x.device.index, create=True))
         with patch.object(npu, "current_stream", return_value=self.x, create=True):
             self.route = MoonRoute(self.x.device)
         self.ops = SimpleNamespace(_moon_device=Mock(return_value=(self.x, object())))
         patches.enter_context(patch.object(torch.ops, "_C_ascend", self.ops, create=True))
+
+    def test_copied_context_cannot_reuse_batch(self):
+        args = self.x, self.k, self.p
+        with self.route.scope(self.sampler, self.batch):
+            context = copy_context()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                self.assertIsNone(pool.submit(context.run, try_moon_filter, *args).result())
+            self.assertIs(try_moon_filter(*args), self.x)
+        with self.route.scope(self.sampler, self.batch):
+            self.assertIsNone(context.run(try_moon_filter, *args))
+
+    def test_capture_device_and_missing_small_op(self):
+        with self.route.scope(self.sampler, self.batch):
+            with patch.object(torch.npu, "current_device", return_value=1):
+                self.assertIsNone(try_moon_filter(self.x, self.k, self.p))
+            with patch.object(torch.npu, "is_current_stream_capturing", return_value=True):
+                self.assertIsNone(try_moon_filter(self.x, self.k, self.p))
+            del self.ops._moon_device
+            self.assertIsNone(try_moon_filter(self.x, self.k, self.p))
 
     def test_fx_bypasses_active_route(self):
         def filter_or_stock(x):

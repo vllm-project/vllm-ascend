@@ -19,6 +19,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_mla_prolog_head_padding.py: 70
   tests/e2e/pull_request/one_card/model_runner_v2/test_uva_prefix.py: 60
   tests/e2e/pull_request/one_card/model_runner_v2/test_small_k_filter.py: 30
+  tests/e2e/pull_request/one_card/model_runner_v2/test_moon_generation.py: 180
   tests/e2e/pull_request/one_card/test_kv_pool_accuracy.py: 420
   tests/e2e/pull_request/one_card/test_flash_attn_precision.py: 50
   tests/e2e/pull_request/one_card/test_swiglu_mx_quant.py: 20
