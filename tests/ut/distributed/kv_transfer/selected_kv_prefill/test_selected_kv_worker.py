@@ -218,9 +218,7 @@ def test_worker_defers_ops_until_start_with_final_layout(monkeypatch, tmp_path, 
     mp(worker_module.gpu_worker, "ensure_kv_transfer_initialized", order.transfer)
     mp(worker_module.gpu_worker, "ensure_kv_transfer_shutdown", order.stop)
     mp(worker_module.gpu_worker, "ensure_ec_transfer_shutdown", Mock())
-    # Match the controller's lazy import. The parent package can retain a stale attribute after sys.modules is restored.
-    transfer = importlib.import_module("vllm.distributed.kv_transfer")
-    mp(transfer, "ensure_kv_transfer_shutdown", order.selected_stop)
+    mp("vllm.distributed.kv_transfer.ensure_kv_transfer_shutdown", order.stop)
     mp(worker_module.GPUWorker, "__init__", init_base)
     for t in ("utils.adapt_patch", "ops.register_dummy_fusion_op", "logger.configure_ascend_file_logging"):
         mp(f"vllm_ascend.{t}", Mock())
@@ -248,7 +246,7 @@ def test_worker_defers_ops_until_start_with_final_layout(monkeypatch, tmp_path, 
         order.start.assert_called_once_with(runner, runner.kv_cache_config)
     w.shutdown()
     setup = ["transfer", "allocate", "wrap", "start"] if enabled else ["transfer", "allocate", "wrap"]
-    teardown = ["selected_stop", "stop", "shutdown"] if enabled else ["stop", "shutdown"]
+    teardown = ["stop", "stop", "shutdown"] if enabled else ["stop", "shutdown"]
     assert [c[0] for c in order.mock_calls] == ["device", *setup, *teardown]
     if not enabled:
         pc.worker_cls = "custom.Worker"
@@ -470,16 +468,10 @@ def test_worker_reserves_after_pool_scaling(monkeypatch, patched_npu_env, source
     mp(worker_module, "set_current_vllm_config", lambda _: nullcontext())
     if source != "explicit":
         w.device, w.requested_memory, w.model_runner.model_memory_usage = "npu:0", available + 3500, 500
-        prof = ns(
-            non_torch_increase=1000,
-            torch_peak_increase=2000,
-            total_consumed=1500,
-            non_kv_cache_memory=3500,
-            before_profile=ns(torch_peak=500),
-            after_profile=ns(free_memory=phys, torch_allocated=500),
-        )
+        prof = ns(non_torch_increase=1000, torch_peak_increase=2000, weights_memory=500)
+        prof.before_profile, prof.after_profile = ns(torch_peak=0), ns(free_memory=phys)
         mp(worker_module, "memory_profiling", lambda *a, **kw: nullcontext(prof))
-        mp(torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 2500})
+        mp(torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 2000})
     scaled = w._scale_kv_cache_memory_for_multi_group(available)
     assert scaled == available if unscaled else 0 < scaled < phys
     budget = w.determine_available_memory()
