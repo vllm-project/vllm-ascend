@@ -1411,6 +1411,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         return self.num_heads * dcp_size in supported_heads and get_quant_flashmla_ops() is not None
 
     def _enable_flashmla_strided_kv_writer(self) -> bool:
+        # Splitting a fused cache produces strided NoPE/RoPE views. The direct
+        # writer can copy the whole reservation, including unmapped pages.
+        if self.use_flashmla and self.vllm_config.cache_config.enable_extensible_kv_cache is True:
+            return self.use_mla_rope and self.kv_a_layernorm is not None and not self.use_quant_flashmla
         return (
             self.use_flashmla
             # DSpARK can keep the target model config while building its draft.
@@ -2341,7 +2345,9 @@ class AscendMLAImpl(MLAAttentionImpl):
     ) -> bool:
         if self._uses_strided_kv_adapter():
             return any(not cache.is_contiguous() for cache in kv_cache)
-        if not allow_flashmla or not getattr(self, "_flashmla_strided_kv_writer", False):
+        if not getattr(self, "_flashmla_strided_kv_writer", False):
+            return False
+        if not allow_flashmla and self.vllm_config.cache_config.enable_extensible_kv_cache is not True:
             return False
         workspace = self._strided_kv_workspace
         if (

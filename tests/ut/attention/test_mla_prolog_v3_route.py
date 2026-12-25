@@ -587,6 +587,30 @@ def _token_fused_cache(blocks: int = 4):
     return nope, rope
 
 
+@pytest.mark.parametrize(
+    "extensible, quantized, expected", [(True, False, True), (False, False, False), (True, True, False)]
+)
+def test_flashmla_extensible_writer_avoids_copying_unmapped_tail(extensible, quantized, expected):
+    impl = _make_impl()
+    impl.use_flashmla = True
+    impl.use_quant_flashmla = quantized
+    impl.is_draft_model = False
+    impl.W_UV = torch.empty(1)
+    impl.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=BLOCK_SIZE, enable_extensible_kv_cache=extensible),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        compilation_config=SimpleNamespace(cudagraph_capture_sizes=[8]),
+    )
+    impl._flashmla_strided_kv_writer = impl._enable_flashmla_strided_kv_writer()
+    assert impl._flashmla_strided_kv_writer is expected
+    impl._prepare_strided_kv_workspace()
+    fused = torch.empty((4, BLOCK_SIZE, 1, FUSED_DIM), dtype=impl.dtype)
+    views = fused.split((NOPE_DIM, ROPE_DIM), dim=-1)
+    slots = torch.arange(8)
+    for allow_flashmla in (False, True):
+        assert impl._should_use_strided_kv_writer(views, slots, 8, allow_flashmla=allow_flashmla) is expected
+
+
 def _load_cache_rows_on_cpu(cache_k, cache_v, slots):
     packed = cache_k.new_zeros((slots.numel(), cache_k.shape[-1] + cache_v.shape[-1]))
     for row, slot in enumerate(slots.reshape(-1).tolist()):
