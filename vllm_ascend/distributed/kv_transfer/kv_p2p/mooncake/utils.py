@@ -10,7 +10,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -440,6 +440,40 @@ def group_concurrent_contiguous(
     return src_groups, dst_groups
 
 
+def coalesce_adjacent_page_components(
+    components: Sequence[tuple[int, int, int, int, int]],
+) -> list[tuple[int, int, int, int, int]]:
+    """Merge byte-adjacent same-page components into one transfer span.
+
+    Each tuple is ``(local_addr, remote_addr, local_stride, remote_stride,
+    transfer_len)`` for a whole-block component transfer. Adjacent components
+    whose per-peer block strides match across components and have zero gap
+    between them on both peers are combined into one contiguous span without
+    crossing either peer's page stride.
+    """
+    merged: list[tuple[int, int, int, int, int]] = []
+    for local_addr, remote_addr, local_stride, remote_stride, transfer_len in components:
+        if transfer_len <= 0:
+            merged.append((local_addr, remote_addr, local_stride, remote_stride, transfer_len))
+            continue
+        if merged:
+            prev_local, prev_remote, prev_lstride, prev_rstride, prev_len = merged[-1]
+            combined_len = prev_len + transfer_len
+            if (
+                prev_len > 0
+                and prev_lstride == local_stride
+                and prev_rstride == remote_stride
+                and local_addr == prev_local + prev_len
+                and remote_addr == prev_remote + prev_len
+                and combined_len <= local_stride
+                and combined_len <= remote_stride
+            ):
+                merged[-1] = (prev_local, prev_remote, prev_lstride, prev_rstride, combined_len)
+                continue
+        merged.append((local_addr, remote_addr, local_stride, remote_stride, transfer_len))
+    return merged
+
+
 def split_if_not_byte_contiguous(
     src_groups: list[list[int]],
     dst_groups: list[list[int]],
@@ -515,6 +549,7 @@ __all__ = [
     "REMOTE_ENGINE_CACHE_MAX_SIZE",
     "SizedDict",
     "as_kv_cache_tensors",
+    "coalesce_adjacent_page_components",
     "collect_configured_register_regions",
     "ensure_zmq_recv",
     "ensure_zmq_send",
