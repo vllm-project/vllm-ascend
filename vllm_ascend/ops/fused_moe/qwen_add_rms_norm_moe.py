@@ -22,7 +22,6 @@ MAX_TOKENS = 32768
 NZ_K = 16
 NZ_N = 64
 INT4_PER_INT32 = 8
-QWEN_A3_KERNEL = "ascendc/fused_moe/add_rms_norm_moe/catlass/op_package/Ascend910C"
 
 
 def to_nd(tensor: torch.Tensor) -> torch.Tensor:
@@ -132,16 +131,24 @@ def load_backend() -> Callable:
     if get_ascend_device_type() != AscendDeviceType.A3:
         raise UnsupportedQwenMoE("unsupported_soc")
     from flashinfer.fused_moe import add_rms_norm_moe
-    from flashinfer.runtime import GraphCapability, get_global_registry
+    from flashinfer.runtime import Backend, GraphCapability, current_hardware, get_global_registry
 
     try:
-        capability, updates = get_global_registry().graph_requirements(QWEN_A3_KERNEL)
+        soc = current_hardware().soc_model
+        kernel_ids = [
+            desc.kernel_id
+            for desc in get_global_registry().descriptors("fused_moe.add_rms_norm_moe")
+            if desc.backend == Backend.ASCENDC
+            and desc.target_soc == soc
+            and desc.graph_capability == GraphCapability.CAPTURE_SAFE
+            and not desc.graph_param_updates
+        ]
     except (AttributeError, KeyError) as exc:
-        raise UnsupportedQwenMoE(f"Missing FlashInfer graph requirements for {QWEN_A3_KERNEL}") from exc
-    if capability != GraphCapability.CAPTURE_SAFE or updates:
-        raise UnsupportedQwenMoE("AddRmsNormMoe requires a CAPTURE_SAFE kernel without graph updates")
-    # Keep dispatch pinned to the kernel whose graph requirements we checked.
-    return partial(add_rms_norm_moe, kernel_id=QWEN_A3_KERNEL)
+        raise UnsupportedQwenMoE("Missing FlashInfer kernel metadata") from exc
+    if len(kernel_ids) != 1:
+        raise UnsupportedQwenMoE(f"Expected one capture-safe AddRmsNormMoe kernel for {soc}, found {len(kernel_ids)}")
+    # Pin the checked implementation so capture cannot select a different one.
+    return partial(add_rms_norm_moe, kernel_id=kernel_ids[0])
 
 
 def raw_view_api():

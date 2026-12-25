@@ -221,35 +221,44 @@ class TestQwenMoEAdapter(unittest.TestCase):
     def test_backend_capture_declaration_pins_only_safe_implementation(self):
         backend = Mock(return_value="fused")
         registry = Mock()
-        capability = NS(CAPTURE_SAFE="capture_safe")
-        with (
-            patch.object(torch, "npu", NS(get_task_queue_enable=lambda: 1), create=True),
-            patch.dict(
-                sys.modules,
-                {
-                    "vllm_ascend.device.device_config": NS(get_ascend_device_type=lambda: "A3"),
-                    "vllm_ascend.device.hardware": NS(AscendDeviceType=NS(A3="A3")),
-                    "flashinfer.fused_moe": NS(add_rms_norm_moe=backend),
-                    "flashinfer.runtime": NS(GraphCapability=capability, get_global_registry=lambda: registry),
-                },
-            ),
+        runtime = NS(
+            Backend=NS(ASCENDC="ascendc"),
+            GraphCapability=NS(CAPTURE_SAFE="capture_safe"),
+            current_hardware=lambda: NS(soc_model="Ascend910C"),
+            get_global_registry=lambda: registry,
+        )
+
+        def kernel(kernel_id, backend="ascendc", soc="Ascend910C", capability="capture_safe", updates=()):
+            return NS(
+                kernel_id=kernel_id,
+                backend=backend,
+                target_soc=soc,
+                graph_capability=capability,
+                graph_param_updates=updates,
+            )
+
+        rejected = (
+            kernel("other_soc", soc="Ascend910B"),
+            kernel("other_backend", backend="custom"),
+            kernel("eager_only", capability="not_capturable"),
+            kernel("updates", updates=("workspace",)),
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "vllm_ascend.device.device_config": NS(get_ascend_device_type=lambda: "A3"),
+                "vllm_ascend.device.hardware": NS(AscendDeviceType=NS(A3="A3")),
+                "flashinfer.fused_moe": NS(add_rms_norm_moe=backend),
+                "flashinfer.runtime": runtime,
+            },
         ):
-            for declaration, updates, safe in (
-                ("capture_safe", (), True),
-                ("not_capturable", (), False),
-                ("capture_safe", ("workspace",), False),
-            ):
-                with self.subTest(declaration=declaration, updates=updates):
-                    registry.graph_requirements.return_value = (declaration, updates)
-                    if safe:
-                        self.assertEqual(self.op.load_backend()(1), "fused")
-                        backend.assert_called_once_with(1, kernel_id=self.op.QWEN_A3_KERNEL)
-                    else:
-                        with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "CAPTURE_SAFE"):
-                            self.op.load_backend()
-            for error in (KeyError("unknown kernel"), AttributeError("missing graph_requirements")):
-                registry.graph_requirements.side_effect = error
-                with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "graph requirements"):
+            registry.descriptors.return_value = (*rejected, kernel("renamed"))
+            self.assertEqual(self.op.load_backend()(1), "fused")
+            registry.descriptors.assert_called_once_with("fused_moe.add_rms_norm_moe")
+            backend.assert_called_once_with(1, kernel_id="renamed")
+            for candidates in ((), rejected, (kernel("first"), kernel("second")), (NS(),)):
+                registry.descriptors.return_value = candidates
+                with self.subTest(candidates=candidates), self.assertRaises(self.op.UnsupportedQwenMoE):
                     self.op.load_backend()
 
     def test_capture_boundary_selects_fusion_or_original(self):
