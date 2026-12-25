@@ -244,6 +244,38 @@ def test_sampling_mask_zero_compact_width():
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
+def test_sampling_mask_invalid_keys_are_finite():
+    """A mixed active/inactive batch must not pass -inf keys to CANN TopKV2."""
+    init_device_properties_triton()
+    vocab_size = 16385
+    num_rows = 32
+    num_finite = 21
+    max_num_kept = 20
+    active_rows = [row for row in range(num_rows) if row % 4 <= (row // 4) % 4]
+    assert len(active_rows) == 20
+
+    cpu_logits = torch.full((num_rows, vocab_size), -float("inf"), dtype=torch.float32)
+    finite_values = torch.arange(num_finite, dtype=torch.float32)
+    for row in active_rows:
+        cpu_logits[row, :num_finite] = finite_values
+    sampled = torch.tensor(
+        [int(row in active_rows) for row in range(num_rows)],
+        dtype=torch.int32,
+        device="npu",
+    )
+
+    tensors = _from_logits(cpu_logits.to("npu"), sampled, max_num_kept=max_num_kept)
+
+    expected = [list(range(num_finite)) if row in active_rows else [] for row in range(num_rows)]
+    assert tensors.counts.tolist() == [len(ids) for ids in expected]
+    result = _to_nested_list(tensors, sampled, max_num_kept=max_num_kept, expected_rows=expected)
+    assert result == expected
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 def test_sampling_mask_graph_replay_updates_row_metadata():
     """A captured layout must read new device offsets/counts on replay."""
     init_device_properties_triton()
