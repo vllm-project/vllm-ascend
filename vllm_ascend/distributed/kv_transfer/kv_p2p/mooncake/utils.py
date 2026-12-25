@@ -77,10 +77,8 @@ def align_swa_blocks(
     return local[resident], remote[resident]
 
 
-def truncate_request_for_prefill(
-    request, *, hash_block_size: int | None = None, lookahead: int = 0, retained_tokens: int | None = None
-) -> None:
-    """Leave the prompt suffix (one token by default) to D, before P performs prefix lookup.
+def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
+    """Leave the last prompt token to D, before P performs prefix lookup.
 
     Shared by direct-transfer and pool-backed PD. Callers decide whether the
     cache contract requires truncation and retain any original prompt identity.
@@ -88,15 +86,14 @@ def truncate_request_for_prefill(
     params = request.kv_transfer_params
     if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= 1:
         return
-    retained = request.num_prompt_tokens - 1 if retained_tokens is None else retained_tokens
     if request.prompt_token_ids is not None:
-        del request.prompt_token_ids[retained:]
+        request.prompt_token_ids.pop()
     elif request.prompt_embeds is not None:
-        request.prompt_embeds = request.prompt_embeds[:retained]
+        request.prompt_embeds = request.prompt_embeds[:-1]
     else:
         return
-    del request._all_token_ids[retained:]
-    request.num_prompt_tokens = retained
+    request._all_token_ids.pop()
+    request.num_prompt_tokens -= 1
     request.max_tokens = 1
     if hash_block_size is None:
         request.block_hashes.clear()
