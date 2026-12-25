@@ -20,6 +20,7 @@ from tests.ut.kvpp_utils import (
     make_dspark_kvpp_case,
     make_kvpp_config,
     make_kvpp_specs,
+    make_layer_cache_configs,
 )
 from vllm_ascend.core.kv_cache_placement import (
     apply_kvpp_kv_cache_plan,
@@ -87,7 +88,9 @@ class TestKVPPRuntime(TestCase):
                 if not explicit:
                     for name, parts in caches.items():
                         context[name].kv_cache = parts
-                plan = create_kvpp_cache_allocation_plan(config, specs, self.group.rank_in_group)
+                plan = create_kvpp_cache_allocation_plan(
+                    config, make_layer_cache_configs(specs), self.group.rank_in_group
+                )
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(
                     vllm_config=config,
                     kv_cache_config=apply_kvpp_kv_cache_plan(make_cache_config(specs, 2), plan),
@@ -123,7 +126,9 @@ class TestKVPPRuntime(TestCase):
                     specs = {layer_name(17): specs[layer_name(17)]}
                 kv_cache_config = make_cache_config(specs)
                 if enabled:
-                    plan = create_kvpp_cache_allocation_plan(config, specs, self.group.rank_in_group)
+                    plan = create_kvpp_cache_allocation_plan(
+                        config, make_layer_cache_configs(specs), self.group.rank_in_group
+                    )
                     kv_cache_config = apply_kvpp_kv_cache_plan(kv_cache_config, plan)
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(
                     vllm_config=config,
@@ -150,7 +155,7 @@ class TestKVPPRuntime(TestCase):
         backing = torch.full((100,), -1, dtype=torch.int8)
         # Single-tensor binding (e.g. FlashMLA unpacking a 1-element tuple).
         bound = backing[4:100].view(torch.bfloat16).view(2, 2, 1, 12)
-        plan = create_kvpp_cache_allocation_plan(config, specs, self.group.rank_in_group)
+        plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), self.group.rank_in_group)
         runtime = kvpp.KVPPRuntime.create_from_kv_cache(
             vllm_config=config,
             kv_cache_config=apply_kvpp_kv_cache_plan(make_cache_config(specs, 2), plan),
@@ -207,7 +212,9 @@ class TestKVPPRuntime(TestCase):
                 )
                 main = layer_name(9)
                 main_specs = {main: make_kvpp_specs()[main]}
-                plan = create_kvpp_cache_allocation_plan(config, main_specs, self.group.rank_in_group)
+                plan = create_kvpp_cache_allocation_plan(
+                    config, make_layer_cache_configs(main_specs), self.group.rank_in_group
+                )
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(
                     vllm_config=config,
                     kv_cache_config=apply_kvpp_kv_cache_plan(make_cache_config(main_specs), plan),
@@ -251,7 +258,9 @@ class TestKVPPRuntime(TestCase):
                 config, specs, drafts = make_dspark_kvpp_case(draft_names=names)
                 context = config.compilation_config.static_forward_context
                 attach_kvpp_backends(context, specs, drafts=drafts)
-                plan = create_kvpp_cache_allocation_plan(config, specs, self.group.rank_in_group)
+                plan = create_kvpp_cache_allocation_plan(
+                    config, make_layer_cache_configs(specs), self.group.rank_in_group
+                )
                 cache = apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
                 with (
                     patch.object(attn_utils, "get_current_vllm_config", return_value=config),

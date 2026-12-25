@@ -1893,6 +1893,25 @@ guide_sections:
       `--workers 4` to the A3 and 950DT proxy command and use port 1999.
       A2 uses port 2999.
 
+    #### DSpark benchmarking on A3
+
+    **Use `synthetic` mode only for performance benchmarks.**
+    Do not use it for normal inference or accuracy tests.
+
+    To reduce performance fluctuations when benchmarking A3 W4A8 with direct PD
+    or a Memcache pool, set the target mean acceptance length with
+    `synthetic_acceptance_length`. Replace `--speculative-config` only on the
+    Decode node as shown below.
+
+    ```bash
+    --speculative-config '{
+      "method": "dspark",
+      "num_speculative_tokens": 5,
+      "rejection_sample_method": "synthetic",
+      "synthetic_acceptance_length": 4.4
+    }'
+    ```
+
     #### KV cache pools
 
     Choose the Memcache preset for 910B/910C/950DT. The workers use
