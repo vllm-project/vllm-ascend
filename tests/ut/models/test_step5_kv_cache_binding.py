@@ -11,10 +11,10 @@ from vllm.v1.worker.utils import AttentionGroup
 
 import tests.kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
@@ -41,7 +41,7 @@ SUMMARY2 = f"{L2}.sparse_summary_cache"
 
 
 def _specs():
-    main = FullAttentionSpec(block_size=BLOCK, num_kv_heads=4, head_size=48, head_size_v=48, dtype=torch.bfloat16)
+    main = AttentionSpec(block_size=BLOCK, num_kv_heads=4, head_size=48, head_size_v=48, dtype=torch.bfloat16)
     sliding = SlidingWindowSpec(
         block_size=BLOCK,
         num_kv_heads=4,
@@ -50,7 +50,7 @@ def _specs():
         dtype=torch.bfloat16,
         sliding_window=4096,
     )
-    summary = FullAttentionSpec(
+    summary = AttentionSpec(
         block_size=BLOCK, num_kv_heads=1, head_size=256, head_size_v=0, tokens_per_state=8, dtype=torch.uint8
     )
     ring = CircularBufferSpec(
@@ -72,7 +72,7 @@ def _specs():
 
 
 def _orig_groups(vllm_config, kv_cache_spec):
-    full = [name for name, spec in kv_cache_spec.items() if type(spec) is FullAttentionSpec]
+    full = [name for name, spec in kv_cache_spec.items() if type(spec) is AttentionSpec]
     sliding = [name for name, spec in kv_cache_spec.items() if isinstance(spec, SlidingWindowSpec)]
     groups = [KVCacheGroupSpec(full, UniformTypeKVCacheSpecs.from_specs({n: kv_cache_spec[n] for n in full}))]
     groups.append(KVCacheGroupSpec(sliding, UniformTypeKVCacheSpecs.from_specs({n: kv_cache_spec[n] for n in sliding})))

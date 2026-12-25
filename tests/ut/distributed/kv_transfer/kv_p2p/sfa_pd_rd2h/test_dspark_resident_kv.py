@@ -8,12 +8,12 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention import sfa_v1
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
@@ -381,7 +381,7 @@ def test_dspark_missing_loaded_ownership_fails_closed(names):
 
 def test_dspark_rejects_gqa_checkpoint_cache():
     runner = _runner()
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=128, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
     with (
         _mock_runner_cache_specs({"draft.layers.0.attn": spec}),
         pytest.raises(ValueError, match="MLA DSpark"),

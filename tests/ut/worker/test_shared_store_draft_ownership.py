@@ -4,11 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import get_kv_cache_layer_configs
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, legacy_manager_config
+from vllm_ascend.attention.kv_cache_compat import legacy_manager_config
 from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec
 
@@ -31,7 +31,7 @@ def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind
             ring_capacity=5,
         )
     else:
-        source = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+        source = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     layer = SimpleNamespace(
         is_draft_layer=draft,
         get_kv_cache_config=lambda _: KVCacheLayerConfig(legacy_manager_config(source), source),

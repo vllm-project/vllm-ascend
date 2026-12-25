@@ -9,15 +9,14 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import AttentionConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache, cache_groups
-from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.kvpp_utils import make_layer_cache_configs, native_cache_groups
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
@@ -29,11 +28,7 @@ def _config():
     layout = SimpleNamespace(is_layer_compact=True, is_block_compact=True)
     return SimpleNamespace(
         attention_config=AttentionConfig(),
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(model_type="gemma4"),
-            hf_text_config=SimpleNamespace(model_type="gemma4_text"),
-            use_mla=False,
-        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="gemma4_text"), use_mla=False),
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout, cache_dtype="auto"),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
         kv_transfer_config=None,
@@ -42,7 +37,7 @@ def _config():
 
 def _cache_config(sliding_groups=5, dtype=torch.bfloat16):
     # Different head dimensions and block sizes, but equal physical pages.
-    full = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=dtype)
+    full = AttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=dtype)
     sliding = SlidingWindowSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=dtype, sliding_window=8)
     assert full.page_size_bytes == sliding.page_size_bytes
     num_blocks = 8
@@ -74,37 +69,28 @@ def _specs(cache_config):
 @pytest.mark.parametrize("is_310p", [True, False])
 @pytest.mark.parametrize("model_type", ["gemma4_text", "muse_glimmer_text", "step3p5", "step3p7"])
 def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, is_310p, model_type):
-    from vllm_ascend.core import kv_cache_config_builder as builder_module
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.models import kv_cache_config_builder as builder_module
 
     config = _config()
     config.model_config.hf_text_config.model_type = model_type
     cache = _cache_config(sliding_groups)
-    config.compilation_config = SimpleNamespace()
-    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
-    worker.vllm_config = config
-    worker.model_config = config.model_config
-    worker.get_kv_cache_spec = lambda: _specs(cache)
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
-    worker.model_runner = SimpleNamespace(
-        supports_standardized_shared_kv_backing=supports_shared, use_sparse=False, use_compress=False
-    )
-    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
-    # Divisible by both five and six; the unsupported runner must retain scaling.
-    available = 60 * cache.kv_cache_tensors[0].size
-    expected = available if supports_shared else available // (sliding_groups + 1)
-    assert worker._scale_kv_cache_memory_for_multi_group(available) == expected
+    profile = get_hardware_profile(AscendDeviceType._310P if is_310p else AscendDeviceType.A3)
+    monkeypatch.setattr(builder_module, "get_current_hardware_profile", lambda: profile)
+    builder = builder_module.AscendKVCacheConfigBuilder()
+    groups = native_cache_groups(cache.kv_cache_groups)
+    total = sum(spec.page_size_bytes for spec in _specs(cache).values())
+    # MRv2 uses one Core backing. The 310P runner allocates these groups separately.
+    assert builder._get_pool_bytes_per_block(config, groups) == (total if is_310p else None)
 
 
 @pytest.mark.parametrize("budget_source", ["profiled", "explicit", "startup_plan"])
 @pytest.mark.parametrize(
     "model_type,sliding_groups",
-    [("muse_glimmer_text", 5), ("gemma4_text", 5), ("step3p5", 5), ("step3p7", 5), ("muse_glimmer_text", 0)],
+    [("gemma3_text", 5), ("gemma4_text", 5), ("step3p5", 5), ("step3p7", 5), ("gemma3_text", 0)],
 )
 def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_source, model_type, sliding_groups):
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
     config = _config()
     config.model_config.hf_text_config.model_type = model_type
     cache = _cache_config(sliding_groups)
@@ -119,7 +105,14 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     worker.device = torch.device("cpu")
     worker.init_snapshot = SimpleNamespace(free_memory=2 * available)
     worker.requested_memory = available + 3
-    worker.model_runner = SimpleNamespace(profile_run=Mock(), model_memory_usage=1)
+    worker.get_kv_cache_spec = lambda: _specs(cache)
+    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
+    worker.model_runner = SimpleNamespace(
+        profile_run=Mock(),
+        model_memory_usage=1,
+        use_sparse=False,
+        use_compress=False,
+    )
     worker._kvpp_cache_allocation_plan = None
     worker._apply_kv_offload_decode_memory_constraints = Mock(side_effect=lambda size: size)
     profile = SimpleNamespace(
@@ -151,12 +144,6 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
     worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=False)
     assert memory_profiling.call_count == (budget_source == "profiled")
-
-    per_group_bytes = sum(spec.page_size_bytes for spec in _specs(cache).values()) // (sliding_groups + 1)
-    builder = AscendKVCacheConfigBuilder()
-    pool_bytes = builder._get_pool_bytes_per_block(config, _native_groups(cache))
-    shares_pool = sliding_groups == 0 or model_type in ("step3p5", "step3p7", "gemma4_text")
-    assert pool_bytes == (None if shares_pool else per_group_bytes * (sliding_groups + 1))
 
 
 def _allocate_shared(monkeypatch, cache, allocate, kernel_block_size=2):

@@ -9,6 +9,7 @@ import torch
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, ProfilerConfig, VllmConfig
 from vllm.config.attention import AttentionConfig
 from vllm.sequence import IntermediateTensors
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests.ut.base import TestBase
 from tests.ut.kvpp_utils import (
@@ -19,7 +20,6 @@ from tests.ut.kvpp_utils import (
     make_layer_cache_configs,
 )
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     SlidingWindowSpec,
 )
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -2051,7 +2051,7 @@ class TestKVPPWorkerBudget(TestBase):
                         self.assertEqual(plan.get_num_blocks(8192), full.get_num_blocks(8192))
                         for name, spec in returned.items():
                             if name in drafts:
-                                self.assertIsInstance(spec, FullAttentionSpec)
+                                self.assertIsInstance(spec, AttentionSpec)
                                 self.assertEqual(spec.block_size, 2)
                                 self.assertNotIn(name, plan.layer_owner_ranks)
                             else:
