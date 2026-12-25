@@ -445,10 +445,10 @@ class _attention(torch.autograd.Function):
         # CBLOCK_KV  = 64   : sub-tile for _fwd_kv_parallel /                #
         #                     _fwd_none_diag_kernel                           #
         #                     UB ≈ 112 KB (< 192 KB limit)                   #
-        # E_FBLOCK   = e//2 : split the e-dimension into two tiles so that   #
-        #                     _fwd_kv_parallel UB stays within limits.        #
-        #                     The full e range is covered via grid dim-2      #
-        #                     (NUM_EFBLOCK tiles), NOT by truncation.         #
+        # E_FBLOCK   = e//2 (for e >= 32, else e) : split the e-dimension     #
+        #                     into NUM_EFBLOCK tiles so that _fwd_kv_parallel #
+        #                     UB stays within limits. The full e range is     #
+        #                     covered via grid dim-2, NOT by truncation.      #
         # ------------------------------------------------------------------ #
         BLOCK = 256
         NUM_BLOCK = triton.cdiv(n, BLOCK)
@@ -493,7 +493,7 @@ class _attention(torch.autograd.Function):
         # E_FBLOCK splits e into NUM_EFBLOCK tiles; each tile is processed
         # by a separate program (grid dim-2) so the full e is always covered.
         D_FBLOCK = d  # process all d columns in one shot
-        E_FBLOCK = e // 2 if e >= 32 else e  # half of e per program instance
+        E_FBLOCK = e // 2 if e >= 32 else e  # split e in half when e >= 32, else full e
         NUM_EFBLOCK = e // E_FBLOCK  # tiles to cover full e
         assert e % E_FBLOCK == 0, "e must be divisible by E_FBLOCK"
 

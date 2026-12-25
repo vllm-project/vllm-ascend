@@ -238,7 +238,7 @@ parametrization:
 |`test_lightning_attention_output_no_nan`|1|Output free of NaN / Inf (related to #10276)|
 |`test_lightning_attention_causal_property`|1|Causality: rewriting `V` after $t$ must not change the output before $t$|
 |`test_lightning_attention_decay_effect`|1|Different decay rates produce different outputs, each matching the reference|
-|`test_lightning_attention_cross_block_decay_and_chunked_prefill`|1|Block-boundary decay (`t=255 -> t=256`), `n in (0, 1, 255, 257)` boundaries, and non-256-aligned chunked-prefill equivalence (`128 + 128 == 256`)|
+|`test_lightning_attention_cross_block_decay_and_chunked_prefill`|1|Block-boundary decay (`t=255 -> t=256`, `exp(-1)`), `n in (0, 1, 255, 257)` boundaries, and non-256-aligned chunked-prefill equivalence (`128 + 128 == 256`)|
 |`test_lightning_attention_feature_split`|2|`d = 256` and `d = 384` feature chunking with and without `kv_history`|
 |`test_lightning_attention_causal_future_nonfinite`|1|Future `NaN`/`Inf` isolation in `K` and `V` (single-column, `(+inf)*(+inf)`, `(+inf)+(-inf)`, `0*(-inf)`, cross-block)|
 
@@ -246,15 +246,6 @@ The reference is an independent float64 token-by-token causal recurrence
 ($S_t = e^{-s} S_{t-1} + K_t \otimes V_t,\; O_t = Q_t \cdot S_t$) rather than a replica
 of the four-kernel tiling, plus CPU unit tests in `tests/ut/ops/test_lightning_attn.py`
 for host-side feature chunking, `E_FBLOCK` selection, and `n == 0` early return.
-Additional E2E regressions cover:
-
-- `test_lightning_attention_cross_block_decay_and_chunked_prefill`: block-boundary decay
-  (`t=255 -> t=256`, `exp(-1)`), `n in (0, 1, 255, 257)` boundaries, and non-256-aligned
-  chunked-prefill equivalence (`100 + 200 == 300`).
-- `test_lightning_attention_feature_split`: `d = 256` and `d = 384` feature chunking with
-  and without `kv_history`.
-- `test_lightning_attention_causal_future_nonfinite`: future `NaN`/`Inf` isolation in `K`
-  and `V` (including single-column isolation and cross-block boundaries).
 
 Tolerances:
 
