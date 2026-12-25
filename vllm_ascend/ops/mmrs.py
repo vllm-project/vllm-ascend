@@ -223,7 +223,9 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         """Check whether the selected PCP rows can use the fused projection."""
         metadata = self._get_attention_metadata()
         batch = getattr(getattr(metadata, "pcp_context", None), "global_batch", None)
-        if batch is not None and (batch.is_dummy or not batch.is_prefilling_np.all()):
+        # Dummy profiling or capture batches can have a valid PCP token map.
+        # Keep their output projection on the unfused path.
+        if batch is not None and batch.is_dummy:
             return False
         if not self._can_fuse(x, metadata=metadata) or torch_npu.get_npu_format(x) != ACL_FORMAT_FRACTAL_ND:
             return False
