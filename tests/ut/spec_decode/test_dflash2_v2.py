@@ -196,6 +196,7 @@ if vllm_version_is("0.35.0"):
             ("", "sglang", 1, True),
             ("hc_mix", None, 1, True),
             ("block_input", "sglang", 1, False),
+            ("block_input", "sglang", 2, False),
             (None, "other", 1, False),
             ("hc_mean", "sglang", 1, False),
             (None, None, 1, False),
@@ -242,6 +243,10 @@ if vllm_version_is("0.35.0"):
         monkeypatch.setattr(base, "__init__", init_layers)
         monkeypatch.setattr(base, "forward", forward)
         monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+        if source == "block_input":
+            with pytest.raises(ValueError, match="aux_hidden_state"):
+                model.AscendQwen4ExpModel(vllm_config=config)
+            return
         net = model.AscendQwen4ExpModel(vllm_config=config)
         net._set_aux_hidden_state_layers((0, 1, 2))
         x = torch.ones(1, 1)

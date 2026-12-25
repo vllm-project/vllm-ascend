@@ -161,12 +161,16 @@ def filter_skipped_qsa_scales(
 
 def _uses_legacy_dflash2_hc_mix(vllm_config: VllmConfig) -> bool:
     spec = vllm_config.speculative_config
-    if spec is None or spec.method != "dflash" or vllm_config.parallel_config.pipeline_parallel_size != 1:
+    if spec is None or spec.method != "dflash":
         return False
     draft = spec.draft_model_config
     if draft is None or "DFlash2DraftModel" not in draft.architectures:
         return False
     source = getattr(draft.hf_config, "aux_hidden_state", None)
+    if source == "block_input":
+        raise ValueError("Invalid DFlash2 aux_hidden_state: block_input. Use hc_mix or hc_mean.")
+    if vllm_config.parallel_config.pipeline_parallel_size != 1:
+        return False
     if source == "hc_mix":
         return True
     artifact = getattr(draft.hf_config, "specforge_artifact", None)
