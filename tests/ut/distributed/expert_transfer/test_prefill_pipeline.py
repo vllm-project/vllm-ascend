@@ -53,6 +53,7 @@ def make_pool(monkeypatch, layers=4):
             device=SimpleNamespace(type="npu"),
             manager=manager,
             adapter=i,
+            transfer=mod.TorchExpertTransfer,
             host_store=None,
             resident={},
             slot_to_expert=(0,),

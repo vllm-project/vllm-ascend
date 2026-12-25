@@ -2,10 +2,12 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 from pydantic import TypeAdapter
 
 from vllm_ascend.ascend_config import AscendConfig, ExpertOffloadConfig
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
     validate_expert_offload_config,
     validate_expert_offload_layer,
@@ -52,6 +54,34 @@ def make_configs():
         rl_config=SimpleNamespace(enabled=False),
     )
     return vc, ac
+
+
+@pytest.mark.parametrize(
+    "device,dtype,quantization,speculative,error",
+    [
+        (AscendDeviceType.A2, torch.bfloat16, None, None, None),
+        (AscendDeviceType.A2, torch.float16, None, None, "unquantized bfloat16"),
+        (AscendDeviceType.A2, torch.bfloat16, "ascend", None, "unquantized bfloat16"),
+        (AscendDeviceType.A2, torch.bfloat16, None, "mtp", "speculative decoding"),
+        (AscendDeviceType.A3, torch.bfloat16, None, None, "BF16 expert offload support"),
+    ],
+)
+def test_bf16_offload_config(monkeypatch, device, dtype, quantization, speculative, error):
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.expert_transfer.expert_offload_config.get_current_hardware_profile",
+        lambda: get_hardware_profile(device),
+    )
+    vc, ac = make_configs()
+    vc.model_config.dtype = dtype
+    vc.model_config.quantization = quantization
+    vc.speculative_config = speculative
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=4)
+    if error is None:
+        validate_expert_offload_config(config, vc, ac)
+        assert config.num_device_experts == 4
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_expert_offload_config(config, vc, ac)
 
 
 @pytest.mark.parametrize(

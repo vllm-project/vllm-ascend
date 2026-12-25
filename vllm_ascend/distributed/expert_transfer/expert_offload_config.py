@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    DeviceAdaptorFamily,
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -36,8 +40,19 @@ def validate_expert_offload_config(
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")
     if not expert_offload_config.enabled:
         return
-    if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
-        raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
+    profile = get_current_hardware_profile()
+    if profile.device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+        # Platform discovery imports this module even when offload is disabled.
+        # Defer torch initialization until the BF16 dtype check is needed.
+        import torch
+
+        model = vllm_config.model_config
+        if not profile.supports(HardwareCapability.BF16_EXPERT_OFFLOAD):
+            raise ValueError("expert offload requires Ascend 950 (A5) or BF16 expert offload support")
+        if model.quantization is not None or model.dtype != torch.bfloat16:
+            raise ValueError("BF16 expert offload requires an unquantized bfloat16 model")
+        if vllm_config.speculative_config is not None or pool_enabled:
+            raise ValueError("BF16 expert offload does not support speculative decoding")
     if not vllm_config.model_config.enforce_eager:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 

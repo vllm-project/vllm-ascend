@@ -403,7 +403,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     ):
         with expert_offload_weights(self, get_ascend_config()):
             super().__init__(*args, **kwargs)
-        if self.quant_config is None:
+        if self.quant_config is None and not hasattr(self, "_expert_offload_binding"):
             # Preserve the pre-refactor BF16 lifecycle: let upstream create
             # weights first, then install the Ascend execution method.
             self._replace_quant_method(AscendUnquantizedFusedMoEMethod(self.moe_config))
