@@ -641,7 +641,7 @@ class TestBatchJobAwareRequestQueue(TestBase):
         self.assertNotIn("job1", self.queue._cold_start_reqs)
         self.assertIsNone(self.queue._get_cold_start_request())
 
-        # A genuinely new job arriving now still pre-empts job1's active non-cold-start backlog.
+        # A genuinely new job arriving now still preempts job1's active non-cold-start backlog.
         other_cold = self._make_request("other0#job_name[job2]#")
         self.queue.add_request(other_cold)
         self.assertIs(self.queue.pop_request(), other_cold)
