@@ -13,28 +13,30 @@ IDs (`L1#slug`) so agent findings can cite them.
   state is necessary, the PR must explain its lifetime and concurrency implications.
 - `L1#no-magic-numbers` [Default: SHOULD-FIX]: Introduce a named constant when a number's meaning
   is not clear at its use site. Exceptions: 0/1/2, indices, and test data. No lint checks this.
-- `L1#simplify-conditions` [Default: SHOULD-FIX]: A judgment with too many conditions must be
-  simplified, or each condition must have a comment explaining why it is necessary. Applies to
-  changed boolean expressions, nested `if` stacks, and repeated special cases in shared paths.
-  Flag: (1) a condition with many `and`/`or` terms or nested branches that is hard to follow;
-  (2) repeated special cases that can be replaced by a capability/profile check or a helper;
-  (3) "frightening" judgment logic that makes the code unmaintainable. Exceptions: conditions
-  that are inherently necessary and each has a comment explaining why.
+- `L1#simplify-conditions` [Default: SHOULD-FIX]: When a changed condition has many
+  non-obvious terms or a nested `if` stack, add a concise comment for each non-obvious
+  clause explaining why it is necessary. Applies to changed boolean expressions and
+  repeated special cases in shared paths. If a clause exists because of operator
+  generality, an upstream limitation, or temporary compatibility, add a TODO comment
+  following `L1#workaround-sunset`. Simplifying the condition is optional when its
+  reasoning is documented; flag a changed complex condition without that explanation.
 - `L1#english` [Default: SHOULD-FIX]: Comments, documentation, and tests must be in English.
   Applies to code comments, docstrings, test comments, and English documentation files. Flag any
   Chinese text in these places; it must be translated to English. Exceptions: official
-  localization files (`README.zh.md`, `docs/source/locale/zh_CN/`).
+  Chinese localization files (`README.zh.md`, `docs/source/locale/zh_CN/**`, and the paired
+  `docs/source/_templates/*.zh.md` templates).
 - `L1#comment-why` [Default: SHOULD-FIX]: Workarounds, compatibility paths, and special branches
   need a comment explaining why they are needed; otherwise readers cannot judge whether the code
   can be removed. Applies to any branch that exists for a specific model, chip, operator, or
   upstream limitation. Flag a special branch without a comment explaining the reason. For
-  workarounds that also need a TODO with a removal condition, cite `L1#workaround-sunset`
-  instead of reporting the same code twice.
-- `L1#no-silent-none` [Default: SHOULD-FIX]: Do not silently return `None` or silently fail.
-  Provide a complete fallback implementation or raise an explicit error. Applies to functions
-  that return `None` on an unsupported path and to callers that must add redundant `None`
-  checks. Flag: (1) returning `None` without signaling an error; (2) a missing fallback branch
-  that forces callers to check for `None`; (3) silent failure that hides an unsupported case.
+  branches covered by `L1#workaround-sunset`, cite that rule instead of reporting the same
+  code twice.
+- `L1#no-silent-none` [Default: SHOULD-FIX]: Report a changed function that returns `None` for
+  an unsupported or failed operation when a caller does not expect or handle `None`, so the
+  caller later raises an error or continues with invalid state. Also report a missing fallback
+  that forces callers to add such `None` handling. Do not report a normal `return None` that
+  intentionally represents an optional, absent, or not-found result under the function's
+  contract; `None` is allowed when it is not a silent failure.
 
 ## NPU hot paths
 
@@ -56,16 +58,16 @@ IDs (`L1#slug`) so agent findings can cite them.
 - `L1#model-registry-pattern` [Default: MUST-FIX]: Adapted models register in
   `vllm_ascend/models/__init__.py` following existing inheritance patterns;
   follow the model-adapter walkthrough for new models.
-- `L1#workaround-sunset` [Default: MUST-FIX]: Any workaround for an operator or upstream
-  limitation must carry a TODO comment next to the code stating the root cause (which operator
-  or upstream limitation), the workaround, and the removal condition (upstream PR/issue number
-  or version). Temporary code must be removable when the condition expires: state the sunset
-  condition, link the upstream PR, and keep the workaround in one place instead of scattering
-  compatibility branches. Prefer fixing an upstream defect or operator limitation with the
-  upstream project or operator owner (issue, PR, or request) over keeping a long-lived fork in
-  vllm-ascend. Applies to workarounds, temporary compatibility code, and TODO comments. Flag:
-  (1) a workaround without a TODO; (2) a TODO without a removal condition; (3) compatibility
-  branches scattered across files; (4) a long-lived fork without an upstream request.
+- `L1#workaround-sunset` [Default: MUST-FIX]: Any workaround for an operator, upstream, or
+  temporary compatibility limitation must have a TODO comment next to the code tracking it.
+  The TODO must identify the root cause or limitation, describe the workaround, and say when
+  or under what condition the code can be removed. Link the upstream issue or PR when one
+  exists; an upstream identifier is not required when none exists. Keep the workaround in one
+  place instead of scattering compatibility branches, and prefer fixing the upstream defect or
+  operator limitation. Applies to workarounds, temporary compatibility code, and TODO comments
+  that track such code. Flag: (1) a workaround without a TODO; (2) a TODO that does not explain
+  why the workaround exists or when it can be removed; (3) the same workaround duplicated
+  across branches or files.
 - `L1#reuse-upstream` [Default: SHOULD-FIX]: Do not duplicate or redefine an existing upstream
   implementation. Reuse the upstream class or function when possible; if it cannot be reused,
   explain why in a comment or the PR description. Applies to new variables, helpers, classes,
@@ -73,8 +75,9 @@ IDs (`L1#slug`) so agent findings can cite them.
   provides; (2) duplicated logic between two paths that can be normalized; (3) code that should
   be merged into vLLM.
 - `L1#no-model-branch` [Default: SHOULD-FIX]: Model-specific branches or classes must not leak
-  into shared paths. Abstract it or add a TODO. Applies to shared builders, model forward, and
-  shared ops. Flag: (1)
+  into shared paths. Abstract it; if a temporary exception is unavoidable, track it with a TODO
+  under `L1#workaround-sunset`. Applies to shared builders, model forward, and shared ops.
+  Flag: (1)
   `isinstance` checks on model-specific classes in shared builders; (2) model-specific fallback
   logic in model forward instead of the selection function; (3) model-specific information that
   should come from `KVCacheSpec`.
@@ -98,15 +101,18 @@ IDs (`L1#slug`) so agent findings can cite them.
   understand constant or custom op that could be replaced by optimizing the underlying op.
   Evidence must name the baseline and PR revisions, the model/workload, the NPU type and card
   count, and the measured metric.
-- `L1#codeowners-new-files` [Default: SHOULD-FIX]: New files must be added to
-  `.github/CODEOWNERS` with the owner for their directory in the same PR. The CODEOWNERS gate
-  only warns on unowned files; this rule requires the author to add the owner. Applies to new
-  files and directories. Flag a new file/directory not covered by `.github/CODEOWNERS`. This
-  complements the rename/delete requirement in `AGENTS.md`.
+- `L1#codeowners-new-files` [Default: SHOULD-FIX]: A new file must be covered by an applicable
+  owner entry in `.github/CODEOWNERS` in the same PR. An existing directory glob satisfies
+  this; do not require a new line for every file. Add or update an entry only when no existing
+  pattern covers the new file or directory and it is not intentionally exempt. Paths marked
+  `SKIP(owner)` are deliberate exemptions. The CODEOWNERS gate only warns on unowned files;
+  this rule requires coverage. Flag only a new file or directory that has neither an
+  applicable owner nor a `SKIP(owner)` exemption. This complements the rename/delete
+  requirement in `AGENTS.md`.
 - `L1#commit-format` [Default: MUST-FIX]: Conventional Commits (`feat|fix|perf|refactor|test|docs|chore:`)
-  with a sign-off; PR titles use one bracketed tag from the accepted list in `AGENTS.md`
-  (`[BugFix]`, `[Performance]`, `[Test]`, `[CI]`, `[Feature]`, `[Doc]`, `[Misc]`, `[Community]`,
-  `[Refactor]`, `[Revert]`).
+  with a sign-off; PR titles contain exactly one change-type tag from the accepted list in
+  `AGENTS.md` (`Pull Request Title Format`). Optional module tags may sit alongside it, as in
+  `[BugFix][KV Pool]`; they do not replace the change-type tag.
 - `L1#tests-run` [Default: SHOULD-FIX]: Unit tests for `vllm_ascend/` belong in
   `tests/ut/` and must be runnable on CPU. Flag dependencies on real NPU
   hardware that are not mocked by the test or existing fixtures.

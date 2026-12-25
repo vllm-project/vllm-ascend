@@ -44,6 +44,14 @@ code plus 300 lines of repetitive unit tests is still one compact change that
 does not need splitting. Avoid over-splitting — fewer, cohesive, balanced
 groups beat many fragmented reviewers that repeatedly read the same core files.
 
+**L1 baseline for every PR.** `L1/checklist.md` is cross-domain and applies to
+every PR, not only to compact ones. A split plan must still cover every L1 rule
+for every required path: either add `L1/checklist.md` to each group that owns
+paths, or add one L1-only group (`open_ended: false`) whose `paths` cover all
+required paths. Do not rely solely on the L1 lists in the group recipes below;
+those lists are extra lenses, not an exhaustive assignment. Apply this baseline
+to docs/CI-only and multi-group PRs too.
+
 **RL weight reloads.** For changes outside registered RL paths,
 check whether modified loading or post-processing hooks affect
 repeated weight updates. If so, assign the relevant rules from
