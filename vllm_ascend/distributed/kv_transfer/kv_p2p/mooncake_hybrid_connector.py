@@ -692,7 +692,9 @@ class KVCacheRecvingThread(threading.Thread):
         finally:
             self._send_done_signal_to_free_remote_port(remote_request_id, remote_host, remote_port_send_num)
             if self._mark_request_task_done(request_id, all_task_done):
-                if len(req_meta["local_block_ids"]) > 0:
+                # Rejected requests only notify P to release KV; they were
+                # never admitted to D's receive tracking.
+                if req_meta["local_block_ids"] and request_id in self.task_tracker.reqs_to_process:
                     self.task_tracker.update_done_task_count(request_id)
                 with self.proc_not_transfer_request_lock:
                     self.proc_not_transfer_request.pop(remote_request_id, None)
@@ -1568,11 +1570,19 @@ class MooncakeConnectorScheduler:
             "MooncakeConnector request_finished, request_status=%s, kv_transfer_params=%s", request.status, params
         )
 
-        if (
-            params is None
-            or not params.get("do_remote_decode")
-            or request.status != RequestStatus.FINISHED_LENGTH_CAPPED
-        ):
+        if params is None:
+            return False, None
+
+        # Rejection before allocation bypasses update_state_after_alloc().
+        # Enqueue an empty receive so the worker skips reading KV but still
+        # notifies P to release its blocks. Preserve the hybrid group layout.
+        if params.get("do_remote_prefill"):
+            empty_block_ids: BlockIds = tuple([] for _ in self.kv_cache_config.kv_cache_groups)
+            self._reqs_need_recv[request.request_id] = (request, empty_block_ids, 0)
+            params["do_remote_prefill"] = False
+            return False, None
+
+        if not params.get("do_remote_decode") or request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
             return False, None
 
         # P-side truncation can leave block ids allocated for the original
