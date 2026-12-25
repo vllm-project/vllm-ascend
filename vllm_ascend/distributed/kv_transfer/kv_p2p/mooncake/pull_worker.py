@@ -1237,7 +1237,15 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
         )
         if transfer_whole_block:
+            batch_offsets: dict[
+                tuple[tuple[str, ...], int, int, int],
+                tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]],
+            ] = {}
             for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
+                # Keep the scalar descriptor path for layers serving a single request.
+                request_ids = (
+                    tuple(request_id for request_id, _, _ in transfer_entries) if len(transfer_entries) > 1 else ()
+                )
                 local_base_addrs = self.kv_caches_base_addr[local_layer_index]
                 remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
                 if len(local_base_addrs) != len(remote_base_addrs):
@@ -1268,20 +1276,42 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                             f"local={local_block_len}, remote={remote_block_len}"
                         )
                     coalesce = local_block_stride == remote_block_stride == local_block_len
-                    for request_id, _, _ in transfer_entries:
-                        self._append_block_transfer_addresses(
-                            block_transfer_ranges=get_block_transfer_ranges(request_id, coalesce),
-                            local_base_addr=local_base_addr,
-                            remote_base_addr=remote_base_addr,
-                            local_block_stride=local_block_stride,
-                            remote_block_stride=remote_block_stride,
-                            transfer_len=local_block_len,
-                            src_list=src_list,
-                            dst_list=dst_list,
-                            length_list=length_list,
-                            address_components_cache=address_components_cache,
-                            request_cache_key=(request_id, coalesce),
+                    if not request_ids:
+                        for request_id, _, _ in transfer_entries:
+                            self._append_block_transfer_addresses(
+                                block_transfer_ranges=get_block_transfer_ranges(request_id, coalesce),
+                                local_base_addr=local_base_addr,
+                                remote_base_addr=remote_base_addr,
+                                local_block_stride=local_block_stride,
+                                remote_block_stride=remote_block_stride,
+                                transfer_len=local_block_len,
+                                src_list=src_list,
+                                dst_list=dst_list,
+                                length_list=length_list,
+                                address_components_cache=address_components_cache,
+                                request_cache_key=(request_id, coalesce),
+                            )
+                        continue
+                    if local_block_len <= 0:
+                        continue
+                    # Reuse packed relative descriptors across matching layers.
+                    # Request order and both strides determine the READ columns.
+                    key = (request_ids, local_block_stride, remote_block_stride, local_block_len)
+                    offsets = batch_offsets.get(key)
+                    if offsets is None:
+                        ranges = [get_block_transfer_ranges(request_id, coalesce) for request_id in request_ids]
+                        local_ids, remote_ids, counts = (concat_uint64_chunks(column) for column in zip(*ranges))
+                        offsets = (
+                            local_ids * np.uint64(local_block_stride),
+                            remote_ids * np.uint64(remote_block_stride),
+                            counts * np.uint64(local_block_len),
                         )
+                        batch_offsets[key] = offsets
+                    local_offsets, remote_offsets, lengths = offsets
+                    if lengths.size:
+                        src_list.append(local_offsets + np.uint64(local_base_addr))
+                        dst_list.append(remote_offsets + np.uint64(remote_base_addr))
+                        length_list.append(lengths)
             return None
 
         if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):

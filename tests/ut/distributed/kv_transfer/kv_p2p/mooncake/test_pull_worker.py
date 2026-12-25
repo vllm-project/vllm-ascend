@@ -2018,17 +2018,20 @@ def test_whole_block_coalescing_is_prepared_per_request_and_reused_across_layers
     for shift in (0, 100):
         requests = [
             ("request-a", [1 + shift, 2 + shift], [3 + 2 * shift, 4 + 2 * shift]),
+            ("empty", [], []),
             ("request-b", [3 + shift, 5 + shift], [5 + 2 * shift, 8 + 2 * shift]),
         ]
+        entries = {(i, i): requests for i in range(len(layer_names))}
+        if len(layer_names) > 2:
+            last = len(layer_names) - 1
+            entries[last, last] = requests[::-1]
         src: list[npt.NDArray[np.uint64]] = []
         dst: list[npt.NDArray[np.uint64]] = []
         lengths: list[npt.NDArray[np.uint64]] = []
         with patch.object(
             thread, "_prepare_block_transfer_ranges", wraps=thread._prepare_block_transfer_ranges
         ) as group:
-            thread._append_spec_transfer_addresses(
-                0, 0, 0, 1, 1, 1, {(i, i): requests for i in range(len(layer_names))}, remote, src, dst, lengths
-            )
+            thread._append_spec_transfer_addresses(0, 0, 0, 1, 1, 1, entries, remote, src, dst, lengths)
         assert group.call_count == len(requests) * len(modes)
         for _, local_ids, remote_ids in requests:
             for coalesce in modes:
@@ -2044,6 +2047,11 @@ def test_whole_block_coalescing_is_prepared_per_request_and_reused_across_layers
                 if local_stride == remote_stride == length
                 else ([1, 2, 3, 5], [3, 4, 5, 8], [1, 1, 1, 1])
             )
+            if entries[layer, layer] is not requests:
+                split = len(local_ids) - 2
+                local_ids = local_ids[split:] + local_ids[:split]
+                remote_ids = remote_ids[split:] + remote_ids[:split]
+                counts = counts[split:] + counts[:split]
             expected_src.extend(1000 * (layer + 1) + (block + shift) * local_stride for block in local_ids)
             expected_dst.extend(5000 + 1000 * layer + (block + 2 * shift) * remote_stride for block in remote_ids)
             expected_lengths.extend(count * length for count in counts)
