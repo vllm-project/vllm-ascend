@@ -51,6 +51,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 # isort: on
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend, MmcDirect
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import (
+    MooncakeBackend,
+    SsdPrefetchConf,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_backend import YuanrongBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
@@ -1573,9 +1577,9 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
         self.assertFalse(t.is_stored_request("r1"))
         self.assertEqual(t.request_queue.unfinished_tasks, 0)
 
-    def _assert_save_skipped(self, backend, outcome, mode="regular"):
+    def _assert_save_skipped(self, backend, outcome, mode="regular", check_attr="batch_is_exist"):
         backend.store = MagicMock()
-        check = backend.store.batch_is_exist
+        check = getattr(backend.store, check_attr)
         check.side_effect = [outcome]
         sender = KVCacheStoreSendingThread(backend, FakeTokenDatabase(), 16, tp_rank=0, enable_kv_event=True)
         if mode == "prefill_pp":
@@ -1619,6 +1623,45 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
 
     def test_yuanrong_exists_exception_skips_put_and_completes_save(self):
         self._assert_save_skipped(YuanrongBackend.__new__(YuanrongBackend), RuntimeError("rpc fail"))
+
+    def test_mooncake_save_uses_batch_probe_key_and_skips_put_on_error(self):
+        def make_mooncake_backend():
+            backend = MooncakeBackend.__new__(MooncakeBackend)
+            backend._lazy_init = False
+            backend._store_initialized = True
+            backend._store_init_lock = threading.Lock()
+            backend._prefetch_conf = SsdPrefetchConf(enabled=True, options=object(), knobs={}, use_dict_setup=False)
+            backend.store = MagicMock()
+            return backend
+
+        backend = make_mooncake_backend()
+        backend.store.batch_probe_key.return_value = [1, 0]
+        sender = KVCacheStoreSendingThread(backend, FakeTokenDatabase(), 16, tp_rank=0, enable_kv_event=True)
+        req = ReqMeta(
+            "r-mooncake-hit",
+            token_len_chunk=32,
+            block_ids=[1, 2],
+            block_hashes=[b"h0", b"h1"],  # type: ignore[arg-type]
+            token_ids=list(range(32)),
+            original_block_size=16,
+            current_event=MagicMock(),
+            event_id=uuid4().int,
+        )
+        sender.add_stored_request(req)
+        sender.request_queue.put(req)
+        with patch.object(backend, "put", return_value=[True]) as put:
+            sender._handle_request(sender.request_queue.get_nowait())
+        backend.store.batch_probe_key.assert_called_once()
+        backend.store.batch_is_exist.assert_not_called()
+        put.assert_called_once()
+        self.assertEqual(len(put.call_args.args[0]), 1)
+        self.assertEqual(sender.get_saved_offset(req.req_id), 32)
+
+        for outcome in ([0, -900], RuntimeError("rpc fail")):
+            with self.subTest(outcome=outcome):
+                err_backend = make_mooncake_backend()
+                self._assert_save_skipped(err_backend, outcome, check_attr="batch_probe_key")
+                err_backend.store.batch_is_exist.assert_not_called()
 
     def test_invalid_pp_lookup_logs_without_claiming_a_hit(self):
         t, store = self._make_thread(kv_role="kv_consumer")

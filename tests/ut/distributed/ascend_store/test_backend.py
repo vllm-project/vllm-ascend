@@ -1433,6 +1433,58 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         with self.assertRaises(backend_base.BatchResultShapeError):
             b.batch_is_readable(["k1", "k2"])
 
+    def test_exists_for_save_probes_without_lease(self):
+        for ssd_prefetch in (False, True):
+            with self.subTest(ssd_prefetch=ssd_prefetch):
+                b = self._make_backend()
+                b._prefetch_conf = SsdPrefetchConf(
+                    enabled=ssd_prefetch,
+                    options=object() if ssd_prefetch else None,
+                    knobs={},
+                    use_dict_setup=False,
+                )
+                b.store.batch_probe_key.return_value = [1, 0]
+
+                self.assertEqual(b.exists_for_save([]), [])
+                b.store.batch_probe_key.assert_not_called()
+
+                self.assertEqual(b.exists_for_save(["k1", "k2"]), [1, 0])
+                b.store.batch_probe_key.assert_called_once_with(["k1", "k2"])
+                b.store.batch_is_exist.assert_not_called()
+
+    def test_exists_for_save_falls_back_and_propagates_errors(self):
+        for ssd_prefetch in (False, True):
+            for probe in (None, False):
+                with self.subTest(ssd_prefetch=ssd_prefetch, probe=probe):
+                    b = self._make_backend()
+                    b._prefetch_conf = SsdPrefetchConf(
+                        enabled=ssd_prefetch,
+                        options=object() if ssd_prefetch else None,
+                        knobs={},
+                        use_dict_setup=False,
+                    )
+                    batch_is_exist = MagicMock(return_value=[1, 0])
+                    fields: dict[str, object] = {"batch_is_exist": batch_is_exist}
+                    if probe is not None:
+                        fields["batch_probe_key"] = probe
+                    b.store = SimpleNamespace(**fields)
+
+                    self.assertEqual(b.exists_for_save(["k1", "k2"]), [1, 0])
+                    batch_is_exist.assert_called_once_with(["k1", "k2"])
+
+        b = self._make_backend()
+        b._lazy_init, b._store_initialized = True, False
+        self.assertEqual(b.exists_for_save(["k1", "k2"]), [0, 0])
+        b.store.batch_probe_key.assert_not_called()
+        b._lazy_init, b._store_initialized, b.store = False, True, None
+        self.assertEqual(b.exists_for_save(["k1", "k2"]), [0, 0])
+
+        b = self._make_backend()
+        b.store.batch_probe_key.side_effect = RuntimeError("rpc fail")
+        with self.assertRaisesRegex(RuntimeError, "rpc fail"):
+            b.exists_for_save(["k1", "k2"])
+        b.store.batch_is_exist.assert_not_called()
+
     def test_transfers(self):
         module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend.logger"
         for operation, store_method in [

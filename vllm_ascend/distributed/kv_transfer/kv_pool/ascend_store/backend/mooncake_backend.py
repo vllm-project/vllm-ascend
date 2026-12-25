@@ -728,6 +728,28 @@ class MooncakeBackend(Backend):
             raise BatchResultShapeError("batch_is_exist returned states other than 0 or 1")
         return [state == 1 for state in states]
 
+    def exists_for_save(self, keys: list[str]) -> list[int]:
+        """Probe key existence before save without SSD prefetch, avoiding read leases when supported."""
+        if not keys:
+            return []
+        if self._lazy_init and not self._store_initialized:
+            logger.debug(
+                "MooncakeBackend.exists_for_save called before store initialization; treating %d keys as missing.",
+                len(keys),
+            )
+            return [0] * len(keys)
+        with self._store_init_lock:
+            if self.store is None:
+                return [0] * len(keys)
+            probe = getattr(self.store, "batch_probe_key", None)
+            if callable(probe):
+                return probe(keys)
+            # Older Mooncake SDKs lack batch_probe_key; plain batch_is_exist
+            # without ExistOptions still avoids SSD prefetch on save dedup.
+            # TODO: remove this fallback once the minimum supported Mooncake
+            # exposes batch_probe_key (kvcache-ai/Mooncake#3801).
+            return self.store.batch_is_exist(keys)
+
     def _build_replicate_config(self) -> ReplicateConfig:
         config = ReplicateConfig()
         if self.config.preferred_segment:
