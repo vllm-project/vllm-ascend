@@ -44,7 +44,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
     AscendMetadata,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec, create_cache_component_views
+from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
@@ -424,12 +424,6 @@ class AscendC8MXFPAttentionBackend(AscendAttentionBackend):
     @classmethod
     def supports_pcp(cls) -> bool:
         return True
-
-    @staticmethod
-    def packet_views(page, k_dim, v_dim):
-        blocks, heads, tokens, _ = page.shape
-        shapes, dtypes = mxfp_packet_shapes_and_dtypes(blocks, heads, k_dim, v_dim, tokens)
-        return create_cache_component_views(page, shapes, dtypes)
 
     @staticmethod
     def get_impl_cls() -> type["AscendC8MXFPAttentionBackendImpl"]:

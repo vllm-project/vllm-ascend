@@ -3,11 +3,9 @@
 """CPU cache fixtures for callers without a ModelRunner or metadata builders."""
 
 from copy import copy
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import torch
 from vllm.config import get_current_vllm_config, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -15,14 +13,14 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as core_attn
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin, is_dense_kv_spec
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.qwen4_exp.cache_config import (
     Qwen4KVCacheConfig,
     qsa_cache_views,
 )
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 def get_kv_cache_layer_configs(config):
@@ -102,6 +100,7 @@ def allocate_cache(
                 layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
                 context[name] = layer
     groups = list(_selected_groups(attn_groups, kernel_block_sizes))
+    backend_layers = {}
     # Supply the real backend hooks on the lightweight layer doubles.
     for group in groups:
         backend, spec = group.backend, group.kv_cache_spec
@@ -132,22 +131,15 @@ def allocate_cache(
 
                     layer.bind_kv_cache = bind
             elif isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):
-                if backend is AscendAttentionBackend and is_dense_kv_spec(spec):
-                    continue
                 layer.get_attn_backend = lambda backend=backend: backend
-                layer.bind_kv_cache = partial(backend.bind_kv_cache, layer, spec=spec)
+                backend_layers[name] = layer
     with patch.object(core_attn, "get_shared_kv_cache_layers", return_value=shared_layers):
         caches = core_attn.init_kv_cache(
             context, config, device, kernel_block_sizes, runtime, attn_groups=groups, allocate=allocate
         )
+    runtime.compilation_config = SimpleNamespace(static_forward_context=backend_layers)
+    AscendModelState.initialize_kv_cache(SimpleNamespace(vllm_config=runtime), config, None)
     bound = {name: layer.kv_cache for name, layer in context.items() if name in caches and hasattr(layer, "kv_cache")}
-    # Layout tests inspect the kernel inputs, while Core binds the original page.
-    for group in groups:
-        if group.backend is AscendAttentionBackend and is_dense_kv_spec(group.kv_cache_spec):
-            for name in group.layer_names:
-                page = bound.get(name)
-                if isinstance(page, torch.Tensor) and page.ndim == 4:
-                    bound[name] = group.backend.get_kv_cache_view(group.kv_cache_spec, page, layout=layout)
     for name, target in shared_layers.items():
         if target in bound:
             bound[name] = bound[target]
