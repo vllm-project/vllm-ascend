@@ -184,18 +184,13 @@ def _scatter(rows: torch.Tensor, slot_mapping: torch.Tensor, flat: torch.Tensor)
     delivered compress epilog skips negative slots inside its kernel, so they
     must not address the cache here either.
 
-    The redirection reuses a valid row from the same batch: padding rows are
-    aimed at the first valid slot and carry that row's own bytes, so duplicate
-    destinations write identical data -- whichever assignment wins, the result
-    is the same -- and no other slot is touched. If the whole batch is padding
-    (for example a graph-capture or idle-DP dummy batch), there is no valid row
-    to reuse; the padding rows are aimed at slot 0 and carry slot 0's existing
-    bytes back, leaving the cache unchanged instead of overwriting a live slot
-    with dummy data. The selection stays on-device so graph replay does not
-    need a host synchronization.
+    The redirection reuses the first row: padding rows are aimed at the same
+    slot as row 0 and carry row 0's own bytes, so duplicate destinations write
+    identical data -- whichever assignment wins, the result is the same -- and
+    no other slot is touched. Row 0 is a real token because real tokens precede
+    the padded tail; a batch whose first row is itself padding cannot be
+    repaired here and is not produced by the scheduler.
     """
-    if slot_mapping.numel() == 0:
-        return
     slots = slot_mapping.reshape(-1).to(torch.int64)
     source = flat.reshape(-1, *rows.shape[2:])
     if rows.dtype == torch.uint8:
@@ -203,13 +198,10 @@ def _scatter(rows: torch.Tensor, slot_mapping: torch.Tensor, flat: torch.Tensor)
     else:
         source = source.to(rows.dtype)
     valid = slots >= 0
-    has_valid = valid.any()
-    first_valid = valid.to(torch.int32).argmax()
-    redirect_slot = torch.where(has_valid, slots[first_valid], torch.zeros_like(slots[first_valid]))
-    safe = torch.where(valid, slots, redirect_slot.expand_as(slots))
+    head = torch.where(slots[:1] >= 0, slots[:1], torch.zeros_like(slots[:1]))
+    safe = torch.where(valid, slots, head.expand_as(slots))
     keep = valid.reshape((valid.shape[0],) + (1,) * (source.ndim - 1))
-    fill = torch.where(has_valid, source[first_valid], rows[0, 0]).unsqueeze(0).expand_as(source)
-    source = torch.where(keep, source, fill)
+    source = torch.where(keep, source, source[:1].expand_as(source))
     rows[safe // rows.shape[1], safe % rows.shape[1]] = source
 
 
