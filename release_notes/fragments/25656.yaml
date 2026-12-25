@@ -1,0 +1,5 @@
+pr: 25656
+entries:
+  - category: config
+    text: >-
+      DeepSeek V4.1 users can set `align_shared_engram` to `true` in `--additional-config` to align local DP-shared Engram host buffers to 2 MiB and log huge page mapping coverage. The option defaults to `false`.

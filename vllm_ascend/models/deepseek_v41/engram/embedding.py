@@ -136,6 +136,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         offload_pool: "EngramOffloadPool | None" = None,
         shared_pool_timeout: int | None = None,
         deep_ep_offload: bool = False,
+        align_shared_engram: bool = False,
     ) -> None:
         if deep_ep_offload and (
             offload_pool is not None or local_vmm or remote_reader is not None or shared_pool_endpoint
@@ -175,6 +176,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             raise ValueError("Local Engram VMM requires shared CPU offload with INT8/FP32 storage")
         self.layer_hash_index = layer_hash_index
         self.checkpoint_layer_id = checkpoint_layer_id
+        self.align_shared_engram = align_shared_engram
         self._shared_group = None
         self._offload_pool = offload_pool
         if not all(in_the_same_node_as(get_tp_group().cpu_group)):
@@ -460,7 +462,14 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         if self._shared_group is None:
             return HostUvaBuffer(shape, dtype, device, name, self)
         return SharedUvaBuffer(
-            shape, dtype, device, self._shared_group, name, self, checkpoint_layer_id=self.checkpoint_layer_id
+            shape,
+            dtype,
+            device,
+            self._shared_group,
+            name,
+            self,
+            checkpoint_layer_id=self.checkpoint_layer_id,
+            align_shared_engram=self.align_shared_engram,
         )
 
     def close_host_offload(self) -> None:

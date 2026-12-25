@@ -24,6 +24,8 @@ from vllm.logger import logger
 
 from vllm_ascend.device.device_op import DeviceOperator
 
+from .aligned_shm import AlignedSharedMapping, align_up
+
 SCALE_GROUP = 32
 # A 384M row table overflows the 32 bit offset arithmetic a single Triton tile
 # can express, so the device address of every group of rows is published
@@ -352,13 +354,26 @@ class SharedUvaBuffer:
     mapping with CANN. The leader unlinks it after all ranks have attached.
     """
 
-    def __init__(self, shape, dtype, device, group, buffer_name, module, *, checkpoint_layer_id: int | None = None):
+    def __init__(
+        self,
+        shape,
+        dtype,
+        device,
+        group,
+        buffer_name,
+        module,
+        *,
+        checkpoint_layer_id: int | None = None,
+        align_shared_engram: bool = False,
+    ):
         self.lib = _host_library()
         self.group = group
         rows = int(shape[0])
         row_elements = int(torch.Size(shape[1:]).numel())
         self.row_bytes = row_elements * torch.empty((), dtype=dtype).element_size()
         size = rows * self.row_bytes
+        register_size = align_up(size) if align_shared_engram else size
+        self._aligned: AlignedSharedMapping | None = None
         self.shm = None
         self.tensor = None
         self.ptrs = None
@@ -369,7 +384,7 @@ class SharedUvaBuffer:
         payload: list[str | None] = [None]
         if group.rank_in_group == 0:
             try:
-                self.shm = shared_memory.SharedMemory(create=True, size=size)
+                self.shm = shared_memory.SharedMemory(create=True, size=register_size)
                 payload = [self.shm.name]
             except Exception as exc:  # noqa: BLE001 - reported to the group
                 if self.shm is not None:
@@ -393,9 +408,16 @@ class SharedUvaBuffer:
                 # SharedMemory attach path so only the creator unlinks it.
                 with patch("multiprocessing.resource_tracker.register", lambda *args, **kwargs: None):
                     self.shm = shared_memory.SharedMemory(name=name)
-            assert self.shm.size >= size
-            address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
-            _madvise_hugepage(self.shm, size)
+            assert self.shm.size >= register_size
+            if align_shared_engram:
+                self._aligned = AlignedSharedMapping(self.shm, register_size)
+                # Drop the original unaligned alias. Only the leader unlinks
+                # the name, after the collective below, as on the default path.
+                self.shm.close()
+                address_of_mapping = ctypes.c_void_p(self._aligned.address)
+            else:
+                address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
+                _madvise_hugepage(self.shm, size)
             flags = DeviceOperator.host_register_flags()
             reporting_error = ""
             log_registration = checkpoint_layer_id is not None and logger.isEnabledFor(logging.INFO)
@@ -403,9 +425,11 @@ class SharedUvaBuffer:
                 rank = dist.get_global_rank(cpu_group, group.rank_in_group)
                 table = buffer_name.removeprefix("_").removesuffix("_uva")
                 registration = f"rank={rank} layer={checkpoint_layer_id} table={table} bytes={size} shm={name}"
+                if self._aligned is not None:
+                    self._aligned.log_coverage("before", registration)
                 logger.info("Shared Engram registration start %s", registration)
                 started = monotonic()
-            rc = self.lib.aclrtHostRegisterV2(address_of_mapping, size, flags)
+            rc = self.lib.aclrtHostRegisterV2(address_of_mapping, register_size, flags)
             if not rc:
                 # Let close() unregister the range even if the end clock or logger raises.
                 self.pointer = address_of_mapping
@@ -413,17 +437,25 @@ class SharedUvaBuffer:
                 try:
                     elapsed = monotonic() - started
                     logger.info("Shared Engram registration end %s elapsed=%.6fs rc=%d", registration, elapsed, rc)
+                    if self._aligned is not None:
+                        self._aligned.log_coverage("after", registration)
                 except Exception as exc:
                     if not rc:
                         raise
                     reporting_error = f"; completion reporting failed: {type(exc).__name__}: {exc}"
             if rc:
-                raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={size}{reporting_error}")
+                raise RuntimeError(f"aclrtHostRegisterV2 failed: rc={rc} size={register_size}{reporting_error}")
             address = ctypes.c_void_p()
             rc = self.lib.aclrtHostGetDevicePointer(self.pointer, ctypes.byref(address), 0)
             if rc:
                 raise RuntimeError(f"aclrtHostGetDevicePointer failed: rc={rc}")
-            self.tensor = torch.frombuffer(self.shm.buf, dtype=dtype, count=rows * row_elements).reshape(shape)
+            # Expose only logical rows. The tail padding belongs to the registration.
+            backing = (
+                (ctypes.c_ubyte * size).from_address(self._aligned.address)
+                if self._aligned is not None
+                else self.shm.buf
+            )
+            self.tensor = torch.frombuffer(backing, dtype=dtype, count=rows * row_elements).reshape(shape)
             self.ptrs = torch.tensor(
                 [address.value + start * self.row_bytes for start in range(0, rows, CHUNK_ROWS)],
                 dtype=torch.int64,
@@ -495,6 +527,9 @@ class SharedUvaBuffer:
         self.pointer = ctypes.c_void_p()
         self.tensor = None
         self.ptrs = None
+        if self._aligned is not None:
+            self._aligned.close()
+            self._aligned = None
         if self.shm is not None:
             self.shm.close()
             self.shm = None

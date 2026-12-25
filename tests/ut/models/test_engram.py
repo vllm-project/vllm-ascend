@@ -65,6 +65,7 @@ def test_vmm_allocation_failure_disables_vmm_for_later_layers(monkeypatch):
         table.storage_dtype, table.scale_dtype = torch.int8, torch.float32
         table.cpu_offload, table.local_vmm = True, local_vmm
         table.checkpoint_layer_id = checkpoint_layer_id
+        table.align_shared_engram = True
         table._offload_pool = None
         table._shared_group, table._shared_pool_spec = group, (None, None, None)
         table._scales_uva = None
@@ -77,6 +78,7 @@ def test_vmm_allocation_failure_disables_vmm_for_later_layers(monkeypatch):
     second._allocate_weights()
     assert not second.local_vmm
     assert vmm.call_count == 1
+    assert all(call.kwargs["align_shared_engram"] for call in registered.call_args_list)
     assert [(call.kwargs["checkpoint_layer_id"], call.args[4]) for call in registered.call_args_list] == [
         (1, "_codes_uva"),
         (1, "_scales_uva"),
@@ -560,6 +562,7 @@ def host_engram_table_on_cpu(monkeypatch):
     table.storage_dtype, table.scale_dtype = torch.int8, torch.float32
     table.cpu_offload, table.local_vmm = True, False
     table.checkpoint_layer_id = 14
+    table.align_shared_engram = False
     table._offload_pool = None
     table._shared_group = None
     table._shared_pool_spec = (None, None, None)
@@ -642,8 +645,8 @@ def test_failed_shared_scales_allocation_releases_codes(host_engram_table_on_cpu
             table._codes_uva.close()
 
 
-@pytest.mark.parametrize("leader_rank", [0, 16])
-def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_rank):
+@pytest.mark.parametrize(("leader_rank", "aligned"), [(0, False), (16, False), (0, True)])
+def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_rank, aligned):
     name_ready = threading.Event()
     attached = threading.Barrier(2)
     names: list[str] = []
@@ -666,12 +669,19 @@ def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_ra
     def create(rank):
         group = SimpleNamespace(cpu_group=None, rank_in_group=rank, world_size=2)
         owner = torch.nn.Module()
-        return npu.SharedUvaBuffer((8, 32), torch.int8, "cpu", group, "shared", owner)
+        return npu.SharedUvaBuffer((8, 32), torch.int8, "cpu", group, "shared", owner, align_shared_engram=aligned)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         leader, follower = list(pool.map(create, (0, 1)))
     leader.tensor.fill_(7)
     assert follower.tensor.tolist() == leader.tensor.tolist()
+    follower.tensor[0, 0] = 9
+    assert leader.tensor[0, 0] == 9
+    for buffer in (leader, follower):
+        assert buffer.tensor.shape == (8, 32)
+        assert buffer.tensor.data_ptr() == buffer.pointer.value
+        if aligned:
+            assert buffer.pointer.value % (2 * 1024 * 1024) == 0
     assert len(names) == 1
     with pytest.raises(FileNotFoundError):
         SharedMemory(name=names[0])

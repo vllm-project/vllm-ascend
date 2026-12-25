@@ -329,11 +329,82 @@ def _run_benchmarks_with_acceptance_window_ext(
         raise errors[0]
 
 
+def _log_tp1_shm(config: ExternalDPConfig, node: int) -> None:
+    """Report each Pod's shared memory policy and host memory before launching the local ranks."""
+    if config.test_name != "DeepSeek-V4.1-Flash-w4a8-PD-MRV2" or node not in (0, 1):
+        return
+    if [(n.tp_size, n.dp_size_local, n.cp_size) for n in config.nodes] != [(1, 4, 4), (1, 16, 1)]:
+        return
+
+    def read(path: str) -> str:
+        try:
+            return Path(path).read_text(errors="replace").strip()
+        except OSError:
+            return ""
+
+    role = ("P", "D")[node]
+    status = dict(line.split(":", 1) for line in read("/proc/self/status").splitlines() if ":" in line)
+    try:
+        admin = str(bool(int(status.get("CapEff", ""), 16) & (1 << 21)))  # CAP_SYS_ADMIN
+    except ValueError:
+        admin = "unknown"
+    mount = "unknown"
+    for line in read("/proc/self/mountinfo").splitlines():
+        left, _, right = line.partition(" - ")
+        fields, fs = left.split(), right.split()
+        if len(fields) >= 6 and fields[4] == "/dev/shm" and len(fs) >= 3:
+            policy = next((opt for opt in fs[2].split(",") if opt.startswith("huge=")), "huge=unspecified")
+            mount = f"{fs[0]} dev={fields[2]} {policy}"
+            break
+    shmem = read("/sys/kernel/mm/transparent_hugepage/shmem_enabled") or "unknown"
+    print(f"TP1_SHM {role} mode=check mount={mount} CAP_SYS_ADMIN={admin} shmem_enabled={shmem}", flush=True)
+
+    keys = ("MemTotal", "MemFree", "MemAvailable", "Cached", "Shmem", "ShmemHugePages", "ShmemPmdMapped")
+    meminfo = {}
+    for line in read("/proc/meminfo").splitlines():
+        key, _, value = line.partition(":")
+        if key in keys and value.strip():
+            meminfo[key] = "".join(value.split())
+    stats = " ".join(f"{key}={meminfo.get(key, 'unknown')}" for key in keys)
+    print(f"TP1_SHM {role} meminfo {stats}", flush=True)
+
+    # Keep exact 2 MiB blocks separate from the equivalent count including larger orders.
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        page_size = 0
+    target = 2 * 1024 * 1024
+    zones = []
+    if page_size > 0 and target % page_size == 0:
+        order = (target // page_size).bit_length() - 1
+        for line in read("/proc/buddyinfo").splitlines():
+            fields = line.split()
+            if len(fields) <= 4 + order or fields[3] != "Normal":
+                continue
+            try:
+                blocks = [int(count) for count in fields[4 + order :]]
+            except ValueError:
+                continue
+            equivalent = sum(count << offset for offset, count in enumerate(blocks))
+            zones.append(f"numa={fields[1].rstrip(',')} free_2mb_blocks={blocks[0]} free_2mb_equiv={equivalent}")
+    for zone in zones or ["numa=unknown free_2mb_blocks=unknown free_2mb_equiv=unknown"]:
+        print(f"TP1_SHM {role} buddyinfo page_size={page_size or 'unknown'} {zone}", flush=True)
+
+    # Access checks are hints only. Never open either host-wide control for writing.
+    for name in ("drop_caches", "compact_memory"):
+        try:
+            writable = str(os.access(f"/proc/sys/vm/{name}", os.W_OK))
+        except OSError:
+            writable = "unknown"
+        print(f"TP1_SHM {role} {name}_writable={writable}", flush=True)
+
+
 def test_external_dp() -> None:
     config = ExternalDPConfigLoader.from_yaml()
     _install_special_dependencies(config)
     ranks = RankResolver(config).resolve()
     current_node_index = resolve_current_node_index(config)
+    _log_tp1_shm(config, current_node_index)
     log_root = Path(os.environ.get("EXTERNAL_DP_LOG_DIR", str(DEFAULT_LOG_ROOT)))
     max_wait_seconds = int(os.environ.get("EXTERNAL_DP_MAX_WAIT_SECONDS", "9000"))
     is_master = current_node_index == 0

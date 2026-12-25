@@ -1669,6 +1669,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                             cpu_offload=cpu_offload,
                             deep_ep_offload=deep_ep_offload,
                             dp_shared_memory=self.engram_dp_shared_memory,
+                            align_shared_engram=get_ascend_config().align_shared_engram,
                             # Mapped storage requires an explicit pool backend.
                             local_vmm=False,
                             offload_pool=self.engram_offload_pool,
