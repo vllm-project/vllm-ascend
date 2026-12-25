@@ -1,0 +1,5 @@
+pr: 28539
+entries:
+  - category: feature
+    text: >-
+      For repeatability checks, you can now set `enable_tp_gather_reduce` to `true` in `--additional-config` to sum BF16 tensor-parallel matrices in FP32 without changing the process-wide HCCL policy. This option is off by default and can increase latency and memory use.
