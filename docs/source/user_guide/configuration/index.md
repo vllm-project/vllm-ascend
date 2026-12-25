@@ -13,8 +13,8 @@ The feature is off by default. With the feature enabled, the default `--gpu-memo
 
 Use a standard worker with Triton and device-resident caches. The worker supports block-interleaved caches such as dense GQA and unpadded contiguous components such as MLA, SFA and indexer keys and scales. Each contiguous component grows independently at a fixed address. The total virtual reservation, including alignment padding, must fit within 128 GiB.
 
-For tensor parallelism and MoE data parallelism, ranks that run in lockstep use the smallest block budget measured across the group. Independent data-parallel replicas can have different capacities.
+For tensor, pipeline and MoE data parallelism, ranks that run in lockstep use the smallest block budget measured across the group. Independent data-parallel replicas can have different capacities.
 
-For same-host prefill/decode disaggregation over Ascend Direct, use `MooncakeConnectorV2` in pull mode or its `MooncakePullConnector` alias on both instances. The connector registers the cache after sizing and registers it again on wake-up. Leave headroom for any additional connector buffers allocated after warmup.
+For same-host prefill/decode disaggregation over Ascend Direct, use the same connector on both instances. For pull, use `MooncakeConnectorV2` or `MooncakePullConnector`. For push, use `MooncakePushConnector` with the layerwise proxy and leave `layerwise_num_shared_buffers` unset. The connector registers the cache after sizing and registers it again on wake-up. Leave headroom for any additional connector buffers allocated after warmup.
 
-Use `--no-enable-extensible-kv-cache` with other connectors, layerwise transfer or buffer reuse, MemFabric, custom memory pools, legacy IPC, KVPP, sparse KV offload, HiSparse, Xlite graphs, elastic EP, fixed KV memory or block counts, or rotating layer buffers.
+Use `--no-enable-extensible-kv-cache` with other connectors, `MooncakeConnectorV2` with `use_layerwise`, shared layer buffers, MemFabric, custom memory pools, legacy IPC, KVPP, sparse KV offload, HiSparse, Xlite graphs, elastic EP, fixed KV memory or block counts, or rotating layer buffers.

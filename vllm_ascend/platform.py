@@ -635,10 +635,10 @@ class NPUPlatform(Platform):
             if transfer.uses_custom_mem_pool():
                 return "custom_mem_pool"
             if (
-                transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector")
+                transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector", "MooncakePushConnector")
                 or transfer.kv_connector_module_path
             ):
-                return f"kv_transfer_config for {transfer.kv_connector} (only built-in Mooncake V2 pull is supported)"
+                return f"kv_transfer_config for {transfer.kv_connector} (requires built-in Mooncake pull or push)"
             # Importing vllm.config during platform discovery creates a cycle.
             from vllm.config.kv_transfer import KVCacheAccess
 

@@ -1167,7 +1167,7 @@ def _allocate_kv_cache(
                 dense_hnd = (
                     backend is AscendAttentionBackend
                     and getattr(vllm_config.kv_transfer_config, "kv_connector", None)
-                    in ("MooncakeConnectorV2", "MooncakePullConnector")
+                    in ("MooncakeConnectorV2", "MooncakePullConnector", "MooncakePushConnector")
                     and vllm_config.cache_config.get_resolved_kv_cache_layout() is KVCacheLayout.LBHNC
                 )
                 if (

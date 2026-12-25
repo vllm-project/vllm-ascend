@@ -21,6 +21,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.worker.v2 import attn_utils
@@ -101,6 +102,9 @@ class TestExtensibleConfig(unittest.TestCase):
         for connector, extra, reason in (
             ("MooncakeConnectorV2", {}, None),
             ("MooncakePullConnector", {}, None),
+            ("MooncakePushConnector", {}, None),
+            ("MooncakePushConnector", {"layerwise_num_shared_buffers": 2}, "layerwise"),
+            ("MooncakePushConnector", {"transfer_backend": "memfabric"}, "transfer_backend"),
             ("MooncakeConnectorV2", {"use_layerwise": True}, "layerwise"),
             ("MooncakePullConnector", {"layerwise_num_shared_buffers": 2}, "layerwise"),
             ("MooncakeConnectorV2", {"transfer_backend": "memfabric"}, "transfer_backend"),
@@ -118,7 +122,9 @@ class TestExtensibleConfig(unittest.TestCase):
                 self.subTest(connector=connector, extra=extra),
                 patch(
                     "vllm.distributed.kv_transfer.kv_connector.factory.KVConnectorFactory.get_connector_class",
-                    return_value=MooncakeSFACompatibleConnector,
+                    return_value=MooncakePushConnector
+                    if connector == "MooncakePushConnector"
+                    else MooncakeSFACompatibleConnector,
                 ),
                 patch.object(npu_platform, "get_current_hardware_profile"),
                 patch.object(npu_platform.KVPPConfig, "from_vllm_config", return_value=SimpleNamespace(size=1)),
