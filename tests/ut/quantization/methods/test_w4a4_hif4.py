@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import torch
 import torch.nn as nn
+import torch_npu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
@@ -40,6 +41,8 @@ HIF4_MODULE = "vllm_ascend.quantization.methods.w4a4.w4a4_hif4"
 HIF4_MOE_GROUP_SIZE = 64
 
 
+@patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True)
+@patch.object(torch_npu, "hifloat4_scale", torch.float32, create=True)
 class TestAscendW4A4HiF4LinearMethod(TestBase):
     def setUp(self):
         self.scheme = AscendW4A4HiF4DynamicLinearMethod()
@@ -108,6 +111,8 @@ class TestAscendW4A4HiF4LinearMethod(TestBase):
         self.assertEqual(matmul_kwargs["output_dtype"], torch.bfloat16)
 
 
+@patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True)
+@patch.object(torch_npu, "hifloat4_scale", torch.float32, create=True)
 class TestAscendW4A4HiF4MoEMethod(TestBase):
     num_experts = 8
     hidden_size = 128
@@ -270,6 +275,8 @@ def _hif4_mlp_compute_input(
     )
 
 
+@patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True)
+@patch.object(torch_npu, "hifloat4_scale", torch.float32, create=True)
 class TestAscendW4A4HiF4MoEMlpHooks(TestBase):
     """The MLP stage drives quant methods through gmm hooks.
 
