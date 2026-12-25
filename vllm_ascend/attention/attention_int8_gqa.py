@@ -31,7 +31,6 @@ import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
@@ -41,6 +40,7 @@ from vllm_ascend.attention.utils import (
     is_pcp_enabled,
     notify_kv_cache_written,
 )
+from vllm_ascend.compilation.updatable_graph import get_capture_resource
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -236,12 +236,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     # the step cache, c8_mxfp pattern)
     # ------------------------------------------------------------------
     def _step_cache(self, attn_metadata: AscendMetadata) -> dict:
-        # Static Kernel collects operators in a temporary graph that is never
-        # replayed. The real forward can reuse the same AscendMetadata, so keep
-        # tensors produced inside these captures out of the shared step cache.
-        config = get_ascend_config().ascend_compilation_config
-        if config.enable_static_kernel and torch.npu.is_current_stream_capturing():
-            return {}
+        # Static Kernel collects operators in a temporary plain NPUGraph that
+        # is never replayed. There is no active UpdatableGraph capture then,
+        # so get_capture_resource() hands out a fresh dict and keeps tensors
+        # produced by the dump out of both the shared step cache and the
+        # replayable graph. During a real FULL graph capture it owns the dict
+        # on the UpdatableGraph instead, preserving cross-layer reuse.
+        if torch.npu.is_current_stream_capturing():
+            return get_capture_resource(("qfa_int8_step_cache", id(attn_metadata)), dict)
         cache = getattr(attn_metadata, "qfa_int8_step_cache", None)
         if cache is None:
             cache = {}
