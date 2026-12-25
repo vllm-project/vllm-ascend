@@ -18,6 +18,7 @@ from vllm_ascend.utils import vllm_version_is
 from .attention import NanoGDP, NanoMQA
 from .moe import NanoExperts, NanoFFN
 from .ops import copy_expert_shard, dequantize_expert_shard
+from .residual_write import AscendWideResidualConnection
 from .sparse import validate_sparse_operators
 
 _MAX_PENDING_EXPERT_BYTES = 64 * 1024 * 1024
@@ -80,7 +81,7 @@ class NanoBlock(mistral5.Mistral5DecoderLayer):
         self.next_wide_reads = None
         config = vllm_config.model_config.hf_text_config
         residual_args = (config.num_residual_streams, config.wide_residual_max_forget)
-        self.attention_wide_residual = mistral5.WideResidualConnection(*residual_args)
+        self.attention_wide_residual = AscendWideResidualConnection(*residual_args)
         self.input_layernorm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         if spec.is_linear_attention:
             self.self_attn = NanoGDP(vllm_config=vllm_config, prefix=f"{prefix}.self_attn", reduce_results=True)
@@ -88,7 +89,7 @@ class NanoBlock(mistral5.Mistral5DecoderLayer):
             self.self_attn = NanoMQA(vllm_config, f"{prefix}.self_attn", sparse, spec.has_indexer)
         self.mlp = None
         if spec.has_ffn:
-            self.ffn_wide_residual = mistral5.WideResidualConnection(*residual_args)
+            self.ffn_wide_residual = AscendWideResidualConnection(*residual_args)
             self.post_attention_layernorm = mistral5.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             if spec.is_moe:
                 self.mlp = NanoMoE(config, f"{prefix}.mlp")
