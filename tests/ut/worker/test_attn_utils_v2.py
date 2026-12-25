@@ -1,6 +1,5 @@
 import sys
 from dataclasses import replace
-from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -3160,7 +3159,27 @@ def test_quantized_backend_binds_padded_core_pages(mxfp):
     backing = torch.zeros(3, 64 * 132 + 32, dtype=torch.int8)
     page = backing[:, 16:-16].view(3, 1, 64, 132)
     if mxfp:
-        views = AscendC8MXFPAttentionBackend.packet_views(page.view(torch.float8_e4m3fn), 64, 64)
+        spec = AscendC8MXFPAttentionBackend.customize_spec(
+            AttentionSpec(block_size=64, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+        )
+        layers = {name: make_mxfp_layer(1, 64) for name in ("owner", "reader")}
+        layers["owner"].v_cache_scale.fill_(37)
+        layers["reader"].kv_sharing_target_layer_name = "owner"
+        for layer in layers.values():
+            layer.get_attn_backend = lambda: AscendC8MXFPAttentionBackend
+        raw = page.view(spec.dtype)
+        upstream_attn_utils.bind_kv_cache_to_layers(dict.fromkeys(layers, raw), layers)
+        assert layers["owner"].kv_cache is raw
+        state = SimpleNamespace(
+            vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=layers))
+        )
+        group = SimpleNamespace(kv_cache_specs=dict.fromkeys(layers, spec))
+        AscendModelState.initialize_kv_cache(state, SimpleNamespace(kv_cache_groups=[group]), None)
+        views = layers["owner"].kv_cache
+        assert layers["reader"].kv_cache[3].data_ptr() == views[3].data_ptr()
+        assert not hasattr(layers["reader"], "mxfp_v_scale")
+        assert views[3].eq(37).all()
+        views[3].zero_()
         offsets = [0, 4096, 4224, 8320]
     else:
         spec = AscendQFAInt8CacheSpec(
@@ -4215,12 +4234,14 @@ def _assert_runtime_views_isolated(backing: torch.Tensor, views) -> None:
 
 def test_packed_spec_binds_without_a_backend_layout_or_model_name(monkeypatch):
     spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=2, head_size=64, dtype=torch.int8)
-    config, _, groups, _ = _build_runtime_view_fixture([("packed", spec, object)])
+    config, _, groups, _ = _build_runtime_view_fixture([("packed", spec, KVCacheViewMixin)])
+    config.kv_cache_groups[0].layer_names.append("reader")
+    groups[0].layer_names.append("reader")
     runtime = SimpleNamespace(model_config=SimpleNamespace(), kv_transfer_config=None)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     layer, reader = (SimpleNamespace(get_attn_backend=lambda: KVCacheViewMixin) for _ in range(2))
     for owner in (layer, reader):
-        owner.bind_kv_cache = partial(KVCacheViewMixin.bind_kv_cache, owner, spec=spec)
+        owner.bind_kv_cache = cache_storage.AttentionLayerBase.bind_kv_cache.__get__(owner)
     caches = allocate_cache(
         config,
         torch.device("cpu"),
