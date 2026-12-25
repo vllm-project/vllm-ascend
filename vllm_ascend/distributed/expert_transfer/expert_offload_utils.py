@@ -1,49 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-import ctypes
-import os
-import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
-from vllm.logger import logger
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
     from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-
-
-EXPERTS_PER_HOST_CHUNK = 32
-
-
-def _enabled(config):
-    return getattr(getattr(config, "expert_offload_config", None), "enabled", False) is True
-
-
-def registered_view(address: int, size: int, release: Callable[[], None]) -> torch.Tensor:
-    """Retain the allocation through the last storage alias, including Parameter.data views."""
-    pid = os.getpid()
-
-    def cleanup():
-        if os.getpid() == pid:
-            try:
-                release()
-            except Exception:
-                logger.exception("Failed to release registered expert memory")
-
-    try:
-        buf = (ctypes.c_uint8 * size).from_address(address)
-        tensor = torch.frombuffer(buf, dtype=torch.uint8)
-        weakref.finalize(buf, cleanup).atexit = False
-        return tensor
-    except BaseException:
-        cleanup()
-        raise
 
 
 class ExpertMapBuffer:
@@ -74,32 +42,13 @@ class PreparedExpertTensor:
     extra_data: tuple[torch.Tensor, ...] = ()
     first_local_expert: int = 0
 
-    def __post_init__(self):
-        if self.expert_bytes <= 0 or self.first_local_expert < 0:
-            raise ValueError("invalid expert size or host origin")
-        for index, chunk in enumerate((self.data, *self.extra_data)):
-            if (
-                chunk.dtype != torch.uint8
-                or chunk.device.type != "cpu"
-                or chunk.ndim != 2
-                or chunk.shape[1] != self.expert_bytes
-                or not chunk.is_contiguous()
-                or not 0 < chunk.shape[0] <= self.data.shape[0]
-                or (index < len(self.extra_data) and chunk.shape[0] != self.data.shape[0])
-            ):
-                raise ValueError("invalid expert storage chunk")
-
     @classmethod
-    def allocate_pinned(cls, count: int, expert_bytes: int, *, first_local_expert: int = 0):
-        # Torch rounds large pinned allocations up to the next power of two.
+    def allocate_pinned(cls, count, expert_bytes, first_local_expert=0):
+        # Bound Torch pinned allocator rounding for large layers.
+        step = 32
         chunks = tuple(
-            torch.empty(
-                (min(EXPERTS_PER_HOST_CHUNK, count - start), expert_bytes),
-                dtype=torch.uint8,
-                device="cpu",
-                pin_memory=True,
-            )
-            for start in range(0, count, EXPERTS_PER_HOST_CHUNK)
+            torch.empty((min(step, count - i), expert_bytes), dtype=torch.uint8, device="cpu", pin_memory=True)
+            for i in range(0, count, step)
         )
         return cls(chunks[0], expert_bytes, chunks[1:], first_local_expert)
 
@@ -121,11 +70,10 @@ class PreparedExpertTensor:
 class ExpertWeightView:
     """Pass one consistent weight bundle to both GEMMs without rebinding Parameters."""
 
-    def __init__(self, layer, tensors: dict[str, torch.Tensor], *, preserve_expert_map=False):
+    def __init__(self, layer, tensors: dict[str, torch.Tensor]):
         self._layer = layer
         self.__dict__.update(tensors)
-        if not preserve_expert_map:
-            self.ascend_expert_map = None
+        self.ascend_expert_map = None
 
     def __getattr__(self, name):
         return getattr(self._layer, name)
@@ -133,8 +81,9 @@ class ExpertWeightView:
 
 @contextmanager
 def expert_offload_weights(layer, ascend_config):
-    """Select the placement before constructing the routed weights."""
-    if not _enabled(ascend_config):
+    """Choose resident or host construction before allocating the checkpoint tensors."""
+    expert_offload_config = getattr(ascend_config, "expert_offload_config", None)
+    if expert_offload_config is None or expert_offload_config.enabled is not True:
         yield
         return
 
@@ -144,42 +93,21 @@ def expert_offload_weights(layer, ascend_config):
         yield
         return
 
-    options = ascend_config.expert_offload_config
-    policy = None
-    if options.residency_policy == "static":
+    if expert_offload_config.residency_policy == "static":
         from .static_policy import StaticExpertPolicy
 
-        policy = StaticExpertPolicy.for_current_load(ascend_config)
-    with policy.resident_rows(layer) if policy is not None else torch.device("cpu"):
+        with StaticExpertPolicy.for_current_load(ascend_config).resident_rows(layer):
+            yield
+        return
+
+    with torch.device("cpu"):
         yield
 
-    if policy is not None and layer.quant_config is None:
-        # Ascend installs its BF16 method immediately after this context exits.
-        def replace(quant_method):
-            del layer._replace_quant_method
-            layer._replace_quant_method(quant_method)
-            _bind_weights(layer, options, policy)
-
-        layer._replace_quant_method = replace
-    else:
-        _bind_weights(layer, options, policy)
-
-
-def _bind_weights(layer, options, policy):
     from .expert_offload_manager import LayerOffloadBinding
     from .expert_offload_method import ExpertOffloadMoEMethod
 
-    native = layer.quant_method
-    method = ExpertOffloadMoEMethod(native, layer.moe_config, options)
-    if isinstance(native, torch.nn.Module):
-        # BF16 is registered as a CustomOp child. The wrapper is a plain method.
-        del layer.quant_method
-    layer.quant_method = method
-    if policy is None:
-        layer._expert_offload_binding = LayerOffloadBinding(layer, method.quant_method, options)
-    else:
-        layer._expert_offload_binding = policy.bind_layer()
-        layer._expert_offload_binding.create_staging(layer, native)
+    layer.quant_method = ExpertOffloadMoEMethod(layer.quant_method, layer.moe_config, expert_offload_config)
+    layer._expert_offload_binding = LayerOffloadBinding(layer, layer.quant_method.quant_method, expert_offload_config)
 
 
 def get_manager(model: torch.nn.Module | None) -> ExpertOffloadManager | None:
@@ -187,13 +115,15 @@ def get_manager(model: torch.nn.Module | None) -> ExpertOffloadManager | None:
 
 
 def validate_loading(runner: NPUModelRunner, load_dummy_weights: bool) -> None:
-    if load_dummy_weights and _enabled(getattr(runner, "ascend_config", None)):
+    expert_offload_config = getattr(getattr(runner, "ascend_config", None), "expert_offload_config", None)
+    if load_dummy_weights and expert_offload_config is not None and expert_offload_config.enabled is True:
         raise ValueError("expert offload requires checkpoint shard tracking; dummy checkpoint loading is unsupported")
 
 
 def initialize(runner: NPUModelRunner) -> None:
     """Initialize enabled offload after native warmup joins, before dumper setup."""
-    if not _enabled(getattr(runner, "ascend_config", None)):
+    expert_offload_config = getattr(getattr(runner, "ascend_config", None), "expert_offload_config", None)
+    if expert_offload_config is None or expert_offload_config.enabled is not True:
         return
 
     from .expert_offload_manager import initialize_expert_offload

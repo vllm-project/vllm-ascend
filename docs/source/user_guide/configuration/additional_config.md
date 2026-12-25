@@ -84,16 +84,10 @@ The details of each configuration option are as follows:
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-ModelRunner V2 supports two placement policies. Choose one before loading the checkpoint.
-
-- `dynamic` keeps all local expert weights on the host and caches selected experts on the device.
-  This is the default for enabled offload. It requires a supported MXFP scheme on a single Ascend 950.
-  Tensor, data, pipeline, expert and context parallelism must each use one rank.
-- `static` keeps the first `S` local experts on the device and only the remaining `E - S` experts on
-  the host, where `E` is the local count after expert parallel sharding. Prefill and decode use the same
-  fixed placement. The native router and EP map are preserved. Use eager execution with fixed weights,
-  and disable EPLB, overlapping forwards, LoRA, sleep mode and generic CPU weight offload.
-  The K31 streaming loader supports PP and PCP with fixed EP and CANN MegaMoE.
+Single-device expert offload stores routed expert weights in CPU memory
+and caches selected experts on the NPU. It requires compatible quantized
+expert layers and Ascend 950 hardware. Tensor, data, pipeline, expert,
+and context parallelism are not supported by this offload path.
 
 See the [MoE Expert Offload Guide](../feature_guide/moe_expert_offload.md)
 for a complete launch command, verification steps, and memory tuning.
@@ -101,61 +95,16 @@ for a complete launch command, verification steps, and memory tuning.
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enabled` | bool | `false` | Enable expert-weight offload. |
-| `residency_policy` | str | `"dynamic"` | Select `dynamic` or `static`. |
+| `residency_policy` | str | `"dynamic"` | Use the single-device cache or `"static"` for fixed EP placement. DSpark routing requires `"dynamic"`. |
+| `host_allocator` | str | `"torch"` | Static host storage uses Torch pinned memory or `"memfabric"`. |
+| `transfer_backend` | str | `"acl"` | Use ACL with either allocator or `"memfabric"` AICPU with the memfabric allocator. |
+| `memfabric_pool_size_gb` | float or null | `null` | Required GiB per worker for memfabric, aligned to 2 MiB. |
+| `verify_split` | bool | `false` | Verify static host bytes during loading. Reserve an additional 16 MiB per worker. |
+| `prefetch_enabled` | bool | `true` | Overlap static transfers with computation. |
+| `wrap_prefetch` | bool | `false` | With prefetch and more than two layers, either policy can prefetch layers 0 then 1 across batches. Dynamic decode waits for outstanding copies. |
 | `num_device_experts` | int or null | `null` | Required when enabled. Per-layer, per-rank resident count `S`. Dynamic requires `top_k <= S < E`. Static requires `0 < S < E`. |
-| `host_allocator` | str | `"torch"` | Torch pinned memory in chunks of up to 32 experts. Static also supports `"memfabric"` for a LOCAL pool backed by 2 MiB HugeTLB pages. |
-| `transfer_backend` | str | `"acl"` | Inference H2D transport. `"acl"` works with either allocator. `"memfabric"` requires the memfabric allocator and selects AICPU sparse copies. D2D always uses ACL. |
-| `memfabric_pool_size_gb` | float or null | `null` | Required only for the memfabric allocator. Capacity in GiB per worker, positive and aligned to 2 MiB. |
-| `prefetch_enabled` | bool | `true` | Static can disable lookahead and submit transfers on the compute stream. |
-| `wrap_prefetch` | bool | `false` | Prefetch layers 0 and 1 for the next batch in that order. Requires `prefetch_enabled`. |
-| `verify_split` | bool | `false` | In static mode, read back native physical bytes to check the weight split during loading. |
-| `protected_positions` | int or null | `null` | Dynamic DSpark routing only. Leading protected verification positions, including the anchor. Range is `1` through `num_speculative_tokens + 1`. |
-| `suffix_experts` | int or null | `null` | Dynamic DSpark routing only. Candidates per restricted verification row, from `0` through the router's TopK. Each row still selects TopK experts from the shared pool. |
-
-For example, on a K31 rank with 112 local experts, the following configuration keeps 34 resident
-and places 78 in memfabric memory. Memfabric sparse copies move their weights to the device.
-
-```json
-{
-  "expert_offload_config": {
-    "enabled": true,
-    "residency_policy": "static",
-    "num_device_experts": 34,
-    "host_allocator": "memfabric",
-    "transfer_backend": "memfabric",
-    "memfabric_pool_size_gb": 64,
-    "wrap_prefetch": true
-  }
-}
-```
-
-Static ACL copies also support the W4A4 MXFP GMM layout with packed FP4 activations and
-transposed weights. The W4A4 path requires MegaMoE to be disabled.
-
-Memfabric requires the installed runtime and W4A8 MXFP tensors whose converted bytes fit
-their original allocations. The loader accepts packed `uint8` weights and preserves the
-checkpoint scale type (`uint8` or `float8_e8m0fnu`). Reserve enough 2 MiB HugeTLB pages
-for each worker's LOCAL pool and disable 4 KiB pages in memfabric
-(`MF_HYBM_ENABLE_4K_PAGE=0`). With `verify_split` enabled,
-include an extra 16 MiB in the pool for the shared verification buffer.
-
-Before loading the first shard, each worker checks every allocated range in `/proc/self/smaps`.
-Loading fails if the pool is too small, a range includes ordinary pages, or the worker cannot
-confirm 2 MiB HugeTLB backing. The same checks apply when `transfer_backend` is `"acl"`.
-The converted weights reuse the original host addresses for either transfer backend.
-
-Static placement requires CANN virtual memory management (VMM) and torch_npu support for
-wrapping native NPU storage. Each layer has two fixed virtual views of all local experts
-in EP order. Both views map the same resident prefix and each maps one of two shared suffix
-slots. Loading copies the resident weights once. Inference transfers only the remaining
-`R = E - S` experts from the host. Allocation rounding can leave part of the suffix in the
-last private page. CANN MegaMoE receives one stacked tensor per weight and scale.
-
-With `wrap_prefetch` and more than two layers, the free slot starts loading layer 0 during
-the last MoE. Once the last reader finishes, its slot can load layer 1. For an odd layer
-count, the first layer alternates between slots across batches. If decode follows,
-the dynamic cache waits for speculative copies before updating its resident weights, which can
-increase latency on mixed workloads.
+| `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
+| `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
 To keep native routing, set only `enabled` and `num_device_experts`.
 The following example reserves 84 slots per layer.
@@ -188,6 +137,13 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+**Static placement** requires ModelRunner V2, `--enforce-eager` and CANN VMM. Each rank keeps the first `S` of its `E` local experts on device and stores only the rest on the host.
+Two virtual views per layer share the resident prefix and map the two rotating slots. Disable EPLB, overlapping forwards, LoRA, sleep, weight reload and generic CPU offload.
+CANN MegaMoE requires the K31 streaming loader.
+
+Memfabric requires W4A8 MXFP weights with byte-compatible storage, the LOCAL/AICPU runtime, `MF_HYBM_ENABLE_4K_PAGE=0` and 2 MiB HugeTLB pages.
+Workers verify all allocations in `/proc/self/smaps` before loading with either transfer backend.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 

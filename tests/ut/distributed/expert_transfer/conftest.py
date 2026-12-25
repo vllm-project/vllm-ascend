@@ -170,11 +170,6 @@ def native_runtime(monkeypatch):
         ctypes.memmove(dst, src, size)
         return 0
 
-    # Torch caches factory identities when a device context first allocates.
-    # Initialize that cache with the real factory so later meta-device tests
-    # still recognize torch.empty after monkeypatch restores it.
-    with torch.device("cpu"):
-        empty(0)
     monkeypatch.setattr(torch, "empty", pinned_empty)
     monkeypatch.setattr(torch, "npu", npu, raising=False)
     monkeypatch.setattr(torch.Tensor, "is_pinned", lambda _: True)
@@ -184,4 +179,4 @@ def native_runtime(monkeypatch):
         "vllm_ascend.distributed.expert_transfer.expert_weight_transfer.torch",
         SimpleNamespace(device=lambda _: SimpleNamespace(type="npu"), npu=npu, uint8=torch.uint8),
     )
-    return SimpleNamespace(calls=calls, allocations=allocations, stream=stream, npu=npu, torch_npu=runtime)
+    return SimpleNamespace(calls=calls, allocations=allocations, stream=stream, npu=npu)
