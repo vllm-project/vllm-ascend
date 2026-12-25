@@ -10,8 +10,8 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils impo
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_page_size_bytes, qfa_int8_paged_cache_views
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.qfa_quant_cache import qfa_quant_cache
-from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
+from vllm_ascend.ops.triton.qfa_quant_cache import _tile_rows, qfa_quant_cache
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 
 @pytest.mark.parametrize(
@@ -42,7 +42,7 @@ def test_qfa_quant_cache(n, dim, dtype, step):
     slots = torch.arange(n) + block - 1
     pages, offsets = (slots // block).npu(), (slots % block).npu()
 
-    def check(result):
+    def check(result, slots):
         qo, qs = torch_npu.npu_dynamic_quant(q.contiguous(), dst_type=torch.int8)
         ko, ks = torch_npu.npu_dynamic_quant(k.contiguous(), dst_type=torch.int8)
         vo = torch_npu.npu_quantize(v.contiguous(), scale, None, torch.int8, axis=1, div_mode=True)
@@ -71,28 +71,42 @@ def test_qfa_quant_cache(n, dim, dtype, step):
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
         args = q, k, v, scale, pages, offsets, *cache
-        check(qfa_quant_cache(*args))
+        check(qfa_quant_cache(*args), slots)
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=stream):
             outputs = qfa_quant_cache(*args)
-        # Replay contiguous runs mixed with irregular destinations. A change
-        # late in a tile must prevent a bulk store even if its first rows match.
-        slots = slots + 1
-        if n >= 32:
-            slots[14], slots[30] = slots[30].clone(), slots[14].clone()
-        pages.copy_(slots // block)
-        offsets.copy_(slots % block)
+
+        def replay(destinations):
+            pages.copy_(destinations // block)
+            offsets.copy_(destinations % block)
+            raw.fill_(13)
+            graph.replay()
+            check(outputs, destinations)
+
         packed.neg_()
         q[0].zero_()
-        raw.fill_(13)
-        graph.replay()
-        check(outputs)
-        slots = slots.flip(0)
-        pages.copy_(slots // block)
-        offsets.copy_(slots % block)
-        raw.fill_(13)
-        graph.replay()
-        check(outputs)
+        slots = slots + 1
+        if n >= 256:
+            # Use the actual KV tile height for both the full and tail variants.
+            _, rows = _tile_rows(dim, q.element_size(), block, n, q.shape[1], heads, get_vectorcore_num())
+            assert rows >= 4
+            replay(slots)
+            for i in (1, rows // 2, rows - 1):
+                # Move only one row to unused page zero, keeping its offset.
+                # Row 1 rejects the run early. Later rows must invalidate a dense prefix.
+                scattered = slots.clone()
+                scattered[i] -= block
+                replay(scattered)
+            # Break the second offset while keeping the page unchanged.
+            scattered = slots.clone()
+            scattered[1:3] = slots[1:3].flip(0)
+            replay(scattered)
+            # Restore the same tile on the same graph after taking the scatter path.
+            replay(slots)
+        if n >= 32:
+            slots[14], slots[30] = slots[30].clone(), slots[14].clone()
+        replay(slots)
+        replay(slots.flip(0))
         # Invalid pages and positions must also suppress writes during replay.
         pages[::2] = -1
         offsets[1::2] = block
