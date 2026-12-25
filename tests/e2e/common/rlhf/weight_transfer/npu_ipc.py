@@ -11,10 +11,8 @@ compare D1 with a cold load and restored D0 with the initial startup state.
 
 import os
 from contextlib import contextmanager
-from copy import copy
 from datetime import timedelta
 from functools import partial
-from typing import TypedDict
 
 import pytest
 import torch
@@ -31,13 +29,7 @@ from tests.e2e.common.rlhf.common import (
 )
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.draft import WeightUpdateClient, run_draft_weight_transfer
-from tests.e2e.common.rlhf.weight_transfer.reference_check import (
-    UPDATE_ROUNDS,
-    assert_weight_update_matches_reference,
-    generation_signature,
-    reference_signature,
-    weight_transfer_servers,
-)
+from tests.e2e.common.rlhf.weight_transfer.reference_check import run_target_weight_transfer
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
     FixedRandomWeightSource,
     make_weight_source,
@@ -57,13 +49,6 @@ GPU_MEMORY_UTILIZATION = float(os.environ.get("VLLM_RL_TEST_GPU_MEM_UTIL", "0.45
 # First parent-process logical device; child-server visibility is mapped to
 # physical IDs through the parent's ASCEND_RT_VISIBLE_DEVICES, when present.
 INFERENCE_DEVICE_INDEX = int(os.environ.get("VLLM_RL_TEST_DEVICE_INDEX", "0"))
-
-
-class _IPCServerSettings(TypedDict):
-    tensor_parallel_size: int
-    device_index: int
-    gpu_memory_utilization: float
-    env_dict: dict[str, str]
 
 
 def _ipc_trainer_peer(
@@ -137,24 +122,8 @@ def run_npu_ipc_weight_transfer_transaction(
     if reload_mode is not None:
         env_dict.update(VLLM_RELOAD_MODE=reload_mode, VLLM_USE_V2_MODEL_RUNNER="1")
 
-    settings = _IPCServerSettings(
-        tensor_parallel_size=INFERENCE_WORLD_SIZE,
-        device_index=INFERENCE_DEVICE_INDEX,
-        gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-        env_dict=env_dict,
-    )
-    seeds = (source.seed,) * UPDATE_ROUNDS
-    second_reference = None
-    if distinct_updates:
-        # Load B first. The shared context loads A and then starts the live server.
-        source_b = copy(source)
-        source_b.seed += 1
-        seeds = (source.seed, source_b.seed)
-        second_reference = reference_signature(source_b, case, port=get_open_port(), **settings)
-
-    with weight_transfer_servers(source, case, backend="npu_ipc", **settings) as (server, reference, dummy_signature):
-        client = server.get_client()
-
+    @contextmanager
+    def transfer_context(server, seeds):
         from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
         from vllm.distributed.weight_transfer.factory import WeightTransferTrainerFactory
 
@@ -187,54 +156,55 @@ def run_npu_ipc_weight_transfer_transaction(
                 source=source,
             )
 
-            signatures = []
-            for seed in seeds:
-                source.seed = seed
-                post_control(server, "pause")
-                # Same-chip RL: hand the engine's HBM to the co-located trainer
-                # before generating the payload. Level 2 discards the weights and the
-                # KV cache outright; `/sleep` reads its level from the query string,
-                # a JSON body is ignored.
-                post_control(server, "sleep", params={"level": 2})
-                # Level 2 unmapped the weights pool and `send_weights`
-                # reloads the payload into those buffers, so the
-                # weights allocation has to be mapped again before the transaction.
-                # The KV cache stays asleep until the update is finished.
-                post_control(server, "wake_up", params={"tags": ["weights"]})
-                # send_weights owns the complete START -> LOAD -> FINISH transaction.
-                dist.barrier()
-                engine.send_weights()
-                # The trainer shares the chip with the rollout engine, and the NPU
-                # caching allocator keeps the transient payload tensors this source
-                # materialised. Device-wide "still in use" after the next sleep went
-                # 1.10 -> 7.66 GiB across rounds and the engine's wake_up then died
-                # in aclrtMallocPhysical with OOM, so hand the memory back
-                # explicitly.
-                torch.npu.empty_cache()
-                # Wait for the peer's release before the engine allocates the KV cache.
-                dist.barrier()
-                # The KV cache is re-allocated last, from the updated weights' state.
-                # That wake leaves nothing asleep, so the engine resumes scheduling on
-                # its own and no explicit `/resume` is needed.
-                post_control(server, "wake_up", params={"tags": ["kv_cache"]})
-                signatures.append(
-                    generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
-                )
+            yield partial(_send_target_ipc_update, server, engine)
             if not peer.join(timeout=CONTROL_TIMEOUT):
-                raise TimeoutError("IPC trainer peer did not exit after the two updates")
+                raise TimeoutError("IPC trainer peer did not exit after weight updates")
         finally:
-            if engine is not None:
-                engine.shutdown()
-            for process in peer.processes:
-                if process.is_alive():
-                    process.terminate()
-                process.join(timeout=CONTROL_TIMEOUT)
-            if dist.is_initialized():
-                dist.destroy_process_group()
+            _shutdown_ipc_trainers(engine, peer)
 
-    assert_weight_update_matches_reference(
-        dummy_signature, reference, signatures, case, second_reference=second_reference
+    run_target_weight_transfer(
+        source,
+        case,
+        backend="npu_ipc",
+        packed=packed,
+        reload_mode=reload_mode,
+        update_sequence=(0, 1) if distinct_updates else (0, 0),
+        tensor_parallel_size=INFERENCE_WORLD_SIZE,
+        device_index=INFERENCE_DEVICE_INDEX,
+        gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
+        env_dict=env_dict,
+        transfer_context=transfer_context,
     )
+
+
+def _shutdown_ipc_trainers(engine, peer):
+    # A failed round can leave the peer waiting at the next barrier.
+    try:
+        if engine is not None:
+            engine.shutdown()
+    finally:
+        for process in peer.processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=CONTROL_TIMEOUT)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=CONTROL_TIMEOUT)
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _send_target_ipc_update(server, engine):
+    # Level 2 hands HBM to the co-located trainer. Sleep reads the level from the query string.
+    post_control(server, "sleep", params={"level": 2})
+    post_control(server, "wake_up", params={"tags": ["weights"]})
+    dist.barrier()
+    engine.send_weights()
+    # Both trainers must release transient allocations before the KV cache can reclaim the memory.
+    torch.npu.empty_cache()
+    dist.barrier()
+    # Waking the final pool also resumes scheduling.
+    post_control(server, "wake_up", params={"tags": ["kv_cache"]})
 
 
 def _create_draft_ipc_trainer(client, source, *, rank: int):
@@ -322,19 +292,7 @@ def _draft_ipc_transfer_context(server, updates, *, speculative_case):
         if not peer.join(timeout=CONTROL_TIMEOUT):
             raise TimeoutError("Draft IPC trainer peer did not exit after weight updates")
     finally:
-        try:
-            if engine is not None:
-                engine.shutdown()
-        finally:
-            for process in peer.processes:
-                if process.is_alive():
-                    process.terminate()
-                process.join(timeout=CONTROL_TIMEOUT)
-                if process.is_alive():
-                    process.kill()
-                    process.join(timeout=CONTROL_TIMEOUT)
-            if dist.is_initialized():
-                dist.destroy_process_group()
+        _shutdown_ipc_trainers(engine, peer)
 
 
 def run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, speculative_case):
