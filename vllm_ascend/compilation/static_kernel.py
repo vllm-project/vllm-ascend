@@ -67,7 +67,9 @@ def initialize_static_kernel_runtime(vllm_config: VllmConfig, *, capture: bool =
     blacklist = list(STATIC_KERNEL_BLACKLIST)
     # Static ScatterPaKvCache can write V to the wrong page during Muse
     # Glimmer decode. Keep the normal writer and compile the remaining ops.
-    if getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "muse_glimmer_text":
+    model_config = getattr(vllm_config, "model_config", None)
+    text_config = getattr(model_config, "hf_text_config", None)
+    if getattr(text_config, "model_type", None) == "muse_glimmer_text":
         blacklist.append("ScatterPaKvCache")
     _set_static_kernel_blacklist(blacklist)
 

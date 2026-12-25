@@ -170,10 +170,22 @@ def test_muse_static_cache_writer_is_excluded_per_model(monkeypatch):
     module = ModuleType("npugraph_ex._acl_concrete_graph.static_kernel")
     monkeypatch.setattr(module, "_set_static_kernel_blacklist", register, raising=False)
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    for model_type in ("qwen3", "muse_glimmer_text", "qwen3"):
+
+    def config_for(model_type):
         text_config = SimpleNamespace(model_type=model_type)
-        config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text_config))
+        return SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text_config))
+
+    for config, exclude_writer in (
+        (config_for("qwen3"), False),
+        (config_for("muse_glimmer_text"), True),
+        (config_for("qwen3"), False),
+        (SimpleNamespace(), False),
+        (SimpleNamespace(model_config=None), False),
+        (SimpleNamespace(model_config=SimpleNamespace()), False),
+    ):
+        register.reset_mock()
         initialize_static_kernel_runtime(config)
+        register.assert_called_once()
         blocked = register.call_args.args[0]
-        assert ("ScatterPaKvCache" in blocked) == (model_type == "muse_glimmer_text")
+        assert ("ScatterPaKvCache" in blocked) == exclude_writer
         assert "TopKV2" in blocked
