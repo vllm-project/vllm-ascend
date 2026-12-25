@@ -196,7 +196,8 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         if not self.replace_allreduce:
             pad_size = self.tp_size - self.num_tokens
             if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+                pad_value = False if input_ids.dtype == torch.bool else -1
+                input_ids = nn.functional.pad(input_ids, (0, pad_size), value=pad_value)
 
             if self.tp_size > 1:
                 input_ids = torch.tensor_split(input_ids, self.tp_size, dim=0)
@@ -401,6 +402,7 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         self,
         input_ids,
     ):
+        pad_value = False if input_ids.dtype == torch.bool else -1
         if self.replace_allreduce:
             # MoE-only SP retains full token IDs, while model-level SP may
             # already shard them. Align to the local hidden states first.
@@ -408,12 +410,12 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
                 input_ids = sequence_parallel_chunk(input_ids.reshape(-1, 1)).reshape(-1)
             pad_size = _EXTRA_CTX.padded_num_tokens // self.tp_size - self.num_tokens
             if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+                input_ids = nn.functional.pad(input_ids, (0, pad_size), value=pad_value)
         else:
             target_pad_length = _EXTRA_CTX.padded_num_tokens
             pad_size = target_pad_length - self.num_tokens
             if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+                input_ids = nn.functional.pad(input_ids, (0, pad_size), value=pad_value)
 
             if self.tp_size > 1:
                 input_ids = torch.tensor_split(input_ids, self.tp_size, dim=0)
@@ -631,39 +633,41 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             pertoken_scale=pertoken_scale,
         )
 
-    def all_gather_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Align token ids with the rows produced by :meth:`prepare`.
-
-        Hash-based routing consumes ``input_ids`` alongside the gathered router
-        logits. Sequence-parallel inputs use the same EP gather-and-unpad path
-        as hidden states and router logits. Other inputs follow the DP-then-PCP
-        communication layout.
-        """
+    def _all_gather_1d(self, values: torch.Tensor, *, pad_value: int) -> torch.Tensor:
         if self._use_ep_sequence_parallel():
-            return torch.ops.vllm.maybe_all_gather_and_maybe_unpad(input_ids)
+            return torch.ops.vllm.maybe_all_gather_and_maybe_unpad(values)
 
         if self.moe_config.dp_size > 1:
             max_tokens_across_dp = _EXTRA_CTX.max_tokens_across_dp
             pad_size = max_tokens_across_dp - self.num_tokens
             if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+                values = nn.functional.pad(values, (0, pad_size), value=pad_value)
 
             group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
-            input_ids = group.all_gather(input_ids, 0)
+            values = group.all_gather(values, 0)
 
         if self.moe_config.pcp_size > 1 and not self.flat_ep:
             max_tokens_across_pcp = _EXTRA_CTX.max_tokens_across_pcp
             pad_size = max_tokens_across_pcp - self.num_tokens_pcp
             if pad_size > 0:
-                input_ids = nn.functional.pad(input_ids, (0, pad_size))
+                values = nn.functional.pad(values, (0, pad_size), value=pad_value)
 
-            input_ids = get_pcp_group().all_gather(input_ids, 0)
+            values = get_pcp_group().all_gather(values, 0)
 
-        return input_ids
+        return values
+
+    def all_gather_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Align token ids with the rows produced by :meth:`prepare`.
+
+        Hash-based and guarded routing consume ``input_ids`` alongside the
+        gathered router logits. Padded rows use ``-1`` so they never match a
+        real token ID such as BOS (``0``).
+        """
+        return self._all_gather_1d(input_ids, pad_value=-1)
 
     def all_gather_eplb_mask(self, token_mask: torch.Tensor) -> torch.Tensor:
-        # Match input-id row alignment with a supported collective dtype.
-        return self.all_gather_input_ids(token_mask.to(torch.int32)).to(torch.bool)
+        # Match input-id row alignment with zero-padding so padded slots stay False.
+        return self._all_gather_1d(token_mask.to(torch.int32), pad_value=0).to(torch.bool)
 
     def finalize(
         self,

@@ -1,0 +1,11 @@
+pr: 28661
+entries:
+  - category: bugfix
+    text: >-
+      Fixed short-prompt and low-entropy output corruption (stutters,
+      mid-word splices, and incoherent topic jumps) on
+      `DeepSeek-V4.1-Flash-1214` via an opt-in routing guard. Enable it with
+      `--additional-config '{"enable_non_bos_expert_guard": true}'`; the
+      default remains `false` with no behavior change unless enabled.
+    model: DeepSeek-V4.1-Flash
+    hardware: [A2, A3, A5]

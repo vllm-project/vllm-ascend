@@ -617,6 +617,8 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             not _EXTRA_CTX.in_profile_run
             and not self.mix_placement
             and isinstance(self.router, AscendFusedTopKRouter)
+            # Guarded layers require per-token bias_alt routing in AscendFusedTopKRouter.
+            and self.router.e_score_correction_bias_non_bos is None
             and get_moe_comm_type_for_layer(_EXTRA_CTX, self.layer_name) is MoECommType.FUSED_MC2
             and backend.supports_mega_gate(self, gate, hidden_states, image_token_mask)
         )
@@ -709,7 +711,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             padding = _EXTRA_CTX.max_tokens_across_dp - hidden_states.shape[0]
             local_logits = torch.nn.functional.pad(router_logits, (0, 0, 0, padding)) if padding else router_logits
             local_ids = (
-                torch.nn.functional.pad(input_ids, (0, padding)) if padding and input_ids is not None else input_ids
+                torch.nn.functional.pad(input_ids, (0, padding), value=-1)
+                if padding and input_ids is not None
+                else input_ids
             )
             weights, ids = self.router._compute_native_routing(
                 hidden_states, local_logits, torch.int32, input_ids=local_ids, input_ids_are_local=True

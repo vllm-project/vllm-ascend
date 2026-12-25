@@ -126,7 +126,9 @@ class DSparkExpertPool:
                 )
             raw_scores, votes = self.workspaces[experts]
             raw_scores = raw_scores[:rows]
-        bias = router.e_score_correction_bias
+        bias = getattr(router, "e_score_correction_bias_non_bos", None)
+        if bias is None:
+            bias = router.e_score_correction_bias
         if bias is None:
             bias = torch.zeros(experts, dtype=logits.dtype, device=logits.device)
         return route_experts(

@@ -113,7 +113,9 @@ class AscendDecoderReplayLayers:
                     state = state.chunk(get_tp_group().world_size)[get_tp_group().rank_in_group]
                 if self.num_padded_rows is not None:
                     padding = self.num_padded_rows - state.shape[0]
-                    state = torch.cat((state, state.new_zeros((padding, *state.shape[1:]))))
+                    # Index 3 holds routing input_ids; pad with -1 so padded rows never match BOS (0).
+                    pad_fill = -1 if index == 3 else 0
+                    state = torch.cat((state, state.new_full((padding, *state.shape[1:]), pad_fill)))
                 replay_states.append(state)
             row_outputs = self.run_layers(*replay_states)
             for buffer in self.output_row_buffers:

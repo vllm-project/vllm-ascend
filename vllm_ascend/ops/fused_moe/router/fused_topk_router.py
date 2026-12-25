@@ -47,27 +47,36 @@ def select_deepseek_v4_vision_experts(
     router_logits: torch.Tensor,
     input_ids: torch.Tensor,
     tid2eid: torch.Tensor | None,
-    bias_vl: torch.Tensor,
+    bias_vl: torch.Tensor | None,
     text_bias: torch.Tensor | None,
     top_k: int,
     renormalize: bool,
     routed_scaling_factor: float = 1.0,
     image_sentinel_lo: int = DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
+    bias_alt: torch.Tensor | None = None,
+    alt_token_id: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select text experts and apply the vision route to image rows.
+    """Select text experts and apply per-row vision/alternate routing biases.
 
     DeepSeek-V4 vision checkpoints borrow five consecutive in-vocabulary
-    sentinel ids for IMAGE_START..IMAGE_END. Text rows retain the deterministic
-    ``tid2eid`` lookup used by the text-only model, while image rows use the
-    checkpoint's ``bias_vl`` with the sqrt-softplus router scores.
+    sentinel ids for IMAGE_START..IMAGE_END. When ``bias_alt`` is provided,
+    rows whose raw token ID equals ``alt_token_id`` (>= 0) use ``bias_alt``
+    before draft/padding ``-1`` IDs are mapped to 0.
     """
     scores = torch.nn.functional.softplus(router_logits).sqrt()
-    image_mask = deepseek_v4_image_token_mask(input_ids, image_sentinel_lo)
-    row_bias = torch.where(
-        image_mask.unsqueeze(-1),
-        bias_vl.to(scores.dtype).unsqueeze(0),
-        (text_bias.to(scores.dtype).unsqueeze(0) if text_bias is not None else torch.zeros_like(scores)),
+    raw_input_ids = input_ids.to(torch.int64)
+    safe_input_ids = torch.where(raw_input_ids == -1, 0, raw_input_ids)
+    image_mask = (
+        deepseek_v4_image_token_mask(safe_input_ids, image_sentinel_lo)
+        if bias_vl is not None
+        else torch.zeros_like(raw_input_ids, dtype=torch.bool)
     )
+    row_bias = text_bias.to(scores.dtype).unsqueeze(0) if text_bias is not None else torch.zeros_like(scores)
+    if bias_vl is not None:
+        row_bias = torch.where(image_mask.unsqueeze(-1), bias_vl.to(scores.dtype).unsqueeze(0), row_bias)
+    if bias_alt is not None and alt_token_id >= 0:
+        alt_mask = (raw_input_ids == alt_token_id).unsqueeze(-1)
+        row_bias = torch.where(alt_mask, bias_alt.to(scores.dtype).unsqueeze(0), row_bias)
     dynamic_ids = torch.topk(
         scores + row_bias,
         k=top_k,
@@ -77,7 +86,7 @@ def select_deepseek_v4_vision_experts(
     if tid2eid is None:
         topk_ids = dynamic_ids
     else:
-        lookup_ids = torch.where(image_mask, 0, input_ids)
+        lookup_ids = torch.where(image_mask, 0, safe_input_ids)
         text_ids = tid2eid[lookup_ids].to(torch.int64)
         topk_ids = torch.where(image_mask.unsqueeze(-1), dynamic_ids, text_ids)
     topk_weights = scores.gather(1, topk_ids)
@@ -130,6 +139,9 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         self.num_logical_experts = num_logical_experts if num_logical_experts is not None else global_num_experts
         self.tid2eid = tid2eid
         self.bias_vl = bias_vl
+        self.e_score_correction_bias_non_bos: torch.Tensor | None = None
+        self.bias_vl_non_bos: torch.Tensor | None = None
+        self.non_bos_guard_bos_token_id: int = 0
         self.image_sentinel_lo = image_sentinel_lo
         self._expert_pool_binding: LayerOffloadBinding | None = None
         # Model routing configuration (including capture) must be finalized before the first call.
@@ -188,11 +200,39 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 self.num_expert_group in (None, 1)
                 and self.topk_group in (None, 1)
                 and (
-                    self.bias_vl is None
+                    (self.bias_vl is None and self.e_score_correction_bias_non_bos is None)
                     or get_current_hardware_profile().supports(HardwareCapability.MOE_GATING_TOP_K_HASH_VISION)
                 )
             )
         return True
+
+    def clear_non_bos_expert_guard(self) -> None:
+        self.e_score_correction_bias_non_bos = None
+        self.bias_vl_non_bos = None
+        self.non_bos_guard_bos_token_id = 0
+        self._use_gating_top_k_with_map = None
+
+    def configure_non_bos_expert_guard(
+        self,
+        expert_ids: tuple[int, ...] | list[int],
+        *,
+        mask_value: float = -10000.0,
+        bos_token_id: int = 0,
+    ) -> None:
+        if self.e_score_correction_bias is None:
+            raise ValueError("Non-BOS expert guard requires e_score_correction_bias.")
+        idx = list(expert_ids)
+        bias_non_bos = self.e_score_correction_bias.detach().clone()
+        bias_non_bos[idx] = mask_value
+        self.e_score_correction_bias_non_bos = bias_non_bos.contiguous()
+        if self.bias_vl is not None:
+            bias_vl_non_bos = self.bias_vl.detach().clone()
+            bias_vl_non_bos[idx] = mask_value
+            self.bias_vl_non_bos = bias_vl_non_bos.contiguous()
+        else:
+            self.bias_vl_non_bos = None
+        self.non_bos_guard_bos_token_id = int(bos_token_id)
+        self._use_gating_top_k_with_map = None
 
     def _get_gating_map_table(self) -> torch.Tensor | None:
         if not self._use_gating_top_k_with_map:
@@ -238,7 +278,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         # changes in the token count do not affect the cached gating-map choice.
         if self._use_gating_top_k_with_map is None:
             self._use_gating_top_k_with_map = fused_supported and self._can_fuse_gating_map()
-        if self.bias_vl is None and not fused_supported:
+        guard_active = self.e_score_correction_bias_non_bos is not None
+        if self.bias_vl is None and not guard_active and not fused_supported:
             return super()._compute_routing(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -250,44 +291,49 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
         num_expert_group = self.num_expert_group if self.num_expert_group is not None else 1
         renorm = int(self.renormalize)
         if self.scoring_func == "sqrtsoftplus":
-            if self.tid2eid is not None or self.bias_vl is not None:
+            if self.tid2eid is not None or self.bias_vl is not None or guard_active:
                 if input_ids is None:
-                    raise ValueError("DeepSeek V4 vision/hash MoE routing requires input_ids.")
+                    raise ValueError("DeepSeek V4 vision/hash/guarded MoE routing requires input_ids.")
                 if not input_ids_are_local:
                     input_ids = self._prepare_routing_input_ids(input_ids, router_logits.shape[0])
                 tid2eid_ones = self.tid2eid.to(torch.int32) if self.tid2eid is not None else None
             else:
                 input_ids = None
                 tid2eid_ones = None
-            fused_vision_hash = self.bias_vl is not None and get_current_hardware_profile().supports(
+            text_bias = self.e_score_correction_bias_non_bos if guard_active else self.e_score_correction_bias
+            bias_vl = self.bias_vl_non_bos if (guard_active and self.bias_vl is not None) else self.bias_vl
+            bias_alt = self.e_score_correction_bias if guard_active else None
+            alt_token_id = self.non_bos_guard_bos_token_id if guard_active else -1
+            fused_row_bias = fused_supported and get_current_hardware_profile().supports(
                 HardwareCapability.MOE_GATING_TOP_K_HASH_VISION
             )
-            if self.bias_vl is not None and input_ids is not None and not fused_vision_hash:
-                # The PyTorch vision route indexes the table itself. The fused
-                # kernel accepts INT32/INT64 IDs and maps -1 to zero on load.
-                input_ids = input_ids.to(torch.int64)
-                input_ids = torch.where(input_ids == -1, 0, input_ids)
+            if (bias_vl is not None or guard_active) and input_ids is not None and not fused_row_bias:
                 topk_weights, topk_ids = select_deepseek_v4_vision_experts(
                     router_logits=router_logits,
                     input_ids=input_ids,
                     tid2eid=tid2eid_ones,
-                    bias_vl=self.bias_vl,
-                    text_bias=self.e_score_correction_bias,
+                    bias_vl=bias_vl,
+                    text_bias=text_bias,
                     top_k=self.top_k,
                     renormalize=self.renormalize,
                     routed_scaling_factor=self.routed_scaling_factor,
                     image_sentinel_lo=self.image_sentinel_lo,
+                    bias_alt=bias_alt,
+                    alt_token_id=alt_token_id,
                 )
                 return topk_weights.to(torch.float32), topk_ids.to(
                     torch.int32 if indices_type is None else indices_type
                 )
-            bias_vl = self.bias_vl
             if bias_vl is not None and bias_vl.dtype != router_logits.dtype:
                 bias_vl = bias_vl.to(router_logits.dtype)
-            text_bias = self.e_score_correction_bias
             if text_bias is not None and text_bias.dtype != router_logits.dtype:
                 text_bias = text_bias.to(router_logits.dtype)
+            if bias_alt is not None and bias_alt.dtype != router_logits.dtype:
+                bias_alt = bias_alt.to(router_logits.dtype)
             expert_replica_routing_table = self._get_gating_map_table()
+            alt_kwargs: dict[str, object] = (
+                {"bias_alt": bias_alt, "alt_token_id": alt_token_id} if bias_alt is not None else {}
+            )
             topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
                 x=router_logits,
                 k=self.top_k,
@@ -307,6 +353,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 image_sentinel_lo=self.image_sentinel_lo,
                 image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,
                 expert_replica_routing_table=expert_replica_routing_table,
+                **alt_kwargs,
             )
             return topk_weights.to(torch.float32), topk_ids.to(torch.int32 if indices_type is None else indices_type)
         norm_type = 0 if self.scoring_func == "softmax" else 1
