@@ -13,6 +13,7 @@ from vllm.v1.worker.gpu.sample.output import MAX_COMPACT_SUPPORT, SamplingMaskTe
 from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.sample import sampling_mask as sampling_mask_module
 from vllm_ascend.ops.triton.sample.sampling_mask import sampling_mask_from_logits_npu
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import vllm_version_is
@@ -270,6 +271,53 @@ def test_sampling_mask_invalid_keys_are_finite():
     assert tensors.counts.tolist() == [len(ids) for ids in expected]
     result = _to_nested_list(tensors, sampled, max_num_kept=max_num_kept, expected_rows=expected)
     assert result == expected
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+def test_sampling_mask_chunks_bounded_topk_rows(monkeypatch):
+    """Reusing one bounded key buffer must keep global row metadata aligned."""
+    init_device_properties_triton()
+    vocab_size = 4097
+    rows_per_request = 4
+    max_num_kept = 8
+    rows_per_chunk = 3
+    cu = np.array([1, 5, 8, 8, 10, 14], dtype=np.int32)
+    sampled = np.array([4, 2, 0, 1, 3], dtype=np.int32)
+    cpu = torch.full((int(cu[-1]), vocab_size), -float("inf"))
+    sizes = [0, 1, 7, 8, 9, 23]
+    for row in range(cpu.shape[0]):
+        count = sizes[row % len(sizes)]
+        if count:
+            cpu[row, :count] = torch.arange(1, count + 1, dtype=torch.float32)
+
+    monkeypatch.setattr(
+        sampling_mask_module,
+        "_MAX_KEY_BUFFER_BYTES",
+        rows_per_chunk * vocab_size * sampling_mask_module._KEY_BYTES_PER_ELEMENT,
+    )
+    real_topk = sampling_mask_module.torch.topk
+    topk_rows = []
+
+    def recording_topk(keys, *args, **kwargs):
+        topk_rows.append(keys.shape[0])
+        return real_topk(keys, *args, **kwargs)
+
+    monkeypatch.setattr(sampling_mask_module.torch, "topk", recording_topk)
+    tensors = _from_logits(
+        cpu.to("npu"),
+        torch.from_numpy(sampled).to("npu"),
+        max_num_kept=max_num_kept,
+        cu_num_logits=torch.from_numpy(cu).to("npu"),
+        rows_per_request=rows_per_request,
+    )
+
+    output_rows = len(sampled) * rows_per_request
+    full_chunks, remainder = divmod(output_rows, rows_per_chunk)
+    assert topk_rows == [rows_per_chunk] * full_chunks + ([remainder] if remainder else [])
+    _assert_request_major(tensors, cpu, cu, sampled, max_num_kept=max_num_kept)
 
 
 @pytest.mark.skipif(

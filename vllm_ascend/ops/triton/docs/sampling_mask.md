@@ -61,13 +61,22 @@ The bit weights are compile-time constants, so the packing lowers to vector
 transpose, multiply, and reduction operations instead of a tensor-wide loop of
 variable shifts.
 
-For compact IDs, the wrapper allocates a float32 `token_id_keys` buffer of shape
-`[num_output_rows, vocab_size]` when `compact_width > 0`. The kernel writes
-`-token_id` for finite entries and float32's lowest finite value
-(`-3.4028234663852886e38`) otherwise to every vocabulary lane of the row.
-Because smaller token IDs produce larger keys, a single
-`torch.topk(token_id_keys, compact_width, dim=1, largest=True, sorted=True)`
-returns the first `compact_width` finite token IDs as ascending indices.
+For compact IDs, the wrapper bounds its temporary float32 `token_id_keys`
+buffer to `_MAX_KEY_BUFFER_BYTES = 64 MiB`. It processes the reserved output
+rows in chunks of `rows_per_chunk = max(1, 64 MiB // (vocab_size * 4))` and
+reuses one `[min(num_output_rows, rows_per_chunk), vocab_size]` buffer. Each
+chunk passes its global `row_start` to the kernel: request/slot mapping, packed
+mask bytes and counts use the global output row, while the keys use the local
+chunk row. `torch.topk(token_id_keys[:chunk_rows], compact_width, dim=1,
+largest=True, sorted=True)` then copies its indices into the matching slice of
+the preallocated int32 `token_ids`; the last chunk may be smaller. Chunk
+boundaries may fall inside a request's reserved slots. All chunk sizes depend
+only on static shapes, so the same loop is captured by NPUGraph.
+
+The kernel writes `-token_id` for finite entries and float32's lowest finite
+value (`-3.4028234663852886e38`) otherwise to every vocabulary lane of the row.
+Because smaller token IDs produce larger keys, TopK returns the first
+`compact_width` finite token IDs as ascending indices.
 Finite keys are unique; sentinel ties only affect padding beyond
 `counts[output_row]`, which upstream `tolists()` does not read, or inactive
 rows whose counts are zero. The finite sentinel is deliberate: CANN's fused
@@ -154,14 +163,27 @@ inputs are passed through without a copy.
   legacy three-/four-field interface adapters are not provided.
 - Empty batches skip the kernel launch. Device-side offsets/counts can change
   during graph replay while the captured layouts and `rows_per_request` stay fixed.
-- The TopK path allocates a temporary float32 `token_id_keys` buffer of
-  `num_output_rows * vocab_size` elements (18.55 MiB for 32 rows at vocabulary
-  151936) and returns `token_ids` of `num_output_rows * compact_width` int32
-  elements. `torch.topk` also allocates internal temporaries: measured peak
-  device allocation during one wrapper call is about 3.1x the key buffer
-  (58.13 MiB at 32 rows / vocabulary 151936, 3.72 GiB at 2048 rows / vocabulary
-  151936, and 5.83 GiB at 2048 rows / vocabulary 248320), excluding caller
-  logits. Large-batch / MTP memory capping is a possible follow-up.
+- The TopK path returns `token_ids` of `num_output_rows * compact_width` int32
+  elements and keeps temporary float32 `token_id_keys` within the 64 MiB
+  budget. `torch.topk` also allocates internal temporaries: measured peak
+  incremental device allocation during one wrapper call is about 3.1x the
+  largest chunk's key buffer, plus the final outputs. Upstream verification
+  chunking bounds *actual logits rows* and can leave a mixed prefill/decode
+  batch with MTP as one call despite many reserved inactive slots; the wrapper
+  chunks by reserved output rows, so the cap does not depend on that upstream
+  split. `64 MiB` is the default because it cuts peak incremental allocation on
+  Ascend 910B4-1 from 746.08 to 204.90 MiB at 256 rows / vocabulary 248320, and
+  from 5968.64 to 272.03 MiB at 2048 reserved rows / vocabulary 248320
+  (896 actual logits rows). A 128 MiB budget still leaves 399.59 and 468.50 MiB
+  on those workloads; at 2048 reserved rows both budgets had nearly identical
+  wrapper device time (40.09 vs 40.21 ms, original 33.89 ms), while at 1080
+  rows 64 MiB was only 0.34 ms slower than 128 MiB (21.65 vs 21.31 ms). The
+  64 MiB budget therefore
+  gives the lowest peak memory for essentially the same large-shape latency;
+  small batches that fit in one chunk keep the original single-TopK path.
+- Empty batches allocate no key buffer. Device-side counts are never read on
+  the host to choose chunks; offsets, counts and `rows_per_request` can change
+  during graph replay while the captured chunk layout stays fixed.
 - Upstream `tolists()` reads compact `token_ids` only when
   `counts[row] <= compact_width`; wider rows decode exactly from `packed_mask`.
 
@@ -176,10 +198,10 @@ inputs are passed through without a copy.
   vocabulary dimension contiguous before launch to avoid UB overflow.
 - **Performance adaptation**: replaces per-element variable shifts and a
   scalar-heavy `[512, 8]` axis-1 reduction with an `[8, 512]` vector reduction
-  using compile-time bit weights. Compact IDs use full-vocabulary `-token_id`
-  keys with a finite sentinel for invalid lanes, and one `torch.topk` per call
-  instead of Triton-Ascend's slow per-block `tl.cumsum` and dynamic-index
-  scatter.
+  using compile-time bit weights. Compact IDs use bounded, chunk-reused
+  full-vocabulary `-token_id` keys with a finite sentinel for invalid lanes,
+  and one `torch.topk` per chunk instead of Triton-Ascend's slow per-block
+  `tl.cumsum` and dynamic-index scatter.
 - The packed bit order, finite-support counts and final decoded token IDs are
   unchanged. Request-major row mapping additionally supports multiple committed
   tokens. Compact token IDs are restored with the bounded width, while wide rows
@@ -197,7 +219,12 @@ compact and overflow rows, and verifies exact counts, packed masks, and full
 decoded token IDs. It also checks that the caller's non-contiguous `logits`
 view is unchanged and verifies its compact ID prefix. A 32-row `vocab_size=16385`
 regression with mixed active and inactive rows guards the finite invalid-key
-sentinel against CANN TopKV2's `-inf` fault.
+sentinel against CANN TopKV2's `-inf` fault. A mixed request-major batch with
+inactive slots forces a reduced key-buffer budget to several chunks and checks
+that every TopK call stays within the chunk row bound and that row mapping,
+counts, packed masks and decoded IDs remain correct across chunk boundaries
+and the smaller final chunk; multi-chunk NPUGraph replay is also covered by
+the validation runs.
 Request-major cases also cover ragged offsets, inactive slots, empty batches,
 concatenation/slicing and graph replay with updated device metadata.
 
