@@ -368,14 +368,6 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
         return combined_output
 
 
-def _quantize_sorted_mxfp8(states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize valid routing rows using the same exponent rule as standalone MX quantization."""
-    data, scale = torch_npu.npu_dynamic_mx_quant(
-        states, axis=-1, dst_type=torch.float8_e4m3fn, block_size=32, scale_alg=DynamicMXQuantScaleAlg.MAX_EXPONENT
-    )
-    return data, scale.reshape(states.shape[0], states.shape[-1] // 32)
-
-
 class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadata]):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -421,16 +413,25 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             _, topk = topk_weights.shape
             assert topk == 1, "Only support topk=1 when `apply_router_weight_on_input` is True"
             hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
-        if (
-            with_quant
-            and dynamic_scale is None
-            and quant_type == QuantType.W8A8MXFP
-            and get_dynamic_mx_quant_scale_alg() == DynamicMXQuantScaleAlg.CEIL
-        ):
-            # init_routing's fused quantizer does not expose scale_alg.
-            hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
-                hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
-            )
+        if with_quant and dynamic_scale is None and quant_type == QuantType.W8A8MXFP:
+            scale_alg = get_dynamic_mx_quant_scale_alg()
+            if scale_alg == DynamicMXQuantScaleAlg.CEIL:
+                # init_routing's fused quantizer does not expose scale_alg.
+                hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
+                    hidden_states, dst_type=torch.float8_e4m3fn, scale_alg=DynamicMXQuantScaleAlg.CEIL
+                )
+            elif (
+                self.explicit_mxfp8_quant
+                and scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
+                and is_mxfp
+                and hidden_states.dtype == torch.bfloat16
+                and act_quant_type in (None, torch.float8_e4m3fn)
+                and hidden_states.ndim == 2
+                and hidden_states.numel() > 0
+                and hidden_states.shape[-1] % 64 == 0
+            ):
+                # Route BF16 rows and let GMM1 quantize them once in expert order.
+                with_quant = False
         # Fuse the first dynamic quant of moe_mlp into initrouting when
         # dispatch_with_quant is on but got a None dynamic_scale.
         if with_quant and dynamic_scale is None:
@@ -458,16 +459,6 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             first_expert_idx = 0
             last_expert_idx = self.num_experts_local
             global_num_experts = self.num_experts_local
-        use_floor = (
-            self.explicit_mxfp8_quant
-            and quant_type == QuantType.W8A8MXFP
-            and quant_mode == 3
-            and hidden_states.dtype == torch.bfloat16
-            and act_quant_type in (None, torch.float8_e4m3fn)
-            and hidden_states.ndim == 2
-            and hidden_states.size(0) > 0
-            and hidden_states.shape[-1] % 64 == 0
-        )
         sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = DeviceOperator.npu_moe_init_routing(
             hidden_states,
             topk_ids,
@@ -477,11 +468,9 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             expert_tokens_num_type=1,
             expert_tokens_num_flag=True,
             active_expert_range=[first_expert_idx, last_expert_idx],
-            quant_mode=-1 if use_floor else quant_mode,
-            act_quant_type=None if use_floor else act_quant_type,
+            quant_mode=quant_mode,
+            act_quant_type=act_quant_type,
         )
-        if use_floor:
-            sorted_hidden_states, dynamic_scale = _quantize_sorted_mxfp8(sorted_hidden_states)
         expert_tokens = expert_tokens.to(torch.int64)
         group_list_type = 1  # `count` mode
 
