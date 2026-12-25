@@ -7,8 +7,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
+from vllm_ascend._310p.fused_moe.fused_moe import (
+    AscendRoutedExperts310,
+    AscendUnquantizedFusedMoEMethod310,
+)
+from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform import patch_fused_moe
@@ -133,7 +140,14 @@ def test_factory_composes_custom_routed_experts_with_ascend_contract():
     runner = SimpleNamespace(router=router)
     original_factory = MagicMock(return_value=runner)
 
+    # Unregistered OOT and None pass through untouched.
+    with patch.dict(op_registry_oot, {}, clear=True):
+        assert patch_fused_moe._adapt_routed_experts_cls(None) is None
+        assert patch_fused_moe._adapt_routed_experts_cls(_CustomRoutedExperts) is _CustomRoutedExperts
+
+    # Standard OOT: MRO order, cache hit, no downgrade of subclasses, base identity.
     with (
+        patch.dict(op_registry_oot, {"RoutedExperts": AscendRoutedExperts}, clear=True),
         patch.object(patch_fused_moe, "_original_FusedMoE", original_factory),
     ):
         result = patch_fused_moe._ascend_FusedMoE(
@@ -143,21 +157,61 @@ def test_factory_composes_custom_routed_experts_with_ascend_contract():
             n_shared_experts=2,
             routed_experts_cls=_CustomRoutedExperts,
         )
+        adapted_std = original_factory.call_args.kwargs["routed_experts_cls"]
+        assert result is runner
+        assert adapted_std.__mro__[:4] == (adapted_std, _CustomRoutedExperts, AscendRoutedExperts, RoutedExperts)
+        assert adapted_std.__init__ is AscendRoutedExperts.__init__
+        assert adapted_std.weight_loader is _CustomRoutedExperts.weight_loader
+        assert original_factory.call_args.kwargs["routed_experts_args"]["n_shared_experts"] == 2
+        assert patch_fused_moe._adapt_routed_experts_cls(_CustomRoutedExperts) is adapted_std
+        assert patch_fused_moe._adapt_routed_experts_cls(AscendRoutedExperts) is AscendRoutedExperts
+        assert patch_fused_moe._adapt_routed_experts_cls(AscendRoutedExperts310) is AscendRoutedExperts310
+        assert patch_fused_moe._adapt_routed_experts_cls(RoutedExperts) is RoutedExperts
 
-    assert result is runner
-    kwargs = original_factory.call_args.kwargs
-    adapted_cls = kwargs["routed_experts_cls"]
-    assert adapted_cls.__mro__[:4] == (
-        adapted_cls,
-        _CustomRoutedExperts,
-        AscendRoutedExperts,
-        RoutedExperts,
-    )
-    assert adapted_cls.__init__ is AscendRoutedExperts.__init__
-    assert adapted_cls.weight_loader is _CustomRoutedExperts.weight_loader
-    assert kwargs["routed_experts_args"]["n_shared_experts"] == 2
-    assert patch_fused_moe._adapt_routed_experts_cls(_CustomRoutedExperts) is adapted_cls
-    assert patch_fused_moe._adapt_routed_experts_cls(AscendRoutedExperts) is AscendRoutedExperts
+    # Class-specific OOT registration is preserved without renaming.
+    with patch.dict(
+        op_registry_oot,
+        {"RoutedExperts": AscendRoutedExperts310, "_CustomRoutedExperts": AscendRoutedExperts},
+        clear=True,
+    ):
+        assert patch_fused_moe._adapt_routed_experts_cls(_CustomRoutedExperts) is _CustomRoutedExperts
+
+    # Switching to 310P OOT isolates the composition cache key.
+    with patch.dict(op_registry_oot, {"RoutedExperts": AscendRoutedExperts310}, clear=True):
+        assert patch_fused_moe._adapt_routed_experts_cls(_CustomRoutedExperts) is not adapted_std
+
+
+@pytest.mark.parametrize("routed_experts_cls", [AscendRoutedExperts, _CustomRoutedExperts])
+def test_factory_real_dispatch_preserves_310p_routed_experts(routed_experts_cls):
+    vllm_config = VllmConfig()
+    init_ascend_config(vllm_config)
+    try:
+        with (
+            patch.dict(op_registry_oot, {"RoutedExperts": AscendRoutedExperts310}, clear=True),
+            set_current_vllm_config(vllm_config),
+        ):
+            runner = patch_fused_moe._ascend_FusedMoE(
+                num_experts=4,
+                top_k=2,
+                hidden_size=16,
+                intermediate_size=32,
+                params_dtype=torch.float16,
+                tp_size=1,
+                dp_size=1,
+                pcp_size=1,
+                routed_experts_cls=routed_experts_cls,
+            )
+    finally:
+        clear_ascend_config()
+
+    experts = runner.routed_experts
+    if routed_experts_cls is _CustomRoutedExperts:
+        assert isinstance(experts, _CustomRoutedExperts)
+        assert isinstance(experts, AscendRoutedExperts310)
+        assert experts.weight_loader() == "custom-loader"
+    else:
+        assert type(experts) is AscendRoutedExperts310
+    assert type(experts.quant_method) is AscendUnquantizedFusedMoEMethod310
 
 
 @pytest.mark.parametrize("scale_output", [False, True])

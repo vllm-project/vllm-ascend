@@ -1,0 +1,9 @@
+pr: 28385
+entries:
+  - category: bugfix
+    text: >-
+      Fixed unquantized MoE models that use model-specific expert loaders (such as
+      models served with `--model-impl transformers` or GPT-OSS) silently falling
+      back to non-310P MoE execution on Ascend 310P. No configuration change is
+      required.
+    hardware: [310P]
