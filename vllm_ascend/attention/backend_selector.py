@@ -181,8 +181,9 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
     config = get_current_vllm_config_or_none()
     if config is None or not tree_spec_enabled(config) or selector.attn_type != AttentionType.DECODER:
         return backend
+    mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
     if util.find_spec("flash_attn_npu_3") is None:
-        raise ValueError("MegaTree requires flash_attn_npu_3 with fa3_custom_mask")
+        raise ValueError(mask_error)
     dense_backends = (
         "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
         "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend",
@@ -195,8 +196,12 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
         or not _validate_fa3_global_constraints(config, allow_local_draft=False)
     ):
         raise ValueError(f"MegaTree requires a compatible dense FA3 decoder, got {backend} with {selector}")
-    if not callable(getattr(import_module("flash_attn_npu_3"), "fa3_custom_mask", None)):
-        raise ValueError("MegaTree requires a flash_attn_npu_3 build that provides fa3_custom_mask")
+    try:
+        from flash_attn_npu_3.custom_mask import fa3_custom_mask
+    except ImportError as exc:
+        raise ValueError(mask_error) from exc
+    if not callable(fa3_custom_mask):
+        raise ValueError(mask_error)
     return "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
 
 

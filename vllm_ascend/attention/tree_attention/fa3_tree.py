@@ -311,7 +311,7 @@ class AscendTreeVerifyFA3AttentionImpl(AscendFlashAttentionImpl):
                 layer, query, key, value, kv_cache, attn_metadata, output, output_scale, output_block_scale
             )
         # Loaded lazily: only workers that selected this backend import it.
-        from flash_attn_npu_3 import fa3_custom_mask
+        from flash_attn_npu_3.custom_mask import fa3_custom_mask
 
         with fa3_custom_mask(tree_mask):
             return super().forward(
