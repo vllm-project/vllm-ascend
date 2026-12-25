@@ -37,6 +37,7 @@ from vllm.config import (
     get_layers_from_vllm_config,
 )
 from vllm.distributed import get_dcp_group, get_tensor_model_parallel_rank
+from vllm.distributed.kv_transfer import ensure_kv_transfer_initialized, get_kv_transfer_group, has_kv_transfer_group
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
@@ -45,6 +46,7 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+from vllm.v1.hisparse.binding import rebind_hisparse_device_caches
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -57,7 +59,9 @@ from vllm.v1.kv_cache_interface import (
     create_kv_cache_views,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
-from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
+from vllm.v1.worker.extensible_kv_cache import registers_kv_cache_memory
+from vllm.v1.worker.gpu.attn_utils import bind_kv_caches, get_shared_kv_cache_layers
+from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
 
@@ -119,6 +123,7 @@ from vllm_ascend.worker.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
@@ -1719,6 +1724,64 @@ def build_extensible_committed_views(
     for name, target in shared.items():
         views[name] = views[target]
     return views
+
+
+def kv_cache_bind_attn_groups(runner: "GPUModelRunner") -> Iterable[AttentionGroup]:
+    # Ascend already builds kernel-block views. Only HiSparse needs native
+    # mapping, and its indexer handles the component strides itself.
+    if runner.vllm_config.attention_config.hisparse_config is None:
+        return ()
+    return [
+        group
+        for groups in runner.attn_groups + getattr(runner.speculator, "attn_groups", [])
+        for group in groups
+        if not isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec)
+    ]
+
+
+def extend_ascend_kv_cache(runner: "GPUModelRunner", kv_cache_config: KVCacheConfig, num_blocks: int) -> None:
+    """Commit the measured size and rebind Ascend component views at their capture addresses."""
+    kv_cache = runner.extensible_kv_cache
+    assert kv_cache is not None
+    layout = runner.cache_config.get_resolved_kv_cache_layout()
+    # Keep the engine's groups and the runner's padded component offsets.
+    final = copy(kv_cache_config)
+    final.num_blocks = num_blocks
+    final.kv_cache_tensors = runner.kv_cache_config.kv_cache_tensors
+    final.kv_cache_tensors = kv_cache.committed_kv_cache_tensors(final, layout, num_blocks)
+    ensure_kv_transfer_initialized(runner.vllm_config, final)
+    if has_kv_transfer_group() and get_kv_transfer_group().get_mem_pool_context() is not None:
+        raise ValueError("The KV connector cannot use its own memory pool with the extensible KV cache.")
+
+    kv_cache.commit(num_blocks, defragment=registers_kv_cache_memory(runner.vllm_config), shrink=True)
+    runner.kv_cache_config.num_blocks = kv_cache.num_committed_blocks
+    logger.info(
+        "Extended KV cache to %d blocks (%.2f GiB).", kv_cache.num_committed_blocks, kv_cache.physical_bytes / (1 << 30)
+    )
+
+    previous = runner.kv_caches_by_layer
+    committed = build_extensible_committed_views(
+        kv_cache, runner.kv_cache_config, layout, runner.kernel_block_sizes, runner.vllm_config
+    )
+    forward_context = runner.compilation_config.static_forward_context
+    if runner.vllm_config.attention_config.hisparse_config is not None:
+        rebind_hisparse_device_caches(
+            forward_context=forward_context, kv_cache_config=runner.kv_cache_config, kv_caches=committed
+        )
+    views = bind_kv_caches(
+        previous | committed,
+        forward_context,
+        runner.kv_cache_config,
+        runner.vllm_config,
+        kv_cache_bind_attn_groups(runner),
+    )
+    runner.kv_caches = device_cache_tensors(views, runner.device)
+    if isinstance(previous, KVCacheViews):
+        views = KVCacheViews(views, kv_cache.committed_memory(previous.memory), previous.kernel_block_sizes)
+    runner.kv_caches_by_layer = views
+    runner.kv_connector = get_kv_connector(
+        runner.vllm_config, runner.kv_cache_config, runner.kv_caches_by_layer, runner.output_copy_stream
+    )
 
 
 def device_cache_tensors(caches: Mapping[str, Any], device: torch.device) -> list[torch.Tensor]:

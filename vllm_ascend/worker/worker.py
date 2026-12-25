@@ -1495,9 +1495,10 @@ class NPUWorker(GPUWorker):
         if reason := super().extensible_kv_cache_unsupported_reason():
             return reason
         reason = extensible_layers_unsupported_reason(self.vllm_config)
-        supports_warmup = getattr(self.model_runner, "supports_v2_triton_warmup", None)
-        if supports_warmup is None or not supports_warmup():
-            reason = "the model runner cannot run KV cache sizing warmup"
+        if reason is None:
+            supports_warmup = getattr(self.model_runner, "supports_v2_triton_warmup", None)
+            if supports_warmup is None or not supports_warmup():
+                reason = "the model runner cannot run KV cache sizing warmup"
         if all_reduce_int(get_world_group().cpu_group, int(reason is not None), torch.distributed.ReduceOp.MAX):
             return reason or "another rank cannot use Ascend extensible KV cache"
         return None
@@ -1587,9 +1588,13 @@ class NPUWorker(GPUWorker):
         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
 
     def extend_kv_cache(self, num_blocks: int) -> None:
+        from vllm_ascend.worker.v2.attn_utils import extend_ascend_kv_cache
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 
-        super().extend_kv_cache(num_blocks)
+        extend_ascend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
+        self.cache_config.num_gpu_blocks = num_blocks
+        if getattr(self.model_runner, "adaptive_verification", None) is not None:
+            self.model_runner.profile_adaptive_verification()
         if self._kv_cache_config.needs_kv_cache_zeroing and hasattr(self.model_runner, "_init_kv_zero_meta"):
             self.model_runner._init_kv_zero_meta()
         maybe_wrap_c8_v_scale_connector(self.model_runner, self._kv_cache_config, self.vllm_config.kv_transfer_config)

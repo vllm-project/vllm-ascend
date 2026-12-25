@@ -80,7 +80,6 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
     from vllm_ascend.ascend_config import AscendConfig
-    from vllm_ascend.device_allocator.vmm_driver import AscendVmmDriver
 else:
     ModelConfig = None
     VllmConfig = None
@@ -607,29 +606,11 @@ class NPUPlatform(Platform):
         super().update_block_size_for_backend(vllm_config)
 
     @classmethod
-    def supports_extensible_kv_cache(cls) -> bool:
-        return True
-
-    @classmethod
-    def get_vmm_driver(cls) -> AscendVmmDriver:
-        from vllm_ascend.device_allocator.vmm_driver import get_ascend_vmm_driver
-
-        return get_ascend_vmm_driver()
-
-    @classmethod
-    def set_per_process_memory_fraction(cls, fraction: float, device: torch.device) -> None:
-        torch.npu.set_per_process_memory_fraction(fraction, device)
+    def get_vmm_driver_cls(cls) -> str:
+        return "vllm_ascend.device_allocator.vmm_driver.AscendVmmDriver"
 
     @classmethod
     def extensible_kv_cache_unsupported_reason(cls, vllm_config: VllmConfig) -> str | None:
-        if vllm_config.cache_config.enable_extensible_kv_cache is False:
-            return None
-        if vllm_config.cache_config.kv_cache_memory_bytes is not None:
-            return "kv_cache_memory_bytes"
-        if vllm_config.cache_config.num_gpu_blocks_override is not None:
-            return "num_gpu_blocks_override"
-        if vllm_config.parallel_config.enable_elastic_ep:
-            return "enable_elastic_ep"
         transfer = vllm_config.kv_transfer_config
         if transfer is not None:
             if transfer.uses_custom_mem_pool():
@@ -644,7 +625,7 @@ class NPUPlatform(Platform):
 
             access = transfer.kv_cache_access()
             if KVCacheAccess.LEGACY_IPC in access:
-                return "legacy IPC"
+                return "legacy CUDA IPC"
             if access != KVCacheAccess.REGISTERS:
                 return "Mooncake without registration-only KV cache access"
             extra = transfer.kv_connector_extra_config
@@ -656,11 +637,6 @@ class NPUPlatform(Platform):
             return "non-standard Ascend workers"
         if KVPPConfig.from_vllm_config(vllm_config).size > 1:
             return "KVPP"
-        ascend = get_ascend_config()
-        if ascend.sparse_kv_offload_config.enabled:
-            return "sparse_kv_offload_config"
-        if ascend.xlite_graph_config.enabled:
-            return "xlite_graph_config"
         if vllm_config.attention_config.hisparse_config is not None:
             return "hisparse_config"
         return None
@@ -678,6 +654,9 @@ class NPUPlatform(Platform):
 
         if vllm_config.cache_config.enable_extensible_kv_cache is None:
             vllm_config.cache_config.enable_extensible_kv_cache = False
+        elif vllm_config.cache_config.enable_extensible_kv_cache is True:
+            if reason := cls.extensible_kv_cache_unsupported_reason(vllm_config):
+                raise ValueError(f"enable_extensible_kv_cache: {reason}.")
 
         device_config = getattr(vllm_config, "device_config", None)
         if device_config is not None and getattr(device_config, "device_type", cls.device_type) != cls.device_type:
@@ -697,6 +676,11 @@ class NPUPlatform(Platform):
         _fix_incompatible_config(vllm_config)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        if vllm_config.cache_config.enable_extensible_kv_cache is True:
+            if ascend_config.sparse_kv_offload_config.enabled:
+                raise ValueError("enable_extensible_kv_cache: sparse_kv_offload_config.")
+            if ascend_config.xlite_graph_config.enabled:
+                raise ValueError("enable_extensible_kv_cache: xlite_graph_config.")
 
         # 3. Validate static feature and model constraints
         validate_features(vllm_config, ascend_config)

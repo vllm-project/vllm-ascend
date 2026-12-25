@@ -4,7 +4,6 @@
 
 import ctypes as ct
 from contextlib import ExitStack
-from functools import cache
 
 import torch
 from vllm.triton_utils import HAS_TRITON
@@ -146,8 +145,3 @@ class AscendVmmDriver(VmmDriver):
         except RuntimeError as exc:
             return f"Ascend VMM multi-chunk probe failed: {exc}"
         return None
-
-
-@cache
-def get_ascend_vmm_driver() -> AscendVmmDriver:
-    return AscendVmmDriver()
