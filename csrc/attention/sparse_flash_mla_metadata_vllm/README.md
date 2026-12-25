@@ -295,5 +295,5 @@
 
 | 调用方式  | 样例代码                                                     | 说明                                                         |
 | --------- | ------------------------------------------------------------ | ------------------------------------------------------------ |
-| aclnn API | [test_aclnn_sparse_flash_mla_metadata](./examples/test_aclnn_sparse_flash_mla_metadata.cpp) | 通过[aclnnSparseFlashMlaMetadataVllm](./docs/aclnnSparseFlashMlaMetadataVllm.md)调用SparseFlashMlaMetadataVllm算子 |
-| PyTorch API | [test_torch_sparse_flash_mla_metadata](./examples/test_torch_sparse_flash_mla_metadata.py) | 通过[sparse_flash_mla_metadata](../../torch_extension/cann_ops_transformer/docs/zh/sparse_flash_mla.md)接口生成SparseFlashMlaVllm主算子使用的metadata |
+| aclnn API | [调用示例](./docs/aclnnSparseFlashMlaMetadataVllm.md#调用示例) | 通过[aclnnSparseFlashMlaMetadataVllm](./docs/aclnnSparseFlashMlaMetadataVllm.md)调用SparseFlashMlaMetadataVllm算子 |
+| PyTorch API | `torch.ops._C_ascend.npu_sparse_flash_mla_metadata` | 通过 vLLM Ascend 的 Torch 接口生成 SparseFlashMlaVllm 主算子使用的 metadata |
