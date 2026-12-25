@@ -3,6 +3,7 @@
 
 from contextlib import nullcontext
 from dataclasses import replace
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -102,6 +103,44 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, s
     assert worker._scale_kv_cache_memory_for_multi_group(available) == expected
 
 
+def test_inkling_cache_budget_and_allocation_follow_both_backends(monkeypatch):
+    pytest.importorskip("vllm.models.inkling2.configs")
+    attention = import_module("vllm_ascend.models.inkling2.model").AscendInkling2AttentionBackend
+    conv = import_module("vllm_ascend.models.inkling2.sconv").AscendInklingSconvBackend
+    config = _config()
+    config.model_config.hf_text_config.model_type = "inkling2_model"
+    config.compilation_config = SimpleNamespace()
+    cache = _cache_config(sliding_groups=1)
+    full, sliding = cache.kv_cache_groups
+    owners = {
+        name: SimpleNamespace(get_attn_backend=Mock(return_value=backend))
+        for group, backend in ((full, attention), (sliding, conv))
+        for name in group.layer_names
+    }
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: owners)
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
+    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+    worker.vllm_config = config
+    worker.model_config = config.model_config
+    worker.get_kv_cache_spec = lambda: _specs(cache)
+    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
+    worker.model_runner = SimpleNamespace(
+        supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False
+    )
+    available = cache.kv_cache_tensors[0].size
+    layout = config.cache_config.get_resolved_kv_cache_layout()
+    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(config, cache, ())
+    assert worker._scale_kv_cache_memory_for_multi_group(available) == available
+    assert attn_utils._can_use_unified_kv_cache(config, cache, layout, attn_groups)
+    shapes, _ = attention.get_runtime_shapes_and_dtypes(full.kv_cache_spec, cache.num_blocks)
+    assert shapes == ((cache.num_blocks, 2, 1, 8),) * 2
+    assert conv.uses_upstream_cache_view
+
+    monkeypatch.setattr(conv, "supports_unified_kv_cache", False)
+    assert worker._scale_kv_cache_memory_for_multi_group(available) == available // 2
+    assert not attn_utils._can_use_unified_kv_cache(config, cache, layout, attn_groups)
+
+
 @pytest.mark.parametrize("budget_source", ["profiled", "explicit", "startup_plan"])
 @pytest.mark.parametrize(
     "model_type,sliding_groups",
@@ -136,8 +175,10 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
         non_torch_increase=1,
         torch_peak_increase=1,
         weights_memory=1,
-        before_profile=SimpleNamespace(torch_peak=0),
-        after_profile=SimpleNamespace(free_memory=available),
+        total_consumed=2,
+        non_kv_cache_memory=3,
+        before_profile=SimpleNamespace(torch_peak=1),
+        after_profile=SimpleNamespace(free_memory=2 * available - 2, torch_allocated=1),
     )
 
     def apply_startup_plan(target):
@@ -149,7 +190,7 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     monkeypatch.setattr(worker_module, "memory_profiling", memory_profiling)
     monkeypatch.setattr(worker_module, "set_current_vllm_config", lambda _: nullcontext())
     monkeypatch.setattr("vllm.envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS", False)
-    monkeypatch.setattr(worker_module.torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 1})
+    monkeypatch.setattr(worker_module.torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 2})
     monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
 
     result = worker.determine_available_memory()
@@ -184,7 +225,6 @@ def test_v2_shares_storage_and_keeps_distinct_blocks_isolated(monkeypatch, dtype
     kernel_sizes = [kernel_block_size] * len(groups)
     allocate = Mock(side_effect=lambda size: torch.zeros(size, dtype=torch.int8))
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: False)
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda size, *_: allocate(size))
     raw = attn_utils._allocate_kv_cache(cache, {}, torch.device("cpu"))

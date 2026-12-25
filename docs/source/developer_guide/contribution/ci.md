@@ -45,7 +45,7 @@ A pull request that changes source code cannot merge until a `/ci run` with `rea
 - `vllm_ascend/`, `setup.py`, `csrc/`, `cmake/`, `CMakeLists.txt`
 - `requirements.txt`, `requirements-dev.txt`, `pyproject.toml`, `packages.txt`
 - `tests/e2e/pull_request/`
-- `tools/` and `.github/workflows/scripts/test_selector.py`
+- `tools/`
 
 A pull request whose only source change is under `tests/ut/` does not need a label: it cannot change NPU behavior, so the gate passes once the lightweight tier has passed (the changed test files are selected automatically). This also means it can merge from the `basic` mode alone, without any `/ci run`.
 
@@ -57,7 +57,7 @@ Adding any other label — for example the `documentation` and `module:*` labels
 
 With `ready-precise` or no label, CI selects tests in two steps:
 
-1. `test_selector.py` builds a mapping from test cases to the source lines they cover, from the coverage data of earlier runs. It then recommends the tests that cover the changed lines. If a changed line has no mapping, it falls back to the enclosing function and then to the file.
+1. The `lb-actions/precision-test` plugin recommends the tests that cover the changed lines, using the coverage mapping built from earlier runs. If a changed line has no mapping, it falls back to the enclosing function and then to the file.
 2. `select_tests.py` routes each recommended test to a runner by its path and splits the tests of each runner into balanced groups, using the estimated run time of each test.
 
 The selected unit tests run in `unit-test`. The selected E2E tests run only when a label asks for them.
@@ -139,6 +139,7 @@ Workflows with a native cron trigger:
 
 | Workflow | Additional triggers |
 | --- | --- |
+| `schedule_codeql_image_build.yaml` | `create` (release branches), `pull_request`, `workflow_dispatch`, `push` |
 | `schedule_doc_linkcheck.yaml` | PR path filter, `workflow_dispatch` |
 | `schedule_doc_translate.yaml` | `workflow_dispatch` |
 | `schedule_e2e_upstream_test.yaml` | - |
@@ -167,14 +168,20 @@ Workflows without a cron trigger, dispatched externally via `workflow_dispatch`:
 | `schedule_weekly_test_a3.yaml` | - |
 | `schedule_weekly_test_a3_560t.yaml` | - |
 
-`pr_main2main_command.yml` also patrols the open main2main pull requests every two hours. It runs on a `repository_dispatch` event (`main2main-patrol`) that the external scheduler fires, so it does not appear in the table. One workflow outside the `schedule_` family has a cron trigger: `recipes-preview-comment.yml`, which refreshes recipe preview links hourly.
+`pr_main2main_command.yml` also patrols the newest open main2main pull request every two hours: it comments the next slash command (`/pr main2main --resolve-review`, `/pr main2main --rebase`, `/pr main2main --fix`, `/ci run`, or `/ci rerun`) instead of running maintenance work directly. It runs on a `repository_dispatch` event (`main2main-patrol`) that the external scheduler fires, so it does not appear in the table. One workflow outside the `schedule_` family has a cron trigger: `recipes-preview-comment.yml`, which refreshes recipe preview links hourly.
 
 ### Lightweight CI images
 
 CI helper jobs use
 `swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools`
 for test planning, workflow orchestration, PR automation, artifact processing
-and report uploads. The image supports AMD64 and ARM64.
+and report uploads. The image supports AMD64 and ARM64. Set the
+`CI_IMAGE_REGISTRY` repository variable (under **Settings → Secrets and
+variables → Actions → Variables**) to override the registry host used by
+these CPU jobs when they run in a different region. The value is a bare
+registry host with no scheme, path, or trailing slash (for example
+`swr.cn-north-12.myhuaweicloud.com`), because the workflows prefix it to
+`/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:<tag>`.
 
 Run **Image Build Tools** manually to publish to Quay. The `tag` input defaults
 to `lite-tools`. Wait for the image to sync to SWR before merging changes that
@@ -182,6 +189,16 @@ require new tools. PRs validate both architectures without publishing.
 
 See [Lint Images](https://github.com/vllm-project/vllm-ascend/blob/main/.github/TEST_README.md#lint-images)
 for pre-commit images and registry credentials.
+
+PR scans use the CodeQL image for the target branch (`codeql-main` or
+`codeql-releases-v*`). They reuse the bundled CLI when its version matches
+`github/codeql-action`. Python scans also reuse the image's overlay-base
+database for incremental analysis. If the database is missing, Python runs
+a full scan.
+
+To upgrade a branch, update the bundle version in `Dockerfile.codeql` and
+`pr_test.yaml`. Run **Image Build CodeQL** (set `release_branch` for a release)
+and wait for the image to sync from Quay to SWR before merging the workflow change.
 
 ### Authoring a workflow
 

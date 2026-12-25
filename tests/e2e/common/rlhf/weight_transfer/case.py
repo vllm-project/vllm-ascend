@@ -14,12 +14,15 @@ from typing import TYPE_CHECKING, Any
 from vllm import envs
 
 from tests.e2e.common.rlhf.weight_transfer.checkpoint_adapters import (
+    build_glm53_flash_meta_model,
     deepseek_v4_checkpoint_name,
     deepseek_v4_draft_parameters,
     deepseek_v4_vision_params,
     expand_fused_expert_params,
     expand_minimax_m3_params,
+    glm53_flash_checkpoint_name,
     kimi_k3_parameter_shapes,
+    language_model_checkpoint_name,
     minimax_m3_checkpoint_name,
     qwen3_draft_parameters,
 )
@@ -42,6 +45,7 @@ class WeightUpdateModelCase:
     # (``DeepseekV41WeightSource`` in ``weight_source``).
     weight_source_factory: Callable[[Any, torch.device], WeightSource] | None = None
     meta_config_attribute: str | None = None
+    meta_model_builder: Callable[[Any], torch.nn.Module] | None = None
     checkpoint_model_prefix: str | None = None
     checkpoint_name_map: Callable[[str], str] | None = None
     checkpoint_param_expander: Callable[[str, tuple[int, ...]], list[tuple[str, tuple[int, ...]]]] = (
@@ -282,11 +286,6 @@ DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     # the real safetensors header of ``experts.0.w1.weight`` == [2048, 4096].
     expert_intermediate_size=2048,
     extra_server_args=("--tokenizer-mode", "deepseek_v4"),
-    skip_reason=(
-        "DeepSeek-V4-Flash is skipped in both lanes for now: its reload needs "
-        "the attention-sink fix that lives in #16355, and the two-card HCCL "
-        "lane has an open problem with the model as well"
-    ),
 )
 
 
@@ -405,7 +404,33 @@ GLM51_CASE = WeightUpdateModelCase(
     },
 )
 
-GLM_CASES = (GLM51_CASE,)
+GLM53_FLASH_CASE = WeightUpdateModelCase(
+    id="glm-5.3-flash-kda-sfa-mhc",
+    # ModelScope's zai-org mirror lacks the tokenizer files.
+    model="ZhipuAI/GLM-5.3-Flash" if envs.VLLM_USE_MODELSCOPE else "zai-org/GLM-5.3-Flash",
+    hf_overrides={
+        "architectures": ["Glm5NextForCausalLM"],
+        # The generated payload is BF16, irrespective of the published FP8 config.
+        "quantization_config": None,
+        "text_config": {
+            "num_hidden_layers": 4,
+            "n_routed_experts": 8,
+            "num_nextn_predict_layers": 0,
+            "layer_types": ["linear_attention"] * 3 + ["indexed_attention"],
+            "mlp_layer_types": ["dense"] * 3 + ["sparse"],
+            "indexer_types": ["full"] * 4,
+        },
+    },
+    meta_config_attribute="text_config",
+    meta_model_builder=build_glm53_flash_meta_model,
+    checkpoint_name_map=glm53_flash_checkpoint_name,
+    extra_server_args=(
+        "--block-size",
+        "128",
+        "--max-num-seqs",
+        "1",
+    ),
+)
 
 
 _KIMI_LINEAR_ATTN_CONFIG = {
@@ -441,6 +466,48 @@ KIMI_K3_CASE = WeightUpdateModelCase(
     meta_config_attribute="text_config",
     checkpoint_shape_builder=kimi_k3_parameter_shapes,
     extra_server_args=("--enable-prefix-caching",),
+)
+
+
+_KIMI_K31_MODEL = "moonshotai/Kimi-K3.1-Pro"
+_KIMI_K31_INDEX_TOPK = 512
+KIMI_K31_CASE = replace(
+    KIMI_K3_CASE,
+    id="kimi-k3.1-pro-kda-dsa",
+    model=_KIMI_K31_MODEL,
+    checkpoint_name_map=language_model_checkpoint_name,
+    hf_overrides={
+        "quantization_config": None,
+        # Both configs copy index_topk from dsa_config before HF overrides are applied.
+        "index_topk": _KIMI_K31_INDEX_TOPK,
+        "text_config": {
+            **KIMI_K3_CASE.hf_overrides["text_config"],
+            "index_topk": _KIMI_K31_INDEX_TOPK,
+            "dsa_config": {
+                "dsa_layers": [4],
+                "index_topk": _KIMI_K31_INDEX_TOPK,
+                "index_head_dim": 128,
+                "index_num_heads": 32,
+                "index_rope_dim": 0,
+                "index_k_norm_type": "layernorm",
+                "index_topk_freq": 1,
+                "index_skip_topk_offset": 1,
+            },
+        },
+    },
+    # Exercise DSA selection with 64 more tokens than the indexer can keep.
+    prompts=(*KIMI_K3_CASE.prompts, tuple(range(1000, 1000 + _KIMI_K31_INDEX_TOPK + 64))),
+    extra_server_args=(
+        *KIMI_K3_CASE.extra_server_args,
+        "--language-model-only",
+        # Load the custom config from the model repo for both servers.
+        "--hf-config-path",
+        _KIMI_K31_MODEL,
+        "--max-num-seqs",
+        "1",
+        "--kv-cache-memory-bytes",
+        str(256 * 2**20),
+    ),
 )
 
 
@@ -527,8 +594,9 @@ MODEL_CASES = (
     *QWEN_CASES,
     *DEEPSEEK_CASES,
     *DEEPSEEK_V41_CASES,
-    *GLM_CASES,
+    GLM51_CASE,
     KIMI_K3_CASE,
+    KIMI_K31_CASE,
     MINIMAX_M3_CASE,
     MINIMAX_M31_FLASH_CASE,
 )

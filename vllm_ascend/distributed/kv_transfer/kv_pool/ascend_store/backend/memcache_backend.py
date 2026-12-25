@@ -72,6 +72,20 @@ def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> 
     return settings
 
 
+def memcache_meta_prefetch_configured() -> bool:
+    if not (path := os.getenv("MMC_META_CONFIG_PATH")):
+        return False
+    try:
+        with open(path, encoding="utf-8") as config:
+            for line in config:
+                key, _, value = line.partition("=")
+                if key.strip() == "ock.mmc.storage.prefetch.enabled":
+                    return value.split("#", 1)[0].strip().lower() == "true"
+    except OSError:
+        return False
+    return False
+
+
 def validate_standalone_memcache_worker_config() -> None:
     error = (
         "AscendStore on A3 requires standalone MemCache. The worker's MemCache DRAM and HBM contributions "
@@ -303,6 +317,7 @@ def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
+    resident_only = False
 
     @classmethod
     def bind_layerwise_keys(
@@ -449,6 +464,21 @@ class MemcacheBackend(Backend):
             init_bm=False,
         )
 
+    @classmethod
+    def create_scheduler_data_client(cls, parallel_config: ParallelConfig):
+        """Create the single data-capable Memcache client in a scheduler.
+
+        Memcache initialization is process-global, so a metadata-only client
+        cannot be upgraded later by constructing a second backend object.
+        Callers that need scheduler-side data transfers must select this
+        factory before the process performs its first Memcache initialization.
+        """
+        return cls(
+            parallel_config,
+            device_id=get_scheduler_device_id(parallel_config),
+            init_bm=True,
+        )
+
     def init_store(self, init_bm: bool = True):
         if self.store is not None:
             return
@@ -575,7 +605,9 @@ class MemcacheBackend(Backend):
             )
             return []
         assert self.store is not None
-        # The default layerwise query waits for SSD-to-DRAM rewarm.
+        # Only the prefetch scheduler skips synchronous SSD rewarming.
+        if self.resident_only:
+            return self.store.batch_get_key_info(keys, 0)
         return self.store.batch_get_key_info(keys)
 
     def batch_get_into_buffers(
