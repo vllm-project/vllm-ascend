@@ -38,7 +38,6 @@ The following table lists additional configuration options available in vLLM Asc
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
-| `ascend_fusion_config.qwen_add_rms_norm_moe` | `"off"`, `"auto"`, `"required"` | `"off"` | Optional A3 single-device Qwen AddRmsNorm + complete MoE on dedicated P nodes only. `auto` keeps the original path for unsupported layers/calls; `required` rejects unsupported target layers. See [Qwen fused MoE](#qwen-fused-moe). |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
@@ -583,49 +582,3 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
-
-## Qwen fused MoE
-
-On Ascend A3, FlashInfer can fuse post-attention residual addition, RMS
-normalization, routing, routed experts and the shared expert in Qwen3.5/3.6.
-This option applies only to dedicated KV producers. Decode workers,
-mixed-role engines, MTP and standalone engines use their usual model paths.
-
-Install an Ascend910C wheel providing `flashinfer.fused_moe.add_rms_norm_moe`
-with the `out` argument, as in
-[FlashInfer-Ascend #33](https://gitcode.com/Ascend/flashinfer-ascend/pull/33).
-Set `TASK_QUEUE_ENABLE=0` before starting the prefill worker. Merge this
-option into the prefill server's existing configuration.
-
-```bash
---additional-config '{"ascend_fusion_config":{"qwen_add_rms_norm_moe":"auto"}}'
-```
-
-| Mode | Behavior |
-|------|----------|
-| `off` | Default. Use the original norm and MoE. |
-| `auto` | Log the reason and use the original path for unsupported layers or calls. |
-| `required` | Reject unsupported target layers and inputs. Diagnostic routing during profiling uses the original path. |
-
-Each prefill instance requires one device, per-channel signed W4A8 experts,
-a BF16 router and shared expert, SiLU, and softmax with renormalized top-k
-routing. Supported hidden sizes are 2048 and 4096, intermediate sizes 512
-and 1024, expert counts 256 and 512, and top-k values 8 and 10. Each call
-supports 1–32768 tokens. Parallel collectives, sequence parallelism, expert
-offload, EPLB, LoRA and custom routing are unsupported. The adapter shares
-packed expert storage after checking its layout and contents. TorchNPU
-must support independent storage descriptors. Restart workers after
-changing weights or routing.
-
-Graph-enabled prefill uses `PIECEWISE`. When the Ascend910C implementation
-declares `CAPTURE_SAFE` with no parameter updates, the worker pins that
-kernel and supplies both output buffers during capture. Check the startup
-log for `graph_capture_safe=True` on each prepared layer. Otherwise the
-worker runs MoE eagerly between graph pieces and keeps output addresses
-stable for replay. Explicit eager execution is also supported. Errors
-after device submission propagate to the caller.
-
-For long prompts, set `prefill_cudagraph_capture_token_sizes` in
-`--compilation-config` and size `--max-num-batched-tokens` for the largest
-scheduled batch. For example, `[1,16,128,512,16384,32768]` requires a batch
-limit of at least 32768. Larger buckets consume additional graph memory.

@@ -1,9 +1,0 @@
-pr: 28387
-entries:
-  - category: feature
-    text: >-
-      Qwen3.5 and Qwen3.6 can fuse post-attention residual normalization and
-      W4A8 MoE on single-device Ascend A3 prefill workers.
-      Install a compatible Ascend910C FlashInfer wheel, set TASK_QUEUE_ENABLE=0
-      and choose auto or required for ascend_fusion_config.qwen_add_rms_norm_moe.
-      The feature is off by default.
