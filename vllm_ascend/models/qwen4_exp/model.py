@@ -172,6 +172,9 @@ def _uses_dspark_hc_mix(vllm_config: VllmConfig) -> bool:
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and speculative decoding outputs."""
 
+    _use_local_aux_capture: bool = False
+    _dspark_hc_mix: bool = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
         spec = getattr(vllm_config, "speculative_config", None)
