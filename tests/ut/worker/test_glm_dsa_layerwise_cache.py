@@ -13,6 +13,7 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.ascend_config import KVPPConfig
@@ -28,8 +29,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     apply_layerwise_kv_cache_plan,
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8_c8", "bf16"])
@@ -125,11 +126,6 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         for name, spec in specs.items()
     }
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: attn_layers)
-    monkeypatch.setattr(
-        cache_storage,
-        "_get_attention_kv_cache_dims",
-        lambda name, _: (attn_layers[name].kv_lora_rank, attn_layers[name].qk_rope_head_dim),
-    )
     allocations = []
 
     def allocate(size, alignment, device):
@@ -137,17 +133,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         allocations.append(backing)
         return backing
 
-    monkeypatch.setattr(cache_storage, "_allocate_int8_cache_tensor", allocate)
-    monkeypatch.setattr(
-        cache_storage,
-        "_allocate_kv_cache",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must use unified allocator")),
-    )
-    monkeypatch.setattr(
-        cache_storage,
-        "_reshape_kv_cache_v2",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must not use legacy reshape")),
-    )
+    monkeypatch.setattr(transfer_utils, "allocate_transfer_buffer", allocate)
     caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     (backing,) = allocations
     assert backing.numel() == expected_bytes

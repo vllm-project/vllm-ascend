@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.worker.gpu.kv_connector import KVConnector
@@ -12,6 +14,22 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+
+# Scoped to the current NPU runner's initialization, including nested calls.
+INITIALIZING_RUNNER: ContextVar["NPUModelRunner | None"] = ContextVar("ascend_kv_runner", default=None)
+
+
+@contextmanager
+def kv_cache_runner(runner: "NPUModelRunner"):
+    """Limit the Core allocation and connector adapters to this runner initialization."""
+    token = INITIALIZING_RUNNER.set(runner)
+    try:
+        yield
+    finally:
+        INITIALIZING_RUNNER.reset(token)
 
 
 def kv_connector_tree(connector: Any) -> Iterator[Any]:

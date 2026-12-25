@@ -63,13 +63,7 @@ mapped group dequantization retain separate eligibility gates.
 
 Mooncake transfers complete packed pages through its unchanged pull path.
 Sliding-window specs retain the token needed for the consumer's final
-prompt replay. Unified single-backing routing is enabled for `hy_v4_flash` /
-`hy_v4_flash_vl` via `_UNIFIED_KV_CACHE_MODEL_TYPES` together with
-`FlashAttentionBackend.get_runtime_shapes_and_dtypes`, and requires a
-layer-compact, block-compact resolved layout (`_can_use_unified_kv_cache()`).
-Pool bytes-per-block accounting lives in
-`AscendKVCacheConfigBuilder._get_pool_bytes_per_block()`, while the allocator
-enforces descriptor bounds and dense component strides.
+prompt replay. MRv2 uses Core’s shared allocation and budgets overlapping groups once.
 
 ## Origin and differences
 

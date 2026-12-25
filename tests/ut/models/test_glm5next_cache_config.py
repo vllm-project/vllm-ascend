@@ -390,8 +390,8 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
     ids=["no-speculation", "mtp", "dflash2"],
 )
 def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method, num_speculative_tokens):
+    from tests import kv_cache_utils as cache_storage
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     config = make_config()
     config.speculative_config = (

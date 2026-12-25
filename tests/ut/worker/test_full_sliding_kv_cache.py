@@ -3,7 +3,6 @@
 
 from contextlib import nullcontext
 from dataclasses import replace
-from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,6 +12,7 @@ from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache, cache_groups
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
@@ -23,7 +23,6 @@ from vllm_ascend.attention.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.worker import worker as worker_module
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 def _config():
@@ -83,8 +82,6 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, i
     config.model_config.hf_text_config.model_type = model_type
     cache = _cache_config(sliding_groups)
     config.compilation_config = SimpleNamespace()
-    owners = dict.fromkeys(_specs(cache), SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend))
-    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: owners)
     worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
     worker.vllm_config = config
     worker.model_config = config.model_config
@@ -100,53 +97,6 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, i
     assert worker._scale_kv_cache_memory_for_multi_group(available) == expected
 
 
-def test_inkling_colocated_cache_always_uses_core(monkeypatch):
-    pytest.importorskip("vllm.models.inkling2.configs")
-    from vllm.v1.kv_cache_layout import KVCacheLayout
-
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-
-    attention = import_module("vllm_ascend.models.inkling2.model").AscendInkling2AttentionBackend
-    sconv_mod = import_module("vllm_ascend.models.inkling2.sconv")
-    conv = sconv_mod.AscendInklingSconvBackend
-    config = _config()
-    config.model_config.hf_text_config.model_type = "inkling2_model"
-    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
-    config.compilation_config = SimpleNamespace()
-    cache = _cache_config(sliding_groups=1)
-    full, sliding = cache.kv_cache_groups
-    owners = {
-        name: SimpleNamespace(get_attn_backend=Mock(return_value=backend))
-        for group, backend in ((full, attention), (sliding, conv))
-        for name in group.layer_names
-    }
-    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: owners)
-    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: cache.kv_cache_groups)
-    worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
-    worker.vllm_config = config
-    worker.model_config = config.model_config
-    worker.get_kv_cache_spec = lambda: _specs(cache)
-    worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
-    worker.model_runner = SimpleNamespace(
-        supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False
-    )
-    available = cache.kv_cache_tensors[0].size
-    layout = KVCacheLayout.LBNHC
-    attn_groups = cache_groups(cache, owners)
-    assert worker._scale_kv_cache_memory_for_multi_group(available) == available
-    assert cache_storage.select_kv_cache_layout(config, cache, layout, attn_groups) == "page"
-    shapes, _ = attention.get_runtime_shapes_and_dtypes(full.kv_cache_spec, cache.num_blocks)
-    assert shapes == ((cache.num_blocks, 2, 1, 8),) * 2
-    conv_shapes, conv_dtypes = conv.get_runtime_shapes_and_dtypes(conv_spec, cache.num_blocks, layout)
-    assert conv_shapes == ((cache.num_blocks, 1, 4, 4),)
-    assert conv_dtypes == (torch.bfloat16,)
-
-    monkeypatch.setattr(conv, "supports_unified_kv_cache", False)
-    assert worker._scale_kv_cache_memory_for_multi_group(available) == available
-    assert cache_storage.select_kv_cache_layout(config, cache, layout, attn_groups) == "page"
-
-
 @pytest.mark.parametrize("budget_source", ["profiled", "explicit", "startup_plan"])
 @pytest.mark.parametrize(
     "model_type,sliding_groups",
@@ -159,8 +109,6 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     config.model_config.hf_text_config.model_type = model_type
     cache = _cache_config(sliding_groups)
     config.compilation_config = SimpleNamespace()
-    owners = dict.fromkeys(_specs(cache), SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend))
-    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: owners)
     # Use the same physical headroom for all three sources, divisible by six.
     available = 60 * cache.kv_cache_tensors[0].size
     config.cache_config.kv_cache_memory_bytes = available if budget_source == "explicit" else None
@@ -220,9 +168,6 @@ def _allocate_shared(monkeypatch, cache, allocate, kernel_block_size=2):
     }
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr("vllm.v1.worker.utils._allocate_kv_cache_buffer", lambda size, *_: allocate(size))
-    monkeypatch.setattr(
-        cache_storage, "allocate_split_kv_cache", Mock(side_effect=AssertionError("expected Core allocation"))
-    )
     return allocate_cache(
         cache,
         torch.device("cpu"),

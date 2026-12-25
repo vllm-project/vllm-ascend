@@ -35,7 +35,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
 )
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 def test_int8_recipe_is_recognized():
@@ -331,7 +330,6 @@ def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, c
         assert key.dtype == value.dtype == torch.bfloat16
         assert tensors[name].block_stride == bf16.page_size_bytes
 
-    monkeypatch.setattr(cache_storage, "get_layerwise_reuse_layout", lambda *_: object())
     with pytest.raises(ValueError, match="layerwise cache reuse"):
         _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
 

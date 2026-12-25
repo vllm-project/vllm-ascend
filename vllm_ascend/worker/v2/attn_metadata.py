@@ -34,24 +34,33 @@ from vllm.config import (
     get_current_vllm_config_or_none,
 )
 from vllm.distributed import get_dcp_group
+from vllm.model_executor.layers.attention.attention import Attention
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
+    KVCacheLayerConfig,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
+from vllm.v1.worker.utils import AttentionGroup, customize_layer_config, groups_with_metadata_builders
 
+from vllm_ascend.attention.attention_int8_gqa import AscendQFAInt8CacheSpec, qfa_int8_cache_spec
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec, bridge_attention_layout
+from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    requires_contiguous_pa_kv_cache,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.utils import (
+    is_qfa_int8_kv_quant,
     vllm_version_is,
 )
 
@@ -61,6 +70,53 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
+
+
+def adapt_kv_cache_layer_configs(
+    vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]
+) -> dict[str, KVCacheLayerConfig]:
+    """Attach Ascend storage layouts to Core's collected and customized layer configs."""
+    for name, config in configs.items():
+        spec = config.spec
+        if type(spec) not in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec) and not isinstance(
+            spec, AscendPackedAttentionSpec
+        ):
+            continue
+        layer = vllm_config.compilation_config.static_forward_context[name]
+        if (
+            config.is_draft
+            and issubclass(config.manager_cls, SlidingWindowManager)
+            and isinstance(layer, Attention)
+            and spec.page_size_padded is not None
+            and spec.page_size_padded < spec.real_page_size_bytes
+        ):
+            # v0.35 can give a draft the target's undersized page. Recompute
+            # the kernel block size without changing the target configuration.
+            draft_config = copy(vllm_config)
+            draft_config.cache_config = copy(vllm_config.cache_config)
+            draft_config.cache_config.skip_page_size_padded = None
+            draft = layer.get_kv_cache_config(draft_config)
+            assert draft is not None
+            draft = customize_layer_config(layer.get_attn_backend(), draft, name)
+            config = replace(draft, is_draft=True, spec=replace(draft.spec, dcp_sharded=spec.dcp_sharded))
+            spec = config.spec
+
+        full_spec_cls = type(spec) if isinstance(spec, AscendPackedAttentionSpec) else FullAttentionSpec
+        if (
+            type(spec) is AttentionSpec
+            and config.manager_cls is FullAttentionManager
+            and spec.dtype == torch.int8
+            and is_qfa_int8_kv_quant(vllm_config)
+        ):
+            config = replace(config, spec=qfa_int8_cache_spec(spec))
+            full_spec_cls = AscendQFAInt8CacheSpec
+        layout = bridge_attention_layout(config, full_spec_cls)
+        if type(layout) is FullAttentionSpec and requires_contiguous_pa_kv_cache(layer, vllm_config, layout):
+            layout = replace(layout, contiguous_cache_components=True)
+        if layout is not configs[name].spec:
+            configs[name] = replace(config, spec=layout)
+
+    return configs
 
 
 def _get_parallel_config_for_attn_metadata(attn_groups: list[list[AttentionGroup]]) -> ParallelConfig | None:

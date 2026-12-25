@@ -4,7 +4,6 @@ from unittest import TestCase
 
 import torch
 
-from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import (
     allocate_kvpp_test_cache,
     indexer_name,
@@ -14,11 +13,6 @@ from tests.ut.kvpp_utils import (
     make_kvpp_specs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
-from vllm_ascend.worker.kv_cache_placement import (
-    apply_kvpp_kv_cache_plan,
-    create_kvpp_cache_allocation_plan,
-)
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 class TestKVPPAllocation(TestCase):
@@ -33,15 +27,7 @@ class TestKVPPAllocation(TestCase):
         specs = make_kvpp_specs()
         if transfer:
             config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
-        layers: dict[str, Any] = config.compilation_config.static_forward_context
-        attach_kvpp_backends(layers, specs)
-        plan = create_kvpp_cache_allocation_plan(config, specs, 1)
-        worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs, num_blocks), plan)
-        with (
-            patch.object(cache_storage, "get_current_vllm_config", return_value=config),
-            patch.object(cache_storage, "get_layers_from_vllm_config", return_value=layers),
-        ):
-            caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
+        plan, worker_config, caches = allocate_kvpp_test_cache(config, specs, rank, num_blocks=num_blocks)
         assert set(caches) == set(specs)
         assert len(worker_config.kv_cache_tensors) == len(specs)
         backing_size = worker_config.kv_cache_tensors[0].size
@@ -82,15 +68,7 @@ class TestKVPPAllocation(TestCase):
 
     def check_draft_storage(self, rank, draft_names):
         config, specs, drafts = make_dspark_kvpp_case(draft_names=draft_names)
-        context = config.compilation_config.static_forward_context
-        attach_kvpp_backends(context, specs, drafts=drafts)
-        plan = create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=rank)
-        worker_config = apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
-        with (
-            patch.object(cache_storage, "get_current_vllm_config", return_value=config),
-            patch.object(cache_storage, "get_layers_from_vllm_config", return_value=context),
-        ):
-            caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
+        _, _, caches = allocate_kvpp_test_cache(config, specs, rank, drafts=drafts)
         draft_ranges = []
         # DSpark populates every draft layer before running the draft network.
         for value, name in enumerate(drafts, 1):

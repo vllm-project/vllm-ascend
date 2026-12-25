@@ -12,6 +12,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.kv_cache_compat import (
@@ -23,12 +24,12 @@ from vllm_ascend.attention.kv_cache_interface import (
     requires_padded_page_layout,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 MAIN = "model.layers.1.attn"
 INDEXER = "model.layers.1.indexer.k_cache"
@@ -134,18 +135,13 @@ def test_v2_glm_unified_shared_slots_share_one_aligned_backing(monkeypatch):
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
     allocated_sizes = []
-    allocate = cache_storage._allocate_int8_cache_tensor
+    allocate = transfer_utils.allocate_transfer_buffer
 
     def record_allocate(size, alignment, device):
         allocated_sizes.append((size, alignment))
         return allocate(size, alignment, device)
 
-    monkeypatch.setattr(cache_storage, "_allocate_int8_cache_tensor", record_allocate)
-    monkeypatch.setattr(
-        cache_storage,
-        "_allocate_kv_cache",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GLM-Next must use Core allocation")),
-    )
+    monkeypatch.setattr(transfer_utils, "allocate_transfer_buffer", record_allocate)
 
     caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [8, 2, 8])
 

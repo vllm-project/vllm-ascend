@@ -7,20 +7,23 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from vllm.config import get_current_vllm_config, get_layers_from_vllm_config
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu import attn_utils as core_attn
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin, is_dense_kv_spec
+from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.qwen4_exp.cache_config import bind_qsa_cache
 from vllm_ascend.patch.worker.patch_model_runner import _init_kv_cache
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
+from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 
 
 def get_kv_cache_layer_configs(config):
     """Run Core collection against the lightweight layer doubles used by CPU fixtures."""
-    layers = cache_storage.get_layers_from_vllm_config(config, cache_storage.AttentionLayerBase)
+    layers = get_layers_from_vllm_config(config, AttentionLayerBase)
     for layer in layers.values():
         if not hasattr(layer, "kv_sharing_target_layer_name"):
             layer.kv_sharing_target_layer_name = None
@@ -34,7 +37,7 @@ def get_kv_cache_layer_configs(config):
         patch.object(config, "compilation_config", compilation, create=True),
         patch.object(core_attn, "get_layers_from_vllm_config", return_value=layers),
     ):
-        return cache_storage.adapt_kv_cache_layer_configs(config, core_attn.get_kv_cache_layer_configs(config))
+        return metadata_ops.adapt_kv_cache_layer_configs(config, core_attn.get_kv_cache_layer_configs(config))
 
 
 def get_kv_cache_spec(config):
@@ -61,9 +64,11 @@ def _selected_groups(groups, sizes):
         yield group
 
 
-def patch_cache_allocator(monkeypatch, allocate):
+def patch_cache_allocator(monkeypatch, allocate, *, transfer=False):
     """Observe either Core's ordinary buffer or Ascend's transfer-aligned allocation."""
-    monkeypatch.setattr(cache_storage, "_allocate_int8_cache_tensor", allocate)
+    if transfer:
+        monkeypatch.setattr(transfer_utils, "allocate_transfer_buffer", allocate)
+        return
     monkeypatch.setattr(
         "vllm.v1.worker.utils._allocate_kv_cache_buffer", lambda size, device: allocate(size, 1, device)
     )
@@ -72,9 +77,7 @@ def patch_cache_allocator(monkeypatch, allocate):
 def allocate_cache(
     config, device, layout, kernel_block_sizes, *, attn_groups=None, shared_layers=None, context=None, allocate=None
 ):
-    runtime = (
-        copy(cache_storage.get_current_vllm_config()) if allocate is None else SimpleNamespace(kv_transfer_config=None)
-    )
+    runtime = copy(get_current_vllm_config()) if allocate is None else SimpleNamespace(kv_transfer_config=None)
     if shared_layers is None:
         shared_layers = (
             core_attn.get_shared_kv_cache_layers(runtime)
@@ -82,7 +85,7 @@ def allocate_cache(
             else {}
         )
     if attn_groups is None:
-        layers = cache_storage.get_layers_from_vllm_config(runtime, cache_storage.AttentionLayerBase)
+        layers = get_layers_from_vllm_config(runtime, AttentionLayerBase)
         attn_groups = cache_groups(config, layers, shared_layers)
     runtime.cache_config = copy(getattr(runtime, "cache_config", None)) or SimpleNamespace()
     runtime.cache_config.get_resolved_kv_cache_layout = lambda: layout
@@ -92,7 +95,7 @@ def allocate_cache(
         for group in config.kv_cache_groups:
             for name in group.layer_names:
                 layer = SimpleNamespace()
-                layer.bind_kv_cache = cache_storage.AttentionLayerBase.bind_kv_cache.__get__(layer)
+                layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
                 context[name] = layer
     runner = SimpleNamespace(
         vllm_config=runtime,
@@ -109,10 +112,7 @@ def allocate_cache(
         backend, spec = group.backend, group.kv_cache_spec
         for name in group.layer_names:
             layer = context.get(name)
-            if (
-                getattr(getattr(layer, "bind_kv_cache", None), "__func__", None)
-                is not cache_storage.AttentionLayerBase.bind_kv_cache
-            ):
+            if getattr(getattr(layer, "bind_kv_cache", None), "__func__", None) is not AttentionLayerBase.bind_kv_cache:
                 continue
             if getattr(config, "qsa_layout", None) is not None:
                 layer.bind_kv_cache = bind_qsa_cache.__get__(layer)

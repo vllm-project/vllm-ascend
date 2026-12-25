@@ -139,8 +139,8 @@ def make_worker_config(runtime, groups, num_blocks):
 
 
 def allocate_test_views(monkeypatch, runtime, config, specs):
+    from tests import kv_cache_utils as cache_storage
     from vllm_ascend.attention.dsa_v1 import AscendDSABackend
-    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     allocations = []
 
@@ -149,7 +149,7 @@ def allocate_test_views(monkeypatch, runtime, config, specs):
         return torch.zeros(size, dtype=torch.int8, device=device)
 
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
-    patch_cache_allocator(monkeypatch, allocate)
+    patch_cache_allocator(monkeypatch, allocate, transfer=True)
     # DSV4 attention, SWA, state and indexer backends inherit the same runtime
     # view method. Supply the layer registry and use the normal MRv2 entry.
     layer = SimpleNamespace(get_attn_backend=lambda: AscendDSABackend)

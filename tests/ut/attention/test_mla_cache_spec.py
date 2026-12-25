@@ -12,6 +12,7 @@ from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, KVQuantMode, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache, get_kv_cache_spec
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -21,7 +22,6 @@ from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 def _mock_parent_cache_spec(monkeypatch, source):
@@ -369,7 +369,7 @@ def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):
 )
 @pytest.mark.parametrize("alignment", [None, 256])
 def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, alignment):
-    from vllm_ascend.worker.v2 import kv_cache as cache_storage
+    from tests import kv_cache_utils as cache_storage
 
     source = AscendMLAAttentionSpec(
         block_size=128,

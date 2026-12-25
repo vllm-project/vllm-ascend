@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from copy import copy
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
@@ -18,18 +18,35 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendSFAIndexerCacheSpec,
+)
 from vllm_ascend.utils import (
     speculator_uses_target_hidden_states,
 )
+
+if TYPE_CHECKING:
+    pass
 
 # One buffer for the current layer and one for the next layer's prefetch.
 KVPP_SCRATCH_BUFFER_COUNT = 2
 
 
+def get_layer_kv_cache_specs(
+    kv_cache_config: KVCacheConfig,
+    shared_layers: Collection[str] = (),
+) -> dict[str, KVCacheSpec]:
+    return {
+        name: spec
+        for group in kv_cache_config.kv_cache_groups
+        for name, spec in group.kv_cache_specs.items()
+        if name not in shared_layers
+    }
+
+
 def prepare_kv_cache_placement(config: KVCacheConfig) -> KVCacheConfig:
     """Validate the logical slice and express rotating slots as Core layer placements."""
-    specs = {name: spec for group in config.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
+    specs = get_layer_kv_cache_specs(config)
     tensors = []
     has_aliases = False
     for tensor in config.kv_cache_tensors:

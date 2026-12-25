@@ -14,7 +14,7 @@ from vllm.v1.worker.gpu import model_runner as upstream
 
 from vllm_ascend.patch.worker import patch_model_runner
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.kv_cache import INITIALIZING_RUNNER, kv_cache_runner
+from vllm_ascend.worker.v2.kv_connector import INITIALIZING_RUNNER, kv_cache_runner
 
 
 @pytest.mark.parametrize("mode", ["no-draft", "decode", "context-only", "skip-verify"])

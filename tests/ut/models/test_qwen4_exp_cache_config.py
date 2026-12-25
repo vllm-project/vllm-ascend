@@ -1,7 +1,6 @@
 # mypy: disable-error-code="operator, union-attr"
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,6 +12,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, HiddenStateCacheSpec, KVCa
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
@@ -32,7 +32,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 def _groups() -> list[KVCacheGroupSpec]:
@@ -232,7 +231,6 @@ def _allocate_mrv2_kv_cache(
     config,
     monkeypatch,
     *,
-    use_main: bool = False,
     kernel_block_sizes: list[int] | None = None,
     kv_transfer_config=None,
 ):
@@ -247,7 +245,6 @@ def _allocate_mrv2_kv_cache(
         ),
     )
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(cache_storage, "enable_sfa", lambda _: False)
     block_sizes = kernel_block_sizes or [128] * len(config.kv_cache_groups)
     backend = SimpleNamespace()
     groups = [
@@ -257,28 +254,11 @@ def _allocate_mrv2_kv_cache(
     ]
     layout = build_qwen4_kv_cache_layout(config.kv_cache_groups, config.num_blocks)
     device = torch.device("cpu")
-    if use_main and kv_transfer_config is None:
-        size = config.num_blocks * get_qwen4_exp_pool_bytes_per_block(config.kv_cache_groups)
-        pool = torch.zeros(size, dtype=torch.int8)
-        allocate = Mock(return_value=pool)
-        monkeypatch.setattr("vllm.v1.worker.utils._allocate_kv_cache_buffer", allocate)
-        caches = allocate_cache(config, device, KVCacheLayout.BLNHC, block_sizes, attn_groups=groups)
-        allocate.assert_called_once_with(size, device)
-        return {"pool": pool}, caches, layout
-
-    raw = cache_storage._allocate_kv_cache(config, {}, device, qwen4_cache_layout=layout)
-    if use_main:
-        monkeypatch.setattr(cache_storage, "_allocate_kv_cache", lambda *_, **__: raw)
-        caches = allocate_cache(config, device, KVCacheLayout.BLNHC, block_sizes, attn_groups=groups)
-    else:
-        caches = cache_storage._reshape_kv_cache_v2(
-            groups, raw, "auto", block_sizes, {}, config, qwen4_cache_layout=layout
-        )
-    return raw, caches, layout
+    caches = allocate_cache(config, device, KVCacheLayout.BLNHC, block_sizes, attn_groups=groups)
+    return caches.memory.base_tensors[0], caches, layout
 
 
-@pytest.mark.parametrize("use_main", [False, True])
-def test_runner_materializes_three_recover_views_without_aliasing(monkeypatch, use_main):
+def test_runner_materializes_three_recover_views_without_aliasing(monkeypatch):
     groups = _groups()
     layer = "model.layers.0.linear_attn"
     group = next(group for group in groups if layer in group.layer_names)
@@ -292,7 +272,7 @@ def test_runner_materializes_three_recover_views_without_aliasing(monkeypatch, u
         10**9,
     )
     assert config is not None
-    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch, use_main=use_main)
+    _, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
     assert layout is not None
     assert layout.owner(layer).role == GDN
     assert layout.owner("model.ple").role == PLE
@@ -316,9 +296,8 @@ def test_runner_materializes_three_recover_views_without_aliasing(monkeypatch, u
         assert torch.count_nonzero(view[0]) == torch.count_nonzero(view[2]) == 0
 
 
-@pytest.mark.parametrize("runner_kind", ["v2", "v2_main"])
 @pytest.mark.parametrize("with_kv_transfer", [False, True])
-def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, runner_kind, with_kv_transfer) -> None:
+def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, with_kv_transfer) -> None:
     config = get_qwen4_exp_kv_cache_config(
         SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -333,31 +312,20 @@ def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, run
     raw, caches, layout = _allocate_mrv2_kv_cache(
         config,
         monkeypatch,
-        use_main=runner_kind == "v2_main",
         kv_transfer_config=(
             KVTransferConfig(kv_connector="MooncakeConnector", kv_role="kv_both") if with_kv_transfer else None
         ),
     )
     # Every physical byte is represented once by the planner, including the
     # single PLE and hidden banks outside the shared slot backing.
-    allocations = {t.untyped_storage().data_ptr(): t.numel() for t in raw.values()}
-    assert sum(allocations.values()) == config.num_blocks * get_qwen4_exp_pool_bytes_per_block(config.kv_cache_groups)
-    assert layout is not None
-
-    shared_names = [owner.layer_name for owner in layout.owners if owner.role not in (HIDDEN, PLE)]
-    shared_pool = runner_kind == "v2_main" and not with_kv_transfer
-    if shared_pool:
-        backing = raw["pool"]
-        for views in caches.values():
-            for view in views if isinstance(views, (list, tuple)) else (views,):
-                assert view.untyped_storage().data_ptr() == backing.data_ptr()
-        assert caches["model.cache_only_layers.0"].data_ptr() >= backing.data_ptr() + layout.backing_size
-    else:
-        backing = raw[shared_names[0]]
-        assert all(raw[name] is backing for name in shared_names)
-        assert raw["model.cache_only_layers.0"] is not backing
-        if with_kv_transfer:
-            assert all(t.data_ptr() % (2 * 1024 * 1024) == 0 for t in raw.values())
+    backing = raw
+    assert backing.nbytes == config.num_blocks * get_qwen4_exp_pool_bytes_per_block(config.kv_cache_groups)
+    if with_kv_transfer:
+        assert backing.data_ptr() % (2 * 1024 * 1024) == 0
+    for views in caches.values():
+        for view in views if isinstance(views, (list, tuple)) else (views,):
+            assert view.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
+    assert caches["model.cache_only_layers.0"].data_ptr() >= backing.data_ptr() + layout.backing_size
 
     expected_regions = {
         "model.layers.0.linear_attn": ("r1", "r2"),
@@ -383,16 +351,12 @@ def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, run
             assert state.untyped_storage().data_ptr() == (backing.untyped_storage().data_ptr())
             assert state[0].numel() * state.element_size() <= region.page_size_bytes
 
-    ple = caches["model.ple"].view(torch.bfloat16).view(3, 128, 5) if shared_pool else caches["model.ple"][0]
+    ple = caches["model.ple"].view(torch.bfloat16).view(3, 128, 5)
     assert ple.is_contiguous()
     assert ple.shape == (3, 128, 5)
     assert ple.stride(0) == 128 * 5
-    if shared_pool:
-        assert ple.untyped_storage().data_ptr() == backing.data_ptr()
-        assert ple.data_ptr() >= backing.data_ptr() + layout.backing_size
-    else:
-        assert raw["model.ple"] is not backing
-        assert raw["model.ple"].numel() == ple.numel() * ple.element_size()
+    assert ple.untyped_storage().data_ptr() == backing.untyped_storage().data_ptr()
+    assert ple.data_ptr() >= backing.data_ptr() + layout.backing_size
     # Indexed updates address only selected request blocks in the private bank.
     indices = torch.tensor([0, 2])
     selected = ple.index_select(0, indices)
@@ -416,8 +380,7 @@ def test_runner_materializes_packed_kv_and_contiguous_ssm_views(monkeypatch, run
     assert torch.count_nonzero(ssm[:2]) == 0
 
     raw_qsa = caches["model.layers.11.self_attn.indexer.raw_key_cache"]
-    if shared_pool:
-        raw_qsa = raw_qsa.transpose(1, 2)
+    raw_qsa = raw_qsa.transpose(1, 2)
     assert raw_qsa.shape == (3, 8, 1, 32)
     assert raw_qsa.is_contiguous()
 
@@ -609,6 +572,29 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
     for view in views:
         for block_id in range(3):
             torch.testing.assert_close(view[block_id], torch.full_like(view[block_id], block_id + 1))
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(cache_config=SimpleNamespace(num_gpu_blocks_override=3, prefix_cache_retention_interval=None)),
+        merged,
+        10**9,
+    )
+    assert config is not None
+    gdn_names = {name for group in gdn_merged for name in group.layer_names}
+    descriptors = [tensor for tensor in config.kv_cache_tensors if set(tensor.layers) & gdn_names]
+    assert [tensor.layers for tensor in descriptors] == [group.layer_names for group in gdn_merged]
+    for tensor in descriptors:
+        assert tensor.offset + (len(tensor.layers) - 1) * tensor.layer_stride + region.size <= tensor.size
+
+    raw, caches, _ = _allocate_mrv2_kv_cache(config, monkeypatch)
+    names = [group.layer_names[0] for group in gdn_merged]
+    assert layout.backing_size == 13 * layout.slot_backing_size
+    assert raw.numel() >= layout.backing_size
+    states = [caches[name][1] for name in names]
+    assert all(state[0].is_contiguous() and not state.is_contiguous() for state in states)
+    for block_id, state in enumerate(states):
+        state[block_id].fill_(block_id + 1)
+    for state in states:
+        for block_id in range(3):
+            torch.testing.assert_close(state[block_id], torch.full_like(state[block_id], block_id + 1))
 
 
 def test_state_group_packing_preserves_draft_and_state_lifetime_boundaries():
@@ -881,11 +867,20 @@ def test_large_ple_uses_one_private_bank_without_expanding_shared_slots() -> Non
         num_blocks=3,
     )
     assert config is not None
-    ple = next(tensor for tensor in config.kv_cache_tensors if tensor.layers == ["model.ple"])
-    main = next(tensor for tensor in config.kv_cache_tensors if tensor.layers == [groups[0].layer_names[0]])
-    assert ple.offset >= main.offset + 3 * main.block_stride
-    assert ple.block_stride == groups[4].kv_cache_spec.page_size_bytes
-    assert main.block_stride == groups[0].kv_cache_spec.page_size_bytes
+    raw, caches, layout = _allocate_mrv2_kv_cache(config, monkeypatch)
+    assert layout.region("r2").page_size_bytes == 32768
+    ple = caches["model.ple"].view(torch.bfloat16).view(3, 20001)
+    assert ple.is_contiguous() and ple.nbytes == 3 * 20001 * 2
+    assert raw.nbytes == 3 * get_qwen4_exp_pool_bytes_per_block(groups)
+    keys = caches["model.layers.11.self_attn.attn"][0]
+    keys.fill_(7)
+    ids = torch.tensor([0, 2])
+    selected = ple.index_select(0, ids)
+    selected.fill_(3)
+    ple.index_copy_(0, ids, selected)
+    assert torch.all(keys == 7)
+    assert torch.all(ple[ids] == 3)
+    assert torch.count_nonzero(ple[1]) == 0
 
 
 def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
@@ -1322,7 +1317,7 @@ def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
     bind_kv_cache_to_layers({raw_name: caches[raw_name]}, {raw_name: raw_layer})
     assert raw_layer.key_cache.shape == (3, 8, 1, 32)
     assert raw_layer.rope_position_cache.shape == (3, 8, 1, 3)
-    assert raw_layer.key_cache.untyped_storage().data_ptr() == raw_tensor.untyped_storage().data_ptr()
+    assert raw_layer.key_cache.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
     positions = torch.tensor([2**40, 2**40 + 1, 2**40 + 2], dtype=torch.int64)
     raw_layer.rope_position_cache[2, 7, 0] = positions
     torch.testing.assert_close(raw_layer.rope_position_cache[2, 7, 0], positions)
@@ -1374,9 +1369,6 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     compressed_group = groups[2]
     spec = compressed_group.kv_cache_spec
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime_config)
-    monkeypatch.setattr(cache_storage, "enable_sfa", lambda _: False)
-    layout = build_qwen4_kv_cache_layout(config.kv_cache_groups, config.num_blocks)
-    raw = cache_storage._allocate_kv_cache(config, {}, torch.device("cpu"), qwen4_cache_layout=layout)
     attn_groups = [
         AttentionGroup(qsa.QSAIndexerBackend, g.layer_names, g.kv_cache_spec, i) for i, g in enumerate(groups)
     ]
@@ -1406,9 +1398,7 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     # The MRV2 metadata factory refines the manager size using this backend.
     _create_qsa_metadata_builders(group, config.kv_cache_groups[2], runtime_config, torch.device("cpu"), block_sizes[2])
     builder = group.get_metadata_builder(0)
-    caches = cache_storage._reshape_kv_cache_v2(
-        attn_groups, raw, "auto", block_sizes, {}, config, qwen4_cache_layout=layout
-    )
+    raw, caches, _ = _allocate_mrv2_kv_cache(config, monkeypatch, kernel_block_sizes=block_sizes)
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
     (compressed_tensor,) = caches[name]
@@ -1418,7 +1408,7 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     factor = manager_block_size // kernel_block_size
     assert layer.kv_cache.shape == (3 * factor, keys_per_page, 1, spec.head_size)
     assert builder.storage_block_size == keys_per_page
-    assert layer.kv_cache.untyped_storage().data_ptr() == compressed_tensor.untyped_storage().data_ptr()
+    assert layer.kv_cache.untyped_storage().data_ptr() == raw.untyped_storage().data_ptr()
     manager = torch.tensor([[2, 0]], dtype=torch.int32)
     virtual = (manager.unsqueeze(-1) * factor + torch.arange(factor)).flatten(1).to(torch.int32)
     common = _qsa_page_boundary_metadata(manager_block_size, manager)
@@ -1571,7 +1561,6 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime_config)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(cache_storage, "enable_sfa", lambda _: False)
     monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata", qsa.qsa_indexer._build_qsa_metadata_torch)
     device = torch.device("cpu")
 
