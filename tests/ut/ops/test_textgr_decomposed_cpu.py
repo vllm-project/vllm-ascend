@@ -6,6 +6,7 @@ import ast
 from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -262,7 +263,7 @@ def test_textgr_device_policy_skips_a2_nz_and_caps_a2_rows(device_name, expected
         A3 = "A3"
         A5 = "A5"
 
-    scope = {
+    scope: dict[str, Any] = {
         "lru_cache": lru_cache,
         "AscendDeviceType": FakeDeviceType,
         "get_ascend_device_type": lambda: getattr(FakeDeviceType, device_name),
@@ -287,7 +288,7 @@ def test_textgr_runtime_dispatch_gates_rows_and_graph_scope(capturing, rows, max
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
     parsed = ast.parse(path.read_text(encoding="utf-8")).body
     fn = next(n for n in parsed if isinstance(n, ast.FunctionDef) and n.name == "_can_run_decomposed_runtime")
-    scope = {
+    scope: dict[str, Any] = {
         "torch": torch,
         "_textgr_decomposed_max_rows": lambda: max_rows,
         "_in_aclgraph_capture_or_warmup": lambda: capturing,
