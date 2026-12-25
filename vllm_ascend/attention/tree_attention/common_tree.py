@@ -138,6 +138,11 @@ class TreeShape:
             raise ValueError("MegaTree requires draft depth 15 and a node budget from 1 through 128")
 
     @property
+    def draft_query_width(self) -> int:
+        """DFlash2 projects one anchor followed by all draft positions."""
+        return 1 + self.draft_depth
+
+    @property
     def target_verification_width(self) -> int:
         """Maximum target rows per request, including its accepted root."""
         return 1 + self.draft_node_budget
@@ -166,7 +171,7 @@ def ensure_tree_capture_sizes(vllm_config: VllmConfig) -> None:
         limit = vllm_config.scheduler_config.max_num_batched_tokens
         if compilation.max_cudagraph_capture_size is not None:
             limit = min(limit, compilation.max_cudagraph_capture_size)
-        widths = (shape.target_verification_width, shape.draft_depth + 1)
+        widths = (shape.target_verification_width, shape.draft_query_width)
         compilation.cudagraph_capture_sizes = sorted(
             set(compilation.cudagraph_capture_sizes).union(w for w in widths if w <= limit)
         )

@@ -53,7 +53,6 @@ class AscendTreeSpecManager:
         assert tree_layout is not None
         self.tree_layout = tree_layout
         self._commit: TreeCommitCoordinator | None = None
-        self._sample_state: ExecuteModelState | None = None
 
     def install_draft_tokens_handler(self) -> None:
         runner = self.runner
@@ -159,30 +158,17 @@ class AscendTreeSpecManager:
         )
         return block_tables, slot_mappings
 
-    def begin_sampling(self, state: ExecuteModelState | None) -> None:
-        # Upstream clears execute_model_state before calling postprocess_sampled.
-        self._sample_state = state
-
-    def end_sampling(self) -> None:
-        self._sample_state = None
-
-    def commit_accepted(self, idx_mapping: torch.Tensor, num_rejected: torch.Tensor) -> None:
-        if self._commit is None:
-            return
-        sampler = self.runner.rejection_sampler
-        acceptance = sampler.acceptance
-        if acceptance is None:
-            return
-        state = self._sample_state
+    def commit_accepted(self, state: ExecuteModelState, acceptance: TreeAcceptance, num_rejected: torch.Tensor) -> None:
+        """Consume this batch's path before post_update advances the KV cursor."""
+        assert self._commit is not None
         self._commit.commit(
-            idx_mapping,
+            state.input_batch.idx_mapping,
             acceptance,
             num_rejected=num_rejected,
-            input_batch=state.input_batch if state is not None else None,
-            hidden_states=state.hidden_states if state is not None else None,
-            aux_hidden_states=state.aux_hidden_states if state is not None else None,
+            input_batch=state.input_batch,
+            hidden_states=state.hidden_states,
+            aux_hidden_states=state.aux_hidden_states,
         )
-        sampler.acceptance = None
 
     def publish_proposal(self, state: ExecuteModelState | None) -> None:
         runner = self.runner
@@ -231,7 +217,6 @@ class TreeCommitCoordinator:
         # Deferred PP outputs carry no batch, so only ⑦ and ⑥ run there.
         # ⑥ of this step's tree rows runs inside the fused kernel; the
         # postprocess_state call becomes a no-op.
-        self.model_state._tree_step_committed = True
         fold = input_batch is not None and self._target_replayed(input_batch)
         if not fold and input_batch is not None:
             self._compact_queries_eager(input_batch, acceptance, hidden_states, aux_hidden_states)

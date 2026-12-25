@@ -6,6 +6,7 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler, SpecDecodingStats
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.request import Request
 
 from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 
@@ -17,7 +18,10 @@ class TreeScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         shape = TreeShape.from_config(self.vllm_config)
         assert shape is not None
-        self.tree_budget = shape.draft_node_budget
+        self.tree_shape = shape
+        # Scheduler.num_spec_tokens is the number of target placeholders, including
+        # those published by AsyncScheduler._update_after_schedule.
+        self.num_spec_tokens = shape.draft_node_budget
 
         # DFlash2 drafts beyond the target query rows. The KV admission
         # estimate covers both widths, and Mamba accounts for its own states.
@@ -29,16 +33,17 @@ class TreeScheduler(Scheduler):
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
-        # Padding, KV admission, and async placeholders use the target's
-        # verifier width. Workers still generate at the draft depth.
-        depth = self.num_spec_tokens
-        self.num_spec_tokens = self.tree_budget
-        try:
-            output = super().schedule(throttle_prefills=throttle_prefills)
-        finally:
-            self.num_spec_tokens = depth
-        output.num_spec_tokens_to_schedule = depth
+        output = super().schedule(throttle_prefills=throttle_prefills)
+        # Only the worker-facing proposal count is in DFlash2 draft positions.
+        output.num_spec_tokens_to_schedule = self.tree_shape.draft_depth
         return output
+
+    def add_request(self, request: Request) -> None:
+        super().add_request(request)
+        # The optional per-request histogram counts path length, not siblings.
+        metrics = getattr(request, "spec_decode_metrics", None)
+        if metrics is not None and metrics.num_spec_tokens != self.tree_shape.draft_depth:
+            request.spec_decode_metrics = metrics.new(self.tree_shape.draft_depth)
 
     def make_spec_decoding_stats(
         self,
@@ -49,8 +54,11 @@ class TreeScheduler(Scheduler):
     ) -> SpecDecodingStats | None:
         # Parent stats index per-position arrays by draft depth. Count the
         # remaining tree nodes in the scalar totals only.
-        draft_positions = min(num_draft_tokens, self.num_spec_tokens)
-        verified_positions = min(num_verified_tokens, self.num_spec_tokens)
+        depth = self.tree_shape.draft_depth
+        if self.collect_stats and spec_decoding_stats is None:
+            spec_decoding_stats = SpecDecodingStats.new(depth)
+        draft_positions = min(num_draft_tokens, depth)
+        verified_positions = min(num_verified_tokens, depth)
         stats = super().make_spec_decoding_stats(
             spec_decoding_stats,
             num_draft_tokens=draft_positions,

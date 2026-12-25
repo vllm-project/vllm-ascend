@@ -289,8 +289,11 @@ def test_padded_full_decode_tree_commit_survives_cross_request_slot_reuse():
         path[:, 0] = last_node
         sampled = torch.full_like(last_node, 2, dtype=torch.int32)
         acceptance = TreeAcceptance(path, sampled, last_node, torch.ones_like(last_node, dtype=torch.bool))
-        committer.commit(idx_mapping, acceptance, num_rejected=width - sampled, input_batch=input_batch)
-        model_state.postprocess_state(idx_mapping, sampled)
+        with model_state.tree_sampling(SimpleNamespace(input_batch=input_batch)):
+            input_batch.tree_acceptance = acceptance
+            committer.commit(idx_mapping, acceptance, num_rejected=width - sampled, input_batch=input_batch)
+            model_state.postprocess_state(idx_mapping, sampled)
+        assert input_batch.tree_acceptance is None
         cursor = model_state.num_accepted_tokens_gpu[:_LIVE_ROWS].cpu()
         assert cursor.tolist() == [node + 1 for node in accepted]
         assert prev_sampled.cpu().tolist() == [2, 2, 0]

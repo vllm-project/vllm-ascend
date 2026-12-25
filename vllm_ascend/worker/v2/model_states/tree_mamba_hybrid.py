@@ -15,6 +15,7 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +39,8 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridMod
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import ExecuteModelState
+
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
     from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePagePointers
     from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
@@ -160,9 +163,19 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
     # without a fresh tree path).
     _tree_prev_path: torch.Tensor | None = None
     _tree_prev_num_sampled: torch.Tensor | None = None
-    # Set by TreeCommitCoordinator.commit for the step's tree rows: the fused
-    # commit kernel already wrote their history and num_accepted counts.
-    _tree_step_committed: bool = False
+    tree_sampling_step: "ExecuteModelState | None" = None
+
+    @contextmanager
+    def tree_sampling(self, state: "ExecuteModelState"):
+        """Keep the batch live across vLLM clearing execute_model_state and postprocessing."""
+        assert self.tree_sampling_step is None
+        self.tree_sampling_step = state
+        try:
+            yield
+        finally:
+            # The path is a view of reusable sampler scratch space.
+            state.input_batch.tree_acceptance = None
+            self.tree_sampling_step = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -488,10 +501,9 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         num_sampled: torch.Tensor | int,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
-        if self._tree_step_committed:
-            # The fused commit kernel already wrote this step's tree history
-            # and num_accepted counts.
-            self._tree_step_committed = False
+        step = self.tree_sampling_step
+        if step is not None and step.input_batch.tree_acceptance is not None:
+            # Fused commit already updated this batch's history and accepted cursors.
             return
         # Linear/prefill rows after a tree step still clear the saved
         # history, so stale tree paths cannot survive a step which did not

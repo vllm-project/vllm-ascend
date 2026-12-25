@@ -21,7 +21,6 @@ class TreeRejectionSampler(RejectionSampler):
         super().__init__(sampler, spec_config, device)
         self.device = device
         self.async_scheduling = async_scheduling
-        self.acceptance: TreeAcceptance | None = None
         self._result_buf: TreeAcceptance | None = None
         self._sampled_buf: torch.Tensor | None = None
         self._buf_cap_reqs = 0
@@ -102,7 +101,6 @@ class TreeRejectionSampler(RejectionSampler):
             acceptance.active,
         )
         num_rejected = torch.where(acceptance.active, num_logits - acceptance.num_sampled, 0).to(torch.int32)
-        self.acceptance = acceptance
         input_batch.tree_acceptance = acceptance
         # AsyncOutput copies on a separate stream and can outlive this step.
         # The next verification may overwrite the scratch tensors.
