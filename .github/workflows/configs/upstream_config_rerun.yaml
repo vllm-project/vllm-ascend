@@ -1,0 +1,35 @@
+e2e-upstream_pr:
+  - name: tests/v1/worker/test_mamba_utils.py
+    estimated_time: 20
+e2e-upstream_singlecard:
+  - name: tests/benchmarks/test_mm_processor_cli.py
+    estimated_time: 20
+  - name: tests/test_logger.py
+    estimated_time: 20
+  - name: tests/models/multimodal/generation_ppl_test/test_glm.py
+    estimated_time: 20
+  - name: tests/entrypoints/rl/state_transitions/test_pause_resume.py
+    estimated_time: 20
+  - name: tests/models/multimodal/generation/test_voxtral.py
+    estimated_time: 20
+  - name: tests/distributed/test_flashinfer_pcie_ipc_all_reduce.py
+    estimated_time: 20
+  - name: tests/renderers/test_sparse_tensor_concurrent_race.py
+    estimated_time: 20
+  - name: tests/v1/kv_connector/unit/test_nixl_simple_cpu_offload.py
+    estimated_time: 20
+  - name: tests/config/test_aux_output_config.py
+    estimated_time: 20
+e2e-upstream_online_1:
+  - name: tests/entrypoints/launchers/api_server/test_api_server_process_manager.py
+    estimated_time: 20
+e2e-upstream_a2_2:
+  - name: tests/entrypoints/rl/state_transitions/test_weight_checker.py
+    estimated_time: 20
+  - name: tests/v1/kv_connector/unit/test_mooncake_connector_hma.py
+    estimated_time: 20
+  - name: tests/v1/simple_kv_offload/test_scheduler.py
+    estimated_time: 20
+e2e-upstream_a2_4:
+  - name: tests/distributed/test_elastic_ep.py
+    estimated_time: 20
