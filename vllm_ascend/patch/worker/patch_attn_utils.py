@@ -6,6 +6,7 @@ import vllm.v1.worker.utils as v1_worker_utils
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+from vllm.platforms import Platform
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
@@ -93,9 +94,11 @@ vllm.v1.worker.gpu.attn_utils.allocate_kv_cache = allocate_kv_cache_main
 # split, so correct the selection before `init_attn_backend` consumes it.
 vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes = prepare_ascend_kernel_block_sizes
 
-# vLLM main (#53781) routes init_kv_cache through bind_kv_cache_to_layers,
-# which Ascend overrides with direct raw-allocation binding.
-vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers = bind_kv_cache_to_layers
+# vLLM main (#53781) routes init_kv_cache through bind_kv_cache_to_layers.
+# Newer vLLM exposes `Platform.bind_kv_cache_to_layers`, which NPUPlatform
+# implements; older releases still need this rebind.
+if not hasattr(Platform, "bind_kv_cache_to_layers"):
+    vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers = bind_kv_cache_to_layers
 
 
 vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs = get_kv_cache_layer_configs

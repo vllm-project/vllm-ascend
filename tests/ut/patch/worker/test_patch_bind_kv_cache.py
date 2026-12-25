@@ -127,3 +127,32 @@ def test_bind_kv_cache_to_layers_unpacks_hy4_attention() -> None:
 
 def test_patch_bind_kv_cache_does_not_expose_legacy_bind_kv_cache() -> None:
     assert not hasattr(patch_bind_kv_cache, "bind_kv_cache")
+
+
+def test_npu_platform_bind_kv_cache_to_layers_uses_ascend_dispatcher() -> None:
+    from vllm_ascend.platform import NPUPlatform
+
+    layer_name = "model.layers.0.self_attn"
+    layer = _TensorOnlyAttentionLayer()
+    allocated = (torch.zeros(2, 16, 1, 8), torch.zeros(2, 16, 1, 8))
+
+    NPUPlatform.bind_kv_cache_to_layers({layer_name: allocated}, {layer_name: layer})
+
+    assert layer.bind_called is False
+    assert layer.kv_cache is allocated
+
+
+def test_vllm_binding_uses_ascend_dispatcher_for_materialized_views() -> None:
+    """Upstream binding must reach Ascend's materialized-view dispatch on every version."""
+    from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
+
+    from vllm_ascend.patch.worker import patch_attn_utils  # noqa: F401
+
+    layer_name = "model.layers.0.self_attn"
+    layer = _TensorOnlyAttentionLayer()
+    allocated = (torch.zeros(2, 16, 1, 8), torch.zeros(2, 16, 1, 8))
+
+    upstream_attn_utils.bind_kv_cache_to_layers({layer_name: allocated}, {layer_name: layer})
+
+    assert layer.bind_called is False
+    assert layer.kv_cache is allocated

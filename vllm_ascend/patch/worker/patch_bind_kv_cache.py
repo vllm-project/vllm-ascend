@@ -18,6 +18,10 @@ def bind_kv_cache_to_layers(
     with its one-element tuple) and opted-in layers receive these views through
     their hooks. A layer can register a ``kv_cache_adapter`` for extra setup
     without replacing its upstream hook.
+
+    ``NPUPlatform.bind_kv_cache_to_layers`` routes the upstream platform hook
+    to this helper; older vLLM releases reach it through the
+    ``patch_attn_utils`` rebind instead.
     """
     unpacking_layers: tuple[type[Any], ...] = (
         DeepseekV41CacheLayer,

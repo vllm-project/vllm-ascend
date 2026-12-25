@@ -737,7 +737,8 @@
 # ** 18. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
-#   `worker/patch_attn_utils.py` installs it onto
+#   `NPUPlatform.bind_kv_cache_to_layers` routes the upstream platform hook
+#   here; older vLLM releases keep `worker/patch_attn_utils.py`'s rebind of
 #   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
 #   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
 #   directly. Known unpackers and opted-in layers use their own hooks.
@@ -853,15 +854,20 @@
 #       (vLLM #51718), so it needs its own allocation and layer-binding hooks.
 #    How:
 #       Rebind `allocate_kv_cache` to
-#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_main` and
+#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_main`. Rebind
 #       `bind_kv_cache_to_layers` to
-#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`.
+#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`
+#       only on vLLM versions without `Platform.bind_kv_cache_to_layers`;
+#       newer versions use `NPUPlatform.bind_kv_cache_to_layers` instead.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/51718
 #       https://github.com/vllm-project/vllm/pull/53781
+#       https://github.com/vllm-project/vllm/pull/77794
 #    Future Plan:
-#       Remove once upstream exposes a backend hook for KV cache
-#       allocation/binding or Ascend aligns with the single-tensor layout.
+#       Remove the bind rebind once every supported vLLM version exposes
+#       `Platform.bind_kv_cache_to_layers`; remove the allocation patch once
+#       upstream exposes a hook for KV cache allocation or Ascend aligns with
+#       the single-tensor layout.
 #
 #   5. `vllm.v1.worker.utils.AttentionGroup._with_kernel_block_table`
 #    Why:

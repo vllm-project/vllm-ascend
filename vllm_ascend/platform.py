@@ -148,6 +148,13 @@ class NPUPlatform(Platform):
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
         return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
 
+    @classmethod
+    def bind_kv_cache_to_layers(cls, kv_caches: dict[str, Any], forward_context: dict[str, Any]) -> None:
+        # Import lazily: the helper imports attention and model layer modules.
+        from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+        bind_kv_cache_to_layers(kv_caches, forward_context)
+
     @property
     def pass_key(self) -> str:
         """
