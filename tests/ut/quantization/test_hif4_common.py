@@ -62,12 +62,14 @@ def test_hif4_parser_mappings():
         settings = QuantTypeMapping.get_quant_settings()
         x2_dtype = get_hif4_x2_dtype()
         scale_dtype = get_hif4_scale_dtype()
-        assert settings["W4A4_HIF4"] == {
+        expected_w4a4 = {
             "act_quant_type": x2_dtype,
             "weight_quant_type": x2_dtype,
             "scale_dtype": scale_dtype,
             "per_token_scale_dtype": scale_dtype,
         }
+        for quant_type in ("W4A4_HIF4", "W4A4_HIFP4"):
+            assert settings[quant_type] == expected_w4a4
         assert settings["W4A8_HIFP4_MXFP8"] == {
             "act_quant_type": torch.float8_e4m3fn,
             "weight_quant_type": x2_dtype,
@@ -85,7 +87,7 @@ def test_hif4_parser_mapping_is_lazy():
         assert settings["W8A8_MXFP8"]["act_quant_type"] == torch.float8_e4m3fn
         x2.assert_not_called()
         scale.assert_not_called()
-        assert settings["W4A4_HIF4"]["act_quant_type"] == torch.uint8
+        assert settings["W4A4_HIFP4"]["act_quant_type"] == torch.uint8
         x2.assert_called_once_with()
         scale.assert_called_once_with()
 
@@ -98,6 +100,7 @@ def test_hif4_parser_mapping_membership_is_lazy():
     ):
         assert "W8A8_MXFP8" in settings
         assert "W4A4_HIF4" in settings
+        assert "W4A4_HIFP4" in settings
         assert "W4A8_HIFP4_MXFP8" in settings
         assert "W4A4_MXFP4" in settings
         assert "NOT_A_QUANT_TYPE" not in settings
