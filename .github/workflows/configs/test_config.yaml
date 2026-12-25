@@ -138,6 +138,9 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
+  # MegaTree needs mask-aware FA3 and room for the BF16 27B target and DFlash2 on one card.
+  tests/e2e/pull_request/one_card/model_runner_v2/test_megatree_replay\.py$:
+    default: a5-4
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
