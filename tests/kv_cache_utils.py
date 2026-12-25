@@ -20,7 +20,6 @@ from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.qwen4_exp.cache_config import (
     Qwen4KVCacheConfig,
     qsa_cache_views,
-    qsa_page_views,
 )
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 
@@ -102,8 +101,6 @@ def allocate_cache(
                 layer.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer)
                 context[name] = layer
     groups = list(_selected_groups(attn_groups, kernel_block_sizes))
-    if isinstance(config, Qwen4KVCacheConfig):
-        config.prepare_layers(context, layout)
     # Supply the real backend hooks on the lightweight layer doubles.
     for group in groups:
         backend, spec = group.backend, group.kv_cache_spec
@@ -113,18 +110,24 @@ def allocate_cache(
                 continue
             if isinstance(config, Qwen4KVCacheConfig):
                 if isinstance(spec, MambaSpec) and len(spec.shapes) > 1:
-                    from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+                    from vllm.model_executor.layers.mamba.abstract import MambaBase
 
-                    layer.bind_kv_cache = AscendGatedDeltaNetAttention.bind_kv_cache.__get__(layer)
+                    layer.get_state_shape = lambda spec=spec: spec.shapes
+                    layer.get_state_dtype = lambda spec=spec: spec.dtypes
+                    layer.bind_kv_cache = MambaBase.bind_kv_cache.__get__(layer)
                 elif name.endswith(".compressed_key_cache"):
                     from vllm_ascend.models.qwen4_exp.qsa import AscendQSACompressedKeyCache
 
+                    if name + ".scale" in context:
+                        layer.scale_cache = context[name + ".scale"]
                     layer.bind_kv_cache = AscendQSACompressedKeyCache.bind_kv_cache.__get__(layer)
                 elif name.endswith(".attn"):
 
-                    def bind(page, layer=layer):
-                        spec, spans, blocks, layout = layer.qsa_page_layout
-                        layer.kv_cache = qsa_cache_views(page, spec, qsa_page_views(page, spans, blocks), layout)
+                    def bind(page, layer=layer, name=name, spec=spec):
+                        scales = tuple(
+                            context[name + s].kv_cache for s in (".k_scale", ".v_scale") if name + s in context
+                        )
+                        layer.kv_cache = qsa_cache_views(page, spec.num_kv_heads, spec.head_size, scales, layout)
 
                     layer.bind_kv_cache = bind
             elif isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):

@@ -9,7 +9,6 @@ from typing import Final
 
 import regex as re
 import torch
-import vllm.v1.kv_cache_interface as kvi
 from vllm import envs as envs_vllm
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.logger import logger
@@ -44,13 +43,9 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (
     QSAMXFP8Spec,
     QSAMXSpec,
 )
-from vllm_ascend.models.qwen4_exp.qsa_quantization import INDEXER_HEAD_DIM
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_PAGE_SIZE,
-    INDEXER_MXFP4_KEY_BYTES,
-    INDEXER_MXFP4_SCALE_BYTES,
     MX_GROUP_SIZE,
-    MX_SCALE_PACK_SIZE,
 )
 
 QSA_INDEXER_KERNEL_BLOCK_SIZE = 512
@@ -339,10 +334,10 @@ def build_qwen4_kv_cache_layout(
     max_kv_bytes = max(_qsa_kv_bytes(spec) for spec in shared_specs)
     # Independent scheduler groups own disjoint block IDs. QSA uses the
     # whole page; GDN interprets the same bytes as adjacent conv and SSM.
+    # MambaBase binds adjacent states. Keep alignment padding at the end of the slot.
     ssm_offset = conv_bytes
     has_mxfp4 = any(isinstance(spec, QSAMXFP4Spec) for spec in shared_specs)
     if has_mxfp4:
-        ssm_offset = round_up(conv_bytes, alignment)
         # C4 can pad each kernel page to a packed token-pair boundary. A
         # shared C8 owner still requires a whole K/V pair at each page stride.
         subpage_alignment = math.lcm(
@@ -475,7 +470,9 @@ def build_qwen4_kv_cache_layout(
     assert layout.region("r2").offset + max_ssm_bytes <= state_stride
     assert layout.region("r5").offset >= layout.region("r4").end
     for region in layout.regions:
-        assert region.offset % alignment == 0
+        # A GDN state is a typed view inside a slot, not a separately aligned bank.
+        if region.name not in ("r2", "r3"):
+            assert region.offset % alignment == 0
         assert region.end <= slot_backing_size
     for owner in layout.owners:
         if owner.role in (HIDDEN, PLE):
@@ -630,73 +627,27 @@ def make_qsa_int8_c8_kernel_page_cache(
     return key, value, key_scales
 
 
-def qsa_page_views(page, spans, blocks):
-    """The bound page starts at the first span, including any pool prefix."""
-    raw = page.view(torch.int8)
-    base = raw.storage_offset() - spans[0].offset
-    return tuple(raw.as_strided((blocks, s.length), (s.block_stride, 1), base + s.offset) for s in spans)
-
-
-def qsa_cache_views(page, spec, components, kv_cache_layout):
-    blocks = components[0].shape[0]
-    backing = components[0].view(-1)
-    kernel_block_size = spec.block_size * blocks // page.shape[0]
-    if isinstance(spec, QSAInt8C8Spec):
-        return make_qsa_int8_c8_kernel_page_cache(
-            backing,
-            spec=spec,
-            num_blocks=blocks,
-            storage_offset=0,
-            block_stride=components[0].stride(0),
-            kernel_block_size=kernel_block_size,
-            kv_cache_layout=kv_cache_layout,
-        )
-    views = make_qsa_kernel_page_cache(
-        backing,
-        dtype=torch.float8_e4m3fn if isinstance(spec, QSAMXFP8Spec) else spec.dtype,
-        num_blocks=blocks,
-        manager_block_size=spec.block_size,
-        kernel_block_size=kernel_block_size,
-        num_kv_heads=spec.num_kv_heads,
-        head_size=spec.head_size,
-        head_size_v=spec.head_size_v,
-        storage_offset=0,
-        block_stride=components[0].stride(0),
-        kv_cache_layout=kv_cache_layout,
-        values_per_byte=spec.values_per_byte if isinstance(spec, QSAMXSpec) else 1,
-    )
-    if not isinstance(spec, QSAMXSpec):
-        return views
-    k_shape = (kernel_block_size, spec.num_kv_heads, spec.head_size // 32)
-    v_shape = (2, spec.num_kv_heads, spec.head_size * 2)
-    if use_hnd_kv_cache_layout(kv_cache_layout):
-        k_shape = (k_shape[1], k_shape[0], k_shape[2])
-        v_shape = (v_shape[1], v_shape[0], v_shape[2])
-    return (
-        *views,
-        components[1].view(torch.uint8).view(-1, *k_shape),
-        components[2].view(torch.uint8).view(-1, *v_shape),
-    )
-
-
-def make_qsa_indexer_views(page, components):
-    num_view_blocks, heads, storage_block_size, width = page.shape
-    if heads != 1:
-        raise ValueError("Quantized QSA indexer requires a single key head")
-    scale_shape: tuple[int, ...]
-    if width == INDEXER_MXFP4_KEY_BYTES:
-        key_width, key_dtype = INDEXER_MXFP4_KEY_BYTES, torch.uint8
-        scale_shape = (INDEXER_MXFP4_SCALE_BYTES // MX_SCALE_PACK_SIZE, MX_SCALE_PACK_SIZE)
-        scale_dtype = torch.float8_e8m0fnu
-    elif width == INDEXER_HEAD_DIM:
-        key_width, key_dtype = INDEXER_HEAD_DIM, torch.float8_e4m3fn
-        scale_shape, scale_dtype = (1,), torch.float32
-    else:
-        raise ValueError(f"Unsupported quantized QSA indexer packet width {width}")
-    return (
-        components[0].view(key_dtype).view(num_view_blocks, storage_block_size, 1, key_width),
-        components[1].view(scale_dtype).view(num_view_blocks, storage_block_size, 1, *scale_shape),
-    )
+def qsa_cache_views(page, heads, dim, scales=(), kv_cache_layout=None):
+    """View the K/V pair in each Core kernel page without crossing page padding."""
+    blocks, _, rows, _ = page.shape
+    width = page.shape[-1] // heads if scales else dim
+    hnd = use_hnd_kv_cache_layout(kv_cache_layout)
+    shape = (heads, rows) if hnd else (rows, heads)
+    payload = rows * heads * width
+    slots = page.as_strided((blocks, math.prod(page.shape[1:])), (page.stride(0), 1))
+    pair = slots[:, : 2 * payload].view(blocks, 2, *shape, width)
+    if scales and width == dim:
+        pair = pair.view(torch.float8_e4m3fn)
+    key, value = pair.unbind(1)
+    if page.dtype == torch.int8:
+        # INT8 K scales always use HND, including for an NHD payload.
+        scale = slots[:, 2 * payload : 2 * payload + rows * heads * INT8_C8_SCALE_BYTES]
+        return key, value, scale.view(torch.float32).view(blocks, heads, rows, 1)
+    if not scales:
+        return key, value
+    k_scale, v_scale = scales
+    v_shape = (heads, 2) if hnd else (2, heads)
+    return key, value, k_scale.view(blocks, *shape, dim // MX_GROUP_SIZE), v_scale.view(blocks, *v_shape, dim * 2)
 
 
 def _prepare_qsa_composite_groups(
@@ -1029,50 +980,27 @@ def get_qwen4_exp_kv_cache_groups(
 
 
 class Qwen4KVCacheConfig(KVCacheConfig):
-    def prepare_layers(self, context, layout):
-        # Core's bind_kv_cache receives just the page, so publish its layout first.
-        by_layer = self.layer_spans(layout)
-        for name, spans in by_layer.items():
-            if name not in context:
-                continue
-            spec = self.kv_cache_groups[self.group_id_by_layer[name]].kv_cache_specs[name]
-            if isinstance(spec, QSAMXSpec):
-                spans += by_layer[name + ".k_scale"] + by_layer[name + ".v_scale"]
-            elif (
-                isinstance(spec, MLAAttentionSpec)
-                and name.endswith(".compressed_key_cache")
-                and spec.dtype == torch.uint8
-            ):
-                spans += by_layer[name + ".scale"]
-            if _classify_spec(name, spec, False) in (QSA_MAIN, QSA_COMPRESSED, GDN):
-                context[name].qsa_page_layout = (spec, spans, self.num_blocks, layout)
-
     def segments(self, layout):
-        # GDN states share a single slot. Compressed keys and scales occupy
-        # independent planes with different page pitches.
-        segments = set()
-        for name, spans in self.layer_spans(layout).items():
-            spec = self.kv_cache_groups[self.group_id_by_layer[name]].kv_cache_specs[name]
-            if isinstance(spec, MambaSpec):
-                segments.add(spans[0]._replace(length=spans[0].block_stride))
-            else:
-                segments.update(spans)
-        return tuple(sorted(segments))
+        # Only the physical slots matter here, before GDN is split into states.
+        pages = super().layer_spans(layout)
+        return tuple(sorted({p._replace(length=p.block_stride) for spans in pages.values() for p in spans}))
 
     def layer_spans(self, layout) -> dict[str, tuple[KVCacheBlockSpan, ...]]:
         """Only GDN partitions an aliased slot into several states."""
         spans = super().layer_spans(layout)
-        plan = build_qwen4_kv_cache_layout(self.kv_cache_groups, self.num_blocks)
-        assert plan is not None
-        for owner in plan.owners:
-            name, spec = owner.layer_name, owner.spec
-            if owner.role == GDN:
-                assert isinstance(spec, MambaSpec)
-                base, _ = plan.owner_region(owner)
-                spans[name] = tuple(
-                    KVCacheBlockSpan(0, base + r.offset, r.block_stride, _state_bytes(spec, i))
-                    for i, r in enumerate(map(plan.region, ("r1", "r2", "r3")[: len(spec.shapes)]))
-                )
+        for name, pages in spans.items():
+            spec = self.kv_cache_groups[self.group_id_by_layer[name]].kv_cache_specs[name]
+            if isinstance(spec, MambaSpec) and len(spec.shapes) > 1:
+                (page,) = pages
+                offset = page.offset
+                states = []
+                for i in range(len(spec.shapes)):
+                    if offset % get_dtype_size(spec.dtypes[i]):
+                        raise ValueError(f"QSA GDN state {i} in {name} is not aligned to {spec.dtypes[i]}")
+                    length = _state_bytes(spec, i)
+                    states.append(page._replace(offset=offset, length=length))
+                    offset += length
+                spans[name] = tuple(states)
         return spans
 
 
@@ -1131,7 +1059,7 @@ def get_qwen4_exp_kv_cache_config(
                 layers = [owner for _, owner in members]
                 first = layers[0]
                 base, region = layout.owner_region(first)
-                planes = {"": region}
+                planes = {}
                 layer_stride = layout.slot_backing_size
                 if isinstance(spec, QSAMXSpec):
                     planes[".k_scale"] = layout.region("qsa_k_scale")
@@ -1144,8 +1072,10 @@ def get_qwen4_exp_kv_cache_config(
                         scale = kv_cache_groups[first.group_id].kv_cache_specs[first.layer_name + ".scale"]
                         scale_bytes = scale.unpadded_page_size_bytes
                         keys = SlabRegion("keys", region.offset, _real_page_size_bytes(spec) - scale_bytes, num_blocks)
-                        planes[""] = keys
+                        region = keys
                         planes[".scale"] = SlabRegion("scale", keys.end, scale_bytes, num_blocks)
+                # Core binds in descriptor order. Bind the scale owners before their consumer.
+                planes[""] = region
                 for suffix, plane in planes.items():
                     tensors.append(
                         KVCacheTensor(
@@ -1176,22 +1106,7 @@ def get_qwen4_exp_kv_cache_config(
         specs = group.kv_cache_specs.copy()
         changed = False
         for name, spec in specs.items():
-            if isinstance(spec, MambaSpec) and len(spec.shapes) > 1 and not getattr(spec, "component_specs", True):
-                # Include alignment gaps in the Core copy view, even when no QSA
-                # layer aliases the tail of this GDN slot.
-                components: list[tuple[str, KVCacheSpec]] = []
-                end = 0
-                for j, (label, component) in enumerate(spec.components.items()):
-                    offset = layout.region(f"r{j + 1}").offset
-                    if offset > end:
-                        pad = kvi.ComponentSpec(block_size=spec.block_size, state_content_bytes=offset - end)
-                        components.append((f"pad{j}", pad))
-                    components.append((label, component))
-                    end = offset + _state_bytes(spec, j)
-                if len(components) > len(spec.shapes):
-                    specs[name] = replace(spec, component_specs=tuple(components), page_size_padded=strides[name])
-                    changed = True
-            elif (
+            if (
                 isinstance(spec, MLAAttentionSpec)
                 and name.endswith(".compressed_key_cache")
                 and spec.dtype == torch.uint8
@@ -1236,10 +1151,8 @@ __all__ = [
     "get_qwen4_exp_kv_cache_config",
     "get_qwen4_exp_kv_cache_groups",
     "get_qwen4_exp_pool_bytes_per_block",
-    "make_qsa_indexer_views",
     "make_qsa_int8_c8_kernel_page_cache",
     "make_qsa_kernel_page_cache",
-    "qsa_page_views",
     "qsa_cache_views",
     "make_slab_view",
 ]
