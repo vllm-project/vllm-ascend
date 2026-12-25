@@ -30,7 +30,6 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
 from vllm_ascend.distributed.eplb.eplb_communicator import (
-    AscendEplbCompletion,
     AscendGlooEplbCommunicator,
     AscendHixlEplbCommunicator,
 )
@@ -679,10 +678,7 @@ def _wrap_async_worker(original_worker):
                         if isinstance(communicator, AscendHixlEplbCommunicator):
                             communicator.set_consumed_event(None)
                     with gpu_sync_allowed():
-                        if isinstance(communicator, AscendEplbCompletion):
-                            communicator.wait_for_completion(stream, metadata)
-                        else:
-                            stream.synchronize()
+                        stream.record_event().synchronize()
                     consumed_event = _async_worker.CpuGpuEvent()
                     model_state.pending_result = _AscendAsyncLayerResult(
                         layer_idx=layer_idx,
