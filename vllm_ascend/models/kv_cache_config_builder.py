@@ -57,9 +57,7 @@ from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
 from vllm_ascend.models.deepseek_v4.cache_config import (
     _get_kv_cache_groups_uniform_groups,
-    deepseek_v4_pool_bytes_per_block,
-    get_deepseek_v4_cache_layout,
-    materialize_deepseek_v4_tensors,
+    deepseek_v4_cache_config,
 )
 from vllm_ascend.models.deepseek_v4.cache_config import (
     group_and_unify_kv_cache_specs as group_and_unify_kv_cache_specs,
@@ -410,7 +408,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if tq_cache.uses_turboquant_groups(kv_cache_groups):
             return tq_cache.pool_bytes_per_block(kv_cache_groups)
         if _is_deepseek_v4_groups(kv_cache_groups) or _has_deepseek_v4_layout(kv_cache_groups):
-            return deepseek_v4_pool_bytes_per_block(kv_cache_groups)
+            return deepseek_v4_cache_config(kv_cache_groups)[0]
         hy4_bytes = get_hy4_kv_cache_bytes_per_block(vllm_config, native_groups)
         if hy4_bytes is not None:
             return hy4_bytes
@@ -517,8 +515,7 @@ def _get_kv_cache_config_deepseek_v4_main(
     if tq_cache.uses_turboquant_groups(kv_cache_groups):
         _, tensors = tq_cache.cache_config(kv_cache_groups, num_blocks)
     else:
-        layout = get_deepseek_v4_cache_layout(kv_cache_groups)
-        tensors = materialize_deepseek_v4_tensors(layout, num_blocks)
+        _, tensors = deepseek_v4_cache_config(kv_cache_groups, num_blocks)
 
     return KVCacheConfig(
         num_blocks=num_blocks,

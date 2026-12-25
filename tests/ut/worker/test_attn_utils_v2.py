@@ -1438,6 +1438,25 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     assert spec.non_causal_multi_token_decode
 
 
+@pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])
+def test_dsv4_indexer_views_preserve_core_page_offset_and_padding(scale_dtype):
+    spec = replace(_make_dsv4_mla_spec(128, 4), dtype=torch.int8, scale_dim=1, scale_dtype=scale_dtype)
+    width = spec.head_size + scale_dtype.itemsize
+    pitch = 4352
+    raw = torch.zeros(64 + 3 * pitch, dtype=torch.int8)
+    page = raw[64:].view(3, pitch)[:, : 32 * width].view(3, 1, 32, width)
+
+    key, scale = AscendDSAIndexerBackend.get_kv_cache_view(spec, page)
+
+    assert key.shape == (3, 32, 1, 128) and key.data_ptr() == page.data_ptr()
+    assert scale.shape == (3, 32, 1, 1) and scale.dtype == scale_dtype
+    scale[1].fill_(1)
+    start = 64 + pitch + 32 * 128
+    end = start + 32 * scale_dtype.itemsize
+    assert torch.all(raw[start:end].view(scale_dtype) == 1)
+    assert not raw[:start].any() and not raw[end:].any()
+
+
 @pytest.mark.parametrize(
     ("device_type", "cache_dtype", "scale_dtype", "component_dims"),
     [

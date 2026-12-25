@@ -358,9 +358,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             if getattr(self, "_cache_page", None) is not kv_cache:
                 blocks, heads, tokens, _ = kv_cache.shape
                 shapes = qfa_int8_packet_shapes(blocks, heads, self.head_size, tokens)
-                self._packet = create_cache_component_views(
-                    kv_cache, shapes, (torch.int8, torch.float32, torch.int8), kv_cache.stride(0)
-                )
+                self._packet = create_cache_component_views(kv_cache, shapes, (torch.int8, torch.float32, torch.int8))
                 self._cache_page = kv_cache
             return self._packet
         if len(kv_cache) != 3:

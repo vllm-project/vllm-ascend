@@ -249,7 +249,9 @@ def create_contiguous_cache_component_views(
     size = sum(
         math.prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(cache_shapes, cache_dtypes, strict=True)
     )
-    if expected_size is not None and size != expected_size:
+    if expected_size is not None and (
+        size != expected_size or raw_tensor.nbytes != expected_size or not raw_tensor.is_contiguous()
+    ):
         raise ValueError("Contiguous cache components require dense unpadded layer blocks.")
     return tuple(view[0] for view in create_cache_component_views(raw_tensor, shapes, cache_dtypes, size))
 
@@ -291,7 +293,10 @@ class AscendCacheComponents(ABC):
             return tuple(part.view(dtype).view(shape) for part, dtype, shape in zip(raw, dtypes, shapes, strict=True))
         if contiguous is None:
             contiguous = getattr(self, "contiguous_cache_components", False) and len(shapes) > 1
-        return split_cache_pages(raw, shapes, dtypes, blocks, pitch, self.page_size_bytes, contiguous)
+        if contiguous:
+            return create_contiguous_cache_component_views(raw, shapes, dtypes, blocks * pitch)
+        pages = raw.view(torch.int8).view(-1).unfold(0, self.page_size_bytes, pitch)
+        return create_cache_component_views(pages, shapes, dtypes)
 
 
 def uses_contiguous_cache_components(backend, spec: KVCacheSpec) -> bool:
@@ -334,15 +339,16 @@ class KVCacheViewMixin:
         else:
             shapes, dtypes = cls.get_runtime_shapes_and_dtypes(spec, blocks, layout=layout, kernel_block_size=size)
         if config is None and shapes[0][0] == page.shape[0]:
-            return create_cache_component_views(page, shapes, dtypes, page.stride(0) * page.element_size())
+            return create_cache_component_views(page, shapes, dtypes)
         # Core can already expose several kernel blocks per manager page.
         ratio, remainder = divmod(page.shape[0], blocks)
         if remainder or not ratio:
             raise ValueError("Core views must contain whole manager pages.")
         pitch = page.stride(0) * page.element_size() * ratio
-        span = (blocks - 1) * pitch + spec.page_size_bytes
-        raw = page.view(torch.int8).as_strided((span,), (1,))
-        return split_cache_pages(raw, shapes, dtypes, blocks, pitch, spec.page_size_bytes, planes)
+        pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
+        if planes:
+            return create_contiguous_cache_component_views(pages, shapes, dtypes, blocks * pitch)
+        return create_cache_component_views(pages, shapes, dtypes)
 
 
 class SFACacheBackendMixin(KVCacheViewMixin):
@@ -355,28 +361,6 @@ class SFACacheBackendMixin(KVCacheViewMixin):
     @staticmethod
     def get_runtime_shapes_and_dtypes(spec, num_blocks, layout=None, kernel_block_size=None):
         return spec.get_runtime_shapes_and_dtypes(num_blocks, kernel_block_size)
-
-
-def split_cache_pages(
-    raw: torch.Tensor,
-    shapes: Sequence[tuple[int, ...]],
-    dtypes: Sequence[torch.dtype],
-    blocks: int,
-    pitch: int,
-    page_size: int,
-    contiguous: bool,
-) -> tuple[torch.Tensor, ...]:
-    """Map full-layer planes or page-local components without copying their storage."""
-    if contiguous:
-        if pitch != page_size:
-            raise ValueError("Contiguous cache components require dense unpadded layer blocks.")
-        return create_contiguous_cache_component_views(raw, shapes, dtypes, blocks * pitch)
-    ratio, rem = divmod(shapes[0][0], blocks)
-    if rem or ratio <= 0:
-        raise ValueError("Runtime blocks must be a positive multiple of manager blocks.")
-    if ratio > 1 and (pitch != page_size or pitch % ratio):
-        raise ValueError("Splitting manager pages requires adjacent physical kernel slots.")
-    return create_cache_component_views(raw, shapes, dtypes, pitch // ratio)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -597,7 +581,7 @@ def create_cache_component_views(
     raw_tensor: torch.Tensor,
     cache_shapes: Sequence[tuple[int, ...]],
     cache_dtypes: Sequence[torch.dtype],
-    block_stride: int,
+    block_stride: int | None = None,
     *,
     dense_kv_blocks_per_page: int | None = None,
 ) -> tuple[torch.Tensor, ...]:
@@ -606,6 +590,18 @@ def create_cache_component_views(
     Components can have different ranks and dtypes. Keep the layer slice's
     storage offset and the physical byte pitch, including any padding.
     """
+    slots = raw_tensor.view(torch.int8)
+    blocks = cache_shapes[0][0]
+    if block_stride is None:
+        if slots.ndim == 2:
+            # Split dense manager pages without collapsing the gap between shared pages.
+            ratio, rem = divmod(blocks, slots.shape[0])
+            if rem or not ratio or (ratio > 1 and (slots.stride(0) != slots.shape[1] or slots.shape[1] % ratio)):
+                raise ValueError("Splitting manager pages requires adjacent physical kernel slots.")
+            slots = slots.view(blocks, 1, 1, -1)
+        if slots.ndim != 4:
+            raise ValueError("A flat cache allocation requires a physical block stride.")
+        block_stride = slots.stride(0)
     if dense_kv_blocks_per_page is not None:
         # Dense K/V stores a complete pair in each kernel slot, including padding.
         key, value = cache_shapes
@@ -618,28 +614,28 @@ def create_cache_component_views(
             raise ValueError("Combined pages must split into dtype-aligned kernel slots.")
         if key[0] * block_stride > raw_tensor.nbytes:
             raise ValueError("Kernel slots exceed the layer's raw cache slice.")
-    blocks = cache_shapes[0][0]
-    widths = []
-    offset = raw_tensor.storage_offset() * raw_tensor.element_size()
-    for shape, dtype in zip(cache_shapes, cache_dtypes, strict=True):
-        itemsize = get_dtype_size(dtype)
-        if shape[0] != blocks:
-            raise ValueError("Cache components must have the same block count.")
-        if offset % itemsize or block_stride % itemsize:
-            raise ValueError(f"Cache component placement is not aligned to {dtype}.")
-        widths.append(math.prod(shape[1:]) * itemsize)
-        offset += widths[-1]
+    if any(shape[0] != blocks for shape in cache_shapes):
+        raise ValueError("Cache components must have the same block count.")
+    widths = [math.prod(shape[1:]) * dtype.itemsize for shape, dtype in zip(cache_shapes, cache_dtypes, strict=True)]
     size = sum(widths)
     if size > block_stride:
         raise ValueError("Cache components do not fit in a physical slot.")
-    if raw_tensor.ndim == 4:
-        if blocks != raw_tensor.shape[0] or size > raw_tensor.nbytes // blocks:
+    if slots.ndim == 4:
+        if blocks != slots.shape[0] or size > slots.numel() // blocks:
             raise ValueError("Cache components exceed the Core page.")
+        if (
+            len(widths) == 1
+            and raw_tensor.ndim == 4
+            and raw_tensor.shape[1] == 1
+            and raw_tensor.dtype == cache_dtypes[0]
+            and size * blocks == raw_tensor.nbytes
+        ):
+            return (raw_tensor.view(cache_shapes[0]),)
     elif (blocks - 1) * block_stride + size > raw_tensor.nbytes:
         raise ValueError("Cache view exceeds the backing allocation")
-    # Each kernel slot contains dense byte ranges in backend order. Keep
-    # the physical pitch, including padding, outside the component payloads.
-    slots = raw_tensor.view(torch.int8).as_strided((blocks, 1, 1, size), (block_stride, size, size, 1))
+    # Core pages already carry the layer offset and physical block stride.
+    if slots.ndim != 4 or not hasattr(kvi, "MultiComponentSpec") or slots.stride(0) != block_stride:
+        slots = slots.as_strided((blocks, 1, 1, size), (block_stride, size, size, 1))
     if hasattr(kvi, "MultiComponentSpec"):
         spec = kvi.MultiComponentSpec(
             block_size=1,
@@ -650,10 +646,12 @@ def create_cache_component_views(
         parts = spec.split(slots).values()
     else:  # v0.35 has no MultiComponentSpec.
         parts = slots.split(widths, dim=-1)
-    return tuple(
-        part[:, 0, 0].view(dtype).view(shape)
-        for part, shape, dtype in zip(parts, cache_shapes, cache_dtypes, strict=True)
-    )
+    views = []
+    for part, shape, dtype in zip(parts, cache_shapes, cache_dtypes, strict=True):
+        if part.storage_offset() % dtype.itemsize or part.stride(0) % dtype.itemsize:
+            raise ValueError(f"Cache component placement is not aligned to {dtype}.")
+        views.append(part[:, 0, 0].view(dtype).view(shape))
+    return tuple(views)
 
 
 @dataclass(frozen=True, kw_only=True)

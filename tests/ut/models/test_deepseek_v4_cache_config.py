@@ -29,10 +29,8 @@ from vllm_ascend.attention.kv_cache_compat import (
     get_group_layer_layouts,
 )
 from vllm_ascend.models.deepseek_v4.cache_config import (
-    DeepseekV4CacheLayout,
     _get_kv_cache_groups_uniform_groups,
-    deepseek_v4_pool_bytes_per_block,
-    get_deepseek_v4_cache_layout,
+    deepseek_v4_cache_config,
     group_and_unify_kv_cache_specs,
     is_deepseek_v4_groups,
 )
@@ -106,16 +104,10 @@ def test_single_page_size_bucket_no_mtp():
     assert _page_size_bytes(block_size=16, head_size=8) == 256
     group = _uniform_group({"attn.0": spec, "attn.1": spec})
 
-    layout = get_deepseek_v4_cache_layout([group])
-
-    assert layout.page_sizes == (256,)
-    assert layout.bucketed == ({256: ("attn.0", "attn.1")},)
-    assert layout.mtp_layer_names == ()
-    assert layout.mtp_page_size == 0
-    assert layout.num_layer_tuples == 2
-    assert layout.bytes_per_tuple == 256
-    assert layout.pool_bytes_per_block == 512
-    assert deepseek_v4_pool_bytes_per_block([group]) == 512
+    budget, (tensor,) = deepseek_v4_cache_config([group], 1)
+    assert budget == tensor.size == 512
+    assert tensor.layers == ["attn.0", "attn.1"]
+    assert tensor.layer_stride == tensor.block_stride == 256
 
 
 # --- multiple page-size buckets ----------------------------------------------
@@ -130,13 +122,9 @@ def test_multiple_page_size_buckets_within_one_group():
     assert _page_size_bytes(block_size=16, head_size=8) == 256
     group = _uniform_group({"small": small, "large": large})
 
-    layout = get_deepseek_v4_cache_layout([group])
-
-    assert layout.page_sizes == (128, 256)
-    assert layout.bucketed == ({128: ("small",), 256: ("large",)},)
-    assert layout.num_layer_tuples == 1
-    assert layout.bytes_per_tuple == 128 + 256 == 384
-    assert layout.pool_bytes_per_block == 384
+    budget, tensors = deepseek_v4_cache_config([group], 1)
+    assert budget == 384
+    assert [(t.layers, t.block_stride, t.offset) for t in tensors] == [(["small"], 128, 0), (["large"], 256, 128)]
 
 
 def test_multiple_page_size_buckets_across_two_groups():
@@ -152,16 +140,9 @@ def test_multiple_page_size_buckets_across_two_groups():
     group0 = _uniform_group({"c4.indexer": small, "c4.attn": large})
     group1 = _uniform_group({"c128.attn": large})
 
-    layout = get_deepseek_v4_cache_layout([group0, group1])
-
-    assert layout.page_sizes == (128, 256)
-    assert layout.bucketed == (
-        {128: ("c4.indexer",), 256: ("c4.attn",)},
-        {256: ("c128.attn",)},
-    )
-    # Longest bucket across both groups is 1 layer; no MTP.
-    assert layout.num_layer_tuples == 1
-    assert layout.pool_bytes_per_block == 128 + 256
+    budget, tensors = deepseek_v4_cache_config([group0, group1], 1)
+    assert budget == 384
+    assert [(t.layers, t.offset) for t in tensors] == [(["c4.indexer"], 0), (["c4.attn"], 128), (["c128.attn"], 128)]
 
 
 # --- MTP / draft trailing slots -----------------------------------------------
@@ -175,28 +156,22 @@ def test_mtp_trailing_slot_is_placed_after_every_ordinary_bucket():
         layer_names=["small", "large", "model.mtp.layers.0.self_attn"],
     )
 
-    layout = get_deepseek_v4_cache_layout([group])
-
-    assert layout.page_sizes == (128, 256)
-    assert layout.bucketed == ({128: ("small",), 256: ("large",)},)
-    assert layout.mtp_layer_names == ("model.mtp.layers.0.self_attn",)
-    assert layout.mtp_page_size == 256
-    # One ordinary tuple slot (max bucket length 1) plus one trailing MTP slot.
-    assert layout.num_layer_tuples == 2
-    assert layout.pool_bytes_per_block == (128 + 256) * 2
+    budget, tensors = deepseek_v4_cache_config([group], 1)
+    assert budget == (128 + 256) * 2
+    assert tensors[-1].layers == ["model.mtp.layers.0.self_attn"]
+    assert tensors[-1].block_stride == 256
+    assert tensors[-1].offset == 384 + 128
 
 
 def test_mtp_trailing_slot_materializes_after_ordinary_descriptors():
-    """Cross-check: the layout's bucketing matches what the tensor
-    materializer (_get_kv_cache_config_deepseek_v4_main)
-    actually builds, without re-deriving the geometry a second time."""
+    """Verify byte offsets for a multi-block allocation with a trailing draft slot."""
     small = _mla_spec(block_size=16, head_size=4)  # page 128
     large = _mla_spec(block_size=16, head_size=8)  # page 256
     group = _uniform_group(
         {"small": small, "large": large, "model.mtp.layers.0.self_attn": large},
         layer_names=["small", "large", "model.mtp.layers.0.self_attn"],
     )
-    layout = get_deepseek_v4_cache_layout([group])
+
     expected_num_blocks = 5
 
     config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], expected_num_blocks)
@@ -205,8 +180,8 @@ def test_mtp_trailing_slot_materializes_after_ordinary_descriptors():
     assert config.num_blocks == expected_num_blocks
     tensors_by_layers = {tuple(t.layers): t for t in tensors}
     assert set(tensors_by_layers) == {("small",), ("large",), ("model.mtp.layers.0.self_attn",)}
-    tuple_stride = layout.bytes_per_tuple * expected_num_blocks
-    backing_size = tuple_stride * layout.num_layer_tuples
+    tuple_stride = (128 + 256) * expected_num_blocks
+    backing_size = tuple_stride * 2
     assert all(t.size == backing_size for t in tensors)
 
     small_tensor = tensors_by_layers[("small",)]
@@ -232,10 +207,9 @@ def test_mtp_trailing_slot_materializes_after_ordinary_descriptors():
 def test_exact_memory_budget_yields_requested_num_blocks():
     spec = _mla_spec(block_size=16, head_size=8)  # page 256
     group = _uniform_group({"attn.0": spec})
-    layout = get_deepseek_v4_cache_layout([group])
-    assert layout.pool_bytes_per_block == 256
+    assert deepseek_v4_cache_config([group])[0] == 256
 
-    num_blocks = (256 * 9) // deepseek_v4_pool_bytes_per_block([group])
+    num_blocks = (256 * 9) // deepseek_v4_cache_config([group])[0]
     config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], num_blocks)
     assert config.num_blocks == 9
 
@@ -244,7 +218,7 @@ def test_insufficient_memory_budget_floors_to_zero_blocks():
     spec = _mla_spec(block_size=16, head_size=8)  # page 256
     group = _uniform_group({"attn.0": spec})
 
-    num_blocks = 255 // deepseek_v4_pool_bytes_per_block([group])
+    num_blocks = 255 // deepseek_v4_cache_config([group])[0]
     config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), [group], num_blocks)
     tensors = config.kv_cache_tensors
 
@@ -258,18 +232,16 @@ def test_insufficient_memory_budget_floors_to_zero_blocks():
 # --- deterministic ordering and aliasing between cache groups -----------------
 
 
-def test_layout_is_deterministic_and_bucket_mapping_is_read_only():
+def test_layout_is_deterministic_and_does_not_share_mutable_layers():
     small = _mla_spec(block_size=16, head_size=4)
     large = _mla_spec(block_size=16, head_size=8)
     group = _uniform_group({"small": small, "large": large})
 
-    layout_a = get_deepseek_v4_cache_layout([group])
-    layout_b = get_deepseek_v4_cache_layout([group])
-
-    assert layout_a == layout_b
-    assert isinstance(layout_a, DeepseekV4CacheLayout)
-    with pytest.raises(TypeError):
-        layout_a.bucketed[0][256] = ("mutated",)  # type: ignore[index]
+    first = deepseek_v4_cache_config([group], 3)
+    second = deepseek_v4_cache_config([group], 3)
+    assert first == second
+    first[1][0].layers.append("mutated")
+    assert second == deepseek_v4_cache_config([group], 3)
 
 
 @pytest.mark.parametrize("entry_point", ["builder", "direct"])
@@ -332,7 +304,7 @@ def test_layout_rejects_mtp_layers_with_different_physical_page_sizes():
     ]
 
     with pytest.raises(AssertionError):
-        get_deepseek_v4_cache_layout(groups)
+        deepseek_v4_cache_config(groups)
 
 
 def test_mtp_only_worker_preserves_canonical_buckets():
@@ -342,8 +314,8 @@ def test_mtp_only_worker_preserves_canonical_buckets():
     canonical = _uniform_group({"small": small, "large": large}).kv_cache_spec
     groups = [KVCacheGroupSpec([], canonical), _uniform_group({mtp: large})]
 
-    assert deepseek_v4_pool_bytes_per_block(groups) == 384
-    num_blocks = 1920 // deepseek_v4_pool_bytes_per_block(groups)
+    assert deepseek_v4_cache_config(groups)[0] == 384
+    num_blocks = 1920 // deepseek_v4_cache_config(groups)[0]
     config = _get_kv_cache_config_deepseek_v4_main(_vllm_config_no_override(), groups, num_blocks)
 
     assert config.num_blocks == 5
@@ -397,7 +369,7 @@ def test_admission_rejects_mtp_page_outside_canonical_buckets():
     groups = [_uniform_group({"large": large}), _uniform_group({"model.layers.0.mtp_block.attn": small})]
 
     with pytest.raises(ValueError, match="outside the full-MLA buckets"):
-        deepseek_v4_pool_bytes_per_block(groups)
+        deepseek_v4_cache_config(groups)
 
 
 # --- padded physical pages (full group_and_unify -> uniform_groups pipeline) --
@@ -438,20 +410,16 @@ def test_padded_physical_pages_align_swa_bucket_to_full_mla_bucket():
     assert swa_spec_out.page_size_padded == 128
     assert swa_spec_out.page_size_bytes == 128
 
-    layout = get_deepseek_v4_cache_layout(groups)
-    assert layout.page_sizes == (64, 128)
-    # The SWA layer is bucketed under its padded size (128), aliasing the
-    # c4.attn bucket, not under its original unpadded size (96) and not
-    # under the smaller full-MLA bucket (64).
-    swa_bucket = next(b for b in layout.bucketed if "swa.0" in b.get(128, ()))
-    assert swa_bucket[128] == ("swa.0",)
-    assert 64 not in swa_bucket
+    _, tensors = deepseek_v4_cache_config(groups, 1)
+    by_layer = {name: t for t in tensors for name in t.layers}
+    assert by_layer["swa.0"].block_stride == 128
+    assert by_layer["swa.0"].offset == by_layer["c4.attn"].offset == 64
 
 
 def test_kimi_k3_like_groups_are_not_classified_as_deepseek_v4():
     """Kimi-K3's mixed-group cache never sets model_version="deepseek_v4";
     this module must not claim it, since Kimi-K3 plans its own geometry in
-    ``vllm_ascend.models.kimi_k3`` and never builds a DeepseekV4CacheLayout."""
+    ``vllm_ascend.models.kimi_k3``."""
     spec = LegacyMLAAttentionSpec(
         block_size=384,
         num_kv_heads=1,
