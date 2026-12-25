@@ -16,7 +16,6 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import (
     IterationDetails,
-    KVConnectorBlockState,
     NewRequestData,
     SchedulerOutput,
 )
@@ -30,7 +29,12 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import DyntraLBConfig
-from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
+from vllm_ascend.core.scheduler_output import (
+    connector_allows_preemption,
+    make_cached_request_data,
+    make_kv_connector_block_state,
+    take_step_cache_operations,
+)
 from vllm_ascend.utils import vllm_version_is
 
 _HAS_RECYCLABLE_HIT_BLOCKS = hasattr(KVCacheManager, "num_recyclable_hit_blocks")
@@ -649,7 +653,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     # Check before removing the victim from the running queue.
                     if not self._request_blocks_can_be_freed(preempted_req):
                         break
-                    if not vllm_version_is("0.35.0") and not self._connector_allows_preemption(preempted_req):
+                    if not connector_allows_preemption(self, preempted_req):
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:
@@ -1368,19 +1372,12 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
             # new blocks. Resolve its current table only when the connector reads it.
             block_state_req_ids = set(num_scheduled_tokens)
             block_state_req_ids.update(req_id for req_id in boundary_state_offloads if req_id in self.requests)
-            if vllm_version_is("0.35.0"):
-                kv_connector_block_state = KVConnectorBlockState(
-                    req_ids=block_state_req_ids,
-                    resolve_block_ids=self.kv_cache_manager.get_block_ids,
-                    boundary_state_offloads=boundary_state_offloads,
-                )
-            else:
-                kv_connector_block_state = KVConnectorBlockState(
-                    req_ids=block_state_req_ids,
-                    resolve_block_ids=self.kv_cache_manager.get_block_ids,
-                    boundary_state_offloads=boundary_state_offloads,
-                    has_inflight_sync_kv_loads=bool(self._sync_kv_load_blocks),
-                )
+            kv_connector_block_state = make_kv_connector_block_state(
+                req_ids=block_state_req_ids,
+                resolve_block_ids=self.kv_cache_manager.get_block_ids,
+                boundary_state_offloads=boundary_state_offloads,
+                has_inflight_sync_kv_loads=bool(getattr(self, "_sync_kv_load_blocks", {})),
+            )
 
         schedule_metadata.update(take_step_cache_operations(self))
 

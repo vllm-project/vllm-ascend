@@ -4,6 +4,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import copy
+from inspect import signature
 from typing import Any
 
 import torch
@@ -33,6 +34,8 @@ from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSampl
 
 from .aclgraph import DFlyAclGraphManager
 from .target_reuse import AscendDFlyTargetReuse
+
+_SAMPLE_DRAFT_ACCEPTS_LOGITS_AS_INPUT = "logits_as_input" in signature(DraftModelSpeculator.sample_draft).parameters
 
 
 def _get_draft_quant_config(config: VllmConfig):
@@ -302,6 +305,9 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
             del slot_hidden, lc_low
             batch = sample_in.hidden.shape[0] if isinstance(sample_in, LocalHeadInputs) else sample_in.shape[0]
             pos = self.anchors[:batch] + step
+            sample_kwargs: dict[str, Any] = (
+                {"logits_as_input": logits_as_input} if _SAMPLE_DRAFT_ACCEPTS_LOGITS_AS_INPUT else {}
+            )
             return self.sample_draft(
                 sample_in,
                 pos,
@@ -310,7 +316,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
                 self.seeds,
                 self._step_cols[step],
                 self.draft_logits,
-                logits_as_input=logits_as_input,
+                **sample_kwargs,
             )
 
     @contextmanager

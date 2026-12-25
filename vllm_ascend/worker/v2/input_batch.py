@@ -18,7 +18,8 @@
 #
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
-from typing import TypedDict
+from inspect import signature
+from typing import Any, TypedDict
 
 import numpy as np
 import torch
@@ -31,6 +32,10 @@ from vllm_ascend.utils import vllm_version_is
 
 if not vllm_version_is("0.35.0"):
     from vllm.model_executor.layers.mamba.checkpoint import align_mamba_prefill_checkpoints
+
+_INPUT_BATCH_MAKE_DUMMY_HAS_NUM_REQS_AFTER_PADDING = (
+    "num_reqs_after_padding" in signature(InputBatch.make_dummy).parameters
+)
 
 
 class _MambaPrefillCheckpointFields(TypedDict, total=False):
@@ -126,21 +131,21 @@ class AscendInputBatch(InputBatch):
             # PIECEWISE pads model inputs without adding scheduled queries.
             num_reqs, num_tokens = input_buffers.dummy_batch_shape
             assert num_tokens <= num_tokens_after_padding
+        main_kwargs: dict[str, Any] = {}
+        if not vllm_version_is("0.35.0"):
+            main_kwargs = {
+                "uniform_token_count": uniform_token_count,
+                "is_prefill": is_prefill,
+            }
+            if _INPUT_BATCH_MAKE_DUMMY_HAS_NUM_REQS_AFTER_PADDING:
+                main_kwargs["num_reqs_after_padding"] = num_reqs_after_padding
         input_batch = InputBatch.make_dummy(
             num_reqs,
             num_tokens,
             input_buffers,
             max_query_len=max_query_len,
             is_padding=is_padding,
-            **(
-                {}
-                if vllm_version_is("0.35.0")
-                else {
-                    "uniform_token_count": uniform_token_count,
-                    "is_prefill": is_prefill,
-                    "num_reqs_after_padding": num_reqs_after_padding,
-                }
-            ),
+            **main_kwargs,
         )
         if num_tokens_after_padding != num_tokens:
             input_batch.num_tokens_after_padding = num_tokens_after_padding
