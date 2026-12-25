@@ -145,6 +145,39 @@ view offsets rather than by token or batch shapes; the other launch arguments
 were already compile-time constants before this change. No warmup registration
 is added.
 
+### Optional MXFP8 hot rows on Ascend A5
+
+With `HOT_SLOTS=0`, the Host-UVA gather compiles without a tag probe.
+Otherwise, it indexes an int32 tag array by `global_id & (HOT_SLOTS - 1)`.
+Only a valid full-ID match selects the device code and E8M0 scale pointers.
+A collision reads both payloads from the original host chunk. Invalid IDs
+produce zeros. Both paths share the BF16 dequantization and output layout.
+
+The eager lookup stream copies at most 2,048 sampled token positions per
+source into pinned memory. One CPU worker per table processes a sample
+only after the copy event is complete. A busy worker defers sampling.
+The step and token budgets count nonempty lookup calls and token slots
+per source, including padding in the distributed case. Voting excludes
+invalid IDs and rows outside the rank's head ranges.
+
+- Fast fills require two steps and 8,192 token slots. They never evict a
+  resident. Initial learning ends at 80% occupancy or after eight windows
+  with fewer than 128 new slots each.
+- Slow votes require eight steps and 32,768 slots. Candidates compete by
+  frequency gain over the incumbent in two sampled windows. An eviction
+  requires at least four votes and a gain of at least two. At most 2,048
+  slow winners take priority within a combined limit of 16,384 updates.
+- A sampled hit-rate drop of at least 12 percentage points from the moving
+  average for three consecutive windows reopens fast filling for up to
+  24 windows below 98% occupancy. A 12-window cooldown limits churn.
+
+The refill kernel launches one program per winning slot and copies raw
+bytes. It specializes on chunk size, width and slot count. Its first launch
+may incur JIT cost. The next gather follows the refill on the same stream.
+A stream change waits for the previous stream. Reload and teardown drain
+outstanding work before dropping the cache. The host table remains the
+source of truth. Neither the checkpoint nor the KV cache stores these tags.
+
 ### Host lookup parameters and validation
 
 `gather_dequantize_host_uva` in `models/deepseek_v41/engram/npu.py` is the

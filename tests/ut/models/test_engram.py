@@ -1072,9 +1072,12 @@ def test_shared_weight_update_only_owner_writes(monkeypatch, rank):
     _update_active(monkeypatch)
     gather = Mock()
     monkeypatch.setattr(embedding_mod.dist, "all_gather_object", gather)
+    table._hot_rows = hot = Mock()
 
     table._weight_loader(table.weight, payload)
 
+    assert table._hot_rows is None
+    hot.close.assert_called_once_with()
     expected = _loader_slice(payload) if rank == 0 else torch.zeros_like(table.weight)
     torch.testing.assert_close(table.weight, expected)
     gather.assert_called_once_with([None, None], None, group=table._shared_group.cpu_group)
@@ -1140,3 +1143,210 @@ def test_update_payload_must_be_the_full_table(monkeypatch):
 
     with pytest.raises(ValueError, match="must be the full table"):
         table._weight_loader(table.weight, shard)
+
+
+@pytest.mark.parametrize("slots", [0, -1, 3, True, "4", 2**27])
+def test_hot_rows_reject_invalid_sizes(slots):
+    from vllm_ascend.models.deepseek_v41.engram.hot_rows import EngramHotRows
+
+    codes = torch.empty(8, 32, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(8, 1, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="power of two"):
+        EngramHotRows(slots, codes, scales, torch.device("cpu"))
+
+
+def test_hot_rows_rebuild_empty_after_invalidation(monkeypatch):
+    stream = Mock()
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=Mock, current_stream=lambda device: stream), raising=False)
+    table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
+    torch.nn.Module.__init__(table)
+    table.vocab_start_idx, table.dp_size, table.hot_row_slots = 0, 1, 4
+    table._codes_uva = SimpleNamespace(tensor=torch.empty(8, 32, dtype=torch.float8_e4m3fn), ptrs=torch.empty(1))
+    table._scales_uva = SimpleNamespace(tensor=torch.empty(8, 1, dtype=torch.uint8))
+    table.prepare_hot_rows()
+    previous = table._hot_rows
+    assert previous.tags.tolist() == [-1] * 4
+    previous.tags[1] = 5
+    table.prepare_hot_rows()
+    assert table._hot_rows is previous
+    table._invalidate_hot_rows()
+    stream.synchronize.assert_called_once_with()
+    assert previous.refresh.closed and table._hot_rows is None
+    table.prepare_hot_rows()
+    assert table._hot_rows is not previous
+    assert table._hot_rows.tags.tolist() == [-1] * 4
+    table._invalidate_hot_rows()
+
+
+def test_hot_rows_fast_fill_reserves_winners_without_eviction():
+    import numpy as np
+
+    from vllm_ascend.models.deepseek_v41.engram.hot_rows import _MAX_FILLS, _RecentRows
+
+    slots = 2 * _MAX_FILLS
+    tags = np.full(slots, -1, np.int32)
+    tags[0] = 0
+    policy = _RecentRows(tags, slots * 2)
+    assert not policy.select(np.array([-1, 2**32 + 1, 2 * slots]), slow=False).size
+    rows = np.arange(slots, 2 * slots)
+    changes = policy.select(rows, slow=False)
+    assert changes.size == np.unique(changes % slots).size == _MAX_FILLS
+    assert slots not in changes
+    policy.tags[changes % slots] = changes
+    # Row 2 competes with slots+2. Slow winners take precedence over fast fills.
+    policy = _RecentRows(tags, slots * 2)
+    changes = policy.select(np.array([2] * 10 + [slots + 2, slots + 3, 4, 3]))
+    assert changes.tolist() == [2, 4, 3]
+    assert policy.occupied == 4
+
+
+def test_hot_rows_relearn_only_after_sustained_shift():
+    import numpy as np
+
+    from vllm_ascend.models.deepseek_v41.engram.hot_rows import _RecentRows
+
+    policy = _RecentRows(np.full(1024, -1, np.int32), 2048)
+    policy._observe(0.75, 820)
+    assert not policy.learning
+    for rate in (0.55, 0.55, 0.75, 0.55, 0.55):
+        policy._observe(rate, 0)
+        assert not policy.learning
+    policy._observe(0.55, 0)
+    assert policy.learning
+    for _ in range(5):
+        policy._observe(0.55, 0)
+    assert not policy.learning
+    for _ in range(12):
+        policy._observe(0.0, 0)
+        assert not policy.learning
+
+
+def test_dynamic_hot_rows_use_two_samples_and_reject_invalid_ids():
+    import numpy as np
+
+    from vllm_ascend.models.deepseek_v41.engram.hot_rows import _RecentRows
+
+    policy = _RecentRows(np.array([-1, 1, -1, -1], dtype=np.int32), 16)
+    policy.cold = False
+    # 1 and 5 compete. Masked and out-of-range IDs cannot win by int32 wrap.
+    assert policy.select(np.array([1, 1, 5, 5, 7, -1, -1, 2**32 + 2, 2**32 + 2])).size == 0
+    assert policy.prev_rows.tolist() == [1, 5, 7]
+    # Neither a single new read nor a one-vote lead can evict the incumbent.
+    assert policy.select(np.array([5, 2])).size == 0
+    winners = policy.select(np.array([5, 5, 5, 2, 3]))
+    assert winners.tolist() == [5, 2]
+    policy.tags[winners % 4] = winners
+    # A repeated entry only survives two sampled windows.
+    assert policy.select(np.array([1, 1, 1])).size == 0
+    assert policy.select(np.array([1])).tolist() == [1]
+
+
+def test_dynamic_hot_rows_bound_refills_and_break_slot_ties():
+    import numpy as np
+
+    from vllm_ascend.models.deepseek_v41.engram.hot_rows import _MAX_REPLACEMENTS, _RecentRows
+
+    slots = _MAX_REPLACEMENTS * 2
+    policy = _RecentRows(np.full(slots, -1, dtype=np.int32), slots * 2)
+    policy.cold = False
+    sample = np.concatenate((np.arange(slots * 2).repeat(4), [slots * 2 - 1]))
+    selected = policy.select(sample)
+    assert selected.size == _MAX_REPLACEMENTS
+    assert np.unique(selected % slots).size == selected.size
+    assert selected[0] == slots * 2 - 1
+    assert selected[1:].tolist() == list(range(_MAX_REPLACEMENTS - 1))
+
+
+def test_dynamic_hot_rows_disjoint_owners_and_collisions():
+    import numpy as np
+
+    from vllm_ascend.models.deepseek_v41.engram.hot_rows import HotRowShard, _RecentRows
+
+    sizes = tuple(range(11, 35))
+    boundaries = np.cumsum((0, *sizes))
+    seen = set()
+    for rank in range(8):
+        shard = HotRowShard.for_rank(sizes, 8, rank)
+        expected = [i for head in (rank, rank + 8, rank + 16) for i in range(boundaries[head], boundaries[head + 1])]
+        sample = np.array([-1, *range(sum(sizes)), sum(sizes), 2**32 + expected[0]])
+        assert sample[shard.owns(sample)].tolist() == expected
+        assert seen.isdisjoint(expected)
+        seen.update(expected)
+        policy = _RecentRows(np.full(8, -1, np.int32), sum(sizes), shard)
+        first = expected[0]
+        adjacent = int(boundaries[rank + 1])
+        winners = policy.select(np.array([first, adjacent, -1, 2**32 + first + 1]).repeat(8))
+        assert winners.tolist() == [first]
+        policy.tags[winners % 8] = winners
+        challenger = np.full(8, first + 8)
+        assert policy.select(challenger).size == 0
+        assert policy.select(challenger).tolist() == [first + 8]
+    assert seen == set(range(sum(sizes)))
+
+
+def test_dynamic_hot_rows_age_quiet_windows_and_resume():
+    import numpy as np
+
+    from vllm_ascend.models.deepseek_v41.engram.hot_rows import HotRowShard, _RecentRows, _RefreshClock
+
+    clock = _RefreshClock()
+    for i in range(1, 9):
+        clock.advance(4096)
+        window = clock.take(4096, learning=True)
+        if i % 2:
+            assert window is None
+        else:
+            assert window is not None and window[0] == (i == 8)
+    assert clock.vote_offset == 2048
+    for _ in range(31):
+        clock.advance(1024)
+        assert clock.take(1024, learning=False) is None
+    clock.advance(1024)
+    assert clock.take(0, learning=False) is None
+    assert clock.take(1024, learning=False) == (True, slice(0, 1024))
+    shard = HotRowShard.for_rank((16,) * 24, 8, 0)
+    policy = _RecentRows(np.arange(16, dtype=np.int32), 384, shard)
+    stable = np.zeros(16, np.int32)
+    for _ in range(4):
+        assert not policy.select(stable).size
+    assert policy.skipped_last
+    assert not policy.select(stable).size
+    assert not policy.skipped_last
+    assert policy.select(stable + 129).tolist() == [129]
+
+
+def test_hot_shard_rejects_partial_groups():
+    from vllm_ascend.models.deepseek_v41.engram.hot_rows import HotRowShard
+
+    for sizes, rank in [((4,) * 23, 0), ((4,) * 24, 8), ((0,) * 24, 1)]:
+        with pytest.raises(ValueError, match="head groups"):
+            HotRowShard.for_rank(sizes, 8, rank)
+
+
+def test_hot_shard_keeps_global_host_ids_and_returns_local_tokens(monkeypatch):
+    table = object.__new__(embedding_mod.AscendParallelEngramEmbedding)
+    torch.nn.Module.__init__(table)
+    table._shared_group = SimpleNamespace(rank_in_group=1, world_size=2)
+    table._offload_pool = None
+    table._codes_uva, table._scales_uva = object(), object()
+    table.tp_size = table.dp_size = 1
+    table.edp_row_sharded = False
+    table.vocab_start_idx, table.vocab_end_idx = 0, 16
+    table.head_start, table.part_n_hash_cols = 0, 4
+    table.n_hash_cols, table.dim = 4, 2
+    table.shard_hot_rows((2, 3, 4, 7), 2)
+
+    def lookup(codes, scales, ids, *, output, head_start, local_heads, pad_heads, vocab_start, vocab_end, hot_rows):
+        assert (head_start, local_heads, pad_heads, vocab_start, vocab_end) == (0, 2, 2, 0, 16)
+        output.copy_(ids[:, head_start:].reshape(-1, 1))
+
+    def exchange(rows, count, *, interleaved):
+        assert interleaved
+        assert rows[:, :, 0].tolist() == [[2, 10], [3, 12], [4, 15], [-1, -1]]
+        local = rows[2 : 2 + count]
+        return torch.stack((torch.zeros_like(local), local), dim=2).flatten(1, 2)
+
+    monkeypatch.setattr(embedding_mod, "gather_dequantize_host_uva", lookup)
+    monkeypatch.setattr(embedding_mod, "exchange_engram_rows", exchange)
+    gathered = torch.tensor([[0, 2, 5, 10], [1, 3, 6, 12], [0, 4, 8, 15], [-1] * 4])
+    assert table.embed_gathered(gathered, 1)[0, :, 0].tolist() == [0, 4, 0, 15]

@@ -473,6 +473,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
         shared_pool_endpoint=["pool"],
         shared_pool_identity="model-a",
         shared_config=types.SimpleNamespace(timeout_seconds=None),
+        get_ascend_config=lambda: types.SimpleNamespace(engram_hot_rows=None),
         should_use_deep_ep_host_offload=lambda *args, **kwargs: False,
         offload_config=None,
         cpu_offload=True,
@@ -494,7 +495,8 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
 
 
 @pytest.mark.parametrize("dp_shared_memory", [False, True])
-def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
+@pytest.mark.parametrize("hot_rows", [None, {0: 8}])
+def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory, hot_rows):
     path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/deepseek_v41/model.py"
     model = next(
         n for n in ast.parse(path.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "DeepseekV41Model"
@@ -561,14 +563,15 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
         torch=torch,
         AscendParallelEngramEmbedding=Embedding,
         preflight_engram_checkpoint=lambda *args: None,
-        engram_storage_dtype=lambda *args: torch.int8,
+        engram_storage_dtype=lambda *args: torch.float8_e4m3fn if hot_rows else torch.int8,
         get_current_hardware_profile=lambda: types.SimpleNamespace(
-            supports=lambda capability: capability == "host_vmm"
+            supports=lambda capability: capability in ("host_vmm", "mxfp8")
         ),
         HardwareCapability=types.SimpleNamespace(ENGRAM_MXFP8="mxfp8", ENGRAM_LOCAL_HOST_VMM="host_vmm"),
         remote_reader=None,
-        should_use_deep_ep_host_offload=lambda *args, **kwargs: False,
-        get_ascend_config=lambda: types.SimpleNamespace(multistream_engram_overlap=False),
+        # Explicit hot rows must take precedence over automatic DeepEP selection.
+        should_use_deep_ep_host_offload=lambda *args, **kwargs: hot_rows is not None,
+        get_ascend_config=lambda: types.SimpleNamespace(multistream_engram_overlap=False, engram_hot_rows=hot_rows),
         EngramSharedInitError=type("EngramSharedInitError", (RuntimeError,), {}),
         get_rotation_path=lambda _: "rotation",
         load_engram_rotation_block=lambda *args: rotation,
@@ -585,6 +588,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     options = embedding_options[0]
     assert options.get("local_vmm", False) is False
     assert options["deep_ep_offload"] is False
+    assert getattr(layer.engram.embed_tokens, "hot_row_slots", None) == (8 if hot_rows else None)
     assert options["dp_shared_memory"] is dp_shared_memory
     assert options["offload_pool"] is None
     assert options["remote_reader"] is None

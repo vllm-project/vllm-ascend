@@ -74,6 +74,8 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
+| `engram_hot_rows` | dict[int, int] | `None` | Map layer IDs to per-rank MXFP8 cache sizes in rows on A5. See <a href="#engram_hot_rows">engram_hot_rows</a>. |
+| `engram_hot_rows_sharded` | bool | `False` | Distribute hash heads across synchronized DP ranks using interleaved ownership. |
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
@@ -130,6 +132,46 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+<span id="engram_hot_rows"></span>**engram_hot_rows**
+
+For DeepSeek V4.1 Prefill with repeated n-grams, keep a bounded set of
+frequently read MXFP8 Engram rows on each Ascend A5 NPU. The full table
+stays in CPU memory. Each cache starts empty and learns from sampled lookups.
+Omit both hot row options to keep the existing backend selection.
+
+For example, to allocate 2,097,152 slots per rank in each of layers 1 and 14,
+add these arguments to an eager deployment with TP, PCP and PP set to 1.
+
+```bash
+--enforce-eager \
+--additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":true},"engram_hot_rows":{"1":2097152,"14":2097152},"multistream_engram_overlap":true}'
+```
+
+Each layer needs a positive power-of-two slot count. A slot stores one
+byte per value, one scale byte per 32 values and a four-byte row ID.
+At width 256 the example reserves 1,072 MiB per rank for payloads and tags,
+before allocator overhead and temporary buffers. The allocation precedes
+KV cache sizing and may reduce KV capacity. Reduce the slot counts if needed.
+
+The option selects local registered host memory even if DeepEP host offload
+is available. Use checkpoint weights and disable sleep mode. Embedded and
+standalone pools are unsupported. For DP greater than one, enable
+`dp_shared_memory`. By default, each rank caches rows for its own tokens.
+Ranks may cache the same row. No extra lookup collectives are required.
+
+To trade communication for disjoint residency, also set
+`"engram_hot_rows_sharded":true` in the same JSON object. Enable expert
+parallelism, configure every Engram layer and use a single node-local DP
+group of at least two ranks. Each layer's head count must divide evenly
+among the ranks. With 24 heads and eight ranks, rank `r` handles heads
+`r`, `r + 8` and `r + 16`. All ranks participate in gathering IDs and
+returning rows, including ranks without local tokens.
+
+Compare input throughput and time to first token on identical traffic,
+including cold starts and low-reuse inputs. Sampling, tag probes and
+cross-rank exchanges can cost more than the avoided host reads.
+Engram row reuse is independent of prefix caching.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 
