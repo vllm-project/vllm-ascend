@@ -1348,7 +1348,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
             ownership = attn_metadata.cache_writer_ownership
-            if ownership is not None:
+            has_ownership = isinstance(ownership, CacheWriterOwnership)
+            if has_ownership:
                 if ownership.num_tokens != attn_metadata.num_actual_tokens:
                     raise ValueError(
                         f"cache writer ownership covers {ownership.num_tokens} tokens, "
@@ -1357,7 +1358,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 key_to_cache, value_to_cache, slots_to_cache = select_backend_cache_inputs(
                     ownership, key_to_cache, value_to_cache, slots_to_cache
                 )
-            if ownership is None or ownership.num_backend_tokens > 0:
+            if not has_ownership or ownership.num_backend_tokens > 0:
                 DeviceOperator.reshape_and_cache(
                     key=key_to_cache,
                     value=value_to_cache,
