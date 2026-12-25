@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 import sys
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm_ascend.distributed.expert_transfer import memfabric
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import HostExpertStore
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import TorchExpertTransfer
 
@@ -48,7 +50,8 @@ def test_native_storage_chunking_transfer_and_full_pool(expert_factory, manager_
             assert tensor.data_ptr() == addresses[name]
 
 
-def test_nz_transfer_counts_physical_padding_and_slot_offset(native_runtime):
+@pytest.mark.parametrize("first", [0, 2])
+def test_nz_transfer_counts_physical_padding_and_slot_offset(native_runtime, first):
     source = torch.arange(12, dtype=torch.float32).reshape(1, 2, 6)[..., :3]
     adapter = SimpleNamespace(load_experts=lambda *_: {"weight": source})
     store = HostExpertStore(SimpleNamespace(local_num_experts=1), ("weight",))
@@ -57,7 +60,11 @@ def test_nz_transfer_counts_physical_padding_and_slot_offset(native_runtime):
     assert source.numel() * source.element_size() == 24
     assert store.prepared["weight"].expert_bytes == 48
     destination = torch.zeros(3, 2, 6, dtype=torch.float32)
-    TorchExpertTransfer.copy_experts(adapter, store, {"weight": destination}, ((0, 2),), "cpu")
+    if first:
+        layer = SimpleNamespace(local_num_experts=3, weight=torch.zeros(2, 2, 6)[..., :3])
+        store = HostExpertStore(layer, ("weight",))
+        store.prepare_suffix(layer, SimpleNamespace(weight=source), first)
+    TorchExpertTransfer.copy_experts(adapter, store, {"weight": destination}, ((first, 2),), "cpu")
     assert not destination[:2].count_nonzero()
     torch.testing.assert_close(destination[2].reshape(-1), torch.arange(12, dtype=torch.float32))
 
@@ -114,3 +121,15 @@ def test_native_storage_rejects_inconsistent_expert_sizes_before_copy(native_run
     assert copy.call_args.args[1] == 48
     assert store.prepared == {}
     assert "weight" in store.tensors
+
+
+@pytest.mark.parametrize("kb,flags", [(2048, "ht"), (4, "ht"), (2048, "hg")])
+def test_memfabric_requires_explicit_hugepages(monkeypatch, kb, flags):
+    smaps = f"0-1000 rw-p 0 00:00 0\nKernelPageSize: {kb} kB\nVmFlags: rd wr {flags}\n"
+    monkeypatch.setattr(memfabric, "open", lambda *a, **kw: StringIO(smaps), raising=False)
+    buffers = {8: torch.empty(16, dtype=torch.uint8)}
+    if kb == 2048 and flags == "ht":
+        memfabric.verify_hugetlb(buffers)
+    else:
+        with pytest.raises(RuntimeError, match="HugeTLB"):
+            memfabric.verify_hugetlb(buffers)

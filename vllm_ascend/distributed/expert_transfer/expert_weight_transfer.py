@@ -7,25 +7,19 @@ ACL_MEMCPY_HOST_TO_DEVICE = 1
 ACL_MEMCPY_DEVICE_TO_HOST = 2
 ACL_MEMCPY_DEVICE_TO_DEVICE = 3
 
-# Destination, source, physical byte count and ACL direction.
-CopyRecord = tuple[int, int, int, int]
 
-
-def copy_physical(dst, src, nbytes: int, direction: int, *, dst_offset=0, src_offset=0) -> None:
+def copy_physical(dst, src, nbytes: int, direction: int, *, src_offset=0) -> None:
     """Synchronous loading only. The caller fences producers before reading native storage."""
     import acl  # type: ignore[import-not-found]
 
-    if nbytes <= 0 or min(src_offset, dst_offset) < 0:
-        raise ValueError("invalid expert copy range")
-    for tensor, offset in ((src, src_offset), (dst, dst_offset)):
+    for tensor, offset in ((src, src_offset), (dst, 0)):
         storage = tensor.untyped_storage()
         start = tensor.data_ptr() - storage.data_ptr() + offset
-        if start < 0 or start + nbytes > storage.nbytes():
+        if offset < 0 or not 0 < nbytes <= storage.nbytes() - start:
             raise ValueError("expert copy exceeds physical storage")
-    error = acl.rt.memcpy(dst.data_ptr() + dst_offset, nbytes, src.data_ptr() + src_offset, nbytes, direction)
+    error = acl.rt.memcpy(dst.data_ptr(), nbytes, src.data_ptr() + src_offset, nbytes, direction)
     if error:
-        kind = "device-to-host" if direction == ACL_MEMCPY_DEVICE_TO_HOST else "device-to-device"
-        raise RuntimeError(f"expert preparation {kind} copy failed: ACL error {error}")
+        raise RuntimeError(f"expert copy failed: ACL error {error}")
 
 
 def verify_physical(expected, target, offset, scratch):
@@ -38,15 +32,12 @@ def verify_physical(expected, target, offset, scratch):
             raise RuntimeError(f"expert split failed byte verification at offset {offset + start}")
 
 
-def submit_acl(records: list[CopyRecord], stream, *, stream_handle=None) -> None:
+def submit_acl(records, stream) -> None:
     """Enqueue a coalesced native batch. The owning pool fences any partial failure."""
     import acl  # type: ignore[import-not-found]
 
-    if not records:
-        return
-    handle = stream.npu_stream if stream_handle is None else stream_handle
     for dst, src, size, direction in records:
-        error = acl.rt.memcpy_async(dst, size, src, size, direction, handle)
+        error = acl.rt.memcpy_async(dst, size, src, size, direction, stream.npu_stream)
         if error:
             kind = "host" if direction == ACL_MEMCPY_HOST_TO_DEVICE else "device"
             raise RuntimeError(f"asynchronous expert {kind} copy failed: ACL error {error}")
@@ -100,12 +91,9 @@ class TorchExpertTransfer:
 
     @staticmethod
     def _copy_parameters(host_store, destination_weights, expert_loads, resident_weights, resident_loads):
-        parameters: list[CopyRecord] = []
+        parameters: list[tuple[int, int, int, int]] = []
         for name, prepared in host_store.prepared.items():
-            target = destination_weights[name]
-            if target.storage_offset() or target.shape[0] * prepared.expert_bytes > target.untyped_storage().nbytes():
-                raise ValueError(f"invalid destination storage for {name}")
-            destination = target.data_ptr()
+            destination = destination_weights[name].untyped_storage().data_ptr()
             expert_bytes = prepared.expert_bytes
             copies = []
             for expert_id, slot in expert_loads:
@@ -113,18 +101,14 @@ class TorchExpertTransfer:
                 copies.append((slot, chunk.data_ptr() + row * expert_bytes, ACL_MEMCPY_HOST_TO_DEVICE, chunk))
             if resident_loads:
                 resident = resident_weights[name]
-                if resident.storage_offset() or resident.shape[0] * expert_bytes > resident.untyped_storage().nbytes():
-                    raise ValueError(f"invalid resident storage for {name}")
-                if any(not 0 <= src < resident.shape[0] for src, _ in resident_loads):
-                    raise ValueError(f"invalid resident row for {name}")
-                source = resident.data_ptr()
+                source = resident.untyped_storage().data_ptr()
                 copies.extend(
                     (dst, source + src * expert_bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, resident)
                     for src, dst in resident_loads
                 )
             previous_source = None
             for slot, source, direction, allocation in copies:
-                if not 0 <= slot < target.shape[0]:
+                if not 0 <= slot < destination_weights[name].shape[0]:
                     raise ValueError(f"invalid destination row for {name}")
                 destination_ptr = destination + slot * expert_bytes
                 # Merge only adjacent slots within one source allocation and tensor.

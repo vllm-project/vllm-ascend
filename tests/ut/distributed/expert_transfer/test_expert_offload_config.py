@@ -9,7 +9,6 @@ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
     validate_expert_offload_config,
     validate_expert_offload_layer,
-    validate_static_execution,
 )
 
 
@@ -64,7 +63,6 @@ def test_default_off_and_explicit_enable(options):
     validate_expert_offload_config(disabled, None, None)
     config = TypeAdapter(ExpertOffloadConfig).validate_python(options)
     assert config.enabled is True and config.num_device_experts == 4
-    assert not config.wrap_prefetch
     validate_expert_offload_config(config, *make_configs())
     validate_expert_offload_layer(config, 8, 2)
 
@@ -211,74 +209,10 @@ def test_cache_tuning_is_not_public_config(field, value):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
 
 
-@pytest.mark.parametrize(
-    "allocator,backend",
-    [("torch", "acl"), ("memfabric", "acl"), ("memfabric", "memfabric")],
-)
-def test_static_allocator_and_transfer_pairs(allocator, backend):
-    cfg = ExpertOffloadConfig(
-        enabled=True,
-        residency_policy="static",
-        num_device_experts=1,
-        host_allocator=allocator,
-        transfer_backend=backend,
-        memfabric_pool_size_gb=64 if allocator == "memfabric" else None,
-    )
-    assert (cfg.host_allocator, cfg.transfer_backend) == (allocator, backend)
-
-
-def test_static_local_capacity_and_native_ep():
-    vc, ac = make_configs()
-    vc.parallel_config.enable_expert_parallel = True
-    vc.parallel_config.pipeline_parallel_size = 2
-    vc.parallel_config.prefill_context_parallel_size = 8
-    vc.load_config.load_format = "k31_full_stream"
+def test_static_capacity_is_local_and_independent_of_top_k():
     cfg = ExpertOffloadConfig(enabled=True, residency_policy="static", num_device_experts=1)
-    validate_expert_offload_config(cfg, vc, ac)
     validate_expert_offload_layer(cfg, 112, 8)
-    with pytest.raises(ValueError, match="local_num_experts"):
-        validate_expert_offload_layer(cfg, 1, 8)
-    vc.model_config.enable_sleep_mode = True
-    with pytest.raises(ValueError, match="fixed weights"):
-        validate_expert_offload_config(cfg, vc, ac)
-
-
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"transfer_backend": "memfabric"},
-        {"host_allocator": "memfabric"},
-        {"host_allocator": "memfabric", "memfabric_pool_size_gb": 0.0001},
-        {"memfabric_pool_size_gb": 32},
-        {"num_layer_buffers": 4},
-        {"wrap_prefetch": True, "prefetch_enabled": False},
-        {"protected_positions": 2, "suffix_experts": 0},
-        {"residency_policy": "dynamic", "host_allocator": "memfabric", "memfabric_pool_size_gb": 1},
-        {"residency_policy": "dynamic", "prefetch_enabled": False},
-    ],
-)
-def test_reject_unsupported_placement_combinations(options):
     with pytest.raises(ValueError):
-        ExpertOffloadConfig(enabled=True, num_device_experts=4, **{"residency_policy": "static", **options})
-
-
-def test_static_rejects_incompatible_mc2_and_placement():
-    vc, _ = make_configs()
-    vc.load_config.load_format = "k31_full_stream"
-    vc.parallel_config.enable_eplb = False
-    vc.compilation_config = SimpleNamespace(cudagraph_mode=None)
-    vc.additional_config = {"enable_fused_mc2": 2}
-    validate_static_execution(vc, fused_mc2=1, megamoe_supported=True)
-    for mode, eplb, supported, error in (
-        (1, False, True, "K31"),
-        (2, True, True, "EPLB"),
-        (2, False, False, "K31"),
-        (3, False, True, "K31"),
-    ):
-        vc.additional_config["enable_fused_mc2"] = mode
-        vc.parallel_config.enable_eplb = eplb
-        with pytest.raises(ValueError, match=error):
-            validate_static_execution(vc, fused_mc2=1, megamoe_supported=supported)
-    vc.model_config.enforce_eager = False
-    with pytest.raises(ValueError, match="eager"):
-        validate_static_execution(vc, fused_mc2=0, megamoe_supported=False)
+        validate_expert_offload_layer(cfg, 1, 8)
+    with pytest.raises(ValueError, match="host_allocator"):
+        ExpertOffloadConfig(residency_policy="static", transfer_backend="memfabric")

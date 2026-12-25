@@ -23,18 +23,16 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
 
     def __init__(self, native_method, moe_config, expert_offload_config: ExpertOffloadConfig) -> None:
         static = getattr(expert_offload_config, "residency_policy", None) == "static"
-        if isinstance(native_method, AscendFusedMoEMethod):
-            scheme = native_method.quant_method
-        elif static and getattr(native_method, "quant_type", None) == QuantType.NONE:
-            scheme = native_method
-        else:
+        if not static and not isinstance(native_method, AscendFusedMoEMethod):
             raise ValueError(
                 "selected quantization method does not support expert offload; "
                 "a supported Ascend quantized routed-expert scheme is required"
             )
-        if not static and scheme.quant_type not in (QuantType.W4A8MXFP, QuantType.W8A8MXFP):
-            raise ValueError(f"expert offload supports only W4A8-MXFP and W8A8-MXFP; got {scheme.quant_type}")
-        super().__init__(scheme, moe_config)
+        if not static and native_method.quant_method.quant_type not in (QuantType.W4A8MXFP, QuantType.W8A8MXFP):
+            raise ValueError(
+                f"expert offload supports only W4A8-MXFP and W8A8-MXFP; got {native_method.quant_method.quant_type}"
+            )
+        super().__init__(getattr(native_method, "quant_method", native_method), moe_config)
         self.expert_offload_config = expert_offload_config
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

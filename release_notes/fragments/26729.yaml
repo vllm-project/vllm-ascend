@@ -2,10 +2,6 @@ pr: 26729
 entries:
   - category: feature
     text: >-
-      Multi-device prefill can now keep a fixed number of experts per layer on each NPU
-      and store the rest in host memory. With eager execution on Model Runner V2, enable
-      `expert_offload_config`, set `residency_policy` to `"static"` and choose
-      `num_device_experts` per rank. Static placement requires CANN virtual memory
-      management and shares two device slots across layers. Set `wrap_prefetch` to
-      `true` to prefetch across batches. The optional `"memfabric"` allocator requires
-      2 MiB HugeTLB pages and read access to `/proc/self/smaps` for each worker.
+      Model Runner V2 now supports static expert offload across EP ranks with
+      `residency_policy="static"` and `--enforce-eager`. Set `num_device_experts`
+      per rank. The two shared VMM slots support optional cross-batch prefetch.

@@ -14,12 +14,9 @@ if TYPE_CHECKING:
 def validate_offload_options(options: ExpertOffloadConfig) -> None:
     if options.transfer_backend == "memfabric" and options.host_allocator != "memfabric":
         raise ValueError("memfabric transfers require host_allocator=memfabric")
-    if options.host_allocator == "memfabric":
-        size = options.memfabric_pool_size_gb
-        if size is None or not (size * 512).is_integer():
-            raise ValueError("memfabric_pool_size_gb must be specified and aligned to 2 MiB")
-    elif options.memfabric_pool_size_gb is not None:
-        raise ValueError("memfabric_pool_size_gb requires host_allocator=memfabric")
+    size = options.memfabric_pool_size_gb
+    if (size is not None) != (options.host_allocator == "memfabric") or (size and not (size * 512).is_integer()):
+        raise ValueError("only host_allocator=memfabric requires memfabric_pool_size_gb aligned to 2 MiB")
     if options.residency_policy == "dynamic":
         if options.host_allocator != "torch" or not options.prefetch_enabled or options.verify_split:
             raise ValueError("dynamic offload requires torch pinned memory and two prefetched layer buffers")
@@ -34,7 +31,7 @@ def validate_expert_offload_layer(expert_offload_config: ExpertOffloadConfig, nu
         return
     num_device_experts = expert_offload_config.num_device_experts
     if expert_offload_config.residency_policy == "static":
-        if num_device_experts is None or not 0 < num_device_experts < num_experts:
+        if num_device_experts is None or num_device_experts >= num_experts:
             raise ValueError("static offload requires 0 < num_device_experts < local_num_experts")
         return
     if num_device_experts is None or not top_k <= num_device_experts < num_experts:
@@ -59,8 +56,6 @@ def validate_expert_offload_config(
     if not expert_offload_config.enabled:
         return
     if expert_offload_config.residency_policy == "static":
-        # Fixed placement keeps native EP/PCP dispatch and K31 checkpoint loading.
-        # Validate the final normalized MC2 mode after AscendConfig derives it.
         offload = vllm_config.offload_config
         if offload.uva.cpu_offload_gb or offload.prefetch.offload_group_size:
             raise ValueError("expert offload cannot be combined with generic CPU weight offload")
@@ -176,12 +171,13 @@ def validate_expert_offload_config(
 
 
 def validate_static_execution(vllm_config, *, fused_mc2: int, megamoe_supported: bool) -> None:
-    if vllm_config.parallel_config.enable_eplb:
-        raise ValueError("static expert offload requires fixed expert placement, disable EPLB")
-    if getattr(vllm_config.parallel_config, "enable_dbo", False):
-        raise ValueError("overlapping forwards cannot share static expert buffers")
-    # The factory normalizes CANN MegaMoE (2) and dispatch_ffn_combine (1)
-    # to the same integer. Check the original request before accepting K31.
+    parallel = vllm_config.parallel_config
+    if parallel.enable_eplb or getattr(parallel, "enable_dbo", False) or vllm_config.lora_config is not None:
+        raise ValueError("static expert offload requires fixed placement without EPLB, overlapping forwards or LoRA")
+    mode = getattr(vllm_config.compilation_config, "cudagraph_mode", None)
+    if not vllm_config.model_config.enforce_eager or (mode is not None and mode.name != "NONE"):
+        raise ValueError("static expert offload requires eager execution (--enforce-eager)")
+    # Only the original mode 2 selects CANN MegaMoE after normalization to mode 1.
     if fused_mc2 and not (
         vllm_config.load_config.load_format == "k31_full_stream"
         and (vllm_config.additional_config or {}).get("enable_fused_mc2") == 2
@@ -189,10 +185,3 @@ def validate_static_execution(vllm_config, *, fused_mc2: int, megamoe_supported:
         and megamoe_supported
     ):
         raise ValueError("static expert offload requires unfused MC2 or K31 CANN MegaMoE (enable_fused_mc2=2)")
-    if vllm_config.lora_config is not None:
-        raise ValueError("MoE LoRA is incompatible with static expert offload")
-    if not getattr(getattr(vllm_config, "model_config", None), "enforce_eager", True):
-        raise ValueError("static expert offload requires --enforce-eager")
-    mode = getattr(vllm_config.compilation_config, "cudagraph_mode", None)
-    if mode is not None and mode.name != "NONE":
-        raise ValueError("static expert offload requires eager execution (--enforce-eager)")
