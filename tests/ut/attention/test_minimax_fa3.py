@@ -972,3 +972,25 @@ def test_qwen3_pcp_target_and_replicated_draft_select_fa3(selection, method, arc
         r.config.parallel_config.prefill_context_parallel_size = pcp
         r.selector.use_pcp = use_pcp
         assert "flash_attention_v3" in r.select()
+
+
+@pytest.mark.parametrize("fault", [None, "backbone", "int8", "pcp", "dcp", "pp", "head_size", "A2", "missing"])
+def test_qwen_dflash_a3_local_draft(selection, monkeypatch, fault):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A2 if fault == "A2" else r.profiles.AscendDeviceType.A3
+    monkeypatch.setitem(sys.modules, "vllm_ascend.device.hardware", r.profiles)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.device.device_config", NS(get_ascend_device_type=lambda: r.device))
+    target = NS(hf_config=NS(model_type="qwen3_5_moe", architectures=["Qwen3_5MoeForConditionalGeneration"]))
+    r.config.model_config = target
+    r.config.speculative_config = NS(
+        method="dflash", target_model_config=target, draft_model_config=NS(architectures=["DFlashDraftModel"])
+    )
+    r.config.cache_config.cache_dtype = "int8"
+    r.config.parallel_config.pipeline_parallel_size = 2 if fault == "pp" else 1
+    r.config.parallel_config.decode_context_parallel_size = 2 if fault == "dcp" else 1
+    r.selector.head_size = 256 if fault == "head_size" else 128
+    r.selector.kv_cache_dtype = "int8" if fault == "int8" else "auto"
+    r.selector.use_pcp = fault == "pcp"
+    r.installed = fault != "missing"
+    sys.modules["vllm.compilation"].backends.model_tag = "backbone" if fault == "backbone" else "dflash_head"
+    assert ("flash_attention_v3" in r.select()) == (fault is None)

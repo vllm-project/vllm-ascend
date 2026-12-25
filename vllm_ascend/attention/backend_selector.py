@@ -211,7 +211,17 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
 
     model_tag = getattr(backends, "model_tag", None)
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
-    if (
+    qwen_dflash = (
+        model_tag == "dflash_head"
+        and spec.method == "dflash"
+        and getattr(target_hf_config, "model_type", None) == "qwen3_5_moe"
+        and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
+        and selector.head_size == 128
+        and not getattr(selector, "use_pcp", False)
+        and config.parallel_config.pipeline_parallel_size == 1
+        and config.parallel_config.decode_context_parallel_size == 1
+    )
+    if qwen_dflash or (
         model_tag == "dspark_head"
         and getattr(target_hf_config, "supports_dspark_device_length_flash_attn", False) is True
     ):
