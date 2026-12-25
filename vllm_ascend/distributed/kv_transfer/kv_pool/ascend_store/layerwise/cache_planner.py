@@ -93,10 +93,29 @@ def get_layerwise_offload_config(kv_transfer_config: Any) -> dict[str, Any] | No
 
 class LayerwiseCachePlanner:
     @staticmethod
-    def can_reuse_spec(spec: KVCacheSpec, rules: SpecReuseRules | None) -> bool:
+    def can_reuse_spec(
+        spec: KVCacheSpec,
+        rules: SpecReuseRules | None,
+        *,
+        manager_cls: type | None = None,
+    ) -> bool:
         """Apply the rule for the concrete spec type, defaulting to false."""
-        # Normalize compat LegacyMambaSpec (the sole MambaSpec subclass) until Stage C/D removes it.
-        spec_type = MambaSpec if isinstance(spec, MambaSpec) else type(spec)
+        if manager_cls is not None:
+            from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
+
+            if manager_cls in (SlidingWindowManager, CircularBufferManager):
+                return False
+        # Normalize compat LegacyMambaSpec / FullAttentionSpec until bridge_attention_layout is removed.
+        from vllm.v1.kv_cache_interface import AttentionSpec
+
+        from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+
+        if isinstance(spec, MambaSpec):
+            spec_type = MambaSpec
+        elif type(spec) is FullAttentionSpec:
+            spec_type = AttentionSpec
+        else:
+            spec_type = type(spec)
         rule = False if rules is None else rules.get(spec_type, False)
         result = rule(spec) if callable(rule) else rule
         if not isinstance(result, bool):
@@ -155,7 +174,11 @@ class LayerwiseCachePlanner:
                 for entry_name in group.layer_names
                 if entry_name not in self.draft_names
                 and self.layer_id_by_entry[entry_name] not in independent
-                and self.can_reuse_spec(self.spec_by_entry[entry_name], self.spec_reuse_rules)
+                and self.can_reuse_spec(
+                    self.spec_by_entry[entry_name],
+                    self.spec_reuse_rules,
+                    manager_cls=group.manager_cls,
+                )
             }
         if reusable_entry_names:
             native_cache_views = get_cache_views(self.config, self.spec_by_entry)
