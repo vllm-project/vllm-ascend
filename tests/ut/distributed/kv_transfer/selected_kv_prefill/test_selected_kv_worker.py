@@ -469,10 +469,16 @@ def test_worker_reserves_after_pool_scaling(monkeypatch, patched_npu_env, source
     mp(worker_module, "set_current_vllm_config", lambda _: nullcontext())
     if source != "explicit":
         w.device, w.requested_memory, w.model_runner.model_memory_usage = "npu:0", available + 3500, 500
-        prof = ns(non_torch_increase=1000, torch_peak_increase=2000, weights_memory=500)
-        prof.before_profile, prof.after_profile = ns(torch_peak=0), ns(free_memory=phys)
+        prof = ns(
+            non_torch_increase=1000,
+            torch_peak_increase=2000,
+            total_consumed=1500,
+            non_kv_cache_memory=3500,
+            before_profile=ns(torch_peak=500),
+            after_profile=ns(free_memory=phys, torch_allocated=500),
+        )
         mp(worker_module, "memory_profiling", lambda *a, **kw: nullcontext(prof))
-        mp(torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 2000})
+        mp(torch.npu, "memory_stats", lambda _: {"allocated_bytes.all.peak": 2500})
     scaled = w._scale_kv_cache_memory_for_multi_group(available)
     assert scaled == available if unscaled else 0 < scaled < phys
     budget = w.determine_available_memory()
@@ -991,12 +997,13 @@ def test_selected_recv_thread_put_only_isolation_and_monotonic_suffix(grouped_wo
         load_abort_event=w._layer_load_aborted,
     )
     recv.check_step = lambda *_: None
+    recv._step_cancelled = threading.Event()
     recv.save_disabled = save_disabled = threading.Event()
-    assert not recv._cancelled() and not recv.is_fatal_or_cancelled() and not recv.layer_load_failed(0)
+    assert not recv._cancelled() and not recv.layer_load_failed(0)
 
     save_disabled.set()
     recv._load_abort_event.set()
-    assert not recv._cancelled() and not recv.is_fatal_or_cancelled() and not recv.has_load_error_or_abort()
+    assert not recv._cancelled()
 
     req = RM("r", 129, [[1], [1]], [b"k"], load_spec=LS(0, 128, True), ids_source=[[1], [1]])
     shared = ct.make_shared(np.array([1]), np.array([GVA], dtype=np.uint64))
@@ -1013,7 +1020,7 @@ def test_selected_recv_thread_put_only_isolation_and_monotonic_suffix(grouped_wo
     assert [recv.layer_load_failed(i) for i in range(4)] == [False, True, True, True]
 
     recv._step_cancelled.set()
-    assert recv._cancelled() and recv.is_fatal_or_cancelled()
+    assert recv._cancelled()
     recv.reset_step_state()
     assert not recv._step_cancelled.is_set() and not any(recv.layer_load_failed(i) for i in range(4))
 

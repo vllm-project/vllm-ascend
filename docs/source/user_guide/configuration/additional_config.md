@@ -511,21 +511,20 @@ keep their native SDMA transfers.
 - Selected KV loading applies to SFA models with layerwise main-KV buffer reuse (currently GLM SFA `glm_moe_dsa` and eligible non-KPool-only `glm5_next` layouts). DeepSeek V4 (`deepseek_v4`) and DeepSeek V4.1 (`deepseek_v41` / `deepseek_v41_text`) compressed DSA, as well as Kimi K3.1 (`kimi_k31`) paired caches, are unsupported and raise a configuration error at startup.
 - Leave selected KV loading disabled for GLM-5.3 (`glm5_next`) deployments that use only KPool indexer history. This layout is unsupported and raises a configuration error before workspace reservation.
 
-All reads, including layer prefetches, must finish within the 300-second
-layerwise read lease. The worker starts the timer at the first lease request
-for the step. It checks the deadline on the host before publishing the plan
-and before launching each direct read. These checks do not renew leases for
-queued work or guarantee that device reads finish before expiry. Native SDMA
-loads still use the MemCache SDK and its return status.
+All device reads, including prefetches, must finish within 300 seconds of
+the step's first lease request. Host checks cannot renew the lease or ensure
+that queued reads finish in time. Native SDMA relies on the MemCache SDK
+return status even after the local deadline.
 
-If the worker cannot confirm a live lease before publishing the plan, it
-falls back to native SDMA. If it detects expiry after publication, it skips
-the remaining direct reads, disables further saves for the step and reports
-the omitted blocks as load failures. With multiple KV cache groups,
-AscendStore logs these failures locally without scheduler recovery.
-Incomplete KV can cause incorrect output for the current request and later
-requests that reuse the prefix. Fatal transfer errors and synchronization
-failures still raise exceptions.
+Without a live lease, the worker falls back to full SDMA before publishing
+the plan. After publication, expiry stops new direct reads and further saves
+for the step. The worker reports load failures for blocks missing a direct
+read. Native GET or snapshot save failures can also affect other requests in
+the batch. With multiple KV cache groups, AscendStore logs flat block IDs
+locally because IDs can repeat across groups. It can still report failed
+requests to the scheduler. Incomplete KV can corrupt output for the current
+request and later requests that reuse the prefix. Fatal transfer and
+synchronization errors still raise exceptions.
 
 **Pipeline parallelism (PP)**
 

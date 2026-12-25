@@ -165,29 +165,25 @@ class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
     """Drain a cancelled step without permanently stopping the receive queue."""
 
     check_step: Callable[[LayerLoadTask], None]
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._step_cancelled = threading.Event()
-        self._first_failed_get_layer: int | None = None
+    _step_cancelled: threading.Event
+    _first_failed_get_layer: int | None = None
 
     def _cancelled(self) -> bool:
         return self._stopping.is_set() or self._step_cancelled.is_set()
-
-    def is_fatal_or_cancelled(self) -> bool:
-        return self._fatal_error is not None or self._cancelled()
-
-    def has_load_error_or_abort(self) -> bool:
-        """A failed, disabled or cancelled receive can signal completion without loading the slot."""
-        return self._fatal_error is not None or self.load_disabled.is_set() or self._cancelled()
 
     def reset_step_state(self) -> None:
         self._step_cancelled.clear()
         self._first_failed_get_layer = None
 
-    def _record_failed_get_layer(self, layer_id: int) -> None:
-        if self._first_failed_get_layer is None or layer_id < self._first_failed_get_layer:
+    def _record_failed_get_layer(self, layer_id: int) -> bool:
+        # A cancellation during a wait or SDMA needs only the native handler's
+        # completion signal. Return False only for a real GET failure.
+        if self._cancelled():
+            return True
+        # The receive queue processes layers in order and disables subsequent GETs.
+        if self._first_failed_get_layer is None:
             self._first_failed_get_layer = layer_id
+        return False
 
     def layer_load_failed(self, layer_id: int) -> bool:
         first = self._first_failed_get_layer
@@ -206,21 +202,11 @@ class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
         return False
 
     def _copy_gva_layers(self, data: LayerLoadTask) -> bool:
-        # The native handler reports False as a failed load. Cancellation
-        # only needs its completion event and queue accounting in finally.
         layer_id = data.layer_id
         if self._cancelled():
             return True
-        if not self._wait_for_reuse_saves(data):
-            if self._cancelled():
-                return True
-            self._record_failed_get_layer(layer_id)
-            return False
-        if self.load_disabled.is_set():
-            if self._cancelled():
-                return True
-            self._record_failed_get_layer(layer_id)
-            return False
+        if not self._wait_for_reuse_saves(data) or self.load_disabled.is_set():
+            return self._record_failed_get_layer(layer_id)
 
         all_gvas, all_addrs, all_sizes = [], [], []
         assert self.group_builders is not None
@@ -239,10 +225,7 @@ class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
 
         if all_gvas:
             if data.load_gate is not None and not self._wait_for_event(data.load_gate):
-                if self._cancelled():
-                    return True
-                self._record_failed_get_layer(layer_id)
-                return False
+                return self._record_failed_get_layer(layer_id)
             gvas = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
             addrs = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
             sizes = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
@@ -256,11 +239,7 @@ class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
                     "load_thread: layer=%d groups=%d blocks=%d res=%d", layer_id, len(all_gvas), len(gvas), res
                 )
             if res != 0:
-                # An abort may have arrived while SDMA was in flight.
-                if self._cancelled():
-                    return True
-                self._record_failed_get_layer(layer_id)
-                return False
+                return self._record_failed_get_layer(layer_id)
 
         if self._cancelled():
             return True
@@ -502,8 +481,9 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
     def _start_kv_transfer_threads(self) -> None:
         super()._start_kv_transfer_threads()
         assert self.kv_recv_thread is not None
-        self.kv_recv_thread.check_step = self._check_sdma_step
+        # Bind both before the first task. The native load_abort_event also reports soft failures.
         self.kv_recv_thread._step_cancelled = self._step_cancelled
+        self.kv_recv_thread.check_step = self._check_sdma_step
 
     def has_preparation_load_errors(self) -> bool:
         with self._invalid_block_ids_lock:
@@ -775,9 +755,10 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
         self._loads_retired = True
         self._step_leased_gva_meta.clear()
         # Reset the previous step's cancellation and per-layer GET failure state before preparation.
-        self._step_cancelled.clear()
         self._layer_load_aborted.clear()
-        if self.kv_recv_thread is not None:
+        if self.kv_recv_thread is None:
+            self._step_cancelled.clear()
+        else:
             self.kv_recv_thread.reset_step_state()
         super().process_layer_data(requests, store_masks=store_masks, prefetch_first_layer=False)
         if self._step_cancelled.is_set():
