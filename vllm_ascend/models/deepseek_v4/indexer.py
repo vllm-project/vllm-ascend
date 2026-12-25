@@ -121,6 +121,7 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
     in ``torch.uint8`` payload bytes.
     """
     profile = get_current_hardware_profile()
+    supported: tuple[str, ...]
     if profile.supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
         supported = ("fp8", "mxfp4")
         default = "fp8"
