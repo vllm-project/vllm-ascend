@@ -77,11 +77,10 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
-from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches, is_circular_kv_cache_spec
+from vllm_ascend.attention.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
     configure_dspark_kv_transfer,
@@ -108,7 +107,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
-from vllm_ascend.distributed.kv_transfer.utils.utils import allocate_transfer_buffer
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
@@ -137,7 +135,12 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases, get_layer_kv_cache_specs
+from vllm_ascend.worker.kv_cache_placement import (
+    ascend_kv_cache_init,
+    expand_layerwise_aliases,
+    get_layer_kv_cache_specs,
+    sync_contiguous_plane_copy_views,
+)
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_metadata import (
@@ -500,66 +503,11 @@ class NPUModelRunner(GPUModelRunner):
 
     @contextmanager
     def _ascend_kv_cache_init(self, kv_cache_config: KVCacheConfig):
-        """Inject transfer buffer alignment and bind split component views before connector registration."""
-        needs_aligned_transfer = self.vllm_config.kv_transfer_config is not None and not is_hisparse_ascendstore_enabled(
-            self.vllm_config, kv_cache_config
-        )
-        original_init = vllm_model_runner.init_kv_cache
-
-        def _init_and_bind(forward_context, cfg, device, kernel_block_sizes, vllm_config, *args, allocate=None, **kwargs):
-            if needs_aligned_transfer and allocate is None:
-                allocate = lambda size: allocate_transfer_buffer(size, KV_CACHE_BUFFER_ALIGNMENT, self.device)
-            kv_caches_dict = original_init(
-                forward_context,
-                cfg,
-                device,
-                kernel_block_sizes,
-                vllm_config,
-                *args,
-                allocate=allocate,
-                **kwargs,
-            )
-            # Split 4D pages into backend component views once here so layers,
-            # kv_block_zeroer, and get_kv_connector all see the same tuples,
-            # regardless of any custom ModelState override.
-            return bind_ascend_kv_caches(kv_caches_dict, forward_context, cfg, vllm_config=vllm_config)
-
-        vllm_model_runner.init_kv_cache = _init_and_bind
-        try:
+        with ascend_kv_cache_init(vllm_model_runner, self.vllm_config, kv_cache_config, self.device):
             yield
-        finally:
-            vllm_model_runner.init_kv_cache = original_init
 
     def _sync_contiguous_plane_copy_views(self) -> None:
-        if not (hasattr(self, "kv_caches") and hasattr(self, "kv_caches_by_layer")):
-            return
-        context = self.compilation_config.static_forward_context
-        num_blocks = getattr(getattr(self, "kv_cache_config", None), "num_blocks", 0)
-        by_id: dict[int, tuple[torch.Tensor, ...]] = {}
-        for name, page in self.kv_caches_by_layer.items():
-            bound = getattr(context.get(name), "kv_cache", None)
-            if not (isinstance(bound, tuple) and len(bound) > 1 and isinstance(page, torch.Tensor)):
-                continue
-            # Keep only device-resident, block-indexed KV views; never pull CPU
-            # host mirrors, topk scratch buffers, or None entries from offload
-            # tuples into self.kv_caches.
-            device_views = tuple(
-                t
-                for t in bound
-                if isinstance(t, torch.Tensor)
-                and t.device == page.device
-                and t.is_contiguous()
-                and t.ndim >= 1
-                and num_blocks > 0
-                and t.shape[0] % num_blocks == 0
-            )
-            if (
-                len(device_views) > 1
-                and device_views[0].stride(0) * device_views[0].element_size() < page.stride(0) * page.element_size()
-            ):
-                by_id[id(page)] = device_views
-        if by_id:
-            self.kv_caches = [t for page in self.kv_caches for t in by_id.get(id(page), (page,))]
+        sync_contiguous_plane_copy_views(self)
 
     def _initialize_kv_cache_upstream(
         self,
