@@ -228,8 +228,6 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
-    # Complete single-device Qwen norm + MoE on dedicated KV-producer P nodes.
-    qwen_add_rms_norm_moe: Literal["off", "auto", "required"] = "off"
 
 
 @config(config=ConfigDict(frozen=True))

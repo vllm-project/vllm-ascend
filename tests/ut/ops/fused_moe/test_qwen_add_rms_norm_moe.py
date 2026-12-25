@@ -47,7 +47,15 @@ def load_adapter():
 def make_config():
     return NS(
         parallel_config=NS(
-            enable_expert_parallel=False, enable_eplb=False, use_sequence_parallel_moe=False, enable_dbo=False
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            use_sequence_parallel_moe=False,
+            enable_dbo=False,
         ),
         model_config=NS(enforce_eager=True, hf_text_config=NS(model_type="qwen3_5_moe_text", num_hidden_layers=40)),
         kv_transfer_config=NS(kv_role="kv_producer", is_kv_producer=True, is_kv_consumer=False),
@@ -87,11 +95,24 @@ def make_decoder():
         routed_scaling_factor=1.0,
         routed_input_transform=None,
         routed_output_transform=None,
-        moe_config=NS(),
+        moe_config=NS(
+            tp_size=1,
+            dp_size=1,
+            ep_size=1,
+            pcp_size=1,
+            sp_size=1,
+            use_ep=False,
+            tp_group=NS(world_size=1),
+            dp_group=NS(world_size=1),
+            num_local_experts=256,
+            num_experts=256,
+        ),
     )
     mlp = NS(
         forward=Mock(),
         experts=runner,
+        tp_size=1,
+        ep_size=1,
         shared_expert=shared,
         gate=NS(weight=tensor((256, 2048))),
         shared_expert_gate=NS(weight=tensor((1, 2048))),
@@ -109,50 +130,97 @@ class TestQwenMoEAdapter(unittest.TestCase):
     def setUpClass(cls):
         cls.op = load_adapter()
 
-    def test_parallel_and_graph_policies(self):
-        self.assertIsNone(self.op.configuration_reason(make_config()))
-        for flag in (
-            "tensor_parallel_size",
-            "pipeline_parallel_size",
-            "data_parallel_size",
-            "prefill_context_parallel_size",
-            "decode_context_parallel_size",
-        ):
-            with self.subTest(flag=flag):
-                config = make_config()
-                setattr(config.parallel_config, flag, 2)
-                self.assertEqual(self.op.configuration_reason(config), "parallel_collective_required")
-        for flag in ("enable_expert_parallel", "enable_eplb", "use_sequence_parallel_moe"):
-            config = make_config()
-            setattr(config.parallel_config, flag, True)
-            self.assertEqual(self.op.configuration_reason(config), "parallel_collective_required")
-        config = make_config()
-        config.model_config.enforce_eager = False
-        self.assertIsNone(self.op.configuration_reason(config))
-        config.model_config.enforce_eager = True
-        config.lora_config = object()
-        self.assertEqual(self.op.configuration_reason(config), "lora")
+    def setUp(self):
+        self.op.get_ascend_config.return_value = NS(
+            enable_force_eplb=False, enable_fused_mc2=0, expert_offload_config=NS(enabled=False)
+        )
 
-    def test_non_p_skips_weights_backend_and_adapters_even_when_required(self):
-        for producer, consumer in ((False, True), (True, True), (False, False)):
-            for mode in ("auto", "required"):
-                with self.subTest(producer=producer, consumer=consumer, mode=mode):
-                    config = make_config()
-                    config.kv_transfer_config = NS(is_kv_producer=producer, is_kv_consumer=consumer)
-                    # The D path must not be rejected by P-only parallel restrictions.
-                    config.parallel_config.data_parallel_size = 2
-                    self.op.get_ascend_config.return_value = NS(ascend_fusion_config=NS(qwen_add_rms_norm_moe=mode))
-                    model, layer = Mock(), NS()
-                    with patch.object(self.op, "load_backend") as backend:
-                        self.op.prepare_expert_carriers(layer, config)
-                        self.op.initialize_qwen_moe_adapters(model, config)
-                    self.assertEqual(self.op.configuration_reason(config), "not_prefill_node")
-                    self.assertFalse(hasattr(layer, "_qwen_moe_layouts"))
-                    self.assertEqual(config.compilation_config.static_forward_context, {})
-                    model.named_modules.assert_not_called()
-                    backend.assert_not_called()
-        config.kv_transfer_config = None
-        self.assertEqual(self.op.configuration_reason(config), "not_prefill_node")
+    def test_non_target_models_and_lora_skip_fusion(self):
+        config = make_config()
+        config.model_config.hf_text_config.model_type = "qwen3_5_text"
+        self.assert_skips_fusion(config)
+        config = make_config()
+        config.lora_config = object()
+        self.assert_skips_fusion(config)
+
+    def test_ineligible_workers_do_not_prepare_weights_or_bind(self):
+        for field, value in (
+            ("tensor_parallel_size", 2),
+            ("data_parallel_size", 2),
+            ("pipeline_parallel_size", 2),
+            ("prefill_context_parallel_size", 2),
+            ("decode_context_parallel_size", 2),
+            ("enable_expert_parallel", True),
+            ("enable_eplb", True),
+            ("use_sequence_parallel_moe", True),
+            ("enable_dbo", True),
+        ):
+            config = make_config()
+            setattr(config.parallel_config, field, value)
+            with self.subTest(field=field):
+                self.assert_skips_fusion(config)
+        for transfer in (
+            None,
+            NS(is_kv_producer=False, is_kv_consumer=True),
+            NS(is_kv_producer=True, is_kv_consumer=True),
+        ):
+            config = make_config()
+            config.kv_transfer_config = transfer
+            with self.subTest(transfer=transfer):
+                self.assert_skips_fusion(config)
+        for policy in ("enable_fused_mc2", "enable_force_eplb", "expert_offload_config"):
+            value = NS(enabled=True) if policy == "expert_offload_config" else True
+            with self.subTest(policy=policy), patch.object(self.op.get_ascend_config.return_value, policy, value):
+                self.assert_skips_fusion(make_config())
+
+    def assert_skips_fusion(self, config):
+        model = Mock()
+        layer = NS(moe_config=make_decoder().mlp.experts.moe_config)
+        with patch.object(self.op, "load_backend") as backend:
+            self.op.prepare_expert_carriers(layer, config)
+            self.op.initialize_qwen_moe_adapters(model, config)
+        self.assertFalse(hasattr(layer, "_qwen_moe_layouts"))
+        self.assertEqual(config.compilation_config.static_forward_context, {})
+        model.named_modules.assert_not_called()
+        backend.assert_not_called()
+
+    def test_resolved_parallel_layer_preserves_original_forward(self):
+        layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
+        for target, field, value in (
+            ("mlp", "tp_size", 2),
+            ("mlp", "ep_size", 2),
+            ("mlp", "is_sequence_parallel", True),
+            ("decoder", "use_attn_reduce_scatter_for_moe", True),
+            ("moe", "tp_size", 2),
+            ("moe", "dp_size", 2),
+            ("moe", "pcp_size", 2),
+            ("moe", "ep_size", 2),
+            ("moe", "sp_size", 2),
+            ("moe", "use_ep", True),
+            ("moe", "num_local_experts", 128),
+            ("moe", "tp_group", NS(world_size=2)),
+            ("moe", "dp_group", NS(world_size=2)),
+            ("moe", "ep_group", NS(world_size=2)),
+        ):
+            with self.subTest(target=target, field=field):
+                layer = layer_type(**make_decoder().__dict__)
+                moe = layer.mlp.experts.moe_config
+                setattr({"mlp": layer.mlp, "moe": moe, "decoder": layer}[target], field, value)
+                model = NS(named_modules=Mock(return_value=[("layers.0", layer)]))
+                norm, mlp = layer.post_attention_layernorm.forward, layer.mlp.forward
+                config = make_config()
+                with (
+                    patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}),
+                    patch.object(self.op, "load_backend") as backend,
+                ):
+                    if target == "moe":
+                        self.op.prepare_expert_carriers(NS(moe_config=moe), config)
+                    self.op.initialize_qwen_moe_adapters(model, config)
+                backend.assert_not_called()
+                self.assertIs(layer.post_attention_layernorm.forward, norm)
+                self.assertIs(layer.mlp.forward, mlp)
+                self.assertEqual(config.compilation_config.static_forward_context, {})
+                self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
 
     def test_backend_capture_declaration_pins_only_safe_implementation(self):
         backend = Mock(return_value="fused")
@@ -222,7 +290,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
         self.assertEqual(adapter.original_mlp.call_count, 1)
 
     def test_adapter_traces_capture_op_for_dynamic_shapes(self):
-        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock())
+        adapter = self.op.QwenMoEAdapter(make_decoder(), Mock())
         adapter.layer_name = "layer"
         adapter.can_run = Mock(return_value=True)
         adapter.backend = Mock(side_effect=lambda x, r, *args, **kwargs: (x * 3, r + 2))
@@ -315,13 +383,10 @@ class TestQwenMoEAdapter(unittest.TestCase):
     def test_changed_weight_storage_uses_original_path(self):
         decoder = make_decoder()
         decoder.mlp.experts.routed_experts._qwen_moe_carriers.is_current = lambda: False
-        adapter = self.op.QwenMoEAdapter(decoder, "auto", Mock())
+        adapter = self.op.QwenMoEAdapter(decoder, Mock())
         x = torch.empty((4, 2048), device="meta", dtype=torch.bfloat16)
         self.assertFalse(adapter.can_run(x, x))
         adapter.backend.assert_not_called()
-        adapter.mode = "required"
-        with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "weight_storage_changed"):
-            adapter.can_run(x, x)
 
     def test_invalid_weight_layout(self):
         for tensor in (torch.empty(2, 16, 32), torch.empty(2, 15, 32, dtype=torch.int8)):
@@ -346,7 +411,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
     def test_argument_order_shapes_and_nonpersistent_buffers(self):
         decoder = make_decoder()
         backend = Mock(return_value=("y", "residual"))
-        adapter = self.op.QwenMoEAdapter(decoder, "auto", backend)
+        adapter = self.op.QwenMoEAdapter(decoder, backend)
         attention = torch.empty((112, 2048), device="meta", dtype=torch.bfloat16)
         residual = torch.empty_like(attention)
         self.assertEqual(adapter(attention, residual), ("y", "residual"))
@@ -374,7 +439,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
             (256, 8, 128, 16, 8), dtype=torch.int32, device="meta"
         )
         with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "parameter_2"):
-            self.op.QwenMoEAdapter(decoder, "auto", Mock())
+            self.op.QwenMoEAdapter(decoder, Mock())
 
     def test_instance_binding_preserves_fallback_and_sibling_modules(self):
         class Norm(torch.nn.Module):
@@ -387,7 +452,7 @@ class TestQwenMoEAdapter(unittest.TestCase):
 
         layer = NS(post_attention_layernorm=Norm(), mlp=MLP())
         sibling = NS(post_attention_layernorm=Norm(), mlp=MLP())
-        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock())
+        adapter = self.op.QwenMoEAdapter(make_decoder(), Mock())
         adapter.layer_name = "test"
         adapter.can_run = Mock(return_value=True)
         adapter.backend = Mock(side_effect=lambda x, r, *args, **kwargs: (x * 7, r * 9))
@@ -433,8 +498,8 @@ class TestQwenMoEAdapter(unittest.TestCase):
         decoder.mlp.experts.routed_experts.quant_type = "W8A8"
         self.assertEqual(self.op.layer_reason(decoder), "quant_scheme")
 
-    def test_dynamic_guards_and_required(self):
-        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", Mock())
+    def test_dynamic_guards(self):
+        adapter = self.op.QwenMoEAdapter(make_decoder(), Mock())
         for t in (1, 4, 112, 120, 128, 32768):
             x = torch.empty((t, 2048), dtype=torch.bfloat16, device="meta")
             self.assertTrue(adapter.can_run(x, x.clone()))
@@ -444,12 +509,19 @@ class TestQwenMoEAdapter(unittest.TestCase):
         x = torch.empty((112, 2048), dtype=torch.bfloat16, device="meta")
         self.assertFalse(adapter.can_run(x, None))
         self.assertFalse(adapter.can_run(x.float(), x))
-        adapter.mode = "required"
-        with self.assertRaises(self.op.UnsupportedQwenMoE):
-            adapter.can_run(x, None)
+
+    def test_missing_residual_uses_single_output_norm(self):
+        decoder = make_decoder()
+        adapter = self.op.QwenMoEAdapter(decoder, Mock())
+        self.op.bind_qwen_moe_adapter(decoder, adapter)
+        x = torch.ones(2, 8)
+        adapter.original_norm.return_value = x * 2
+        adapter.original_mlp.side_effect = lambda t: t + 1
+        torch.testing.assert_close(decoder.mlp.forward(decoder.post_attention_layernorm.forward(x)), x * 2 + 1)
+        adapter.backend.assert_not_called()
 
     def test_profile_includes_fused_workspace(self):
-        adapter = self.op.QwenMoEAdapter(make_decoder(), "required", Mock(return_value=("y", "r")))
+        adapter = self.op.QwenMoEAdapter(make_decoder(), Mock(return_value=("y", "r")))
         context = NS(_EXTRA_CTX=NS(in_profile_run=True), get_mrv2_in_profile_run=lambda: True)
         self.op.get_forward_context.return_value = NS(no_compile_layers={"layer": NS(_qwen_moe_adapter=adapter)})
         x = torch.empty((32768, 2048), dtype=torch.bfloat16, device="meta")
@@ -459,17 +531,10 @@ class TestQwenMoEAdapter(unittest.TestCase):
 
     def test_execution_failure_is_not_retried(self):
         backend = Mock(side_effect=RuntimeError("device failure"))
-        adapter = self.op.QwenMoEAdapter(make_decoder(), "auto", backend)
+        adapter = self.op.QwenMoEAdapter(make_decoder(), backend)
         with self.assertRaisesRegex(RuntimeError, "device failure"):
             adapter(torch.empty(0), torch.empty(0))
         backend.assert_called_once()
-
-    def test_off_does_not_load_backend(self):
-        self.op.get_ascend_config.return_value = NS(ascend_fusion_config=NS(qwen_add_rms_norm_moe="off"))
-        with patch.object(self.op, "load_backend") as backend:
-            self.op.prepare_expert_carriers(NS(), None)
-            self.op.initialize_qwen_moe_adapters(NS(), None)
-        backend.assert_not_called()
 
     def test_standalone_weight_conversion_does_not_require_worker_config(self):
         with (
@@ -480,35 +545,11 @@ class TestQwenMoEAdapter(unittest.TestCase):
             self.op.prepare_expert_carriers(NS(), make_config())
         backend.assert_not_called()
 
-    def test_initialization_auto_fallback_and_required_error(self):
-        layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
-        layer = layer_type(**make_decoder().__dict__)
-        model = NS(named_modules=lambda: [("layers.0", layer)])
-        ascend = NS(ascend_fusion_config=NS(qwen_add_rms_norm_moe="auto"), enable_force_eplb=False, enable_fused_mc2=0)
-        self.op.get_ascend_config.return_value = ascend
-        config = make_config()
-        config.parallel_config.data_parallel_size = 2
-        with (
-            patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}),
-            patch.object(self.op, "load_backend") as backend,
-        ):
-            self.op.initialize_qwen_moe_adapters(model, config)
-            self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
-            backend.assert_not_called()
-            ascend.ascend_fusion_config.qwen_add_rms_norm_moe = "required"
-            with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "parallel_collective_required"):
-                self.op.initialize_qwen_moe_adapters(model, config)
-
     def test_initialization_does_not_prepare_mtp(self):
         layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
         layer = layer_type(**make_decoder().__dict__)
         layer.layer_idx = 40
         model = NS(named_modules=lambda: [("mtp.layers.40", layer)])
-        self.op.get_ascend_config.return_value = NS(
-            ascend_fusion_config=NS(qwen_add_rms_norm_moe="required"),
-            enable_force_eplb=False,
-            enable_fused_mc2=0,
-        )
         with (
             patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}),
             patch.object(self.op, "load_backend") as backend,
@@ -516,13 +557,8 @@ class TestQwenMoEAdapter(unittest.TestCase):
             self.op.initialize_qwen_moe_adapters(model, make_config())
             backend.assert_not_called()
 
-    def test_ready_layer_and_missing_backend(self):
+    def test_automatic_binding_and_missing_backend(self):
         layer_type = type("Qwen3_5DecoderLayer", (NS,), {})
-        self.op.get_ascend_config.return_value = NS(
-            ascend_fusion_config=NS(qwen_add_rms_norm_moe="auto"),
-            enable_force_eplb=False,
-            enable_fused_mc2=0,
-        )
         with patch.dict(sys.modules, {"vllm.model_executor.models.qwen3_5": NS(Qwen3_5DecoderLayer=layer_type)}):
             layer = layer_type(**make_decoder().__dict__)
             model = NS(named_modules=lambda: [("layers.0", layer)])
@@ -538,20 +574,6 @@ class TestQwenMoEAdapter(unittest.TestCase):
                 self.op.initialize_qwen_moe_adapters(model, make_config())
                 self.assertFalse(hasattr(layer, "_qwen_moe_adapter"))
                 self.assertFalse(hasattr(layer.mlp.experts.routed_experts, "_qwen_moe_carriers"))
-                self.op.get_ascend_config.return_value.ascend_fusion_config.qwen_add_rms_norm_moe = "required"
-                layer = layer_type(**make_decoder().__dict__)
-                with self.assertRaisesRegex(self.op.UnsupportedQwenMoE, "missing CAPTURE_SAFE"):
-                    self.op.initialize_qwen_moe_adapters(model, make_config())
-
-    def test_typed_config(self):
-        from vllm_ascend.ascend_config import AscendFusionConfig
-
-        self.assertEqual(AscendFusionConfig().qwen_add_rms_norm_moe, "off")
-        for mode in ("off", "auto", "required"):
-            self.assertEqual(AscendFusionConfig(qwen_add_rms_norm_moe=mode).qwen_add_rms_norm_moe, mode)
-        for invalid in (True, "on", "false", 1):
-            with self.assertRaises(ValueError):
-                AscendFusionConfig(qwen_add_rms_norm_moe=invalid)
 
 
 if __name__ == "__main__":

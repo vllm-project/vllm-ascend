@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional Qwen residual/norm/MoE adapter for dedicated prefill nodes.
+"""Automatic Qwen residual/norm/MoE fusion for dedicated prefill nodes.
 
 Fingerprint physical bytes while weights are logical ND; after normal NZ
 conversion expose verified, non-owning ND descriptors over the same allocation.
@@ -46,45 +46,59 @@ class UnsupportedQwenMoE(ValueError):
     """An unsupported input detected before submitting the fused operator."""
 
 
-def is_qwen_moe_prefill_node(vllm_config) -> bool:
-    """Only dedicated KV producers may use the optional complete Qwen MoE.
-
-    Use resolved connector roles so MultiConnector consumers and mixed-role
-    engines cannot accidentally enable the P-only backend.
-    """
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
-    return (
-        transfer is not None
-        and getattr(transfer, "is_kv_producer", False)
-        and not getattr(transfer, "is_kv_consumer", False)
-    )
-
-
 def configuration_reason(config) -> str | None:
-    """Static P-only policy, followed by the supported execution constraints."""
-    if not is_qwen_moe_prefill_node(config):
+    """Reject incompatible workers before importing FlashInfer or inspecting weights."""
+    transfer = getattr(config, "kv_transfer_config", None)
+    if transfer is None or not transfer.is_kv_producer or transfer.is_kv_consumer:
         return "not_prefill_node"
-    parallel = config.parallel_config
-    for name in (
-        "tensor_parallel_size",
-        "pipeline_parallel_size",
-        "data_parallel_size",
-        "prefill_context_parallel_size",
-        "decode_context_parallel_size",
-    ):
-        if getattr(parallel, name, 1) != 1:
-            return "parallel_collective_required"
-    if parallel.enable_expert_parallel or parallel.enable_eplb or parallel.use_sequence_parallel_moe:
-        return "parallel_collective_required"
-    if config.model_config.hf_text_config.model_type != "qwen3_5_moe_text":
+    text_config = getattr(config.model_config, "hf_text_config", None)
+    if getattr(text_config, "model_type", None) != "qwen3_5_moe_text":
         return "model_type"
+    parallel = config.parallel_config
+    # DP and PCP can be folded into the MoE TP/EP group even when TP is one.
+    if (
+        parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.data_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.enable_expert_parallel
+        or parallel.enable_eplb
+        or parallel.use_sequence_parallel_moe
+    ):
+        return "parallel_collective_required"
     if config.lora_config is not None:
         return "lora"
+    try:
+        ascend = get_ascend_config()
+    except RuntimeError:
+        # Standalone weight conversion has no initialized worker policy.
+        return "missing_worker_config"
+    if ascend.enable_force_eplb or ascend.enable_fused_mc2 or parallel.enable_dbo:
+        return "unsupported_execution_policy"
+    if getattr(ascend.expert_offload_config, "enabled", False):
+        return "expert_offload"
     return None
 
 
+def is_local_moe(moe_config) -> bool:
+    """The fused kernel has no dispatch, gather or reduction across ranks."""
+    # Check the resolved layer topology too. ALLGATHER is also the default
+    # route on one rank, so the communication method alone is insufficient.
+    ep_group = getattr(moe_config, "ep_group", None)
+    return (
+        moe_config is not None
+        and (ep_group is None or ep_group.world_size == 1)
+        and moe_config.tp_size == moe_config.dp_size == moe_config.pcp_size == 1
+        and moe_config.ep_size == moe_config.sp_size == 1
+        and not moe_config.use_ep
+        and moe_config.num_local_experts == moe_config.num_experts
+        and moe_config.tp_group.world_size == moe_config.dp_group.world_size == 1
+    )
+
+
 def qwen_moe_capture(
-    attention: torch.Tensor, residual: torch.Tensor | None, layer_name: str
+    attention: torch.Tensor, residual: torch.Tensor, layer_name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Resolve the fixed layer path during eager execution or graph capture.
 
@@ -100,7 +114,7 @@ def qwen_moe_capture(
 
 
 def qwen_moe_capture_fake(
-    attention: torch.Tensor, residual: torch.Tensor | None, layer_name: str
+    attention: torch.Tensor, residual: torch.Tensor, layer_name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Both paths return fresh tensors with the same shape/dtype as attention.
     return torch.empty_like(attention), torch.empty_like(attention)
@@ -115,8 +129,7 @@ direct_register_custom_op(
 
 
 def load_backend() -> Callable:
-    # Import only in the worker, with the optional feature enabled. The binary
-    # is specific to 910C; hardware identity is part of this external ABI.
+    # Only eligible workers need the optional 910C binary.
     from vllm_ascend.device.device_config import get_ascend_device_type
     from vllm_ascend.device.hardware import AscendDeviceType
 
@@ -295,17 +308,11 @@ class ExpertCarriers(torch.nn.Module):
 
 def prepare_expert_carriers(layer, config) -> None:
     """Called after logical weight processing, BEFORE the existing NZ cast."""
-    if config is None or not is_qwen_moe_prefill_node(config):
+    if configuration_reason(config) is not None:
         return
     try:
-        mode = get_ascend_config().ascend_fusion_config.qwen_add_rms_norm_moe
-    except RuntimeError:
-        # Standalone weight conversion can run without a worker configuration.
-        # No initialized configuration means this optional path was not enabled.
-        return
-    if mode == "off" or configuration_reason(config) is not None:
-        return
-    try:
+        if not is_local_moe(layer.moe_config):
+            return
         load_backend()
         raw_view_api()
         # Do not allocate for a sharded/draft shape that cannot use this ABI.
@@ -318,9 +325,8 @@ def prepare_expert_carriers(layer, config) -> None:
         # Host metadata only. Actual aliases are bound AFTER original GMM NZ
         # conversion, so that they point at the exact fallback allocations.
         layer._qwen_moe_layouts = capture_expert_layouts(layer)
-    except (ImportError, OSError, RuntimeError, ValueError) as exc:
-        # No fused device work has been submitted. Keep normal loading intact;
-        # required-mode errors are raised later only for target decoder layers.
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as exc:
+        # Never disturb normal weight loading when an optional prerequisite is missing.
         layer._qwen_moe_prepare_error = str(exc)
 
 
@@ -351,6 +357,8 @@ def layer_reason(decoder) -> str | None:
         return "quant_scheme"
     if getattr(decoder, "use_attn_reduce_scatter_for_moe", False) or mlp.is_sequence_parallel:
         return "sequence_parallel"
+    if mlp.tp_size != 1 or mlp.ep_size != 1 or not is_local_moe(runner.moe_config):
+        return "parallel_collective_required"
     if not hasattr(routed, "_qwen_moe_carriers"):
         return "weight_layout: " + getattr(routed, "_qwen_moe_prepare_error", "carriers not prepared")
     router = runner.router
@@ -398,9 +406,8 @@ def layer_reason(decoder) -> str | None:
 class QwenMoEAdapter(torch.nn.Module):
     """Non-persistent buffers and fixed backend; original modules stay intact."""
 
-    def __init__(self, decoder, mode: str, backend: Callable):
+    def __init__(self, decoder, backend: Callable):
         super().__init__()
-        self.mode = mode
         self.backend = backend
         self._fallback_reasons: set[str] = set()
         mlp = decoder.mlp
@@ -497,14 +504,15 @@ class QwenMoEAdapter(torch.nn.Module):
 
                 if torch_npu.get_npu_format(attention) != 2 or torch_npu.get_npu_format(residual) != 2:
                     reason = "call_storage_format"
-        if reason is not None and self.mode == "required":
-            raise UnsupportedQwenMoE(reason)
         if reason is not None and reason not in self._fallback_reasons:
             self._fallback_reasons.add(reason)
             logger.info("Qwen fused MoE call uses original path: %s", reason)
         return reason is None
 
-    def run(self, attention: torch.Tensor, residual: torch.Tensor | None):
+    def run(self, attention: torch.Tensor, residual: torch.Tensor | None = None):
+        if residual is None:
+            # GemmaRMSNorm returns a single tensor without a residual.
+            return self.original_mlp(self.original_norm(attention))
         return torch.ops.vllm.ascend_qwen_moe_capture(attention, residual, self.layer_name)
 
     def forward(self, attention: torch.Tensor, residual: torch.Tensor):
@@ -539,47 +547,33 @@ def bind_qwen_moe_adapter(decoder, adapter: QwenMoEAdapter) -> None:
 
 def initialize_qwen_moe_adapters(model, config) -> None:
     """Prepare only target-model decoder layers, before memory profiling."""
-    mode = get_ascend_config().ascend_fusion_config.qwen_add_rms_norm_moe
-    if (
-        mode == "off"
-        or not is_qwen_moe_prefill_node(config)
-        or config.model_config.hf_text_config.model_type != "qwen3_5_moe_text"
-    ):
+    reason = configuration_reason(config)
+    if reason is not None:
+        if reason == "parallel_collective_required":
+            logger.info("Qwen fused MoE skipped for parallel execution")
         return
     from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer
 
-    policy_reason = configuration_reason(config)
-    ascend = get_ascend_config()
-    if ascend.enable_force_eplb or ascend.enable_fused_mc2 or config.parallel_config.enable_dbo:
-        policy_reason = "unsupported_execution_policy"
-    if getattr(ascend, "expert_offload_config", None) is not None:
-        # Offload is managed separately; do not retain stale weight references.
-        offload = ascend.expert_offload_config
-        if getattr(offload, "enabled", False):
-            policy_reason = "expert_offload"
+    context = config.compilation_config.static_forward_context
     for name, decoder in list(model.named_modules()):
         if not isinstance(decoder, Qwen3_5DecoderLayer) or not hasattr(decoder.mlp, "experts"):
             continue
         if decoder.layer_idx >= config.model_config.hf_text_config.num_hidden_layers:
             continue
-        # The main model is prepared here; draft/MTP models load separately.
+        layer_name = f"{name}._qwen_moe_boundary"
+        if layer_name in context:
+            continue
         try:
-            reason = policy_reason or layer_reason(decoder)
+            reason = layer_reason(decoder)
             if reason:
                 raise UnsupportedQwenMoE(reason)
-            adapter = QwenMoEAdapter(decoder, mode, load_backend())
-        except (ImportError, OSError, RuntimeError, ValueError, AttributeError) as exc:
-            if mode == "required":
-                raise UnsupportedQwenMoE(f"{name}: {exc}") from exc
+            adapter = QwenMoEAdapter(decoder, load_backend())
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError, TypeError) as exc:
             logger.info("Qwen fused MoE fallback for %s: %s", name, exc)
             routed = getattr(decoder.mlp.experts, "routed_experts", None)
             if routed is not None and hasattr(routed, "_qwen_moe_carriers"):
                 del routed._qwen_moe_carriers
             continue
-        layer_name = f"{name}._qwen_moe_boundary"
-        context = config.compilation_config.static_forward_context
-        if layer_name in context:
-            raise UnsupportedQwenMoE(f"duplicate boundary: {layer_name}")
         adapter.layer_name = layer_name
         bind_qwen_moe_adapter(decoder, adapter)
         context[layer_name] = decoder
