@@ -286,6 +286,7 @@ nav:
             - tutorials/models/Cohere-Transcribe.md
             - tutorials/models/InternVL3.5.md
             - tutorials/models/Dots3-Note.md
+            - tutorials/models/IQuest-Coder-V1-40B-Instruct.md
     - Feature Tutorials:
         - tutorials/features/index.md
         - tutorials/features/pd_colocated_mooncake_multi_instance.md
