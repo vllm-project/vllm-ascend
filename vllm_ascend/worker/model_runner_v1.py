@@ -6129,9 +6129,8 @@ class NPUModelRunner(GPUModelRunner):
         kernel_block_sizes: list[int],
     ) -> None:
         """
-        Re-initialize the input batch if the block sizes are different from
-        `[self.cache_config.block_size]`. This usually happens when there
-        are multiple KV cache groups.
+        Re-initialize the input batch when its KV cache block sizes differ
+        from the sizes selected by the attention backends.
 
         Args:
             kv_cache_config: The KV cache configuration.
@@ -6152,9 +6151,22 @@ class NPUModelRunner(GPUModelRunner):
             )
             max_num_blocks.append(max_num_blocks_per_req)
 
-        if (block_sizes != [self.cache_config.block_size]
-                or kernel_block_sizes != [self.cache_config.block_size]
-                or len(kv_cache_config.kv_cache_groups) > 1):
+        current_block_sizes = [
+            (table.physical_block_size, table.logical_block_size)
+            for table in self.input_batch.block_table.block_tables
+        ]
+        expected_block_sizes = list(zip(block_sizes, kernel_block_sizes))
+        if (
+            block_sizes != [self.cache_config.block_size]
+            or kernel_block_sizes != [self.cache_config.block_size]
+            or len(kv_cache_config.kv_cache_groups) > 1
+            or current_block_sizes != expected_block_sizes
+        ):
+            logger.info(
+                "Reinitializing input batch KV block sizes (physical, logical): %s -> %s",
+                current_block_sizes,
+                expected_block_sizes,
+            )
             assert self.offload_config.uva.cpu_offload_gb == 0, (
                 "Cannot re-initialize the input batch when CPU weight "
                 "offloading is enabled. See https://github.com/vllm-project/vllm/pull/18298 "  # noqa: E501
