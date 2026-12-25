@@ -104,7 +104,7 @@ class BigTensorLoader(BigTensorDefaultLoader):
         pc = vllm_config.parallel_config
         additional_config = getattr(vllm_config, "additional_config", {}) or {}
         weight_nz_mode = additional_config.get("weight_nz_mode", 1)
-        return {
+        fingerprint = {
             "model": model_config.model,
             "dtype": str(model_config.dtype).replace("torch.", ""),
             "quantization": model_config.quantization,
@@ -115,6 +115,9 @@ class BigTensorLoader(BigTensorDefaultLoader):
             "world_size": torch.distributed.get_world_size(),
             "weight_nz_mode": weight_nz_mode,
         }
+        if getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", None) == "fp4":
+            fingerprint["cache_dtype"] = "fp4"
+        return fingerprint
 
     def _resolve_param(
         self, name: str, param_dict: dict, name_to_module: dict, target_device: torch.device, dtype_str: str

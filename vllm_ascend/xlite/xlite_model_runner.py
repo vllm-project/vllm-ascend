@@ -104,6 +104,8 @@ class XliteModelRunner(XliteModelRunnerMixin, NPUModelRunner):  # type: ignore[m
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         ascend = get_ascend_config()
+        if ascend.enable_sparse_sfa_fp4:
+            raise ValueError("xlite: SFA-FP4 is not currently supported.")
         if ascend.enable_sparse_sfa_c8 and self.vllm_config.cache_config.cache_dtype != "int8":
             raise ValueError("xlite: SFA-C8 supports int8 kv caches only.")
         if ascend.enable_sparse_li_c8 and self.vllm_config.attention_config.indexer_kv_dtype != "int8":

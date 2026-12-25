@@ -30,12 +30,13 @@ def _make_impl(rank: int, interleave_size: int = 2) -> AscendSFADCPImpl:
 
 @pytest.mark.parametrize("restore_perm", [None, (1, 0, 2)])
 @pytest.mark.parametrize("force_tmajor", [False, True])
-@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn, torch.uint8])
 def test_quantized_dcp_passes_packed_query_without_split(restore_perm, force_tmajor, dtype):
     from vllm_ascend.attention.context_parallel import sfa_cp
 
     impl = _make_impl(0)
     impl.enable_sparse_sfa_turboquant = False
+    impl.enable_sparse_sfa_fp4 = dtype == torch.uint8
     impl._local_topk = True
     impl.dcp_group = object()
     query = torch.arange(3 * 96 * 6).reshape(3, 96, 6).float()
@@ -68,6 +69,16 @@ def test_quantized_dcp_passes_packed_query_without_split(restore_perm, force_tma
         assert packed.data_ptr() == storage.data_ptr()
     assert packed.is_contiguous() == (force_tmajor or restore_perm is None)
     assert execute.call_args.kwargs["return_lse"] is True
+
+
+def test_packed_dcp_query_rejects_unmarked_uint8_cache():
+    impl = _make_impl(0)
+    impl.enable_sparse_sfa_fp4 = False
+    cache = (torch.empty(1, 128, 1, 288, dtype=torch.uint8),)
+    with pytest.raises(ValueError, match="Packed DCP queries require"):
+        A5DeviceAdaptor.execute_sparse_flash_attention_process(
+            impl, None, None, cache, None, None, None, None, block_table=object(), packed_query=torch.empty(1, 2, 512)
+        )
 
 
 @pytest.fixture(autouse=True)

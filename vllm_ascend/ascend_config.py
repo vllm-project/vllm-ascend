@@ -937,6 +937,7 @@ class AscendConfig:
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
+    enable_sparse_sfa_fp4: bool = False
     enable_sparse_li_c8: bool = False
     enable_sparse_li_c4: bool = False
     pd_tp_ratio: int = 1
@@ -1231,6 +1232,23 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
+        self.enable_sparse_sfa_fp4 = cache_dtype == "fp4" and use_sparse_sfa
+        if cache_dtype == "fp4":
+            if not get_current_hardware_profile().supports(HardwareCapability.FP4_SPARSE_KV_CACHE):
+                raise ValueError("--kv-cache-dtype fp4 requires Ascend 950PR or 950DT.")
+            if not use_sparse_sfa:
+                raise ValueError("--kv-cache-dtype fp4 requires sparse MLA.")
+            model_dtype = getattr(vc.model_config, "dtype", None)
+            if (
+                model_dtype is not None
+                and (isinstance(model_dtype, str) or type(model_dtype).__module__ == "torch")
+                and str(model_dtype) not in ("torch.bfloat16", "bfloat16")
+            ):
+                raise ValueError("--kv-cache-dtype fp4 requires bfloat16 activations.")
+            if getattr(vc.attention_config, "hisparse_config", None) is not None:
+                raise ValueError("--kv-cache-dtype fp4 requires the paged sparse MLA cache without HiSparse.")
+            if getattr(cache_config, "kv_cache_dtype_skip_layers", None):
+                raise ValueError("--kv-cache-dtype fp4 requires all sparse MLA layers to use the packed cache.")
         indexer_kv_dtype = vc.attention_config.indexer_kv_dtype
         self.enable_sparse_li_c8 = indexer_kv_dtype in ("fp8", "int8") and use_sparse
         self.enable_sparse_li_c4 = indexer_kv_dtype == "mxfp4" and use_sparse
@@ -1337,7 +1355,9 @@ class AscendConfig:
     def uses_packed_sfa_main_cache(self) -> bool:
         """Whether SFA stores its main KV cache in one packed tensor."""
         return bool(
-            getattr(self, "enable_sparse_sfa_c8", False) or getattr(self, "enable_sparse_sfa_turboquant", False)
+            getattr(self, "enable_sparse_sfa_c8", False)
+            or getattr(self, "enable_sparse_sfa_fp4", False)
+            or getattr(self, "enable_sparse_sfa_turboquant", False)
         )
 
     def _validate_mc2_comm_alg(self, vllm_config: VllmConfig) -> None:
@@ -1403,7 +1423,7 @@ class AscendConfig:
     def _validate_sparse_packed_kv_offload_compatibility(self, is_hif8_c8_kv_quant) -> None:
         if self.sparse_kv_offload_config.enabled and (self.uses_packed_sfa_main_cache or is_hif8_c8_kv_quant):
             raise NotImplementedError(
-                "Sparse KV offload does not support SFA main-cache quantization (C8, TQ4 or HIF8). "
+                "Sparse KV offload does not support SFA main-cache quantization (C8, FP4, TQ4 or HIF8). "
                 "Sparse LI C8 is supported because the indexer cache remains device-resident."
             )
 
@@ -2377,6 +2397,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # enable_sparse_li_c4 is selected by attention_config.indexer_kv_dtype
         # and the model's sparse-attention support,not additional config.
         "enable_sparse_li_c4",
+        "enable_sparse_sfa_fp4",
         "enable_sparse_sfa_turboquant",
         "pd_tp_ratio",
         "pd_head_ratio",

@@ -26,6 +26,7 @@ from vllm.model_executor.models.config import (
 )
 from vllm.platforms.interface import Platform
 
+import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiK3ForConditionalGeneration
@@ -172,9 +173,14 @@ def test_kpool_page_alignment_preserves_packed_and_regular_geometry(cache_dtype,
     assert config.cache_config.mamba_block_size == expected_block_size
 
 
-@pytest.mark.parametrize("cache_dtype", ["int8", "fp8"])
+@pytest.mark.parametrize(
+    ("cache_dtype", "row_bytes", "aligned_block_size"),
+    [("int8", 528, 8704), ("fp8", 528, 8704), ("fp4", 288, 16000)],
+)
 @pytest.mark.parametrize("prefix_caching", [False, True])
-def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_caching):
+def test_backend_alignment_preserves_kpool_packed_page_geometry(
+    cache_dtype, row_bytes, aligned_block_size, prefix_caching
+):
     config = _config(prefix_caching=prefix_caching)
     config.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     config.cache_config.cache_dtype = cache_dtype
@@ -210,7 +216,7 @@ def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_
     ):
         HybridAttentionMambaModelConfig.verify_and_update_config(config)
         runner_block_size = config.cache_config.block_size
-        assert runner_block_size == 8704
+        assert runner_block_size == aligned_block_size
 
         # The backend pass resets the preferred block to 128. Generic MLA
         # sizing omits the 16 scale bytes and changes it to 8960 instead.
@@ -218,7 +224,7 @@ def test_backend_alignment_preserves_kpool_c8_page_geometry(cache_dtype, prefix_
             config.cache_config.block_size = backend.get_preferred_block_size(128)
             NPUPlatform._align_hybrid_block_size(config, backend)
             assert config.cache_config.block_size == runner_block_size
-            assert config.cache_config.mamba_page_size_padded == runner_block_size * 528
+            assert config.cache_config.mamba_page_size_padded == runner_block_size * row_bytes
             assert config.cache_config.block_size // 4 % 16 == 0
             expected_mamba_block_size = runner_block_size if prefix_caching else config.model_config.max_model_len
             assert config.cache_config.mamba_block_size == expected_mamba_block_size

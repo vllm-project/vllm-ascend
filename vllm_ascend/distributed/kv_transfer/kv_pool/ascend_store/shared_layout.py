@@ -285,6 +285,7 @@ class SharedPoolLayout:
         chunk_size: int,
         hash_block_size: int,
         cache_prefix: str,
+        fp4_identities: Mapping[str, tuple[str, str]] | None = None,
     ):
         if not specs or local_tp <= 0 or store_tp < local_tp or store_tp % local_tp or not 0 <= rank < local_tp:
             raise ValueError("Store TP must be a positive multiple of local TP, with a valid local rank")
@@ -296,6 +297,23 @@ class SharedPoolLayout:
         self.chunk_size = chunk_size
         self.metadata = metadata
         self.mla = all(isinstance(spec, MLAAttentionSpec) for spec in specs.values())
+        self._fp4_identities = dict(fp4_identities) if fp4_identities is not None else {}
+        if self._fp4_identities:
+            unexpected_fp4 = [
+                name
+                for name in self._fp4_identities
+                if not self.mla or not getattr(self.specs.get(name), "cache_sparse_sfa_fp4", False)
+            ]
+            if unexpected_fp4:
+                raise ValueError(f"Shared FP4 layout got unexpected cache identity for layer(s): {unexpected_fp4}")
+        if self.mla:
+            missing_fp4 = [
+                name
+                for name, spec in self.specs.items()
+                if getattr(spec, "cache_sparse_sfa_fp4", False) and name not in self._fp4_identities
+            ]
+            if missing_fp4:
+                raise ValueError(f"Shared FP4 MLA layout requires cache identity for layer(s): {missing_fp4}")
         # MLA is fully replicated. GQA replicates each complete head on
         # adjacent TP ranks when there are fewer independent heads than ranks.
         # Give StoreLayout logical ranks so each head has a single object.
@@ -371,6 +389,8 @@ class SharedPoolLayout:
                 "scale_dim",
                 "scale_dtype",
                 "cache_sparse_sfa_c8",
+                # Even a false or missing field changes existing shared_v1 keys.
+                *(("cache_sparse_sfa_fp4",) if self._fp4_identities else ()),
                 "cache_sparse_sfa_turboquant",
                 "cache_sparse_li_c8",
                 "cache_sparse_li_c4",
@@ -383,6 +403,10 @@ class SharedPoolLayout:
                     for spec in self.specs.values()
                 ),
             )
+            if self._fp4_identities:
+                schema += (
+                    tuple((name, self._fp4_identities[name]) for name in self.specs if name in self._fp4_identities),
+                )
         self.schema = hashlib.sha256(repr(schema).encode()).hexdigest()
         self.family = f"shared_v1_{'state' if self.state else 'hnd_kv'}_{self.schema}"
         self.layout = self._make_layout(layout_specs)

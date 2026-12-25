@@ -1011,7 +1011,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # additional-config sfa_dcp_force_tmajor_restore=true keeps the
         # t-major materialization selectable for comparison runs.
         packed_query_kwargs = {}
-        if kv_cache[0].dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
+        if DeviceOperator.uses_quantized_sfa_cache(self, kv_cache[0]):
             # Quantized SFA consumes the complete gathered query on A3/A5.
             # The adaptor materializes contiguous TND storage when needed.
             packed_query_kwargs["packed_query"] = self._finish_dcp_packed_gather(
