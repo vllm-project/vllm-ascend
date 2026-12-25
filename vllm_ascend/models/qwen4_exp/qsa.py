@@ -2092,7 +2092,7 @@ class AscendQSAIndexerBackend(QSAIndexerBackend):
     """Describe key-only raw rings and compressed pages for Ascend QSA."""
 
     @staticmethod
-    def get_builder_cls() -> type[AscendQSAStateMetadataBuilder]:
+    def get_builder_cls() -> type[QSAIndexerMetadataBuilder]:
         return AscendQSAStateMetadataBuilder
 
     @staticmethod
