@@ -100,12 +100,8 @@ class AclGraphSleepWakeupManager:
             # Level-2 wakeup restores weights before external weight loading;
             # recapture graphs only after KV cache is restored.
             return
-        from vllm_ascend.worker.sentinel.graph_recovery import _renew_graph_pool
-
         model_runner = self._model_runner_getter()
         with set_current_vllm_config(self.vllm_config):
-            # Live outputs can keep a retired expandable graph pool allocated.
-            _renew_graph_pool(model_runner)
             model_runner.capture_model()
 
 

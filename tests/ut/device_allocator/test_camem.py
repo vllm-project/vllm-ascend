@@ -280,12 +280,13 @@ class TestCaMem(PytestBase):
         assert data.cpu_backup_tensor is tensor
         assert mock_memcpy.called
 
-    @pytest.mark.parametrize("key", [None, "PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF"])
-    def test_use_memory_pool_context_manager(self, monkeypatch, key):
-        for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF"):
-            monkeypatch.delenv(name, raising=False)
-        if key:
-            monkeypatch.setenv(key, "expandable_segments:True")
+    @pytest.mark.parametrize("expandable", [False, True])
+    def test_use_memory_pool_context_manager(self, monkeypatch, expandable):
+        monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+        if expandable:
+            monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
+        else:
+            monkeypatch.delenv("PYTORCH_NPU_ALLOC_CONF", raising=False)
         monkeypatch.setattr(CaMemAllocator, "instance", None)
         set_settings = Mock()
         monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", set_settings, raising=False)
