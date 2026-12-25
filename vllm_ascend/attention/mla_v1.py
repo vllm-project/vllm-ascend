@@ -19,7 +19,7 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.utils.torch_utils import async_tensor_h2d, kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backend import (
     AttentionBackend,  # type: ignore
     AttentionCGSupport,
@@ -387,6 +387,17 @@ def _mask_empty_context_lse(lse: torch.Tensor, query_ends: list[int], kv_ends: l
             lse[query_start:query_end].fill_(float("inf"))
 
 
+class _ChunkedContextPlan(NamedTuple):
+    """CPU plan in gather order, with attention lengths in local query order."""
+
+    starts: torch.Tensor
+    lengths: torch.Tensor
+    context_lens: torch.Tensor
+    chunk_seq_lens: torch.Tensor
+    kv_ends: list[list[int]]
+    max_seq_lens: list[int]
+
+
 @dataclass
 class ChunkedContextMetadata:
     """
@@ -395,13 +406,13 @@ class ChunkedContextMetadata:
     Manages sequence boundaries and workspace for chunked prefill processing.
     """
 
-    cu_seq_lens: torch.Tensor
-    starts: torch.Tensor | None
+    starts: torch.Tensor
     seq_tot: list[int]
     max_seq_lens: list[int]
     workspace: torch.Tensor
     chunk_seq_lens: torch.Tensor
-    chunk_seq_lens_npu: torch.Tensor | None
+    # KV load lengths share the layout of starts, including rank-local DCP padding.
+    chunk_seq_lens_npu: torch.Tensor
     chunk_actual_seq_lengths_kv_list: list[list[int]]
 
 
@@ -518,7 +529,6 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     """
 
     decode_metadata_cls: type[AscendMLADecodeMetadata] = AscendMLADecodeMetadata
-    _defer_kv_load_tensors = False
 
     def __init__(
         self,
@@ -574,15 +584,10 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self.rope_buffer_capacity = scheduler_config.max_num_batched_tokens
         self.rope_buffers: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
-        self.chunk_seq_lens: torch.Tensor = None
-        self.cu_seq_lens_cpu: torch.Tensor = None
-        self.num_chunks: torch.Tensor = None
-        self.max_context_chunk = 0
         self.num_decodes = 0
         self.num_prefills = 0
         self.num_decode_tokens = 0
         self.num_prefill_tokens = 0
-        self.context_lens_cpu: torch.Tensor = None
         self.num_actual_tokens: int | None = None
         self.block_table: torch.Tensor = None
         self.slot_mapping: torch.Tensor = None
@@ -933,6 +938,64 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             # Batches with genuine prefill work use chunked prefill.
             metadata.attn_state = AscendAttentionState.ChunkedPrefill
 
+    def _plan_chunked_context(
+        self,
+        num_reqs: int,
+        *,
+        chunk_plan_lens_cpu: torch.Tensor | None,
+        chunk_workspace_size: int | None,
+        chunk_request_indices: list[int] | None,
+        chunk_alignment: int | None,
+    ) -> _ChunkedContextPlan | None:
+        if not self.chunked_prefill_enabled:
+            return None
+        context_lens = (self.seq_lens - self.query_lens)[self.num_decodes : num_reqs]
+        gather_lens = context_lens if chunk_plan_lens_cpu is None else chunk_plan_lens_cpu
+        if not torch.any(gather_lens > 0):
+            return None
+        workspace_size = self.chunked_prefill_workspace_size if chunk_workspace_size is None else chunk_workspace_size
+        alignment = self.block_size if chunk_alignment is None else chunk_alignment
+        max_context_chunk = round_down(workspace_size, alignment)
+        if max_context_chunk <= 0:
+            raise ValueError(
+                f"MLA chunked prefill workspace ({workspace_size}) must fit one aligned chunk ({alignment})."
+            )
+        # Charge each request's padded tail to the budget, including DCP padding.
+        plans = plan_mla_context_chunks(
+            gather_lens.tolist(),
+            workspace_size,
+            max_context_chunk,
+            alignment,
+            lambda rows: rows if chunk_alignment is None else cdiv(rows, alignment) * alignment,
+        )
+        starts = torch.zeros((len(plans), len(gather_lens)), dtype=torch.int32)
+        lengths = torch.zeros_like(starts)
+        for index, plan in enumerate(plans):
+            rows = slice(plan.request_start, plan.request_end)
+            starts[index, rows] = torch.tensor(plan.starts, dtype=torch.int32)
+            lengths[index, rows] = torch.tensor(plan.seq_lens, dtype=torch.int32)
+
+        # A PCP request may map to multiple attention rows with different histories.
+        indices = slice(None) if chunk_request_indices is None else chunk_request_indices
+        chunk_seq_lens = torch.minimum(
+            (context_lens.unsqueeze(0) - starts[:, indices]).clamp(min=0), lengths[:, indices]
+        )
+        return _ChunkedContextPlan(
+            starts=starts,
+            lengths=lengths,
+            context_lens=context_lens,
+            chunk_seq_lens=chunk_seq_lens,
+            kv_ends=chunk_seq_lens.cumsum(dim=1).tolist(),
+            max_seq_lens=chunk_seq_lens.max(dim=1).values.tolist(),
+        )
+
+    def _upload_chunk_load_tensors(
+        self, starts: torch.Tensor, load_lens: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Upload the final KV load layout once and return two contiguous views."""
+        packed = async_tensor_h2d(torch.stack((starts, load_lens.int())), device=self.device)
+        return packed[0], packed[1]
+
     def build_chunked_metadata(
         self,
         common_prefix_len: int,
@@ -943,63 +1006,25 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         chunk_request_indices: list[int] | None = None,
         chunk_alignment: int | None = None,
     ):
-        if not self.chunked_prefill_enabled:
-            return None
-        num_reqs = common_attn_metadata.num_reqs
-
-        num_computed_tokens_cpu = self.seq_lens - self.query_lens
-        reqs_start = self.num_decodes  # prefill_start
-
-        self.context_lens_cpu = num_computed_tokens_cpu[reqs_start:num_reqs]
-        # PCP plans use global requests; map them back to local attention rows.
-        chunk_plan_lens = self.context_lens_cpu if chunk_plan_lens_cpu is None else chunk_plan_lens_cpu
-        if not torch.any(chunk_plan_lens > 0):
-            return None
-        workspace_size = self.chunked_prefill_workspace_size if chunk_workspace_size is None else chunk_workspace_size
-        alignment = self.block_size if chunk_alignment is None else chunk_alignment
-        self.max_context_chunk = round_down(workspace_size, alignment)
-        if self.max_context_chunk <= 0:
-            raise ValueError(
-                f"MLA chunked prefill workspace ({workspace_size}) must fit one aligned chunk ({alignment})."
-            )
-        # Charge each request's padded tail to the budget, including DCP padding.
-        plans = plan_mla_context_chunks(
-            chunk_plan_lens.tolist(),
-            workspace_size,
-            self.max_context_chunk,
-            alignment,
-            lambda rows: rows if chunk_alignment is None else cdiv(rows, alignment) * alignment,
+        plan = self._plan_chunked_context(
+            common_attn_metadata.num_reqs,
+            chunk_plan_lens_cpu=chunk_plan_lens_cpu,
+            chunk_workspace_size=chunk_workspace_size,
+            chunk_request_indices=chunk_request_indices,
+            chunk_alignment=chunk_alignment,
         )
-        self.num_chunks = len(plans)
-        self.context_plan_starts = torch.zeros((self.num_chunks, len(chunk_plan_lens)), dtype=torch.int32)
-        self.context_plan_lens = torch.zeros_like(self.context_plan_starts)
-        for index, plan in enumerate(plans):
-            rows = slice(plan.request_start, plan.request_end)
-            self.context_plan_starts[index, rows] = torch.tensor(plan.starts, dtype=torch.int32)
-            self.context_plan_lens[index, rows] = torch.tensor(plan.seq_lens, dtype=torch.int32)
-        indices = slice(None) if chunk_request_indices is None else chunk_request_indices
-        chunk_starts = self.context_plan_starts[:, indices]
-        chunk_lens = self.context_plan_lens[:, indices]
-        self.chunk_seq_lens = torch.minimum(
-            (self.context_lens_cpu.unsqueeze(0) - chunk_starts).clamp(min=0), chunk_lens
-        )
-        self.cu_seq_lens_cpu = torch.zeros(self.num_chunks, self.num_prefills + 1, dtype=torch.int32, pin_memory=True)
-        torch.cumsum(self.chunk_seq_lens, dim=1, out=self.cu_seq_lens_cpu[:, 1:], dtype=torch.int32)
-        chunk_actual_seq_lengths_kv_list = [
-            torch.cumsum(self.chunk_seq_lens[i], dim=0).tolist() for i in range(self.num_chunks)
-        ]
+        if plan is None:
+            return None
+        starts = plan.starts if chunk_request_indices is None else plan.starts[:, chunk_request_indices]
+        starts_npu, load_lens_npu = self._upload_chunk_load_tensors(starts, plan.chunk_seq_lens)
         return ChunkedContextMetadata(
-            cu_seq_lens=self.cu_seq_lens_cpu.pin_memory().to(self.device, non_blocking=True),
-            # DCP supplies rank-local starts and padded lengths after planning.
-            starts=None
-            if self._defer_kv_load_tensors
-            else chunk_starts.pin_memory().to(self.device, non_blocking=True),
-            seq_tot=self.chunk_seq_lens.sum(dim=1).tolist(),
-            max_seq_lens=self.chunk_seq_lens.max(dim=1).values.tolist(),
-            chunk_seq_lens=self.chunk_seq_lens,
-            chunk_seq_lens_npu=None if self._defer_kv_load_tensors else self.chunk_seq_lens.npu(),
+            starts=starts_npu,
+            seq_tot=[ends[-1] for ends in plan.kv_ends],
+            max_seq_lens=plan.max_seq_lens,
+            chunk_seq_lens=plan.chunk_seq_lens,
+            chunk_seq_lens_npu=load_lens_npu,
             workspace=self.chunked_prefill_workspace,
-            chunk_actual_seq_lengths_kv_list=chunk_actual_seq_lengths_kv_list,
+            chunk_actual_seq_lengths_kv_list=plan.kv_ends,
         )
 
     def get_block_table_size(self, common_attn_metadata: AscendCommonAttentionMetadata, build_metadata_step: int):
@@ -1846,7 +1871,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata is not None
         assert prefill_metadata.chunked_context is not None
-        assert prefill_metadata.chunked_context.chunk_seq_lens_npu is not None
         iters = len(prefill_metadata.chunked_context.seq_tot)
         assert 0 <= index < iters
         return prefill_metadata.chunked_context.chunk_seq_lens_npu[index]
@@ -1922,7 +1946,6 @@ class AscendMLAImpl(MLAAttentionImpl):
         if use_quant_flashmla and not (cache_kv_c.dtype == cache_k_pe.dtype == torch.float8_e4m3fn):
             raise ValueError("QuantFlashMLA prefill history requires FP8 latent and positional cache.")
 
-        assert prefill_metadata.chunked_context.starts is not None
         for i in range(iters):
             toks = prefill_metadata.chunked_context.seq_tot[i]
             context_seq_len_npu = self.get_context_seq_len_npu(i, attn_metadata)

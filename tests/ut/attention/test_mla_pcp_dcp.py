@@ -210,17 +210,15 @@ def test_chunk_reorg_maps_local_fragments_in_dcp_rank_order(interleave, local_hi
     offsets = [0, pad[0], sum(pad)]
     table = [1] * len(local_histories)
     meta = DCPChunkedContextMetadata(
-        cu_seq_lens=torch.tensor([0]),
         starts=torch.tensor([[0, 0]]),
         seq_tot=[sum(pad)],
         max_seq_lens=[max(local_histories, default=0)],
         workspace=torch.empty(0),
         chunk_seq_lens=local.view(1, -1),
-        chunk_seq_lens_npu=local.view(1, -1),
+        chunk_seq_lens_npu=torch.tensor([pad], dtype=torch.int32),
         chunk_actual_seq_lengths_kv_list=[local.cumsum(0).tolist()],
         padded_local_chunk_seq_lens=[pad],
         local_context_lens_allranks=local_lengths.tolist(),
-        cu_seq_lens_lst=[[0] + local.cumsum(0).tolist()],
         local_chunk_starts=[[0, 0]],
         pcp_global_req_indices=table,
         padded_local_cu_seq_lens_lst=[offsets],
@@ -287,40 +285,24 @@ def _build_chunks(
             local_to_global_req_indices=mapping,
         )
 
-    cpu_zeros = torch.zeros
-
-    def zeros_without_pinning(*args, **kwargs):
-        kwargs.pop("pin_memory", None)
-        return cpu_zeros(*args, **kwargs)
-
-    with (
-        patch.object(torch.Tensor, "pin_memory", lambda x: x),
-        patch.object(torch.Tensor, "npu", lambda x: x, create=True),
-        patch("torch.zeros", zeros_without_pinning),
-    ):
-        return builder.build_chunked_metadata(0, common, **options)
+    return builder.build_chunked_metadata(0, common, **options)
 
 
 class TestMLAChunkLayout(TestCase):
     def test_only_upload_consumed_chunk_load_tensors(self):
-        calls = []
-        original_to = torch.Tensor.to
-
-        def track_to(tensor, *args, **kwargs):
-            if args and isinstance(args[0], torch.device):
-                calls.append(tensor.shape)
-            return original_to(tensor, *args, **kwargs)
-
-        with patch.object(torch.Tensor, "to", track_to):
-            meta = _build_chunks([128, 256], 512, dcp_size=2, interleave=128)
-        self.assertCountEqual(calls, [(1, 3), (1, 2), (1, 2)])
-        self.assertIsNone(meta.chunk_seq_lens_npu)
-        self.assertEqual(meta.starts.tolist(), [[0, 0]])
-        self.assertEqual(meta.padded_chunk_seq_lens_npu.tolist(), [[128, 128]])
-        self.assertEqual(meta.padded_local_cu_seq_lens_lst, [[0, 128, 256]])
-        plain = _build_chunks([128, 256], 512)
-        self.assertEqual(plain.starts.tolist(), [[0, 0]])
-        self.assertEqual(plain.chunk_seq_lens_npu.tolist(), [[128, 256]])
+        for dcp_size, expected in ((1, [128, 256]), (2, [128, 128])):
+            with (
+                self.subTest(dcp_size=dcp_size),
+                patch.object(mla_v1, "async_tensor_h2d", wraps=mla_v1.async_tensor_h2d) as upload,
+            ):
+                meta = _build_chunks([128, 256], 512, dcp_size=dcp_size, interleave=128)
+                upload.assert_called_once()
+                packed = upload.call_args.args[0]
+                self.assertEqual(packed.dtype, torch.int32)
+                self.assertEqual(packed.tolist(), [[[0, 0]], [expected]])
+                self.assertEqual(meta.starts.tolist(), [[0, 0]])
+                self.assertEqual(meta.chunk_seq_lens_npu.tolist(), [expected])
+                self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, [[128, 384]])
 
     def test_explicit_plan_and_workspace_override_default_budget(self):
         for pcp in (False, True):
@@ -339,17 +321,24 @@ class TestMLAChunkLayout(TestCase):
                 self.assertEqual(meta.chunk_seq_lens.tolist(), [[3, 9]])
 
     def test_global_plan_maps_repeated_fragments_to_the_same_block_table(self):
-        meta = _build_chunks([3, 9, 20], 56, dcp_size=4, block_size=4, global_lens=[12, 24], mapping=(0, 0, 1))
+        with patch.object(mla_v1, "async_tensor_h2d", wraps=mla_v1.async_tensor_h2d) as upload:
+            meta = _build_chunks([3, 9, 20], 56, dcp_size=4, block_size=4, global_lens=[12, 24], mapping=(0, 0, 1))
+        upload.assert_called_once()
+        self.assertEqual(upload.call_args.args[0].shape, (2, 2, 2))
         self.assertEqual(meta.pcp_global_req_indices, [0, 0, 1])
         self.assertEqual(meta.pcp_global_block_table.tolist(), [[7, 8], [9, 10]])
         self.assertEqual(meta.padded_local_chunk_seq_lens, [[3, 4], [0, 2]])
+        self.assertEqual(meta.starts.tolist(), [[0, 0], [0, 4]])
+        self.assertEqual(meta.chunk_seq_lens_npu.tolist(), meta.padded_local_chunk_seq_lens)
         self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, [[3, 12, 28], [0, 0, 4]])
         self.assertEqual(meta.chunk_seq_lens.tolist(), [[3, 9, 16], [0, 0, 4]])
         self.assertEqual(meta.seq_tot, [7, 2])
         self.assertEqual(meta.padded_local_cu_seq_lens_lst, [[0, 3, 7], [0, 0, 2]])
 
     def test_empty_history_and_minimum_aligned_workspace(self):
-        self.assertIsNone(_build_chunks([0, 0], 128, dcp_size=2))
+        with patch.object(mla_v1, "async_tensor_h2d") as upload:
+            self.assertIsNone(_build_chunks([0, 0], 128, dcp_size=2))
+            upload.assert_not_called()
         with self.assertRaisesRegex(ValueError, "fit one aligned chunk"):
             _build_chunks([1], 127, dcp_size=2)
         self.assertEqual(_build_chunks([1], 128, dcp_size=2).chunk_seq_lens.tolist(), [[1]])

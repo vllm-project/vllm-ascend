@@ -198,15 +198,13 @@ def test_mla_dcp_reorg_decode_query_gathers_fused_query() -> None:
 def test_mla_dcp_uses_padded_local_chunk_lengths() -> None:
     padded_lengths = torch.tensor([[4, 2], [1, 0]], dtype=torch.int32)
     chunked = DCPChunkedContextMetadata(
-        cu_seq_lens=torch.tensor([0, 2]),
-        starts=torch.zeros(1, dtype=torch.int32),
+        starts=torch.zeros_like(padded_lengths),
         seq_tot=[6, 1],
         max_seq_lens=[4, 1],
         workspace=torch.empty(0),
         chunk_seq_lens=torch.empty(0, dtype=torch.int32),
-        chunk_seq_lens_npu=torch.empty(0, dtype=torch.int32),
+        chunk_seq_lens_npu=padded_lengths,
         chunk_actual_seq_lengths_kv_list=[[4, 6], [1, 1]],
-        padded_chunk_seq_lens_npu=padded_lengths,
     )
     metadata = AscendMLAMetadata(
         num_actual_tokens=2,

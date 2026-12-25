@@ -75,10 +75,8 @@ class MLADCPParamProvider:
 class DCPChunkedContextMetadata(ChunkedContextMetadata):
     """MLA chunk metadata for DCP-local context shards."""
 
-    padded_chunk_seq_lens_npu: torch.Tensor = None
     padded_local_chunk_seq_lens: list[list[int]] | None = None
     local_context_lens_allranks: list[list[int]] | None = None
-    cu_seq_lens_lst: list[list[int]] | None = None
     local_chunk_starts: list[list[int]] | None = None
     padded_local_cu_seq_lens_lst: list[list[int]] | None = None
     pcp_global_req_indices: list[int] | None = None
@@ -125,7 +123,6 @@ class AscendMlaDCPMetadataBuilder(
     """Build MLA metadata for decode context parallelism."""
 
     decode_metadata_cls = AscendMLADCPDecodeMetadata
-    _defer_kv_load_tensors = True
     # Non-causal block drafters (e.g. DSpark) attend to all DCP-local KV.
     # Causal multi-token queries still need history/current split attention.
     supports_non_causal_multi_token_dcp = True
@@ -221,11 +218,6 @@ class AscendMlaDCPMetadataBuilder(
         chunk_request_indices: list[int] | None = None,
         chunk_alignment: int | None = None,
     ):
-        context_lens_cpu = (self.seq_lens - self.query_lens)[self.num_decodes : common_attn_metadata.num_reqs]
-        gather_lens = context_lens_cpu if chunk_plan_lens_cpu is None else chunk_plan_lens_cpu
-        use_default_chunk_workspace = chunk_workspace_size is None
-        if chunk_workspace_size is None:
-            chunk_workspace_size = self.chunked_prefill_workspace_size
         local_rows = chunk_request_indices
         block_table = None
         if self.use_dcp and common_attn_metadata.pcp_partitioned:
@@ -234,61 +226,45 @@ class AscendMlaDCPMetadataBuilder(
                 local_rows = pcp_local_rows
             if pcp_gather_lens is not None:
                 if chunk_plan_lens_cpu is None:
-                    gather_lens = pcp_gather_lens
+                    chunk_plan_lens_cpu = pcp_gather_lens
                 # A global PCP request may expand into two local attention rows.
-                if use_default_chunk_workspace:
-                    chunk_workspace_size //= 2
-        chunked_context_metadata = super().build_chunked_metadata(
-            common_prefix_len,
-            common_attn_metadata,
-            chunk_plan_lens_cpu=gather_lens,
+                if chunk_workspace_size is None:
+                    chunk_workspace_size = self.chunked_prefill_workspace_size // 2
+        plan = self._plan_chunked_context(
+            common_attn_metadata.num_reqs,
+            chunk_plan_lens_cpu=chunk_plan_lens_cpu,
             chunk_workspace_size=chunk_workspace_size,
             chunk_request_indices=local_rows,
             chunk_alignment=(
                 lcm(self.block_size, self.cp_virtual_block_size) if chunk_alignment is None else chunk_alignment
             ),
         )
-        if chunked_context_metadata is None:
+        if plan is None:
             return None
 
-        # PCP sends use global request rows; attention retains local histories.
-        num_context_rows = gather_lens.numel()
+        # Load in global request order, then reassemble each local fragment's history.
+        local_starts = plan.starts // self.cp_virtual_block_size * self.cp_local_block_size
+        load_lens = cdiv(plan.lengths, self.cp_virtual_block_size) * self.cp_local_block_size
+        starts_npu, load_lens_npu = self._upload_chunk_load_tensors(local_starts, load_lens)
         local_context_lens_allranks = get_dcp_local_seq_lens(
-            self.context_lens_cpu,
+            plan.context_lens,
             dcp_size=self.dcp_size,
             cp_kv_cache_interleave_size=self.cp_local_block_size,
         )
-        local_chunk_starts = self.context_plan_starts // self.cp_virtual_block_size * self.cp_local_block_size
-        padded_local_chunk_seq_lens = (
-            cdiv(self.context_plan_lens, self.cp_virtual_block_size) * self.cp_local_block_size
-        )
-        padded_local_cu_chunk_seq_lens_cpu = torch.zeros(
-            self.num_chunks,
-            num_context_rows + 1,
-            dtype=torch.int32,
-        )
-        torch.cumsum(
-            padded_local_chunk_seq_lens,
-            dim=1,
-            out=padded_local_cu_chunk_seq_lens_cpu[:, 1:],
-            dtype=torch.int32,
-        )
-        seq_tot = padded_local_chunk_seq_lens.sum(dim=1).tolist()
+        offsets = torch.zeros((load_lens.size(0), load_lens.size(1) + 1), dtype=torch.int32)
+        torch.cumsum(load_lens, dim=1, out=offsets[:, 1:], dtype=torch.int32)
         return DCPChunkedContextMetadata(
-            cu_seq_lens=chunked_context_metadata.cu_seq_lens,
-            starts=local_chunk_starts.pin_memory().to(self.device, non_blocking=True),
-            seq_tot=seq_tot,
-            max_seq_lens=chunked_context_metadata.max_seq_lens,
-            chunk_seq_lens=self.chunk_seq_lens,
-            chunk_seq_lens_npu=None,
-            chunk_actual_seq_lengths_kv_list=chunked_context_metadata.chunk_actual_seq_lengths_kv_list,
-            workspace=chunked_context_metadata.workspace,
-            padded_chunk_seq_lens_npu=padded_local_chunk_seq_lens.to(self.device, non_blocking=True),
-            padded_local_chunk_seq_lens=padded_local_chunk_seq_lens.tolist(),
+            starts=starts_npu,
+            seq_tot=offsets[:, -1].tolist(),
+            max_seq_lens=plan.max_seq_lens,
+            chunk_seq_lens=plan.chunk_seq_lens,
+            chunk_seq_lens_npu=load_lens_npu,
+            chunk_actual_seq_lengths_kv_list=plan.kv_ends,
+            workspace=self.chunked_prefill_workspace,
+            padded_local_chunk_seq_lens=load_lens.tolist(),
             local_context_lens_allranks=local_context_lens_allranks.tolist(),
-            cu_seq_lens_lst=self.cu_seq_lens_cpu.tolist(),
-            local_chunk_starts=local_chunk_starts.tolist(),
-            padded_local_cu_seq_lens_lst=padded_local_cu_chunk_seq_lens_cpu.tolist(),
+            local_chunk_starts=local_starts.tolist(),
+            padded_local_cu_seq_lens_lst=offsets.tolist(),
             pcp_global_req_indices=local_rows,
             pcp_global_block_table=block_table,
         )
@@ -438,16 +414,6 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         assert isinstance(prefill_metadata.chunked_context, DCPChunkedContextMetadata)
         assert prefill_metadata.chunked_context.pcp_global_block_table is not None
         return prefill_metadata.chunked_context.pcp_global_block_table
-
-    def get_context_seq_len_npu(self, index: int, attn_metadata: AscendMLAMetadata):
-        prefill_metadata = attn_metadata.prefill
-        assert prefill_metadata is not None
-        assert prefill_metadata.chunked_context is not None
-        assert isinstance(prefill_metadata.chunked_context, DCPChunkedContextMetadata)
-        assert prefill_metadata.chunked_context.padded_chunk_seq_lens_npu is not None
-        iters = len(prefill_metadata.chunked_context.seq_tot)
-        assert 0 <= index < iters
-        return prefill_metadata.chunked_context.padded_chunk_seq_lens_npu[index]
 
     def reorg_decode_q(self, decode_q_nope, decode_q_pe):
         if getattr(self, "dcp_q_replicate_enabled", False):
@@ -963,13 +929,13 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         assert isinstance(chunked_context, DCPChunkedContextMetadata)
         assert chunked_context.padded_local_chunk_seq_lens is not None
         assert chunked_context.local_context_lens_allranks is not None
-        assert chunked_context.cu_seq_lens_lst is not None
         assert chunked_context.max_seq_lens is not None
         assert chunked_context.local_chunk_starts is not None
 
         padded_local_chunk_seq_lens_lst = chunked_context.padded_local_chunk_seq_lens[chunk_idx]
         local_context_lens_allranks = chunked_context.local_context_lens_allranks
-        sum_seq_len = chunked_context.cu_seq_lens_lst[chunk_idx][-1]
+        kv_ends = chunked_context.chunk_actual_seq_lengths_kv_list[chunk_idx]
+        sum_seq_len = kv_ends[-1] if kv_ends else 0
         max_seq_len = chunked_context.max_seq_lens[chunk_idx]
         local_chunk_starts = chunked_context.local_chunk_starts[chunk_idx]
         cache_kv_c_k_pe = torch.cat([kv_c_normed, k_pe], dim=-1)
@@ -1021,7 +987,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             f"{padded_local_chunk_seq_lens_lst}, "
             f"local_context_lens_allranks="
             f"{local_context_lens_allranks}, "
-            f"cu_seq_lens={chunked_context.cu_seq_lens_lst[chunk_idx]}, "
+            f"kv_ends={kv_ends}, "
             f"max_seq_len={max_seq_len}, "
             f"max_seq_len_check={max_seq_len_check}"
         )
