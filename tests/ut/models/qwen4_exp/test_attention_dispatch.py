@@ -417,6 +417,11 @@ def test_c8_prefill_selects_matching_physical_pages(monkeypatch, mx, native):
         assert kw["scales"].k.shape == ((4, 1, 128, 4, 2) if mx else (4, 1, 128))
         assert kw["scales"].v.data_ptr() == (scales[1] if mx else layer.fa_v.scale).data_ptr()
         assert kw["scales"].p is (None if mx else layer.c8_p_scale)
+        with pytest.raises(ValueError, match="Union requires"):
+            qsa.AscendQSAImpl._dispatch_qsa(
+                SimpleNamespace(head_size=256), layer, q, (kv, kv, *scales[:-1]), meta, q, rows, rows, torch.tensor([2])
+            )
+        dispatch.assert_called_once()
     else:
         rebuild.assert_called_once()
         restore.assert_called_once()

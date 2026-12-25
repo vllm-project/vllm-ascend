@@ -1336,11 +1336,15 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 and query.dtype == output.dtype == torch.bfloat16
             ):
                 if kv_format is QSAKVCacheFormat.INT8_C8:
+                    if len(kv_cache) < 3:
+                        raise ValueError("QSA INT8 Union requires K, V and K scales")
                     k_scale = kv_cache[2]
                     scales = UnionScales(
                         k_scale.squeeze(-1) if k_scale.ndim == 4 else k_scale, layer.fa_v.scale, layer.c8_p_scale
                     )
                 else:
+                    if len(kv_cache) < 4:
+                        raise ValueError("QSA MX Union requires K, V and both scale tensors")
                     scales = UnionScales(
                         kv_cache[2].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size // 64, 2)),
                         kv_cache[3].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size, 2)),
