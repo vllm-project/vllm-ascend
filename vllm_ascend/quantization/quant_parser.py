@@ -76,6 +76,10 @@ class _LazyQuantTypeMapping(Mapping[str, dict]):
     def __len__(self) -> int:
         return len(QuantTypeMapping.quant_configs) + len(self._HIF4_QUANT_TYPES)
 
+    def __contains__(self, quant_type: object) -> bool:
+        # Membership checks must not resolve HiF4 dtypes by indexing.
+        return quant_type in self._HIF4_QUANT_TYPES or quant_type in QuantTypeMapping.quant_configs
+
 
 def get_rollback_quant_type(rollback_quant_config):
     rollback_quant_type = "W8A8_MXFP8"
