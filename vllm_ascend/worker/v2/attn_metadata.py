@@ -34,17 +34,16 @@ from vllm.config import (
     get_current_vllm_config_or_none,
 )
 from vllm.distributed import get_dcp_group
-from vllm.model_executor.layers.attention.attention import Attention
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayerConfig,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.utils import AttentionGroup, customize_layer_config, groups_with_metadata_builders
+from vllm.v1.worker.utils import AttentionGroup, groups_with_metadata_builders
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
@@ -55,7 +54,6 @@ from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, AscendPacked
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, requires_contiguous_pa_kv_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
-from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
@@ -88,24 +86,6 @@ def adapt_kv_cache_layer_configs(
                     configs[name] = replace(config, spec=replace(spec, contiguous_cache_components=True))
             continue
         layer = vllm_config.compilation_config.static_forward_context[name]
-        if (
-            config.is_draft
-            and issubclass(config.manager_cls, SlidingWindowManager)
-            and isinstance(layer, Attention)
-            and spec.page_size_padded is not None
-            and spec.page_size_padded < spec.real_page_size_bytes
-        ):
-            # v0.35 can give a draft the target's undersized page. Recompute
-            # the kernel block size without changing the target configuration.
-            draft_config = copy(vllm_config)
-            draft_config.cache_config = copy(vllm_config.cache_config)
-            draft_config.cache_config.skip_page_size_padded = None
-            draft = layer.get_kv_cache_config(draft_config)
-            assert draft is not None
-            draft = customize_layer_config(layer.get_attn_backend(), draft, name)
-            config = replace(draft, is_draft=True, spec=replace(draft.spec, dcp_sharded=spec.dcp_sharded))
-            spec = config.spec
-
         full_spec_cls = type(spec) if isinstance(spec, AscendPackedAttentionSpec) else FullAttentionSpec
         layout = bridge_attention_layout(config, full_spec_cls)
         if type(layout) is FullAttentionSpec and requires_contiguous_pa_kv_cache(layer, vllm_config, layout):
@@ -277,8 +257,7 @@ def build_attn_metadata(
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
     )
     kv_cache_groups = kv_cache_config.kv_cache_groups
-    global_groups = () if vllm_version_is("0.35.0") else kv_cache_config.global_kv_cache_groups
-    tq_groups = global_groups or kv_cache_groups
+    tq_groups = kv_cache_config.global_kv_cache_groups or kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(tq_groups)
     formatted_slot_mappings = None
     if batch_tq_slots:
@@ -303,14 +282,7 @@ def build_attn_metadata(
                 # Group geometry is fixed for this builder. Keep one device tensor
                 # so metadata preparation does not add an H2D copy on every step.
                 block_sizes = torch.tensor(
-                    [
-                        (
-                            group.distinct_specs[0]
-                            if vllm_version_is("0.35.0")
-                            else next(iter(group.kv_cache_specs.values()))
-                        ).num_states
-                        for group in tq_groups
-                    ],
+                    [next(iter(group.kv_cache_specs.values())).num_states for group in tq_groups],
                     dtype=slot_mappings.dtype,
                     device=slot_mappings.device,
                 ).unsqueeze(1)
@@ -371,8 +343,7 @@ def build_attn_metadata(
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )
-        if not vllm_version_is("0.35.0"):
-            common_attn_metadata.pcp_partitioned = pcp_partitioned
+        common_attn_metadata.pcp_partitioned = pcp_partitioned
         if common_metadata_callback is not None:
             common_metadata_callback(i, common_attn_metadata)
 

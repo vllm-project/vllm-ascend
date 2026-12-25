@@ -34,30 +34,12 @@ from vllm_ascend.attention.kv_cache_compat import (
     legacy_block_table_width,
 )
 
-_MultiComponentBase: Any = getattr(kvi, "MultiComponentSpec", object)
-
-
 @dataclass(frozen=True, kw_only=True)
-class AscendGQASpec(kvi.AttentionSpec, _MultiComponentBase):  # type: ignore[misc]
+class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
     """Each kernel page stores all K heads followed by all V heads."""
 
     contiguous_cache_components: bool = False
-    if hasattr(kvi, "MultiComponentSpec"):
-        slice_for_tp_transfer = kvi.MultiComponentSpec.slice_for_tp_transfer
-    else:
-
-        def split(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
-            blocks, heads, tokens, _ = cache.shape
-            block_stride, head_stride, state_stride, _ = cache.stride()
-            hnd = head_stride >= state_stride
-            offset = cache.storage_offset()
-            views = {}
-            for name, dim in (("k", self.head_size), ("v", self.head_size_v)):
-                width = dim * self.dtype.itemsize
-                strides = (block_stride, tokens * width, width, 1) if hnd else (block_stride, width, heads * width, 1)
-                views[name] = cache.as_strided((blocks, heads, tokens, width), strides, offset)
-                offset += heads * tokens * width
-            return views
+    slice_for_tp_transfer = kvi.MultiComponentSpec.slice_for_tp_transfer
 
     @property
     def components(self) -> dict[str, KVCacheSpec]:
@@ -776,16 +758,13 @@ def create_cache_component_views(
     # Core pages already carry the layer offset and physical block stride.
     if slots.ndim != 4 or slots.shape[1] != 1 or slots.shape[2] != 1 or slots.stride(0) != block_stride:
         slots = slots.as_strided((blocks, 1, 1, size), (block_stride, size, size, 1))
-    if hasattr(kvi, "MultiComponentSpec"):
-        spec = kvi.MultiComponentSpec(
-            block_size=1,
-            component_specs=tuple(
-                (str(i), kvi.ComponentSpec(block_size=1, state_content_bytes=width)) for i, width in enumerate(widths)
-            ),
-        )
-        parts = spec.split(slots).values()
-    else:  # v0.35 has no MultiComponentSpec.
-        parts = slots.split(widths, dim=-1)
+    spec = kvi.MultiComponentSpec(
+        block_size=1,
+        component_specs=tuple(
+            (str(i), kvi.ComponentSpec(block_size=1, state_content_bytes=width)) for i, width in enumerate(widths)
+        ),
+    )
+    parts = spec.split(slots).values()
     views = []
     for part, shape, dtype in zip(parts, cache_shapes, cache_dtypes, strict=True):
         if part.storage_offset() % dtype.itemsize or part.stride(0) % dtype.itemsize:
