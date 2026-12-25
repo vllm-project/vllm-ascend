@@ -130,23 +130,23 @@ def test_dspark_aux_capture_matches_pinned_baseline(monkeypatch) -> None:
         monkeypatch.setattr(base_cls, "forward", fake_super_forward)
         backbone._set_aux_hidden_state_layers((1, 2))
         for bad_layers in ((-1,), (1, 5)):
-            with pytest.raises(ValueError, match="Invalid Qwen4 DSpark hc_mix layer index"):
+            with pytest.raises(ValueError, match="Invalid Qwen4 hc_mix layer index"):
                 backbone._set_aux_hidden_state_layers(bad_layers)
-        assert backbone.aux_hidden_state_layers == (1, 2) and len(backbone._dspark_handles) == 2
+        assert backbone.aux_hidden_state_layers == (1, 2) and len(backbone._hc_mix_handles) == 2
 
         backbone._set_aux_hidden_state_layers((0, 2, 4))
-        assert len(backbone._dspark_handles) == 2
+        assert len(backbone._hc_mix_handles) == 2
         sample, captured = backbone.forward(x, positions)
-        assert backbone._dspark_inputs is None and len(captured) == 3
+        assert backbone._hc_mix_inputs is None and len(captured) == 3
         torch.testing.assert_close(captured[0], x)
         torch.testing.assert_close(captured[1], x + 3.0)
         torch.testing.assert_close(captured[2], sample)
         torch.testing.assert_close(sample, (x + 10.0) * 10.0)
 
         backbone.layers[0].linear_attn(hidden_states=x)
-        assert backbone._dspark_inputs is None
+        assert backbone._hc_mix_inputs is None
         backbone._set_aux_hidden_state_layers(())
-        assert backbone._dspark_handles == []
+        assert backbone._hc_mix_handles == []
     else:
         with pytest.raises(ValueError, match="aux_hidden_state"):
             _make_backbone(qwen4_model, vllm_config=_make_qwen4_config(aux_hidden_state="block_input"))
@@ -154,7 +154,7 @@ def test_dspark_aux_capture_matches_pinned_baseline(monkeypatch) -> None:
         native_aux = [x, x + 3.0, native_sample]
         monkeypatch.setattr(base_cls, "forward", lambda self, *a, **kw: (native_sample, native_aux))
         backbone._set_aux_hidden_state_layers((0, 2, 4))
-        assert backbone._dspark_handles == []
+        assert backbone._hc_mix_handles == []
         sample, aux = backbone.forward(x, positions)
         assert sample is native_sample and aux is native_aux
 
@@ -202,3 +202,33 @@ def test_qwen4_speculative_config_baseline_behavior(
                 resolve_aux_hidden_state_source(config.speculative_config)
         else:
             assert resolve_aux_hidden_state_source(config.speculative_config) == aux_hidden_state
+
+
+@pytest.mark.parametrize(
+    "source,fmt,pp,enabled",
+    [
+        (None, "sglang", 1, True),
+        ("", "sglang", 1, True),
+        ("hc_mix", None, 1, True),
+        ("block_input", None, 1, True),
+        ("hc_mean", "sglang", 1, False),
+        (None, "other", 1, False),
+        (None, "sglang", 2, False),
+    ],
+)
+def test_dflash2_legacy_hc_mix(source, fmt, pp, enabled):
+    model = _import_qwen4_model()
+    config = _make_qwen4_config(arch="DFlash2DraftModel", pp_size=pp)
+    spec = config.speculative_config
+    spec.method = "dflash"
+    hf = spec.draft_model_config.hf_config
+    if source is None:
+        del hf.aux_hidden_state
+    else:
+        hf.aux_hidden_state = source
+    hf.specforge_artifact = {"format": fmt}
+    assert model._uses_qwen4_hc_mix(config) is enabled
+    if vllm_version_is("0.35.0"):
+        backbone = _make_backbone(model, vllm_config=config)
+        backbone._set_aux_hidden_state_layers((0, 2, 4))
+        assert len(backbone._hc_mix_handles) == (2 if enabled else 0)

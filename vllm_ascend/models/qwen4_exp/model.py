@@ -159,9 +159,20 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
-def _uses_dspark_hc_mix(vllm_config: VllmConfig) -> bool:
+def _uses_qwen4_hc_mix(vllm_config: VllmConfig) -> bool:
     spec = getattr(vllm_config, "speculative_config", None)
     draft_cfg = getattr(spec, "draft_model_config", None)
+    if getattr(spec, "method", None) == "dflash":
+        if vllm_config.parallel_config.pipeline_parallel_size != 1:
+            return False
+        if "DFlash2DraftModel" not in (getattr(draft_cfg, "architectures", None) or ()):
+            return False
+        hf_config = getattr(draft_cfg, "hf_config", None)
+        source = getattr(hf_config, "aux_hidden_state", None)
+        if source in ("hc_mix", "block_input"):
+            return True
+        artifact = getattr(hf_config, "specforge_artifact", None)
+        return source in (None, "") and isinstance(artifact, dict) and artifact.get("format") == "sglang"
     return (
         getattr(spec, "method", None) == "dspark"
         and "Qwen3DSparkModel" in (getattr(draft_cfg, "architectures", None) or ())
@@ -173,7 +184,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and speculative decoding outputs."""
 
     _use_local_aux_capture: bool = False
-    _dspark_hc_mix: bool = False
+    _qwen4_hc_mix: bool = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
@@ -211,9 +222,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
         self._use_local_aux_capture = vllm_version_is("0.35.0")
-        self._dspark_hc_mix = self._use_local_aux_capture and _uses_dspark_hc_mix(vllm_config)
-        self._dspark_handles: list[torch.utils.hooks.RemovableHandle] = []
-        self._dspark_inputs: list[torch.Tensor] | None = None
+        self._qwen4_hc_mix = self._use_local_aux_capture and _uses_qwen4_hc_mix(vllm_config)
+        self._hc_mix_handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._hc_mix_inputs: list[torch.Tensor] | None = None
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 
@@ -233,16 +244,16 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
 
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
-        if not self._dspark_hc_mix:
+        if not self._qwen4_hc_mix:
             super()._set_aux_hidden_state_layers(layers)
             return
         for index in layers:
             if not 0 <= index <= self.config.num_hidden_layers:
-                raise ValueError(f"Invalid Qwen4 DSpark hc_mix layer index: {index}")
+                raise ValueError(f"Invalid Qwen4 hc_mix layer index: {index}")
         super()._set_aux_hidden_state_layers(layers)
-        for handle in self._dspark_handles:
+        for handle in self._hc_mix_handles:
             handle.remove()
-        self._dspark_handles.clear()
+        self._hc_mix_handles.clear()
         # Register once during model setup on vLLM 0.35.0. Both GDN and QSA
         # receive the unpadded full-token input after PLE, HC mixing, and SP gather.
         for index in self.aux_hidden_state_layers:
@@ -251,14 +262,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             layer = self.layers[index]
             attention = layer.linear_attn if layer.layer_type == "linear_attention" else layer.self_attn
             handle = attention.register_forward_pre_hook(self._capture_hc_mix, with_kwargs=True)
-            self._dspark_handles.append(handle)
+            self._hc_mix_handles.append(handle)
 
     def _capture_hc_mix(self, _module: object, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
-        if self._dspark_inputs is not None:
+        if self._hc_mix_inputs is not None:
             hidden_states = kwargs.get("hidden_states", args[0] if args else None)
             if not isinstance(hidden_states, torch.Tensor):
-                raise RuntimeError("Expected Tensor hidden_states in Qwen4Exp DSpark pre-hook")
-            self._dspark_inputs.append(hidden_states)
+                raise RuntimeError("Expected Tensor hidden_states in Qwen4Exp hc_mix pre-hook")
+            self._hc_mix_inputs.append(hidden_states)
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
@@ -311,8 +322,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 )
 
         if self.aux_hidden_state_layers and self._use_local_aux_capture:
-            if self._dspark_hc_mix:
-                output = self._forward_with_dspark_aux(
+            if self._qwen4_hc_mix:
+                output = self._forward_with_hc_mix_aux(
                     input_ids,
                     positions,
                     intermediate_tensors=intermediate_tensors,
@@ -342,7 +353,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             output = IntermediateTensors({**output.tensors, "hidden_states": hidden_states[: positions.shape[-1]]})
         return output
 
-    def _forward_with_dspark_aux(
+    def _forward_with_hc_mix_aux(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -351,7 +362,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         **kwargs: object,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         captured: list[torch.Tensor] = []
-        self._dspark_inputs = captured
+        self._hc_mix_inputs = captured
         try:
             result = super().forward(
                 input_ids,
@@ -361,16 +372,16 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 **kwargs,
             )
             if not isinstance(result, torch.Tensor):
-                raise RuntimeError("Qwen4Exp DSpark hc_mix capture requires a single-stage Tensor output")
+                raise RuntimeError("Qwen4Exp hc_mix capture requires a single-stage Tensor output")
             if self.config.num_hidden_layers in self.aux_hidden_state_layers:
                 captured.append(result)
             if len(captured) != len(self.aux_hidden_state_layers):
                 raise RuntimeError(
-                    f"Expected {len(self.aux_hidden_state_layers)} Qwen4 DSpark hc_mix states, captured {len(captured)}"
+                    f"Expected {len(self.aux_hidden_state_layers)} Qwen4 hc_mix states, captured {len(captured)}"
                 )
             return result, captured
         finally:
-            self._dspark_inputs = None
+            self._hc_mix_inputs = None
 
     def _forward_with_dflash2_aux(
         self,
