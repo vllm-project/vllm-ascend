@@ -353,7 +353,7 @@ Host memory errors and NPU HBM errors often share similar messages. Use this tab
 | Item | Atlas A2 (Ascend 910B) | Atlas A3 (Ascend 910C) | 950PR/950DT Products (A5) |
 | :--- | :--- | :--- | :--- |
 | **Data Fabric** | Intra-node and inter-node RoCE (`HCCL_INTRA_ROCE_ENABLE=1` for intra-node) | Intra-SuperPoD HCCS (`SDMA` / `FabricMem`), inter-SuperPoD RoCE | Unified Bus (`UB_CTP`, `UB_MEM`, `UB_RTP`), UBoE, and Host RoCE |
-| **MemCache Protocol (`ock.mmc.local_service.protocol`)** | `device_rdma` (do not use `device_sdma`), `host_rdma`, or `host_tcp` | `device_sdma` (intra-SuperPoD HCCS), `device_rdma`, or `host_rdma` | `device_urma` (UB), `device_uboe` (UBoE), `host_rdma`, or `host_tcp` |
+| **MemCache Protocol (`ock.mmc.local_service.protocol`)** | `device_rdma` (do not use `device_sdma`), `host_rdma`, or `host_tcp` | `device_sdma` (intra-SuperPoD HCCS), `device_rdma`, or `host_rdma` | `device_urma` (UB; for UBoE also set `MF_DEVICE_URMA_ENABLE_UBOE=1`), `host_rdma`, or `host_tcp` |
 | **Mooncake / HIXL Env** | Set `HCCL_IF_IP`, mount `/etc/hccn.conf`, match TLS across nodes | `ASCEND_ENABLE_USE_FABRIC_MEM=1` (1 GiB alignment) | `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`; set `ASCEND_GLOBAL_RESOURCE_CONFIG` only for supported board protocols |
 | **Link Check Tool** | `hccn_tool -i <id> -link -g`, `-ip -g`, `-tls -g`, `-pfc -g` | Same `hccn_tool -i <id> -<cmd> -g` syntax as A2 | Run `urma_admin show` for UB EIDs (`ACTIVE` state). For A5 mode-first `hccn_tool` commands, follow the [HIXL Troubleshooting Handbook](https://gitcode.com/cann/hixl/wiki/HIXL%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98%E5%AE%9A%E4%BD%8D%E6%89%8B%E5%86%8C.md) (`A5常见问题` > `常见网络配置排查`). |
 
