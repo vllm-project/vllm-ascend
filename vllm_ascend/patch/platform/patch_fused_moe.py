@@ -36,6 +36,8 @@ from typing import Any
 import torch
 import vllm.model_executor.layers.fused_moe as _fused_moe_pkg
 import vllm.model_executor.layers.fused_moe.layer as _fused_moe_layer
+from vllm.model_executor.custom_op import maybe_get_oot_by_class
+from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
 
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
@@ -49,25 +51,35 @@ _original_FusedMoE = _fused_moe_layer.FusedMoEFactory
 
 
 @cache
-def _adapt_routed_experts_cls(routed_experts_cls: Any | None) -> Any | None:
-    if routed_experts_cls is None:
-        return None
-
-    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-
-    if issubclass(routed_experts_cls, AscendRoutedExperts):
-        return routed_experts_cls
-
+def _compose_routed_experts_cls(routed_experts_cls: type, oot_cls: type) -> type:
     # vLLM #52209 passes GptOssRoutedExperts explicitly. PluggableLayer's OOT
     # dispatch is class-name based, so an explicit subclass bypasses the
-    # registered AscendRoutedExperts implementation. Compose both contracts:
+    # registered OOT RoutedExperts implementation. Compose both contracts:
     # keep the model-specific loading overrides first in the MRO while using
-    # AscendRoutedExperts for initialization and device execution.
+    # the registered Ascend RoutedExperts class for initialization and execution.
     return type(
         f"Ascend{routed_experts_cls.__name__}",
-        (routed_experts_cls, AscendRoutedExperts),
+        (routed_experts_cls, oot_cls),
         {"__module__": __name__},
     )
+
+
+def _adapt_routed_experts_cls(routed_experts_cls: Any | None) -> Any | None:
+    if not isinstance(routed_experts_cls, type):
+        return routed_experts_cls
+
+    # Respect an explicit class's own OOT registration before composing it with
+    # the default RoutedExperts OOT class (renaming would bypass its lookup).
+    if maybe_get_oot_by_class(routed_experts_cls) is not routed_experts_cls:
+        return routed_experts_cls
+
+    oot_cls = maybe_get_oot_by_class(RoutedExperts)
+    if oot_cls is RoutedExperts or issubclass(routed_experts_cls, oot_cls):
+        return routed_experts_cls
+    if issubclass(oot_cls, routed_experts_cls):
+        return oot_cls
+
+    return _compose_routed_experts_cls(routed_experts_cls, oot_cls)
 
 
 def _ascend_apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
