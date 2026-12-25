@@ -9,7 +9,8 @@ from vllm_ascend.quantization.utils import get_hif4_scale_dtype, get_hif4_x2_dty
 def _get_hif4_quant_config(quant_type: str) -> dict:
     x2_dtype = get_hif4_x2_dtype()
     scale_dtype = get_hif4_scale_dtype()
-    if quant_type == "W4A4_HIF4":
+    # Modelslim emits "W4A4_HIFP4"; keep "W4A4_HIF4" as a compatibility alias.
+    if quant_type in ("W4A4_HIF4", "W4A4_HIFP4"):
         return {
             "act_quant_type": x2_dtype,
             "weight_quant_type": x2_dtype,
@@ -62,7 +63,7 @@ class QuantTypeMapping:
 
 
 class _LazyQuantTypeMapping(Mapping[str, dict]):
-    _HIF4_QUANT_TYPES = ("W4A4_HIF4", "W4A8_HIFP4_MXFP8")
+    _HIF4_QUANT_TYPES = ("W4A4_HIF4", "W4A4_HIFP4", "W4A8_HIFP4_MXFP8")
 
     def __getitem__(self, quant_type: str) -> dict:
         if quant_type in self._HIF4_QUANT_TYPES:
