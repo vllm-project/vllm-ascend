@@ -167,7 +167,7 @@ def _uses_legacy_dflash2_hc_mix(vllm_config: VllmConfig) -> bool:
     if draft is None or "DFlash2DraftModel" not in draft.architectures:
         return False
     source = getattr(draft.hf_config, "aux_hidden_state", None)
-    if source in ("hc_mix", "block_input"):
+    if source == "hc_mix":
         return True
     artifact = getattr(draft.hf_config, "specforge_artifact", None)
     return source in (None, "") and isinstance(artifact, dict) and artifact.get("format") == "sglang"

@@ -195,7 +195,7 @@ if vllm_version_is("0.35.0"):
             (None, "sglang", 1, True),
             ("", "sglang", 1, True),
             ("hc_mix", None, 1, True),
-            ("block_input", None, 1, True),
+            ("block_input", "sglang", 1, False),
             (None, "other", 1, False),
             ("hc_mean", "sglang", 1, False),
             (None, None, 1, False),
