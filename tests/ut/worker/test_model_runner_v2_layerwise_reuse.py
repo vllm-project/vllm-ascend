@@ -2,18 +2,18 @@
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils as worker_utils
 
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 
 
 @pytest.mark.parametrize("shared_slot", [False, True])
 @pytest.mark.parametrize("cache_kind", ["full", "sfa_c8", "indexer", "indexer_scale", "indexer_mixed"])
 def test_real_allocator_aliases_only_planned_slots(monkeypatch, shared_slot, cache_kind):
-    spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float16)
+    spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float16)
     if cache_kind == "sfa_c8":
         spec = AscendMLAAttentionSpec(
             block_size=2,

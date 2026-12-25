@@ -3,15 +3,15 @@ from unittest.mock import Mock
 
 import torch
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.models import kv_cache_config_builder
 
 
 def _ordinary_specs() -> dict[str, KVCacheSpec]:
-    ordinary = FullAttentionSpec(
+    ordinary = AttentionSpec(
         block_size=256,
         num_kv_heads=1,
         head_size=64,

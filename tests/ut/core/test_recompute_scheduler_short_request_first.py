@@ -21,11 +21,11 @@ import torch
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import init_none_hash
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.base import TestBase
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.short_request_first_scheduler import (
     ShortRequestFirstRequestQueue,
 )
@@ -102,7 +102,7 @@ class TestRecomputeSchedulerWithoutShortRequestFirst(TestBase):
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     ["layer"],
-                    FullAttentionSpec(
+                    AttentionSpec(
                         block_size=BLOCK_SIZE,
                         num_kv_heads=1,
                         head_size=1,
