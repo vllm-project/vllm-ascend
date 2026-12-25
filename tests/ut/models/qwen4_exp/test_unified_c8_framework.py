@@ -395,18 +395,18 @@ def test_qsa_mx_rejects_invalid_cache_before_rebinding(monkeypatch, cache_dtype)
     layer.kv_cache = original
     for invalid in (torch.empty(4), (torch.empty(0), torch.empty(0))):
         with pytest.raises(ValueError, match="K/V and two scale caches"):
-            layer.bind_kv_cache(invalid)
+            qsa.QSAMXFPVScale.bind(layer, invalid)
         assert layer.kv_cache is original
 
 
 def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypatch):
-    layer, _ = _make_qsa(monkeypatch, draft=True, heads=2)
-    block_size, width = 4, layer.num_kv_heads * layer.head_dim
+    layer, config = _make_qsa(monkeypatch, draft=True, heads=2)
+    block_size, width = 128, layer.num_kv_heads * layer.head_dim
     # Keep padding between blocks so a contiguous reshape would address the wrong rows.
     storage = torch.zeros(3, 2 * block_size * width + 16, dtype=torch.bfloat16)
     cache = storage[:, :-16].view(3, 2, block_size, width)
     layer.bind_kv_cache(cache)
-    spec = SimpleNamespace(num_kv_heads=layer.num_kv_heads, head_size=layer.head_dim)
+    spec = replace(layer.get_kv_cache_spec(config), block_size=block_size)
     layer.get_attn_backend().bind_kv_cache(layer, cache, spec)
     key, value = layer.kv_cache
     assert key.shape == value.shape == (3, block_size, layer.num_kv_heads, layer.head_dim)
@@ -427,10 +427,10 @@ def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypat
 @pytest.mark.parametrize("hnd", [False, True])
 @pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
 def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+    from vllm.v1.worker.utils import bind_kv_cache_to_layers
 
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda self: None)
-    owner, _ = _make_qsa(monkeypatch, heads=2, cache_dtype=cache_dtype)
+    owner, config = _make_qsa(monkeypatch, heads=2, cache_dtype=cache_dtype)
     with pytest.raises(ValueError, match="static E8M0"):
         owner.process_weights_after_loading()
     scale = owner.attn.v_cache_scale
@@ -455,7 +455,14 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     alias.kv_sharing_target_layer_name = "gbsa"
     context = {"gbsa": owner, "alias": alias}
     views = (key, key, torch.empty(1), cache)
-    bind_kv_cache_to_layers({"gbsa": views, "alias": views}, context)
+    page = torch.empty(3, 2, 256, width * 2, dtype=torch.uint8, device="meta")
+    bind_kv_cache_to_layers(dict.fromkeys(context, page), context)
+    backend = owner.get_attn_backend()
+    monkeypatch.setattr(backend, "get_kv_cache_view", Mock(return_value=views))
+    spec = owner.get_kv_cache_spec(config)
+    for layer in context.values():
+        assert layer.kv_cache is page
+        backend.bind_kv_cache(layer, page, spec)
     assert owner.kv_cache is alias.kv_cache is views
     assert owner.static_kv_cache_components == alias.static_kv_cache_components == (3,)
     assert not hasattr(alias, "mxfp_v_scale")
