@@ -181,7 +181,7 @@ class DecoderReplayState:
         # Replay graphs (captured by the model state); None runs eagerly.
         self.graphs: Any = None
         # Hit-rate telemetry for the replay graphs, see _record_replay_graph.
-        self.replay_stats = {"break_hit": 0, "eager_hit": 0, "fallback": 0}
+        self.replay_stats = {"break_hit": 0, "eager_hit": 0, "fallback": 0, "disabled": 0}
         self.replay_steps = 0
 
     def _pcp_kept_lengths(self, inputs: DecoderReplayInputs) -> tuple[np.ndarray, int, torch.Tensor] | None:
@@ -415,7 +415,12 @@ class DecoderReplayState:
             # A captured graph of the stripped batch runs at its bucket's width;
             # widen the replay metadata so the graph reads its padded inputs.
             bucket = None
-            if self.graphs is not None and not plan.uses_pcp_replay:
+            # PCP keeps its own eager replay order. A missing manager means
+            # replay graphs were disabled or never captured. Neither case
+            # attempts a graph replay, so it must not be counted as a bucket
+            # miss.
+            graph_eligible = self.graphs is not None and not plan.uses_pcp_replay
+            if graph_eligible:
                 # The graph bucket must cover the TP-padded execution width,
                 # not just the kept rows, so the MoE split stays aligned.
                 bucket = replay_bucket(self.graphs.sizes, self.num_tokens)
@@ -423,7 +428,7 @@ class DecoderReplayState:
                     self.num_tokens = bucket
                     self.layers.num_padded_rows = bucket
                     self.layers.run_graph = self.graphs.run
-            self._record_replay_graph(mode, bucket)
+            self._record_replay_graph(mode, bucket, graph_eligible=graph_eligible)
             self._prepare_compact_replay(inputs, plan)
             return
         if plan.decoder_replay_floor is not None:
@@ -456,15 +461,20 @@ class DecoderReplayState:
         # that need not provide token ownership indices.
         self.layers.context_factory = self.forward_context
 
-    def _record_replay_graph(self, mode: CUDAGraphMode, bucket: int | None) -> None:
+    def _record_replay_graph(self, mode: CUDAGraphMode, bucket: int | None, *, graph_eligible: bool = True) -> None:
         """Count which replay path a prepared batch takes.
 
         A graph hit is a PIECEWISE break when the forward runs in a PIECEWISE
         graph, and an eager hit when it does not (a step beyond the capture
         range). `bucket is None` means no captured width held the batch, so the
-        replay layers fall back to eager execution.
+        replay layers fall back to eager execution. `graph_eligible=False` marks
+        steps that never attempted replay graph execution (replay graphs
+        disabled or PCP replay); those are counted as `disabled`, not
+        `fallback`.
         """
-        if bucket is None:
+        if not graph_eligible:
+            self.replay_stats["disabled"] += 1
+        elif bucket is None:
             self.replay_stats["fallback"] += 1
         elif mode == CUDAGraphMode.PIECEWISE:
             self.replay_stats["break_hit"] += 1
