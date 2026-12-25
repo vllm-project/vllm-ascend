@@ -529,6 +529,7 @@ def test_hybrid_registration_excludes_scratch_from_shared_region(
     region._worker_area_end = (rank + 1) * page_size
     region._base = torch.full((num_chunks * region._row_stride,), -1, dtype=torch.int8)
     region._views = []
+    region._created_for_peers = False
     monkeypatch.setattr(region, "cleanup", lambda: None)
     monkeypatch.setattr(cpu_npu_mod, "is_pin_memory_available", lambda: False)
     handlers = []
