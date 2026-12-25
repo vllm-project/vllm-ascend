@@ -40,6 +40,68 @@ _C8_PREFILL = (16, 1280)
 _BF16_PREFILL = (32, 3584)
 
 
+@triton.jit(do_not_specialize=["num_tokens"])
+def _scatter_fp8_bnbd_kernel(
+    key,
+    value,
+    k_cache,
+    v_cache,
+    slots,
+    num_tokens,
+    HEADS: tl.constexpr,
+    K0: tl.constexpr,
+    K1: tl.constexpr,
+    V0: tl.constexpr,
+    V1: tl.constexpr,
+    KP: tl.constexpr,
+    VP: tl.constexpr,
+):
+    h = tl.arange(0, HEADS)[:, None]
+    d = tl.arange(0, 128)[None, :]
+    for i in range(tl.program_id(0).to(tl.int64), num_tokens, tl.num_programs(0).to(tl.int64)):
+        slot = tl.load(slots + i).to(tl.int64)
+        if slot >= 0:
+            page = slot // 128
+            offset = (h * 128 + slot % 128) * 128 + d
+            tl.store(k_cache + page * KP + offset, tl.load(key + i * K0 + h * K1 + d))
+            tl.store(v_cache + page * VP + offset, tl.load(value + i * V0 + h * V1 + d))
+
+
+def scatter_fp8_bnbd(key, value, views, slots):
+    """Copy native E4M3 bytes into the same head-major pages as the fused writer."""
+    k, v = views
+    if (
+        key.shape != value.shape
+        or key.ndim != 3
+        or key.shape[1:] != (k.shape[1], 128)
+        or key.dtype != torch.float8_e4m3fn
+        or value.dtype != key.dtype
+        or key.stride(-1) != 1
+        or value.stride(-1) != 1
+        or slots.ndim != 1
+        or not slots.is_contiguous()
+        or slots.numel() > key.shape[0]
+        or slots.dtype not in (torch.int32, torch.int64)
+        or not (key.device == value.device == k.device == v.device == slots.device)
+    ):
+        raise ValueError("Expected FP8 [tokens, heads, 128] K/V and one slot per active token")
+    if slots.numel():
+        init_device_properties_triton()
+        _scatter_fp8_bnbd_kernel[(min(slots.numel(), get_vectorcore_num()),)](
+            key.view(torch.uint8),
+            value.view(torch.uint8),
+            k.view(torch.uint8),
+            v.view(torch.uint8),
+            slots,
+            slots.numel(),
+            key.shape[1],
+            *key.stride()[:2],
+            *value.stride()[:2],
+            k.stride(0),
+            v.stride(0),
+        )
+
+
 @triton.jit
 def _norm_rope_with_scale(
     input_ptr,
