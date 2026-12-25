@@ -61,7 +61,7 @@ INDEX_HEAD_DIM = 128
 # mxfp4 packs two E2M1 values per byte and stores four E8M0 scale bytes per row.
 MXFP4_INDEX_HEAD_DIM = INDEX_HEAD_DIM // 2  # 64
 MXFP4_SCALE_DIM = INDEX_HEAD_DIM // 32  # 4
-_INDEXER_QUANT_MODE_BY_DTYPE = {
+INDEXER_QUANT_MODE_BY_DTYPE = {
     torch.uint8: 5,
     torch.float8_e4m3fn: 1,
     torch.int8: 2,
@@ -113,8 +113,8 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
     """Resolve the DeepSeek V4 indexer K cache storage dtype for this device.
 
     ``indexer_kv_dtype="auto"`` keeps the historical default (fp8 on A5, int8
-    elsewhere). ``mxfp4`` is the opt-in A5 format; it needs both the compressed
-    cache flow and the packed-MXFP4 device contract.
+    elsewhere). ``mxfp4`` is the opt-in A5 format and requires the compressed
+    cache flow.
 
     The returned dtype is the cache storage dtype resolved through vLLM's
     registered KV-cache dtype handlers; ``mxfp4`` stores its packed E2M1 data
@@ -220,17 +220,13 @@ class AscendIndexerOps:
         self.device_operator = DeviceOperator
         self.index_topk = index_topk
         self.dst_dtype = indexer_k_dtype
-        self.quant_mode = _INDEXER_QUANT_MODE_BY_DTYPE[indexer_k_dtype]
-
-    def _dst_dtype_kwargs(self) -> dict:
-        # INT8 (A2/A3) keeps BaseDeviceAdaptor's original signatures; A5 overrides take dst_dtype.
-        return {} if self.dst_dtype == torch.int8 else {"dst_dtype": self.dst_dtype}
+        self.quant_mode = INDEXER_QUANT_MODE_BY_DTYPE[indexer_k_dtype]
 
     def unpack_dsa_indexer_kv_cache(self, kv_cache: tuple[torch.Tensor, ...]):
         return self.device_operator.unpack_dsa_indexer_kv_cache(kv_cache)
 
     def quantize_query(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.device_operator.indexer_quantize_query(query, **self._dst_dtype_kwargs())
+        return self.device_operator.indexer_quantize_query(query, dst_dtype=self.dst_dtype)
 
     def quantize_key_and_update_cache(
         self,
@@ -240,15 +236,13 @@ class AscendIndexerOps:
         slot_mapping: torch.Tensor,
         scale_cache: torch.Tensor | None = None,
     ):
-        kwargs = self._dst_dtype_kwargs()
-        if kwargs:
-            kwargs["indexer_scale_cache"] = scale_cache
         return self.device_operator.indexer_quant_scatter_part1(
             key,
             key_cache,
             full_cache,
             slot_mapping,
-            **kwargs,
+            indexer_scale_cache=scale_cache,
+            dst_dtype=self.dst_dtype,
         )
 
     def update_scale_cache(
@@ -273,13 +267,14 @@ class AscendIndexerOps:
         metadata: typing.Any,
     ) -> torch.Tensor:
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
-        dtype_kwargs = self._dst_dtype_kwargs()
         topk_idxs, _ = self.device_operator.get_dsa_lightning_indexer_op()(
-            query=self.device_operator.prepare_dsa_indexer_query(query, **dtype_kwargs),
+            query=self.device_operator.prepare_dsa_indexer_query(query, dst_dtype=self.dst_dtype),
             key=key_cache,
             weights=self.device_operator.prepare_dsa_indexer_weights(weights),
-            query_dequant_scale=self.device_operator.prepare_dsa_indexer_query_scale(query_scale, **dtype_kwargs),
-            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache, **dtype_kwargs),
+            query_dequant_scale=self.device_operator.prepare_dsa_indexer_query_scale(
+                query_scale, dst_dtype=self.dst_dtype
+            ),
+            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache, dst_dtype=self.dst_dtype),
             topk=self.index_topk,
             quant_mode=self.quant_mode,
             cu_seqlens_q=metadata.qli_cu_seqlens_q,
@@ -313,7 +308,7 @@ class AscendIndexerOps:
             scale_cache,
             full_cache,
             slot_mapping,
-            **self._dst_dtype_kwargs(),
+            dst_dtype=self.dst_dtype,
         )
         return self.select_topk(
             query,

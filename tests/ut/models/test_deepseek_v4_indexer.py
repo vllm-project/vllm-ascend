@@ -481,6 +481,7 @@ class TestIndexerOps:
             scale_cache,
             full_cache,
             slot_mapping,
+            dst_dtype=torch.int8,
         )
         qli_kwargs = qli.call_args.kwargs
         assert qli_kwargs["query"] is quantized_query

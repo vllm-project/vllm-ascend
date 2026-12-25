@@ -50,7 +50,7 @@ _SFA_PADDED_QUERY_GROUP_SIZE = 128
 
 
 def _pack_mxfp4_scale(scale: torch.Tensor) -> torch.Tensor:
-    """Present four flat E8M0 scale bytes as the operator's (D/64, 2) pairs."""
+    """Present four E8M0 scale bytes as the operator's (D/64, 2) pairs."""
     if tuple(scale.shape[-2:]) != (2, 2):
         scale = scale.unflatten(-1, (2, 2))
     return scale.view(torch.float8_e8m0fnu)
@@ -899,24 +899,32 @@ class BaseDeviceAdaptor:
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**kwargs)
 
     @staticmethod
-    def indexer_quantize_query(q):
+    def indexer_quantize_query(q, dst_dtype: torch.dtype = torch.int8):
         """Quantize indexer query for lightning_indexer.
         Non-A5: int8 quant with float16 scale."""
-        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
+        q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=dst_dtype)
         q_scale = q_scale.to(torch.float16)
         return q_quant, q_scale
 
     @staticmethod
-    def indexer_quant_scatter(q, kv, indexer_k_cache, indexer_scale_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter(
+        q,
+        kv,
+        indexer_k_cache,
+        indexer_scale_cache,
+        indexer_full_cache,
+        slot_mapping,
+        dst_dtype: torch.dtype = torch.int8,
+    ):
         """Quantize q and scatter kv into indexer cache.
         Non-A5: int8 quant + 2x scatter_nd_update_sk for k_cache and scale_cache."""
-        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=torch.int8)
+        q, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=dst_dtype)
         q_scale = q_scale.to(torch.float16)
 
         kv_out = kv
         kv_scale_out = None
         if kv is not None:
-            kv_out, kv_scale_out = torch_npu.npu_dynamic_quant(kv, dst_type=torch.int8)
+            kv_out, kv_scale_out = torch_npu.npu_dynamic_quant(kv, dst_type=dst_dtype)
             kv_scale_out = kv_scale_out.unsqueeze(-1).to(torch.float16)
             if kv_scale_out.ndim < 4:
                 kv_scale_out = kv_scale_out.unsqueeze(-1)
@@ -926,13 +934,21 @@ class BaseDeviceAdaptor:
         return q, q_scale, kv_out, kv_scale_out
 
     @staticmethod
-    def indexer_quant_scatter_part1(kv, indexer_k_cache, indexer_full_cache, slot_mapping):
+    def indexer_quant_scatter_part1(
+        kv,
+        indexer_k_cache,
+        indexer_full_cache,
+        slot_mapping,
+        indexer_scale_cache=None,
+        dst_dtype: torch.dtype = torch.int8,
+    ):
         """Part1 of multi-stream indexer scatter.
         Non-A5: quantize kv + scatter k_cache.
-        Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None."""
+        Returns (kv_quant, kv_scale) for use in Part3, or (None, None) if kv is None.
+        ``indexer_scale_cache`` is accepted for a uniform A5 call; Non-A5 writes it in Part3."""
         if kv is None:
             return None, None
-        kv_out, kv_scale = torch_npu.npu_dynamic_quant(kv, dst_type=torch.int8)
+        kv_out, kv_scale = torch_npu.npu_dynamic_quant(kv, dst_type=dst_dtype)
         kv_scale = kv_scale.unsqueeze(-1)
         torch.ops._C_ascend.npu_scatter_nd_update_sk(indexer_k_cache, slot_mapping, kv_out)
         return kv_out, kv_scale
@@ -963,7 +979,7 @@ class BaseDeviceAdaptor:
     # ===== Lightning Indexer Dtype Prep =====
 
     @staticmethod
-    def prepare_dsa_indexer_query(query):
+    def prepare_dsa_indexer_query(query, dst_dtype: torch.dtype = torch.int8):
         """Non-A5: int8 query is passed through unchanged."""
         return query
 
@@ -973,12 +989,12 @@ class BaseDeviceAdaptor:
         return weights.to(torch.float16)
 
     @staticmethod
-    def prepare_dsa_indexer_query_scale(q_scale):
+    def prepare_dsa_indexer_query_scale(q_scale, dst_dtype: torch.dtype = torch.int8):
         """Non-A5: q_scale already float16, pass through."""
         return q_scale
 
     @staticmethod
-    def prepare_dsa_indexer_key_scale(indexer_scale_cache):
+    def prepare_dsa_indexer_key_scale(indexer_scale_cache, dst_dtype: torch.dtype = torch.int8):
         """Non-A5: cast key dequant scale to float16."""
         return indexer_scale_cache.squeeze(-2).to(torch.float16)
 
@@ -1906,7 +1922,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def prepare_dsa_indexer_weights(weights):
-        """A5: cast indexer weights to float32 (FP8 and MXFP4 scales are E8M0/FP32)."""
+        """A5: cast indexer weights to float32."""
         return weights.float()
 
     @staticmethod
