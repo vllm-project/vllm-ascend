@@ -169,7 +169,7 @@ def _uses_qwen4_hc_mix(vllm_config: VllmConfig) -> bool:
             return False
         hf_config = getattr(draft_cfg, "hf_config", None)
         source = getattr(hf_config, "aux_hidden_state", None)
-        if source in ("hc_mix", "block_input"):
+        if source == "hc_mix":
             return True
         artifact = getattr(hf_config, "specforge_artifact", None)
         return source in (None, "") and isinstance(artifact, dict) and artifact.get("format") == "sglang"
