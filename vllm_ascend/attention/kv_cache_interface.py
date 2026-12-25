@@ -344,12 +344,89 @@ def uses_contiguous_cache_components(backend, spec: KVCacheSpec) -> bool:
     return bool(hook(spec) if callable(hook) else hook)
 
 
+def _resolve_page_layout(page: torch.Tensor, config=None) -> KVCacheLayout:
+    """Resolve the page's KVCacheLayout from config, falling back to strides."""
+    layout = getattr(config, "kv_cache_layout", None) if config is not None else None
+    if isinstance(layout, KVCacheLayout):
+        return layout
+    if isinstance(layout, str):
+        for candidate in KVCacheLayout:
+            if candidate.name == layout:
+                return candidate
+    # Match MultiComponentSpec.split: equal strides on degenerate axes keep LBHNC.
+    return KVCacheLayout.LBHNC if page.stride(1) >= page.stride(2) else KVCacheLayout.LBNHC
+
+
+def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
+    """Return True when a layer's physical slot is overlaid by another cache group."""
+    if config is None or len(config.kv_cache_groups) <= 1:
+        return False
+    group_by_layer = {
+        name: gid for gid, group in enumerate(config.kv_cache_groups) for name in group.layer_names
+    }
+    target_group = group_by_layer.get(layer_name) if layer_name is not None else None
+    slots: dict[int, set[int]] = {}
+    layer_slots: list[int] = []
+    for tensor in getattr(config, "kv_cache_tensors", ()):
+        for idx, name in enumerate(tensor.layers):
+            gid = group_by_layer.get(name)
+            if gid is None:
+                continue
+            slot = tensor.offset + idx * tensor.layer_stride
+            slots.setdefault(slot, set()).add(gid)
+            if name == layer_name:
+                layer_slots.append(slot)
+    if layer_name is not None and target_group is not None:
+        return any(len(slots[slot]) > 1 for slot in layer_slots)
+    return any(len(gids) > 1 for gids in slots.values())
+
+
+def bind_ascend_kv_caches(
+    kv_caches: dict[str, Any],
+    forward_context: dict[str, Any],
+    kv_cache_config,
+) -> dict[str, Any]:
+    """Split Core 4D pages into backend component views once for layers and connectors.
+
+    Updates ``layer.kv_cache`` and writes the split component views back into
+    ``kv_caches`` when appropriate so connectors register the same views as layers.
+    """
+    shared_targets = {
+        name: target
+        for name, layer in forward_context.items()
+        if (target := getattr(layer, "kv_sharing_target_layer_name", None))
+    }
+    for group in kv_cache_config.kv_cache_groups:
+        for name, spec in group.kv_cache_specs.items():
+            layer = forward_context.get(name)
+            page = getattr(layer, "kv_cache", None)
+            if not (isinstance(page, torch.Tensor) and page.ndim == 4):
+                continue
+            backend = layer.get_attn_backend()
+            bind = getattr(backend, "bind_kv_cache", None)
+            if bind is None:
+                continue
+            bind(layer, page, spec, kv_cache_config)
+            bound = getattr(layer, "kv_cache", None)
+            if name in kv_caches and bound is not None and bound is not page:
+                # Keep kv_caches aligned with layer views so connectors share the
+                # exact component tuples. Exclude host-mirror/topk offload bundles.
+                if not getattr(spec, "store_on_host", False):
+                    kv_caches[name] = bound
+    # Keep KV-sharing readers pointing at their owner's split views.
+    for reader, owner in shared_targets.items():
+        if reader in kv_caches and owner in kv_caches:
+            kv_caches[reader] = kv_caches[owner]
+    return kv_caches
+
+
 class KVCacheViewMixin:
     """Interpret bound Core pages without changing the manager tensors."""
 
     @classmethod
     def bind_kv_cache(cls, layer, page, spec, config=None):
-        layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
+        layout = _resolve_page_layout(page, config)
+        layer_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
         if isinstance(spec, AscendGQASpec):
             dense = getattr(cls, "get_dense_kv_cache_layout", None)
             if (
@@ -358,7 +435,7 @@ class KVCacheViewMixin:
                 and dense is not None
                 and dense(spec, layout) == "planes"
             ):
-                layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config))
+                layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config, name=layer_name))
             else:
                 parts = spec.split(page.view(torch.uint8))
                 layer.kv_cache = tuple(
@@ -368,11 +445,13 @@ class KVCacheViewMixin:
         elif type(spec) in (kvi.AttentionSpec, SlidingWindowSpec) or isinstance(
             spec, (AscendCacheComponents, AscendSlidingWindowMLASpec, FullAttentionSpec)
         ):
-            layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config))
+            layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config, name=layer_name))
 
     @classmethod
     def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
-        del transfer, name
+        del transfer
+        if layout is None:
+            layout = _resolve_page_layout(page, config)
         ratio, rem = divmod(spec.num_states, page.shape[2])
         if rem or not ratio:
             raise ValueError("Cache rows do not form whole manager pages.")
@@ -388,11 +467,15 @@ class KVCacheViewMixin:
         elif size is None:
             size = spec.block_size // ratio
         dense = getattr(cls, "get_dense_kv_cache_layout", None)
-        planes = uses_contiguous_cache_components(cls, spec) or (
-            config is not None
-            and len(config.kv_cache_groups) == 1
-            and dense is not None
-            and dense(spec, layout) == "planes"
+        cross_group_overlap = _has_cross_group_slot_overlap(config, name)
+        planes = not cross_group_overlap and (
+            uses_contiguous_cache_components(cls, spec)
+            or (
+                config is not None
+                and len(config.kv_cache_groups) == 1
+                and dense is not None
+                and dense(spec, layout) == "planes"
+            )
         )
         if isinstance(spec, (AscendPackedAttentionSpec, AscendSFAIndexerCacheSpec)):
             shapes, dtypes = spec.get_runtime_shapes_and_dtypes(blocks, size)
@@ -570,7 +653,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec, AscendCacheComponents):
     @property
     def state_content_size_bytes(self) -> int:
         # Core uses this width for both page allocation and kernel-page splits.
-        return super().state_content_size_bytes + self.scale_dim * get_dtype_size(self.scale_dtype)
+        return super().state_content_size_bytes + (
+            self.scale_dim * get_dtype_size(self.scale_dtype) if self.scale_dim > 0 else 0
+        )
 
     @property
     def unpadded_page_size_bytes(self) -> int:
