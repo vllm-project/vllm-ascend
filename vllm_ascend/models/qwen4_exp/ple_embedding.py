@@ -207,11 +207,11 @@ class ExternalPLEWeightsMixin:
 def _fetch_ple_rows(reader, ids, output, vocab_start, vocab_end):
     selected = ids.to(device="cpu", dtype=torch.int64).contiguous().numpy().reshape(-1)
     selected = np.where((selected >= vocab_start) & (selected < vocab_end), selected, -1).astype(np.int64, copy=False)
-    reader._transfer_rows(dict(op="lookup", layer="ple", count=len(selected)), selected, output.numel() * 2)
-    if len(selected):
-        output.copy_(reader.buffer[: output.numel() * 2].view(torch.bfloat16).reshape(output.shape))
-    reader._last_use = torch.npu.Event()
-    reader._last_use.record(torch.npu.current_stream())
+    request = dict(op="lookup", layer="ple", count=len(selected))
+    size = len(selected) * reader.metadata["tables"]["ple"]["row_bytes"]
+    with reader._read_rows(request, selected, size) as buffer:
+        if len(selected):
+            output.copy_(buffer[:size].view(torch.bfloat16).reshape(output.shape))
 
 
 @Qwen4ExpPLEPinnedHostEmbedding.register_oot
@@ -329,6 +329,7 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 library_path=self._shared.library_path,
                 listen_port=self._shared.listen_port,
                 local_comm_res=self._shared.local_comm_res,
+                timeout_seconds=self._shared.timeout_seconds,
                 metadata=checkpoint.metadata(),
             )
             self.register_buffer(
