@@ -1,0 +1,4 @@
+pr: 28511
+entries:
+  - category: performance
+    text: On Ascend 950, pipeline parallelism now batches HCCL transfers when a stage sends multiple activation tensors to its neighbor. This reduces communication overhead during long-context prefill for models such as GLM-5.3-Flash.
