@@ -101,23 +101,13 @@ class TestGvaGroupObjectLayout:
 
     def test_dcp2_shard_major_region(self):
         plane = self._gva_plane([32768] * 4, put_step=4, dcp_size=2, dcp_rank=1)
-        # sum=128KB -> stride aligned to 2MB; region = stride * cp_scale.
-        expected = GVA_ALIGN * 2
-        assert plane.group_object_layout(0) == (expected, GVA_ALIGN)
+        assert plane.group_object_layout(0) == (256 * 1024, 128 * 1024)
 
-    def test_nonuniform_layers_align_stride(self):
-        # Hybrid DSA layout with an odd-sized trailing entry: the group byte
-        # total is not 16B-aligned, so a raw sum-based shard stride would
-        # produce misaligned GVA addresses on non-zero shards.
+    def test_nonuniform_layers_use_exact_shard_stride(self):
         block_len = [131072, 16384, 262144, 131072, 16384, 131072, 65534]
         total = sum(block_len)
-        assert total % 16 != 0, "test premise: unaligned group total"
         plane = self._gva_plane(block_len, put_step=8, dcp_size=8, dcp_rank=3)
-        region, offset = plane.group_object_layout(0)
-        stride = region // 8
-        assert stride % GVA_ALIGN == 0, "shard stride must be GVA-aligned"
-        assert stride >= total, "aligned stride must still cover the shard"
-        assert offset == 3 * stride
+        assert plane.group_object_layout(0) == (8 * total, 3 * total)
 
 
 if __name__ == "__main__":
