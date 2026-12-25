@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/batch_invariant/matmul.py` — `linear_persistent_kernel`, 1:1 wrapper `linear_persistent`, convenience wrapper `linear_batch_invariant`
+- **Location**: `vllm_ascend/ops/batch_invariant/triton/matmul.py` — `linear_persistent_kernel`, 1:1 wrapper `linear_persistent`, convenience wrapper `linear_batch_invariant`
 - **Function**: Batch-invariant `x @ y^T` — the core GEMM of `F.linear`, where the weight `y` is stored as `[N, K]`. Part of the batch-invariant Triton family for NPU. In batch-invariant mode (`--additional-config '{"enable_batch_invariant": true}'` → `VLLM_BATCH_INVARIANT=1`, initialized by `vllm_ascend/worker/worker.py::init_batch_invariance`), the facade registers `linear_batch_invariant` for `aten::linear` on the NPU dispatch key — but only when the AscendC `batch_invariant_ops` package is absent, since AscendC's matmul path gives better performance (upstream vllm instead serves `aten::linear` through its generic `matmul_persistent`).
 - **Formula** (per output element, fp32 accumulator):
     - `c[m, n] = Σ_k x[m, k] · y[n, k]` — `y` is used in its natural `[N, K]` layout; the transpose happens in-register via `tl.trans`, so no transposed copy of the weight is materialized.

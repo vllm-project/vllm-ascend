@@ -8,10 +8,11 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm import envs
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 
-from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
+from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual, GatedResidual, prepare_model_textgr_weights
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
 
@@ -117,24 +118,49 @@ def test_textgr_refills_derived_gamma_in_place_and_reads_live_params(monkeypatch
         assert seen["w_gate"] is None and injection is None
 
 
-def test_textgr_disabled_preserves_nz_conversion():
+def test_textgr_binding_matches_worker_mode():
+    from vllm_ascend.models.qwen4_exp import model
+
+    expected = GatedResidual if envs.VLLM_BATCH_INVARIANT else AscendTextGatedResidual
+    assert model.upstream_hc.GatedResidual is expected
+    assert model.upstream_model.GatedResidual is expected
+
+
+@pytest.mark.parametrize(("per_branch_norm", "residual_cls"), [(False, AscendTextGatedResidual), (True, GatedResidual)])
+def test_textgr_disabled_preserves_upstream_hc_and_nz_conversion(per_branch_norm, residual_cls):
     down = _make_textgr_down_projection(use_combine=True)
     up = torch.nn.Linear(4, 16, bias=False, dtype=torch.bfloat16)
 
     def fake_init(self, *_args, **_kwargs):
         torch.nn.Module.__init__(self)
-        self.config = SimpleNamespace(hc_per_branch_norm=False, hc_lowrank=4, rms_norm_eps=1e-6)
+        self.config = SimpleNamespace(hc_per_branch_norm=per_branch_norm, hc_lowrank=4, rms_norm_eps=1e-6)
         self.use_combine = True
         self.pad_size = 10
         self.input_mix_weight_down_block_inject = down
         self.input_mix_weight_up = up
 
-    with patch.object(AscendTextGatedResidual.__bases__[0], "__init__", fake_init):
-        module = AscendTextGatedResidual()
+    with patch.object(GatedResidual, "__init__", fake_init):
+        module = residual_cls()
 
-    assert module._textgr_enabled is False
+    assert not getattr(module, "_textgr_enabled", False)
     assert not hasattr(down, "skip_weight_nz_conversion")
     assert not hasattr(up, "skip_weight_nz_conversion")
+    prepare_model_textgr_weights(module)
+    assert getattr(module, "_textgr_gamma", None) is None
+    assert getattr(module, "_textgr_nz_down", None) is None and getattr(module, "_textgr_nz_up", None) is None
+
+    hidden = torch.zeros((3, 16), dtype=torch.bfloat16)
+    output = torch.zeros((3, 8), dtype=torch.bfloat16)
+    logits = torch.full((3, 2), -1.0, dtype=torch.bfloat16)
+    with patch.object(GatedResidual, "mix", return_value=(hidden, output, logits)) as mix:
+        assert module.mix(hidden)[2] is logits
+        mix.assert_called_once_with(hidden)
+    with patch.object(GatedResidual, "combine_and_mix") as combine_and_mix:
+        assert module.combine_and_mix(hidden, output, logits) is combine_and_mix.return_value
+        combine_and_mix.assert_called_once_with(hidden, output, logits)
+    with patch.object(GatedResidual, "combine") as combine:
+        assert module.combine(hidden, output, logits) is combine.return_value
+        combine.assert_called_once_with(hidden, output, logits)
 
 
 def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch):

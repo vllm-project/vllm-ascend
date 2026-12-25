@@ -11,13 +11,33 @@ import torch
 from PIL import Image
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer
+from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
 
+from vllm_ascend import batch_invariant as bi
 from vllm_ascend.models import qwen3_5_vl
 from vllm_ascend.models.qwen3_5_vl import AscendQwen2VLImageProcessor, AscendQwen3_5VLProcessor
 from vllm_ascend.models.qwen4_exp import model as qwen4
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, QSAIndexerBackend
 
 PATCH_SIZE = 16
 PATCH_DIM = 3 * 2 * PATCH_SIZE**2
+
+
+def test_aux_cache_backends_scope_batch_invariance(monkeypatch):
+    # Importing the model must not change the capability of upstream backends.
+    assert AscendQSABackend.supports_batch_invariance()
+    assert not QSAIndexerBackend.supports_batch_invariance()
+    assert not PleShortConvAttentionBackend.supports_batch_invariance()
+    monkeypatch.setattr(bi.envs, "VLLM_BATCH_INVARIANT", True)
+    from vllm_ascend.attention.batch_invariant.ple import BatchInvariantPLELayer
+
+    build = bi.bind_batch_invariant("vllm_ascend.attention.batch_invariant.ple", ple=qwen4._build_ascend_ple)["ple"]
+    assert build is not qwen4._build_ascend_ple
+    layer = BatchInvariantPLELayer
+    backend = object.__new__(layer).get_attn_backend()
+    assert issubclass(backend, PleShortConvAttentionBackend)
+    assert backend.supports_batch_invariance()
+    assert not PleShortConvAttentionBackend.supports_batch_invariance()
 
 
 def test_qwen4_registers_raw_processor_without_losing_config_type():

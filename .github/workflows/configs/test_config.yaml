@@ -56,11 +56,13 @@ curated_tests:
   # selection and runner_mapping. Keep it only for manual local runs
   # (select_tests.py --curated a5).
   a5:
+    - tests/e2e/pull_request/one_card/test_qwen4_gbsa_batch_invariant.py
     - tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5.py
     - tests/e2e/pull_request/one_card/test_tilelang_integration.py
     - tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc.py
     - tests/e2e/pull_request/one_card/test_expert_offload_a5.py
     - tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple.py
+    - tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen4.py
     - tests/e2e/pull_request/four_card/test_data_parallel_tp2.py
     - tests/e2e/pull_request/four_card/test_engram_registration_performance.py
     - tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8.py
@@ -140,6 +142,9 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
+  # Qwen4 BF16 batch invariance uses the Ascend 950 recurrent GDN operator.
+  tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen4\.py$:
+    default: a5-4
   # Step5's IndexerRegionScore implementation requires Ascend 950.
   # TP2 uses two devices on the smallest available A5 runner.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/ipc/target/test_step5_ipc\.py$:
@@ -176,6 +181,9 @@ runner_mapping:
   # Sparse KV offload native ops require A3, even for the TP=1 runner test.
   tests/e2e/pull_request/one_card/test_sparse_kv_offload_lifecycle\.py$:
     default: a3-2
+  # The hardware regression exercises the Ascend 950 CANN GBSA v8 schedule.
+  tests/e2e/pull_request/one_card/test_qwen4_gbsa_batch_invariant\.py$:
+    default: a5-4
   # A2 mooncake KV-pool cases run on the shared a2-1 pool (NUMA-cpuset bound).
   tests/e2e/pull_request/one_card/kv_pool/test_qwen38_mooncake_bulk_tier2_a2\.py$:
     default: a2-1

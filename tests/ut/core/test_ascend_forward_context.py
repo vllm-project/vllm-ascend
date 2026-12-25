@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+from vllm import envs
 from vllm.config import CUDAGraphMode
 
 from vllm_ascend import ascend_forward_context as afc
@@ -577,6 +578,44 @@ def test_select_moe_comm_method_a5(monkeypatch, num_tokens, world_size, top_k_ex
     assert afc.select_moe_comm_method(num_tokens, vllm_config) == expected
 
 
+@pytest.mark.parametrize("lora", [False, True])
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A5, AscendDeviceType._310P])
+def test_batch_invariant_capture_keeps_allgather_for_the_whole_engine(monkeypatch, lora, draft, device_type):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=device_type, capacity=128)
+    config = _make_vllm_config(world_size=8, top_k_experts=8)
+    config.lora_config = object() if lora else None
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    for runtime_mode in (None, CUDAGraphMode.NONE, CUDAGraphMode.FULL):
+        for tokens in (1, 2048):
+            assert (
+                afc.select_moe_comm_method(tokens, config, is_draft_model=draft, cudagraph_runtime_mode=runtime_mode)
+                == MoECommType.ALLGATHER
+            )
+
+
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+@pytest.mark.parametrize("num_tokens", [1, 64, 128, 129, 2048, 20480])
+def test_batch_invariant_ep_keeps_same_communication_across_token_counts(monkeypatch, device_type, num_tokens):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=device_type, capacity=128)
+    config = _make_vllm_config(world_size=8, top_k_experts=8)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    baseline = afc.select_moe_comm_method(num_tokens, config)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert afc.select_moe_comm_method(num_tokens, config) == MoECommType.ALLTOALL
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    assert afc.select_moe_comm_method(num_tokens, config) == baseline
+
+
+@pytest.mark.parametrize("enable_ep,ep_world_size", [(False, 8), (True, 1)])
+def test_batch_invariant_without_effective_ep_preserves_allgather(monkeypatch, enable_ep, ep_world_size):
+    _patch_select_moe_comm_method_deps(monkeypatch, device_type=AscendDeviceType.A5, ep_world_size=ep_world_size)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    config = _make_vllm_config(enable_expert_parallel=enable_ep)
+    assert afc.select_moe_comm_method(64, config) == MoECommType.ALLGATHER
+
+
 @pytest.mark.parametrize("draft", [False, True], ids=["target", "bf16_draft"])
 @pytest.mark.parametrize(("tokens", "expected"), [(512, MoECommType.MC2), (513, MoECommType.ALLGATHER)])
 def test_a5_kimi_k3_top_k_at_mc2_boundary(monkeypatch, draft, tokens, expected):
@@ -706,7 +745,9 @@ def test_mxfp_megamoe_weight_requirement_is_scoped_to_mrv2_draft(monkeypatch, de
         assert afc.draft_megamoe_requires_mxfp() is expected
 
 
-def test_select_moe_comm_method_310p_uses_allgather(monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_select_moe_comm_method_310p_uses_allgather(monkeypatch, enabled):
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", enabled)
     _patch_select_moe_comm_method_deps(
         monkeypatch,
         device_type=AscendDeviceType._310P,

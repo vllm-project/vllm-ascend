@@ -1,0 +1,15 @@
+pr: 26956
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash has an experimental batch-invariant path for unquantized
+      BF16 attention with CANN GBSA v8. Set VLLM_BATCH_INVARIANT=1 to reduce output
+      differences when the same request runs with different batch companions.
+      This mode can increase latency and temporary memory use.
+  - category: feature
+    model: Qwen4-35B-A3B
+    hardware: [A5]
+    text: >-
+      With VLLM_BATCH_INVARIANT=1, Qwen4-35B-A3B BF16 uses recurrent prefill
+      and fixed-width packed attention for chunked prefill, prefix reuse and
+      recomputation after preemption. This experimental path can increase latency.

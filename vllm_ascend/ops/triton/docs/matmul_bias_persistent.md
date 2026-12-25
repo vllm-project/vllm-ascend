@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/batch_invariant/matmul.py` — `matmul_bias_persistent_kernel`, 1:1 wrapper `matmul_persistent`, convenience wrappers `mm_batch_invariant` / `bmm_batch_invariant` / `addmm_batch_invariant` / `matmul_batch_invariant`
+- **Location**: `vllm_ascend/ops/batch_invariant/triton/matmul.py` — `matmul_bias_persistent_kernel`, 1:1 wrapper `matmul_persistent`, convenience wrappers `mm_batch_invariant` / `bmm_batch_invariant` / `addmm_batch_invariant` / `matmul_batch_invariant`
 - **Function**: Batch-invariant GEMM `x @ y (+ bias)` with fp32 accumulation and TF32 disabled, so the result is deterministic and independent of batch composition. It is one of the four Triton kernels of the batch-invariant family adapted from vllm for NPU. In batch-invariant mode the vllm-ascend facade (`vllm_ascend/batch_invariant.py::enable_batch_invariant_mode`) registers it as an `aten` implementation on the NPU dispatch key: `aten::addmm` and `aten::bmm` whenever Triton is available, plus `aten::mm` and `aten::matmul` when the AscendC `batch_invariant_ops` package is absent (the AscendC ops take priority when present). Mode activation: `--additional-config '{"enable_batch_invariant": true}'` (sets `VLLM_BATCH_INVARIANT=1`), initialized per rank in `vllm_ascend/worker/worker.py` (`init_batch_invariance`).
 - **Formula** (per output element, computed in fp32):
     - `out[m, n] = Σ_k x[m, k] · y[k, n] + bias[n]` (bias term only when `bias` is given)

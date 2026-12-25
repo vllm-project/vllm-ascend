@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Location**: `vllm_ascend/ops/triton/batch_invariant/rmsnorm.py` — `_rms_norm_kernel`, 1:1 wrapper `rms_norm`, convenience wrapper `rms_norm_batch_invariant`.
+- **Location**: `vllm_ascend/ops/batch_invariant/triton/rmsnorm.py` — `_rms_norm_kernel`, 1:1 wrapper `rms_norm`, convenience wrapper `rms_norm_batch_invariant`.
 - **Function**: Batch-invariant RMS normalization along the last dimension with all arithmetic in fp32. Part of the batch-invariant Triton family adapted from vllm for NPU.
 - **Formula** (per row, computed in fp32):
     - `inv_rms = 1 / sqrt(mean(x²) + eps)` with `mean(x²) = (1/n_cols) · Σ_j x[j]²`

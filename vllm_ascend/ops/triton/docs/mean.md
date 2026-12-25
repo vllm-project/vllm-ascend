@@ -3,7 +3,7 @@
 ## Description
 
 With Triton available, batch-invariant mode registers `mean_batch_invariant` from
-`vllm_ascend/ops/triton/batch_invariant/mean.py` for `aten::mean.dim` on NPU.
+`vllm_ascend/ops/batch_invariant/triton/mean.py` for `aten::mean.dim` on NPU.
 The adapter calls `vllm.model_executor.determinism.batch_invariant.mean_batch_invariant`.
 Upstream converts the input to FP32 and reduces one axis at a time in descending
 order using its own `mean_dim` and `mean_kernel`. This keeps each intermediate

@@ -209,10 +209,10 @@ class TestBatchInvariant:
             mock_library.impl.assert_not_called()
 
     @pytest.mark.parametrize(
-        "batch_invariant_enabled, has_backend, expected_logger_call",
-        [(True, True, "info"), (True, False, "warning"), (False, True, None), (False, False, None)],
+        "batch_invariant_enabled, has_backend",
+        [(True, True), (True, False), (False, True), (False, False)],
     )
-    def test_init_batch_invariance(self, batch_invariant_enabled, has_backend, expected_logger_call):
+    def test_init_batch_invariance(self, batch_invariant_enabled, has_backend):
         """Test init_batch_invariance under different conditions"""
         # Mock dependencies
         import vllm.envs as envs
@@ -226,8 +226,11 @@ class TestBatchInvariant:
             patch.object(batch_invariant, "override_envs_for_invariance", mock_override),
             patch.object(batch_invariant, "enable_batch_invariant_mode", mock_enable),
         ):
-            # Call function
-            batch_invariant.init_batch_invariance()
+            if batch_invariant_enabled and not has_backend:
+                with pytest.raises(RuntimeError, match="Triton or AscendC"):
+                    batch_invariant.init_batch_invariance()
+            else:
+                batch_invariant.init_batch_invariance()
 
             # Verify function calls based on conditions
             if batch_invariant_enabled and has_backend:
@@ -236,6 +239,63 @@ class TestBatchInvariant:
             else:  # disabled, or enabled without any backend
                 mock_override.assert_not_called()
                 mock_enable.assert_not_called()
+
+
+def test_bind_batch_invariant_is_lazy_and_group_local(monkeypatch):
+    def native(x, *, out=None):
+        return x
+
+    def install(use_batch_invariant_impl):
+        @use_batch_invariant_impl("reduce")
+        def reduce(x, *, out=None):
+            return x + 1
+
+    loader = MagicMock()
+    loader.return_value.register = install
+    monkeypatch.setattr(batch_invariant, "import_module", loader)
+    monkeypatch.setattr(batch_invariant.envs, "VLLM_BATCH_INVARIANT", False)
+    off = batch_invariant.bind_batch_invariant("example", reduce=native)
+    loader.assert_not_called()
+    assert off["reduce"] is native
+    monkeypatch.setattr(batch_invariant.envs, "VLLM_BATCH_INVARIANT", True)
+    on = batch_invariant.bind_batch_invariant("example", reduce=native)
+    assert on["reduce"](2) == 3 and off["reduce"](2) == 2
+    loader.assert_called_once_with("example")
+    with pytest.raises(TypeError):
+        on["reduce"] = native
+
+
+@pytest.mark.parametrize(
+    "scenario, error",
+    [
+        ("duplicate", ValueError),
+        ("missing", ValueError),
+        ("unknown", KeyError),
+        ("signature", TypeError),
+        ("layer", TypeError),
+    ],
+)
+def test_invalid_batch_invariant_group_cannot_be_published(monkeypatch, scenario, error):
+    def native(x, *, out=None):
+        return x
+
+    def install(register):
+        register("reduce")(native)
+        if scenario == "duplicate":
+            register("reduce")(native)
+        elif scenario == "unknown":
+            register("other")(native)
+        elif scenario == "signature":
+            register("index")(lambda x, out=None: x)
+        elif scenario == "layer":
+            register("layer")(dict)
+
+    provider = MagicMock()
+    provider.register = install
+    monkeypatch.setattr(batch_invariant.envs, "VLLM_BATCH_INVARIANT", True)
+    monkeypatch.setattr(batch_invariant, "import_module", lambda _: provider)
+    with pytest.raises(error):
+        batch_invariant.bind_batch_invariant("example", reduce=native, index=native, layer=list)
 
 
 if __name__ == "__main__":

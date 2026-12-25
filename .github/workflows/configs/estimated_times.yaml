@@ -9,6 +9,7 @@
 # do not trigger the full CI suite.
 
 estimated_times:
+  tests/e2e/pull_request/one_card/test_qwen4_gbsa_batch_invariant.py: 60
   tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_glm5next_adaptive_graph.py: 60
@@ -184,6 +185,7 @@ estimated_times:
   tests/e2e/pull_request/four_card/model_runner_v2/test_spec_pp_accuracy.py: 550
   tests/e2e/pull_request/four_card/model_runner_v2/test_spec_decode_data_parallel.py: 1320
   tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen.py: 440
+  tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen4.py: 600
   tests/e2e/pull_request/four_card/spec_decode/test_mtp_qwen3_next.py: 840
   tests/e2e/pull_request/four_card/spec_decode/test_dspark_deepseekv4.py: 310
   tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py: 30

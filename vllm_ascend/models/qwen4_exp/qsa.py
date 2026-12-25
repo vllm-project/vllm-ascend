@@ -64,6 +64,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.batch_invariant import bind_batch_invariant
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
@@ -1804,6 +1805,10 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
         return "QWEN4_EXP_QSA_ASCEND"
 
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_pcp(cls) -> bool:
         return True
 
@@ -1910,6 +1915,16 @@ def _customize_qsa_indexer_spec(cls: type[AttentionBackend], spec: AttentionSpec
         return AscendQSABackend.customize_spec(spec)
     return spec
 
+
+# Bind the two operator contracts as one group. Existing forward code keeps
+# calling the same local names. The defining modules are never patched.
+_QSA_OPS = bind_batch_invariant(
+    "vllm_ascend.ops.batch_invariant.qsa",
+    gbsa=qsa_gbsa_attention,
+    indexer=qsa_select_paged_tokens_lightning_v2,
+)
+qsa_gbsa_attention = _QSA_OPS["gbsa"]
+qsa_select_paged_tokens_lightning_v2 = _QSA_OPS["indexer"]
 
 upstream_indexer.apply_qsa_rope = apply_qsa_rope
 upstream_indexer.QSACompressedKeyCache = AscendQSACompressedKeyCache

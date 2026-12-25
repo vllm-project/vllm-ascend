@@ -339,11 +339,12 @@ def worker_constructor(monkeypatch):
     )
 
 
-def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_encoder_only=False):
+def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_encoder_only=False, rl_config=None):
     import torch
 
     config = SimpleNamespace(
         is_mm_encoder_only=is_mm_encoder_only,
+        additional_config={"rl_config": rl_config} if rl_config is not None else {},
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         model_config=SimpleNamespace(dtype=torch.float16, enable_sleep_mode=False),
         cache_config=SimpleNamespace(cache_dtype=cache_dtype),
@@ -404,11 +405,10 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
     assert setup.sleep_manager.get_runner() is None
     assert worker.npugraph_memory_bytes == 0
     assert worker._kvpp_cache_allocation_plan is None
+    registration = ["patches", "ops", "register_ascend_customop"]
+    registration.insert(0 if rl_config is not None else len(registration), "init_ascend_config")
     assert setup.events == [
-        "patches",
-        "ops",
-        "register_ascend_customop",
-        "init_ascend_config",
+        *registration,
         "logging",
         "check_ascend_device_type",
         "parent",
@@ -424,6 +424,10 @@ def test_real_npu_worker_constructor_initializes_parent_and_npu_state(worker_con
 
     worker = construct_worker(worker_constructor, cache_dtype=cache_dtype)
     assert worker.cache_dtype == (torch.float16 if cache_dtype == "auto" else torch.float32)
+
+
+def test_rl_config_applied_before_registering_worker_ops(worker_constructor):
+    construct_worker(worker_constructor, rl_config={"enabled": True, "enable_batch_invariant": True})
 
 
 def test_310p_parent_constructor_restores_triton_availability(worker_constructor, monkeypatch):

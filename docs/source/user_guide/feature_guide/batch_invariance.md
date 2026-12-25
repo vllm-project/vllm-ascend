@@ -183,7 +183,7 @@ for output in outputs:
 
 ## Scheduling Limitations
 
-Chunked prefill, prefix caching, and request preemption (eviction and recomputation) are not supported with batch invariance.
+Outside the experimental Qwen4 path below, chunked prefill, prefix caching, and request preemption (eviction and recomputation) are not supported with batch invariance.
 
 These scheduling features are not disabled automatically. You must explicitly disable chunked prefill and prefix caching in your configuration, and pair the chunked prefill disabling with a KV cache block size of 128 — pass `--block-size 128` together with `--no-enable-chunked-prefill` when starting the server, or `block_size=128` together with `enable_chunked_prefill=False` for offline inference — as shown in the examples above.
 
@@ -194,6 +194,30 @@ Request preemption is triggered when the KV cache runs out: the preempted reques
 - Increase `--gpu-memory-utilization` to leave more memory for the KV cache.
 
 Use the startup logs (`NPU KV cache size` and `Maximum concurrency for ... tokens per request`) to size your workload against the KV cache capacity, and watch the engine stats: `NPU KV cache usage` approaching 100% signals imminent preemption. See the [preemption FAQ](../../faqs.md#22-why-does-tpot-increase-drastically-as-concurrency-grows) for details.
+
+### Experimental Qwen4 scheduling support
+
+For implementation guidance, see [Register batch-invariant implementations](../../developer_guide/Design_Documents/batch_invariance.md).
+
+Set `VLLM_BATCH_INVARIANT=1` before importing the model. During registration, each enabled provider binds its implementations as a group. With BI disabled, the worker keeps the original callables without loading the providers. Selection is independent of the checkpoint architecture and layer count. Workers apply `rl_config.enabled=true` with `rl_config.enable_batch_invariant=true` before binding the attention layers and registering custom operators. Use a fresh worker when changing modes. All users of the registered backends in a process share this setting.
+
+The Gated Delta Network (GDN) backend uses the decode recurrence during prefill on Ascend 950. Its scheduler alignment is one token because the recurrence saves state at each scheduled boundary. Prefix caching still follows the cache block boundaries. Other devices keep their existing GDN implementation and alignment. Profiling and decode-only batches keep the original implementation. Mixed batches update decode slots separately before restoring the prefill states. The native QSA dispatch sends live rows to the fixed-width generic block sparse attention (GBSA) operator. These choices can increase prefill latency.
+
+The shared Qwen3.8-Flash and Qwen4 attention path selects packed attention and per-request index metadata before inference. HyperConnection mix and combine use the same decomposed implementation from layer construction, before weight layout conversion. The shared mixture-of-experts policy keeps a single collective across token counts. It uses AllGather when expert parallelism is inactive, the hardware requires it, or the engine captures full graphs. Other configurations with effective expert parallelism use AllToAll. Declaring backend support alone does not enable BI.
+
+The Ascend BI layers advertise support on dedicated raw-key, compressed-key and short-convolution backends. The upstream cache backends retain their own capability declarations. The Qwen4 path reuses the per-request prefill indexer for both small and large compressed-key pages. The packed attention operator orders selected key/value blocks logically and requires CANN GBSA v8 metadata. The last partial tile repeats a live row for padding and discards the extra outputs.
+
+The per-layer embedding (PLE) gate uses explicit last-axis reductions and BF16 rounding. The decomposed gate can require additional kernel launches and temporary storage.
+
+Full graph replay is restricted to single-token decode. Multi-request prefill uses live request boundaries. The BI variants of QSA, GDN and PLE require unquantized BF16 weights and reject speculative decoding and context parallelism. QSA requires BF16 cache pages and indexer keys and excludes HiSparse. GDN requires the fused backend with internal prefill checkpoints disabled. Unsupported configurations raise an error. The scheduling tests below target Qwen4-35B-A3B and do not establish scheduling invariance for every model using these operators.
+
+Run the four-card end-to-end tests from the repository root with the Qwen/Qwen4-35B-A3B checkpoint available to the runner.
+
+```bash
+VLLM_BATCH_INVARIANT=1 pytest -v tests/e2e/pull_request/four_card/rlhf/consistency/batch_invariant/test_qwen4.py
+```
+
+The cases compare token IDs and selected FP32 log probabilities across batch sizes, prompt replay, chunked prefill, mixed requests, prefix hits, and preemption with recomputation. The split test checks scheduler iteration sizes for one-token tails at prompt lengths 65, 129 and 193 with prefix caching disabled. Cache tests require actual hits for 4093, 4096 and 4130 tokens. The expert-parallel case requires a multi-rank group and verifies successful full-graph decode replays on every rank. Each comparison runs in one engine and does not exercise cross-engine cache transfer.
 
 ## Tested Models
 

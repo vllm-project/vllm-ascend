@@ -93,10 +93,10 @@ calls shared normalization, activation and attention-gate operators directly.
 | [dcp/dcp_jit.py](dcp/dcp_jit.py) | DCP compile-only JIT owners |
 | [dcp/dcp_warmup.py](dcp/dcp_warmup.py) | SFA/MLA DCP owner registration and key coverage |
 | [attention_update.py](attention_update.py) | Model/attention primitive or shared utility |
-| [batch_invariant/matmul.py](batch_invariant/matmul.py) | Batch-invariant operations |
-| [batch_invariant/mean.py](batch_invariant/mean.py) | Batch-invariant operations |
-| [batch_invariant/rmsnorm.py](batch_invariant/rmsnorm.py) | Batch-invariant operations |
-| [batch_invariant/softmax.py](batch_invariant/softmax.py) | Batch-invariant operations |
+| [batch_invariant/triton/matmul.py](../batch_invariant/triton/matmul.py) | Batch-invariant operations |
+| [batch_invariant/triton/mean.py](../batch_invariant/triton/mean.py) | Batch-invariant operations |
+| [batch_invariant/triton/rmsnorm.py](../batch_invariant/triton/rmsnorm.py) | Batch-invariant operations |
+| [batch_invariant/softmax.py](../batch_invariant/softmax.py) | Batch-invariant operations |
 | [build_window_indices.py](build_window_indices.py) | Model/attention primitive or shared utility |
 | [c2_ring_metadata.py](c2_ring_metadata.py) | Model/attention primitive or shared utility |
 | [compressor/compressor_triton.py](compressor/compressor_triton.py) | Model compression |
@@ -183,6 +183,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
 | [qwen4_exp/gate.py](qwen4_exp/gate.py) | Qwen4Exp QSA output gate; [operator contract](docs/qsa_sigmoid_mul.md) |
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
+| [batch_invariant/triton/gbsa_packing.py](../batch_invariant/triton/gbsa_packing.py) | [Pack selected QSA KV groups for batch-invariant GBSA](docs/gbsa_packing.md) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
 | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |

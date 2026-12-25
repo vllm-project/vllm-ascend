@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from typing_extensions import Self
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
@@ -31,6 +32,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend import batch_invariant as bi
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -65,11 +67,12 @@ if TYPE_CHECKING:
 # CUDA glue functions are module globals, so replace them before importing the
 # model classes that instantiate GatedResidual.
 upstream_hc.grouped_gemma_rmsnorm = grouped_gemma_rmsnorm
-upstream_hc.hc_combine = hc_combine
+upstream_hc.hc_combine = bi.bind_batch_invariant("vllm_ascend.ops.batch_invariant.hc", combine=hc_combine)["combine"]
 upstream_hc.hc_combine_norm = hc_combine_norm
 upstream_hc.hc_gate_mix = hc_gate_mix
 upstream_hc.hc_silu = hc_silu
-upstream_hc.GatedResidual = AscendTextGatedResidual
+if not envs.VLLM_BATCH_INVARIANT:
+    upstream_hc.GatedResidual = AscendTextGatedResidual
 
 # PLE's depthwise F.conv1d otherwise lowers to ACLop Conv2D when torch-npu
 # internal formats are enabled. Scope the graph-safe option override to the
@@ -114,8 +117,10 @@ upstream_model.sp_shard = sp_shard
 upstream_ple.sp_all_gather = sp_all_gather
 upstream_ple.sp_reduce_scatter = sp_reduce_scatter
 upstream_ple.sp_shard = sp_shard
-upstream_model.Qwen4ExpQSAAttention = AscendQwen4ExpQSAAttention
-upstream_model.GatedResidual = AscendTextGatedResidual
+upstream_model.Qwen4ExpQSAAttention = bi.bind_batch_invariant(
+    "vllm_ascend.attention.batch_invariant.qsa", attention=AscendQwen4ExpQSAAttention
+)["attention"]
+upstream_model.GatedResidual = upstream_hc.GatedResidual
 
 
 # TODO(qwen4_exp): Remove this wrapper and the upstream_model.VocabParallelEmbedding
@@ -140,7 +145,9 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 
 
 # The upstream decoder resolves this module global when it creates each PLE.
-upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
+upstream_model.Qwen4ExpPLELayer = bi.bind_batch_invariant(
+    "vllm_ascend.attention.batch_invariant.ple", ple=_build_ascend_ple
+)["ple"]
 
 
 def filter_skipped_qsa_scales(

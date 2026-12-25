@@ -110,8 +110,7 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
         outs = vllm_runner.model.generate([p], sp, use_tqdm=False)
         assert len(outs) == 1
         step_logprobs, token_ids = extract_step_logprobs(outs[0])
-        if step_logprobs is None:
-            pytest.skip("Logits are not available on RequestOutput; enable logprobs return to run this test.")
+        assert step_logprobs is not None and step_logprobs.numel() and torch.isfinite(step_logprobs).all()
         bs1_logprobs_per_prompt.append(step_logprobs)
         bs1_tokens_per_prompt.append(token_ids)
         print(f"[BS=1] Prompt {idx} generated tokens: {token_ids}")
@@ -132,8 +131,7 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
         tokens = o.outputs[0].token_ids if o.outputs else "N/A"
         print(f"[BS={len(prompts)}] Prompt {idx} generated tokens: {tokens}")
         step_logprobs, token_ids = extract_step_logprobs(o)
-        if step_logprobs is None:
-            pytest.skip("Logits are not available on RequestOutput; enable logprobs return to run this test.")
+        assert step_logprobs is not None and step_logprobs.numel() and torch.isfinite(step_logprobs).all()
         bsN_logprobs_per_prompt.append(step_logprobs)
         bsN_tokens_per_prompt.append(token_ids)
 
@@ -191,7 +189,7 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
                 )
                 break
 
-            if not torch.equal(a, b):
+            if not torch.equal(a.view(torch.int32), b.view(torch.int32)):
                 max_diff = torch.abs(a - b).max().item()
                 # Print which token failed
                 print(f"\n[DIVERGENCE] Prompt {i}, Token {t}: max_diff={max_diff:.6e}")
@@ -245,6 +243,85 @@ def assert_bitwise_batch_invariance(vllm_runner) -> None:
             f"Batch invariance violated in {len(failed_prompts)}/{len(prompts)} prompts. See output above for details."
         )
         pytest.fail(msg)
+
+
+def _run_schedule(engine, prompt, count, *, warm=False, companion=None, preempt=False):
+    """Generate a greedy trace, recording when the target starts decoding."""
+    if not warm and engine.vllm_config.cache_config.enable_prefix_caching and not engine.reset_prefix_cache():
+        pytest.fail("Could not reset the prefix cache")
+    params = SamplingParams(temperature=0, max_tokens=count, ignore_eos=True, logprobs=1)
+    if companion is not None:
+        engine.add_request("companion", {"prompt_token_ids": companion}, params)
+    engine.add_request("target", {"prompt_token_ids": prompt}, params)
+
+    def preemptions():
+        return sum(m.value for m in engine.get_metrics() if m.name == "vllm:num_preemptions")
+
+    before = preemptions() if preempt else 0
+    result = first_step = None
+    interrupted = False
+    step = 0
+    while engine.has_unfinished_requests():
+        step += 1
+        for output in engine.step():
+            if output.request_id != "target" or not output.outputs[0].token_ids:
+                continue
+            first_step = first_step or step
+            if preempt and not interrupted and len(output.outputs[0].token_ids) >= 5:
+                assert not output.finished
+                if not engine.reset_prefix_cache(reset_running_requests=True):
+                    pytest.fail("Could not force recomputation")
+                interrupted = True
+            if output.finished:
+                result = output
+    assert result is not None and len(result.outputs[0].token_ids) == count
+    if preempt:
+        assert interrupted and preemptions() > before, "No scheduler preemption observed"
+    if warm:
+        assert (result.num_cached_tokens or 0) > 0, "No prefix cache hit observed"
+    return result, first_step
+
+
+def assert_schedule_invariance(vllm_runner, scenario: str, *, prompt_length: int | None = None) -> None:
+    """Compare selected FP32 logprob bits with a cold, single-request decode."""
+    engine = vllm_runner.model.llm_engine
+    budget = engine.vllm_config.scheduler_config.max_num_batched_tokens
+    count = 16
+    length = budget - 3 if prompt_length is None else prompt_length
+    prompt = [1000 + i % 239 for i in range(length)]
+    base, cold_step = _run_schedule(engine, prompt, count)
+    expected, tokens = extract_step_logprobs(base)
+    assert expected is not None and torch.isfinite(expected).all()
+    offset = 0
+    if scenario == "prefix_cache":
+        actual, _ = _run_schedule(engine, prompt, count, warm=True)
+    elif scenario == "one_token_tail":
+        assert not engine.vllm_config.cache_config.enable_prefix_caching
+        assert 1 < len(prompt) < budget
+        # Fill the first iteration and leave space for all but the final
+        # target token in the second. The third also decodes the companion.
+        companion = [2000 + i % 83 for i in range(2 * budget - (len(prompt) - 1))]
+        actual, first_step = _run_schedule(engine, prompt, count, companion=companion)
+        assert first_step > cold_step, "Target was not split"
+    elif scenario == "preemption":
+        actual, _ = _run_schedule(engine, prompt, count, preempt=True)
+    elif scenario == "mixed_prefill":
+        companion = [2000 + i % 83 for i in range(budget // 3)]
+        actual, mixed_step = _run_schedule(engine, prompt, count, companion=companion)
+        assert mixed_step > cold_step, "The companion did not change the target schedule"
+    elif scenario in ("prefill_decode", "chunked_prefill"):
+        # Replay generated tokens as input. One token keeps the prompt within
+        # budget, while five force a cold replay across a prefill boundary.
+        offset = 1 if scenario == "prefill_decode" else 5
+        replay = prompt + list(tokens[:offset])
+        assert (len(replay) > budget) == (scenario == "chunked_prefill")
+        actual, _ = _run_schedule(engine, replay, count - offset)
+    else:
+        raise ValueError(f"Unknown BI schedule: {scenario}")
+    observed, actual_tokens = extract_step_logprobs(actual)
+    assert observed is not None and torch.isfinite(observed).all()
+    assert list(actual_tokens) == list(tokens[offset:]), f"{scenario}: token IDs diverged"
+    torch.testing.assert_close(observed.view(torch.int32), expected[offset:].view(torch.int32), atol=0, rtol=0)
 
 
 def model_kwargs(model_name: str, *, utilization: float = 0.9, overrides: dict | None = None) -> dict:

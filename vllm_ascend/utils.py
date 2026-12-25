@@ -36,6 +36,7 @@ import torch_npu  # noqa: F401
 from packaging.version import InvalidVersion, Version
 from safetensors import safe_open
 from safetensors.torch import load_file
+from vllm import envs
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 
@@ -1259,6 +1260,20 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
+        if envs.VLLM_BATCH_INVARIANT and get_current_hardware_profile().supports(
+            HardwareCapability.GDN_RECURRENT_PREFILL
+        ):
+            from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+
+            from vllm_ascend.batch_invariant import bind_batch_invariant
+
+            REGISTERED_ASCEND_OPS.update(
+                bind_batch_invariant(
+                    "vllm_ascend.attention.batch_invariant.gdn",
+                    GatedDeltaNetAttention=AscendGatedDeltaNetAttention,
+                    QwenGatedDeltaNetAttention=QwenGatedDeltaNetAttention,
+                )
+            )
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)

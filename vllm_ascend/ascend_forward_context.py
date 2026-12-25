@@ -5,6 +5,7 @@ from enum import Enum
 from typing import Any
 
 import torch
+from vllm import envs
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
@@ -507,6 +508,12 @@ def select_moe_comm_method(
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
+    elif envs.VLLM_BATCH_INVARIANT:
+        # Keep the collective fixed across profiling, prefill and decode. Full
+        # graph capture cannot record AllToAllV's host wait, including LoRA.
+        mode = vllm_config.compilation_config.cudagraph_mode
+        gather = moe_comm_policy is MoECommPolicy.ALLGATHER or (mode is not None and mode.has_full_cudagraphs())
+        moe_comm_type = MoECommType.ALLGATHER if gather else MoECommType.ALLTOALL
     elif lora_config is not None:
         # vLLM 0.34 and draft multi-step decode pass NONE while recording
         # FULL graphs. Only the recording stream captures AlltoAllV's host wait.
