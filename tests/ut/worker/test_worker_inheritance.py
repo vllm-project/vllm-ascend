@@ -449,6 +449,29 @@ def test_parent_constructor_failure_restores_triton_availability(worker_construc
     assert gpu_worker.HAS_TRITON is False
 
 
+def test_310p_freezes_heap_before_memory_snapshot(worker_constructor, monkeypatch):
+    from vllm_ascend._310p import worker_310p
+
+    worker = construct_worker(worker_constructor, worker_310p.NPUWorker310)
+    worker.cache_config.gpu_memory_utilization = 0.5
+    worker.parallel_config.data_parallel_size = 1
+    worker.model_config.seed = 42
+    monkeypatch.setattr(worker, "_init_worker_distributed_environment", Mock())
+    monkeypatch.setattr(worker_310p, "set_random_seed", Mock())
+    monkeypatch.setattr(worker_310p, "is_rc_device", lambda: False)
+    monkeypatch.setattr(worker_310p.torch.npu, "set_device", Mock())
+
+    startup = Mock()
+    startup.snapshot.return_value = SimpleNamespace(total_memory=2000, free_memory=1000)
+    monkeypatch.setattr(worker_310p, "freeze_gc_heap", startup.freeze)
+    monkeypatch.setattr(worker_310p.torch.npu, "empty_cache", startup.empty_cache)
+    monkeypatch.setattr(worker_310p, "MemorySnapshot", startup.snapshot)
+
+    device = worker._init_device()
+
+    assert startup.mock_calls == [call.freeze(), call.empty_cache(), call.snapshot(device=device)]
+
+
 def test_310p_constructor_device_runner_and_export(worker_constructor, monkeypatch):
     from vllm_ascend._310p import worker_310p
 

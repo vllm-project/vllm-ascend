@@ -14,12 +14,11 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-import gc
-
 import psutil
 import torch
 import torch_npu
 from vllm.logger import logger
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, memory_profiling
 from vllm.utils.torch_utils import set_random_seed  # noqa: E402
@@ -147,11 +146,8 @@ class NPUWorker310(NPUWorker):
         device = torch.device(f"npu:{self.local_rank}")
         torch.npu.set_device(device)
 
-        # This lazy import avoids torch_npu re-initialization in patch
-        # Note that this should be imported after torch.npu.set_device
-        # to avoid repeated set_device in extra processes
-
-        gc.collect()
+        # Skip startup objects in GC scans during weight loading and memory profiling.
+        freeze_gc_heap()
         torch.npu.empty_cache()
 
         # take current memory snapshot
