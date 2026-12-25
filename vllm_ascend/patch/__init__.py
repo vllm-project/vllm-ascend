@@ -58,21 +58,6 @@
 #   Related PR: No upstream platform-specific ReplaySSM selector exists yet.
 #   Future plan: Remove when upstream supports the Ascend KDA configuration contract.
 # --------------------------------
-# * worker/patch_qwen3_5.py (MegaTree):
-#   Target: QwenGatedDeltaNetAttention.get_attn_backend and _forward_core.
-#   Why: Linear GDN verification cannot select a different parent state and
-#        convolution history for each sibling in a DFlash2 draft tree.
-#   How: Select the tree builder only for tree_spec_config. The tree core reads
-#        parent indices during verification. Profiling, prefill and linear
-#        decoding delegate before connector waits or checkpoint preparation.
-#        All modes keep the stock TP-local get_state_shape implementation.
-#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/23324
-#   Future Plan: https://github.com/vllm-project/vllm-ascend/issues/27932
-#        Remove both MegaTree overrides once upstream GDN supports plugin
-#        backend selection and parent-indexed verification with per-node conv history.
-#        Check tree and chain parity, including FULL graph replay, before removal.
-#        Patch tracker: https://github.com/vllm-project/vllm-ascend/issues/26187
-# --------------------------------
 # * worker/patch_qwen3_5.py (RecoverSSM):
 #   Target: QwenGatedDeltaNetAttention descriptors/forward and Qwen3.5/Qwen3-Next text model descriptors.
 #   Why: Qwen GDN has scalar gates and grouped Q/K heads, unlike KDA.

@@ -15,6 +15,7 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
@@ -43,6 +44,9 @@ from vllm_ascend.ops.triton.fla.utils import (
 )
 from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
 from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
+
+if TYPE_CHECKING:
+    from vllm_ascend.attention.tree_attention.gdn_tree import GdnTreeBatch
 
 _GDN_CHUNK_SIZE = 64
 _GDN_CHUNK32_SIZE = 32
@@ -408,6 +412,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     build_device_chunk_metadata = True
 
+    @classmethod
+    def _supports_block_table_update(cls) -> bool:
+        # Specialized builders must opt in to refreshing graph state in place.
+        return cls in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+
     def _get_mamba_block_table(
         self, block_table: torch.Tensor, seq_lens: torch.Tensor, cache_mode: str
     ) -> torch.Tensor:
@@ -443,7 +452,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         ):
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
         self.supports_update_block_table = (
-            type(self) in (AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder)
+            self._supports_block_table_update()
             # Checkpoint offsets are masked against each group's actual state pages.
             and not self._ascend_gdn_checkpoints
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
@@ -966,13 +975,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        *,
+        tree: "GdnTreeBatch | None" = None,
     ) -> GDNAttentionMetadata:
+        """Build a common batch, binding tree state before graph inputs are finalized."""
         runtime_batch = num_actual_reqs is not None
-        # Normalize FIA's full-width dummy queries before slicing requests:
-        # its common token count may still include those inactive rows.
-        layout_key = self._get_decode_layout_key(
-            common_attn_metadata, num_decode_draft_tokens_cpu, num_accepted_tokens, num_actual_reqs
-        )
+        # Identical lengths can describe different trees. Their parent pages
+        # and convolution windows must be refreshed even on a layout match.
+        layout_key = None
+        if tree is None:
+            layout_key = self._get_decode_layout_key(
+                common_attn_metadata, num_decode_draft_tokens_cpu, num_accepted_tokens, num_actual_reqs
+            )
         # Preserve padding normalization and its current query Tensor before
         # reusing a host layout. Captured inputs can be overwritten by other
         # executions even when the next batch has the same host shape.
@@ -1053,6 +1067,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if not self.use_spec_decode or num_decode_draft_tokens_cpu is None:
             spec_sequence_masks = None
             num_spec_decodes = 0
+        elif tree is not None:
+            spec_sequence_masks_cpu, num_spec_decodes = tree.split(m, num_decode_draft_tokens_cpu)
+            spec_sequence_masks = self.spec_sequence_masks[: m.num_reqs] if num_spec_decodes else None
         else:
             num_reqs = num_decode_draft_tokens_cpu.numel()
             spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
@@ -1086,7 +1103,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_spec_decode_tokens,
             non_spec_query_start_loc_cpu,
         ) = batch
-        if runtime_batch and num_actual_reqs > 0 and not (self._ascend_gdn_checkpoints and num_prefills):
+        if (
+            tree is None
+            and runtime_batch
+            and num_actual_reqs > 0
+            and not (self._ascend_gdn_checkpoints and num_prefills)
+        ):
             fused = self._build_fused_metadata(
                 m, num_accepted_tokens, spec_sequence_masks_cpu, num_spec_decodes, graph_request_count, batch
             )
@@ -1137,51 +1159,44 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             non_spec_query_start_loc = query_start_loc
             num_accepted_tokens = None
         else:
-            query_lens = query_start_loc[1:] - query_start_loc[:-1]
             assert spec_sequence_masks_cpu is not None
+            total_tokens = m.num_actual_tokens if tree is not None else query_start_loc_cpu[-1].item()
+            pure_spec = num_prefills == 0 and num_decodes == 0
+            if tree is not None:
+                spec_sequence_indices, non_spec_sequence_indices = tree.sequence_indices()
+            elif not pure_spec:
+                spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
+                    spec_sequence_masks_cpu, num_spec_decodes
+                )
 
-            if num_prefills == 0 and num_decodes == 0:
-                spec_token_size = min(
-                    num_spec_decodes * (self.num_spec + 1),
-                    query_start_loc_cpu[-1].item(),
-                )
-                spec_token_indx = torch.arange(
-                    spec_token_size,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
+            if pure_spec:
+                spec_token_size = min(num_spec_decodes * (self.num_spec + 1), total_tokens)
+                if tree is not None:
+                    spec_token_indx = tree.token_indices(spec_token_size, query_start_loc.device)
+                else:
+                    spec_token_indx = torch.arange(spec_token_size, dtype=torch.int32, device=query_start_loc.device)
                 non_spec_token_indx = torch.empty(
                     0,
                     dtype=torch.int32,
                     device=query_start_loc.device,
                 )
-                # Reuse vLLM's pure-spec path: real requests precede padding,
-                # so neither device sequence indices nor a gather are needed.
-                spec_state_indices_tensor = block_table_tensor[:num_spec_decodes, : self.num_spec + 1]
                 non_spec_state_indices_tensor = None
                 spec_query_start_loc = query_start_loc[: num_spec_decodes + 1]
                 non_spec_query_start_loc = None
                 non_spec_query_start_loc_cpu = None
             else:
-                spec_sequence_indices, non_spec_sequence_indices = self._copy_sequence_indices_to_device(
-                    spec_sequence_masks_cpu,
-                    num_spec_decodes,
-                )
+                query_lens = query_start_loc[1:] - query_start_loc[:-1]
+                assert spec_sequence_indices is not None and non_spec_sequence_indices is not None
                 spec_token_masks = torch.repeat_interleave(
                     spec_sequence_masks,
                     query_lens,
-                    output_size=query_start_loc_cpu[-1].item(),
+                    output_size=total_tokens,
                 )
                 index = _stable_argsort_for_npu(spec_token_masks)
                 num_non_spec_tokens = num_prefill_tokens + num_decode_tokens
                 non_spec_token_indx = index[:num_non_spec_tokens]
                 spec_token_indx = index[num_non_spec_tokens:]
 
-                spec_state_indices_tensor = torch.index_select(
-                    block_table_tensor[:, : self.num_spec + 1],
-                    0,
-                    spec_sequence_indices,
-                )
                 non_spec_state_indices_tensor = torch.index_select(
                     block_table_tensor[:, 0],
                     0,
@@ -1220,10 +1235,19 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     out=non_spec_query_start_loc[1:],
                 )
 
+            if spec_sequence_indices is None:
+                # Linear decode rows precede padding, so a view is sufficient.
+                spec_state_indices_tensor = block_table_tensor[:num_spec_decodes, : self.num_spec + 1]
+            else:
+                spec_state_indices_tensor = torch.index_select(
+                    block_table_tensor[:, : self.num_spec + 1], 0, spec_sequence_indices
+                )
+
             assert num_accepted_tokens is not None
-            if num_prefills == 0 and num_decodes == 0:
+            if pure_spec and (tree is None or not tree.has_empty_rows):
                 num_accepted_tokens = num_accepted_tokens[:num_spec_decodes]
             else:
+                assert spec_sequence_indices is not None
                 num_accepted_tokens = torch.index_select(num_accepted_tokens, 0, spec_sequence_indices)
 
         # A FULL graph retains captured speculative conv/recurrent tasks. Clear
@@ -1331,14 +1355,24 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_accepted_tokens=num_accepted_tokens,
             checkpoint=checkpoint,
         )
-        if (
+        pad_spec_decode = (
             self.use_full_cuda_graph
             and num_spec_decodes > 0
             and num_prefills == 0
             and num_decodes == 0
-            and num_spec_decodes > 0
             and self._can_pad_spec_decode(graph_request_count, num_spec_decode_tokens)
-        ):
+        )
+        if tree is not None and num_spec_decodes:
+            assert spec_sequence_indices is not None and spec_sequence_masks_cpu is not None
+            tree.prepare_states(
+                attn_metadata,
+                query_start_loc_cpu,
+                spec_sequence_masks_cpu,
+                spec_sequence_indices,
+                graph_request_count,
+                pad_spec_decode,
+            )
+        if pad_spec_decode:
             self._pad_spec_decode_metadata(attn_metadata, graph_request_count)
         elif (
             self.use_full_cuda_graph
@@ -1352,7 +1386,10 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self._attach_non_spec_prefill_metadata(
             attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
         )
-        self._attach_spec_decode_metadata(attn_metadata)
+        if tree is not None and num_spec_decodes:
+            tree.attach(attn_metadata)
+        else:
+            self._attach_spec_decode_metadata(attn_metadata)
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
         # NPU gathers must use device indices, avoiding host-mask transfers on
         # every cache group. These request-level results remain shared on update.
@@ -1877,6 +1914,8 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
         num_actual_reqs: int | None = None,
+        *,
+        tree: "GdnTreeBatch | None" = None,
     ) -> GDNAttentionMetadata:
         self._ensure_conv_index_buffers()
         self._ensure_conv_output_buffer()
@@ -1887,6 +1926,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             fast_build=fast_build,
             num_actual_reqs=num_actual_reqs,
+            tree=tree,
         )
         metadata.pcp_context = getattr(common_attn_metadata, "pcp_context", None)
         return metadata

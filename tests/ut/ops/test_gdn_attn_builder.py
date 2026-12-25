@@ -12,6 +12,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.third_party.flash_linear_attention.ops import index as _fla_index
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend, GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker.gpu.spec_decode import adaptive_verification
@@ -61,27 +62,72 @@ from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import AscendTreeMamba
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import GDNTreeStep
 
 
-@pytest.mark.parametrize("step", ["profile", "prefill", "chain"])
-def test_tree_forward_delegates_before_non_tree_side_effects(monkeypatch, step):
-    layer = SimpleNamespace(
-        prefix="gdn", vllm_config=SimpleNamespace(additional_config={}), _ascend_internal_checkpoint_enabled=True
-    )
-    backend = Mock()
-    forward = Mock()
-    monkeypatch.setattr(AscendGatedDeltaNetAttention, "get_attn_backend", backend)
-    monkeypatch.setattr(AscendGatedDeltaNetAttention, "_forward_core", forward)
-    assert gdn_tree.AscendGdnTreeAttention.get_attn_backend(layer) is backend.return_value
-    backend.assert_called_once_with(layer)
+def test_gdn_selects_tree_backend_only_for_tree_models():
+    config = SimpleNamespace(additional_config={})
+    layer = SimpleNamespace(vllm_config=config, use_gdn_recoverssm=True)
+    assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is ascend_gdn.AscendGDNRecoverSSMAttentionBackend
+    config.additional_config["tree_spec_config"] = {"budget": 32}
+    assert AscendGatedDeltaNetAttention.get_attn_backend(layer) is gdn_tree.AscendGdnTreeFusedAttentionBackend
 
-    metadata = SimpleNamespace(num_spec_decodes=int(step == "chain"), spec_decode_metadata=SimpleNamespace())
-    context = SimpleNamespace(attn_metadata=None if step == "profile" else {"gdn": metadata})
-    monkeypatch.setattr(gdn_tree, "get_forward_context", lambda: context)
-    for hook in ("ensure_gdn_checkpoint_workspace", "wait_for_kv_layer_from_connector"):
-        monkeypatch.setattr(gdn_tree, hook, Mock(side_effect=AssertionError(f"duplicate tree hook {hook}")))
-    x = torch.empty(1)
-    assert gdn_tree.AscendGdnTreeAttention._forward_core(layer, x, x, x, x) is forward.return_value
-    forward.assert_called_once()
-    assert forward.call_args.kwargs["core_attn_out"] is x
+
+@pytest.mark.parametrize("builder_cls", [gdn_tree.AscendGdnTreeMetadataBuilder, AscendGdnTreeHostMetadataBuilder])
+def test_tree_build_rebinds_parents_and_clears_padded_state(builder_cls, monkeypatch):
+    """The linear layout cache cannot distinguish sibling and chain-shaped trees."""
+    device = torch.device("cpu")
+    config = _make_vllm_config(num_speculative_tokens=15, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    config.additional_config = {"tree_spec_config": {"budget": 2}}
+    spec = LegacyMambaSpec(
+        block_size=16,
+        shapes=((18, 64), (1, 4, 4)),
+        dtypes=(torch.float32, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+        num_speculative_blocks=15,
+    )
+    builder = builder_cls(spec, ["layer0"], config, device)
+    assert builder.supports_update_block_table and builder.graph_state_updater is not None
+    profile = replace(get_hardware_profile(AscendDeviceType.A5), gdn_fixed_spec_recurrent_fallback_min_query_len=1)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: profile)
+    common = create_common_attn_metadata(BatchSpec([64, 0], [3, 0]), 16, device)
+    common.block_table_tensor = torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int32)
+    common.is_prefilling.zero_()
+    if isinstance(builder, AscendGDNHostMetadataBuilder):
+        config.compilation_config.static_forward_context["layer0"] = SimpleNamespace(
+            use_shared_conv_output=True, local_projection_size=8
+        )
+        common.pcp_context = object()
+    accepted = torch.tensor([2, 1], dtype=torch.int32)
+    drafts = torch.tensor([2, -1], dtype=torch.int32)
+    for parent in (0, 1):
+        metadata = builder.build(
+            0,
+            common,
+            accepted,
+            drafts,
+            num_actual_reqs=1,
+            tree_parents=torch.tensor([[0, parent]], dtype=torch.int32),
+            tree_num_nodes=torch.tensor([2], dtype=torch.int32),
+            prev_path_node_ids=torch.tensor([[1, -1]], dtype=torch.int32),
+            prev_num_sampled=torch.tensor([2], dtype=torch.int32),
+        )
+        tree = metadata.spec_decode_metadata
+        assert isinstance(tree, gdn_tree.GdnTreeSpecDecodeMetadata)
+        assert tree.use_upstream_recurrent
+        assert tree.actual_seq_lengths.tolist() == [0, 3, 0]
+        assert tree.actual_seq_lengths.data_ptr() == builder.spec_actual_seq_lengths.data_ptr()
+        assert tree.init_state_indices.data_ptr() == builder.spec_init_state_indices.data_ptr()
+        assert tree.init_state_indices.tolist() == [[11, 10, 10 + parent], [NULL_BLOCK_ID] * 3]
+        assert tree.conv_window_rows.data_ptr() == builder.spec_conv_window_rows.data_ptr()
+        assert builder._decode_layout_metadata is None
+        if isinstance(builder, AscendGDNHostMetadataBuilder):
+            assert metadata.pcp_context is common.pcp_context
+            assert builder._conv_output_buffer is not None
+            assert tree.spec_causal_conv1d.output_buffer is builder._conv_output_buffer
+
+    prefill = create_common_attn_metadata(BatchSpec([4], [4]), 16, device)
+    metadata = builder.build(0, prefill, num_decode_draft_tokens_cpu=torch.tensor([-1], dtype=torch.int32))
+    assert metadata.spec_decode_metadata is None
+    assert builder.spec_init_state_indices[0].tolist() == [NULL_BLOCK_ID] * 3
+    assert builder.spec_query_start_loc[:2].tolist() == [0, 0]
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])

@@ -462,10 +462,3 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PA
     _GDN_PATCH_TARGET.forward = AscendGatedDeltaNetAttention.forward
     _GDN_PATCH_TARGET._forward_core = AscendGatedDeltaNetAttention._forward_core
     _GDN_PATCH_TARGET._warmup_prefill_kernels = AscendGatedDeltaNetAttention._warmup_prefill_kernels
-
-    # Tree dispatch checks the config per call. Both paths use the stock
-    # TP-local GDN state shape installed above.
-    from vllm_ascend.attention.tree_attention.gdn_tree import AscendGdnTreeAttention
-
-    _GDN_PATCH_TARGET.get_attn_backend = AscendGdnTreeAttention.get_attn_backend
-    _GDN_PATCH_TARGET._forward_core = AscendGdnTreeAttention._forward_core
