@@ -4,7 +4,7 @@
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -612,7 +612,9 @@ def test_async_worker_stages_each_layer_into_the_buffer_of_its_layout(monkeypatc
     staged = patch_eplb._async_worker.transfer_layer.call_args_list
     assert [call.kwargs["expert_weights_buffer"] is shared for call in staged] == [True, False, True]
     assert staged[1].kwargs["expert_weights_buffer"] is packed
-    assert stream.synchronize.call_count == len(layers)
+    assert stream.record_event.call_count == len(layers)
+    assert stream.record_event.return_value.synchronize.call_count == len(layers)
+    stream.synchronize.assert_not_called()
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -738,7 +740,6 @@ def test_hixl_worker_consumption_events_are_scoped_to_model_cycle_and_layer(monk
     }
     cycles = iter(range(2))
     previous_events = {}
-    copy_events: dict[str, MagicMock] = {}
     transfers = []
     active_model = ""
     failure = RuntimeError("layer transfer failed")
@@ -750,18 +751,8 @@ def test_hixl_worker_consumption_events_are_scoped_to_model_cycle_and_layer(monk
             # the real CpuGpuEvent.record() replacement of the device event.
             model_state = model_states[active_model]
             assert model_state.pending_result.consumed_event is self
-            event = model_state.communicator._copies_done_event
-            if model_state.pending_result.layer_idx == 0:
-                # Only an unchanged local slot and a remote READ.
-                assert event is None or not event.method_calls
-            else:
-                previous_copy = copy_events.setdefault(active_model, event)
-                assert event is previous_copy
-                assert event.method_calls == [call.record(stream), call.synchronize()]
-                event.reset_mock()
             self.record()
             super().wait(stream=stream)
-            assert self._event is not event
             previous_events[active_model] = self._event
             model_state.pending_result = None
 
@@ -785,7 +776,7 @@ def test_hixl_worker_consumption_events_are_scoped_to_model_cycle_and_layer(monk
         communicator.execute()
         if dependency is not None:
             dependency.synchronize.assert_called_once_with()
-        return SimpleNamespace(is_unchanged=np.array([layer == 0, False]), is_received_locally=np.array([True, False]))
+        return object()
 
     monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", ConsumedEvent)
     monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", lambda *_args: new_mapping)
@@ -815,7 +806,6 @@ def test_hixl_worker_consumption_events_are_scoped_to_model_cycle_and_layer(monk
     else:
         worker(state, stream)
         assert transfers == [(name, layer) for _ in range(2) for name in communicators for layer in range(2)]
-        assert copy_events["main"] is not copy_events["draft"]
         session.close()
     stream.synchronize.assert_not_called()
     assert all(communicator._consumed_event is None for communicator in communicators.values())
@@ -833,9 +823,10 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
         session._acl_context = object()
         monkeypatch.setattr(sys.modules["acl"].rt, "set_context", lambda _context: 1)
     else:
-        marker = MagicMock()
-        monkeypatch.setattr(torch, "Event", lambda: marker)
-        getattr(marker, failure_stage).side_effect = RuntimeError("NPU synchronization failed")
+        if failure_stage == "record":
+            stream.record_event.side_effect = RuntimeError("NPU synchronization failed")
+        else:
+            stream.record_event.return_value.synchronize.side_effect = RuntimeError("NPU synchronization failed")
         monkeypatch.setattr(patch_eplb._async_worker, "CpuGpuEvent", MagicMock(side_effect=AssertionError))
     old_mapping = torch.tensor([[0, 1], [0, 1]])
     new_mapping = torch.tensor([[1, 0], [0, 1]])
@@ -859,9 +850,7 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
         lambda: SimpleNamespace(device_group=MagicMock(), cpu_group=MagicMock(size=lambda: 1)),
     )
     monkeypatch.setattr(patch_eplb._async_worker, "run_rebalance_experts", lambda *_args: new_mapping)
-    transfer = MagicMock(
-        return_value=SimpleNamespace(is_unchanged=np.array([False]), is_received_locally=np.array([True]))
-    )
+    transfer = MagicMock(return_value=object())
     monkeypatch.setattr(patch_eplb._async_worker, "transfer_layer", transfer)
     monkeypatch.setattr(torch.distributed, "all_reduce", MagicMock())
 
@@ -877,7 +866,7 @@ def test_hixl_async_failure_outside_execute_exits_rpc_and_retains_shared_storage
     assert model_state.pending_result is None
     assert transfer.call_count == int(failure_stage != "context")
     if failure_stage != "context":
-        marker.record.assert_called_once_with(stream)
+        stream.record_event.assert_called_once_with()
     stream.synchronize.assert_not_called()
     for communicator in communicators.values():
         with pytest.raises(RuntimeError, match="HIXL EPLB session is closed or failed"):
