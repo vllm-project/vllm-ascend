@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -18,6 +19,76 @@ from vllm_ascend.utils import vllm_version_is
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
     return kv_role in ("kv_producer", "kv_both") or save_decode_cache
+
+
+def is_capacity_only(vllm_config: VllmConfig) -> bool:
+    """Whether this Decode node contributes storage without reading or writing pooled KV."""
+    transfer = vllm_config.kv_transfer_config
+    assert transfer is not None
+    extra = transfer.kv_connector_extra_config
+    return (
+        transfer.kv_role == "kv_consumer"
+        and transfer.kv_connector == "AscendStoreConnector"
+        and not extra.get("enable_lookup", False)
+        and not extra.get("save_decode_cache", False)
+        and "store_tp_size" not in extra
+        and not vllm_config.cache_config.enable_prefix_caching
+    )
+
+
+class PoolCachePolicy:
+    """Shared transfer settings and block layout for the pool scheduler and worker."""
+
+    capacity_only = False
+
+    def _init_transfer_policy(self, vllm_config: VllmConfig, use_layerwise: bool) -> None:
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None and transfer.kv_role is not None
+        extra = transfer.kv_connector_extra_config
+        self.kv_role = transfer.kv_role
+        self.enable_lookup = extra.get("enable_lookup", self.kv_role != "kv_consumer")
+        self.save_decode_cache = extra.get("save_decode_cache", False)
+        self.can_put = is_kv_save_role(self.kv_role, self.save_decode_cache)
+        self.capacity_only = is_capacity_only(vllm_config)
+        self.load_async = extra.get("load_async", False)
+        self.use_layerwise = use_layerwise
+        self.use_eagle = False
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+
+    def _init_cache_blocks(
+        self,
+        kv_cache_config: KVCacheConfig,
+        block_size: int,
+        dcp_size: int,
+        *,
+        hisparse: bool,
+        prefix_groups: list[int] | None = None,
+    ) -> None:
+        groups = kv_cache_config.kv_cache_groups
+        self.original_block_size = infer_group_block_sizes(block_size, groups)
+        self.grouped_block_size = infer_group_block_sizes(block_size, groups, dcp_size=dcp_size)
+        self.cacheable_group_ids = infer_cacheable_group_ids(groups)
+        if prefix_groups is not None:
+            self.cacheable_group_ids = prefix_groups
+        self.hash_block_size = kv_cache_config.hash_block_size
+        self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
+        self.cache_transfer_granularity = infer_cache_transfer_granularity(
+            self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
+        )
+
+        # Capacity-only workers register storage but never address a prefix by hash.
+        self.enable_partial_hash_hits = False
+        if self.capacity_only:
+            return
+        for group_id in self.cacheable_group_ids:
+            group_block_size = self.grouped_block_size[group_id]
+            assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
+        self.enable_partial_hash_hits = (
+            not self.use_layerwise
+            and prefix_groups is None
+            and not hisparse
+            and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
+        )
 
 
 @dataclass(frozen=True)
