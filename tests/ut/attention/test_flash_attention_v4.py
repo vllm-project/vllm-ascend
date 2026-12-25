@@ -149,4 +149,7 @@ def test_varlen_op_forwards_paged_arguments(fa4, monkeypatch):
     assert kwargs["causal"] is True
     assert kwargs["num_splits"] == 1
     assert kwargs["scheduler_metadata"] is None
+    # Opt into device-side scheduler metadata generation: the default host
+    # tiling path copies the dynamic lengths to the host and is not capture-safe.
+    assert kwargs["disable_scheduler_metadata"] is False
     assert "out" not in kwargs

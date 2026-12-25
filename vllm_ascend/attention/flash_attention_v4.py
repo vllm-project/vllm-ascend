@@ -194,9 +194,10 @@ def get_fa4_graph_buffers(
 
     The cache is keyed by every argument that can change the buffer contents or
     the captured kernel launch, and bounded by ``_FA4_BUFFER_CACHE_MAX``. The
-    kernel's scheduler metadata is deliberately left to the launch itself: it is
-    derived from the per-row ``seqused_k`` that the replay refreshes, so a plan
-    built here from any fixed length would describe a batch that never replays.
+    FA4 call opts into device-side scheduler metadata generation
+    (``disable_scheduler_metadata=False``), so the plan is derived inside the
+    captured launch from the per-row ``seqused_k``/``cu_seqlens_q`` that the
+    replay refreshes in place.
     """
     key = _fa4_buffer_key(
         device=device,
@@ -260,9 +261,14 @@ def fa4_varlen_paged_attention(
     buffer captured by the graph. Both max lengths are host scalars so the call
     stays valid inside a capture stream.
 
-    ``scheduler_metadata`` is left to the kernel: the plan is derived from the
-    per-row ``seqused_k``, which a graph replay refreshes in place, so a plan
-    built once at capture time would describe lengths no replay presents.
+    ``disable_scheduler_metadata=False`` opts into the FA4 wrapper's device-side
+    scheduler metadata generation (``get_scheduler_metadata`` on 910, in-kernel
+    metadata build on 950). The default ``True`` computes the tiling plan on the
+    host, which copies ``seqused_k``/``cu_seqlens_q`` to the CPU and is not
+    allowed inside graph capture. With the device-side path, the captured
+    metadata op re-runs on every replay against the ``seqused_k``/
+    ``cu_seqlens_q`` buffers refreshed in place, so each replay observes the
+    current lengths instead of a frozen capture-time plan.
     """
     fa4 = _load_fa4()
     # FA4 takes the paged KV cache as (num_pages, page_size, num_kv_heads,
@@ -281,6 +287,7 @@ def fa4_varlen_paged_attention(
         causal=causal,
         num_splits=1,
         scheduler_metadata=None,
+        disable_scheduler_metadata=False,
     )
     if out is None:
         return result
