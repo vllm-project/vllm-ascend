@@ -891,11 +891,11 @@ class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
     """INT8 K/V with one FP32 GBSA K scale per token and head."""
 
     @staticmethod
-    def get_backing_layout(specs: dict[str, KVCacheSpec]) -> KVCacheBackingLayout | None:
+    def get_backing_layout(layer_configs: dict[str, kvi.KVCacheLayerConfig]) -> KVCacheBackingLayout | None:
         # Loading the model package eagerly would import the model on unrelated workers.
         from vllm_ascend.models.minimax_m3.cache_config import get_dspark_backing_layout
 
-        return get_dspark_backing_layout(specs)
+        return get_dspark_backing_layout(layer_configs)
 
     @property
     def state_content_size_bytes(self) -> int:

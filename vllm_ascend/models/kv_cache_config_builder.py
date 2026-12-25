@@ -123,7 +123,7 @@ def _get_shared_backing_groups(
     specs = {name: layer.spec for name, layer in layer_configs.items()}
     for spec_type in dict.fromkeys(map(type, specs.values())):
         get_layout = getattr(spec_type, "get_backing_layout", None)
-        if get_layout is not None and (layout := get_layout(specs)) is not None:
+        if get_layout is not None and (layout := get_layout(layer_configs)) is not None:
             return _plan_shared_backing(config, layer_configs, specs, layout)
     return None
 
