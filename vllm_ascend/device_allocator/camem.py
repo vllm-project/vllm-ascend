@@ -84,7 +84,6 @@ class CaMemAllocator(CuMemAllocator):
     """
 
     instance = None
-    default_tag: str = "default"
 
     @staticmethod
     def get_instance() -> "CaMemAllocator":
@@ -170,8 +169,8 @@ class CaMemAllocator(CuMemAllocator):
         torch.npu.synchronize()
         super().sleep(offload_tags, discardable)
 
-    # TODO: Inherit use_memory_pool once all supported vLLM versions move the
-    # CUDA allocator toggle into the pool hook (https://github.com/vllm-project/vllm/pull/77470).
+    # TODO: Remove this override once all supported vLLM versions include
+    # https://github.com/vllm-project/vllm/pull/77470.
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):
         """
