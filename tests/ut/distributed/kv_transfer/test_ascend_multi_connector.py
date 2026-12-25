@@ -1267,8 +1267,10 @@ def test_decode_capacity_retries_shutdown_without_freeing_live_host_memory(failu
         child = MagicMock()
         child.shutdown.side_effect = lambda name=name: close(name)
         connector._connectors.append(child)
-    with pytest.raises(RuntimeError, match=failures[0]):
+    with pytest.raises(RuntimeError, match=failures[-1]) as error:
         connector.shutdown()
+    if len(failures) == 2:
+        assert str(error.value.__context__) == "store"
     assert calls == first
     calls.clear()
     connector.shutdown()

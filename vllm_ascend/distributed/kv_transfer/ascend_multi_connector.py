@@ -341,27 +341,17 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         children = getattr(self, "_connectors", [])
         if len(children) == 3:
             self._pending_capacity_store = children.pop()
-        store_error = None
-        if self._pending_capacity_store is not None:
-            try:
-                self._pending_capacity_store.shutdown()
-            except Exception as exc:
-                store_error = exc
-            else:
-                self._pending_capacity_store = None
 
-        # PD can still access HiSparse Host memory until it stops successfully.
-        # Retain failed children for retry, including during partial construction.
         try:
+            if self._pending_capacity_store is not None:
+                self._pending_capacity_store.shutdown()
+                self._pending_capacity_store = None
+        finally:
+            # Stop PD before freeing HiSparse Host memory. Pop only on success
+            # so failed children remain available for retry.
             while children:
                 children[-1].shutdown()
                 children.pop()
-        except Exception as exc:
-            if store_error is not None:
-                raise store_error from exc
-            raise
-        if store_error is not None:
-            raise store_error
 
     def shutdown(self) -> None:
         if self._decode_capacity:
