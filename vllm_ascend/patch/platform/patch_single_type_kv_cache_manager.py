@@ -5,23 +5,25 @@ from __future__ import annotations
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHashList, KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
-from vllm.v1.kv_cache_interface import ManagerConfig, get_reusable_prefix_length
+from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import ManagerConfig
+
+from vllm_ascend.utils import vllm_version_is
 
 
 def _cache_window_blocks(self, request, num_tokens, retention_interval=None, *, replay_boundaries):
-    pool = self.block_pool
-    unit = pool.hash_block_size
-    partial = self.cache_hit_alignment_tokens == unit and unit < self.block_size
+    unit = self.block_pool.hash_block_size
+    partial = self.cache_hit_alignment_tokens == unit < self.block_size
     if partial and retention_interval is not None:
-        # Retain whole blocks for both the fine hit and scheduler-aligned fallback.
-        tail = min(
-            get_reusable_prefix_length(request.num_prompt_tokens, pool.num_hash_lookahead_tokens, unit),
-            len(request.block_hashes) * unit,
+        # Keep the coordinator's replay points at both fine and fallback alignment.
+        hashed = len(request.block_hashes) * unit
+        replay_boundaries = tuple(
+            round_down(min(boundary, hashed), alignment)
+            for boundary in replay_boundaries or (request.num_prompt_tokens,)
+            for alignment in (unit, self.scheduler_block_size)
         )
-        replay_boundaries = (*replay_boundaries, tail)
-        replay_boundaries += tuple(round_down(b, self.scheduler_block_size) for b in replay_boundaries)
     _native_cache_blocks(self, request, num_tokens, retention_interval, replay_boundaries=replay_boundaries)
     if partial:
         FullAttentionManager._cache_partial_tail_block(self, request, num_tokens)
@@ -64,8 +66,31 @@ def _find_window_hit(
     return tables, min(limit, first * block_size + hit)
 
 
-DFLASH_WINDOW_HITS_PATCHED = not DFlashSlidingWindowManager.supports_fine_grained_hash_lookup
-if DFLASH_WINDOW_HITS_PATCHED:
+def _get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
+    """Backport vLLM #66132 for fine-grained DFlash hits on v0.35.0."""
+    coordinator = self.coordinator
+    if not (
+        coordinator.enable_partial_hash_hits
+        and coordinator.full_attention_group_id is not None
+        and any(isinstance(manager, DFlashSlidingWindowManager) for manager in coordinator.single_type_managers)
+        and self.prefix_cache_lookup_enabled(request)
+    ):
+        return _native_connector_lookup(self, request, max_cache_hit_length)
+
+    limit = request.get_max_cache_hit_length(max_cache_hit_length)
+    blocks, hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, limit, request.num_tokens)
+    local = hits[coordinator.full_attention_group_id]
+    # Only Mamba state can be restored independently. Joint lookup also
+    # returns the shared prefix boundary needed to publish a new checkpoint.
+    if any(
+        hit > local or (hit < local and group.prefix_cacheable and not issubclass(group.manager_cls, MambaManager))
+        for hit, group in zip(hits, self.kv_cache_config.kv_cache_groups, strict=True)
+    ):
+        return *self.get_computed_blocks(request, limit), False
+    return self.create_kv_cache_blocks(blocks), local, 0, min(hits) < local
+
+
+if not DFlashSlidingWindowManager.supports_fine_grained_hash_lookup:
     _native_cache_blocks = DFlashSlidingWindowManager.cache_blocks
     _native_partial_hit = DFlashSlidingWindowManager._has_partial_local_hit
     _native_window_hit = DFlashSlidingWindowManager.find_longest_cache_hit
@@ -73,3 +98,7 @@ if DFLASH_WINDOW_HITS_PATCHED:
     DFlashSlidingWindowManager._has_partial_local_hit = _has_materialized_tail
     DFlashSlidingWindowManager.find_longest_cache_hit = classmethod(_find_window_hit)
     DFlashSlidingWindowManager.supports_fine_grained_hash_lookup = True
+
+    if vllm_version_is("0.35.0"):
+        _native_connector_lookup = KVCacheManager.get_computed_blocks_for_connector
+        KVCacheManager.get_computed_blocks_for_connector = _get_computed_blocks_for_connector

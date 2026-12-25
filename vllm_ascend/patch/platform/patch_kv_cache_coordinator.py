@@ -7,10 +7,6 @@ from math import lcm
 
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
-from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, MambaManager
-
-from vllm_ascend.patch.platform.patch_single_type_kv_cache_manager import DFLASH_WINDOW_HITS_PATCHED
-from vllm_ascend.utils import vllm_version_is
 
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
@@ -28,37 +24,6 @@ class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
             ),
         )
         return lcm(super()._cache_hit_alignment_tokens, tail_alignment)
-
-
-def _get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
-    """Backport vLLM #66132 for fine-grained DFlash hits on v0.35.0."""
-    coordinator = self.coordinator
-    if not (
-        coordinator.enable_partial_hash_hits
-        and coordinator.full_attention_group_id is not None
-        and any(isinstance(manager, DFlashSlidingWindowManager) for manager in coordinator.single_type_managers)
-        and self.prefix_cache_lookup_enabled(request)
-    ):
-        return _native_connector_lookup(self, request, max_cache_hit_length)
-
-    limit = request.get_max_cache_hit_length(max_cache_hit_length)
-    blocks, hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, limit, request.num_tokens)
-    local = hits[coordinator.full_attention_group_id]
-    # Only Mamba state can be restored independently. Joint lookup also
-    # returns the shared prefix boundary needed to publish a new checkpoint.
-    if any(
-        hit > local or (hit < local and group.prefix_cacheable and not issubclass(group.manager_cls, MambaManager))
-        for hit, group in zip(hits, self.kv_cache_config.kv_cache_groups, strict=True)
-    ):
-        return *self.get_computed_blocks(request, limit), False
-    return self.create_kv_cache_blocks(blocks), local, 0, min(hits) < local
-
-
-if DFLASH_WINDOW_HITS_PATCHED and vllm_version_is("0.35.0"):
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
-
-    _native_connector_lookup = KVCacheManager.get_computed_blocks_for_connector
-    KVCacheManager.get_computed_blocks_for_connector = _get_computed_blocks_for_connector
 
 
 def get_kv_cache_coordinator(

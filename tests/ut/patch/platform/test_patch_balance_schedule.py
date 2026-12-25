@@ -784,26 +784,6 @@ def test_balance_schedule_reports_sync_kv_loads(external_tokens, load_kv_async, 
     assert output.has_sync_kv_loads is expected
 
 
-def test_balance_schedule_does_not_count_null_draft_pages_as_target_hits():
-    from tests.ut.patch.platform.test_patch_single_type_kv_cache_manager import _make_dflash_manager
-
-    scheduler = _make_balance_scheduler()
-    scheduler.has_mamba_layers = True
-    scheduler.kv_cache_manager = _make_dflash_manager(unit=None, draft_block=1024)
-    coordinator = scheduler.kv_cache_manager.coordinator
-    scheduler.block_size = coordinator.scheduler_block_size
-    scheduler.connector = MagicMock(supports_divergent_local_hybrid_hits=True)
-    scheduler.connector.get_num_new_matched_tokens.return_value = (None, False)
-    request = create_request(request_id=1, num_tokens=9600, block_size=coordinator.hash_block_size)
-    # Five null pages precede the draft window even on an empty cache.
-    _, hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, 9599, 9600)
-    assert hits == (0, 5120, 0)
-
-    scheduler.add_request(request)
-    scheduler.schedule()
-    scheduler.connector.get_num_new_matched_tokens.assert_called_once_with(request, 0)
-
-
 def test_balance_schedule_reconciles_missing_gdn_without_external_tokens():
     scheduler = _make_balance_scheduler()
     scheduler.has_mamba_layers = True

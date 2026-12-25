@@ -281,19 +281,14 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
-#   Target: KVCacheManager.get_computed_blocks_for_connector on v0.35.0
-#   Why: The connector can skip missing draft KV when the target hits deeper.
-#   How: Reconcile divergent attention hits and retain the shared prefix boundary.
-#   Related PR: https://github.com/vllm-project/vllm/pull/66132
-#   Future plan: Remove the backport when v0.35.0 support ends.
 #
 # ** 9a. File: platform/patch_single_type_kv_cache_manager.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Target: DFlashSlidingWindowManager
-#   Why: Native lookup requires whole blocks.
-#   How: Reuse full attention's partial hits inside the draft window.
-#   Related PR: https://github.com/vllm-project/vllm/pull/67547
-#   Future plan: Remove when vLLM supports partial DFlash hits.
+#   Target: DFlashSlidingWindowManager and v0.35.0 KVCacheManager connector lookup.
+#   Why: Partial draft hits need window-aware lookup and a common attention boundary.
+#   How: Reuse full attention's partial hits in the window and reconcile shorter draft hits.
+#   Related PR: https://github.com/vllm-project/vllm/pull/67547 and vllm-project/vllm#66132
+#   Future plan: Drop the connector fix after v0.35.0 and the window patch once supported upstream.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
