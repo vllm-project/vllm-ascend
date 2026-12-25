@@ -694,3 +694,33 @@ def pytest_model_cases(
             case_id += f"-{mode}"
         parameters.append(pytest.param(case, packed, mode, id=case_id, marks=marks))
     return parameters
+
+
+def pytest_draft_model_cases(
+    *,
+    backend: str,
+    model_cases: tuple[DraftWeightUpdateCase, ...],
+    packed_modes: tuple[bool, ...] = (),
+) -> list[Any]:
+    """IPC takes only the draft case. HCCL also parametrizes packing under ACLGraph."""
+    import pytest
+
+    if backend not in ("npu_ipc", "hccl"):
+        raise ValueError(f"Unsupported weight transfer backend: {backend}")
+    if (backend == "hccl") != bool(packed_modes):
+        raise ValueError("Specify packed_modes for HCCL draft cases only")
+
+    parameters = []
+    for case in model_cases:
+        model_mark = pytest.mark.e2e_model(case.target.model)
+        if backend == "npu_ipc":
+            parameters.append(pytest.param(case, id=case.id, marks=model_mark))
+            continue
+
+        for packed in packed_modes:
+            marks = [model_mark]
+            if packed:
+                marks.append(pytest.mark.skip(reason=PACKED_LANE_SKIP_REASON))
+            case_id = f"{case.id}-aclgraph-{'packed' if packed else 'unpacked'}"
+            parameters.append(pytest.param(case, packed, id=case_id, marks=marks))
+    return parameters
