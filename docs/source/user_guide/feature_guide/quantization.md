@@ -10,6 +10,19 @@ vLLM Ascend supports multiple quantization methods. This guide provides instruct
 > See [Kimi-K2-Instruct-W8A8](https://www.modelscope.cn/models/vllm-ascend/Kimi-K2-Instruct-W8A8).
 > Before you quantize a model, ensure sufficient RAM is available.
 
+## MXFP4 MoE activation communication
+
+On Ascend A5, W4A4 MXFP4 MoE can transfer packed FP4 activations and block
+scales instead of BF16 activations during data-parallel AllGather. This happens
+automatically with DP greater than one, PCP equal to one, sequence parallelism
+disabled, and maximum-exponent scaling. Each padded shard must contain at least
+6,291,456 elements (1,536 rows at hidden size 4,096). Smaller batches keep BF16
+to avoid an extra scale AllGather. The router logits stay in floating point.
+
+The optimization requires a built-in router and excludes models configured
+with LoRA, custom routing functions, and input-side router weighting. Other
+communication backends keep their existing behavior.
+
 ## Quantization Tools
 
 vLLM Ascend supports models quantized by two main tools: `ModelSlim` and `LLM-Compressor`.
