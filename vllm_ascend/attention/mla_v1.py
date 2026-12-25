@@ -1345,6 +1345,27 @@ class AscendMLAImpl(MLAAttentionImpl):
         # may be a quantization rollback layer.
         if not self.fa_quant_layer:
             self.dtype = self.vllm_config.model_config.dtype
+        # Prefill uses the expanded, unpaged KV from kv_b_proj. The paged
+        # split-Q decode provider has a different layout and eligibility.
+        self._fa3_prefill = None
+        if (
+            get_ascend_device_type() == AscendDeviceType.A3
+            and not self.fa_quant_layer
+            and self.dtype in (torch.float16, torch.bfloat16)
+            and (self.qk_nope_head_dim, self.qk_rope_head_dim, self.v_head_dim) == (128, 64, 128)
+            and not self.is_draft_model
+            and backends.model_tag not in ("dspark_head", "dflash_head")
+            and self.sliding_window is None
+            and not alibi_slopes
+            and not logits_soft_cap
+        ):
+            try:
+                from flash_attn_npu_3 import flash_attn_varlen_func  # type: ignore[import-not-found,import-untyped]
+            except ImportError:
+                logger.warning_once("FA3 varlen is unavailable on A3, using FIA for MLA prefill.")
+            else:
+                self._fa3_prefill = flash_attn_varlen_func
+
         # For models whose num_heads is not a power of 2 (e.g., GLM-4.7-Flash
         # with 20 heads), ascend attention ops require padding heads to the
         # next power of 2.
@@ -1857,6 +1878,46 @@ class AscendMLAImpl(MLAAttentionImpl):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return kv_c_normed, k_pe
 
+    def _run_fa3_prefill(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        attn_metadata: AscendMLAMetadata,
+        chunk_idx: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute a causal new chunk or a non-causal, already gathered history chunk."""
+        meta = attn_metadata.prefill
+        assert meta is not None and self._fa3_prefill is not None
+        cu_q = meta.query_start_loc[: attn_metadata.num_prefills + 1]
+        cu_k, max_k = cu_q, meta.max_query_len
+        if chunk_idx is not None:
+            ctx = meta.chunked_context
+            assert ctx is not None
+            # Logical lengths after CP reordering, excluding communication padding.
+            cu_k, max_k = ctx.cu_seq_lens[chunk_idx], ctx.max_seq_lens[chunk_idx]
+        if q.shape[0] == 0:
+            empty_lse = q.new_empty((self.num_heads, 0), dtype=torch.float32)
+            return v.new_empty((0, self.num_heads, self.v_head_dim)), empty_lse
+        out, lse = self._fa3_prefill(
+            q,
+            k,
+            v.contiguous(),
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=meta.max_query_len,
+            max_seqlen_k=max_k,
+            softmax_scale=self.scale,
+            causal=chunk_idx is None,
+            num_splits=1,
+            return_attn_probs=True,
+        )
+        if chunk_idx is not None:
+            # A3 FA3 returns zero output and +inf LSE for a request with no
+            # KV in this chunk. Its contribution to the merge must be zero.
+            lse.masked_fill_(lse == torch.inf, -torch.inf)
+        return out, lse
+
     def _compute_prefill_context(
         self,
         q_nope: torch.Tensor,
@@ -1866,6 +1927,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         attn_metadata: AscendMLAMetadata,
         prefix_output: torch.Tensor,
         prefix_lse: torch.Tensor,
+        *,
+        fa3_q: torch.Tensor | None = None,
     ):
         assert len(kv_c_and_k_pe_cache) > 1
         prefill_metadata = attn_metadata.prefill
@@ -1898,7 +1961,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         lse_anchor = None
         has_context = False
 
-        if self.head_padding > 0:
+        if fa3_q is None and self.head_padding > 0:
             query = torch.cat((q_nope, q_pe), dim=-1)
 
         common_kwargs = {
@@ -1983,7 +2046,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             actual_seq_lengths_kv = prefill_metadata.chunked_context.chunk_actual_seq_lengths_kv_list[i]
             common_kwargs["actual_seq_lengths_kv"] = actual_seq_lengths_kv
 
-            if self.head_padding > 0:
+            if fa3_q is not None or self.head_padding > 0:
                 key = torch.cat((k_nope, k_pe), dim=-1)
             else:
                 # mla_nope_chunked_ctx: with qk_rope_head_dim == 0 the rope
@@ -1995,9 +2058,12 @@ class AscendMLAImpl(MLAAttentionImpl):
                 query = q_nope
                 key = k_nope
 
-            chunk_out, chunk_lse = torch_npu.npu_fused_infer_attention_score(
-                query, key.contiguous(), v.contiguous(), **common_kwargs
-            )
+            if fa3_q is not None:
+                chunk_out, chunk_lse = self._run_fa3_prefill(fa3_q, key, v, attn_metadata, i)
+            else:
+                chunk_out, chunk_lse = torch_npu.npu_fused_infer_attention_score(
+                    query, key.contiguous(), v.contiguous(), **common_kwargs
+                )
 
             if chunk_lse.dim() == 2:
                 chunk_lse = chunk_lse.transpose(0, 1).unsqueeze(-1)
@@ -2041,6 +2107,21 @@ class AscendMLAImpl(MLAAttentionImpl):
         assert len(kv_c_and_k_pe_cache) > 1
         num_tokens = q_nope.size(0)
         prefill_meta = attn_metadata.prefill
+
+        if (
+            self._fa3_prefill is not None
+            and attn_metadata.causal
+            and q_nope.dtype in (torch.bfloat16, torch.float16)
+            and q_nope.dtype == q_pe.dtype == k_nope.dtype == k_pe.dtype == value.dtype
+        ):
+            # Kimi K3 NoPE still has 64 extra channels. Reuse the packed Q for all chunks.
+            q = torch.cat((q_nope, q_pe), dim=-1)
+            out, lse = self._run_fa3_prefill(q, torch.cat((k_nope, k_pe), dim=-1), value, attn_metadata)
+            if prefill_meta.chunked_context is not None:
+                out, _ = self._compute_prefill_context(
+                    q_nope, q_pe, kv_c_and_k_pe_cache, self.qk_rope_head_dim, attn_metadata, out, lse, fa3_q=q
+                )
+            return out.reshape(num_tokens, self.num_heads * self.v_head_dim).to(q_nope.dtype)
 
         actual_seq_lengths_q = prefill_meta.actual_seq_lengths_q
         actual_seq_lengths_kv = actual_seq_lengths_q.copy()

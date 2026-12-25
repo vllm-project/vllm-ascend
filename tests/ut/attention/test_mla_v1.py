@@ -39,6 +39,34 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
+def test_a3_fa3_prefill_packed_offsets_and_empty_history():
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.scale = 0.083
+    impl.num_heads, impl.v_head_dim = 2, 128
+    # The final column of query_start_loc is graph padding. Request 1 has no history.
+    cu_q = torch.tensor([0, 2, 3, 8], dtype=torch.int32)
+    cu_k = torch.tensor([[0, 4, 4]], dtype=torch.int32)
+    ctx = SimpleNamespace(cu_seq_lens=cu_k, max_seq_lens=[4])
+    meta = SimpleNamespace(query_start_loc=cu_q, max_query_len=2, chunked_context=ctx)
+    batch = SimpleNamespace(prefill=meta, num_prefills=2)
+    q = torch.zeros(3, 2, 192, dtype=torch.float16)
+    k = q.new_zeros(4, 2, 192)
+    v = q.new_zeros(4, 2, 128)
+    output = q.new_zeros(3, 2, 128)
+    lse = torch.tensor([[1.0, 2.0, torch.inf], [3.0, 4.0, torch.inf]])
+    impl._fa3_prefill = MagicMock(side_effect=[(output, torch.zeros(2, 3)), (output, lse)])
+
+    impl._run_fa3_prefill(q, q, v[:3], batch)
+    _, history_lse = impl._run_fa3_prefill(q, k, v, batch, chunk_idx=0)
+    current, history = (call.kwargs for call in impl._fa3_prefill.call_args_list)
+    assert current["causal"] and not history["causal"]
+    torch.testing.assert_close(current["cu_seqlens_k"], cu_q[:3])
+    torch.testing.assert_close(history["cu_seqlens_q"], cu_q[:3])
+    torch.testing.assert_close(history["cu_seqlens_k"], cu_k[0])
+    assert history["max_seqlen_k"] == 4 and history["softmax_scale"] == impl.scale
+    torch.testing.assert_close(history_lse, torch.tensor([[1.0, 2.0, -torch.inf], [3.0, 4.0, -torch.inf]]))
+
+
 def test_mla_block_table_uses_actual_native_padding_default():
     speculative = object.__new__(SpeculativeConfig)
     builder = object.__new__(AscendMLAMetadataBuilder)

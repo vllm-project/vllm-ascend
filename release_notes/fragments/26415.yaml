@@ -1,0 +1,8 @@
+pr: 26415
+entries:
+  - category: performance
+    text: >-
+      On A3 with FlashAttention NPU 3 installed, eligible dense MLA models can
+      process long prompts faster. In a reduced Kimi K3 test with a 4096-token
+      prompt, MLA prefill time fell by 8.5% and time to generate the first
+      token fell by 0.27%. Short prompts may see no improvement.
