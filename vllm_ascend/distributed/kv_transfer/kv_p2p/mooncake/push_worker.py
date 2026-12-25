@@ -9,7 +9,7 @@ from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any
 
 import msgspec
@@ -293,6 +293,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     """Coordinate P layer batches and D completion accounting."""
 
     delay_free = True
+    is_push_worker = True
 
     def __init__(self, vllm_config, engine_id, kv_cache_config) -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
@@ -947,6 +948,26 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             remote_index = pp.layer_name_to_index[batch.layer_name]
             worker = pp.metadata_by_pcp_rank[batch.remote_rank[1]].metadata_by_tp_rank[batch.remote_rank[2]]
             spec = self.kv_cache_specs[self.layer_name_to_spec_index[batch.layer_name]]
+            executor = self.transform_executor
+            if self.transfer_metadata.kv_transforms.get(batch.layer_name) != pp.kv_transforms.get(batch.layer_name):
+                return f"Mooncake kv_transform mismatch for {batch.layer_name}"
+            if executor is not None and batch.layer_name in executor.layers:
+                batch.event.synchronize()
+                session = f"{worker.local_ip}:{worker.te_rpc_port}"
+                write = partial(batch_transfer_sync_write, self.engine, session)
+                for req in batch.requests:
+                    ret = executor.transfer(
+                        batch.layer_name,
+                        req.local_block_ids,
+                        req.remote_block_ids,
+                        pp,
+                        remote_index,
+                        worker.kv_caches_base_addr[remote_index],
+                        write,
+                    )
+                    if ret < 0:
+                        return f"Mooncake transform WRITE failed: session={session}, ret={ret}"
+                return None
             if isinstance(spec, MambaSpec):
                 src_list: list[int] = []
                 dst_list: list[int] = []

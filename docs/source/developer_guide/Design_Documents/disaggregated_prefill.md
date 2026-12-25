@@ -170,6 +170,45 @@ Cancellation/drain recovery for a permanently lost P is not yet
 implemented, so repeated failures can exhaust D's available KV blocks. A failure
 of the shared DONE listener remains fatal.
 
+#### Mooncake V2 KV cache conversion
+
+To transfer SFA main-cache pages between different formats, set
+`kv_connector_extra_config.kv_transform` on both `MooncakeConnectorV2` peers.
+Configure each peer's cache format separately. Omit `kv_transform` for ordinary
+transfers.
+
+| `kv_transform` | Prefill cache | Decode cache |
+| --- | --- | --- |
+| `c8_to_tq4` | Packed SFA INT8 | TurboQuant 4-bit |
+| `bf16_to_tq4` | BF16 NoPE and RoPE | TurboQuant 4-bit |
+| `bf16_to_c8` | BF16 NoPE and RoPE | Packed SFA INT8 |
+
+For example, use the following connector options on both peers for Push
+from a packed C8 producer to a TQ4 consumer.
+
+```json
+{
+  "kv_connector": "MooncakeConnectorV2",
+  "kv_connector_extra_config": {"kv_transform": "c8_to_tq4", "use_layerwise": true}
+}
+```
+
+Push waits for each layer's cache-write event and converts on the producer
+before WRITE. For Pull, set `use_layerwise` to `false` on both peers. The
+consumer reads source-format pages into scratch space and converts them
+before reporting completion. Indexer pages retain the existing transfer path.
+Workers match the advertised conversion mode by layer name before
+transferring a page. An unregistered mode logs a warning and leaves the
+ordinary transfer path in place.
+
+The converter binds compatible device pages with contiguous token rows
+and matching kernel block sizes. V2 handles rank selection and block mapping.
+Context parallelism, MemFabric, HiSparse and host offload combinations
+still need end-to-end validation. The converting worker
+registers one staging buffer for up to 4096 tokens plus alignment space
+outside the KV cache budget. Conversion runs on a separate stream and can
+compete with inference for compute and memory bandwidth.
+
 #### Mooncake D2RH Connector
 
 D2RH (device-to-remote-host) splits KV cache transfer into two stages:
