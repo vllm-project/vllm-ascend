@@ -512,11 +512,20 @@ keep their native SDMA transfers.
 - Leave selected KV loading disabled for GLM-5.3 (`glm5_next`) deployments that use only KPool indexer history. This layout is unsupported and raises a configuration error before workspace reservation.
 
 All reads, including layer prefetches, must finish within the 300-second
-layerwise read lease. The worker starts the timer when it first requests a
-lease for the step. It checks the deadline before publishing the plan and
-before each direct read. The receiver checks again after any waits, immediately
-before submitting each SDMA load. An expired lease aborts the load. The worker
-does not renew leases for work already queued on the device.
+layerwise read lease. The worker starts the timer at the first lease request
+for the step. It checks the deadline on the host before publishing the plan
+and before launching each direct read. These checks do not renew leases for
+queued work or guarantee that device reads finish before expiry. Native SDMA
+loads still use the MemCache SDK and its return status.
+
+If the worker cannot confirm a live lease before publishing the plan, it
+falls back to native SDMA. If it detects expiry after publication, it skips
+the remaining direct reads, disables further saves for the step and reports
+the omitted blocks as load failures. With multiple KV cache groups,
+AscendStore logs these failures locally without scheduler recovery.
+Incomplete KV can cause incorrect output for the current request and later
+requests that reuse the prefix. Fatal transfer errors and synchronization
+failures still raise exceptions.
 
 **Pipeline parallelism (PP)**
 

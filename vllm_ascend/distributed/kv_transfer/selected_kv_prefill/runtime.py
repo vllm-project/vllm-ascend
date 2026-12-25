@@ -169,6 +169,8 @@ class _ActiveStep:
     host: pl.HostRequests
     compute_stream: Any
     plan: tuple[torch.Tensor, torch.Tensor]
+    omitted_ids: NDArray[np.int64]
+    read_lease_expired: bool = False
     block_table: torch.Tensor | None = None
     cursor: int = 0
     in_attention: bool = False
@@ -362,7 +364,8 @@ class SelectedKVRuntime:
         try:
             yield step
         except BaseException:
-            self._state = HookState.ABORTED
+            if not self.is_unsynced:
+                self._state = HookState.ABORTED
             raise
 
     def _require_unfailed_transfers(self) -> None:
@@ -373,7 +376,12 @@ class SelectedKVRuntime:
                 thread.raise_if_failed()
         if pool_worker._step_cancelled.is_set():
             raise RuntimeError("Layerwise load aborted")
-        pool_worker._require_live_read_lease()
+
+    def _can_publish(self) -> bool:
+        if self.pool_worker.is_read_lease_live():
+            return True
+        logger.warning_once("Selected KV read lease expired or missing before publication, using native SDMA")
+        return False
 
     def bind(self, scheduler_output: Any, input_batch: Any) -> bool:
         pool_worker = self.pool_worker
@@ -387,23 +395,21 @@ class SelectedKVRuntime:
             if pool_worker.has_preparation_load_errors():
                 return False
             leased = pool_worker._step_leased_gva_meta
-            if not leased:
+            if not leased or not self._can_publish():
                 return False
             candidate = self._planner.prepare(scheduler_output, input_batch, pool_worker, leased, self.exporter)
         except Exception as exc:
-            # An expired address, fatal transfer error, or hard cancellation is unsafe even on the native fallback.
+            # Fatal transfer errors and hard cancellation also preclude native fallback.
             self._require_unfailed_transfers()
             logger.warning_once("Selected KV prefill declined step and fell back to native SDMA load: %s", exc)
             return False
 
         self._require_unfailed_transfers()
-        if candidate is None:
+        if not self._can_publish() or candidate is None:
             return False
-        # Once staging starts, a failure must go through the abort fence.
-        self._publish(candidate)
-        return True
+        return self._publish(candidate)
 
-    def _publish(self, candidate: pl.PreparedStep) -> None:
+    def _publish(self, candidate: pl.PreparedStep) -> bool:
         ring = self._acquire_ring_slot()
         host = candidate.host
         n_sel = len(host.indices)
@@ -421,17 +427,38 @@ class SelectedKVRuntime:
             object_bases=db,
             request_metadata=dm,
             plan=(self.outputs[0][:n_sel], self.outputs[1][:n_sel]),
+            omitted_ids=candidate.ids,
             host=host,
             compute_stream=torch.npu.current_stream().npu_stream,
         )
-        # Waiting for ring reuse and staging can outlive the lease.
-        self.pool_worker._require_live_read_lease()
+        # Ring reuse and staging can outlive the lease. Only H2D has touched
+        # this slot, so the native loads and previous compute fence stay intact.
+        self._require_unfailed_transfers()
+        if not self._can_publish():
+            self._wait(ring.h2d_ev)
+            self._require_unfailed_transfers()
+            self._state = HookState.READY
+            return False
         self.pool_worker.layer_load_tasks = candidate.loads
         self.step = step
         self._state = HookState.READY
+        return True
+
+    def _can_read(self, step: _ActiveStep, layer: int) -> bool:
+        """Check new direct reads only. A published omission cannot revert to SDMA."""
+        self._require_unfailed_transfers()
+        if step.read_lease_expired or self.pool_worker.is_layer_get_failed(layer):
+            return False
+        if self.pool_worker.is_read_lease_live():
+            return True
+        step.read_lease_expired = True
+        self.pool_worker.record_expired_read_lease(step.omitted_ids, layer)
+        return False
 
     def _copy_main(self, step: _ActiveStep, entry: SparseColumnDescriptor) -> None:
-        self.pool_worker._require_live_read_lease()
+        # The owner union or follower stream wait can outlive the lease.
+        if not self._can_read(step, entry.local_layer):
+            return
         torch.ops._C_ascend_selected_kv_v1.selected_kv_inplace_copy(
             *step.plan,
             step.object_bases,
@@ -453,6 +480,7 @@ class SelectedKVRuntime:
         with torch.npu.stream(stream):
             stream.wait_event(follower.attention_done)
             self._copy_main(step, follower.entry)
+            # Join the queued wait even if the lease expired before the copy.
             follower.copy_done = step.ring.main_evs[follower.entry.layer_name]
             follower.copy_done.record(stream)
 
@@ -474,11 +502,16 @@ class SelectedKVRuntime:
             self._require_ready_when_idle()
             return
         with self._guard_step(step):
-            if not self._is_transfer_healthy(local_layer):
+            if step.read_lease_expired or not self._is_transfer_healthy(local_layer):
                 return
             step.slots_ready.add(local_layer)
             f = step.follower
-            if f is not None and f.entry.local_layer == local_layer and f.copy_done is None:
+            if (
+                f is not None
+                and f.entry.local_layer == local_layer
+                and f.copy_done is None
+                and self._can_read(step, local_layer)
+            ):
                 self._submit_follower(step, f)
 
     def _recv_ready(self, layer: int) -> bool:
@@ -528,7 +561,7 @@ class SelectedKVRuntime:
                 if self._prev_compute_done is not None:
                     stream.wait_event(self._prev_compute_done)
 
-            failed = self.pool_worker.is_layer_get_failed(entry.local_layer)
+            failed = s.read_lease_expired or self.pool_worker.is_layer_get_failed(entry.local_layer)
             if not failed:
                 table = s.block_table
                 if table is None:
@@ -555,11 +588,9 @@ class SelectedKVRuntime:
                     raise RuntimeError("Selected follower ran before its slot was released")
                 if f.copy_done is not None:
                     stream.wait_event(f.copy_done)
-                    s.follower = None
-                elif failed:
-                    s.follower = None
-                else:
+                elif self._can_read(s, entry.local_layer):
                     raise RuntimeError("Selected follower ran before its slot was released")
+                s.follower = None
             elif not failed:
                 # First target layer for this TopK owner: compute the batch union plan and copy
                 # selected Main-KV rows directly on compute_stream.
@@ -575,14 +606,15 @@ class SelectedKVRuntime:
                 # before staging. Check coverage against this layer's actual TopK view.
                 if topk_indices.shape[0] < host.starts[-1] + host.queries[-1]:
                     raise ValueError("Invalid selected H/Q span for the supplied TopK")
-                torch.ops._C_ascend_selected_kv_v1.selected_kv_union_plan(
-                    topk_indices,
-                    self.scratch,
-                    self.outputs,
-                    s.request_metadata,
-                    self.capacity,
-                )
-                self._copy_main(s, entry)
+                if self._can_read(s, entry.local_layer):
+                    torch.ops._C_ascend_selected_kv_v1.selected_kv_union_plan(
+                        topk_indices,
+                        self.scratch,
+                        self.outputs,
+                        s.request_metadata,
+                        self.capacity,
+                    )
+                    self._copy_main(s, entry)
             s.in_attention = True
             if s.cursor + 1 == len(self.entries):
                 # All direct Host-DDR UVA reads (including any joined follower copy) precede this point.
@@ -604,9 +636,7 @@ class SelectedKVRuntime:
                 # s.follower pending for on_layer_load_ready() to launch once SDMA finishes that slot.
                 entry, aliases_current = follower
                 layer = entry.local_layer
-                if not self.pool_worker.is_layer_get_failed(cur_entry.local_layer) and not (
-                    self.pool_worker.is_layer_get_failed(layer)
-                ):
+                if not self.pool_worker.is_layer_get_failed(cur_entry.local_layer) and self._can_read(s, layer):
                     done = s.ring.attn_evs[name]
                     done.record(self._compute_stream(s))
                     s.follower = _Follower(entry, done)

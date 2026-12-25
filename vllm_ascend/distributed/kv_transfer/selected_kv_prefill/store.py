@@ -164,7 +164,7 @@ class SelectedLayerBatchBuilder(LayerBatchBuilder):
 class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
     """Drain a cancelled step without permanently stopping the receive queue."""
 
-    check_read_lease: Callable[[LayerLoadTask], None]
+    check_step: Callable[[LayerLoadTask], None]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -248,8 +248,8 @@ class SelectedLayerRecvingThread(KVCacheStoreLayerRecvingThread):
             sizes = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
             if self._cancelled():
                 return True
-            # Reuse saves and the attention gate can outlive the lease.
-            self.check_read_lease(data)
+            # Native SDMA relies on the SDK result even after the local deadline.
+            self.check_step(data)
             res = self._batch_copy(gvas, addrs, sizes, 1, uses_scheduler_lease=data.uses_scheduler_lease)
             if layer_id <= 2 or res != 0:
                 logger.debug(
@@ -502,7 +502,7 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
     def _start_kv_transfer_threads(self) -> None:
         super()._start_kv_transfer_threads()
         assert self.kv_recv_thread is not None
-        self.kv_recv_thread.check_read_lease = self._check_sdma_read_lease
+        self.kv_recv_thread.check_step = self._check_sdma_step
         self.kv_recv_thread._step_cancelled = self._step_cancelled
 
     def has_preparation_load_errors(self) -> bool:
@@ -525,18 +525,25 @@ class SelectedKVPoolWorker(LayerwiseKVPoolWorker):
         if self._transfers_stopped or self._direct_reads_unsynced:
             raise RuntimeError("Layerwise KV transfer threads stopped or unsynchronized")
 
-    def _require_live_read_lease(self) -> None:
+    def is_read_lease_live(self) -> bool:
         deadline = self._step_lease_deadline
-        if deadline is not None and time.monotonic() >= deadline:
-            raise RuntimeError("Selected KV read lease expired")
+        return deadline is not None and time.monotonic() < deadline
 
-    def _check_sdma_read_lease(self, data: LayerLoadTask) -> None:
-        # The worker drains the receiver before clearing the step deadline.
-        # A stale queued task must never borrow a later step's lease.
+    def record_expired_read_lease(self, omitted_ids: np.ndarray, layer: int) -> None:
+        # Only the omitted blocks need direct reads. The receiver can still load the other columns.
+        self._save_disabled.set()
+        self._layer_load_aborted.set()
+        self._record_invalid_blocks_ids(omitted_ids.tolist())
+        logger.error(
+            "Selected KV read lease expired or missing at layer %d. Skipping remaining direct reads for %d blocks.",
+            layer,
+            omitted_ids.size,
+        )
+
+    def _check_sdma_step(self, data: LayerLoadTask) -> None:
         self._check_direct_reads()
         if self._loads_retired or self.layer_load_tasks[data.layer_id] is not data.transfer_tasks:
             raise RuntimeError("Selected KV load belongs to a retired step")
-        self._require_live_read_lease()
 
     def _check_direct_reads(self) -> None:
         runtime = self.selected_kv_runtime
