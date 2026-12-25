@@ -641,7 +641,8 @@ class TestMemcachePCPDCP(unittest.TestCase):
             hybrid_id(kv_fp8, tp_size=2, namespace=pp_namespaces[0]),
         )
 
-        # Legacy v0.35.0 PP owner map without global_kv_cache_groups stays stage-consistent.
+        # Legacy v0.35.0 PP owner map without global_kv_cache_groups stays stage-consistent,
+        # including when every group is owned by a single disjoint stage (e.g. {0: (0,), 1: (1,)}).
         owners = {0: (0, 1), 1: (1,)}
         kv_legacy_stage0 = make_kv(fp8_spec, empty_stage_indexer=True, with_global=False, owner_stages=owners)
         kv_legacy_stage1 = make_kv(fp8_spec, empty_stage_indexer=False, with_global=False, owner_stages=owners)
@@ -655,6 +656,32 @@ class TestMemcachePCPDCP(unittest.TestCase):
         self.assertEqual(
             hybrid_id(kv_legacy_stage0, tp_size=2, namespace="pp"),
             hybrid_id(kv_legacy_stage1, tp_size=2, namespace="pp"),
+        )
+        disjoint_owners = {0: (0,), 1: (1,)}
+        disjoint_stage0 = SimpleNamespace(
+            kv_cache_groups=[
+                _NativeKVCacheGroup(
+                    kv_cache_specs={"layers.0.attn": SimpleNamespace(dtype="torch.bfloat16")},
+                    block_size=16,
+                    dcp_sharded=True,
+                ),
+                _NativeKVCacheGroup(kv_cache_specs={}, block_size=16, dcp_sharded=True),
+            ],
+            pp_group_owner_stages=disjoint_owners,
+        )
+        disjoint_stage1 = SimpleNamespace(
+            kv_cache_groups=[
+                _NativeKVCacheGroup(kv_cache_specs={}, block_size=16, dcp_sharded=True),
+                _NativeKVCacheGroup(kv_cache_specs={"layers.1.indexer": fp8_spec}, block_size=16, dcp_sharded=True),
+            ],
+            pp_group_owner_stages=disjoint_owners,
+        )
+        for kv in (disjoint_stage0, disjoint_stage1):
+            for group in kv.kv_cache_groups:
+                group.layer_names = list(group.kv_cache_specs)
+        self.assertEqual(
+            hybrid_id(disjoint_stage0, tp_size=2, namespace="pp"),
+            hybrid_id(disjoint_stage1, tp_size=2, namespace="pp"),
         )
 
         # Fallback to explicit attention_config.indexer_kv_dtype when kv_cache_config is None.

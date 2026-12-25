@@ -100,7 +100,9 @@ def resolved_kv_cache_dtype_signatures(
         expected_stages = 0
         if isinstance(owner_stages, Mapping) and owner_stages:
             expected_stages = (
-                pp_size if pp_size is not None else max((len(stages) for stages in owner_stages.values()), default=0)
+                pp_size
+                if pp_size is not None
+                else max((stage for stages in owner_stages.values() for stage in stages), default=-1) + 1
             )
         per_group: list[tuple[tuple[Any, ...], ...]] = []
         for group_id, group in enumerate(source_groups):
