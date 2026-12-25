@@ -1100,3 +1100,52 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+def test_fuse_store_passes_page_strides_for_non_contiguous_indexer_cache(monkeypatch):
+    block_size, width = _KERNEL_BLOCK_SIZE, 128
+    page_stride = block_size * (width + 2)
+    raw = torch.zeros(3 * page_stride, dtype=torch.int8)
+    key_cache = raw.as_strided((3, block_size, 1, width), (page_stride, width, width, 1))
+    scale_cache = raw.view(torch.float16).as_strided(
+        (3, block_size, 1, 1), (page_stride // 2, 1, 1, 1), block_size * width // 2
+    )
+    assert not key_cache.is_contiguous() and not scale_cache.is_contiguous()
+
+    backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend.head_dim = width
+    backend.pcp_size = 1
+    backend._fused_k_cache = None
+    backend._q_stream = None
+    backend._use_fused_cache_store = True
+    backend.k_cache = SimpleNamespace(kv_cache=(key_cache, scale_cache))
+
+    k_li = torch.ones((2, width), dtype=torch.int8)
+    k_li_scale = torch.full((2,), 0.5, dtype=torch.float32)
+    slots = torch.tensor([1, block_size + 3], dtype=torch.int32)
+    backend.forward_k = Mock(return_value=(k_li, k_li_scale, None))
+    backend._gather_cache_inputs = Mock(return_value=(k_li, k_li_scale, slots))
+
+    store = Mock()
+    monkeypatch.setattr(indexer_module, "store_indexer_key_scale", store)
+    metadata = SimpleNamespace(
+        cos=torch.zeros((2, 1, 1, 8)),
+        sin=torch.zeros((2, 1, 1, 8)),
+        num_actual_tokens=2,
+        num_decode_tokens=2,
+        cache_scatter_indices=None,
+    )
+    hidden = torch.zeros((2, 16), dtype=torch.bfloat16)
+
+    assert backend.forward(hidden, hidden, hidden, metadata, compute_topk=False) is None
+    store.assert_called_once_with(
+        k_li,
+        k_li_scale,
+        slots,
+        key_cache,
+        scale_cache,
+        block_size=block_size,
+        key_block_stride=key_cache.stride(0),
+        scale_block_stride=scale_cache.stride(0),
+    )

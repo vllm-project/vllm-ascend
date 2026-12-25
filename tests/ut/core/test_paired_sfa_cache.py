@@ -238,7 +238,8 @@ def test_target_only_without_recurrent_layers_keeps_one_full_history_group():
     groups = paired_sfa_cache_groups(make_config(), specs)
     assert [len(g.layer_names) for g in groups] == [48]
     assert groups[0].kv_cache_spec.kv_cache_specs == {
-        name: replace(spec, contiguous_cache_components=False) for name, spec in specs.items()
+        name: replace(spec, contiguous_cache_components=False) if isinstance(spec, AscendMLAAttentionSpec) else spec
+        for name, spec in specs.items()
     }
     assert paired_sfa_pool_bytes(groups) == 29048832
 

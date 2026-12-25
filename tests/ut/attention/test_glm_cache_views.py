@@ -274,23 +274,28 @@ def test_glm52_53_unified_pool_supports_all_sfa_and_indexer_formats(
     for idx_name in ("model.layers.0.self_attn.indexer.k_cache", "model.layers.1.self_attn.indexer.k_cache"):
         idx_parts = caches[idx_name]
         assert isinstance(idx_parts, tuple)
-        assert all(part.is_contiguous() for part in idx_parts)
         if scale_dim == 0:
             (key_view,) = idx_parts
             assert key_view.shape == (3, 4, 1, idx_width)
+            assert key_view.is_contiguous()
         else:
             key_view, scale_view = idx_parts
             assert key_view.shape == (3, 4, 1, idx_width)
             expected_scale_shape = (3, 4, 1, scale_dim // 2, 2) if li_c4 else (3, 4, 1, scale_dim)
             assert scale_view.shape == expected_scale_shape
             assert scale_view.dtype == scale_dtype
-            assert scale_view.data_ptr() == key_view.data_ptr() + key_view.nbytes
+            assert key_view[0].is_contiguous() and scale_view[0].is_contiguous()
+            assert not key_view.is_contiguous() and not scale_view.is_contiguous()
+            assert scale_view.data_ptr() == key_view.data_ptr() + key_view[0].nbytes
+            page_bytes = key_view[0].nbytes + scale_view[0].nbytes
+            assert key_view.stride(0) * key_view.element_size() == page_bytes
+            assert scale_view.stride(0) * scale_view.element_size() == page_bytes
 
     # Byte-oracle write isolation across every layer and component.
     _assert_write_isolation(raw, caches, probe=91)
 
 
-def test_split_main_and_contiguous_indexer_exact_byte_oracle():
+def test_split_main_and_page_interleaved_indexer_exact_byte_oracle():
     runtime = _make_glm_runtime()
     main = AscendMLAAttentionSpec(
         block_size=4,
@@ -328,7 +333,7 @@ def test_split_main_and_contiguous_indexer_exact_byte_oracle():
     # Main layer slice [32 : 320]: NoPE [32 : 224] (3*4*8*2 = 192B), RoPE [224 : 320] (3*4*4*2 = 96B).
     nope[2, 1].fill_(2.0)
     rope[1, 3].fill_(-1.0)
-    # Indexer slice [352 : 472]: K plane [352 : 448] (3*4*8*1 = 96B), scale plane [448 : 472] (3*4*1*2 = 24B).
+    # Indexer slice [352 : 472]: page-interleaved [K0 S0 | K1 S1 | K2 S2] (40B/page = 32B K + 8B scale).
     key[1, 2].fill_(7)
     scale[1, 2].fill_(0.5)
 
@@ -337,9 +342,10 @@ def test_split_main_and_contiguous_indexer_exact_byte_oracle():
     expected[nope_start : nope_start + 16] = torch.full((8,), 2.0, dtype=torch.float16).view(torch.int8)
     rope_start = 224 + (1 * 4 + 3) * 4 * 2
     expected[rope_start : rope_start + 8] = torch.full((4,), -1.0, dtype=torch.float16).view(torch.int8)
-    key_start = 352 + (1 * 4 + 2) * 8
+    page_start = 352 + 1 * 40
+    key_start = page_start + 2 * 8
+    scale_start = page_start + 32 + 2 * 2
     expected[key_start : key_start + 8] = 7
-    scale_start = 448 + (1 * 4 + 2) * 2
     expected[scale_start : scale_start + 2] = torch.tensor([0.5], dtype=torch.float16).view(torch.int8)
     assert torch.equal(raw, expected)
 
@@ -389,8 +395,11 @@ def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashm
     expected_pages = 3 * 2 * replicas
     assert key.shape == (expected_pages, 128, 1, 128)
     assert scale.shape == (expected_pages, 128, 1, 1)
-    assert key.is_contiguous() and scale.is_contiguous()
-    assert scale.data_ptr() == key.data_ptr() + key.nbytes
+    assert key[0].is_contiguous() and scale[0].is_contiguous()
+    assert not key.is_contiguous() and not scale.is_contiguous()
+    assert scale.data_ptr() == key.data_ptr() + key[0].nbytes
+    assert key.stride(0) * key.element_size() == key[0].nbytes + scale[0].nbytes
+    assert scale.stride(0) * scale.element_size() == key[0].nbytes + scale[0].nbytes
 
     parts = caches["draft.0"]
     draft.bind_kv_cache(parts)
@@ -968,6 +977,7 @@ def test_sfa_indexer_dsa_backends_accept_explicit_hnd_layout(monkeypatch):
 
 
 def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
+    from vllm_ascend.core.kv_cache_placement import apply_kvpp_kv_cache_plan, create_kvpp_cache_allocation_plan
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
     runtime = _make_glm_runtime(connector="AscendStoreConnector")
@@ -981,21 +991,30 @@ def test_ascend_store_asymmetric_kvpp_prefill_matches_unified_decode_segments():
         cache_sparse_li_c8=True,
         sfa_dcp_replicated_indexer_size=4,
     )
-    config = _build_glm_plan(runtime, {"indexer.0": indexer}, num_blocks=3)
+    config = _build_glm_plan(runtime, {"model.layers.0.self_attn.indexer.k_cache": indexer}, num_blocks=3)
     _, decode_caches = _allocate_unified(config, runtime, kernel_block_sizes=[4])
-    decode_key, decode_scale = decode_caches["indexer.0"]
+    decode_key, decode_scale = decode_caches["model.layers.0.self_attn.indexer.k_cache"]
 
-    # KVPP prefill allocates separate contiguous component buffers.
-    prefill_key = torch.empty_like(decode_key)
-    prefill_scale = torch.empty_like(decode_scale)
+    # KVPP prefill reuses unified descriptor allocation with different num_blocks and scratch bundles.
+    prefill_runtime = _make_glm_runtime(connector="AscendStoreConnector", enable_kvpp=True)
+    prefill_specs = {
+        "model.layers.0.self_attn.indexer.k_cache": indexer,
+        "model.layers.1.self_attn.indexer.k_cache": indexer,
+    }
+    prefill_logical = _build_glm_plan(prefill_runtime, prefill_specs, num_blocks=5)
+    prefill_plan = create_kvpp_cache_allocation_plan(
+        prefill_runtime, make_layer_cache_configs(prefill_specs), kvpp_rank=0
+    )
+    prefill_config = apply_kvpp_kv_cache_plan(prefill_logical, prefill_plan)
+    _, prefill_caches = _allocate_unified(prefill_config, prefill_runtime, kernel_block_sizes=[4])
+    prefill_key, prefill_scale = prefill_caches["model.layers.0.self_attn.indexer.k_cache"]
 
     worker = KVPoolWorker.__new__(KVPoolWorker)
-    worker.num_blocks = 3
     for prefill_part, decode_part in ((prefill_key, decode_key), (prefill_scale, decode_scale)):
-        prefill_segments = worker._get_cache_transfer_segments(prefill_part)
-        decode_segments = worker._get_cache_transfer_segments(decode_part)
-        assert len(prefill_segments) == len(decode_segments) == 1
-        assert prefill_segments[0][1:] == decode_segments[0][1:]
+        prefill_segments = worker._get_cache_transfer_segments(prefill_part, num_blocks=5)
+        decode_segments = worker._get_cache_transfer_segments(decode_part, num_blocks=3)
+        assert len(prefill_segments) == len(decode_segments) == 8
+        assert [seg[1:] for seg in prefill_segments] == [seg[1:] for seg in decode_segments]
 
 
 def _glm5_next_specs(

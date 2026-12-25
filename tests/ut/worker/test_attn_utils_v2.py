@@ -2805,7 +2805,13 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
             assert view.dtype == expected_dtype
             assert view.shape == (3, 2, 1, dim)
             assert view.data_ptr() - backing_base == expected_offset
-            expected_offset += view.nbytes
+            if name == indexer_name(9):
+                assert view[0].is_contiguous()
+                assert not view.is_contiguous()
+                assert view.stride(0) * view.element_size() == specs[name].page_size_bytes
+                expected_offset += view[0].nbytes
+            else:
+                expected_offset += view.nbytes
     # Target layers 9 and 11 are foreign on kvpp_rank=1 and alias scratch 0 and 1,
     # whereas layer 10 is persistent and isolated from both scratch buffers.
     assert caches[layer_name(9)][0].data_ptr() != caches[layer_name(10)][0].data_ptr()
@@ -2814,7 +2820,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
     assert caches[layer_name(9)][0].view(torch.int8).reshape(-1)[-1].item() == 0
     assert caches[layer_name(11)][0].view(torch.int8).reshape(-1)[-1].item() == 0
     if not dense_mla:
-        assert caches[indexer_name(9)][0].view(torch.int8).reshape(-1)[-1].item() == 0
+        assert caches[indexer_name(9)][0].view(torch.int8)[..., -1].max().item() == 0
     assert all(layers[name].kv_cache is cache for name, cache in caches.items())
 
 

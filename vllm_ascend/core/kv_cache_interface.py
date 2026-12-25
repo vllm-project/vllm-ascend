@@ -418,9 +418,6 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     scale_dtype: torch.dtype = torch.int8
     cache_sparse_li_c8: bool = False
     cache_sparse_li_c4: bool = False
-    # True stores [K0 K1][S0 S1]. False stores [K0 S0][K1 S1].
-    # TODO: Remove this flag once GLM DSA supports non-contiguous Indexer cache components.
-    contiguous_cache_components: bool = True
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
     # Each TP rank stores block_size / indexer_cp_size tokens per logical block.

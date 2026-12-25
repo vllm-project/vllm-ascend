@@ -169,12 +169,16 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
             assert rope.data_ptr() == nope.data_ptr() + nope.numel() * nope.element_size()
     for name in indexer_entries.values():
         key, *scales = caches[name]
-        assert key.is_contiguous() and key.dtype == dtype
+        assert key.dtype == dtype
         if packed:
             (scale,) = scales
-            assert scale.is_contiguous()
-            assert scale.data_ptr() == key.data_ptr() + key.numel() * key.element_size()
+            assert key[0].is_contiguous() and scale[0].is_contiguous()
+            assert not key.is_contiguous() and not scale.is_contiguous()
+            assert scale.data_ptr() == key.data_ptr() + key[0].nbytes
+            assert key.stride(0) * key.element_size() == indexer.page_size_bytes
+            assert scale.stride(0) * scale.element_size() == indexer.page_size_bytes
         else:
+            assert key.is_contiguous()
             assert not scales
 
     # Allocate D with the same cache specs and the normal, non-layerwise layout.

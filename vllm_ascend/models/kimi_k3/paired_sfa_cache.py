@@ -217,9 +217,15 @@ def _paired_sfa_target_cache_groups(config, specs):
     indexer = sorted((n for n, s in specs.items() if isinstance(s, AscendSFAIndexerCacheSpec)), key=extract_layer_index)
     if not main or [extract_layer_index(n) for n in main] != [extract_layer_index(n) for n in indexer]:
         raise ValueError("Every sparse MLA layer must own one matching indexer cache.")
-    # GLM DSA still needs contiguous SFA and Indexer components, so both specs default to True.
-    # TODO: Remove this override with both layout flags once GLM DSA supports page-strided views.
-    paired = {n: replace(specs[n], contiguous_cache_components=False) for pair in zip(main, indexer) for n in pair}
+    # GLM DSA still needs contiguous main SFA components, so AscendMLAAttentionSpec defaults to True.
+    # TODO: Remove this override once GLM DSA main SFA supports page-strided views.
+    paired = {
+        n: replace(specs[n], contiguous_cache_components=False)
+        if isinstance(specs[n], AscendMLAAttentionSpec)
+        else specs[n]
+        for pair in zip(main, indexer)
+        for n in pair
+    }
     if len({s.block_size for s in paired.values()}) != 1:
         raise ValueError("Paired MLA and indexer must use the same local token block size.")
     recurrent = {n: s for n, s in specs.items() if isinstance(s, MambaSpec)}

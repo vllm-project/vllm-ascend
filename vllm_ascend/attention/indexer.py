@@ -25,7 +25,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
@@ -306,10 +306,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     """
 
     accept_output_buffer: bool = True
-
-    @classmethod
-    def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
-        return getattr(spec, "contiguous_cache_components", True)
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None because
     # AscendHiSparseIndexerBackend inherits from this class for HiSparse (BLHNC)
@@ -1176,12 +1172,17 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             )
         elif fuse_store:
             assert k_li_scale is not None
+            key_cache = self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT]
+            scale_cache = self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
             store_indexer_key_scale(
                 k_li,
                 k_li_scale,
                 slot_mapping,
-                self.k_cache.kv_cache[INDEXER_K_CACHE_SLOT],
-                self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                key_cache,
+                scale_cache,
+                block_size=key_cache.shape[1],
+                key_block_stride=key_cache.stride(0),
+                scale_block_stride=scale_cache.stride(0),
             )
         else:
             self.write_cache(k_li, k_li_scale, slot_mapping, indexer_metadata.cache_scatter_indices)
