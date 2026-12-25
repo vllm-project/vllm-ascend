@@ -1563,6 +1563,37 @@ class TestNPUPlatform(TestBase):
         mock_adapt_patch.assert_called_once_with(is_global_patch=True)
         self.assertEqual(len(mock_action.choices), 2)
 
+    def test_qwen4_default_graph_mode(self):
+        from vllm.config.vllm import OptimizationLevel
+
+        for name, device, lora, mtp, mode, expected in (
+            ("lora", AscendDeviceType.A2, True, False, None, CUDAGraphMode.FULL_DECODE_ONLY),
+            ("mtp", AscendDeviceType.A2, False, True, None, CUDAGraphMode.FULL_DECODE_ONLY),
+            ("explicit", AscendDeviceType.A2, True, False, CUDAGraphMode.FULL_AND_PIECEWISE, None),
+            ("disabled", AscendDeviceType.A2, True, False, CUDAGraphMode.NONE, None),
+            ("base", AscendDeviceType.A2, False, False, None, None),
+            ("other hardware", AscendDeviceType.A3, True, False, None, None),
+        ):
+            with self.subTest(name=name):
+                config = self.mock_vllm_config()
+                config._set_config_default = partial(VllmConfig._set_config_default, config)
+                config.optimization_level = OptimizationLevel.O2
+                config.compilation_config = CompilationConfig(cudagraph_mode=mode)
+                config.model_config.architecture = "Qwen4MoeForConditionalGeneration"
+                config.model_config.hf_text_config.indexer_n_heads = 4
+                config.model_config.enforce_eager = False
+                config.model_config.quantization = None
+                config.model_config.dtype = torch.bfloat16
+                config.parallel_config.tensor_parallel_size = 2
+                config.lora_config = Mock() if lora else None
+                config.speculative_config = Mock(method="mtp", num_speculative_tokens=1) if mtp else None
+                original = config.compilation_config.cudagraph_mode
+                with patch(
+                    "vllm_ascend.platform.get_current_hardware_profile", return_value=get_hardware_profile(device)
+                ):
+                    self.platform.apply_config_platform_defaults(config)
+                self.assertIs(config.compilation_config.cudagraph_mode, expected if expected is not None else original)
+
     def test_apply_config_platform_defaults_sets_ascend_default_max(self):
         test_cases = [
             (40, 3, 160),

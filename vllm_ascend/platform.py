@@ -454,7 +454,10 @@ class NPUPlatform(Platform):
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
 
-        if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
+        profile = get_current_hardware_profile()
+        if profile.qwen4_tp2_decode_only_default:
+            _apply_qwen4_graph_default(vllm_config)
+        if profile.supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
             compilation_config = vllm_config.compilation_config
             custom_ops = compilation_config.custom_ops
             if "all" not in custom_ops and "none" not in custom_ops:
@@ -1541,6 +1544,40 @@ def _force_fx_aot_cache() -> None:
             "VLLM_USE_MEGA_AOT_ARTIFACT is still enabled after being set to 0, so "
             "mega artifacts may drop the subgraphs AscendCompiler returns."
         )
+
+
+def _apply_qwen4_graph_default(vllm_config: VllmConfig) -> None:
+    """Avoid non-finite LoRA outputs and QSA failures with piecewise prefill (#27839)."""
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+    from vllm.config.vllm import OptimizationLevel
+
+    model = vllm_config.model_config
+    if (
+        model is None
+        or model.enforce_eager
+        or model.architecture
+        not in (
+            "Qwen4ExpForCausalLM",
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
+        )
+    ):
+        return
+    compilation = vllm_config.compilation_config
+    if (
+        vllm_config.optimization_level != OptimizationLevel.O2
+        or compilation.mode == CompilationMode.NONE
+        or model.dtype != torch.bfloat16
+        or model.quantization is not None
+        or not getattr(model.hf_text_config, "indexer_n_heads", None)
+        or vllm_config.parallel_config.tensor_parallel_size != 2
+        or (vllm_config.lora_config is None and getattr(vllm_config.speculative_config, "method", None) != "mtp")
+    ):
+        return
+
+    # Run before O2 fills in FULL_AND_PIECEWISE. An explicit mode, even
+    # FULL_AND_PIECEWISE itself, must continue to take precedence.
+    vllm_config._set_config_default(compilation, "cudagraph_mode", CUDAGraphMode.FULL_DECODE_ONLY)
 
 
 def _update_compilation_modes(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:

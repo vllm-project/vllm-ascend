@@ -369,6 +369,8 @@ class HardwareProfile:
 
     # NZ mm/addmm is supported, but batched matmul rejects NZ weights.
     requires_2d_nz_linear_input: bool = False
+    # Use decode-only graphs for BF16 Qwen4 QSA with LoRA or MTP on TP2.
+    qwen4_tp2_decode_only_default: bool = False
     # The MemCache KV pool must own its capacity in a separate LocalService.
     memcache_requires_standalone: bool = False
     # Use uniform token counts and MC2 active masks when MegaMoE is enabled.
@@ -467,6 +469,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
     {
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
+            qwen4_tp2_decode_only_default=True,
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
