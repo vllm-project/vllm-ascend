@@ -343,6 +343,13 @@ class NPUModelRunner(GPUModelRunner):
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
         return AscendPCPManager
 
+    def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
+        from vllm_ascend.lora.utils import finalize_mla_lora
+
+        model = super().load_lora_model(model, vllm_config, device)
+        finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None)
+        return model
+
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)
         from vllm_ascend.model_executor.warmup.nz_warmup import (
@@ -765,6 +772,27 @@ class NPUModelRunner(GPUModelRunner):
             layer = self.compilation_config.static_forward_context[layer_name]
             layer.impl.bind_copy_sfa_kv_cache(manager, layer_name)
 
+    def profile_adaptive_verification(self) -> None:
+        # Scope writable state to Core's timing loop, after graph capture.
+        from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
+
+        calibration = C2Calibration.for_runner(self)
+        if calibration is None:
+            return super().profile_adaptive_verification()
+
+        manager = self.adaptive_verification
+        assert manager is not None and self.cudagraph_manager is not None
+        self.model_state.c2_calibration = calibration
+        try:
+            # Run every step on every rank. Only filter once Core resolves
+            # timings with the actual (unpadded) request count for each step.
+            with self.step_timing.collect() as timings:
+                for batch in manager.batches_to_profile(self.cudagraph_manager.captured_token_counts()):
+                    self._dummy_run(**batch, skip_eplb=True)
+        finally:
+            self.model_state.c2_calibration = None
+        manager.set_initial_cost_curves([sample for sample in timings if calibration.fits(sample.num_reqs)])
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
@@ -808,6 +836,7 @@ class NPUModelRunner(GPUModelRunner):
         skip_attn_for_dummy_run: bool = False,
         is_profile: bool = False,
         context_len: int = 0,
+        num_dummy_reqs: int | None = None,
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
@@ -835,7 +864,9 @@ class NPUModelRunner(GPUModelRunner):
         if dummy_run and self.model_state.force_draft:
             scheduler_output.skip_drafts = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
-        profile_kwargs = {"randomize_inputs": randomize_inputs}
+        profile_kwargs: dict[str, Any] = {"randomize_inputs": randomize_inputs}
+        if not vllm_version_is("0.35.0"):
+            profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
         with dp_coordination_context:
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
@@ -1024,19 +1055,12 @@ class NPUModelRunner(GPUModelRunner):
                 batch_state, uniform_token_count = prepare(batch_state, uniform_token_count, self.adaptive_verification)
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
-            req_ids = batch_state.req_ids
-            batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
-            if (
-                not vllm_version_is("0.35.0")
-                and self.adaptive_verification is not None
-                and batch_state.num_draft_tokens_np is not None
-                and batch_state.req_ids != req_ids
-            ):
-                # Main's adaptive allocator keeps per-request arrays in batch order.
+            manager = None
+            if not vllm_version_is("0.35.0") and batch_state.num_draft_tokens_np is not None:
                 manager = self.adaptive_verification
-                _, _, budget = manager._batch_budget
-                drafts = batch_state.num_draft_tokens_np
-                manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
+            batch_state, uniform_token_count = prepare_flashmla_batch_req_state(
+                batch_state, uniform_token_count, adaptive_manager=manager
+            )
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
         expert_offload.prepare_batch(self, batch_state)
@@ -1821,6 +1845,12 @@ class NPUModelRunner(GPUModelRunner):
         max_budget = min(len(scores), max(0, manager._max_total_logits - num_reqs * manager.num_bonus_tokens))
         accepted = np.concatenate(([0.0], np.cumsum(scores[:max_budget])))
         draft_cost, verify_cost = manager.cost_tables
+        # Core fits the cost of KV reads separately from the graph-size curve.
+        # The same KV term applies to all candidate budgets in this batch.
+        kv_ms = 0.0
+        if getattr(manager, "kv_cost_ms_per_token", 0.0):
+            kv_tokens = manager.req_states.num_computed_tokens_np[slots] + non_draft
+            kv_ms = manager.kv_cost_ms_per_token * float(kv_tokens.sum())
         confidence_by_step = [
             float(confidence[valid[:, i], i].mean()) for i in range(confidence.shape[1]) if valid[:, i].any()
         ]
@@ -1832,7 +1862,7 @@ class NPUModelRunner(GPUModelRunner):
             max_budget,
             base_tokens,
             float(draft_cost[num_reqs]),
-            [float(verify_cost[base_tokens + n]) for n in (0, budget, max_budget)],
+            [float(verify_cost[base_tokens + n]) + kv_ms for n in (0, budget, max_budget)],
             [float(accepted[n]) for n in (budget, max_budget)],
             confidence_by_step,
         )

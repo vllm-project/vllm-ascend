@@ -72,9 +72,9 @@ def target_attn_groups_without_draft_flashmla(
 
 
 def prepare_flashmla_batch_req_state(
-    batch_state: "BatchReqState", uniform_token_count: int | None
+    batch_state: "BatchReqState", uniform_token_count: int | None, *, adaptive_manager: Any = None
 ) -> tuple["BatchReqState", int | None]:
-    return prepare_decode_first_batch_req_state(batch_state, uniform_token_count)
+    return prepare_decode_first_batch_req_state(batch_state, uniform_token_count, adaptive_manager=adaptive_manager)
 
 
 def split_flashmla_requests(common) -> tuple[int, int, int, int]:

@@ -2,6 +2,7 @@
 """QSA request planning and dispatch coverage without requiring a native NPU."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -200,6 +201,64 @@ def test_metadata_builder_uses_phase_flags_for_prefill(builder):
     meta = builder.build(0, common)
     assert meta.block_table is common.block_table_tensor
     assert meta.qsa_request_plan.requests == (attention_dispatch.QSARequest(0, 0, 4096, True),)
+
+
+@pytest.mark.parametrize(
+    ("spec", "dtype", "shape", "layout"),
+    [
+        (None, torch.bfloat16, (1, 128, 1, 256), "PA_BBND"),
+        (qsa.QSAInt8C8Spec, torch.int8, (1, 1, 128, 256), "PA_BNBD"),
+        (qsa.QSAMXFP8Spec, torch.float8_e4m3fn, (1, 128, 1, 256), "PA_BBND"),
+        (qsa.QSAMXFP4Spec, torch.uint8, (1, 1, 128, 128), "PA_BNBD"),
+    ],
+)
+def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, dtype, shape, layout):
+    builder.kv_cache_spec = Mock(spec=spec) if spec else None
+    config = builder.vllm_config
+    config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
+    config.scheduler_config = SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=2)
+    indexer = SimpleNamespace(
+        compressed_key_cache=SimpleNamespace(prefix="compressed"),
+        raw_key_cache=SimpleNamespace(prefix="raw"),
+        index_n_heads=2,
+        index_head_dim=128,
+        compress_ratio=4,
+        token_topk=1024,
+    )
+
+    layers = {
+        name: SimpleNamespace(
+            indexer=indexer,
+            num_heads=12,
+            head_dim=256,
+            topk_indices_buffer=torch.empty(32, 259, dtype=torch.int32),
+            kv_cache=(torch.empty(shape, dtype=dtype), torch.empty(shape, dtype=dtype)),
+        )
+        for name in ("main", "other")
+    }
+    config.compilation_config = SimpleNamespace(static_forward_context=layers)
+    resolve = Mock(wraps=qsa.resolve_qsa_kv_layout)
+    schedule = Mock()
+    monkeypatch.setattr(qsa, "resolve_qsa_kv_layout", resolve)
+    monkeypatch.setattr(attention_dispatch.gbsa, "generic_block_sparse_attention_metadata", schedule)
+
+    # Resolve each layer's layout once, but build a fresh schedule for each step.
+    for step, (lengths, groups, capacity) in enumerate([([9], 2, 3), ([3, 17], 4, 5)], start=1):
+        schedule.return_value = torch.tensor([step], dtype=torch.int32)
+        common = _common(lengths, prefill=True)
+        main = builder.build(0, common)
+        metadata = {"main": main, "other": main, "compressed": common}
+        builder.prepare_step_metadata(metadata, list(layers), sum(lengths), set())
+
+        assert resolve.call_count == len(layers)
+        assert schedule.call_count == step
+        assert main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata is schedule.return_value
+        args, kwargs = schedule.call_args
+        assert args[0].shape == (1, groups, capacity)
+        torch.testing.assert_close(args[1], torch.zeros((1, groups), dtype=torch.int32))
+        assert args[2:6] == (12, 1, 256, [8, 4])
+        assert kwargs["layout_kv"] == layout
+        assert kwargs["quant_mode"] == 0
 
 
 def test_metadata_builder_rejects_unknown_phase_instead_of_guessing(builder):

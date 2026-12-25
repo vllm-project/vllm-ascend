@@ -786,6 +786,7 @@ class AscendConfig:
                 "short_request_first_config": {
                     "enabled": false,
                     "threshold": 256,
+                    "short_queue_policy": "fcfs",
                     "long_max_wait_ms": 0.0
                 },
                 "batch_job_sched_config": {
@@ -826,8 +827,7 @@ class AscendConfig:
       options consumed by the factory before schema validation.
     - ``refresh`` forces reconstruction of the cached singleton config.
     - Pure-derived fields computed automatically and not user-settable:
-      ``enable_sp_by_pass``, ``pd_tp_ratio``, ``pd_head_ratio``,
-      ``num_head_replica``.
+      ``pd_tp_ratio``, ``pd_head_ratio``, ``num_head_replica``.
     - Deprecated top-level scheduler keys (``enable_balance_scheduling``,
       ``recompute_scheduler_enable``, ``short_request_first_config``,
       ``batch_job_sched_config``) still resolve,
@@ -933,6 +933,7 @@ class AscendConfig:
     # numerical equivalence and performance are qualified on supported NPUs.
     gdn_internal_prefill_checkpoints: bool = False
     enable_shared_expert_dp: bool = False
+    # Kept for compatibility after vLLM removed the sequence-parallel compilation pass.
     enable_sp_by_pass: bool = False
     enable_sparse_sfa_turboquant: bool = False
     enable_sparse_sfa_c8: bool = False
@@ -951,11 +952,19 @@ class AscendConfig:
     _sparse_li_layer_filter_enabled: bool = dataclasses.field(default=False, init=False, repr=False)
 
     @model_validator(mode="after")
-    def _validate_user_input_ranges(self):
+    def _validate_user_inputs(self):
         if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
+        if self.mega_moe_max_tokens < 0:
+            raise ValueError(f"mega_moe_max_tokens must be a non-negative integer, got {self.mega_moe_max_tokens}")
+        if self.mlapo_keep_prefill_weights and not self.enable_mlapo:
+            raise ValueError(
+                "mlapo_keep_prefill_weights=True requires enable_mlapo=True. "
+                "The prefill weights are only freed when MLAPO is enabled."
+            )
+
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
@@ -1124,8 +1133,6 @@ class AscendConfig:
                 "to keep decode-node steps decode-shaped."
             )
 
-        # enable_fused_mc2 enum + MiniMax mutex + multistream auto-disable
-        assert self.enable_fused_mc2 in (0, 1), f"enable_fused_mc2 must be 0 or 1, got {self.enable_fused_mc2}"
         model_architectures = getattr(vc.model_config, "architectures", None) or []
         is_minimax_m3 = any(architecture.startswith("MiniMaxM3") for architecture in model_architectures)
         # dispatch_ffn_combine (enable_fused_mc2=1 after MegaMoe rollback) does not
@@ -1153,28 +1160,21 @@ class AscendConfig:
                 "Fused MoE is incompatible with multistream_overlap_shared_expert. "
                 "Setting multistream_overlap_shared_expert to False."
             )
-        if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
+        fallback_for_unsupported_megamoe = (
+            self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc)
+        )
+        if fallback_for_unsupported_megamoe:
             self.enable_fused_mc2 = 0
             logger.warning_once(
                 "MegaMoe is not supported for this model config; additional_config.enable_fused_mc2 will be set to 0."
             )
 
-        # mlapo_keep_prefill_weights preconditions: the prefill weights are only
-        # freed by MLAPO in the MLA attention path, so the keep switch is only
-        # meaningful under those same conditions. Fail fast on a no-op / mistaken
-        # config instead of silently leaving the switch ineffective (issue #11882).
-        if self.mlapo_keep_prefill_weights:
-            if not self.enable_mlapo:
-                raise ValueError(
-                    "mlapo_keep_prefill_weights=True requires enable_mlapo=True. "
-                    "The prefill weights are only freed when MLAPO is enabled."
-                )
-            if vc.model_config is None or not vc.model_config.is_deepseek_mla:
-                raise ValueError(
-                    "mlapo_keep_prefill_weights=True is only supported for MLA models "
-                    "(e.g., DeepSeek). The prefill weights are only freed by MLAPO "
-                    "in the MLA attention path."
-                )
+        if self.mlapo_keep_prefill_weights and (vc.model_config is None or not vc.model_config.is_deepseek_mla):
+            raise ValueError(
+                "mlapo_keep_prefill_weights=True is only supported for MLA models "
+                "(e.g., DeepSeek). The prefill weights are only freed by MLAPO "
+                "in the MLA attention path."
+            )
 
         # PD tp_ratio / head_ratio / num_head_replica derivation
         if vc.kv_transfer_config is not None and vc.model_config is not None and not vc.model_config.is_deepseek_mla:
@@ -1231,10 +1231,9 @@ class AscendConfig:
         cache_dtype = getattr(cache_config, "cache_dtype", None)
         self.enable_sparse_sfa_turboquant = cache_dtype == "turboquant_4bit_nc" and use_sparse_sfa
         self.enable_sparse_sfa_c8 = vllm_config.cache_config.cache_dtype in ["fp8", "int8"] and use_sparse_sfa
-        self.enable_sparse_li_c8 = vllm_config.attention_config.indexer_kv_dtype in ["fp8", "int8"] and use_sparse
-        self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
-        if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
-            raise ValueError("enable_sparse_li_c8 and enable_sparse_li_c4 are mutually exclusive.")
+        indexer_kv_dtype = vc.attention_config.indexer_kv_dtype
+        self.enable_sparse_li_c8 = indexer_kv_dtype in ("fp8", "int8") and use_sparse
+        self.enable_sparse_li_c4 = indexer_kv_dtype == "mxfp4" and use_sparse
         quant_config = getattr(vc, "quant_config", None)
         (
             self._sparse_li_c8_layer_ids,
@@ -1246,7 +1245,7 @@ class AscendConfig:
             # requested; W8A8 projection alone does not imply a C8 cache.
             ("INT8_DYNAMIC", "W8A8_MXFP8", "W8A8_DYNAMIC")
             if get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-            and vllm_config.attention_config.indexer_kv_dtype == "int8"
+            and indexer_kv_dtype == "int8"
             else ("INT8_DYNAMIC", "W8A8_MXFP8"),
         )
         (
@@ -1254,18 +1253,9 @@ class AscendConfig:
             self._sparse_li_c4_layer_names,
         ) = self._parse_sparse_li_layers_from_quant_config(quant_config, ("W8A8_MXFP8",))
         self._sparse_li_layer_filter_enabled = self._has_sparse_li_layer_config(quant_config)
-        # vLLM #60517 removed the torch.compile-based sequence-parallelism pass
-        # (and `PassConfig.enable_sp`).
-
-        enable_sp_by_pass = False
-        self.enable_sp_by_pass = vc.model_config is not None and not vc.model_config.enforce_eager and enable_sp_by_pass
 
         self._validate_mc2_comm_alg(vc)
         self._validate_megamoe_shared_expert_fusion(vc)
-
-        # mega_moe_max_tokens range (0 = let the MegaMoe operator auto-compute)
-        if self.mega_moe_max_tokens < 0:
-            raise ValueError(f"mega_moe_max_tokens must be a non-negative integer, got {self.mega_moe_max_tokens}")
 
         # batch-sharded sampling (Model Runner V2) shards the sampler inputs
         # per TP rank, while lmhead TP overrides NPUModelRunner.sample with a
@@ -1292,7 +1282,7 @@ class AscendConfig:
 
         # sparse KV offload vs packed SFA main cache mutex
         self._validate_sparse_packed_kv_offload_compatibility(is_hif8_c8_kv_quant(vllm_config))
-        if fallback_for_swiglu_limits:
+        if fallback_for_swiglu_limits or fallback_for_unsupported_megamoe:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
@@ -2006,6 +1996,7 @@ class ShortRequestFirstConfig:
     enabled: bool = False
     threshold: int = 256
     long_max_wait_ms: float = 0.0
+    short_queue_policy: Literal["fcfs", "sjf"] = "fcfs"
 
     @model_validator(mode="after")
     def _validate_config(self):
@@ -2184,6 +2175,12 @@ class SparseKVOffloadConfig:
     def _validate_preconditions(self, vllm_config: VllmConfig) -> None:
         if not self.enabled:
             return
+
+        logger.warning_once(
+            "Sparse KV offload (additional_config.sparse_kv_offload_config) is deprecated and "
+            "will be removed in the next vLLM Ascend release. Please migrate to HiSparse "
+            "(hisparse_config in --attention-config with the HiSparseConnector)."
+        )
 
         if is_950():
             raise ValueError("Sparse KV offload is not supported on 950PR&950DT Products")
@@ -2374,12 +2371,13 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "dump_config",
         "dump_config_path",
         *_RUNTIME_CONFIG_STRIP_KEYS,
+        # Ignore the retired sequence-parallel pass flag in older configs.
+        "enable_sp_by_pass",
         # pure-derived fields (derive_and_validate computes them; user input would residualize)
         # enable_sparse_li_c4 is selected by attention_config.indexer_kv_dtype
         # and the model's sparse-attention support,not additional config.
         "enable_sparse_li_c4",
         "enable_sparse_sfa_turboquant",
-        "enable_sp_by_pass",
         "pd_tp_ratio",
         "pd_head_ratio",
         "num_head_replica",

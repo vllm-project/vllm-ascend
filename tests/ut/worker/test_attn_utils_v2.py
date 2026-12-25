@@ -298,7 +298,7 @@ def test_main_allocator_attention_layout(
     assert torch.count_nonzero(second_value) == 0
 
     if not vllm_version_is("0.35.0"):
-        from vllm.v1.kv_cache_interface import KVCacheViews
+        from vllm.v1.kv_cache_interface import KVCacheViews  # type: ignore[import-not-found]
 
         assert isinstance(kv_caches, KVCacheViews)
         assert kv_caches.kernel_block_sizes == (kernel_block_size,)
@@ -2732,7 +2732,13 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
 def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_cache_layout):
     from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 
-    from tests.ut.kvpp_utils import indexer_name, layer_name, make_attention_cache_case, make_cache_config
+    from tests.ut.kvpp_utils import (
+        indexer_name,
+        layer_name,
+        make_attention_cache_case,
+        make_cache_config,
+        make_layer_cache_configs,
+    )
     from vllm_ascend.core import kv_cache_placement
     from vllm_ascend.patch.worker import patch_attn_utils
 
@@ -2747,7 +2753,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
         "_allocate_kv_cache",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("KVPP must use unified allocator")),
     )
-    plan = kv_cache_placement.create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=1)
+    plan = kv_cache_placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), kvpp_rank=1)
     worker_config = kv_cache_placement.apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC

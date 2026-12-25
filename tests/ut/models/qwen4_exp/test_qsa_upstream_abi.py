@@ -26,7 +26,7 @@ from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridMod
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if vllm_version_is("0.35.0"):
-    from vllm.v1.worker import cp_utils
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
 else:
     from vllm.v1.worker.gpu import cp_utils
 
@@ -705,7 +705,8 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
         ),
     )
     step_metadata = {"main": main_view, "raw": raw, "indexer": read}
-    input_adapter.Qwen4ExpPreparedInputAdapter([layer]).prepare_attention_metadata(step_metadata, full_graph=False)
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([layer], max_num_tokens=len(indices))
+    adapter.prepare_attention_metadata(step_metadata, full_graph=False)
     assert not hasattr(read, "qsa_lightning_v2_metadata") and not hasattr(main_view, "qsa_gbsa_metadata")
     monkeypatch.delattr("vllm_ascend.ops.triton.qwen4_exp.prepare_qsa_visible_lengths_triton.prepare_qsa_lengths")
     config.compilation_config.static_forward_context["main"] = layer
@@ -727,13 +728,15 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
 def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, speculative_config):
     def init_parent(state, *args):
         state.uses_ngram_embedding = False
+        state.max_num_tokens = 4
 
     monkeypatch.setattr(model_state.Qwen4ExpModelState, "__init__", init_parent)
     layer = SimpleNamespace(layer_name="qsa", rotary_emb=None, hisparse_cache=object())
     monkeypatch.setattr("vllm.config.get_layers_from_vllm_config", lambda *_: {"qsa": layer})
     config = SimpleNamespace(
         speculative_config=speculative_config,
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, data_parallel_size=1),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, data_parallel_size=1, tensor_parallel_size=1),
     )
     state = AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
     state.vllm_config = config
@@ -1202,7 +1205,7 @@ def test_packed_qsa_dispatch_consumes_prepared_request_metadata(monkeypatch, lay
     monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", generate)
     monkeypatch.setattr(gbsa, "generic_block_sparse_attention", attention)
     monkeypatch.setattr(gbsa, "prepare_qsa_gbsa_inputs", load_cpu_preparation())
-    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([])
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([], max_num_tokens=query.shape[0])
     adapter._prepare_gbsa(layer, main, raw, full_graph=False, prepared_this_step={})
     impl = qsa.AscendQSAImpl(2, 128, 128**-0.5, 1, "auto")
     impl._dispatch_qsa(
@@ -1276,7 +1279,23 @@ def test_adaptive_indexer_replays_device_boundaries(cpu_token_to_req, k):
     )
     device = torch.device("cpu")
     spec = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, tokens_per_state=4)
-    builder = qsa.AscendAVQSAIndexerBackend.get_builder_cls()(spec, ["indexer"], config, device)
+    # Use the real registered cache owners so the unified layout and the
+    # adaptive builder are exercised together, including the large-page path.
+    config.compilation_config = SimpleNamespace(static_forward_context={})
+    config.cache_config = SimpleNamespace(block_size=2048)
+    cache_args = dict(vllm_config=config, cache_config=config.cache_config, head_size=128, dtype=torch.bfloat16)
+    raw_cache = qsa.AscendQSARawKeyCache(**cache_args, prefix="raw", cache_rope_positions=True)
+    compressed = qsa.AscendQSACompressedKeyCache(**cache_args, prefix="compressed", compress_ratio=4)
+    raw_backend = raw_cache.get_attn_backend()
+    compressed_backend = compressed.get_attn_backend()
+    assert issubclass(raw_backend, qsa.AscendQSAIndexerBackend)
+    assert issubclass(compressed_backend, qsa.AscendQSACompressedKeyBackend)
+    assert raw_backend.get_builder_cls() is compressed_backend.get_builder_cls()
+    assert raw_backend.get_builder_cls() is qsa.AscendAVQSAIndexerMetadataBuilder
+    key = torch.empty(1, 16, 1, raw_cache.head_size, dtype=torch.bfloat16)
+    raw_cache.bind_kv_cache((key,))
+    assert raw_cache.kv_cache is key
+    builder = raw_backend.get_builder_cls()(spec, ["indexer"], config, device)
     assert qsa.AscendAVQSACompressedKeyBackend.get_builder_cls() is type(builder)
     for cls in (type(builder), qsa.AscendQSAMetadataBuilder):
         assert cls.get_varlen_cudagraph_max_query_len(config, spec) == k + 1
