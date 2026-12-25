@@ -382,7 +382,6 @@ class SharedPoolTransfer:
         self._pending_count = 0
         self._pending_sessions = ()
         self._group_size = 1
-        self._bulk_precopy = False
         self._hold_for_prefix: list[StoreLayerTask] | None = None
         self._read_done: dict[str, threading.Event] | None = None
         self._guarded_reads = None
@@ -892,22 +891,6 @@ class SharedPoolTransfer:
         if active:
             assert self._receiver is not None
             self._receiver.drain()
-
-    def _precopy_ready(self, owners) -> bool:
-        if self._guarded_reads is None:
-            return True
-        previous, done = self._guarded_reads
-        if previous.done():
-            previous.result()
-            return True
-        # No waits here. Fall back to guarded per-layer copies on any
-        # unknown owner, unfinished group, or incomplete layer bundle.
-        for layer in owners:
-            for name in self.layer_bundles.get(layer, (layer,)):
-                event = done.get(name)
-                if event is None or not event.is_set():
-                    return False
-        return True
 
     def _wait_for_previous_reads(self, owner):
         if self._guarded_reads is None:

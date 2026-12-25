@@ -106,12 +106,17 @@ def test_save_group_flushes_remainder_and_guards_all_owners(monkeypatch):
     first, last = [call.args[0] for call in transfer._sender.add_request.call_args_list]
     assert first.owners == {"a", "b", "b2", "c"}
     assert last.owners == {"d"}
-    transfer._guarded_reads = Future(), transfer._read_done
-    assert not transfer._precopy_ready({"b"})
+    previous = Mock(spec=Future)
+    previous.done.return_value = False
+    transfer._guarded_reads = previous, transfer._read_done
+    assert transfer._read_done["b"] is transfer._read_done["b2"] is first.consumed
+    assert transfer._read_done["d"] is last.consumed
     first.consumed.set()
-    assert transfer._precopy_ready({"b"})
-    assert not transfer._precopy_ready({"b", "d"})
-    assert not transfer._precopy_ready({"missing"})
+    transfer._wait_for_previous_reads("b")
+    previous.result.assert_not_called()
+    assert not last.consumed.is_set()
+    transfer._wait_for_previous_reads("missing")
+    previous.result.assert_called_once_with()
 
 
 @pytest.mark.parametrize("fail", [False, True])

@@ -24,9 +24,6 @@ class PoolPDWorker:
         self._write_group = extra.get("producer_save_layers", 1)
         if type(self._write_group) is not int or not 1 <= self._write_group <= 64:
             raise ValueError("producer_save_layers must be an integer in [1, 64]")
-        self._use_bulk = extra.get("producer_fused_precopy", False)
-        if not isinstance(self._use_bulk, bool):
-            raise ValueError("producer_fused_precopy must be a boolean")
         self._enable_overlap = extra.get("producer_prefix_overlap", False)
         if not isinstance(self._enable_overlap, bool):
             raise ValueError("producer_prefix_overlap must be a boolean")
@@ -177,7 +174,7 @@ class PoolPDWorker:
         # A restore can fill checkpoint pages progressively. In that case the
         # original demand-load ordering and per-layer pre-copy must be preserved.
         write_only = (
-            (self._write_group > 1 or self._use_bulk or self._enable_overlap)
+            (self._write_group > 1 or self._enable_overlap)
             and self.pool.kv_role == "kv_producer"
             and self.transfer.layerwise
             and not metadata.receives
@@ -185,7 +182,6 @@ class PoolPDWorker:
             and not any(r.load_spec is not None and r.load_spec.can_load for r in metadata.pool.requests)
         )
         self.transfer._group_size = self._write_group if write_only else 1
-        self.transfer._bulk_precopy = self._use_bulk and write_only
         self._overlap_prefix = (
             self._enable_overlap
             and write_only

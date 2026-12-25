@@ -1348,7 +1348,6 @@ layerwise prefill with replicated MLA caches. Keep the existing model-specific
   "prefer_local_allocation": true,
   "coalesce_layer_writes": true,
   "producer_save_layers": 3,
-  "producer_fused_precopy": true,
   "producer_prefix_overlap": true
 }
 ```
@@ -1363,8 +1362,6 @@ All new switches default to `false`. The group size defaults to one layer.
   a single object, owner and registered buffer.
 - `producer_save_layers` accepts integers from 1 through 64. Larger groups reduce
   submissions but delay the first send. The last group can be shorter.
-- `producer_fused_precopy` copies all pending Mamba states together when the
-  required source pages are ready. Otherwise the runner copies each layer separately.
 - `producer_prefix_overlap` allows the next tail of the same request to start
   while the preceding prefix is published. It requires PP=1. A conflicting
   write or block reuse waits for the previous publication. Steps that load

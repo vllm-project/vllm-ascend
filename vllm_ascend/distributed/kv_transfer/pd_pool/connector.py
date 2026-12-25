@@ -173,15 +173,7 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         if transfer.layerwise:
             transfer.load_layer(layer_name)
             if self._mamba_state is not None:
-                bulk_copy = getattr(self._mamba_state, "try_bulk_precopy", None)
-                if (
-                    getattr(transfer, "_bulk_precopy", False)
-                    and bulk_copy is not None
-                    and bulk_copy(transfer._precopy_ready)
-                ):
-                    self._mamba_state = None
-                else:
-                    self._mamba_state.do_mamba_copy_for_layer(layer_name)
+                self._mamba_state.do_mamba_copy_for_layer(layer_name)
 
     def prepare_mamba_state_copy(self, model_state):
         if not self.requires_mamba_state_copy_after_layer_load:
