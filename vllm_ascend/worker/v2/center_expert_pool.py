@@ -35,12 +35,12 @@ def build_roles(batch, protected_positions: int, verify_width: int, padded_rows:
         drafts = 0 if counts is None else int(counts[i])
         if not 0 <= drafts < verify_width:
             raise ValueError("Draft count exceeds the configured verification width")
-        if drafts == 0 or drafts + 1 <= protected_positions:
+        if drafts == 0:
             continue
         start = end - drafts - 1
         if start < begin:
             raise ValueError("Verification extends before the scheduled request")
-        split = start + protected_positions
+        split = min(start + protected_positions, end)
         roles[start:split] = CONTRIBUTOR
         roles[split:end] = RESTRICTED
     return roles
@@ -201,7 +201,7 @@ class CenterExpertPool:
         protected = self.protected_positions
         valid = (
             ~prefills
-            & (widths > protected)
+            & (widths > 1)
             & (widths <= self.verify_width)
             & (starts >= 0)
             & (ends - widths >= starts)

@@ -549,18 +549,33 @@ def test_deepgemm_without_mega_gate_keeps_native_routes(monkeypatch, pool_module
     assert router._compute_routing(prepared.hidden_states, prepared.router_logits, None) is native
 
 
-def test_adaptive_roles_use_actual_admitted_drafts_without_host_copy(monkeypatch, pool_module, routing_runtime):
+@pytest.mark.parametrize("adaptive", [False, True])
+@pytest.mark.parametrize(
+    "protected,expected",
+    [
+        (1, [1, 2, 0, 1, 2, 2, 2]),
+        (2, [1, 1, 0, 1, 1, 2, 2]),
+        (3, [1, 1, 0, 1, 1, 1, 2]),
+    ],
+)
+def test_roles_use_actual_verification_widths(monkeypatch, pool_module, adaptive, protected, expected):
     monkeypatch.setitem(
         sys.modules, "vllm.utils.torch_utils", SimpleNamespace(async_tensor_h2d=lambda x, **kwargs: torch.as_tensor(x))
     )
-    pool = make_pool(pool_module, routing_runtime)
-    request_batch = batch([0, 4, 8, 12], [3, 3, 3], padded=12)
-    request_batch.num_draft_tokens = 2
-    request_batch.num_admitted_draft_tokens = None
-    request_batch.query_start_loc = torch.tensor([0, 1, 4, 5], dtype=torch.int32)
-    request_batch.cu_num_logits = torch.tensor([0, 1, 4, 5], dtype=torch.int32)
+    pool = pool_module.CenterExpertPool("cpu", 12, 4, 1, protected_positions=protected, suffix_experts=1)
+    # A fully protected block still votes. The adjacent decode-only row never does.
+    bounds = [0, 2, 3, 7]
+    if adaptive:
+        # Only device offsets reflect admitted drafts after reallocation.
+        request_batch = batch([0, 4, 8, 12], [3, 3, 3], padded=12)
+        request_batch.num_draft_tokens = 4
+        request_batch.num_admitted_draft_tokens = None
+        request_batch.query_start_loc = torch.tensor(bounds, dtype=torch.int32)
+        request_batch.cu_num_logits = request_batch.query_start_loc
+    else:
+        request_batch = batch(bounds, [1, 0, 3], padded=12)
     pool.prepare(request_batch)
-    assert pool.roles[:12].tolist() == [0, 1, 2, 2] + [0] * 8
+    assert pool.roles[:12].tolist() == expected + [0] * 5
 
 
 @pytest.mark.parametrize(
