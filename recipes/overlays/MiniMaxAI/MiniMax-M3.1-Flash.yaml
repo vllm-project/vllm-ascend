@@ -52,6 +52,12 @@ strategy_hardware:
     ascend_910c: supported
     ascend_950dt_8x: supported
     ascend_910b: supported
+strategy_overrides:
+  single_node_tp:
+    hardware_overrides:
+      ascend_910c:
+        # Keep the 16-NPU layout when preset=baseline skips the tuned preset.
+        extra_args: [--data-parallel-size, '4', --enable-expert-parallel]
 features:
   spec_decoding:
     # Presets can replace this default for a specific role or disable DSpark.
@@ -1660,10 +1666,11 @@ guide_sections:
     Use the [W4A8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8)
     and `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3-openeuler` on every A3 host.
 
-    For the tutorial's single-node baseline, select **A3 W4A8 single node (TP4, DP4)**
-    and set `LOCAL_IP`. Four TP4 replicas use all 16 logical NPUs and share the
-    API on port 11223. The generic **Baseline** option (`preset=baseline`)
-    omits DP4 and expert parallelism.
+    The single-node baseline for A3 W4A8 uses four TP4 replicas (DP4) with
+    expert parallelism across 16 logical NPUs. Select **Baseline** (`preset=baseline`)
+    for the untuned command. To use the tutorial's tuning with the same layout,
+    keep the default **A3 W4A8 single node (TP4, DP4)** preset and set `LOCAL_IP`.
+    The default preset serves the API on port 11223.
 
     For regular PD, select INT8 KV with or without the MemCache pool.
     For a 1M context, select the dedicated BF16 KV preset.
