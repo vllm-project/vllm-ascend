@@ -1233,6 +1233,10 @@ class AscendSharedExperts:
                 quant_mode="dynamic",
             )
         else:
+            supports_tuning = get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS)
+            # A5 validates a positive finite clamp even in standard (split gate/up) mode.
+            # The largest float32 value leaves finite activations unclipped.
+            standard_swiglu = not supports_tuning and self.swiglu_limit == 0.0
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
                 x=submitted_gate_up.gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
@@ -1243,13 +1247,9 @@ class AscendSharedExperts:
                 group_index=None,
                 activate_left=True,
                 quant_mode=1,
-                swiglu_mode=1,
-                clamp_limit=self.swiglu_limit,
-                **(
-                    {}
-                    if not get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS)
-                    else {"glu_alpha": self.swiglu_alpha, "glu_bias": self.swiglu_beta}
-                ),
+                swiglu_mode=0 if standard_swiglu else 1,
+                clamp_limit=torch.finfo(torch.float32).max if standard_swiglu else self.swiglu_limit,
+                **({"glu_alpha": self.swiglu_alpha, "glu_bias": self.swiglu_beta} if supports_tuning else {}),
             )
         self._wait_for_routed_stage(
             milestones,

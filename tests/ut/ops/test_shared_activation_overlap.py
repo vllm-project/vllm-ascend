@@ -36,6 +36,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.namespace: dict[str, Any] = {
             "torch": SimpleNamespace(
                 float32="fp32",
+                finfo=lambda dtype: SimpleNamespace(max=3.4028234663852886e38),
                 float16="fp16",
                 bfloat16="bf16",
                 int8="int8",
@@ -288,6 +289,28 @@ class TestSharedActivationOverlap(unittest.TestCase):
                         bias=None,
                         output_dtype=submitted.hidden_states.dtype,
                     )
+
+    def test_shared_int_swiglu_mode(self):
+        shared = self.make_shared_executor()
+        path = self.namespace["SharedExpertMLPPath"].A8_INT_FUSED
+        op = self.namespace["torch"].ops._C_ascend.npu_dequant_swiglu_quant
+        shared.swiglu_alpha, shared.swiglu_beta = 1.0, 0.0
+        for tuning, limit, mode in ((False, 0.0, 0), (False, 7.0, 1), (True, 0.0, 1)):
+            with self.subTest(tuning=tuning, limit=limit):
+                self.namespace["get_current_hardware_profile"] = lambda tuning=tuning: SimpleNamespace(
+                    supports=lambda _: tuning
+                )
+                shared.swiglu_limit = limit
+                routed = self.run_routed("AllGatherCommImpl", quant_type=self.quant_type.W8A8)
+                self.assert_shared_schedule(
+                    shared,
+                    routed,
+                    path,
+                    ["wait_event", "npu_dequant_swiglu_quant", "wait_event", "quant_down", "output_gate"],
+                )
+                self.assertEqual(op.call_args.kwargs["swiglu_mode"], mode)
+                self.assertEqual(op.call_args.kwargs["clamp_limit"], limit if mode else 3.4028234663852886e38)
+                self.assertEqual("glu_alpha" in op.call_args.kwargs, tuning)
 
     def test_shared_mxfp_activation_quant_waits_for_gmm2_and_down_waits_for_combine(self):
         shared = self.make_shared_executor()
