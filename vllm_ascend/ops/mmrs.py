@@ -221,8 +221,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         self, x: torch.Tensor, *, token_indices: torch.Tensor | slice | None = None
     ) -> bool:
         """Check whether the selected PCP rows can use the fused projection."""
-        if x.device.type != "npu" or torch.is_grad_enabled():
-            return False
         metadata = self._get_attention_metadata()
         if getattr(metadata, "num_spec_decodes", 0) != 0:
             return False
