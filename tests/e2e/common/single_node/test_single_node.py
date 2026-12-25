@@ -20,6 +20,7 @@ from vllm.utils.network_utils import get_ip
 
 from tests.e2e.common.glm53flash_comm_res import prepare_comm_resources
 from tests.e2e.common.multi_node.utils import get_net_interface
+from tests.e2e.common.prefix_cache_performance import run_apc_performance_round, validate_apc_performance_pair
 from tests.e2e.common.prefix_cache_probe import (
     APCProbeClient,
     assert_same_output,
@@ -895,11 +896,6 @@ def _openai_server(config: SingleNodeConfig, server_cmd: list[str], extra_envs: 
 
 
 async def _run_apc_pair(config: SingleNodeConfig) -> None:
-    from tests.e2e.common.prefix_cache_performance import (
-        run_apc_performance_round,
-        validate_apc_performance_pair,
-    )
-
     assert "--enable-chunked-prefill" in config.server_cmd and "--no-enable-chunked-prefill" not in config.server_cmd, (
         "The paired APC case requires chunked prefill on both arms"
     )

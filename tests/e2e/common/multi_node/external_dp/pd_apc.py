@@ -28,6 +28,7 @@ from tests.e2e.common.multi_node.external_dp.runtime import (
 )
 from tests.e2e.common.multi_node.external_dp.utils import wait_http_unready
 from tests.e2e.common.multi_node.utils import ProxyServer
+from tests.e2e.common.prefix_cache_performance import run_apc_performance_round, validate_apc_performance_pair
 from tests.e2e.common.prefix_cache_probe import (
     APCProbeClient,
     CacheGeometry,
@@ -397,8 +398,6 @@ async def run_pd_apc(
                 if current_node == 0:
                     launcher.wait_ready()
                     if performance:
-                        from tests.e2e.common.prefix_cache_performance import run_apc_performance_round
-
                         perf_args = {**options["performance_args"], "apc_enabled": enabled[0]}
                         with requests.Session() as session:
                             p_geometry = cache_geometry(prefill, session)
@@ -452,8 +451,6 @@ async def run_pd_apc(
 
     if current_node == 0:
         if performance:
-            from tests.e2e.common.prefix_cache_performance import validate_apc_performance_pair
-
             validate_apc_performance_pair(
                 phase_results["off"], phase_results["on"], options["performance_args"], output_dir=output_dir
             )
