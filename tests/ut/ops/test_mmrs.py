@@ -317,9 +317,10 @@ def test_non_parallel_input_is_split_before_fallback(harness):
 def test_config_switch_disables_fusion(harness):
     # enable_mmrs_fusion=false is the explicit opt-out (escape hatch) for
     # deployments where another MC2-family operator holds the AI CPU (KFC)
-    # comm resources and the fused kernel fails with 507018. The op stays
-    # installed so aligned decode batches keep the sharded direct write;
-    # every batch falls back to plain MM + ReduceScatter.
+    # comm resources and the fused kernel fails with 507018. The static gate
+    # marks the op disabled (the DeepSeek model then skips installing it,
+    # matching the workaround verified in the issue), and any installed op
+    # stays on the plain MM + ReduceScatter fallback for every batch.
     h = harness
     ascend_config = SimpleNamespace(enable_mmrs_fusion=False)
     with patch.object(mmrs, "get_ascend_config", return_value=ascend_config):
