@@ -53,8 +53,6 @@ from vllm.v1.worker.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
@@ -1446,7 +1444,7 @@ class MooncakeLayerwiseConnectorWorker:
                 and (
                     (
                         self.pd_head_ratio > 1
-                        and (isinstance(layer_kv_cache_spec, (FullAttentionSpec, SlidingWindowSpec)))
+                        and isinstance(layer_kv_cache_spec, AttentionSpec)
                     )
                     or self.enable_kv_quant
                     or self.enable_c8_quant
@@ -1929,7 +1927,7 @@ class MooncakeLayerwiseConnectorWorker:
             if layer_name not in self.sparse_sfa_c8_layers and (
                 (
                     self.pd_head_ratio != 1
-                    and (isinstance(self.kv_cache_specs[layer_group_idx], (FullAttentionSpec, SlidingWindowSpec)))
+                    and isinstance(self.kv_cache_specs[layer_group_idx], AttentionSpec)
                     and send_task.group_num_blocks[layer_group_idx] > 0
                 )
                 or (self.enable_c8_quant and self.current_layer in self.vllm_config.quant_config.c8_quant_layers)
