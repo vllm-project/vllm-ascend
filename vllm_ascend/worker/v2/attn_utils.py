@@ -19,7 +19,7 @@
 
 
 import math
-from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
@@ -47,6 +47,7 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheSpec,
     KVQuantMode,
     MambaSpec,
@@ -77,7 +78,6 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
     SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_interface import (
@@ -116,8 +116,6 @@ from vllm_ascend.worker.utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
     from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -608,17 +606,6 @@ def build_attn_state(
     return attn_state
 
 
-def _get_layer_kv_cache_specs(
-    kv_cache_config: KVCacheConfig,
-    shared_layers: Collection[str] = (),
-) -> dict[str, KVCacheSpec]:
-    return {
-        name: spec
-        for group in kv_cache_config.kv_cache_groups
-        for name, spec in get_group_layer_layouts(group, excluded_layers=shared_layers).items()
-    }
-
-
 def _get_attention_kv_cache_dims(
     layer_name: str,
     kv_cache_spec: AttentionSpec,
@@ -869,6 +856,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
 def allocate_shared_attention_kv_cache(
     kv_cache_config: KVCacheConfig,
     allocate: Callable[[int], torch.Tensor],
+    layer_kv_cache_spec: Mapping[str, KVCacheSpec],
 ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """Materialize overlay descriptors as contiguous K/V views of one pool.
 
@@ -881,7 +869,6 @@ def allocate_shared_attention_kv_cache(
     upstream permits alignment padding that this K/V split cannot consume.
     """
     descriptors = kv_cache_config.kv_cache_tensors
-    specs = _get_layer_kv_cache_specs(kv_cache_config)
     sizes = {descriptor.size for descriptor in descriptors}
     if len(sizes) != 1 or kv_cache_config.num_blocks <= 0:
         raise ValueError("Shared attention KV cache requires one nonempty backing allocation.")
@@ -889,7 +876,7 @@ def allocate_shared_attention_kv_cache(
     regions: dict[str, tuple[int, int]] = {}
     for descriptor in descriptors:
         for index, name in enumerate(descriptor.layers):
-            spec = specs[name]
+            spec = layer_kv_cache_spec[name]
             layer_size = kv_cache_config.num_blocks * spec.page_size_bytes
             start = descriptor.offset + index * descriptor.layer_stride
             if descriptor.layer_stride != layer_size or descriptor.block_stride != spec.page_size_bytes:
@@ -929,7 +916,9 @@ def _allocate_kv_cache(
     kv_cache_raw_tensors: dict[str, Any] = {}
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_layers)
+    layer_kv_cache_spec: dict[str, KVCacheSpec] = {}
+    for group in kv_cache_config.kv_cache_groups:
+        layer_kv_cache_spec.update(get_group_layer_layouts(group, excluded_layers=shared_layers))
     reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
     if reuse_layout is not None:
         if any(not getattr(spec, "supports_layerwise_reuse", True) for spec in layer_kv_cache_spec.values()):
@@ -948,6 +937,7 @@ def _allocate_kv_cache(
         return allocate_shared_attention_kv_cache(
             kv_cache_config,
             lambda size: _allocate_int8_cache_tensor(size, alignment, device),
+            layer_kv_cache_spec=layer_kv_cache_spec,
         )
     has_mamba = any(isinstance(spec, MambaSpec) for spec in layer_kv_cache_spec.values())
     has_attention = any(isinstance(spec, AttentionSpec) for spec in layer_kv_cache_spec.values())
@@ -1323,10 +1313,6 @@ def _runtime_cache_groups(
             yield group, group.kernel_block_size or kernel_block_sizes[group.kv_cache_group_id]
 
 
-def _get_layer_kv_cache_spec(group_spec: KVCacheSpec, layer_name: str) -> KVCacheSpec:
-    return group_spec.kv_cache_specs[layer_name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
-
-
 def _uses_contiguous_cache_components(backend: Any, layer_spec: KVCacheSpec) -> bool:
     hook = getattr(backend, "uses_contiguous_cache_components", None)
     return bool(hook(layer_spec)) if callable(hook) else bool(hook)
@@ -1360,10 +1346,9 @@ def _has_contiguous_cache_in_cross_group_slot(
         for name in names
     }
     return bool(shared_layers) and any(
-        name in shared_layers
-        and _uses_contiguous_cache_components(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
+        not shared_layers.isdisjoint(group.layer_names)
+        and _uses_contiguous_cache_components(group.backend, group.kv_cache_spec)
         for group in attn_groups
-        for name in group.layer_names
     )
 
 
@@ -1398,11 +1383,10 @@ def create_kv_cache_runtime_views(
 
     caches: dict[str, Any] = {}
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
-        spec = group.kv_cache_spec
+        layer_spec = group.kv_cache_spec
         backend = group.backend
         get_shapes_and_dtypes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
         for name in group.layer_names:
-            layer_spec = _get_layer_kv_cache_spec(spec, name)
             descriptor, num_blocks, start, raw = _slice_layer(name, layer_spec)
             if get_shapes_and_dtypes is not None:
                 cache_shapes, dtypes = get_shapes_and_dtypes(
@@ -1595,9 +1579,7 @@ def _has_compatible_unified_cache_layout(
     if not (layout.is_layer_compact and layout.is_block_compact):
         return False
     return not any(
-        getattr(spec, "store_on_host", False)
-        for group in kv_cache_groups
-        for spec in get_group_layer_layouts(group).values()
+        getattr(spec, "store_on_host", False) for group in kv_cache_groups for spec in group.kv_cache_specs.values()
     )
 
 
@@ -1647,11 +1629,7 @@ def _can_use_unified_kv_cache(
         )
     if not _has_compatible_unified_cache_layout(kv_cache_config.kv_cache_groups, layout):
         return False
-    if not all(
-        _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
-        for group in attn_groups
-        for name in group.layer_names
-    ):
+    if not all(_supports_kv_cache_runtime_views(group.backend, group.kv_cache_spec) for group in attn_groups):
         return False
     return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups)
 
@@ -1761,7 +1739,6 @@ def _reshape_kv_cache_v2(
         raise ValueError("Reshape KV cache requires KVCacheConfig.")
 
     vllm_config = get_current_vllm_config()
-    layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_kv_cache_layers)
     kv_caches: dict[str, Any] = {}
     # Qwen4 QSA hybrids (Qwen3.8 Flash Next) reconstruct every owner's
     # view from the same deterministic layout that _allocate_kv_cache used:
@@ -1770,8 +1747,15 @@ def _reshape_kv_cache_v2(
         kv_cache_config.kv_cache_groups,
         kv_cache_config.num_blocks,
     )
+    specs_by_group = [
+        group.kv_cache_specs
+        if isinstance(group, KVCacheGroup)
+        else get_group_layer_layouts(group, excluded_layers=shared_kv_cache_layers)
+        for group in kv_cache_config.kv_cache_groups
+    ]
     for group, selected_kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         group_spec = group.kv_cache_spec
+        layer_specs = specs_by_group[group.kv_cache_group_id]
         kernel_block_size = selected_kernel_block_size
         if (
             isinstance(group_spec, AttentionSpec)
@@ -1789,7 +1773,7 @@ def _reshape_kv_cache_v2(
             if layer_name in shared_kv_cache_layers:
                 continue
 
-            kv_cache_spec = layer_kv_cache_spec[layer_name]
+            kv_cache_spec = layer_specs[layer_name]
 
             if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
                 kv_caches[layer_name] = _reshape_packed_attention_cache(
