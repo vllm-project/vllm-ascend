@@ -104,6 +104,8 @@ def can_use_fast_moe_init_routing_mxfp8(
         return False
 
     m_tokens, hidden_dim = hidden_states.shape
+    if topk_ids.shape[0] != m_tokens:
+        return False
     top_k = topk_ids.shape[1]
     n_pairs = m_tokens * top_k
     if n_pairs <= 0 or n_pairs > _MAX_FAST_PAIRS or active_num != n_pairs:

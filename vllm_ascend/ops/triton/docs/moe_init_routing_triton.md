@@ -53,11 +53,11 @@
 ## Constraints
 
 - Both wrappers require contiguous 2D inputs (`topk_ids` / `sorted_indices` `int32`), and are gated at the MoE dispatcher caller (`TokenDispatcherWithAllGather`) to Ascend A5 DeepSeek-V4.1 models via `is_deepseek_v41_vllm_config()`.
-- `fast_moe_init_routing_mxfp8`: requires `expert_tokens_num_flag=True`, `expert_tokens_num_type=1`, `active_expert_range == [0, expert_num]`, `0 < M * K <= 512`, `active_num == M * K`, `H % 128 == 0`, and `expert_num > 0`.
+- `fast_moe_init_routing_mxfp8`: requires `topk_ids.shape[0] == hidden_states.shape[0]`, `expert_tokens_num_flag=True`, `expert_tokens_num_type=1`, `active_expert_range == [0, expert_num]`, `0 < M * K <= 512`, `active_num == M * K`, `H % 128 == 0`, and `expert_num > 0`.
 - `fast_moe_unpermute`: requires `EP=0` (`num_experts_local == num_experts`, no negative/dropped indices), `permuted_tokens` and `probs` in `bfloat16`, `0 < M <= 64`, and `H > 0` with `H % 1280 == 0`.
 - **JIT specialization and recompilation risk**:
-    - `_fast_moe_gather_sort_mxfp8_kernel`: `H4`, `SF4`, `K`, `NUM_PROGS=48`, and `E_PER_PROG` are fixed by the model architecture (Target `H=5120, K=6, E=384` and Drafter `H=5120, K=3, E=128`), and `MAX_N` is bucketed into at most 3 values `{64, 128, 512}`, yielding at most 6 compile variants total with zero runtime recompilation across arbitrary `N <= 512`.
-    - `_fast_moe_unpermute_kernel`: `H` and `K` are fixed by the model architecture and `BLOCK_H` is chosen from `{1280, 2560, 5120}` (at most 2 variants for `H=5120`), yielding at most 4 compile variants total with no warmup needed beyond standard ACLGraph capture.
+    - `_fast_moe_gather_sort_mxfp8_kernel`: `H4`, `SF4`, `K`, `NUM_PROGS=48`, and `E_PER_PROG` are fixed by the model architecture (Target `H=5120, K=6, E=384` and Drafter `H=5120, K=3, E=128`), and `MAX_N` is bucketed into `{64, 128, 512}`. Because `n_val` is a runtime integer subject to Triton's default integer specialization and neither kernel is registered in Ascend JIT warmup, distinct alignment patterns for `N <= 512` may trigger a one-time JIT compilation on first use; under `FULL_DECODE_ONLY`, captured decode batch sizes compile during ACLGraph capture and incur no recompilation during graph replay.
+    - `_fast_moe_unpermute_kernel`: `H` and `K` are fixed by the model architecture and `BLOCK_H` is chosen from `{1280, 2560, 5120}` (at most 2 constexpr variants for `H=5120`); likewise not registered in Ascend JIT warmup, so compilation happens on first encounter or during ACLGraph capture.
 
 ## Origin and Differences
 

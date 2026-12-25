@@ -98,6 +98,23 @@ class TestDSV41GuardsAndTritonRouting(unittest.TestCase):
             )
         )
 
+        # Reject mismatched token counts between hidden_states and topk_ids
+        short_topk = torch.zeros((3, 6), dtype=torch.int32)
+        self.assertFalse(
+            tri_mod.can_use_fast_moe_init_routing_mxfp8(
+                x_bf16,
+                short_topk,
+                scale=None,
+                active_num=24,
+                expert_num=384,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[0, 384],
+                quant_mode=3,
+                act_quant_type=torch.float8_e4m3fn,
+            )
+        )
+
         # Reject non-zero active_expert_range start (EP > 1)
         self.assertFalse(
             tri_mod.can_use_fast_moe_init_routing_mxfp8(

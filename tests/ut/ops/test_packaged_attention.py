@@ -242,3 +242,117 @@ def test_repo_mqsmla_compute_adapter_routes_mode4(monkeypatch):
     assert kw["ori_kv"] is kv and kw["metadata"] is metadata
     assert kw["rope_head_dim"] == 64 and kw["softmax_scale"] == 0.5
     assert kw["topk_value_mode"] == 1
+
+
+def test_mode4_tp1_falls_back_to_dsl_mode1_when_repo_ops_missing(monkeypatch):
+    meta_calls = {}
+    compute_calls = {}
+
+    def fake_dsl_metadata(*args, **kwargs):
+        meta_calls["kwargs"] = kwargs
+        return torch.zeros(1024, dtype=torch.int32)
+
+    def fake_dsl_attention(q, **kwargs):
+        compute_calls["q"] = q
+        compute_calls["kwargs"] = kwargs
+
+    monkeypatch.setattr(ops, "_try_get_repo_mqsmla_ops", lambda: None)
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (fake_dsl_attention, fake_dsl_metadata))
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+
+    lengths = torch.zeros((4, 1), dtype=torch.int32)
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    meta = torch.ops.vllm_ascend.mixed_quant_sparse_flash_mla_metadata(
+        lengths,
+        lengths,
+        cu_seqlens_q=cu,
+        num_heads_q=64,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=4,
+    )
+    assert meta.shape == (1024,)
+    assert meta_calls["kwargs"]["quant_mode"] == 1
+
+    q = torch.zeros((3, 64, 512), dtype=torch.bfloat16)
+    kv = torch.zeros((2, 128, 1, 544), dtype=torch.uint8)
+    out, lse = ops._mixed_quant_sparse_flash_mla_impl(
+        q,
+        ori_kv=kv,
+        metadata=meta,
+        quant_mode=4,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        return_softmax_lse=False,
+    )
+    assert out.shape == q.shape and lse.shape == (0,)
+    assert compute_calls["q"] is q
+    assert compute_calls["kwargs"]["quant_mode"] == 1
+
+
+def test_mode4_sharded_heads_raise_clear_error_when_repo_ops_missing(monkeypatch):
+    monkeypatch.setattr(ops, "_try_get_repo_mqsmla_ops", lambda: None)
+    lengths = torch.zeros((4, 1), dtype=torch.int32)
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="cann_ops_transformer.mixed_quant_sparse_flash_mla"):
+        torch.ops.vllm_ascend.mixed_quant_sparse_flash_mla_metadata(
+            lengths,
+            lengths,
+            cu_seqlens_q=cu,
+            num_heads_q=8,
+            num_heads_kv=1,
+            head_dim=512,
+            quant_mode=4,
+        )
+
+    q = torch.zeros((3, 8, 512), dtype=torch.bfloat16)
+    kv = torch.zeros((2, 128, 1, 544), dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="cann_ops_transformer.mixed_quant_sparse_flash_mla"):
+        ops._mixed_quant_sparse_flash_mla_impl(
+            q,
+            ori_kv=kv,
+            quant_mode=4,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+        )
+
+
+def test_non_mode4_routes_both_metadata_and_compute_to_dsl(monkeypatch):
+    repo_called = False
+
+    def fail_repo(*args, **kwargs):
+        nonlocal repo_called
+        repo_called = True
+        raise AssertionError("repo_ops should not be used for non-mode-4 calls")
+
+    dsl_meta_kw = {}
+    dsl_compute_kw = {}
+
+    def fake_dsl_metadata(*args, **kwargs):
+        dsl_meta_kw.update(kwargs)
+        return torch.zeros(1024, dtype=torch.int32)
+
+    def fake_dsl_attention(q, **kwargs):
+        dsl_compute_kw.update(kwargs)
+
+    monkeypatch.setattr(ops, "_try_get_repo_mqsmla_ops", lambda: (fail_repo, fail_repo))
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (fake_dsl_attention, fake_dsl_metadata))
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+
+    lengths = torch.zeros((4, 1), dtype=torch.int32)
+    meta = torch.ops.vllm_ascend.mixed_quant_sparse_flash_mla_metadata(
+        lengths,
+        lengths,
+        num_heads_q=64,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=1,
+    )
+    assert meta.shape == (1024,)
+    assert dsl_meta_kw["quant_mode"] == 1
+
+    q = torch.zeros((3, 64, 512), dtype=torch.bfloat16)
+    kv = torch.zeros((2, 128, 1, 544), dtype=torch.uint8)
+    ops._mixed_quant_sparse_flash_mla_impl(q, ori_kv=kv, metadata=meta, quant_mode=1)
+    assert dsl_compute_kw["quant_mode"] == 1
+    assert not repo_called

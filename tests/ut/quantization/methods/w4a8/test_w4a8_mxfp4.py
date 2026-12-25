@@ -651,6 +651,19 @@ class TestAscendW4A8MXFP4MoEMethod(TestBase):
         self.assertEqual(tuple(layer.w13_weight.shape), original_shape)
         self.assertFalse(hasattr(layer, "_mxfp4_transformed"))
 
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")
+    def test_restore_rejects_tp_fused_mlp_packed_weights_without_mutation(self, mock_npu):
+        layer = self._make_moe_layer()
+        layer._mxfp4_transformed = True
+        layer._tp_fused_mlp_cfg = (384, 5120, 288)
+        orig_w13_shape = tuple(layer.w13_weight.shape)
+        orig_w2_shape = tuple(layer.w2_weight.shape)
+        with self.assertRaisesRegex(RuntimeError, "TP-MoE fused MLP"):
+            self.scheme.restore_weights_for_rl_loading(layer)
+        self.assertEqual(tuple(layer.w13_weight.shape), orig_w13_shape)
+        self.assertEqual(tuple(layer.w2_weight.shape), orig_w2_shape)
+        mock_npu.npu_format_cast.assert_not_called()
+
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.get_current_vllm_config")
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.use_cann_megamoe", return_value=False)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4.torch_npu")

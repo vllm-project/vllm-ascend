@@ -36,11 +36,44 @@ def _get_repo_mqsmla_ops():
     return namespace.mixed_quant_sparse_flash_mla, namespace.mixed_quant_sparse_flash_mla_metadata
 
 
+_STOCK_MQSMLA_LOCAL_Q_HEADS = 64
+
+
 def _try_get_repo_mqsmla_ops():
     try:
         return _get_repo_mqsmla_ops()
     except (ImportError, AttributeError, RuntimeError):
         return None
+
+
+def _resolve_mqsmla_backend(quant_mode: int, num_heads_q: int):
+    """Select a matching backend and quant_mode for both mqsmla metadata and compute.
+
+    For ``quant_mode == 4`` (A5 packed mixed FP8/FP4 cache):
+      * Prefer ``cann_ops_transformer`` (mode-1 metadata scheduler, mode-4 compute)
+        whenever available.
+      * When ``cann_ops_transformer`` is unavailable and ``num_heads_q == 64``
+        (stock TP=1), fall back to the pinned ``cannbot-arena-net-ops`` DSL ops
+        with ``quant_mode=1`` for both metadata and compute.
+      * When ``cann_ops_transformer`` is unavailable and ``num_heads_q != 64``
+        (sharded heads, TP > 1), raise a clear dependency error.
+
+    For all other ``quant_mode`` values, route both metadata and compute to the
+    DSL ops with the caller's ``quant_mode`` unchanged.
+    """
+    if quant_mode == 4:
+        repo_ops = _try_get_repo_mqsmla_ops()
+        if repo_ops is not None:
+            return "repo", repo_ops, quant_mode
+        if num_heads_q != _STOCK_MQSMLA_LOCAL_Q_HEADS:
+            raise RuntimeError(
+                f"MixedQuantSparseFlashMla with sharded Q heads (num_heads_q={num_heads_q}, TP > 1) "
+                "requires cann_ops_transformer.mixed_quant_sparse_flash_mla (quant_mode=4), "
+                "which is unavailable in this environment. The fallback cannbot-arena-net-ops "
+                f"DSL operator only supports num_heads_q={_STOCK_MQSMLA_LOCAL_Q_HEADS} with quant_mode=1."
+            )
+        return "dsl", _get_dsl_ops("mixed_quant_sparse_flash_mla"), 1
+    return "dsl", _get_dsl_ops("mixed_quant_sparse_flash_mla"), quant_mode
 
 
 @cache
@@ -570,18 +603,17 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
     ori_win_left: int = -1,
     ori_win_right: int = -1,
 ):
-    """Generate the core task table through the ops-transformer operator."""
-    has_cmp = bool(has_cmp_kv)
-    resolved_batch = batch_size
-    if resolved_batch is None and cu_seqlens_q is not None:
-        resolved_batch = cu_seqlens_q.shape[0] - 1
-    # Mode 4 (packed FP8/FP4) shares the mode 1 metadata scheduler. CANN
-    # 9.3.0.P253's ACLNN metadata entry accepts quant_mode in [1, 3].
-    metadata_quant_mode = 1 if quant_mode in (1, 4) else quant_mode
-    repo_ops = _try_get_repo_mqsmla_ops()
-    if repo_ops is not None:
-        _, repo_metadata = repo_ops
-        return repo_metadata(
+    """Generate the core task table through the selected mqsmla backend."""
+    backend, (_, metadata_op), resolved_quant_mode = _resolve_mqsmla_backend(quant_mode, num_heads_q)
+    if backend == "repo":
+        has_cmp = bool(has_cmp_kv)
+        resolved_batch = batch_size
+        if resolved_batch is None and cu_seqlens_q is not None:
+            resolved_batch = cu_seqlens_q.shape[0] - 1
+        # Mode 4 (packed FP8/FP4) shares the mode 1 metadata scheduler. CANN
+        # 9.3.0.P253's ACLNN metadata entry accepts quant_mode in [1, 3].
+        metadata_quant_mode = 1 if resolved_quant_mode == 4 else resolved_quant_mode
+        return metadata_op(
             num_heads_q=num_heads_q,
             num_heads_kv=num_heads_kv,
             head_dim=head_dim,
@@ -610,9 +642,7 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
             has_cmp_kv=has_cmp,
         )
 
-    _, dsl_metadata = _get_dsl_ops("mixed_quant_sparse_flash_mla")
-
-    return dsl_metadata(
+    return metadata_op(
         ori_topk_length,
         cmp_topk_length,
         cu_seqlens_q=cu_seqlens_q,
@@ -626,7 +656,7 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
         num_heads_q=num_heads_q,
         num_heads_kv=num_heads_kv,
         head_dim=head_dim,
-        quant_mode=metadata_quant_mode,
+        quant_mode=resolved_quant_mode,
         layout_q=layout_q,
         layout_kv=layout_kv,
         has_ori_kv=has_ori_kv,
@@ -657,43 +687,41 @@ def _mixed_quant_sparse_flash_mla_impl(
     layout_kv="PA_BBND",
     return_softmax_lse=False,
 ):
-    """Run the ops-transformer DSL for mode 4, else the external package."""
-    if quant_mode == 4:
-        repo_ops = _try_get_repo_mqsmla_ops()
-        if repo_ops is not None:
-            repo_attention, _ = repo_ops
-            return repo_attention(
-                q,
-                quant_mode,
-                ori_kv=ori_kv,
-                cmp_kv=cmp_kv,
-                ori_sparse_indices=ori_sparse_indices,
-                cmp_sparse_indices=cmp_sparse_indices,
-                ori_block_table=ori_block_table,
-                cmp_block_table=cmp_block_table,
-                cu_seqlens_q=cu_seqlens_q,
-                seqused_q=seqused_q,
-                seqused_ori_kv=seqused_ori_kv,
-                seqused_cmp_kv=seqused_cmp_kv,
-                ori_topk_length=ori_topk_length,
-                cmp_topk_length=cmp_topk_length,
-                sinks=sinks,
-                metadata=metadata,
-                rope_head_dim=64,
-                softmax_scale=softmax_scale,
-                cmp_ratio=1,
-                ori_mask_mode=0,
-                cmp_mask_mode=0,
-                ori_win_left=-1,
-                ori_win_right=-1,
-                layout_q=layout_q,
-                layout_kv=layout_kv,
-                topk_value_mode=1,
-                return_softmax_lse=return_softmax_lse,
-                key_dtype=None,
-                value_dtype=None,
-            )
-    dsl_attention, _ = _get_dsl_ops("mixed_quant_sparse_flash_mla")
+    """Run the selected mqsmla backend matching metadata backend selection."""
+    num_heads_q = q.shape[1] if layout_q == "TND" else q.shape[2]
+    backend, (attention_op, _), resolved_quant_mode = _resolve_mqsmla_backend(quant_mode, num_heads_q)
+    if backend == "repo":
+        return attention_op(
+            q,
+            resolved_quant_mode,
+            ori_kv=ori_kv,
+            cmp_kv=cmp_kv,
+            ori_sparse_indices=ori_sparse_indices,
+            cmp_sparse_indices=cmp_sparse_indices,
+            ori_block_table=ori_block_table,
+            cmp_block_table=cmp_block_table,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_q=seqused_q,
+            seqused_ori_kv=seqused_ori_kv,
+            seqused_cmp_kv=seqused_cmp_kv,
+            ori_topk_length=ori_topk_length,
+            cmp_topk_length=cmp_topk_length,
+            sinks=sinks,
+            metadata=metadata,
+            rope_head_dim=64,
+            softmax_scale=softmax_scale,
+            cmp_ratio=1,
+            ori_mask_mode=0,
+            cmp_mask_mode=0,
+            ori_win_left=-1,
+            ori_win_right=-1,
+            layout_q=layout_q,
+            layout_kv=layout_kv,
+            topk_value_mode=1,
+            return_softmax_lse=return_softmax_lse,
+            key_dtype=None,
+            value_dtype=None,
+        )
 
     attn_out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
     lse_shape: tuple[int, ...]
@@ -706,7 +734,7 @@ def _mixed_quant_sparse_flash_mla_impl(
     else:
         lse_shape = (0,)
     softmax_lse = torch.empty(lse_shape, dtype=torch.float32, device=q.device)
-    dsl_attention(
+    attention_op(
         q,
         ori_kv=ori_kv,
         cmp_kv=cmp_kv,
@@ -722,7 +750,7 @@ def _mixed_quant_sparse_flash_mla_impl(
         cmp_topk_length=cmp_topk_length,
         sinks=sinks,
         metadata=metadata,
-        quant_mode=quant_mode,
+        quant_mode=resolved_quant_mode,
         softmax_scale=softmax_scale,
         layout_q=layout_q,
         layout_kv=layout_kv,

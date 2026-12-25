@@ -117,6 +117,31 @@ def _check_vllm_config_eligible() -> bool:
     return True
 
 
+def _resolve_tp_fused_mlp_layer_configs(
+    layer: torch.nn.Module,
+    quant_type: QuantType,
+) -> tuple[Any, Any] | None:
+    """Return ``(moe_config, moe_parallel_config)`` if ``layer`` passes all shared
+    eligibility gates for ``tp_moe_fused_mlp``, else ``None``."""
+    if not is_tp_fused_mlp_enabled() or quant_type != QuantType.W4A8MXFP:
+        return None
+    if getattr(layer, "apply_router_weight_on_input", False):
+        return None
+    moe_config = getattr(layer, "moe_config", None)
+    if moe_config is None or getattr(moe_config, "deepgemm_mega_moe", False) is True:
+        return None
+    for act in (getattr(layer, "activation", None), getattr(moe_config, "activation", None)):
+        act_val = getattr(act, "value", act)
+        if act_val is not None and act_val != "silu":
+            return None
+    moe_parallel_config = getattr(moe_config, "moe_parallel_config", moe_config)
+    if getattr(moe_parallel_config, "ep_size", 1) != 1 or getattr(moe_parallel_config, "tp_size", 1) <= 1:
+        return None
+    if not _check_vllm_config_eligible():
+        return None
+    return moe_config, moe_parallel_config
+
+
 def can_allow_unpadded_tp_fused_mlp_for_layer(
     layer: torch.nn.Module,
     quant_type: QuantType,
@@ -124,35 +149,23 @@ def can_allow_unpadded_tp_fused_mlp_for_layer(
 ) -> bool:
     """Return True when W4A8-MXFP4 shape validation may allow unpadded I=288
     because DSV4.1 tp_moe_fused_mlp will handle this layer."""
-    if not is_tp_fused_mlp_enabled() or quant_type != QuantType.W4A8MXFP:
-        return False
     if intermediate_size_per_partition != _SUPPORTED_INTER:
         return False
-    if getattr(layer, "apply_router_weight_on_input", False):
+    configs = _resolve_tp_fused_mlp_layer_configs(layer, quant_type)
+    if configs is None:
         return False
-    moe_config = getattr(layer, "moe_config", None)
-    if moe_config is None or getattr(moe_config, "deepgemm_mega_moe", False) is True:
-        return False
-    for act in (getattr(layer, "activation", None), getattr(moe_config, "activation", None)):
-        act_val = getattr(act, "value", act)
-        if act_val is not None and act_val != "silu":
-            return False
+    moe_config, moe_parallel_config = configs
     hidden_size = getattr(layer, "hidden_size", getattr(moe_config, "hidden_dim", 0))
     if hidden_size != _SUPPORTED_HIDDEN:
         return False
     num_experts = getattr(moe_config, "num_experts", 0)
     if num_experts <= 0 or num_experts > _MAX_EXPERTS:
         return False
-    moe_parallel_config = getattr(moe_config, "moe_parallel_config", moe_config)
-    if getattr(moe_parallel_config, "ep_size", 1) != 1 or getattr(moe_parallel_config, "tp_size", 1) <= 1:
-        return False
-    if not _check_vllm_config_eligible():
-        return False
     logger.info_once(
         "[TP_FUSED_MLP] Allowing unpadded W4A8-MXFP4 I=%d (H=%d, E=%d, tp=%d, ep=%d)",
         intermediate_size_per_partition,
         hidden_size,
-        getattr(moe_config, "num_experts", 0),
+        num_experts,
         getattr(moe_parallel_config, "tp_size", 1),
         getattr(moe_parallel_config, "ep_size", 1),
     )
@@ -161,24 +174,7 @@ def can_allow_unpadded_tp_fused_mlp_for_layer(
 
 def can_use_tp_fused_mlp_for_layer(layer: torch.nn.Module, quant_type: QuantType) -> bool:
     """Return True if this MoE layer should transform weights for tp_moe_fused_mlp."""
-    if not is_tp_fused_mlp_enabled():
-        return False
-    if quant_type != QuantType.W4A8MXFP:
-        return False
-    if getattr(layer, "apply_router_weight_on_input", False):
-        return False
-    moe_config = getattr(layer, "moe_config", None)
-    if moe_config is None:
-        return False
-    if getattr(moe_config, "deepgemm_mega_moe", False) is True:
-        return False
-    if getattr(moe_config, "ep_size", 1) != 1 or getattr(moe_config, "tp_size", 1) <= 1:
-        return False
-    act = getattr(moe_config, "activation", None)
-    act_val = getattr(act, "value", act)
-    if act_val is not None and act_val != "silu":
-        return False
-    if not _check_vllm_config_eligible():
+    if _resolve_tp_fused_mlp_layer_configs(layer, quant_type) is None:
         return False
 
     w13 = getattr(layer, "w13_weight", None)
