@@ -113,6 +113,7 @@ class Backend(ABC):
     # Whether the connector must filter existing keys before calling put().
     requires_exists_before_put: bool = True
     strict_get_results: bool = False
+    hisparse_validation_worker_only: bool = False
 
     @classmethod
     def validate_hisparse_colocated_config(cls) -> None:

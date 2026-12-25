@@ -406,8 +406,8 @@ alone can result from recomputation.
 | `hisparse_config.eager_host_mirror` | Set to `true` in `--attention-config`, including for Prefill-only saves. |
 | `prefill_context_parallel_size` | Use `1`, or a larger size with the request-sharded decode configuration above. |
 
-For `device_urma`, set `"transfer_backend": "memfabric"` in
-`HiSparseConnector`'s `kv_connector_extra_config`.
+For `device_urma`, we recommend setting `"transfer_backend": "memfabric"`
+in the `HiSparseConnector` child's `kv_connector_extra_config`.
 
 To fall back to local computation after an external load fails, set
 `kv_load_failure_policy=recompute` in `--kv-transfer-config`.

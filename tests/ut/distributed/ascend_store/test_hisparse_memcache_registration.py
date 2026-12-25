@@ -934,6 +934,30 @@ def test_memcache_lazy_initialization_uses_first_protocol_for_regular_store(monk
         assert backend.store is setup_store.return_value
 
 
+def test_memcache_lazy_registration_retries_after_rollback(tmp_path, monkeypatch):
+    path = tmp_path / "mmc-local.conf"
+    path.write_text("ock.mmc.local_service.protocol=device_sdma\n", encoding="utf-8")
+    monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(path))
+    backend = MemcacheBackend(SimpleNamespace(), device_id=0, lazy_init=True)
+    backend.register_buffer(
+        [
+            BufferDescriptor(address=100, size_bytes=10, memory_location=MemoryLocation.HOST),
+            BufferDescriptor(address=200, size_bytes=20),
+        ]
+    )
+    failed, retry = Mock(), Mock()
+    failed.register_buffer.side_effect = [0, -7]
+    failed.unregister_buffer.return_value = retry.register_buffer.return_value = 0
+    with patch.object(backend, "_setup_store", side_effect=[failed, retry]):
+        with pytest.raises(RuntimeError, match="result=-7"):
+            backend.ensure_initialized()
+        failed.unregister_buffer.assert_called_once_with(100, 10)
+        failed.close.assert_called_once_with()
+        assert not backend._store_initialized
+        backend.ensure_initialized()
+    assert retry.register_buffer.call_args_list == [call(100, 10), call(200, 20)]
+
+
 def test_memcache_hisparse_registration_rolls_back_on_sdk_error(memcache_backend):
     backend = memcache_backend
     backend.store.register_buffer.side_effect = [0, -7, 0]

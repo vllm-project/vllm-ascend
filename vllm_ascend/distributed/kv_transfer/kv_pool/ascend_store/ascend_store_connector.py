@@ -229,9 +229,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 pool_backend_class = get_backend_class(self.backend_name)
                 if pool_backend_class is None:
                     raise ValueError(f"unknown pool backend {self.backend_name!r}")
-                if role == KVConnectorRole.WORKER or not getattr(
-                    pool_backend_class, "hisparse_validation_worker_only", False
-                ):
+                if role == KVConnectorRole.WORKER or not pool_backend_class.hisparse_validation_worker_only:
                     pool_backend_class.validate_hisparse_colocated_config()
             except (ValueError, OSError, NotImplementedError) as error:
                 incompatibilities.append(str(error))
