@@ -7,9 +7,15 @@ from typing import Any
 
 import torch
 from vllm.config import ParallelConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    KVCacheTensor,
+)
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import register_kvpp_draft_layers
 
@@ -93,13 +99,16 @@ def make_dspark_kvpp_case(tp=3, draft_names=None):
     # independent of the target's one MTP layer and of the draft token count.
     drafts = tuple(draft_names) if draft_names is not None else tuple(layer_name(i) for i in range(17, 20))
     for name in drafts:
-        specs[name] = FullAttentionSpec(block_size=2, num_kv_heads=2, head_size=8, dtype=torch.float16)
+        specs[name] = AttentionSpec(block_size=2, num_kv_heads=2, head_size=8, dtype=torch.float16)
     _register_layers(config, specs, drafts)
     return config, specs, drafts
 
 
-def make_layer_cache_configs(specs, draft_names=()):
-    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+def make_layer_cache_configs(specs, draft_names=(), manager_config=None):
+    if manager_config is not None:
+        return {
+            name: KVCacheLayerConfig(manager_config, spec, is_draft=name in draft_names) for name, spec in specs.items()
+        }
 
     from vllm_ascend.core.kv_cache_compat import legacy_manager_config
 
@@ -111,32 +120,27 @@ def make_layer_cache_configs(specs, draft_names=()):
     }
 
 
-def make_cache_config(specs, num_blocks=3):
-    kv_cache_tensors = []
-    for name, spec in specs.items():
-        size = num_blocks * spec.page_size_bytes
-        if "shared_by" in KVCacheTensor.__dataclass_fields__:
-            # vLLM #51718 (0.28.0 release lane): one descriptor per shared layer.
-            kv_cache_tensors.append(
-                KVCacheTensor(size=size, shared_by=[name], offset=0, block_stride=spec.page_size_bytes)
-            )
-        else:
-            kv_cache_tensors.append(
-                KVCacheTensor(
-                    size=size,
-                    layers=[name],
-                    offset=0,
-                    layer_stride=spec.page_size_bytes,
-                    block_stride=spec.page_size_bytes,
-                )
-            )
+def make_cache_config(specs, num_blocks=3, manager_config=None):
+    kv_cache_tensors = [
+        KVCacheTensor(
+            size=num_blocks * spec.page_size_bytes,
+            layers=[name],
+            offset=0,
+            layer_stride=spec.page_size_bytes,
+            block_stride=spec.page_size_bytes,
+        )
+        for name, spec in specs.items()
+    ]
+    first = next(iter(specs.values()))
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=list(specs),
-                kv_cache_spec=UniformTypeKVCacheSpecs(block_size=2, kv_cache_specs=specs),
+            KVCacheGroup(
+                kv_cache_specs=dict(specs),
+                manager_config=manager_config or FullAttentionManager.config(),
+                block_size=first.block_size,
+                dcp_sharded=first.dcp_sharded,
             )
         ],
     )
