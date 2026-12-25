@@ -33,9 +33,7 @@ class NanoMoE(moe.MistralLatentMoE):
             # MistralLatentMoE.forward reads this on main; NanoExperts all-reduces internally.
             self.fuse_routed_ar_norm = False
         hidden, latent = config.hidden_size, config.moe_latent_size
-        self.shortcut_wide_residual = (
-            AscendWideResidualReadout(config.num_residual_streams) if wide_residual else None
-        )
+        self.shortcut_wide_residual = AscendWideResidualReadout(config.num_residual_streams) if wide_residual else None
         self.shortcut_norm = mistral5.RMSNorm(hidden, eps=config.rms_norm_eps)
         self.gate = moe.GateLinear(
             hidden, config.n_routed_experts, out_dtype=torch.float32, force_fp32_compute=True, prefix=f"{prefix}.gate"
