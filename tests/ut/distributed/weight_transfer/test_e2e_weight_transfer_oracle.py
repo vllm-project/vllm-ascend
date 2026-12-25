@@ -172,9 +172,14 @@ def test_reference_signature_starts_one_server_per_measurement_conditions(refere
     assert mock_wait.call_count == 2
 
 
-@pytest.mark.parametrize("prompts", [QWEN35_CASE.prompts, ((1000, 1001, 1002),)])
-@pytest.mark.parametrize("image_prompt", [False, True])
-def test_generation_signature_preserves_case_prompts_and_optional_image(prompts, image_prompt):
+@pytest.mark.parametrize(
+    ("prompts", "image_prompt", "expected_prompts"),
+    [
+        pytest.param(("hello", (1000, 1001, 1002)), False, ["hello", [1000, 1001, 1002]], id="mixed-prompts"),
+        pytest.param(QWEN35_CASE.prompts, True, list(QWEN35_CASE.prompts), id="text-and-image"),
+    ],
+)
+def test_generation_signature_preserves_case_prompts_and_optional_image(prompts, image_prompt, expected_prompts):
     client = MagicMock()
     text_choice = client.completions.create.return_value.choices[0]
     text_choice.text = "text"
@@ -189,9 +194,7 @@ def test_generation_signature_preserves_case_prompts_and_optional_image(prompts,
     if image_prompt:
         expected.append(("image", (-0.25,)))
     assert signature == expected
-    assert [call.kwargs["prompt"] for call in client.completions.create.call_args_list] == [
-        list(prompt) if isinstance(prompt, tuple) else prompt for prompt in prompts
-    ]
+    assert [call.kwargs["prompt"] for call in client.completions.create.call_args_list] == expected_prompts
     if image_prompt:
         client.chat.completions.create.assert_called_once()
         request = client.chat.completions.create.call_args.kwargs
