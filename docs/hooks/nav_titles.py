@@ -172,6 +172,10 @@ TITLES = {
         "zh": "MiniMax-M3.1-Flash",
     },
     "tutorials/models/Minitron-8B-Base.md": {"en": "Minitron-8B-Base", "zh": "Minitron-8B-Base"},
+    "tutorials/models/Mistral-Large-4.md": {
+        "en": "Mistral Large 4 (Experimental)",
+        "zh": "Mistral Large 4 (实验性支持)",
+    },
     "tutorials/models/MuseGlimmer.md": {
         "en": "Muse Glimmer 1.5 30B (Experimental)",
         "zh": "Muse Glimmer 1.5 30B (Experimental)",

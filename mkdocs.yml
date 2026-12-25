@@ -262,6 +262,8 @@ nav:
             - tutorials/models/Kimi-K2.6.md
             - tutorials/models/Kimi-K3.md
             - tutorials/models/Kimi-K3.1-Pro.md
+        - Mistral:
+            - tutorials/models/Mistral-Large-4.md
         - MiniMax:
             - tutorials/models/MiniMax-M2.md
             - tutorials/models/MiniMax-M3.md
