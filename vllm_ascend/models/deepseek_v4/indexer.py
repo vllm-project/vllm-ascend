@@ -61,11 +61,6 @@ INDEX_HEAD_DIM = 128
 # mxfp4 packs two E2M1 values per byte and stores four E8M0 scale bytes per row.
 MXFP4_INDEX_HEAD_DIM = INDEX_HEAD_DIM // 2  # 64
 MXFP4_SCALE_DIM = INDEX_HEAD_DIM // 32  # 4
-INDEXER_QUANT_MODE_BY_DTYPE = {
-    torch.uint8: 5,
-    torch.float8_e4m3fn: 1,
-    torch.int8: 2,
-}
 
 
 def hadamard_linear(x: torch.Tensor, hadamard: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...], int]:
@@ -221,7 +216,7 @@ class AscendIndexerOps:
         self.device_operator = DeviceOperator
         self.index_topk = index_topk
         self.dst_dtype = indexer_k_dtype
-        self.quant_mode = INDEXER_QUANT_MODE_BY_DTYPE[indexer_k_dtype]
+        self.quant_mode = DeviceOperator.get_dsa_indexer_quant_mode(indexer_k_dtype)
 
     def unpack_dsa_indexer_kv_cache(self, kv_cache: tuple[torch.Tensor, ...]):
         return self.device_operator.unpack_dsa_indexer_kv_cache(kv_cache)
@@ -269,13 +264,11 @@ class AscendIndexerOps:
     ) -> torch.Tensor:
         wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
         topk_idxs, _ = self.device_operator.get_dsa_lightning_indexer_op()(
-            query=self.device_operator.prepare_dsa_indexer_query(query, dst_dtype=self.dst_dtype),
+            query=query,
             key=key_cache,
             weights=self.device_operator.prepare_dsa_indexer_weights(weights),
-            query_dequant_scale=self.device_operator.prepare_dsa_indexer_query_scale(
-                query_scale, dst_dtype=self.dst_dtype
-            ),
-            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache, dst_dtype=self.dst_dtype),
+            query_dequant_scale=query_scale,
+            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache),
             topk=self.index_topk,
             quant_mode=self.quant_mode,
             cu_seqlens_q=metadata.qli_cu_seqlens_q,

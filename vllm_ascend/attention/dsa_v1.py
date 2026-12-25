@@ -60,11 +60,7 @@ from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
-from vllm_ascend.models.deepseek_v4.indexer import (
-    INDEXER_QUANT_MODE_BY_DTYPE,
-    AscendIndexerMetadata,
-    IndexerOverlapPlan,
-)
+from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_dspark_rope_views, get_full_cos_and_sin_dsa
@@ -2053,7 +2049,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
         torch.div(seq_lens_i32, 4, rounding_mode="floor", out=qli_seqused_k)
         torch.remainder(seq_lens_i32, 4, out=qli_cmp_residual_k)
 
-        quant_mode = INDEXER_QUANT_MODE_BY_DTYPE[self.kv_cache_spec.dtype]
+        quant_mode = DeviceOperator.get_dsa_indexer_quant_mode(self.kv_cache_spec.dtype)
         qli_metadata = metadata_cache.get("qli")
         if qli_metadata is None:
             qli_metadata_kwargs = dict(

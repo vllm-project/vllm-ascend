@@ -12,6 +12,7 @@ from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.context_parallel import dsa_cp
 from vllm_ascend.attention.dsa_v1 import build_dspark_swa_indices
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.device.device_op import BaseDeviceAdaptor
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
 
 
@@ -140,6 +141,7 @@ class TestDSAMetadataBuilders(TestCase):
                 SimpleNamespace(
                     get_dsa_decode_cu_seqlens_ori_kv=lambda *args: None,
                     get_dsa_decode_cu_seqlens_cmp_kv=lambda *args: None,
+                    get_dsa_indexer_quant_mode=BaseDeviceAdaptor.get_dsa_indexer_quant_mode,
                     get_dsa_lightning_indexer_metadata=self.qli_op,
                 ),
             )
@@ -329,6 +331,7 @@ class TestDSAMetadataBuilders(TestCase):
             dsa_v1,
             "DeviceOperator",
             SimpleNamespace(
+                get_dsa_indexer_quant_mode=BaseDeviceAdaptor.get_dsa_indexer_quant_mode,
                 get_dsa_lightning_indexer_metadata=packaged_op,
             ),
         ):

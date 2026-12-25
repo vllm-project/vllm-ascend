@@ -47,6 +47,11 @@ ACL_HOST_REG_PINNED = 0x10000000
 INT64_MAX = torch.iinfo(torch.int64).max
 _SFA_MAX_GENERIC_QUERY_GROUP_SIZE = 64
 _SFA_PADDED_QUERY_GROUP_SIZE = 128
+_INDEXER_QUANT_MODE_BY_DTYPE = {
+    torch.uint8: 5,
+    torch.float8_e4m3fn: 1,
+    torch.int8: 2,
+}
 
 
 def _pack_mxfp4_scale(scale: torch.Tensor) -> torch.Tensor:
@@ -899,6 +904,11 @@ class BaseDeviceAdaptor:
         return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(**kwargs)
 
     @staticmethod
+    def get_dsa_indexer_quant_mode(dst_dtype: torch.dtype) -> int:
+        """Return the QLI quant_mode for the indexer cache dtype."""
+        return _INDEXER_QUANT_MODE_BY_DTYPE[dst_dtype]
+
+    @staticmethod
     def indexer_quantize_query(q, dst_dtype: torch.dtype = torch.int8):
         """Quantize indexer query for lightning_indexer.
         Non-A5: int8 quant with float16 scale."""
@@ -979,22 +989,12 @@ class BaseDeviceAdaptor:
     # ===== Lightning Indexer Dtype Prep =====
 
     @staticmethod
-    def prepare_dsa_indexer_query(query, dst_dtype: torch.dtype = torch.int8):
-        """Non-A5: int8 query is passed through unchanged."""
-        return query
-
-    @staticmethod
     def prepare_dsa_indexer_weights(weights):
         """Non-A5: cast indexer weights to float16."""
         return weights.to(torch.float16)
 
     @staticmethod
-    def prepare_dsa_indexer_query_scale(q_scale, dst_dtype: torch.dtype = torch.int8):
-        """Non-A5: q_scale already float16, pass through."""
-        return q_scale
-
-    @staticmethod
-    def prepare_dsa_indexer_key_scale(indexer_scale_cache, dst_dtype: torch.dtype = torch.int8):
+    def prepare_dsa_indexer_key_scale(indexer_scale_cache):
         """Non-A5: cast key dequant scale to float16."""
         return indexer_scale_cache.squeeze(-2).to(torch.float16)
 
@@ -1855,9 +1855,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def indexer_quantize_query(q, dst_dtype: torch.dtype = torch.float8_e4m3fn):
         """Quantize indexer query. A5: FP8 by default, MXFP4 when dst_dtype is uint8."""
         if dst_dtype == torch.uint8:
-            return torch_npu.npu_dynamic_mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
+            q_quant, q_scale = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
+            return q_quant.view(torch.float4_e2m1fn_x2), _pack_mxfp4_scale(q_scale)
         q_quant, q_scale = torch_npu.npu_dynamic_quant(q, dst_type=dst_dtype)
-        return q_quant, q_scale
+        return q_quant, q_scale.float()
 
     @staticmethod
     def indexer_quant_scatter(
@@ -1916,26 +1917,14 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     # ===== Lightning Indexer Dtype Prep =====
 
     @staticmethod
-    def prepare_dsa_indexer_query(query, dst_dtype: torch.dtype = torch.float8_e4m3fn):
-        """A5: MXFP4 queries are consumed as packed E2M1 operands."""
-        return query.view(torch.float4_e2m1fn_x2) if dst_dtype == torch.uint8 else query
-
-    @staticmethod
     def prepare_dsa_indexer_weights(weights):
         """A5: cast indexer weights to float32."""
         return weights.float()
 
     @staticmethod
-    def prepare_dsa_indexer_query_scale(q_scale, dst_dtype: torch.dtype = torch.float8_e4m3fn):
-        """A5: FP32 per-token scale for FP8, packed (D/64, 2) E8M0 for MXFP4."""
-        if dst_dtype == torch.uint8:
-            return _pack_mxfp4_scale(q_scale)
-        return q_scale.float()
-
-    @staticmethod
-    def prepare_dsa_indexer_key_scale(indexer_scale_cache, dst_dtype: torch.dtype = torch.float8_e4m3fn):
-        """A5: FP32 per-token scale for FP8, packed (D/64, 2) E8M0 for MXFP4."""
-        if dst_dtype == torch.uint8:
+    def prepare_dsa_indexer_key_scale(indexer_scale_cache):
+        """A5: FP32 per-token key scale for FP8, packed (D/64, 2) E8M0 for MXFP4."""
+        if indexer_scale_cache.dtype == torch.uint8:
             return _pack_mxfp4_scale(indexer_scale_cache)
         return indexer_scale_cache.squeeze(-2).float()
 

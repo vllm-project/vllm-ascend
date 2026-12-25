@@ -438,17 +438,7 @@ class TestIndexerOps:
             ) as quant_scatter,
             patch.object(
                 DeviceOperator,
-                "prepare_dsa_indexer_query",
-                side_effect=lambda value, **kwargs: value,
-            ),
-            patch.object(
-                DeviceOperator,
                 "prepare_dsa_indexer_weights",
-                side_effect=lambda value, **kwargs: value,
-            ),
-            patch.object(
-                DeviceOperator,
-                "prepare_dsa_indexer_query_scale",
                 side_effect=lambda value, **kwargs: value,
             ),
             patch.object(
@@ -517,14 +507,12 @@ class TestIndexerOps:
         packaged_op = MagicMock(return_value=(topk_indices, None))
 
         with (
-            patch.object(DeviceOperator, "prepare_dsa_indexer_query", side_effect=lambda value, **kwargs: value),
             patch.object(
                 DeviceOperator,
                 "get_dsa_lightning_indexer_op",
                 return_value=packaged_op,
             ),
             patch.object(DeviceOperator, "prepare_dsa_indexer_weights", side_effect=lambda value, **kwargs: value),
-            patch.object(DeviceOperator, "prepare_dsa_indexer_query_scale", side_effect=lambda value, **kwargs: value),
             patch.object(DeviceOperator, "prepare_dsa_indexer_key_scale", side_effect=lambda value, **kwargs: value),
         ):
             actual = indexer_ops.select_topk(query, weights, query_scale, key_cache, scale_cache, metadata)
