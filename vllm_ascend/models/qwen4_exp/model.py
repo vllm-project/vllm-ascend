@@ -159,10 +159,31 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _uses_legacy_dflash2_hc_mix(vllm_config: VllmConfig) -> bool:
+    spec = vllm_config.speculative_config
+    if spec is None or spec.method != "dflash" or vllm_config.parallel_config.pipeline_parallel_size != 1:
+        return False
+    draft = spec.draft_model_config
+    if draft is None or "DFlash2DraftModel" not in draft.architectures:
+        return False
+    source = getattr(draft.hf_config, "aux_hidden_state", None)
+    if source in ("hc_mix", "block_input"):
+        return True
+    artifact = getattr(draft.hf_config, "specforge_artifact", None)
+    return source in (None, "") and isinstance(artifact, dict) and artifact.get("format") == "sglang"
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
+    _use_local_aux_capture = False
+    _use_dflash2_hc_mix = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        self._use_local_aux_capture = vllm_version_is("0.35.0")
+        self._use_dflash2_hc_mix = self._use_local_aux_capture and _uses_legacy_dflash2_hc_mix(vllm_config)
+        self._hc_mix_handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._hc_mix_inputs: list[torch.Tensor] | None = None
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
@@ -208,6 +229,30 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             self._dynamic_arg_dims = {
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
+
+    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if not self._use_dflash2_hc_mix:
+            super()._set_aux_hidden_state_layers(layers)
+            return
+        if any(not 0 <= index <= self.config.num_hidden_layers for index in layers):
+            raise ValueError("Invalid Qwen4 DFlash2 HC-mix layer index")
+        super()._set_aux_hidden_state_layers(layers)
+        for handle in self._hc_mix_handles:
+            handle.remove()
+        self._hc_mix_handles.clear()
+        for index in self.aux_hidden_state_layers:
+            if index == self.config.num_hidden_layers:
+                continue
+            layer = self.layers[index]
+            attention = layer.linear_attn if hasattr(layer, "linear_attn") else layer.self_attn
+            self._hc_mix_handles.append(attention.register_forward_pre_hook(self._capture_hc_mix, with_kwargs=True))
+
+    def _capture_hc_mix(self, module: object, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+        if self._hc_mix_inputs is not None:
+            # Both attention types receive the post-HC, full-token input on vLLM 0.35.0.
+            hidden_states = kwargs["hidden_states"]
+            assert isinstance(hidden_states, torch.Tensor)
+            self._hc_mix_inputs.append(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
@@ -262,8 +307,29 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers and vllm_version_is("0.35.0"):
-            # Main selects hc_mean or hc_mix and handles DeepStack in its own loop.
+        if self.aux_hidden_state_layers and self._use_dflash2_hc_mix:
+            captured: list[torch.Tensor] = []
+            self._hc_mix_inputs = captured
+            try:
+                sample = super().forward(
+                    input_ids,
+                    positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **kwargs,
+                )
+                assert isinstance(sample, torch.Tensor)
+                if self.config.num_hidden_layers in self.aux_hidden_state_layers:
+                    captured.append(sample)
+                if len(captured) != len(self.aux_hidden_state_layers):
+                    raise RuntimeError(
+                        f"Expected {len(self.aux_hidden_state_layers)} HC-mix states, got {len(captured)}"
+                    )
+                return sample, captured
+            finally:
+                self._hc_mix_inputs = None
+
+        if self.aux_hidden_state_layers and self._use_local_aux_capture:
             output = self._forward_with_dflash2_aux(
                 input_ids,
                 positions,
