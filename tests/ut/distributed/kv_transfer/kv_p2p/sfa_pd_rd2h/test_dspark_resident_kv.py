@@ -579,12 +579,21 @@ def test_layerwise_reuse_retains_independent_draft_descriptors():
     assert layout.draft_entry_names == frozenset(draft_names)
     assert layout.reused_cache_names == frozenset(target_names[1:])
     assert sorted(name for tensor in worker_config.kv_cache_tensors for name in tensor.layers) == sorted(names)
-    assert len(worker_config.kv_cache_tensors) == 3  # Disjoint group IDs can share one fixed slot.
+    assert all(
+        len(tensor.layers) == 1 and tensor.layer_stride == config.num_blocks * tensor.block_stride > 0
+        for tensor in worker_config.kv_cache_tensors
+    )
+    assert len({tensor.offset for tensor in worker_config.kv_cache_tensors}) == 3  # Disjoint groups share one slot.
     draft_descriptors = [
         next(tensor for tensor in worker_config.kv_cache_tensors if name in tensor.layers) for name in draft_names
     ]
+    reused_offsets = {
+        tensor.offset
+        for tensor in worker_config.kv_cache_tensors
+        if not set(tensor.layers).isdisjoint(layout.reused_cache_names)
+    }
     assert len({tensor.offset for tensor in draft_descriptors}) == len(draft_names)
-    assert all(set(tensor.layers).isdisjoint(layout.reused_cache_names) for tensor in draft_descriptors)
+    assert {tensor.offset for tensor in draft_descriptors}.isdisjoint(reused_offsets)
     assert all(
         tensor.block_stride == spec.page_size_bytes and tensor.size == 3 * layer_bytes for tensor in draft_descriptors
     )
