@@ -765,6 +765,7 @@ def test_mamba_padding_is_independent_of_pcp_context(
         seq_lens=None,
         dcp_local_seq_lens=None,
         seq_lens_np=np.array([3], dtype=np.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([3, 0], dtype=torch.int32),
         positions=None,
         attn_state=None,
     )
@@ -788,6 +789,85 @@ def test_mamba_padding_is_independent_of_pcp_context(
     assert kwargs["num_actual_tokens"] == 3
     assert kwargs["num_reqs"] == (2 if graph_mode == CUDAGraphMode.FULL else 1)
     assert kwargs["pcp_context"] is context
+
+
+@pytest.mark.parametrize("live_offsets", [[0, 2], [0, 2, 6]])
+def test_gdn_fia_padding_at_request_capacity(live_offsets):
+    # Adaptive verification leaves two unused slots in the captured graph.
+    # FIA adds one request, but the exact host lengths are already at capacity.
+    num_reqs = len(live_offsets) - 1
+    padded_tokens = 4 * num_reqs
+    offsets = [*live_offsets, padded_tokens]
+    exact_lens = np.diff(np.array(live_offsets, dtype=np.int32)) + 20
+    batch = SimpleNamespace(
+        num_reqs=num_reqs,
+        num_reqs_after_padding=num_reqs + 1,
+        num_tokens=padded_tokens,
+        num_tokens_after_padding=padded_tokens,
+        is_prefilling_np=np.zeros(num_reqs, dtype=bool),
+        prefill_runs_as_decode_np=None,
+        mamba_prefill_checkpoints=None,
+        idx_mapping=torch.arange(num_reqs),
+        num_draft_tokens_per_req=np.full(num_reqs, 3, dtype=np.int32),
+        num_scheduled_tokens=np.full(num_reqs, 4, dtype=np.int32),
+        query_start_loc=torch.tensor(offsets, dtype=torch.int32),
+        query_start_loc_np=np.array(offsets, dtype=np.int32),
+        seq_lens=torch.from_numpy(exact_lens.copy()),
+        seq_lens_np=exact_lens,
+        seq_lens_cpu_upper_bound=torch.tensor([24] * num_reqs + [0], dtype=torch.int32),
+        dcp_local_seq_lens=None,
+        positions=None,
+        attn_state=None,
+    )
+    state = _MetadataState(
+        vllm_config=SimpleNamespace(
+            num_speculative_tokens=3,
+            num_spec_tokens_for_verification=3,
+            num_scheduled_spec_tokens=3,
+            parallel_config=None,
+        ),
+        num_accepted_tokens_gpu=torch.ones(num_reqs, dtype=torch.int32),
+        max_model_len=1024,
+        _align_mode=False,
+        prefix_caching=False,
+    )
+
+    def build(_prefix, common, *, num_decode_draft_tokens_cpu, num_actual_reqs, **kwargs):
+        assert num_actual_reqs == num_reqs
+        assert common.num_reqs == num_reqs + 1
+        return gdn_attn_builder._remove_spec_graph_padding_queries(
+            common,
+            num_decode_draft_tokens_cpu,
+            num_actual_reqs=num_actual_reqs,
+        )
+
+    spec = _mamba_spec()
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder)
+    builder.build = build
+    group = attn_utils.AttentionGroup(
+        backend=_FakeAttentionBackend,
+        layer_names=["linear_attn"],
+        kv_cache_spec=spec,
+        kv_cache_group_id=0,
+        metadata_builders=[builder],
+    )
+    metadata = AscendMambaHybridModelState._build_attn_metadata_for_batch(
+        state,
+        batch,
+        CUDAGraphMode.FULL,
+        (torch.zeros(num_reqs + 1, 1, dtype=torch.int32),),
+        torch.zeros(1, padded_tokens, dtype=torch.int64),
+        [[group]],
+        _kv_cache_config(spec),
+        for_capture=False,
+        use_pcp_padding=False,
+    )["linear_attn"]
+
+    assert metadata.num_actual_tokens == live_offsets[-1]
+    assert metadata.query_start_loc_cpu.tolist() == [*live_offsets, live_offsets[-1]]
+    assert metadata.query_start_loc[: num_reqs + 1].tolist() == live_offsets
+    assert metadata.seq_lens_cpu.tolist() == exact_lens.tolist()
+    assert batch.query_start_loc_np.tolist() == offsets
 
 
 @pytest.mark.parametrize("recover", [False, True])
