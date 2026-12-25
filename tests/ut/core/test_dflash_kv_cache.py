@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _pool_bytes_per_block_from_builder
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
@@ -23,7 +24,7 @@ MIB = 1 << 20
 BLOCK = 4608
 
 
-def _hybrid(monkeypatch, tp=2):
+def _hybrid(monkeypatch, tp=2, *, replay=True):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             supports_kv_cache_grouping=False,
@@ -44,7 +45,7 @@ def _hybrid(monkeypatch, tp=2):
             kv_cache_layout="LBHNC",
             prefix_cache_retention_interval=None,
             cache_dtype="int8",
-            use_replayssm=True,
+            use_replayssm=replay,
             mamba_cache_dtype="bfloat16",
             mamba_ssm_cache_dtype="float32",
         ),
@@ -127,11 +128,10 @@ def test_lbhnc_hybrid_pool(monkeypatch, tp):
 
 
 @pytest.mark.parametrize("tp", [2, 4])
-def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp):
-    config, layers = _hybrid(monkeypatch, tp)
-    config.kv_transfer_config = SimpleNamespace(
-        kv_connector="MooncakeConnectorV2", get_from_extra_config={}.get, kv_connector_extra_config={}
-    )
+@pytest.mark.parametrize("replay", [False, True])
+def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp, replay):
+    config, layers = _hybrid(monkeypatch, tp, replay=replay)
+    config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
     config.parallel_config.cp_kv_cache_interleave_size = 16
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
@@ -139,6 +139,14 @@ def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp):
     assert len({d.block_stride for d in plan.kv_cache_tensors}) == 2
     kernels = [BLOCK if issubclass(g.manager_cls, MambaManager) else 128 for g in groups]
     caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBHNC, kernels)
+    # The metadata builder groups by backend, spec and Q-head count. Physical
+    # padding must not split the target into two kernel block-table mappings.
+    _, _, attention_groups = attn_utils._resolve_cache_attention_groups(config, plan, kernels)
+    target_names = {name for name in layers if name.startswith("target")}
+    target_groups = [g for g in attention_groups if target_names.intersection(g.layer_names)]
+    assert [set(g.layer_names) for g in target_groups] == [target_names]
+    strides = {name: d.block_stride for d in plan.kv_cache_tensors for name in d.layers}
+    assert len({strides[name] for name in target_names}) == 2
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = config
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
@@ -156,10 +164,12 @@ def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp):
         for j, stride in enumerate(meta.block_strides[i]):
             view = caches[name][j]
             scale = meta.block_size_scales[i][j]
+            assert scale * stride == strides[name]
             assert meta.kv_caches_base_addr[i][j] + scale * stride == view[scale].data_ptr()
             assert meta.block_lens[i][j] == view[0].nbytes
             assert scale == view.shape[0] // plan.num_blocks
         if name.startswith("state"):
+            assert len(caches[name]) == 2 + int(replay)
             assert len(meta.block_strides[i]) == 2  # Replay is decoder-local.
 
     # Groups alias at a given block ID, but a write to a different ID
@@ -180,12 +190,18 @@ def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp):
     "case",
     [
         "other_method",
+        "other_model",
         "other_layout",
+        "blhnc",
+        "external_connector",
         "unsupported_connector",
         "no_savings",
         "unaligned",
         "replicated_draft",
         "pp",
+        "pcp",
+        "dcp",
+        "kvpp",
         "layerwise",
         "no_qfa",
     ],
@@ -194,21 +210,38 @@ def test_native_fallback(monkeypatch, case):
     config, layers = _hybrid(monkeypatch)
     if case == "other_method":
         config.speculative_config.method = "mtp"
-    elif case == "other_layout":
-        config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
+    elif case == "other_model":
+        config.model_config.hf_text_config.model_type = "qwen3_next"
+    elif case in ("other_layout", "blhnc"):
+        layout = KVCacheLayout.BLHNC if case == "blhnc" else KVCacheLayout.LBNHC
+        config.cache_config.get_resolved_kv_cache_layout = lambda: layout
+        config.cache_config.kv_cache_layout = layout.name
+    elif case == "external_connector":
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MooncakeConnectorV2", kv_role="kv_consumer", kv_connector_module_path="custom.connector"
+        )
     elif case == "unsupported_connector":
-        config.kv_transfer_config = SimpleNamespace(kv_connector="other")
+        config.kv_transfer_config = KVTransferConfig(kv_connector="other", kv_role="kv_consumer")
     elif case == "layerwise":
-        config.kv_transfer_config = SimpleNamespace(
-            kv_connector="MooncakeConnectorV2", get_from_extra_config={"use_layerwise": True}.get
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MooncakeConnectorV2", kv_role="kv_consumer", kv_connector_extra_config={"use_layerwise": True}
         )
     elif case == "no_qfa":
         config.quant_config.enable_qfa_int8_quant = False
     elif case == "pp":
         config.parallel_config.pipeline_parallel_size = 2
+    elif case == "pcp":
+        config.parallel_config.prefill_context_parallel_size = 2
+    elif case == "dcp":
+        config.parallel_config.decode_context_parallel_size = 2
+    elif case == "kvpp":
+        config.additional_config["enable_kvpp"] = True
     elif case == "replicated_draft":
-        layer = layers["draft"]
-        layers["draft"] = replace(layer, spec=replace(layer.spec, dcp_sharded=False))
+        # Replicating the single full draft shrinks the upstream group size
+        # to one, which would only exercise the no-savings fallback.
+        for name, layer in layers.items():
+            if name.startswith("swa"):
+                layers[name] = replace(layer, spec=replace(layer.spec, dcp_sharded=False))
     elif case == "unaligned":
         layer = layers["state0"]
         layers["state0"] = replace(layer, spec=replace(layer.spec, page_size_padded=layer.spec.page_size_bytes + 16))

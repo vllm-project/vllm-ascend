@@ -85,6 +85,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendPackedAttentionSpec,
     AscendSFAIndexerCacheSpec,
     get_shared_backing_layers,
+    get_slot_padded_groups,
 )
 from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
@@ -1674,6 +1675,12 @@ def allocate_kv_cache_main(
     if allocate is not None:
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
+    # Keep physical slot padding local to allocation. Metadata builders reuse
+    # the runner's logical specs even when layers have different strides.
+    padded_groups = get_slot_padded_groups(kv_cache_config.kv_cache_groups)
+    if padded_groups is not None:
+        kv_cache_config = copy(kv_cache_config)
+        kv_cache_config.kv_cache_groups = padded_groups
     _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
     if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups):
         return unified_allocate_kv_cache(

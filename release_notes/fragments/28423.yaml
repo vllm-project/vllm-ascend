@@ -2,6 +2,7 @@ pr: 28423
 entries:
   - category: performance
     text: >-
-      Qwen3.5 deployments using INT8 QFA with a BF16 DFlash draft can fit more KV
-      blocks in the same memory budget with LBHNC. Only slots shared with the draft
-      need the larger draft pages.
+      Qwen3.5-397B with INT8 QFA, BF16 DFlash5 and RecoverSSM can fit more KV
+      blocks in the same LBHNC cache budget. With 4,608-token blocks, CPU
+      measurements of planned memory per block per rank fell from 144 to
+      94.5 MiB at TP2 and from 72 to 47.44 MiB at TP4.

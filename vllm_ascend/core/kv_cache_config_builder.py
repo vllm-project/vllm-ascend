@@ -12,13 +12,10 @@ no longer needs a monkey patch for these decisions.
 from collections import defaultdict
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
-from math import gcd
 from typing import cast
 
-import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
-from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block as _upstream_pool_bytes_per_block,
@@ -36,10 +33,10 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
+from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -53,6 +50,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     KVCacheBackingLayout,
     get_shared_backing_layers,
+    get_slot_padded_groups,
     may_override_num_blocks,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -116,7 +114,7 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_kv_cache_spec,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
-from vllm_ascend.utils import is_qfa_int8_kv_quant, vllm_version_is
+from vllm_ascend.utils import vllm_version_is
 
 
 @dataclass
@@ -296,7 +294,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     groups = get_qwen4_exp_kv_cache_groups(vllm_config, specs, default_groups)
         if groups is None:
             native = super().get_kv_cache_groups(vllm_config, configs)
-            return _compact_dflash_pages(vllm_config, configs, native)
+            return compact_dflash_pages(vllm_config, configs, native)
         return [
             KVCacheGroup.from_layers(
                 {name: replace(configs[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},
@@ -465,121 +463,17 @@ def _annotate_dspark_groups(groups, layer_configs):
     ]
 
 
-@dataclass
-class _DFlashGroup(KVCacheGroup):
-    # Physical block strides only. All states in a Mamba group must keep
-    # the same logical page, even where a draft shares the wider slot.
-    slot_bytes: dict[str, int] = field(default_factory=dict, compare=False)
-
-
-def _compact_dflash_pages(
-    config: VllmConfig, layers: dict[str, KVCacheLayerConfig], groups: list[KVCacheGroup]
-) -> list[KVCacheGroup]:
-    """Retain the upstream block tables and share LBHNC slots by width.
-
-    Each group takes at most one layer per slot. Overlaying drafts first
-    means only the largest draft count in any group needs draft-sized slots.
-    All remaining slots use the largest original target/state page.
-    """
-    speculative = getattr(config, "speculative_config", None)
-    if speculative is None or speculative.method != "dflash" or not is_qfa_int8_kv_quant(config):
-        return groups
-    transfer = config.kv_transfer_config
-    if transfer is not None and (
-        transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
-    ):
-        return groups
-    parallel = config.parallel_config
-    if (
-        config.cache_config.get_resolved_kv_cache_layout() is not KVCacheLayout.LBHNC
-        or config.model_config.hf_text_config.model_type not in ("qwen3_5_text", "qwen3_5_moe_text")
-        or config.model_config.supports_kv_cache_grouping
-        or config.scheduler_config.disable_hybrid_kv_cache_manager
-        or parallel.pipeline_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
-        or KVPPConfig.from_vllm_config(config).size != 1
-    ):
-        return groups
-
-    # Core may have resized window blocks. Keep the *planned* draft geometry
-    # and only undo padding on unscaled QFA and recurrent layers.
-    pages = {s.page_size_bytes for g in groups for s in g.kv_cache_specs.values()}
-    if len(pages) != 1 or not any(issubclass(g.manager_cls, MambaManager) for g in groups):
-        return groups
-    wide = pages.pop()
-    drafts = {name for name, layer in layers.items() if layer.is_draft}
-    wide_slots = max(len(drafts.intersection(g.layer_names)) for g in groups)
-    if not wide_slots or wide_slots == max(len(g.layer_names) for g in groups):
-        return groups
-
-    narrow = 0
-    for group in groups:
-        for name, spec in group.kv_cache_specs.items():
-            if name in drafts:
-                if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
-                    return groups
-                if spec.dtype != torch.bfloat16 or not spec.dcp_sharded:
-                    return groups
-                continue
-            if not isinstance(spec, MambaSpec):
-                if (
-                    not isinstance(spec, FullAttentionSpec)
-                    or spec.dtype != torch.int8
-                    or spec.state_content_bytes is None
-                ):
-                    return groups
-            original = layers[name].spec
-            if replace(original, page_size_padded=spec.page_size_padded) != spec:
-                return groups
-            narrow = max(narrow, original.page_size_bytes)
-    if not 0 < narrow < wide:
-        return groups
-
-    result: list[KVCacheGroup] = []
-    for group in groups:
-        # Assign wide slots first without changing the manager's layer order.
-        names = sorted(group.layer_names, key=lambda name: name not in drafts)
-        slots = {name: wide if i < wide_slots else narrow for i, name in enumerate(names)}
-        layouts = {}
-        for name, spec in group.kv_cache_specs.items():
-            page = narrow if isinstance(spec, MambaSpec) else slots[name]
-            if page != wide:
-                # Each QFA kernel page includes an FP32 descale. Reject a
-                # pitch that cannot split into aligned kernel pages.
-                alignment = spec.block_stride_alignment
-                if isinstance(alignment, MultipleOf):
-                    ratio = spec.block_size // gcd(spec.block_size, alignment.base)
-                    if page % (ratio * torch.float32.itemsize):
-                        return groups
-                spec = replace(spec, page_size_padded=page)
-            if slots[name] % spec.get_block_stride_alignment():
-                return groups
-            layouts[name] = spec
-        result.append(
-            _DFlashGroup(
-                **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup) if f.name != "kv_cache_specs"},
-                kv_cache_specs=layouts,
-                slot_bytes=slots,
-            )
-        )
-    return result
-
-
-def _get_disjoint_pools(groups):
+def _get_disjoint_pools(groups: list[KVCacheGroup]) -> list[list[KVCacheGroup]] | None:
     """Use the same uniform pools for byte accounting and descriptor placement."""
-    if groups and isinstance(groups[0], _DFlashGroup):
+    padded_groups = get_slot_padded_groups(groups)
+    if padded_groups is not None:
         pools: dict[int, list[KVCacheGroup]] = defaultdict(list)
-        for group in groups:
+        for physical in padded_groups:
             by_page: dict[int, dict[str, KVCacheSpec]] = defaultdict(dict)
-            for name, spec in group.kv_cache_specs.items():
-                page = group.slot_bytes[name]
-                # Pad recurrent states only in the view used for placement.
-                if page != spec.page_size_bytes:
-                    spec = replace(spec, page_size_padded=page)
-                by_page[page][name] = spec
+            for name, spec in physical.kv_cache_specs.items():
+                by_page[spec.page_size_bytes][name] = spec
             for page, specs in by_page.items():
-                pools[page].append(replace(group, kv_cache_specs=specs))
+                pools[page].append(replace(physical, kv_cache_specs=specs))
         return list(pools.values())
 
     # Reserve a disjoint backing region for each replicated dense draft group.
