@@ -145,7 +145,9 @@ Choose at most one pool, with `cpu_offload=true`:
   Their semantics are documented below. A2/A3/A5 select their own data paths.
 - `standalone_pool`: connect to independently launched owners. Supply
   `endpoints: ["OWNER_HOST:29500"]`, or multiple endpoints in shard-index order.
-  The installed device selects the existing owner backend. On A2/A5, consumers still require
+  The installed device selects the existing owner backend.
+  For a CPU-only owner on A5, use [one Unix socket path](#node-local-engram-sharing-on-ascend-a5).
+  For network endpoints on A2/A5, consumers still require
   the existing node-local DP/PCP sharing topology. Advanced owner-client options
   (`capacity`, `library_path`, `listen_port`, `local_comm_res`) remain
   available. Optional `timeout_seconds` controls the owner control-socket
@@ -493,6 +495,72 @@ An example of additional configuration is as follows:
     "refresh": False
 }
 ```
+
+### Node-local Engram sharing on Ascend A5
+
+A single absolute socket path selects local UVA. A `host:port` endpoint still
+uses [HIXL row transfer](../feature_guide/shared_engram_rdma.md), including
+on the same machine. Do not combine a socket with HIXL options or other endpoints.
+When comparing memory or latency, check the lookup backend in the worker logs.
+Removing the pool can select DeepEP instead of private UVA on A5.
+
+Independent DeepSeek-V4.1-Flash services on the same A5 host can share native
+MXFP8 codes and E8M0 scales through one CPU-only owner. Each worker registers
+the same host pages for UVA lookup. The target and a DSpark draft loaded
+from the same checkpoint skip the shared codes and scales before reading
+the other tensors in a mixed shard. Use TP1/PP1, lazy safetensors and
+node-local DP or PCP groups. Disable sleep mode and elastic expert parallelism.
+The tables are immutable. To change checkpoints, stop the consumers, drain the
+owner and start a new deployment. In-place weight reloads are unsupported.
+
+Start the owner once with a fresh, private directory (mode 0700). Use the same
+UID, checkpoint files, software revision and absolute paths in every container.
+The directory must support Unix sockets, hard links and file locks.
+Substitute your own unique path for
+`/run/engram/run-01` in all commands.
+
+```bash
+mkdir -m 700 /run/engram/run-01
+python -m vllm_ascend.shared_engram --backend a5 \
+    --model /path/to/checkpoint --endpoint /run/engram/run-01/owner.sock
+```
+
+Wait for `POOL_READY`. Start each service with distinct devices and service
+ports, using the same single socket path. Merge the following configuration
+into the existing `--additional-config` object.
+
+```bash
+vllm serve /path/to/checkpoint --data-parallel-size 4 --shutdown-timeout 120 \
+    --additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":true,"standalone_pool":{"endpoints":["/run/engram/run-01/owner.sock"]}}}'
+```
+
+The owner holds `owner.sock.lock` throughout its lifetime and publishes
+`owner.sock.ready` once. The two services pin its generation
+and independently verify the checkpoint fingerprint before attaching. The
+default attach wait is 1800 seconds. Optional `standalone_pool.timeout_seconds`
+sets the control socket timeout, independently of the attach wait.
+If the owner exits after taking the lock, waiting clients stop retrying and
+report the recorded error when available. Monitor the owner process as well
+to catch failures before it takes the lock. Keep both files in place.
+Reuse the socket when restarting a service. Use a fresh directory when
+restarting the owner.
+
+Before copying the tables, the owner checks that they fit within 90% of
+available host memory and any visible cgroup memory headroom.
+Use `wait` to retry during owner startup and `status` to inspect lease counts.
+The `status` and `drain` commands do not retry connection failures.
+Stop all consumers before draining. The drain command uses the original ready
+record and verifies the specified checkpoint.
+
+```bash
+python -m vllm_ascend.shared_engram --backend a5 drain \
+    --endpoint /run/engram/run-01/owner.sock --model /path/to/checkpoint
+```
+
+On a worker crash the owner retains the lease until a Linux pidfd confirms
+that the worker exited. On kernels without `SO_PEERPIDFD`, the owner must be
+able to see consumer PIDs. If no pidfd is available the lease remains stale
+and prevents graceful drain.
 
 ### KV pipeline parallelism (KVPP)
 

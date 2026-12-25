@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Track host-offload owners before a partially loaded model is published."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Protocol
@@ -24,6 +24,12 @@ def register_host_offload_owner(owner: HostOffloadOwner) -> bool:
         owners.append(owner)
         return True
     return False
+
+
+def is_host_offload_cleanup_tracked(close: Callable[[], None]) -> bool:
+    """Whether the current runner will retry this cleanup if model loading fails."""
+    owners = _ACTIVE_HOST_OFFLOAD_OWNERS.get()
+    return owners is not None and any(owner.close_host_offload == close for owner in owners)
 
 
 @contextmanager

@@ -90,6 +90,7 @@ from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.engram_node_shared import checkpoint_layout, node_table_weight_names, resolve_node_table
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -1567,7 +1568,21 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         shared_config = get_ascend_config().shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
         shared_config = shared_config if isinstance(shared_config, SharedEngramConfig) else None
-        remote_engram = shared_config if shared_config is not None and shared_config.backend in ("a2", "a5") else None
+        self.engram_node_shared = None
+        self.node_shared_engram_weight_names: frozenset[str] = frozenset()
+        remote_engram = None
+        if shared_config is not None and shared_config.is_local_uva:
+            if not self.has_engram:
+                raise ValueError("Local Engram requires a model with active Engram layers")
+            # The owner provides the full table even when this rank has no local DP peer.
+            self.engram_dp_shared_memory = True
+            layout = checkpoint_layout(self.engram_weight_root)
+            self.engram_node_shared = resolve_node_table(
+                shared_config.endpoints[0], layout["fingerprint"], rpc_timeout=shared_config.timeout_seconds
+            )
+            self.node_shared_engram_weight_names = node_table_weight_names(config.engram_layer_ids)
+        elif shared_config is not None and shared_config.backend in ("a2", "a5"):
+            remote_engram = shared_config
         remote_reader: RemoteReader | ShardedRemoteReader | None = None
         if remote_engram is not None and self.has_engram:
             if self.engram_layout is None or not cpu_offload or not self.engram_dp_shared_memory:
@@ -1672,6 +1687,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                             # Mapped storage requires an explicit pool backend.
                             local_vmm=False,
                             offload_pool=self.engram_offload_pool,
+                            node_shared=self.engram_node_shared,
                             remote_reader=remote_reader,
                             shared_pool_endpoint=shared_pool_endpoint,
                             shared_pool_timeout=shared_config.timeout_seconds if shared_config is not None else None,
@@ -1682,7 +1698,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     except EngramSharedInitError as init_error:
                         _rollback_local_engram_tables(self, init_error)
                         raise
-                    if shared_pool_endpoint:
+                    if shared_pool_endpoint or self.engram_node_shared is not None:
                         rollback.callback(rollback_shared_engram, embed.close_host_offload)
                     embed.bind_checkpoint(self.engram_weight_root, f"layers.{layer_id}.engram.embed.weight")
                     self.layers[layer_id].engram.embed_tokens = embed
@@ -2662,6 +2678,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.model.process_weights_after_loading()
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
+        if self.model.node_shared_engram_weight_names:
+            return name in self.model.node_shared_engram_weight_names
         return self.filter_unused_checkpoint_weights and any(
             name.endswith(f"layers.{layer}.engram.embed.{suffix}")
             for layer in self.config.engram_layer_ids
@@ -2686,9 +2704,13 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.requires_uncompiled_fallback = DeviceOperator.get_dsv41_packed_cache_ops() is not None
 
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
+        self._node_shared_load_started = False
         with ExitStack() as rollback:
             for module in self.model.modules():
-                if getattr(module, "_shared_pool_client", None) is not None:
+                if (
+                    getattr(module, "_shared_pool_client", None) is not None
+                    or getattr(module, "_node_lease", None) is not None
+                ):
                     rollback.callback(rollback_shared_engram, module.close_host_offload)
             if get_pp_group().is_last_rank:
                 self.lm_head = ParallelLMHead(
@@ -2826,6 +2848,12 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if not self.model.has_engram:
             return self._load_model_weights((name, tensor) for name, tensor in weights if ".engram." not in name)
+        # Direct loader calls can bypass the runner's reload entry point.
+        # An immutable lease belongs to exactly one initial checkpoint load.
+        if self.model.engram_node_shared is not None:
+            if self._node_shared_load_started:
+                raise RuntimeError("Node-shared Engram cannot reload weights. Restart the owner and consumers.")
+            self._node_shared_load_started = True
         try:
             loaded = self._load_model_weights(
                 (name, tensor) for name, tensor in weights if self._is_milestone_weight(name)
@@ -2835,6 +2863,12 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             # path; release all of that group's preallocated tables together.
             _rollback_local_engram_tables(self, load_error)
             raise
+        if self.model.engram_node_shared is not None:
+            for name, module in self.named_modules():
+                if isinstance(module, AscendParallelEngramEmbedding):
+                    if module._node_lease is None:
+                        raise RuntimeError(f"External Engram table is not attached: {name}")
+                    loaded.update((f"{name}.weight", f"{name}.weight_scale_inv"))
         return loaded
 
     def set_moe_parameters(self):

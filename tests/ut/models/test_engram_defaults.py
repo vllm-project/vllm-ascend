@@ -62,6 +62,17 @@ def test_a3_config_round_trips_after_serialization():
     assert SharedEngramConfig(**asdict(config)) == config
 
 
+def test_local_uva_uses_unified_config(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_device_type", lambda: AscendDeviceType.A5)
+    pool = {"endpoints": ["/run/engram/owner.sock"], "timeout_seconds": 45}
+    options = {"cpu_offload": True, "dp_shared_memory": True, "standalone_pool": pool}
+    vc = SimpleNamespace(additional_config={"engram_config": options}, engram_config=None)
+    normalize_engram_config(vc)
+    config = SharedEngramConfig(**vc.additional_config["shared_engram"])
+    assert config.backend == "a5" and config.is_local_uva and config.timeout_seconds == 45
+    assert SharedEngramConfig(**asdict(config)) == config
+
+
 @pytest.mark.parametrize("capacity", [65536, 72000, 262144])
 def test_remote_engram_accepts_supported_capacity(capacity):
     assert SharedEngramConfig(backend="a2", endpoints=["host:29500"], capacity=capacity).capacity == capacity
@@ -348,6 +359,7 @@ def test_unified_engram_is_resolved_before_upstream_defaults(cpu_offload):
         ({"embedded_pool": {}}, "Field required"),
         ({"standalone_pool": {"endpoints": []}}, "must not be empty"),
         ({"standalone_pool": {"endpoints": ["owner:0"]}}, "host:port"),
+        ({"standalone_pool": {"endpoints": ["/owner.sock", "owner:29500"]}}, "single A5"),
         ({"standalone_pool": {"endpoints": ["owner:1"], "timeout_seconds": 0}}, "must be positive"),
     ],
 )
@@ -408,3 +420,34 @@ def test_unified_engram_rejects_multiple_pools(pools):
     vc = SimpleNamespace(additional_config=additional, engram_config=None)
     with pytest.raises(ValueError, match="only one shared pool"):
         normalize_engram_config(vc)
+
+
+@pytest.mark.parametrize(
+    "loader_options, error", [(None, "model_loader_extra_config"), ({"enable_multithread_load": True}, "lazy")]
+)
+def test_local_owner_rejects_unsafe_loader(monkeypatch, loader_options, error):
+    monkeypatch.setattr(
+        "vllm_ascend.ascend_config.get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
+    )
+    monkeypatch.setattr("vllm_ascend.ascend_config.is_950", lambda: True)
+    monkeypatch.setenv("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "120")
+    config = AscendConfig(
+        shared_engram=SharedEngramConfig(backend="a5", endpoints=["/run/engram/owner.sock"]),
+        sparse_kv_offload_config=SimpleNamespace(enabled=False),
+    )
+    vc = SimpleNamespace(
+        shutdown_timeout=120,
+        speculative_config=None,
+        model_config=SimpleNamespace(
+            architecture="DeepseekV41ForCausalLM",
+            hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
+            enable_sleep_mode=False,
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=True),
+        load_config=SimpleNamespace(
+            load_format="auto", safetensors_load_strategy=None, model_loader_extra_config=loader_options
+        ),
+    )
+    with pytest.raises(ValueError, match=error):
+        config.derive_and_validate(vc)

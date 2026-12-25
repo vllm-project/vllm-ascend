@@ -64,7 +64,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import SharedEngramConfig, get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -349,6 +349,14 @@ class NPUModelRunner(GPUModelRunner):
         model = super().load_lora_model(model, vllm_config, device)
         finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None)
         return model
+
+    def reload_weights(self, *args, **kwargs) -> None:
+        # The parent may reload an in-checkpoint draft before validating the
+        # target. Reject here so neither model is changed.
+        shared = self.ascend_config.shared_engram
+        if isinstance(shared, SharedEngramConfig) and shared.is_local_uva:
+            raise RuntimeError("Node-shared Engram cannot reload weights. Restart the owner and consumers.")
+        super().reload_weights(*args, **kwargs)
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)

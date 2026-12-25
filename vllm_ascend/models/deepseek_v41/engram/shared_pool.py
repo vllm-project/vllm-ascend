@@ -13,6 +13,8 @@ from pathlib import Path
 
 import torch
 
+from vllm_ascend.models.host_offload import is_host_offload_cleanup_tracked
+
 from .partition import partition_units
 from .shared_host import CHUNK_ROWS, GIB, MappedHostBuffer, MappingCleanupError, MemfabricRuntime
 
@@ -54,7 +56,8 @@ def rollback_shared_engram(close: Callable[[], None]) -> bool:
     try:
         close()
     except BaseException:
-        _failed_startup_cleanups.append(close)
+        if not is_host_offload_cleanup_tracked(close):
+            _failed_startup_cleanups.append(close)
         logging.getLogger(__name__).exception("Shared Engram startup cleanup failed; retaining mapping")
         return False
     return True

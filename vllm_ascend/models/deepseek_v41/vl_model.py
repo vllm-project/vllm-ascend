@@ -140,7 +140,10 @@ class AscendDeepseekV41ForCausalLM(
             language_model = getattr(self, "language_model", None)
             if language_model is not None:
                 for module in reversed(list(language_model.modules())):
-                    if getattr(module, "_shared_pool_client", None) is not None:
+                    if (
+                        getattr(module, "_shared_pool_client", None) is not None
+                        or getattr(module, "_node_lease", None) is not None
+                    ):
                         rollback_shared_engram(module.close_host_offload)
             raise
 
