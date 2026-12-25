@@ -19,8 +19,7 @@ from vllm.utils.network_utils import get_open_port
 from tests.e2e.common.rlhf.common import post_control, rlhf_server, wait_for_free_device_memory
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
-    FIXED_WEIGHT_SEED,
-    FixedRandomWeightSource,
+    SyntheticWeightSource,
     fixed_startup_checkpoint,
 )
 
@@ -132,7 +131,7 @@ _REFERENCE_SIGNATURES: dict[
 
 
 def reference_signature(
-    source: FixedRandomWeightSource,
+    source: SyntheticWeightSource,
     case: WeightUpdateModelCase,
     *,
     port: int,
@@ -140,7 +139,6 @@ def reference_signature(
     tensor_parallel_size: int,
     device_index: int,
     env_dict: dict[str, str] | None = None,
-    payload_seed: int = FIXED_WEIGHT_SEED,
     server_host: str = "127.0.0.1",
 ) -> list[tuple[str, tuple[float, ...]]]:
     """Signature of a server that loaded the payload at normal startup.
@@ -153,7 +151,7 @@ def reference_signature(
     """
     cache_key = (
         case.id,
-        payload_seed,
+        source.seed,
         gpu_memory_utilization,
         tensor_parallel_size,
         device_index,
@@ -260,7 +258,7 @@ def generation_signature(
 
 @contextmanager
 def weight_transfer_servers(
-    source: FixedRandomWeightSource,
+    source: SyntheticWeightSource,
     case: WeightUpdateModelCase,
     *,
     backend: str,
@@ -277,7 +275,6 @@ def weight_transfer_servers(
     reference = reference_signature(
         source,
         case,
-        payload_seed=source.seed,
         port=get_open_port(),
         gpu_memory_utilization=gpu_memory_utilization,
         tensor_parallel_size=tensor_parallel_size,

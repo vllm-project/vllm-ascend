@@ -71,7 +71,6 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         references[seed_b] = reference_signature(
             source,
             case,
-            payload_seed=seed_b,
             port=get_open_port(),
             tensor_parallel_size=INFERENCE_WORLD_SIZE,
             device_index=INFERENCE_DEVICE_INDEX,

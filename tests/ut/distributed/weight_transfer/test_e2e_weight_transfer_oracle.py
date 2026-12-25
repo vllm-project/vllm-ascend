@@ -123,53 +123,33 @@ class _FakeServer:
 
 
 def test_reference_signature_starts_one_server_per_measurement_conditions(reference_cache):
-    """Lanes that share model + memory budget + TP must reuse one startup.
-
-    The reference never depends on the transport or on the packed flag, so paying
-    for a fresh startup-load server per lane would double the suite's cost for no
-    extra coverage.
-    """
+    """Cache by payload and measurement conditions, independent of the port."""
     _FakeServer.instances.clear()
-    signature = [("text", (0.5,))]
 
+    def measure(port, seed, memory=GPU_MEMORY_UTILIZATION):
+        return reference_signature(
+            MagicMock(case_id=QWEN35_CASE.id, seed=seed),
+            QWEN35_CASE,
+            port=port,
+            gpu_memory_utilization=memory,
+            tensor_parallel_size=1,
+            device_index=0,
+        )
+
+    a, b, other_budget = [("A", (0.5,))], [("B", (0.25,))], [("A", (0.4,))]
     with (
         patch("tests.e2e.conftest.RemoteOpenAIServer", _FakeServer),
         patch.object(utils, "fixed_startup_checkpoint", MagicMock()),
         patch.object(utils, "wait_for_free_device_memory") as mock_wait,
-        patch.object(utils, "generation_signature", return_value=signature) as mock_generate,
+        patch.object(utils, "generation_signature", side_effect=[a, b, other_budget]),
     ):
-        first = reference_signature(
-            MagicMock(case_id=QWEN35_CASE.id),
-            QWEN35_CASE,
-            port=PORT,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-            tensor_parallel_size=1,
-            device_index=0,
-        )
-        second = reference_signature(
-            MagicMock(case_id=QWEN35_CASE.id),
-            QWEN35_CASE,
-            port=PORT + 1,
-            gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-            tensor_parallel_size=1,
-            device_index=0,
-        )
-        # A different memory budget is a different measurement condition.
-        third = reference_signature(
-            MagicMock(case_id=QWEN35_CASE.id),
-            QWEN35_CASE,
-            port=PORT + 2,
-            gpu_memory_utilization=0.45,
-            tensor_parallel_size=1,
-            device_index=0,
-        )
+        assert measure(PORT, seed=0) == a
+        assert measure(PORT + 1, seed=1) == b
+        assert measure(PORT + 2, seed=0) == a
+        assert measure(PORT + 3, seed=0, memory=0.45) == other_budget
 
-    assert first == second == signature
-    assert third == signature
-    assert len(_FakeServer.instances) == 2
-    assert mock_generate.call_count == 2
-    # One gate per startup, not per call: a cache hit must not stop the world.
-    assert mock_wait.call_count == 2
+    assert len(_FakeServer.instances) == 3
+    assert mock_wait.call_count == 3
 
 
 @pytest.mark.parametrize(

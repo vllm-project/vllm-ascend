@@ -150,9 +150,7 @@ def run_npu_ipc_weight_transfer_transaction(
         source_b = copy(source)
         source_b.seed += 1
         seeds = (source.seed, source_b.seed)
-        second_reference = reference_signature(
-            source_b, case, payload_seed=source_b.seed, port=get_open_port(), **settings
-        )
+        second_reference = reference_signature(source_b, case, port=get_open_port(), **settings)
 
     with weight_transfer_servers(source, case, backend="npu_ipc", **settings) as (server, reference, dummy_signature):
         client = server.get_client()
