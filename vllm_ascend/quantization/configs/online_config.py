@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Ascend checkpoint loaders for direct online quantization."""
+"""Ascend online quantization for layerwise and direct weight loading."""
 
 from functools import partial
 
@@ -24,10 +24,22 @@ from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
     """Use upstream spec and target matching with native Ascend MXFP8 methods."""
 
-    def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:
-        if envs.VLLM_RELOAD_MODE != "direct":
-            raise NotImplementedError("Ascend online quantization requires VLLM_RELOAD_MODE=direct")
-        return super().get_quant_method(layer, prefix)
+    def _get_method_cls(
+        self, spec: QuantSpec | None, table: dict[QuantKey, type], layer_cls: type[torch.nn.Module]
+    ) -> type | None:
+        cls = super()._get_method_cls(spec, table, layer_cls)
+        # Direct uses the upstream class for spec validation only. The hook
+        # below constructs the actual checkpoint method.
+        if cls is None or envs.VLLM_RELOAD_MODE == "direct":
+            return cls
+        if spec is None or spec.weight != kMxfp8Static:
+            raise NotImplementedError("Ascend online quantization only supports MXFP8")
+
+        from ..methods.w8a8.online_mxfp8 import AscendMxfp8OnlineLinearMethod, AscendMxfp8OnlineMoEMethod
+
+        if issubclass(layer_cls, RoutedExperts):
+            return AscendMxfp8OnlineMoEMethod
+        return AscendMxfp8OnlineLinearMethod
 
     def get_checkpoint_method(
         self, layer: torch.nn.Module, spec: QuantSpec, default: QuantKey | None

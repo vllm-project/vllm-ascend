@@ -140,7 +140,7 @@ accuracy_tests:
 # for files whose name contains ``_310p``.
 # Patterns are evaluated longest first (most specific wins).
 runner_mapping:
-  # Direct online MXFP8 uses the Ascend 950 MX quantization kernels.
+  # Both online MXFP8 reload modes use the Ascend 950 MX quantization kernels.
   tests/e2e/pull_request/two_card/rlhf/weight_transfer/hccl/target/test_qwen_online_quant_hccl\.py$:
     default: a5-4
   # Step5's IndexerRegionScore implementation requires Ascend 950.

@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """HCCL transactions with a TP1 rollout server and a separate trainer NPU.
 
-Direct reload alternates two checkpoints and checks each round against cold loading.
+Direct reload and online quantization alternate two checkpoints and compare each round with a cold load.
 Draft coverage updates D1 and restores the initial D0 weights.
 """
 
@@ -50,7 +50,12 @@ GPU_MEMORY_UTILIZATION = 0.75
 
 
 def run_hccl_weight_transfer_transaction(
-    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str, check_weights: Callable | None = None
+    case: WeightUpdateModelCase,
+    packed: bool,
+    *,
+    reload_mode: str,
+    distinct_updates: bool = False,
+    check_weights: Callable | None = None,
 ):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= TRAINER_DEVICE_INDEX:
         pytest.skip("HCCL weight transfer e2e test requires at least 2 NPUs.")
@@ -67,7 +72,8 @@ def run_hccl_weight_transfer_transaction(
     seed_a = source.seed
     seeds = (seed_a,) * UPDATE_ROUNDS
     references = {}
-    if reload_mode == "direct":
+    alternate = reload_mode == "direct" or distinct_updates
+    if alternate:
         seed_b = seed_a + 1
         seeds = (seed_a, seed_b, seed_a)
         source.seed = seed_b
@@ -94,7 +100,7 @@ def run_hccl_weight_transfer_transaction(
     ) as (server, reference, dummy_signature):
         references[seed_a] = reference
         assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
-        if reload_mode == "direct":
+        if alternate:
             assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
         if check_weights is not None:
             check_weights(server)
