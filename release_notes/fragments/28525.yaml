@@ -1,0 +1,6 @@
+pr: 28525
+entries:
+  - category: dependency
+    text: >-
+      The A3 and A5 Ubuntu and openEuler images now include FlashInfer
+      Ascend 0.1.0.dev20261225. A2 images continue to use 0.1.0b4.
