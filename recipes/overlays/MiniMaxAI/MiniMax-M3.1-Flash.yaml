@@ -89,10 +89,10 @@ variants:
     install:
       pip: false
       docker:
-        command: docker pull quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler
+        command: docker pull quay.io/ascend/vllm-ascend:v0.35.0rc1-a3-openeuler
     hardware_overrides:
       ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler
+        docker_image: quay.io/ascend/vllm-ascend:v0.35.0rc1-a3-openeuler
         docker_shm_size: 100g
         docker_serve_command: vllm serve
         install: {pip: false}
@@ -180,6 +180,9 @@ variants:
 presets:
   ascend_a3_w4a8_agg:
     label: A3 W4A8 single node (TP4, DP4)
+    description: >-
+      The tutorial's A3 W4A8 single-node baseline uses TP4 and DP4 with
+      expert parallelism across 16 NPUs.
     hardware: ascend_910c
     strategy: single_node_tp
     tp: 4
@@ -213,7 +216,7 @@ presets:
       HCCL_IF_BASE_PORT: '61000'
     points:
       rc:
-        label: 128K (0.35 RC image)
+        label: 128K (v0.35.0rc1)
         default: true
   ascend_a5_w4a4_agg:
     label: 950DT W4A4 single node (TP4, DP2)
@@ -1654,10 +1657,14 @@ guide_sections:
 
     #### Atlas 800I A3
 
-    The [W4A8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8)
-    runs on 16 logical NPUs per host. Set LOCAL_IP for the single-node preset.
-    Four TP4 replicas fill the host and share the API on port 11223.
-    Use the [0.35 RC nightly image](https://github.com/vllm-project/vllm-ascend/blob/9c03c106a77848d01c42ac461d162c5c139d126e/docs/source/tutorials/models/MiniMax-M3.1-Flash.md?plain=1#L82-L103) on all A3 hosts.
+    Use the [W4A8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8)
+    and `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3-openeuler` on every A3 host.
+
+    For the tutorial's single-node baseline, select **A3 W4A8 single node (TP4, DP4)**
+    and set `LOCAL_IP`. Four TP4 replicas use all 16 logical NPUs and share the
+    API on port 11223. The generic **Baseline** option (`preset=baseline`)
+    omits DP4 and expert parallelism.
+
     For regular PD, select INT8 KV with or without the MemCache pool.
     For a 1M context, select the dedicated BF16 KV preset.
 
