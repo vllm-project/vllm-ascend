@@ -47,6 +47,9 @@ def main():
 
         checkpoint = PLECheckpoint(args.model)
         owner_options = {"metadata": checkpoint.metadata(), "table_loader": checkpoint.load_rdma}
+    elif args.backend == "a2" and args.fabric == "roce" and args.local_comm_res is None:
+        # A2 HCCS cannot read the owner's registered host staging buffer.
+        owner_options["device_roce"] = True
     owner = SharedOwner(
         args.model,
         args.endpoint,
