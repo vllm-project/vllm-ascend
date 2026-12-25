@@ -40,7 +40,7 @@ class MooncakeEngramPool:
         # a shard and use only the SDK's contributor order for row ownership.
         namespace = f"deepseek-v41/{checkpoint}/{config.mooncake_group}"
         options = engram.EngramStoreConfig(
-            backend="memfabric_gva",
+            backend="memfabric",
             assignment="auto",
             group_size=config.world_size,
             node_id=uuid4().hex,
@@ -49,8 +49,7 @@ class MooncakeEngramPool:
             num_callers=1,
             max_lookup_rows=_MAX_LOOKUP_ROWS,
             timeout=config.timeout_seconds,
-            memfabric_store_url=config.store_url,
-            contribute=config.contribute,
+            backend_options={"store_url": config.store_url, "contribute": config.contribute},
         )
         self.store = engram.EngramStore(tables=specs, namespace=namespace, config=options)
 

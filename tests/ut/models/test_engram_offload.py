@@ -469,6 +469,7 @@ def host_pool(dtype, contribute=True):
 @pytest.mark.parametrize("dtype,width", [(torch.float8_e4m3fn, 264), (torch.int8, 288), (torch.bfloat16, 512)])
 def test_mooncake_row_packing(host_store, dtype, width):
     pool = host_pool(dtype)
+    assert host_store.call_args.kwargs["config"].backend_options == {"store_url": "tcp://s:1", "contribute": True}
     assert pool.owner_range(0) == (9, 17)
     weight, scales = pool.weights(0)
     weight.view(torch.uint8).fill_(42)
@@ -503,8 +504,8 @@ def test_mooncake_tp_lookup_and_retry_close(host_store):
     pool.publish([table])
     store.populate_and_sync.assert_called_once_with({})
     config = host_store.call_args.kwargs["config"]
-    assert not config.contribute and config.group_size == 3 and config.assignment == "auto"
-    assert not hasattr(config, "memfabric_bm_id")
+    assert config.backend == "memfabric" and config.group_size == 3 and config.assignment == "auto"
+    assert config.backend_options == {"store_url": "tcp://s:1", "contribute": False}
     out = torch.full((2, 2, 256), 99, dtype=torch.bfloat16)
     pool.lookup(0, torch.tensor([[0, 2, 5, -1], [1, 3, 4, 16]]), out, 2, 2, 5, 17)
     assert store.lookup.call_args.args[1].tolist() == [[5, -1], [-1, 16]]

@@ -180,7 +180,9 @@ The following example joins eight workers. Use a reachable host address.
 ```
 
 Install the Host version of [Mooncake #6039](https://github.com/kvcache-ai/Mooncake/pull/6039)
-with its matching Python extension and Master. Set `MOONCAKE_MASTER` to
+with its matching Python extension and Master. The SDK must support
+`backend="memfabric"` and `backend_options`. The adapter passes
+`store_url` and `contribute` through those options. Set `MOONCAKE_MASTER` to
 the Master RPC endpoint. MemFabric SHARED uses the separate TCP address
 in `store_url`. Earlier experimental `mooncake_bm_id` configurations must
 omit that field and use the Host version.
