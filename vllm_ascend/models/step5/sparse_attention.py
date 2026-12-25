@@ -51,7 +51,10 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
     GBSAPrefillMetadata,
@@ -105,16 +108,19 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
     def get_attn_backend(self) -> type[AscendStep5SparseSummaryBackend]:
         return AscendStep5SparseSummaryBackend
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor, ...]) -> None:
+        if isinstance(kv_cache, tuple):
+            (kv_cache,) = kv_cache
+        super().bind_kv_cache(kv_cache)
+
 
 @dataclass
 class AscendStep5SparseSummaryMetadata(AttentionMetadata):
     """Addresses from the summary KV group, in full-batch token/request order.
 
-    The summary layer forms its own KV cache group on Ascend, so its manager
-    block ids differ from the DSA layer's. Every summary read and write must
-    go through these tensors -- the MRV2 runner swaps the common metadata to
-    each group's own slot mapping / block table before calling this builder,
-    and graph replay refreshes those persistent buffers in place.
+    The planner places each summary alongside its DSA parent whenever possible.
+    Use the summary layer's own metadata so reads and writes also work when
+    the planner assigns it a separate group.
     """
 
     slot_mapping: torch.Tensor
@@ -137,12 +143,38 @@ class AscendStep5SparseSummaryMetadataBuilder(Step5SparseSummaryMetadataBuilder)
 
 class AscendStep5SparseSummaryBackend(Step5SparseSummaryBackend):
     @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        # Upstream binding indexes the single head in [blocks, 1, states, head_size].
+        shape = (num_blocks, spec.num_kv_heads, spec.num_states, spec.head_size)
+        return (shape,), (spec.dtype,)
+
+    @staticmethod
     def get_builder_cls() -> type[AscendStep5SparseSummaryMetadataBuilder]:
         return AscendStep5SparseSummaryMetadataBuilder
 
 
 class AscendStep5DSABackend(AttentionBackend):
     accept_output_buffer: bool = True
+
+    @staticmethod
+    def get_runtime_shapes_and_dtypes(
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        # Step5 DSA enforces one local KV head, so HND and NHD have identical bytes.
+        # GBSA always reads PA_BBND [blocks, tokens, 1, head_dim], even with HND sliding layers.
+        if layout is KVCacheLayout.LBHNC:
+            layout = KVCacheLayout.LBNHC
+        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
+            spec, num_blocks, layout=layout, kernel_block_size=kernel_block_size
+        )
 
     @staticmethod
     def get_name() -> str:
