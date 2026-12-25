@@ -76,11 +76,12 @@ The rules live in the `runner_mapping` section of `configs/test_config.yaml`. Th
 
 | Test path | Partition | Hardware |
 | --- | --- | --- |
-| `tests/e2e/pull_request/one_card/` | `a2-1` | A2, one card |
+| `tests/e2e/pull_request/one_card/` | `a5-4` | A5, four cards |
 | `tests/e2e/pull_request/two_card/ops/` | `a3-2-ops` | Generic A3, two cards |
 | `tests/e2e/pull_request/two_card/` | `a3-2` | A3, two cards |
 | `tests/e2e/pull_request/four_card/` | `a3-4` | A3, four cards |
 | A pinned A5 test | `a5-4` | A5, four cards |
+| A pinned A2 test | `a2-1` | A2, one card |
 
 4. A file whose name contains `_310p` uses the `310p` entry of the directory it is in, when that entry exists:
 
