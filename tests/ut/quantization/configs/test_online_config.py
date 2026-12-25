@@ -138,9 +138,25 @@ def test_online_config_rejects_hadamard_size():
         cfg.get_quant_method(_DummyLinear(), prefix="model.layers.0.mlp.down_proj")
 
 
-def test_online_w8a16_rejects_non_null_activation():
+def test_online_config_rejects_omitted_or_non_null_activation():
+    # Omitting `activation` is reserved for future dynamic W8A8 (#22970) and
+    # must not silently resolve to W8A16.
+    omitted_cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear=QuantSpec(weight=kInt8StaticChannelSym)))
+    with pytest.raises(NotImplementedError, match="activation"):
+        omitted_cfg.get_quant_method(_DummyLinear(), prefix="model.layers.0.mlp.down_proj")
+
+    non_null_cfg = AscendOnlineQuantizationConfig(
+        QuantizationConfigArgs(linear=QuantSpec(weight=kInt8StaticChannelSym, activation=kFp8DynamicTokenSym))
+    )
+    with pytest.raises(NotImplementedError, match="activation"):
+        non_null_cfg.get_quant_method(_DummyLinear(), prefix="model.layers.0.mlp.down_proj")
+
+
+def test_online_w8a16_rejects_non_null_or_implicit_activation():
     with pytest.raises(NotImplementedError, match="weight-only"):
         AscendOnlineW8A16LinearMethod.resolve_activation_quant_key(kFp8DynamicTokenSym, explicit=True)
+    with pytest.raises(NotImplementedError, match="weight-only"):
+        AscendOnlineW8A16LinearMethod.resolve_activation_quant_key(None, explicit=False)
 
 
 def test_online_w8a16_process_weights_and_apply():

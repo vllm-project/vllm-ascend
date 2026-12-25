@@ -101,10 +101,10 @@ class AscendOnlineW8A16LinearMethod(OnlineLinearBase):
 
     @classmethod
     def resolve_activation_quant_key(cls, activation_quant_key: QuantKey | None, explicit: bool) -> QuantKey | None:
-        if activation_quant_key is not None:
+        if not explicit or activation_quant_key is not None:
             raise NotImplementedError(
-                f"online {cls.__name__} is weight-only (W8A16); use `activation: null` "
-                f"or omit activation, got activation={activation_quant_key}"
+                f"online {cls.__name__} is weight-only (W8A16); specify `activation: null` "
+                f"explicitly, got activation={activation_quant_key}"
             )
         return None
 
@@ -145,8 +145,17 @@ class AscendOnlineW8A16LinearMethod(OnlineLinearBase):
         )
 
 
-_ASCEND_ONLINE_LINEAR_METHODS: dict[QuantKey, type] = {
-    kInt8StaticChannelSym: AscendOnlineW8A16LinearMethod,
+# Sentinel distinguishing an omitted activation field (reserved for future
+# default dynamic W8A8 online quantization) from an explicit `"activation": null`
+# (weight-only W8A16).
+_OMITTED_ACTIVATION = object()
+
+# Keyed by `(weight_key, explicit_activation)` where `explicit_activation` is:
+# - `None` when `"activation": null` is explicitly specified (weight-only),
+# - a `QuantKey` when an activation quantization format is explicitly specified,
+# - `_OMITTED_ACTIVATION` when `"activation"` is omitted.
+_ASCEND_ONLINE_LINEAR_METHODS: dict[tuple[QuantKey, object], type] = {
+    (kInt8StaticChannelSym, None): AscendOnlineW8A16LinearMethod,
 }
 
 
@@ -156,7 +165,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
 
     Extends upstream vLLM's ``OnlineQuantizationConfig`` to dispatch online
     per-channel INT8 weight-only quantization (``int8_per_channel_static`` with
-    ``activation: null``) to ``AscendOnlineW8A16LinearMethod`` using
+    explicit ``activation: null``) to ``AscendOnlineW8A16LinearMethod`` using
     ``npu_weight_quant_batchmatmul`` and FRACTAL_NZ weight layout.
     """
 
@@ -170,14 +179,21 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
         table: dict[QuantKey, type],
         layer_cls: type[torch.nn.Module],
     ) -> type | None:
-        if (
-            spec is not None
-            and spec.weight in _ASCEND_ONLINE_LINEAR_METHODS
-            and issubclass(layer_cls, (LinearBase, ParallelLMHead))
-        ):
-            if spec.hadamard_size is not None:
-                raise NotImplementedError("hadamard_size is not yet supported for Ascend online W8A16 quantization.")
-            return _ASCEND_ONLINE_LINEAR_METHODS[spec.weight]
+        if spec is not None and spec.weight is not None and issubclass(layer_cls, (LinearBase, ParallelLMHead)):
+            explicit_activation: object = spec.activation if "activation" in spec.fields_set else _OMITTED_ACTIVATION
+            method_cls = _ASCEND_ONLINE_LINEAR_METHODS.get((spec.weight, explicit_activation))
+            if method_cls is not None:
+                if spec.hadamard_size is not None:
+                    raise NotImplementedError(
+                        "hadamard_size is not yet supported for Ascend online W8A16 quantization."
+                    )
+                return method_cls
+            if spec.weight == kInt8StaticChannelSym:
+                raise NotImplementedError(
+                    "Ascend online INT8 linear quantization currently supports weight-only W8A16 "
+                    'only; specify `"activation": null` explicitly (omitting `activation` is '
+                    "reserved for future dynamic W8A8 online quantization)."
+                )
         return super()._get_method_cls(spec, table, layer_cls)
 
     def get_quant_method(
