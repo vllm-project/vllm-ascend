@@ -21,7 +21,6 @@ import subprocess
 import sys
 from copy import copy, deepcopy
 from importlib.util import find_spec as real_find_spec
-from itertools import product
 from statistics import NormalDist
 from types import SimpleNamespace
 from typing import Any
@@ -724,11 +723,12 @@ class TestAscendConfig(TestBase):
             self.assertEqual(os.environ["VLLM_SERVER_DEV_MODE"], "1")
 
         conf = "expandable_segments:True,max_non_split_rounding_mb:64"
-        for key, sleep in product(("PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF"), (True, False)):
-            with self.subTest(key=key, sleep=sleep), patch.dict(os.environ, {key: conf}, clear=True):
-                test_vllm_config.model_config.enable_sleep_mode = sleep
+        test_vllm_config.model_config.enable_sleep_mode = True
+        for cleanup, expected in ((False, conf), (True, "max_non_split_rounding_mb:64")):
+            with self.subTest(cleanup=cleanup), patch.dict(os.environ, {"PYTORCH_NPU_ALLOC_CONF": conf}, clear=True):
+                test_vllm_config.additional_config["rl_config"]["sleep_mode_extra_cleanup"] = cleanup
                 init_ascend_config(test_vllm_config)
-                self.assertEqual(os.environ[key], conf)
+                self.assertEqual(os.environ["PYTORCH_NPU_ALLOC_CONF"], expected)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

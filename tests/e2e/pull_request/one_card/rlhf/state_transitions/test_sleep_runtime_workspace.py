@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import os
 
-import pytest
 import torch
 from vllm import LLM, SamplingParams
 
@@ -19,8 +18,6 @@ from tests.e2e.pull_request.one_card.rlhf.state_transitions.c8_mxfp_camem_helper
 # clean process tree on Ascend and for the probe RPCs below.
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 os.environ.setdefault("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
-
-_ALLOC_CONF_KEYS = ("PYTORCH_ALLOC_CONF", "PYTORCH_NPU_ALLOC_CONF")
 
 
 def _allocator():
@@ -152,12 +149,9 @@ def _check_expandable_pool_config():
     assert settings["max_non_split_rounding_size"] == 96 << 20
 
 
-@pytest.mark.parametrize("key", _ALLOC_CONF_KEYS)
-def test_expandable_pool_config(key, monkeypatch):
-    # Start torch_npu with exactly one allocator variable in a fresh process.
-    for name in _ALLOC_CONF_KEYS:
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(key, "expandable_segments:True,max_non_split_rounding_mb:64")
+def test_expandable_pool_config(monkeypatch):
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True,max_non_split_rounding_mb:64")
     run_in_spawned_process(_check_expandable_pool_config)
 
 

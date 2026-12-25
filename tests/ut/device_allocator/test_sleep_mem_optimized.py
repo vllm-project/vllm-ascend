@@ -31,14 +31,11 @@ from vllm_ascend.utils import (
 )
 
 
-@patch("vllm_ascend.worker.sentinel.graph_recovery._renew_graph_pool")
-def test_acl_graph_wakeup_waits_for_kv_cache_tag(renew_graph_pool):
+def test_acl_graph_wakeup_waits_for_kv_cache_tag():
     model_runner = MagicMock()
-    model_runner.capture_model.side_effect = lambda: renew_graph_pool.assert_called_once_with(model_runner)
     manager = AclGraphSleepWakeupManager(MagicMock(), lambda: model_runner)
 
     manager.wakeup(tags=["weights"])
-    renew_graph_pool.assert_not_called()
     model_runner.capture_model.assert_not_called()
 
     manager.wakeup(tags=["kv_cache"])

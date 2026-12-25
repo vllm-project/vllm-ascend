@@ -36,7 +36,7 @@ vllm serve Qwen/Qwen3-0.6B \
 ```
 
 The master switch disables FRACTAL_NZ and enables the development endpoints.
-It preserves explicit allocator settings. The optional fields are:
+Use the following fields to customize RL mode.
 
 | Field | When to enable it |
 | --- | --- |
@@ -100,6 +100,12 @@ curl -X POST "http://127.0.0.1:8000/wake_up?tags=weights"
 curl -X POST "http://127.0.0.1:8000/wake_up?tags=kv_cache"
 ```
 
+To use expandable segments with sleep mode, set
+`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` and leave
+`rl_config.sleep_mode_extra_cleanup` at its default value of `false`.
+The default NPU pool can use expandable segments while CaMem pools use their
+own allocator.
+
 To release HCCL process groups and ACL graph workspaces as well, enable extra
 cleanup:
 
@@ -111,14 +117,9 @@ vllm serve Qwen/Qwen3-0.6B \
 ```
 
 Extra cleanup reduces sleep-time NPU memory use, but HCCL groups must be
-restored and ACL graphs must be recaptured during wake-up. The former top-level
-`enable_sleep_mode_extra_cleanup` option has been removed.
-
-To use expandable segments with sleep mode, set either
-`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` or
-`PYTORCH_ALLOC_CONF=expandable_segments:True`. Set only one of these variables.
-The default NPU pool can use expandable segments while sleep-mode pools
-continue to use their own allocator.
+restored and ACL graphs must be recaptured during wake-up. With extra cleanup
+enabled, RL mode removes `expandable_segments` from `PYTORCH_NPU_ALLOC_CONF`.
+The former top-level `enable_sleep_mode_extra_cleanup` option has been removed.
 
 ### Weight transfer
 
