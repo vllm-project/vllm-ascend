@@ -1,0 +1,7 @@
+pr: 28423
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 deployments using INT8 QFA with a BF16 DFlash draft can fit more KV
+      blocks in the same memory budget with LBHNC. Only slots shared with the draft
+      need the larger draft pages.
