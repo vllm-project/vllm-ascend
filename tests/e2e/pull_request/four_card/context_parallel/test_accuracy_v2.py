@@ -353,7 +353,7 @@ def test_dsv3_2_sfa_pcp_pp_mtp_model_runner_v2_graph() -> None:
 @pytest.mark.e2e_model(DSV3_2_MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
-    feature="sfa_pcp,mtp",
+    feature="sfa_pcp,mtp,prefix_caching",
     parallel="TP,EP,PCP,DCP",
     deploy="pd_mix",
     hardware="A3",
@@ -384,6 +384,21 @@ def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
         )
         assert outputs[1].prompt_token_ids == token_ids
         assert outputs[1].num_cached_tokens == 0
+
+        # One DCP block leaves a one-token tail plus five MTP slots, or a two-token prefill.
+        prefix_len = case.runner_kwargs["block_size"] * case.runner_kwargs["decode_context_parallel_size"]
+        params = SamplingParams(temperature=0.0, max_tokens=case.max_tokens, ignore_eos=True)
+        for tail_len in (1, 2):
+            # Use distinct prefixes and replay each full prompt for MTP's lookahead hash.
+            prompt_ids = [1000 * tail_len + i for i in range(prefix_len + tail_len)]
+            prompt = TokensPrompt(prompt_token_ids=prompt_ids)
+            cold = runner.model.generate([prompt], params, use_tqdm=False)[0]
+            warm = runner.model.generate([prompt], params, use_tqdm=False)[0]
+            assert cold.num_cached_tokens == 0
+            assert warm.prompt_token_ids == prompt_ids
+            assert warm.num_cached_tokens == prefix_len
+            assert warm.finished and len(warm.outputs[0].token_ids) == case.max_tokens
+            assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
 
     texts = [(prompt + output.outputs[0].text).strip() for prompt, output in zip(case.prompts, outputs, strict=True)]
     assert texts in DSV3_2_SFA_DCP_GOLDENS
