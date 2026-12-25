@@ -31,5 +31,5 @@ class AscendMistral5LogitsProcessor(LogitsProcessor):
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
         logits = torch.mm(flat, lm_head.weight.t(), out_dtype=torch.float32)
         if embedding_bias is not None:
-            logits = logits + embedding_bias.to(torch.float32)
+            logits.add_(embedding_bias.to(torch.float32))
         return logits.reshape(*hidden_states.shape[:-1], -1)
