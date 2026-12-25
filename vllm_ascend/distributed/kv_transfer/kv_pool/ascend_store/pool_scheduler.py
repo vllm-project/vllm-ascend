@@ -933,7 +933,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         return self._in_flight_save_blocks.has_pending_work()
 
     def has_pending_block_frees(self) -> bool:
-        return self._block_pool is not None and self._in_flight_save_blocks.has_pending_block_frees(self._block_pool)
+        return self._in_flight_save_blocks.has_pending_block_frees()
 
     def reset_store(self) -> bool:
         tracker = self._in_flight_save_blocks

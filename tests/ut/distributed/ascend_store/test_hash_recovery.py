@@ -608,6 +608,15 @@ def test_shared_host_boundary_puts_keep_indexer_on_follower(finishing_tail):
     tables = ([0] * 8 + [5, 6, 7], [50], [0] * 8 + [5, 101, 7])
     scheduler.register_finished_partial_tail(request, tables, [(1, 50, 44)])
     req = scheduler._finished_partial_tail_metas["tail"]
+    # A request still owns every block, including both blocks numbered 5.
+    device_blocks = [device.blocks[i] for i in (5, 6, 7, 50)]
+    host_blocks = [host.blocks[i] for i in (5, 101, 7)]
+    device.touch(device_blocks)
+    host.touch(host_blocks)
+    assert not scheduler.has_pending_block_frees()
+    device.free_blocks(device_blocks + host_blocks)
+    assert scheduler.has_pending_block_frees()
+
     keys = [metadata.KeyMetadata("model", 0, 0, 0, i) for i in range(3)]
     for rank in (0, 1):
         db = metadata.ChunkedTokenDatabase(keys, sizes, None, 4)
