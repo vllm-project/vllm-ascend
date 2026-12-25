@@ -13,7 +13,12 @@ import torch
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core import kv_cache_planning
-from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, get_hisparse_kv_cache_groups
+from vllm.v1.hisparse.layout import (
+    HISPARSE_HOT_SUFFIX,
+    _fill_hisparse_groups,
+    _partition_hisparse_specs,
+    get_hisparse_kv_cache_groups,
+)
 from vllm.v1.kv_cache_interface import (
     HiSparsePageSpec,
     KVCacheGroup,
@@ -31,8 +36,9 @@ from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.35.0"):
     from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX as HISPARSE_DEVICE_SUFFIX
+    from vllm.v1.hisparse.layout import get_hisparse_source_layers as get_hisparse_layers
 else:
-    from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX
+    from vllm.v1.hisparse.layout import HISPARSE_DEVICE_SUFFIX, get_hisparse_layers
 
 HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
 
@@ -179,8 +185,6 @@ class PooledSFAHiSparseLayout(HybridSFAHiSparseLayout):
 
     @staticmethod
     def make_groups(vllm_config, layers):
-        from vllm.v1.hisparse.layout import _fill_hisparse_groups, _partition_hisparse_specs, get_hisparse_layers
-
         sparse_layers = get_hisparse_layers(layers)
         host_specs, indexer_specs = _partition_hisparse_specs(
             {name: lc.spec for name, lc in sparse_layers.items()}
@@ -197,7 +201,7 @@ class PooledSFAHiSparseLayout(HybridSFAHiSparseLayout):
         # Pack recurrent (KDA) layers to fill the device block floor already set
         # by sparse Host pages and other non-Mamba groups without inflating the
         # shared pool stride. Small per-layer states (e.g. A3 TP16 BF16 SSM) pack
-        # densely (5 layers/group), while larger states (A5 TP8 or TP1 pure DP)
+        # multiple layers per group, while larger states (A5 TP8 or TP1 pure DP)
         # stay at 1 layer/group to avoid bloating Resident/Hot and KPool blocks.
         other_layers = {
             name: lc

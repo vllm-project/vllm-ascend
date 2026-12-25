@@ -213,12 +213,13 @@ def test_hybrid_hisparse_uses_native_indexer_page_and_separate_recurrent_groups(
     assert all(not group.host_resident for group in states)
 
 
-def _make_pooled_hisparse_fixture(monkeypatch, *, dtype_mode: str = "fp8"):
+def _make_pooled_hisparse_fixture(monkeypatch, *, dtype_mode: str = "fp8", tp_size: int | None = None):
     from vllm_ascend import feature_validation
     from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily
     from vllm_ascend.models.glm5next import kv_cache
 
     is_int8 = dtype_mode == "int8"
+    tp = (16 if is_int8 else 8) if tp_size is None else tp_size
     family = DeviceAdaptorFamily.STANDARD if is_int8 else DeviceAdaptorFamily.FP8_OPTIMIZED
     cache_dtype = torch.int8 if is_int8 else torch.float8_e4m3fn
     config = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
@@ -251,19 +252,27 @@ def _make_pooled_hisparse_fixture(monkeypatch, *, dtype_mode: str = "fp8"):
         state_content_bytes=528,
         block_stride_alignment=128 * 528,
     )
-    state = (
-        MambaSpec(block_size=128, shapes=((4, 1536), (4, 128, 128)), dtypes=(torch.bfloat16, torch.bfloat16))
-        if is_int8
-        else MambaSpec(block_size=128, shapes=((8, 3072), (8, 128, 128)), dtypes=(torch.bfloat16, torch.float32))
+    # MTP5 conv_state_width = kernel_size(4) - 1 + num_spec(5) = 8; 64 KDA heads sharded by TP.
+    local_heads = 64 // tp
+    state = MambaSpec(
+        block_size=128,
+        shapes=((8, 24576 // tp), (local_heads, 128, 128)),
+        dtypes=(torch.bfloat16, torch.bfloat16 if is_int8 else torch.float32),
     )
     return config, main, index, state
 
 
 @pytest.mark.parametrize(
-    ("dtype_mode", "row_bytes", "expected_kda_sizes"),
-    [("fp8", 132, [1] * 34), ("int8", 130, [5, 5, 5, 5, 5, 5, 4])],
+    ("dtype_mode", "tp_size", "row_bytes", "expected_bs", "expected_stride", "expected_kda_sizes"),
+    [
+        ("fp8", 8, 132, 2048, 743424, [1] * 34),
+        ("int8", 16, 130, 2048, 743424, [4, 4, 4, 4, 4, 4, 4, 3, 3]),
+        ("int8", 1, 130, 6912, 2500608, [1] * 34),
+    ],
 )
-def test_pooled_hisparse_layout_and_fine_grained_hits(monkeypatch, dtype_mode, row_bytes, expected_kda_sizes):
+def test_pooled_hisparse_layout_and_fine_grained_hits(
+    monkeypatch, dtype_mode, tp_size, row_bytes, expected_bs, expected_stride, expected_kda_sizes
+):
     from vllm.v1.core import kv_cache_planning
     from vllm.v1.core.kv_cache_utils import (
         partial_hash_hits_enabled,
@@ -275,7 +284,7 @@ def test_pooled_hisparse_layout_and_fine_grained_hits(monkeypatch, dtype_mode, r
 
     from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
 
-    config, main, index, state = _make_pooled_hisparse_fixture(monkeypatch, dtype_mode=dtype_mode)
+    config, main, index, state = _make_pooled_hisparse_fixture(monkeypatch, dtype_mode=dtype_mode, tp_size=tp_size)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
         num_kv_heads=1,
@@ -309,14 +318,20 @@ def test_pooled_hisparse_layout_and_fine_grained_hits(monkeypatch, dtype_mode, r
     assert host.host_resident and not indexer.host_resident and len(tail_group.layer_names) == 11
     assert [len(g.layer_names) for g in states] == expected_kda_sizes
     spec = indexer.kv_cache_specs["model.layers.3.idx"]
-    assert (indexer.block_size, spec.num_states, spec.page_size_bytes) == (2048, 512, 512 * row_bytes)
-    assert all(g.block_size == 2048 for g in states)
-    assert kv_cache_planning._pool_bytes_per_block(config, [g for g in groups if not g.host_resident]) == 743424
+    expected_rows = expected_bs // 4
+    assert (indexer.block_size, spec.num_states, spec.page_size_bytes) == (
+        expected_bs,
+        expected_rows,
+        expected_rows * row_bytes,
+    )
+    assert all(g.block_size == expected_bs for g in states)
+    stride = kv_cache_planning._pool_bytes_per_block(config, [g for g in groups if not g.host_resident])
+    assert stride == expected_stride
 
     kv_cfg = KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
     sched_bs, hash_bs = resolve_kv_cache_block_sizes(kv_cfg, config)
     hit_align = resolve_cache_hit_alignment_tokens(kv_cfg, config, sched_bs, hash_bs)
-    assert (sched_bs, hash_bs, hit_align) == (2048, 128, 128)
+    assert (sched_bs, hash_bs, hit_align) == (expected_bs, 128, 128)
     assert partial_hash_hits_enabled(groups, hash_bs, 1, [g.manager_cls for g in groups])
 
 
