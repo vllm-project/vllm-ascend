@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import random
+from bisect import insort
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from threading import Lock
@@ -20,10 +21,23 @@ from .phash_index import PHASH_BITS, bands, hamming
 from .similarity_cache_config import SimilarityCacheConfig
 
 
+def _score_key(item: tuple[str, float]) -> tuple[float, str]:
+    key, score = item
+    return (-score if math.isfinite(score) else math.inf, key)
+
+
 def sort_similarity_scores(scores: dict[str, float]) -> OrderedDict[str, float]:
-    return OrderedDict(
-        sorted(scores.items(), key=lambda item: (-item[1] if math.isfinite(item[1]) else math.inf, item[0]))
-    )
+    return OrderedDict(sorted(scores.items(), key=_score_key))
+
+
+def _update_ranked_score(scores: OrderedDict[str, float], key: str, score: float) -> OrderedDict[str, float]:
+    # Reverse edges change one score at a time. Keep snapshots ready to copy.
+    if key in scores:
+        items = [(name, value) for name, value in scores.items() if name != key]
+    else:
+        items = list(scores.items())
+    insort(items, (key, score), key=_score_key)
+    return OrderedDict(items)
 
 
 @dataclass
@@ -131,9 +145,7 @@ class LocalSimilarityIndex:
                 current_scores[candidate] = score
                 other = self.similarity_cache.get(candidate)
                 if other is not None:
-                    other_scores = dict(other.ssim_similar_items)
-                    other_scores[mm_hash] = score
-                    other.ssim_similar_items = sort_similarity_scores(other_scores)
+                    other.ssim_similar_items = _update_ranked_score(other.ssim_similar_items, mm_hash, score)
             current.ssim_similar_items = sort_similarity_scores(current_scores)
 
     def _evict_if_needed(self) -> None:
