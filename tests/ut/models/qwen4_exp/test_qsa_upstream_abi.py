@@ -728,7 +728,8 @@ def test_dcp_builders_use_owner_slots_and_global_history(cpu_token_to_req, monke
     ("mode", "for_capture"),
     [(CUDAGraphMode.NONE, False), (CUDAGraphMode.FULL, False), (CUDAGraphMode.NONE, True)],
 )
-def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, mode, for_capture):
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, mode, for_capture, pcp_size):
     def init_parent(state, *args):
         state.uses_ngram_embedding = False
         state.max_num_tokens = 4
@@ -739,14 +740,19 @@ def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, m
     config = SimpleNamespace(
         speculative_config=None,
         compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, data_parallel_size=1, tensor_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp_size, data_parallel_size=1, tensor_parallel_size=1
+        ),
     )
     state = AscendQwen4ExpModelState(config, torch.nn.Identity(), None, torch.device("cpu"))
     state.vllm_config = config
     state.qsa_prepared_input_adapter = Mock()
 
     def build(*args, **kwargs):
-        return {"scope": qsa._qsa_full_graph_replay.get()}
+        return {
+            "scope": qsa._qsa_full_graph_replay.get(),
+            "use_triton_indexer": qsa._qsa_use_triton_indexer.get(),
+        }
 
     monkeypatch.setattr(AscendMambaHybridModelState, "prepare_attn", build)
 
@@ -761,8 +767,10 @@ def test_qwen_model_state_scopes_indexer_metadata_to_runtime_mode(monkeypatch, m
     )
     full_graph = (mode == CUDAGraphMode.FULL) or for_capture
     assert metadata["scope"] == full_graph
+    assert metadata["use_triton_indexer"] is (pcp_size == 1)
     state.qsa_prepared_input_adapter.prepare_attention_metadata.assert_called_with(metadata, full_graph=full_graph)
     assert qsa._qsa_full_graph_replay.get() is False
+    assert qsa._qsa_use_triton_indexer.get() is True
 
 
 @pytest.mark.parametrize("full_graph", [True, False])

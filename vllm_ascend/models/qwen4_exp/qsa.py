@@ -1436,6 +1436,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
 
 _qsa_full_graph_replay = ContextVar("qsa_full_graph_replay", default=False)
+_qsa_use_triton_indexer = ContextVar("qsa_use_triton_indexer", default=True)
 
 
 def _qsa_cp_layout(
@@ -1452,13 +1453,15 @@ def _qsa_cp_layout(
 
 
 @contextmanager
-def qsa_metadata_build_scope(*, full_graph: bool) -> Iterator[None]:
+def qsa_metadata_build_scope(*, full_graph: bool, use_triton_indexer: bool = True) -> Iterator[None]:
     """Expose the Qwen model state's replay mode during the parent metadata build."""
     token = _qsa_full_graph_replay.set(full_graph)
+    use_triton_token = _qsa_use_triton_indexer.set(use_triton_indexer)
     try:
         yield
     finally:
         _qsa_full_graph_replay.reset(token)
+        _qsa_use_triton_indexer.reset(use_triton_token)
 
 
 class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
@@ -1922,31 +1925,31 @@ QSAIndexerBackend.customize_spec = classmethod(_customize_qsa_indexer_spec)  # t
 
 
 # The upstream builder resolves the metadata function from its module globals.
+def _normalize_qsa_metadata_indices(common: CommonAttentionMetadata) -> CommonAttentionMetadata:
+    """Normalize index vectors to contiguous int32 for the Ascend Triton kernel."""
+    query_start_loc = getattr(common, "query_start_loc", None)
+    seq_lens = getattr(common, "seq_lens", None)
+    if not (isinstance(query_start_loc, torch.Tensor) and isinstance(seq_lens, torch.Tensor)):
+        return common
+    updates: dict[str, torch.Tensor] = {}
+    if query_start_loc.dtype != torch.int32 or not query_start_loc.is_contiguous():
+        updates["query_start_loc"] = query_start_loc.to(torch.int32).contiguous()
+    if seq_lens.dtype != torch.int32 or not seq_lens.is_contiguous():
+        updates["seq_lens"] = seq_lens.to(torch.int32).contiguous()
+    return common.replace(**updates) if updates else common
+
+
 def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *buffers, **kwargs):
     """Build QSA indexer metadata on NPU with the upstream arbitrary-request Triton kernel."""
     common = common_attn_metadata
     if (
-        HAS_TRITON
+        _qsa_use_triton_indexer.get()
+        and HAS_TRITON
         and common.num_reqs > 0
         and common.num_actual_tokens > 0
         and common.query_start_loc.device.type == "npu"
     ):
-        query_start_loc = getattr(common, "query_start_loc", None)
-        seq_lens = getattr(common, "seq_lens", None)
-        # Ascend Triton's gather rejects int64, and the kernel reads these
-        # vectors contiguously. Real common metadata is already int32/contiguous;
-        # normalize other index layouts before the Triton launch.
-        if isinstance(query_start_loc, torch.Tensor) and isinstance(seq_lens, torch.Tensor):
-            if (
-                query_start_loc.dtype != torch.int32
-                or seq_lens.dtype != torch.int32
-                or not query_start_loc.is_contiguous()
-                or not seq_lens.is_contiguous()
-            ):
-                common = common.replace(
-                    query_start_loc=query_start_loc.to(torch.int32).contiguous(),
-                    seq_lens=seq_lens.to(torch.int32).contiguous(),
-                )
+        common = _normalize_qsa_metadata_indices(common)
         metadata = qsa_indexer.build_qsa_metadata_triton(common, *buffers, **kwargs)
         # FIA appends device boundaries for dummy requests. Match Core's Torch
         # padding even when an MTP dummy spans several query positions.

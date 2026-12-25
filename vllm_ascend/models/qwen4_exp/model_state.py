@@ -155,7 +155,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         from .qsa import qsa_metadata_build_scope
 
         full_graph = (cudagraph_mode == CUDAGraphMode.FULL) or bool(for_capture)
-        with qsa_metadata_build_scope(full_graph=full_graph):
+        use_triton_indexer = self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+        with qsa_metadata_build_scope(full_graph=full_graph, use_triton_indexer=use_triton_indexer):
             metadata = super().prepare_attn(
                 input_batch,
                 cudagraph_mode,
