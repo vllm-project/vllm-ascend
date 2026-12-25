@@ -223,6 +223,7 @@ class AscendIndexerOps:
         self.quant_mode = _INDEXER_QUANT_MODE_BY_DTYPE[indexer_k_dtype]
 
     def _dst_dtype_kwargs(self) -> dict:
+        # INT8 (A2/A3) keeps BaseDeviceAdaptor's original signatures; A5 overrides take dst_dtype.
         return {} if self.dst_dtype == torch.int8 else {"dst_dtype": self.dst_dtype}
 
     def unpack_dsa_indexer_kv_cache(self, kv_cache: tuple[torch.Tensor, ...]):
