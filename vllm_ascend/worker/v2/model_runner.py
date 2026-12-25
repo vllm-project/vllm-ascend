@@ -522,7 +522,7 @@ class NPUModelRunner(GPUModelRunner):
             # Split 4D pages into backend component views once here so layers,
             # kv_block_zeroer, and get_kv_connector all see the same tuples,
             # regardless of any custom ModelState override.
-            return bind_ascend_kv_caches(kv_caches_dict, forward_context, cfg)
+            return bind_ascend_kv_caches(kv_caches_dict, forward_context, cfg, vllm_config=vllm_config)
 
         vllm_model_runner.init_kv_cache = _init_and_bind
         try:

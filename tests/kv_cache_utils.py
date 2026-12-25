@@ -15,10 +15,6 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin, bind_ascend_kv_caches
 from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
-from vllm_ascend.models.qwen4_exp.cache_config import (
-    Qwen4KVCacheConfig,
-    qsa_cache_views,
-)
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 
 
@@ -106,28 +102,12 @@ def allocate_cache(
             layer = context.get(name)
             if getattr(getattr(layer, "bind_kv_cache", None), "__func__", None) is not AttentionLayerBase.bind_kv_cache:
                 continue
-            if isinstance(config, Qwen4KVCacheConfig):
-                if isinstance(spec, MambaSpec) and len(spec.shapes) > 1:
-                    from vllm.model_executor.layers.mamba.abstract import MambaBase
+            if isinstance(spec, MambaSpec) and len(spec.shapes) > 1:
+                from vllm.model_executor.layers.mamba.abstract import MambaBase
 
-                    layer.get_state_shape = lambda spec=spec: spec.shapes
-                    layer.get_state_dtype = lambda spec=spec: spec.dtypes
-                    layer.bind_kv_cache = MambaBase.bind_kv_cache.__get__(layer)
-                elif name.endswith(".compressed_key_cache"):
-                    from vllm_ascend.models.qwen4_exp.qsa import AscendQSACompressedKeyCache
-
-                    if name + ".scale" in context:
-                        layer.scale_cache = context[name + ".scale"]
-                    layer.bind_kv_cache = AscendQSACompressedKeyCache.bind_kv_cache.__get__(layer)
-                elif name.endswith(".attn"):
-
-                    def bind(page, layer=layer, name=name, spec=spec):
-                        scales = tuple(
-                            context[name + s].kv_cache for s in (".k_scale", ".v_scale") if name + s in context
-                        )
-                        layer.kv_cache = qsa_cache_views(page, spec.num_kv_heads, spec.head_size, scales, layout)
-
-                    layer.bind_kv_cache = bind
+                layer.get_state_shape = lambda spec=spec: spec.shapes
+                layer.get_state_dtype = lambda spec=spec: spec.dtypes
+                layer.bind_kv_cache = MambaBase.bind_kv_cache.__get__(layer)
             elif isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):
                 layer.get_attn_backend = lambda backend=backend: backend
     if allocate is None and getattr(runtime, "kv_transfer_config", None) is not None:
@@ -138,7 +118,7 @@ def allocate_cache(
         )
     # Match NPUModelRunner._ascend_kv_cache_init: split once into both layers
     # and the returned dict so tests catch any runner/connector mismatch.
-    return bind_ascend_kv_caches(caches, context, config)
+    return bind_ascend_kv_caches(caches, context, config, vllm_config=runtime)
 
 
 def create_kv_cache_runtime_views(config, backing, groups, kernel_block_sizes, shared, layout=KVCacheLayout.LBNHC):

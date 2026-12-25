@@ -367,6 +367,7 @@ def bind_ascend_kv_caches(
     kv_caches: dict[str, Any],
     forward_context: dict[str, Any],
     kv_cache_config,
+    vllm_config: VllmConfig | None = None,
 ) -> dict[str, Any]:
     """Split Core 4D pages into backend component views once for layers and connectors.
 
@@ -388,6 +389,15 @@ def bind_ascend_kv_caches(
             bind = getattr(backend, "bind_kv_cache", None)
             if bind is None:
                 continue
+            if (
+                vllm_config is not None
+                and isinstance(spec, (AscendGQASpec, FullAttentionSpec))
+                and not getattr(spec, "contiguous_cache_components", False)
+            ):
+                from vllm_ascend.attention.utils import requires_contiguous_pa_kv_cache
+
+                if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+                    spec = replace(spec, contiguous_cache_components=True)
             bind(layer, page, spec, kv_cache_config)
             bound = getattr(layer, "kv_cache", None)
             if name in kv_caches and bound is not None and bound is not page:
