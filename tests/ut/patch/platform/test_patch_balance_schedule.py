@@ -785,23 +785,16 @@ def test_balance_schedule_reports_sync_kv_loads(external_tokens, load_kv_async, 
 
 
 def test_balance_schedule_does_not_count_null_draft_pages_as_target_hits():
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+    from tests.ut.patch.platform.test_patch_single_type_kv_cache_manager import _make_dflash_manager
 
-    from tests.ut.patch.platform.test_patch_single_type_kv_cache_manager import _plan_dflash_cache
-
-    config, cache = _plan_dflash_cache(unit=None, draft_block=1024)
-    block_size, unit = resolve_kv_cache_block_sizes(cache, config)
     scheduler = _make_balance_scheduler()
     scheduler.has_mamba_layers = True
-    scheduler.block_size = block_size
-    scheduler.kv_cache_manager = KVCacheManager(
-        kv_cache_config=cache, max_model_len=16384, scheduler_block_size=block_size, hash_block_size=unit
-    )
+    scheduler.kv_cache_manager = _make_dflash_manager(unit=None, draft_block=1024)
+    coordinator = scheduler.kv_cache_manager.coordinator
+    scheduler.block_size = coordinator.scheduler_block_size
     scheduler.connector = MagicMock(supports_divergent_local_hybrid_hits=True)
     scheduler.connector.get_num_new_matched_tokens.return_value = (None, False)
-    request = create_request(request_id=1, num_tokens=9600, block_size=unit)
-    coordinator = scheduler.kv_cache_manager.coordinator
+    request = create_request(request_id=1, num_tokens=9600, block_size=coordinator.hash_block_size)
     # Five null pages precede the draft window even on an empty cache.
     _, hits = coordinator.find_longest_cache_hit_per_group(request.block_hashes, 9599, 9600)
     assert hits == (0, 5120, 0)

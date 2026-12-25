@@ -11,13 +11,14 @@ from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
 
 TARGET = 0
 DRAFT = 1
 GDN = 2
 
 
-def _plan_dflash_cache(unit=64, draft_block=4608):
+def _make_dflash_manager(unit=64, draft_block=4608, lookahead=0, shared_checkpoint=False):
     config = SimpleNamespace(
         cache_config=SimpleNamespace(enable_prefix_caching=True, prefix_match_unit=unit),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -31,40 +32,29 @@ def _plan_dflash_cache(unit=64, draft_block=4608):
         KVCacheGroup.from_layers({"draft": replace(draft, is_draft=True)}),
         KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(state, enable_prefix_caching=True)}),
     ]
-    return config, KVCacheConfig(
-        num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups, prefix_cache_retention_interval=0
+    cache = KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups, prefix_cache_retention_interval=0)
+    scheduler, granularity = resolve_kv_cache_block_sizes(cache, config)
+    return KVCacheManager(
+        kv_cache_config=cache,
+        max_model_len=16384,
+        max_in_flight_tokens=8192,
+        scheduler_block_size=scheduler,
+        hash_block_size=granularity,
+        num_hash_lookahead_tokens=lookahead,
+        enable_mamba_shared_prefix_checkpoint=shared_checkpoint,
     )
 
 
 class TestDFlashPrefixCache(TestCase):
     def _init_cache(self, unit=64, draft_block=4608, length=6000, lookahead=0, shared_checkpoint=False):
-        config, cache = _plan_dflash_cache(unit, draft_block)
-        scheduler, granularity = resolve_kv_cache_block_sizes(cache, config)
-        self.manager = KVCacheManager(
-            kv_cache_config=cache,
-            max_model_len=16384,
-            max_in_flight_tokens=8192,
-            scheduler_block_size=scheduler,
-            hash_block_size=granularity,
-            num_hash_lookahead_tokens=lookahead,
-            enable_mamba_shared_prefix_checkpoint=shared_checkpoint,
-        )
+        self.manager = _make_dflash_manager(unit, draft_block, lookahead, shared_checkpoint)
         self.coordinator = self.manager.coordinator
-        self.pool = self.coordinator.block_pool
+        self.pool = self.manager.block_pool
         self.draft = self.coordinator.single_type_managers[DRAFT]
-        self.request = SimpleNamespace(
-            request_id="prompt",
-            num_prompt_tokens=length,
-            num_tokens=length,
-            prefix_cache_hit_limit=None,
-            get_max_cache_hit_length=lambda bound: length - 1 if bound is None else min(bound, length - 1),
-            block_hashes=[i.to_bytes(8, "big") for i in range(1, length // granularity + 1)],
-            shared_prefix_boundary=0,
-        )
+        self.request = create_request(request_id=1, num_tokens=length, block_size=self.pool.hash_block_size)
 
     def _lookup(self, limit, length):
-        if hasattr(self.pool, "new_step_starts"):
-            self.pool.new_step_starts()
+        self.coordinator.new_step_starts()
         return self.coordinator.find_longest_cache_hit_per_group(self.request.block_hashes, limit, length)
 
     def _draft_hit(self, limit=5999, length=6000):
@@ -80,7 +70,7 @@ class TestDFlashPrefixCache(TestCase):
         ]:
             with self.subTest(unit=unit, block=block):
                 self._init_cache(unit, block, length, lookahead)
-                self.draft.allocate_new_blocks("prompt", length, length)
+                self.draft.allocate_new_blocks(self.request.request_id, length, length)
                 self.draft.cache_blocks(self.request, length - lookahead, replay_boundaries=())
                 _, hit = self._draft_hit(length - 1, length)
                 self.assertEqual(hit, expected)
@@ -88,7 +78,7 @@ class TestDFlashPrefixCache(TestCase):
     def test_chunked_prompt_and_private_tail(self):
         self._init_cache()
         draft = self.draft
-        source = draft.allocate_new_blocks("prompt", 6000, 6000)
+        source = draft.allocate_new_blocks(self.request.request_id, 6000, 6000)
         draft.cache_blocks(self.request, 4608, retention_interval=0, replay_boundaries=())
         self.assertEqual(self._draft_hit()[1], 4608)
         draft.cache_blocks(self.request, 6000, retention_interval=0, replay_boundaries=())
@@ -118,48 +108,28 @@ class TestDFlashPrefixCache(TestCase):
         self._init_cache(length=7000, shared_checkpoint=True)
         coordinator = self.coordinator
         junction = 5952
-        # Keep the shorter prompt's attention pages but evict its GDN state.
-        seed = SimpleNamespace(
-            request_id="seed",
-            num_prompt_tokens=junction + 1,
-            block_hashes=self.request.block_hashes[: junction // self.pool.hash_block_size],
-            shared_prefix_boundary=0,
-            num_computed_tokens=0,
-        )
-        for end in (4608, junction):
-            coordinator.allocate_new_blocks(seed.request_id, end, end)
-            coordinator.cache_blocks(seed, end)
-            seed.num_computed_tokens = end
-            coordinator.new_step_starts()
-        self.pool.evict_blocks({coordinator.get_blocks(seed.request_id)[GDN][-1].block_id})
-
-        # The longer prompt must publish a new GDN checkpoint before its own tail.
         request = self.request
-        lookup = request.block_hashes, request.num_prompt_tokens - 1, request.num_prompt_tokens
-        blocks, hit, gap = coordinator.find_longest_cache_hit(*lookup)
-        self.assertEqual((hit, hit + gap), (4608, junction))
+        # Only attention has the partial page. GDN must resume from the previous block.
+        for gid in (TARGET, DRAFT, GDN):
+            self.pool.cache_full_blocks(request, self.pool.get_new_blocks(1), 0, 1, 4608, gid)
+        for gid in (TARGET, DRAFT):
+            self.pool.cache_partial_block(request, self.pool.get_new_blocks(1)[0], junction, gid, 4608)
+        coordinator.new_step_starts()
+        _, local, boundary, diverged = self.manager.get_computed_blocks_for_connector(request)
+        self.assertEqual((local, boundary, diverged), (junction, 0, True))
+
+        # Without an external load, rebuild the missing GDN checkpoint at the junction.
+        blocks, hit, request.shared_prefix_boundary = self.manager.get_computed_blocks(request)
+        self.assertEqual((hit, request.shared_prefix_boundary), (4608, junction))
         request.num_computed_tokens = hit
-        request.shared_prefix_boundary = hit + gap
-        coordinator.allocate_new_computed_blocks(request.request_id, blocks, hit, 0, junction)
+        coordinator.allocate_new_computed_blocks(request.request_id, blocks.blocks, hit, 0, junction)
         coordinator.allocate_new_blocks(request.request_id, junction, junction)
         coordinator.cache_blocks(request, junction)
         coordinator.new_step_starts()
-
-        blocks, hit, _ = coordinator.find_longest_cache_hit(*lookup)
+        blocks, hit, _ = self.manager.get_computed_blocks(request)
         self.assertEqual(hit, junction)
-        self.assertIs(blocks[GDN][-1], coordinator.get_blocks(request.request_id)[GDN][-1])
-
-        # A shared GDN state alone cannot cover a missing draft page.
-        self.pool.evict_blocks({blocks[DRAFT][-1].block_id})
-        self.assertEqual(coordinator.find_longest_cache_hit(*lookup)[1], 4608)
-
-    def test_connector_keeps_target_hit_when_only_gdn_lags(self):
-        self._init_cache(length=9600)
-        for gid in (TARGET, DRAFT):
-            self.pool.cache_full_blocks(self.request, self.pool.get_new_blocks(2), 0, 2, 4608, gid)
-        self.coordinator.new_step_starts()
-        _, local, boundary, diverged = self.manager.get_computed_blocks_for_connector(self.request)
-        self.assertEqual((local, boundary, diverged), (9216, 0, True))
+        self.pool.evict_blocks({blocks.blocks[DRAFT][-1].block_id})
+        self.assertEqual(self.manager.get_computed_blocks(request)[1], 4608)
 
     def test_connector_reloads_short_draft_page(self):
         self._init_cache(length=9600, shared_checkpoint=True)
