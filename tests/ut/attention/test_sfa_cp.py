@@ -1303,8 +1303,9 @@ def test_sfa_dcp_prefill_passes_contiguous_gathered_cache() -> None:
     with (
         patch.object(impl, "_has_prefill", return_value=True),
         patch.object(impl, "_finish_dcp_gather", return_value=gathered),
-        patch(
-            "vllm_ascend.attention.context_parallel.sfa_cp.DeviceOperator.execute_sparse_flash_attention_process",
+        patch.object(
+            impl,
+            "_call_sfa_kernel",
             return_value=output,
         ) as execute,
     ):

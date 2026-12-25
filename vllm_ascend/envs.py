@@ -87,6 +87,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Opt-in: mixed-core sparse flash attention and packed C8 cache stores on A3.
+    # Default: 0 (disabled). Valid values: 0 or 1. Not sensitive.
+    "VLLM_ASCEND_SFA_NOPE512": lambda: _strict_binary_env("VLLM_ASCEND_SFA_NOPE512", "0"),
 }
 
 # end-env-vars-definition
