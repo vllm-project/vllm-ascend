@@ -515,7 +515,10 @@ class MemcacheBackend(Backend):
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
         ptrs, sizes = buffer_arrays(buffers)
-        self._pending_buffers = (ptrs, sizes, any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers))
+        check_result = any(
+            buffer.strict_registration or buffer.memory_location is MemoryLocation.HOST for buffer in buffers
+        )
+        self._pending_buffers = (ptrs, sizes, check_result)
         self._register_buffers_if_needed()
 
     def unregister_buffer(self, ptrs: list[int], sizes: list[int]):

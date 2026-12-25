@@ -171,6 +171,7 @@ class HiSparseTransferLayout:
                 if storage in self.host_storage_base_ptrs
                 else MemoryLocation.DEVICE,
                 alignment_bytes=1 if storage in self.host_storage_base_ptrs else DEVICE_BUFFER_ALIGNMENT,
+                strict_registration=True,
             )
             for storage, (start, end) in regions.items()
         ]

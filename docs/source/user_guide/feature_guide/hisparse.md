@@ -71,7 +71,8 @@ VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
 ```
 
 For colocated MLA with or without MemCache, eligible TP ranks share one Host
-pool per replica. TP groups spanning nodes keep private pools.
+pool per replica. TP groups spanning nodes or mmap pools above the single
+registration limit (currently 256 GiB) use private pools per rank.
 The default path uses `/dev/shm`, so reserve enough space
 for `host_pool_gib` per local replica. Each rank keeps its own Indexer cache.
 Explicit `memfabric` configurations use MemFabric for the Host pool.

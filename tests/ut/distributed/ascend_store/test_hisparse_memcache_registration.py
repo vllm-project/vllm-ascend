@@ -301,7 +301,7 @@ def memcache_backend() -> MemcacheBackend:
 )
 @pytest.mark.parametrize("indexer_c8", [False, True])
 def test_hisparse_groups_register_with_independent_host_blocks(
-    indexer_c8: bool, misalignment: int, storage_tail: int, view_tail: int
+    indexer_c8: bool, misalignment: int, storage_tail: int, view_tail: int, memcache_backend
 ) -> None:
     pytest.importorskip("vllm.v1.hisparse.backend", reason="requires the HiSparse backend extension")
     from vllm_ascend.hisparse.backend import AscendHiSparseBackend
@@ -431,7 +431,10 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     assert worker.m_store.register_buffer.call_args.kwargs == {}
     assert [buffer for buffer in buffers if buffer.memory_location is MemoryLocation.HOST] == [
         BufferDescriptor(
-            address=source.data_ptr(), size_bytes=num_host_blocks * 32768, memory_location=MemoryLocation.HOST
+            address=source.data_ptr(),
+            size_bytes=num_host_blocks * 32768,
+            memory_location=MemoryLocation.HOST,
+            strict_registration=True,
         )
     ]
     assert all(
@@ -456,6 +459,13 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     assert worker.m_store.register_buffer.call_args.args[0] == [
         buffer for buffer in buffers if buffer.memory_location is MemoryLocation.DEVICE
     ]
+
+    worker.m_store = memcache_backend
+    memcache_backend.store.register_buffer.return_value = -7
+    with patch.object(worker, "_start_kv_transfer_threads") as start:
+        with pytest.raises(RuntimeError, match="result=-7"):
+            worker.register_kv_caches(caches)
+        start.assert_not_called()
 
     worker.kv_cache_config.kv_cache_tensors = [
         KVCacheTensor(size=5 * 32768, layers=[source_name], layer_stride=0, block_stride=32768, host_resident=True),

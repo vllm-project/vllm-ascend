@@ -514,6 +514,7 @@ def test_boundary_put_reuses_backend_exists_policy_and_deduplicates(requires_exi
         boundary_puts=[metadata.BoundaryPut(0, 1, 4), metadata.BoundaryPut(1, 2, 8), metadata.BoundaryPut(0, 1, 4)],
     )
     assert send._store_boundary_puts(req) is True
+    assert send._prepare_value.call_count == len(expected_keys)
     if expected_keys:
         actual_keys, addrs, sizes, session_ids = send.m_store.put.call_args.args
         assert actual_keys == expected_keys

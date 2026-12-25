@@ -930,7 +930,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         current_event = req_meta.current_event
         # A boundary value is one logical page or checkpoint, keyed by
         # its logical hash boundary. Never slice a head-major page by bytes.
-        boundary_values = {}
+        boundary_pages = {}
         assert req_meta.boundary_puts is not None
         for group, block, boundary in req_meta.boundary_puts:
             # Only the TP leader registers the shared Host group.
@@ -948,12 +948,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             if page_idx % shard_size != shard_rank:
                 continue
             key = self.token_database._get_key_prefix(group) + block_hash_to_str(req_meta.block_hashes[index])
-            start = page_idx * page
-            addr, size, _ = self._prepare_value(start, start + page, [], kv_cache_group_id=group, block_id=block)
-            if not addr or len(addr) != len(size):
-                raise ValueError("Boundary state has no transferable buffers")
-            boundary_values[key] = (addr, size, group in self.host_memory_group_ids)
-        keys = list(boundary_values)
+            boundary_pages[key] = (group, block, page_idx * page, page)
+        keys = list(boundary_pages)
         missing_indices = self._get_missing_indices(keys, req_id=req_meta.req_id)
         if missing_indices is None:
             return False
@@ -962,13 +958,16 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         if current_event is not None:
             current_event.synchronize()
         # MemCache needs one copy direction per PUT. A tail can mix host KV and device checkpoints.
-        batches: dict[bool, list[str]] = defaultdict(list)
+        batches: dict[bool, list[tuple[str, list[int], list[int]]]] = defaultdict(list)
         for index in missing_indices:
             key = keys[index]
-            batches[boundary_values[key][2]].append(key)
-        for host, batch in batches.items():
-            addrs = [boundary_values[key][0] for key in batch]
-            sizes = [boundary_values[key][1] for key in batch]
+            group, block, start, page = boundary_pages[key]
+            addr, size, _ = self._prepare_value(start, start + page, [], kv_cache_group_id=group, block_id=block)
+            if not addr or len(addr) != len(size):
+                raise ValueError("Boundary state has no transferable buffers")
+            batches[group in self.host_memory_group_ids].append((key, addr, size))
+        for host, entries in batches.items():
+            batch, addrs, sizes = map(list, zip(*entries))
             result = self._put_batch(req_meta, batch, addrs, sizes, host=host)
             if isinstance(result, list):
                 if len(result) != len(batch) or not all(result):
@@ -1314,7 +1313,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         invalid_block_ids_lock: threading.Lock | None = None,
         worker: Any = None,
         record_operation: Callable[[str, float, int], None] | None = None,
-        host_memory_group_ids: frozenset[int] = frozenset(),
+        host_memory_group_ids: frozenset[int] | None = None,
     ):
         super().__init__(
             m_store,
@@ -1325,7 +1324,9 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             ready_event,
             name="KVCacheStoreRecvingThread",
         )
-        self.host_memory_group_ids = host_memory_group_ids
+        # Shared-pool followers have a HiSparse layout but no local Host groups.
+        self._use_bulk_get = host_memory_group_ids is not None
+        self.host_memory_group_ids = host_memory_group_ids or frozenset()
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
@@ -1402,7 +1403,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             size_list = []
             key_list = []
             block_id_list: list[int] = []
-            memory_locations: list[MemoryLocation] | None = [] if self.host_memory_group_ids else None
+            memory_locations: list[MemoryLocation] | None = [] if self._use_bulk_get else None
             group_ids = self.token_database.project_group_ids(req_meta.kv_cache_group_ids or [0])
             load_masks = self.token_database.load_mask(req_meta.block_hashes, token_len)
             tail_boundaries = {boundary.group_id: boundary.num_tokens for boundary in load_spec.tail_key_boundaries}

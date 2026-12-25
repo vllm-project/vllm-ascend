@@ -2046,6 +2046,16 @@ class TestKVCacheStoreRecvingThread(unittest.TestCase):
         assert thread.get_and_clear_receive_results({"after-fatal"}, set()) == (set(), set())
         assert thread.request_queue.unfinished_tasks == 0
 
+    def test_shared_host_follower_uses_device_bulk_get(self):
+        store = MagicMock(spec=MemcacheBackend)
+        store.get.return_value = [0]
+        thread = KVCacheStoreRecvingThread(
+            store, make_projected_database(), [16, 16], tp_rank=1, host_memory_group_ids=frozenset()
+        )
+        thread.add_request(make_projected_request(1, for_load=True))
+        thread._handle_request(thread.request_queue.get_nowait())
+        assert store.get.call_args.kwargs["memory_location"] is MemoryLocation.DEVICE
+
     def test_device_and_first_host_batch_success_second_fails_then_retry(self):
         # Copy bytes through the real backend/receive path, controlling only SDK results.
         host = ctypes.create_string_buffer(48)

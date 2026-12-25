@@ -1614,7 +1614,7 @@ class KVPoolWorker(BaseKVPoolWorker):
                 invalid_block_ids_lock=self._invalid_block_ids_lock,
                 worker=self if self.tp_mismatch else None,
                 record_operation=self._record_kv_connector_operation,
-                host_memory_group_ids=host_memory_group_ids,
+                host_memory_group_ids=host_memory_group_ids if layout is not None else None,
             )
         try:
             for thread in (self.kv_send_thread, self.kv_recv_thread):
