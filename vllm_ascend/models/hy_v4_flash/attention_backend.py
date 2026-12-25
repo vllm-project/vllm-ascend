@@ -41,6 +41,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import (
     QUERY_CHUNK,
 )
 from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
+    is_decode_batch,
     is_prefill_batch,
     logical_positions,
     mla_context,
@@ -531,6 +532,34 @@ class _SparsePrefillAttention:
         return selected, context
 
 
+def _attend_batched_bf16_window(layer, meta, cache, block_size, query, wv, out):
+    if (
+        layer.indexer is None
+        and layer.topk_snapshot is None
+        and query.device.type == "npu"
+        and query.dtype == cache.dtype == wv.dtype == torch.bfloat16
+        and query.shape[1:] == (8, 576)
+        and wv.shape[1:] == (512, 256)
+        and layer.window == 512
+        and is_decode_batch(meta)
+        and 1 < query.shape[0] <= 32
+        and query.shape[0] == len(meta.seq_lens)
+        and meta.query_start_loc == tuple(range(query.shape[0] + 1))
+        and min(meta.seq_lens) >= layer.window
+        and get_ascend_device_type() is AscendDeviceType.A3
+    ):
+        # Batch page reads while retaining the independent attention reductions.
+        logger.info_once("HY4 Flash batches BF16 sliding-window KV reads on Atlas A3.")
+        positions = torch.tensor(meta.seq_lens, device=query.device) - 1
+        selected = window_candidates(positions, layer.window)
+        kv = layer._gather_attention_rows(cache, meta.block_table, block_size, selected)
+        for start in range(query.shape[0]):
+            row = slice(start, start + 1)
+            layer._attend_decoded(query[row], selected[row], kv[row], wv, out[row])
+        return True
+    return False
+
+
 def _attend_eager(
     layer,
     meta,
@@ -546,6 +575,9 @@ def _attend_eager(
     reuse_output=False,
     index_projections=None,
 ):
+    if _attend_batched_bf16_window(layer, meta, cache, block_size, query, wv, out):
+        return out
+
     # The indexer lives with the model adapter; defer it to keep metadata
     # independently importable by Engram and the common cache planner.
     from . import attention as compressed_indexer
