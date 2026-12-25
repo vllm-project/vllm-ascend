@@ -700,6 +700,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             answer_secret=case.secret,
             # DSpark cold/hit generation is not bit-identical; skip H3 for it.
             check_output=case.check_output,
+            max_tokens=case.accuracy_max_tokens,
             tag=case.case_name,
         )
         summary["hit_outputs"] = summary["hit_outputs"][:1]

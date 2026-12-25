@@ -134,6 +134,9 @@ a3:
         config_file_path: DeepSeek-V4-flash-w8a8-PD-prefix-MRV2.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
         size: 2
+      - name: DeepSeek-V4.1-Flash-w4a8-PD-memcache
+        tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_w4a8_a3.py::test_dsv41_flash_pd_memcache_64k
+        size: 2
   single_node:
     test_config:
       - name: dsv41-memcache-colocation-64k

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""DSV4.1-Flash A3 KV pool case: single-node DP4 x TP4 memcache colocation."""
+"""DSV4.1-Flash A3 KV pool cases: two-node PD memcache and single-node DP4 x TP4 colocation."""
 
 from __future__ import annotations
 
+import json
 import os
 from contextlib import ExitStack, contextmanager
 from typing import Any
@@ -14,6 +15,13 @@ from transformers import AutoTokenizer
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
+from tests.e2e.common.multi_node.external_dp.external_dp_config import (
+    ExternalDPConfigLoader,
+)
+from tests.e2e.common.multi_node.external_dp.pool_ab import (
+    PoolABCase,
+    run_pool_ab_case,
+)
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
@@ -26,6 +34,304 @@ from tests.e2e.pull_request.kv_pool_watch import (
 )
 
 DSV41_MODEL = os.environ.get("DEEPSEEK_V41_MODEL_PATH", "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8")
+
+PD_MODEL = os.environ.get("DEEPSEEK_V41_PD_MODEL_PATH", DSV41_MODEL)
+PD_BLOCK_SIZE = 128
+PD_LCM_BLOCK_SIZE = 16384
+# Accuracy/hit input: one lcm page plus a 4-token tail.
+PD_ACCURACY_TOKENS = PD_LCM_BLOCK_SIZE + 4  # 16,388
+# Perf reuses four whole lcm pages (65,536 of 72,817 tokens, 90%).
+PD_PERF_SHARED_TOKENS = 4 * PD_LCM_BLOCK_SIZE  # 65,536
+PD_PERF_TAIL_TOKENS = PD_PERF_SHARED_TOKENS // 9  # 7,281
+PD_PERF_PROMPT_TOKENS = PD_PERF_SHARED_TOKENS + PD_PERF_TAIL_TOKENS  # 72,817
+PD_PERF_SEED_BLOCK_TOKENS = PD_BLOCK_SIZE
+PD_MAX_MODEL_LEN = max(PD_ACCURACY_TOKENS, PD_PERF_PROMPT_TOKENS) + 128  # 72,945
+PD_CONTROL_PORT = 19555
+
+PD_ENV_COMMON = {
+    "VLLM_USE_V2_MODEL_RUNNER": "1",
+    "VLLM_USE_MODELSCOPE": "true",
+    "VLLM_ENGINE_READY_TIMEOUT_S": "36000",
+    "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    "PYTHONHASHSEED": "0",
+    # Dev mode exposes /reset_prefix_cache for the A/B watch.
+    "VLLM_SERVER_DEV_MODE": "1",
+    "VLLM_HOST_IP": "${LOCAL_IP}",
+    "ASCEND_RT_VISIBLE_DEVICES": "${VISIBLE_DEVICES}",
+}
+
+PD_PREFILL_ARGS = [
+    "--host",
+    "0.0.0.0",
+    "--port",
+    "${PORT}",
+    "--data-parallel-size",
+    "${DP_SIZE}",
+    "--data-parallel-rank",
+    "${DP_RANK}",
+    "--data-parallel-address",
+    "${DP_ADDRESS}",
+    "--data-parallel-rpc-port",
+    "${DP_RPC_PORT}",
+    "--tensor-parallel-size",
+    "${TP_SIZE}",
+    "--prefill-context-parallel-size",
+    "${CP_SIZE}",
+    "--enable-expert-parallel",
+    "--seed",
+    "1024",
+    "--served-model-name",
+    "dsv41",
+    "--max-model-len",
+    str(PD_MAX_MODEL_LEN),
+    "--max-num-batched-tokens",
+    "16384",
+    "--max-num-seqs",
+    "16",
+    "--speculative-config",
+    '{"num_speculative_tokens": 5, "method": "dspark"}',
+    "--trust-remote-code",
+    "--block-size",
+    str(PD_BLOCK_SIZE),
+    "--tokenizer-mode",
+    "deepseek_v41",
+    "--reasoning-parser",
+    "deepseek_v41",
+    "--tool-call-parser",
+    "deepseek_v41",
+    "--enable-auto-tool-choice",
+    "--safetensors-load-strategy",
+    "lazy",
+    "--gpu-memory-utilization",
+    "0.9",
+    "--quantization",
+    "ascend",
+    "--enforce-eager",
+    "--swa-bounded-replay",
+    "--no-enable-prefix-caching",
+    "--engram-config",
+    '{"cpu_offload": true, "dp_shared_memory": true}',
+    "--additional-config",
+    '{"enable_cpu_binding": true, "enable_fused_mc2": 0, "enable_flashcomm1": false, '
+    '"enable_shared_expert_dp": true, "multistream_overlap_shared_expert": false}',
+]
+
+PD_DECODE_ARGS = [
+    "--host",
+    "0.0.0.0",
+    "--port",
+    "${PORT}",
+    "--data-parallel-size",
+    "${DP_SIZE}",
+    "--data-parallel-rank",
+    "${DP_RANK}",
+    "--data-parallel-address",
+    "${DP_ADDRESS}",
+    "--data-parallel-rpc-port",
+    "${DP_RPC_PORT}",
+    "--tensor-parallel-size",
+    "${TP_SIZE}",
+    "--prefill-context-parallel-size",
+    "${CP_SIZE}",
+    "--enable-expert-parallel",
+    "--seed",
+    "1024",
+    "--served-model-name",
+    "dsv41",
+    "--max-model-len",
+    str(PD_MAX_MODEL_LEN),
+    "--max-num-batched-tokens",
+    "512",
+    "--max-num-seqs",
+    "72",
+    "--async-scheduling",
+    "--speculative-config",
+    '{"num_speculative_tokens": 5, "method": "dspark"}',
+    "--trust-remote-code",
+    "--block-size",
+    str(PD_BLOCK_SIZE),
+    "--tokenizer-mode",
+    "deepseek_v41",
+    "--reasoning-parser",
+    "deepseek_v41",
+    "--tool-call-parser",
+    "deepseek_v41",
+    "--enable-auto-tool-choice",
+    "--safetensors-load-strategy",
+    "lazy",
+    "--gpu-memory-utilization",
+    "0.95",
+    "--quantization",
+    "ascend",
+    "--no-enable-prefix-caching",
+    "--no-swa-bounded-replay",
+    "--compilation-config",
+    '{"cudagraph_mode": "FULL_DECODE_ONLY"}',
+    "--engram-config",
+    '{"cpu_offload": true, "dp_shared_memory": true}',
+    "--additional-config",
+    '{"ascend_compilation_config": {"enable_npugraph_ex": true, "enable_static_kernel": false}, '
+    '"enable_cpu_binding": true, "multistream_overlap_shared_expert": true, '
+    '"recompute_scheduler_enable": true}',
+]
+
+
+def _transfer_config(role: str, kv_port: str, *, attach_store: bool = True) -> str:
+    """Keep the P->D layerwise push connector plus an optional memcache pool store."""
+    connectors: list[dict[str, Any]] = [
+        {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": role,
+            "kv_port": kv_port,
+            "kv_connector_extra_config": {"use_layerwise": True},
+        }
+    ]
+    if attach_store:
+        connectors.append(
+            {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": role,
+                "kv_connector_extra_config": {
+                    "backend": "memcache",
+                    "lookup_rpc_port": "0",
+                    "use_layerwise": True,
+                },
+            }
+        )
+    return json.dumps(
+        {
+            "kv_connector": "MultiConnector",
+            "kv_role": role,
+            "engine_id": "0" if role == "kv_producer" else "1",
+            "kv_connector_extra_config": {"connectors": connectors},
+        }
+    )
+
+
+def _pd_commands() -> tuple[list[str], list[str]]:
+    prefill = [
+        *PD_PREFILL_ARGS,
+        "--kv-transfer-config",
+        _transfer_config("kv_producer", "30000"),
+    ]
+    decode = [
+        *PD_DECODE_ARGS,
+        "--kv-transfer-config",
+        # Decode intentionally has no AscendStoreConnector: P opens the pool.
+        _transfer_config("kv_consumer", "31100", attach_store=False),
+    ]
+    return prefill, decode
+
+
+def _pd_kv_pool() -> dict[str, Any]:
+    return {
+        "type": "memcache",
+        "meta_service_port": 5007,
+        "config_store_port": 6007,
+        "standalone_dram_size": "20GB",
+        "config": {
+            "meta": {"ock.mmc.log_level": "error"},
+            "local": {
+                "ock.mmc.log_level": "error",
+                "ock.mmc.local_service.world_size": 256,
+                "ock.mmc.local_service.protocol": "device_sdma",
+                "ock.mmc.local_service.dram.size": "0GB",
+                "ock.mmc.local_service.max.dram.size": "1024GB",
+            },
+        },
+    }
+
+
+def _pd_config_mapping() -> dict[str, Any]:
+    """Two-node PD deployment: node 0 prefill (DP2 x TP2 x CP4), node 1 decode (DP8 x TP2)."""
+    hosts = os.environ.get("KV_POOL_CLUSTER_HOSTS", "")
+    cluster_hosts = [host for host in hosts.split(",") if host] or None
+    prefill_envs = {
+        **PD_ENV_COMMON,
+        "HCCL_BUFFSIZE": "1024",
+        "HCCL_OP_EXPANSION_MODE": "AIV",
+    }
+    decode_envs = {**PD_ENV_COMMON, "HCCL_BUFFSIZE": "4096"}
+    prefill_cmd, decode_cmd = _pd_commands()
+    return {
+        "test_name": "DSv41-Flash-PD-Memcache-KVPool",
+        "model": PD_MODEL,
+        "num_nodes": 2,
+        "npu_per_node": 16,
+        "cluster_hosts": cluster_hosts,
+        "routing": {
+            "type": "disaggregated_prefill",
+            "proxy_script": ("examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"),
+            "groups": {"prefiller": [0], "decoder": [1]},
+        },
+        "config": [
+            {
+                "node_index": 0,
+                "port_start": 17100,
+                "dp_rpc_port": 19321,
+                "dp_size": 2,
+                "dp_size_local": 2,
+                "dp_rank_start": 0,
+                "tp_size": 2,
+                "cp_size": 4,
+                "dp_address": "${NODE_0_IP}",
+            },
+            {
+                "node_index": 1,
+                "port_start": 17100,
+                "dp_rpc_port": 19321,
+                "dp_size": 8,
+                "dp_size_local": 8,
+                "dp_rank_start": 0,
+                "tp_size": 2,
+                "cp_size": 1,
+                "dp_address": "${NODE_1_IP}",
+            },
+        ],
+        "kv_pool": _pd_kv_pool(),
+        "templates": [
+            {"node_index": 0, "envs": prefill_envs, "server_cmd_template": prefill_cmd},
+            {"node_index": 1, "envs": decode_envs, "server_cmd_template": decode_cmd},
+        ],
+        "benchmarks": {},
+    }
+
+
+def _run_pd_case(case_name: str) -> None:
+    config = ExternalDPConfigLoader.from_mapping(_pd_config_mapping())
+    case = PoolABCase(
+        case_name=case_name,
+        # Accuracy/hit uses the natural-language prompt; perf is constructed.
+        prompt_tokens=PD_ACCURACY_TOKENS,
+        lcm_block_size=PD_LCM_BLOCK_SIZE,
+        control_port=PD_CONTROL_PORT,
+        block_size=PD_BLOCK_SIZE,
+        accuracy_max_tokens=SECRET_ACC_MAX_TOKENS,
+        # DSpark cold/hit generation is not bit-identical across legs.
+        check_output=False,
+        token_identity=False,
+        perf_prompt_tokens=PD_PERF_PROMPT_TOKENS,
+        perf_shared_tokens=PD_PERF_SHARED_TOKENS,
+        perf_seed_block_tokens=PD_PERF_SEED_BLOCK_TOKENS,
+        trim_perf_waves=True,
+    )
+    run_pool_ab_case(config, case)
+
+
+@pytest.mark.e2e_model(PD_MODEL)
+@pytest.mark.e2e_coverage(
+    arch="moe",
+    feature="prefix_caching,chunked_prefill,long_sequence",
+    parallel="DP,TP",
+    deploy="pd_disaggregation",
+    hardware="A3",
+    quantization="W4A8",
+    graph_mode="full_decode_only",
+)
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_dsv41_flash_pd_memcache_64k() -> None:
+    _run_pd_case("nightly_dsv41_flash_pd_memcache_64k")
+
 
 COLOCATION_LCM_BLOCK_SIZE = 128
 COLOCATION_SEED_BLOCK_TOKENS = 128
