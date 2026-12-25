@@ -535,8 +535,17 @@ class TestAscendConfig(TestBase):
         test_vllm_config = VllmConfig()
         test_vllm_config.additional_config = {"quantized_all_reduce_config": {"enable": True, "min_numel": 2097152}}
         ascend_config = init_ascend_config(test_vllm_config)
+        self.assertFalse(ascend_config.enable_tp_gather_reduce)
         self.assertTrue(ascend_config.quantized_all_reduce_config.enable)
         self.assertEqual(ascend_config.quantized_all_reduce_config.min_numel, 2097152)
+
+    @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_tp_gather_reduce_rejects_quantized_all_reduce(self, mock_fix_incompatible_config):
+        config = VllmConfig()
+        config.additional_config = {"enable_tp_gather_reduce": True, "quantized_all_reduce_config": {"enable": True}}
+        with self.assertRaisesRegex(ValueError, "enable_tp_gather_reduce.*mutually exclusive"):
+            init_ascend_config(config)
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

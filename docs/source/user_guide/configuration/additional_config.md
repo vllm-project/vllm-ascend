@@ -504,6 +504,16 @@ KVPP can be combined with `MooncakeConnectorV2` for P/D disaggregation and `Asce
 
 PCP gathers prefill KV before cache writes. KVPP layer broadcasts restore prior-forward cache contents before attention; the broadcast decision uses the global scheduled batch rather than PCP-local segment offsets.
 
+### Tensor-parallel gather and reduce
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enable_tp_gather_reduce` | bool | `False` | For nonempty 2D BF16 tensors on the tensor-parallel group, gather contributions in rank order, sum locally in FP32 and return BF16. Other groups, shapes and dtypes keep their existing behavior. |
+
+For repeatability checks, try `HCCL_DETERMINISTIC=true` before starting workers. If you need to change only the TP all-reduce path without changing the process-wide HCCL policy, pass `--additional-config '{"enable_tp_gather_reduce": true}'` on every worker instead. Do not combine it with `quantized_all_reduce_config.enable=true`.
+
+The gather path uses more communication and temporary memory. It can change rounding, so compare runs with the same setting. It does not affect fused operators or sequence-parallel paths that bypass TP all-reduce, and does not guarantee deterministic generation.
+
 ### Quantized all-reduce
 
 Quantized communication is lossy and may reduce model accuracy; it is not a lossless speedup. The feature is disabled by default. If accuracy degradation is unacceptable, explicitly set `quantized_all_reduce_config.enable=false` or omit `quantized_all_reduce_config` from `--additional-config` on every worker.

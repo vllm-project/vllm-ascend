@@ -766,6 +766,7 @@ class AscendConfig:
                 "enable_training_consistency": false,
                 "enable_batch_invariant": false
             },
+            "enable_tp_gather_reduce": false,
             "quantized_all_reduce_config": {
                 "enable": false,
                 "min_numel": null
@@ -909,6 +910,7 @@ class AscendConfig:
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
     # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
     npu_op_timeout_seconds: int = Field(default=60, ge=1)
+    enable_tp_gather_reduce: bool = False
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -953,6 +955,8 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_inputs(self):
+        if self.enable_tp_gather_reduce and self.quantized_all_reduce_config.enable:
+            raise ValueError("enable_tp_gather_reduce and quantized_all_reduce_config.enable are mutually exclusive")
         if self.force_eplb_peak_to_mean > 1.0 and not self.enable_force_eplb:
             raise ValueError("force_eplb_peak_to_mean > 1 requires enable_force_eplb=true")
         if self.weight_nz_mode not in (0, 1, 2):
