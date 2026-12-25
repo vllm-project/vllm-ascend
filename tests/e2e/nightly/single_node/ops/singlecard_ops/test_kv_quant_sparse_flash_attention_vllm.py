@@ -964,3 +964,118 @@ def test_tnd_output_tail_zeroed():
     valid, tail = out[:actual].cpu().float(), out[actual:].cpu().float()
     assert torch.isfinite(valid).all(), "valid rows must stay finite"
     assert (tail == 0).all(), "capacity tail rows must be zeroed by the kernel"
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed FP4 KV requires Ascend 950.")
+@pytest.mark.parametrize("rows,rope_dim,slot_dtype", [(65, 0, torch.int32), (1025, 64, torch.int64)])
+@torch.inference_mode()
+def test_fp4_writer_partial_core_and_batch(rows, rope_dim, slot_dtype):
+    """Cross the 64-core and 16-rows-per-batch boundaries on 950DT."""
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+    page_size = 128
+    pages = (rows + page_size - 1) // page_size
+    row_bytes = 288 + rope_dim
+    cache = torch.full((pages, page_size, 1, row_bytes), 0x5A, dtype=torch.uint8, device="npu")
+    slots = torch.arange(rows - 1, -1, -1, dtype=slot_dtype)
+    slots[1:3] = torch.tensor([-1, pages * page_size], dtype=slot_dtype)
+    valid = (slots >= 0) & (slots < pages * page_size)
+    signs = (1 - 2 * (torch.arange(rows) % 2)).view(-1, 1)
+    latent = (6 * signs).expand(rows, 512).to(torch.bfloat16).contiguous()
+    rope = signs.expand(rows, rope_dim).to(torch.bfloat16).contiguous()
+    torch.ops._C_ascend.npu_kv_fp4_352_quant_scatter_vllm(
+        cache, latent.npu(), rope.npu() if rope_dim else None, slots.npu()
+    )
+
+    # Each group has scale 1.0, so a pair of +6 or -6 is exactly 0x77 or 0xFF.
+    expected = torch.full((pages * page_size, row_bytes), 0x5A, dtype=torch.uint8)
+    dst = slots[valid].long()
+    expected[dst, :256] = torch.where(signs[valid] > 0, 0x77, 0xFF).to(torch.uint8)
+    expected[dst, 256:288] = 0x38
+    if rope_dim:
+        expected[dst, 288:] = rope[valid].to(torch.float8_e4m3fn).view(torch.uint8)
+    torch.testing.assert_close(cache.cpu().view_as(expected), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Packed FP4 KV requires Ascend 950.")
+@pytest.mark.parametrize("rope_dim", [0, 64])
+@pytest.mark.parametrize("sparse_mode", [0, 3])
+@torch.inference_mode()
+def test_fp4_writer_and_paged_attention(rope_dim, sparse_mode):
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+    # 65 cross-page tokens (4x16 + 1) and 128 heads exercise multi-beat vsldb
+    # POST_UPDATE, DequantRopeRows rows/cols, UB buffering, and split-G dispatch.
+    page_size, latent_dim, heads, rows = 128, 512, 128, 65
+    row_bytes = 288 + rope_dim
+    base_codes = torch.tensor([1, 2, 3, 4, 5, 6, 7, 7, 9, 10, 11, 12, 13, 14, 15, 15], dtype=torch.uint8).repeat(32)
+    row_ids = torch.arange(rows, dtype=torch.int64)
+    codes = torch.stack([base_codes ^ (8 if r % 2 else 0) for r in range(rows)])
+    # Rotate distinct E4M3 scales per row so wrong row/group offsets show up in output & LSE.
+    base_scales = torch.arange(0x20, 0x40, dtype=torch.uint8)
+    scale_bytes = torch.stack([base_scales.flip(0) if r == 1 else base_scales.roll(r % 32) for r in range(rows)])
+    scale_bytes[:2, -2] = 0x38  # 1.0
+    scale_bytes[:2, -1] = 0x01  # minimum scale, 2**-9
+    codes[:2, -16:] = torch.tensor([[5], [13]], dtype=torch.uint8)  # +/-3 at the scale floor
+    levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.bfloat16)
+    scales = scale_bytes.view(torch.float8_e4m3fn).float()
+    latent = (levels[codes.long()].view(rows, 32, 16) * scales.unsqueeze(-1)).bfloat16().view(rows, latent_dim)
+    # 6.375 / 6 is halfway between 1 and 1.125 and rounds to even (1).
+    # Using the unrounded scale would encode 3.625 as 3 instead of 4.
+    writer_input = latent.clone()
+    writer_input.view(rows, 32, 16)[:2, -2, 5:7] = torch.tensor([[3.625, 6.375], [-3.625, -6.375]])
+    rope_vals = torch.tensor([0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0], dtype=torch.bfloat16)
+    rope = (
+        rope_vals[(row_ids.view(-1, 1) * 3 + torch.arange(rope_dim).view(1, -1)) % len(rope_vals)].contiguous()
+        if rope_dim
+        else torch.empty((rows, 0), dtype=torch.bfloat16)
+    )
+    logical = (row_ids * 3 + 5).to(torch.int32)
+    slots = torch.where(logical < page_size, logical + page_size, logical - page_size)
+    cache = torch.full((2, page_size, 1, row_bytes), 0x5A, dtype=torch.uint8, device="npu")
+    torch.ops._C_ascend.npu_kv_fp4_352_quant_scatter_vllm(
+        cache, writer_input.npu(), rope.npu() if rope_dim else None, slots.npu()
+    )
+    expected = torch.full((2 * page_size, row_bytes), 0x5A, dtype=torch.uint8)
+    expected[slots.long()] = torch.cat(
+        [
+            codes[:, ::2] | (codes[:, 1::2] << 4),
+            scale_bytes,
+            rope.to(torch.float8_e4m3fn).view(torch.uint8),
+        ],
+        dim=-1,
+    )
+    torch.testing.assert_close(cache.cpu().view_as(expected), expected, rtol=0, atol=0)
+
+    # Non-uniform query across heads, latent, and all 64 RoPE columns.
+    q_cols = torch.arange(latent_dim + rope_dim, dtype=torch.float32)
+    q_heads = torch.arange(heads, dtype=torch.float32).view(1, heads, 1)
+    query = (0.04 * torch.sin(q_heads * 0.17 + q_cols * 0.13)).to(torch.bfloat16)
+    indices = torch.full((1, 1, 256), -1, dtype=torch.int32)
+    indices[0, 0, :rows] = logical
+    actual, maximum, total = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
+        query=query.npu(),
+        key=cache,
+        value=cache,
+        sparse_indices=indices.npu(),
+        scale_value=0.125,
+        sparse_block_size=1,
+        block_table=torch.tensor([[1, 0]], dtype=torch.int32).npu(),
+        actual_seq_lengths_query=torch.tensor([1], dtype=torch.int32).npu(),
+        actual_seq_lengths_kv=torch.tensor([256], dtype=torch.int32).npu(),
+        layout_query="TND",
+        layout_kv="PA_BSND",
+        sparse_mode=sparse_mode,
+        attention_mode=2,
+        quant_scale_repo_mode=1,
+        tile_size=16,
+        key_quant_mode=3,
+        value_quant_mode=3,
+        rope_head_dim=rope_dim,
+        return_softmax_lse=True,
+    )
+    logits = (query.float() @ torch.cat((latent, rope), dim=-1).float().T) * 0.125
+    ref = logits.softmax(dim=-1) @ latent.float()
+    torch.testing.assert_close(actual.float().cpu(), ref, atol=BF16_ATOL, rtol=BF16_RTOL)
+    lse = logits.logsumexp(dim=-1)
+    torch.testing.assert_close((maximum + total.log()).cpu().reshape_as(lse), lse, atol=1e-3, rtol=1e-2)

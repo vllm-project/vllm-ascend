@@ -1157,7 +1157,7 @@ def test_glm5_next_strided_c8_main_cache_scatters_without_clobbering_mamba_paddi
 
     writer = MagicMock()
     monkeypatch.setattr(dsa_attn_kv_plan, "write_dsa_cache", writer)
-    impl = SimpleNamespace(is_pcp_decode_sharded=False, sfa_qsfa_packed_kv_head_dim=528)
+    impl = SimpleNamespace(is_pcp_decode_sharded=False, enable_sparse_sfa_fp4=False, sfa_qsfa_packed_kv_head_dim=528)
     metadata = SimpleNamespace(pcp_partitioned=False)
     slots = torch.tensor([0, 127, -1, 2 * 128 + 3, 999], dtype=torch.int32)
     k_nope = torch.arange(4 * 512, dtype=torch.int8).remainder(100).view(4, 512)

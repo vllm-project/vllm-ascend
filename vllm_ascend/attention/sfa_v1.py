@@ -80,6 +80,13 @@ from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
 )
+from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import (
+    FP4_KV_GROUP_SIZE,
+    fp4_sfa_latent_rescale,
+    fp4_sfa_norm_bias,
+    fp4_sfa_packed_head_dim,
+    update_fp4_sfa_norm_buffers,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
 from vllm_ascend.utils import (
@@ -358,7 +365,7 @@ class SparseMLAMetadataState:
         self.use_smla = get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
         if self.use_smla:
             config = get_ascend_config()
-            self.use_smla = not (config.enable_sparse_sfa_c8 or config.enable_sparse_sfa_turboquant)
+            self.use_smla = not config.uses_packed_sfa_main_cache
         self.block_size = kernel_block_size
         self.table_stride = 1
         cache_block_size = vllm_config.cache_config.block_size
@@ -937,6 +944,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     W_UV: torch.Tensor
     W_UK_T: torch.Tensor
     weight_dq: torch.Tensor
+    enable_sparse_sfa_fp4: bool = False
 
     # A replicated MTP draft may inherit a PCP target's non-trivial interleave
     # value. With DCP disabled it does not change the draft KV-cache layout.
@@ -1085,10 +1093,24 @@ class AscendSFAImpl(MLAAttentionImpl):
             and get_current_hardware_profile().supports(HardwareCapability.GLM_DSA_PACKED_INT8_QSFA)
             and enable_custom_op()
         )
+        self.enable_sparse_sfa_fp4 = self.kv_cache_dtype == "fp4"
+        self.fp4_kv_gamma: torch.Tensor | None = None
+        self.fp4_kv_bias: torch.Tensor | None = None
         if self.enable_sparse_sfa_c8:
             self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, self.vllm_config.model_config)
 
-        if self.enable_sparse_sfa_turboquant:
+        if self.enable_sparse_sfa_fp4:
+            rotary_emb = kwargs.get("rotary_emb")
+            if (
+                self.use_rope
+                and self.qk_rope_head_dim
+                and (getattr(rotary_emb, "is_neox_style", True) or getattr(rotary_emb, "mrope_section", None))
+            ):
+                raise ValueError("FP4 sparse KV requires interleaved RoPE for layers with RoPE.")
+            self.sfa_qsfa_tile_size = FP4_KV_GROUP_SIZE
+            self.sfa_qsfa_packed_kv_head_dim = fp4_sfa_packed_head_dim(self.kv_lora_rank, self.qk_rope_head_dim)
+            DeviceOperator.validate_fp4_sfa_ops()
+        elif self.enable_sparse_sfa_turboquant:
             self.sfa_qsfa_packed_kv_head_dim = get_tq_fused_slot_bytes(self.kv_lora_rank, self.qk_rope_head_dim)
         elif self.enable_sparse_sfa_c8:
             self.sfa_qsfa_packed_kv_head_dim = get_sfa_qsfa_packed_head_dim(
@@ -1135,8 +1157,12 @@ class AscendSFAImpl(MLAAttentionImpl):
                 )
 
     @property
+    def fp4_latent_scale(self) -> float:
+        return float(getattr(getattr(self, "kv_a_layernorm", None), "fp4_latent_scale", 1.0))
+
+    @property
     def uses_packed_sfa_main_cache(self) -> bool:
-        return bool(self.enable_sparse_sfa_c8 or self.enable_sparse_sfa_turboquant)
+        return self.enable_sparse_sfa_c8 or self.enable_sparse_sfa_fp4 or self.enable_sparse_sfa_turboquant
 
     @property
     def skip_topk(self) -> bool:
@@ -1169,6 +1195,22 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         # NOTE: Weight will be reshaped next, we need to revert and transpose it.
         kv_b_proj_weight = torch_npu.npu_format_cast(self.kv_b_proj.weight.data, ACL_FORMAT_FRACTAL_ND).T
+        if self.enable_sparse_sfa_fp4:
+            assert self.kv_a_layernorm is not None
+            if act_dtype != torch.bfloat16:
+                raise ValueError("--kv-cache-dtype fp4 requires bfloat16 activations.")
+            norm = self.kv_a_layernorm
+            scale = fp4_sfa_latent_rescale(norm.weight.detach())
+            if (
+                self.vllm_config.kv_transfer_config is not None
+                and (hasattr(norm, "_fp4_kv_gamma") or self.fp4_kv_gamma is not None)
+                and scale != self.fp4_latent_scale
+            ):
+                raise ValueError("Reloading FP4 KV weights cannot change the latent scale during KV transfer.")
+            update_fp4_sfa_norm_buffers(norm, scale, reserve_bias=self.rl_weight_update_enabled)
+            self.fp4_kv_gamma, self.fp4_kv_bias = norm._fp4_kv_gamma, getattr(norm, "_fp4_kv_bias", None)
+            if scale != 1.0:
+                kv_b_proj_weight = kv_b_proj_weight / scale
         assert kv_b_proj_weight.shape == (
             self.kv_lora_rank,
             self.local_num_heads * (self.qk_nope_head_dim + self.v_head_dim),
@@ -1257,8 +1299,27 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         """Return the enabled fused preprocess type, or None if it cannot run."""
+        if self.enable_sparse_sfa_fp4:
+            parallel = self.vllm_config.parallel_config
+            if (
+                self.qk_rope_head_dim != 64
+                or not self.use_rope
+                or self.qk_nope_head_dim not in (128, 192)
+                or self.q_lora_rank not in (1536, 2048)
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or self.kv_a_layernorm is None
+                # Choose the bias-free fused path after checkpoint loading.
+                # Before loading, the projection weights follow the native layout.
+                or (getattr(self, "fp4_kv_gamma", None) is None and not hasattr(self.kv_a_layernorm, "_fp4_kv_gamma"))
+                or fp4_sfa_norm_bias(self.kv_a_layernorm) is not None
+                or self.rl_weight_update_enabled
+            ):
+                return None
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
+        if self.enable_sparse_sfa_fp4 and qt is not AscendW8A8MXFP8DynamicLinearMethod:
+            return None
 
         # PROLOG_V3 supports dynamic W8A8 and MXFP8 SFA layers in every deployment (plain
         # serving, PD KV producers and KV consumers). The C8 switches select the
@@ -1356,8 +1417,10 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.fused_qkv_a_proj.weight.data = self.fused_qkv_a_proj.weight.data.T
 
         fused_weight = self.fused_qkv_a_proj.weight.data
-        if qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8:
-            # Slice logical ND weights to avoid unsupported INT8 NZ TransData.
+        if self.enable_sparse_sfa_fp4 or (
+            qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8
+        ):
+            # Split fused projections in ND, preserving the original linear weights.
             fused_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND)
         weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
         weight_dkv_kr = fused_weight[..., self.q_lora_rank :].contiguous()
@@ -1365,6 +1428,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             weight_uq_qr = self.q_proj.weight.data.contiguous()
         else:
             weight_uq_qr = self.q_proj.weight.data.T.contiguous()
+        if self.enable_sparse_sfa_fp4:
+            weight_uq_qr = torch_npu.npu_format_cast(weight_uq_qr, ACL_FORMAT_FRACTAL_ND)
 
         self.weight_dq = torch_npu.npu_format_cast(weight_dq, ACL_FORMAT_FRACTAL_NZ)
         self.weight_dkv_kr = torch_npu.npu_format_cast(weight_dkv_kr, ACL_FORMAT_FRACTAL_NZ)
@@ -1518,7 +1583,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_metadata: M,
     ):
         """Process and write KV whose PCP exchange has already completed."""
-        if self.qk_rope_head_dim == 0 and not self.enable_sparse_sfa_c8:
+        if self.qk_rope_head_dim == 0 and not self.uses_packed_sfa_main_cache:
             assert self.kv_a_layernorm is not None
             values = self.kv_a_layernorm(kv_no_split.reshape(-1, self.kv_lora_rank))
             if self.enable_sparse_sfa_hif8:
@@ -1536,6 +1601,22 @@ class AscendSFAImpl(MLAAttentionImpl):
         # npu_kv_rmsnorm_rope_cache needs [B, N, S, D]
         kv_no_split = kv_no_split.view(B, N, S, self.kv_lora_rank + self.qk_rope_head_dim)
         cache_mode = "PA"
+        if getattr(self, "enable_sparse_sfa_fp4", False):
+            assert self.kv_a_layernorm is not None
+            rms_in, rope_in = kv_no_split.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+            fp4_gamma = getattr(self, "fp4_kv_gamma", None)
+            if fp4_gamma is None:
+                fp4_gamma = self.kv_a_layernorm._fp4_kv_gamma
+            latent, _ = torch_npu.npu_rms_norm(rms_in, fp4_gamma, epsilon=self.kv_a_layernorm.variance_epsilon)
+            bias = getattr(self, "fp4_kv_bias", None)
+            if bias is None:
+                bias = getattr(self.kv_a_layernorm, "_fp4_kv_bias", None)
+            if bias is not None:
+                latent.add_(bias)
+            rope = (
+                torch_npu.npu_interleave_rope(rope_in, cos, sin) if self.use_rope and self.qk_rope_head_dim else rope_in
+            )
+            return rope.contiguous().view(B, self.qk_rope_head_dim), latent.view(-1, self.kv_lora_rank)
         # TQ4 must be checked before C8 because both return packed byte components.
         if self.enable_sparse_sfa_turboquant:
             assert self.kv_a_layernorm is not None
@@ -1668,6 +1749,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         qt = self._quant_type
         use_c8 = self.enable_sparse_sfa_c8
+        use_fp4 = self.enable_sparse_sfa_fp4
 
         common: dict[str, Any] = dict(
             weight_dq=self.weight_dq,
@@ -1675,18 +1757,30 @@ class AscendSFAImpl(MLAAttentionImpl):
             weight_uk=self.W_UK_T,
             weight_dkv_kr=self.weight_dkv_kr,
             rmsnorm_gamma_cq=self.q_a_layernorm.weight.data,
-            rmsnorm_gamma_ckv=self.kv_a_layernorm.weight.data,
+            rmsnorm_gamma_ckv=(
+                self.fp4_kv_gamma
+                if getattr(self, "fp4_kv_gamma", None) is not None
+                else self.kv_a_layernorm._fp4_kv_gamma
+            )
+            if use_fp4
+            else self.kv_a_layernorm.weight.data,
             rmsnorm_epsilon_cq=self.q_a_layernorm.variance_epsilon,
             rmsnorm_epsilon_ckv=self.kv_a_layernorm.variance_epsilon,
             query_norm_flag=self.has_indexer and not getattr(self, "_nope_native_indexer_query", False),
             qc_qr_scale=1.0,
             kc_scale=1.0,
-            cache_mode="PA_BSND",
+            cache_mode="TND" if use_fp4 else "PA_BSND",
             query_quant_mode=0,
         )
         kv_cache_nope = kv_cache[0]
         extra_kwargs: dict[str, Any] = {}
-        if use_c8:
+        if use_fp4:
+            # TND writes the normalized/rotated KV to token-local BF16 buffers.
+            # The native FP4 writer then fills the single paged cache.
+            tokens = hidden_states.shape[0]
+            kv_cache_nope = hidden_states.new_empty((tokens, 1, self.kv_lora_rank))
+            kr_cache = hidden_states.new_empty((tokens, 1, self.qk_rope_head_dim))
+        elif use_c8:
             extra_kwargs.update(
                 ckvkr_repo_mode=1,
                 quant_scale_repo_mode=1,
@@ -1706,10 +1800,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             sin = sin.view(sin.shape[0], sin.shape[-1])
         else:
             cos = sin = None
-        # Cache the cast once per step, including equivalent DCP slot views.
-        cache_index = (
-            _int64_kv_slots(slot_mapping, attn_metadata) if attn_metadata is not None else slot_mapping.to(torch.int64)
-        ).view(-1)
+        cache_index = None
+        if not use_fp4:
+            # Reuse the cast across layers, including equivalent DCP slot views.
+            cache_index = (
+                _int64_kv_slots(slot_mapping, attn_metadata)
+                if attn_metadata is not None
+                else slot_mapping.to(torch.int64)
+            ).view(-1)
 
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
@@ -1756,6 +1854,16 @@ class AscendSFAImpl(MLAAttentionImpl):
             **branch,
             **extra_kwargs,
         )
+        if use_fp4:
+            assert attn_metadata is not None
+            self._store_packed_kv_cache(
+                kr_cache.view(-1, self.qk_rope_head_dim),
+                kv_cache_nope.view(-1, self.kv_lora_rank),
+                None,
+                kv_cache,
+                slot_mapping,
+                attn_metadata,
+            )
         num_h = self.local_num_heads
         ql_nope = ql_nope.view(-1, num_h, self.kv_lora_rank)
         q_pe = q_pe.view(hidden_states.shape[0], num_h, self.qk_rope_head_dim)
@@ -1873,7 +1981,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
             assert self.turboquant is not None
             return self.turboquant.inverse(attn_out)
-        if self.qk_rope_head_dim == 0 and not self.enable_sparse_sfa_c8:
+        if self.qk_rope_head_dim == 0 and not self.uses_packed_sfa_main_cache:
             hif8_scales = None
             if self.enable_sparse_sfa_hif8:
                 hif8_scales = (self.hif8_q_scale_reciprocal, self.hif8_q_descale, self.hif8_kv_descale)
@@ -1903,12 +2011,12 @@ class AscendSFAImpl(MLAAttentionImpl):
         slot_mapping_sfa: torch.Tensor,
         attn_metadata: M,
     ) -> None:
-        """Store the packed C8 or TurboQuant KV produced by native preprocessing."""
-        assert k_pe is not None
+        """Store the packed KV produced by preprocessing."""
         assert k_nope is not None
-        assert knope_scale is not None
-        if slot_mapping_sfa.numel() != k_nope.shape[0] and needs_pcp_kv_gather(
-            attn_metadata, self.is_pcp_decode_sharded
+        if (
+            slot_mapping_sfa.numel() != k_nope.shape[0]
+            and attn_metadata is not None
+            and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
         ):
             replicated_tokens = get_pcp_num_replicated_tokens(
                 attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded
@@ -1922,6 +2030,13 @@ class AscendSFAImpl(MLAAttentionImpl):
                 slot_mapping_sfa = torch.cat(
                     (rank_slots[0, :replicated_tokens], rank_slots[:, replicated_tokens:].reshape(-1))
                 )
+        if self.enable_sparse_sfa_fp4:
+            if k_nope.shape[0] != 0:
+                slots = slot_mapping_sfa.reshape(-1)[: k_nope.shape[0]].contiguous()
+                DeviceOperator.fp4_quant_scatter(kv_cache[0], k_nope, k_pe if self.qk_rope_head_dim else None, slots)
+            return
+        assert k_pe is not None
+        assert knope_scale is not None
         packed_kv = torch.cat(
             [
                 k_nope.view(-1, k_nope.shape[-1]),
@@ -1946,14 +2061,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             attn_metadata.num_decode_tokens or 0, self.is_pcp_decode_sharded
         )
         # Same stream orders the fused cache write, pack, collective and scatter.
-        # C8 packs quantized K, BF16 RoPE and scales into the first cache.
+        # Packed SFA stores quantized K, optional RoPE and scales in the first cache.
         # The remaining tensors belong to the indexer and synchronize separately.
-        main_cache = kv_cache[:1] if self.enable_sparse_sfa_c8 else kv_cache[:2]
+        main_cache = kv_cache[:1] if self.uses_packed_sfa_main_cache else kv_cache[:2]
         packed = copy_pcp_kv_cache(main_cache, local_slots[num_replicated_tokens:])
         group = get_pcp_group()
         gathered = group.all_gather(packed, dim=0)
-        if self.enable_sparse_sfa_c8:
-            # Preserve packed K, RoPE and scale bytes, including FP8 storage.
+        if self.uses_packed_sfa_main_cache:
+            # Preserve packed K, RoPE and scale bytes, including FP8 and FP4 storage.
             # The paired scatter writes the same payload to the same cache.
             packed_kv = gathered.unsqueeze(1)
             cache_bytes = main_cache[0].view(torch.int8)
@@ -2064,7 +2179,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         - neither cache uses C8:
           main ``(k_cache, v_cache)`` + indexer ``(indexer_k_cache,)``
           -> ``(k_cache, v_cache, indexer_k_cache)``
-        - packed main cache only (C8 or TQ4):
+        - packed main cache only (C8, FP4 or TQ4):
           main ``(packed_kv_cache,)`` + indexer ``(indexer_k_cache,)``
           -> ``(packed_kv_cache, indexer_k_cache)``
         - LI C8 only:
@@ -2278,7 +2393,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # npu_mla_prolog_v3 requires int64 cache indices; reuse
                 # the per-step conversion so all layers of a step share
                 # one Cast kernel (the .to() inside is a no-op on int64).
-                slot_mapping=_int64_kv_slots(fused_slots, attn_metadata),
+                slot_mapping=fused_slots if self.enable_sparse_sfa_fp4 else _int64_kv_slots(fused_slots, attn_metadata),
                 attn_metadata=attn_metadata,
             )
             if gather_pcp_kv:
