@@ -234,6 +234,7 @@ def _allocate_mrv2_kv_cache(
     *,
     kernel_block_sizes: list[int] | None = None,
     kv_transfer_config=None,
+    cache_layout=KVCacheLayout.BLNHC,
 ):
     """Allocate and materialize Qwen4Exp cache views through MRV2 only."""
     vllm_config = SimpleNamespace(
@@ -246,7 +247,7 @@ def _allocate_mrv2_kv_cache(
         ),
     )
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
-    block_sizes = kernel_block_sizes or [128] * len(config.kv_cache_groups)
+    block_sizes = kernel_block_sizes or [min(128, group.block_size) for group in config.kv_cache_groups]
     backend = SimpleNamespace()
     groups = [
         AttentionGroup(backend, [name], spec, i)
@@ -255,7 +256,7 @@ def _allocate_mrv2_kv_cache(
     ]
     layout = build_qwen4_kv_cache_layout(config.kv_cache_groups, config.num_blocks)
     device = torch.device("cpu")
-    caches = allocate_cache(config, device, KVCacheLayout.BLNHC, block_sizes, attn_groups=groups)
+    caches = allocate_cache(config, device, cache_layout, block_sizes, attn_groups=groups)
     return caches.memory.base_tensors[0], caches, layout
 
 
