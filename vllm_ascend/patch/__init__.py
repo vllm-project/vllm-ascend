@@ -909,7 +909,7 @@
 #       Preserve physical `prefill_context_parallel_size` during
 #       `DFlashSpeculator.__init__`, and clear `use_pcp=False` before backend
 #       cache lookup when `model_tag in ("dflash_head", "dspark_head")`.
-#       Opt-in DFlash FA3 loads call the uncached vLLM selector, preserving
+#       Eligible DFlash FA3 loads call the uncached vLLM selector, preserving
 #       cached target choices even when the two roles have identical shapes.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/65643

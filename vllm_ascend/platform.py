@@ -2428,7 +2428,7 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
 
 
 def _select_dflash_fa3(selector: AttentionSelectorConfig) -> bool:
-    """Only the opt-in draft may replace the normal backend selection."""
+    """Select device-side FA3 scheduling for compatible DFlash draft layers."""
     config = get_dflash_fa3_config()
     if config is None or not _validate_fa3_common_constraints(config, selector):
         return False

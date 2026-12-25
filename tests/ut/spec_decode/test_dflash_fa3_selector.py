@@ -40,7 +40,8 @@ def selection(monkeypatch):
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
     monkeypatch.setattr(ascend_config, "get_current_hardware_profile", platform.get_current_hardware_profile)
-    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", NS(enable_dflash_fa3=True))
+    defaults = ascend_config.AscendConfig(sparse_kv_offload_config=NS(enabled=False))
+    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", defaults)
     monkeypatch.setattr(platform, "util", NS(find_spec=lambda _: True))
     monkeypatch.setattr(platform, "_load_dflash_fa3", Mock(return_value=DFlashFA3Backend))
     monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
@@ -53,7 +54,7 @@ def selection(monkeypatch):
     "dtype,kv_dtype,block",
     [(torch.bfloat16, "auto", 4608), (torch.float16, "float16", 128), (torch.float16, "auto", 256)],
 )
-def test_draft_only(selection, monkeypatch, dtype, kv_dtype, block):
+def test_draft_only_by_default(selection, monkeypatch, dtype, kv_dtype, block):
     selector, config = selection
     config.model_config.dtype = dtype
     config.cache_config.block_size = block
@@ -111,9 +112,9 @@ def test_missing_extension(selection, error):
 
 
 @pytest.mark.parametrize("device,enabled", [(AscendDeviceType.A3, False), (AscendDeviceType.A2, True)])
-def test_opt_in(selection, monkeypatch, device, enabled):
+def test_disabled_or_unsupported_device(selection, monkeypatch, device, enabled):
     monkeypatch.setattr(ascend_config, "get_current_hardware_profile", lambda: get_hardware_profile(device))
-    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", NS(enable_dflash_fa3=enabled))
+    monkeypatch.setattr(ascend_config._ASCEND_CONFIG, "enable_dflash_fa3", enabled)
     assert platform.NPUPlatform._select_attn_backend_cls(selection[0]) == _DEFAULT
     platform._load_dflash_fa3.assert_not_called()
 

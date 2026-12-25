@@ -704,6 +704,7 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
+            "enable_dflash_fa3": true,
             "kv_pool_range_debug": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
@@ -842,8 +843,8 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
-    # Opt in only for the supported A3 DFlash draft. Never changes target attention.
-    enable_dflash_fa3: bool = False
+    # Only compatible DFlash drafts on A3 use this backend.
+    enable_dflash_fa3: bool = True
     kv_pool_range_debug: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False

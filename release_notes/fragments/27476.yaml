@@ -2,6 +2,7 @@ pr: 27476
 entries:
   - category: performance
     text: >-
-      On A3, set `enable_dflash_fa3` to `true` in `--additional-config` to schedule
-      compatible DFlash draft attention on the device during full-graph replay.
-      The option is off by default and leaves the target model's backend unchanged.
+      On A3 with `flash_attn_npu_3` installed, compatible DFlash drafts now
+      schedule attention on the device by default during full-graph replay.
+      The target model keeps its usual backend. Set `enable_dflash_fa3` to
+      `false` in `--additional-config` to restore normal draft backend selection.
