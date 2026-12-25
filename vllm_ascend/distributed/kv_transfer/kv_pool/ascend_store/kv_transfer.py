@@ -21,6 +21,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import MemoryLocation
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
+    kv_load_attestation_class,
+    quarantine_contract_available,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence import AscendStoreAttemptEvidence
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
@@ -45,6 +49,21 @@ def get_bulk_by_memory_location(
     tp_rank: int = 0,
 ) -> list[int] | None:
     """Group and rotate homogeneous batches, then restore input key order."""
+    return _get_bulk_by_memory_location_with_state(
+        backend, keys, addrs, sizes, memory_locations=memory_locations, tp_rank=tp_rank
+    )[0]
+
+
+def _get_bulk_by_memory_location_with_state(
+    backend: Backend,
+    keys: list[str],
+    addrs: list[list[int]],
+    sizes: list[list[int]],
+    *,
+    memory_locations: list[MemoryLocation],
+    tp_rank: int = 0,
+) -> tuple[list[int] | None, bool]:
+    """`get_bulk_by_memory_location` plus the writer-state classification."""
     if not len(keys) == len(addrs) == len(sizes) == len(memory_locations):
         raise ValueError("Bulk GET requires one buffer list and memory location per key")
     indices_by_location: dict[MemoryLocation, list[int]] = {MemoryLocation.DEVICE: [], MemoryLocation.HOST: []}
@@ -54,6 +73,8 @@ def get_bulk_by_memory_location(
         indices_by_location[location].append(index)
 
     results = [-1] * len(keys)
+    writer_unknown = False
+    get_with_state = getattr(backend, "get_with_writer_state", None)
     for memory_location, indices in indices_by_location.items():
         if not indices:
             continue
@@ -61,14 +82,20 @@ def get_bulk_by_memory_location(
         rotation = tp_rank % len(indices)
         indices = indices[rotation:] + indices[:rotation]
         batch_keys = [keys[i] for i in indices]
-        codes = backend.get(
-            batch_keys, [addrs[i] for i in indices], [sizes[i] for i in indices], memory_location=memory_location
-        )
+        batch_addrs = [addrs[i] for i in indices]
+        batch_sizes = [sizes[i] for i in indices]
+        if get_with_state is not None:
+            codes, uncertain = get_with_state(
+                batch_keys, batch_addrs, batch_sizes, memory_location=memory_location
+            )
+            writer_unknown = writer_unknown or bool(uncertain)
+        else:
+            codes = backend.get(batch_keys, batch_addrs, batch_sizes, memory_location=memory_location)
         if codes is None:
-            return None
+            return None, writer_unknown
         for i, code in zip(indices, require_aligned_batch_results("Bulk GET", batch_keys, codes), strict=True):
             results[i] = code
-    return results
+    return results, writer_unknown
 
 
 def dcp_write_layout(
@@ -211,12 +238,25 @@ class KVTransferThread(threading.Thread):
         self._stopping = threading.Event()
         self.request_queue: queue.Queue[Any] = queue.Queue()
         self.finished_requests: set[str] = set()
+        # req_id -> transfer-attempt generation captured when the receive
+        # started (only on a Core with the terminal-identity contract). Kept
+        # beside finished_requests and drained atomically with it: the
+        # scheduler matches a terminal record to the attempt it settles.
+        self.finished_request_generations: dict[str, int] = {}
         self.failed_requests: set[str] = set()
         self.kv_event_lock = threading.Lock()
         self.kv_events: list[BlockStored] = []
         self._fatal_error: BaseException | None = None
         self.save_disabled = threading.Event()
         self.load_disabled = threading.Event()
+        # Liveness statements of receives that failed with an unknown transport
+        # writer state; drained by the worker's get_load_attestations().
+        self.non_terminal_attestations: list = []
+        # Requests whose GET failed with an unknown writer state on a Core
+        # that cannot express permanent quarantine: they must never appear in
+        # the finished/failed sets, and the worker stops the engine.
+        self._uncertain_writer_req_ids: set[str] = set()
+        self._restart_required_error: RuntimeError | None = None
 
     def _mark_failed_requests(self, requests: list[ReqMeta]) -> None:
         logger.error("Memcache transfer failed for requests=%s", [request.req_id for request in requests])
@@ -288,22 +328,188 @@ class KVTransferThread(threading.Thread):
         Returns:
             A set of request IDs that have been completed.
         """
+        finished_requests, _ = self.get_and_clear_finished_requests_with_generations(req_ids)
+        return finished_requests
+
+    def get_and_clear_finished_requests_with_generations(
+        self,
+        req_ids: set[str] | None = None,
+    ) -> tuple[set[str], dict[str, int]]:
+        """Drain the finished set and its attempt generations under one lock."""
         with self.done_task_lock:
             if req_ids is None:
                 finished_requests = self.finished_requests.copy()
                 self.finished_requests.clear()
+                generations = self.finished_request_generations.copy()
+                self.finished_request_generations.clear()
             else:
                 finished_requests = self.finished_requests & req_ids
                 self.finished_requests -= finished_requests
-        return finished_requests
+                generations = {
+                    req_id: generation
+                    for req_id, generation in self.finished_request_generations.items()
+                    if req_id in finished_requests
+                }
+                for req_id in finished_requests:
+                    self.finished_request_generations.pop(req_id, None)
+        return finished_requests, generations
 
     def discard_finished_requests(self, req_ids: set[str]) -> None:
         with self.done_task_lock:
             self.finished_requests -= req_ids
+            for req_id in req_ids:
+                self.finished_request_generations.pop(req_id, None)
 
     def raise_if_failed(self) -> None:
         if self._fatal_error is not None:
             raise RuntimeError(f"{self.name} failed during asynchronous transfer") from self._fatal_error
+
+    def restart_required_error(self) -> RuntimeError | None:
+        """The fail-closed error of an unknown-writer receive, if any.
+
+        Set only on a Core without the permanent-quarantine contract: the
+        scheduler cannot hold the possibly-live writer's claim, so the engine
+        must stop instead of releasing it.
+        """
+        return self._restart_required_error
+
+    def take_non_terminal_attestations(self) -> list:
+        """Drain the statements of receives that failed with an unknown
+        transport writer state (see _quarantine_uncertain_receive)."""
+        with self.done_task_lock:
+            statements, self.non_terminal_attestations = self.non_terminal_attestations, []
+        return statements
+
+    def _handle_uncertain_writer(
+        self,
+        req_meta: ReqMeta,
+        key_list: list[str],
+        block_id_list: list[int],
+        ret,
+        evidence,
+        elapsed: float,
+        generation: int | None,
+    ) -> None:
+        """A GET failed without the transport being known to be finished.
+
+        On a Core with the permanent-quarantine contract the receive thread
+        publishes a non-terminal attestation (carrying the attempt generation
+        and rank) and no finished record; the scheduler quarantines the claim
+        for the rest of the engine's life. On a pin without that contract the
+        claim cannot be expressed safely, so the engine fails closed: no
+        finished/failed record is published and the worker raises.
+        """
+        if quarantine_contract_available():
+            self._quarantine_uncertain_receive(
+                req_meta, key_list, block_id_list, ret, evidence, elapsed, generation
+            )
+            return
+        self._fail_closed_uncertain_writer(req_meta, key_list, block_id_list, ret, evidence, elapsed, generation)
+
+    def _quarantine_uncertain_receive(
+        self,
+        req_meta: ReqMeta,
+        key_list: list[str],
+        block_id_list: list[int],
+        ret,
+        evidence,
+        elapsed: float,
+        generation: int | None,
+    ) -> None:
+        """Record the non-terminal statement; publish no finished record."""
+        req_id = req_meta.req_id
+        attestation_cls = kv_load_attestation_class()
+        if attestation_cls is None:
+            # Defensive: the probe said the contract exists; never fabricate
+            # an attestation if it does not.
+            self._fail_closed_uncertain_writer(req_meta, key_list, block_id_list, ret, evidence, elapsed, generation)
+            return
+        codes = list(ret) if ret is not None else [1] * len(key_list)
+        failed_blocks = sorted(
+            {block_id for block_id, code in zip(block_id_list, codes, strict=True) if code != 0 and block_id > 0}
+        )
+        loaded = sum(1 for code in codes if code == 0)
+        if evidence is not None and self._evidence_buffer is not None:
+            self._evidence_buffer.drop_if_identity(req_id, evidence.transfer_generation)
+        with self.done_task_lock:
+            self.non_terminal_attestations.append(
+                attestation_cls(
+                    request_id=req_id,
+                    expected_objects=len(key_list),
+                    loaded_objects=loaded,
+                    failed_objects=len(key_list) - loaded,
+                    certification="none",
+                    certified_objects=0,
+                    certification_failures=0,
+                    terminal=False,
+                    transfer_generation=generation,
+                    source_rank=self.tp_rank,
+                )
+            )
+        if failed_blocks and len(req_meta.block_ids_by_group) == 1:
+            with self._invalid_block_ids_lock:
+                self._invalid_block_ids.update(failed_blocks)
+        logger.error(
+            "KV receive failed with an unknown transport writer state: req=%s "
+            "tp_rank=%d keys=%d failed_keys=%d codes=%s block_ids=%s call=%.1fs. "
+            "No finished record is published and the claim stays quarantined; "
+            "the engine keeps serving WITHOUT the external KV cache until restart.",
+            req_id,
+            self.tp_rank,
+            len(key_list),
+            len(key_list) - loaded,
+            sorted(set(codes)),
+            failed_blocks,
+            elapsed,
+        )
+
+    def _fail_closed_uncertain_writer(
+        self,
+        req_meta: ReqMeta,
+        key_list: list[str],
+        block_id_list: list[int],
+        ret,
+        evidence,
+        elapsed: float,
+        generation: int | None,
+    ) -> None:
+        """Fail closed on a Core that cannot express permanent quarantine.
+
+        The transport may still be writing the claim's blocks and the
+        scheduler has no channel to hold them: publishing finished_recving
+        (or failed_recving, which releases through the failure arm) would
+        recycle a possibly-live writer's blocks. Stop the engine instead; the
+        uncertain request is excluded from every terminal record.
+        """
+        req_id = req_meta.req_id
+        codes = list(ret) if ret is not None else [1] * len(key_list)
+        failed_blocks = sorted(
+            {block_id for block_id, code in zip(block_id_list, codes, strict=True) if code != 0 and block_id > 0}
+        )
+        if evidence is not None and getattr(self, "_evidence_buffer", None) is not None:
+            self._evidence_buffer.drop_if_identity(req_id, evidence.transfer_generation)
+        self._uncertain_writer_req_ids.add(req_id)
+        error = RuntimeError(
+            f"KV receive of request {req_id} failed with an unknown transport writer "
+            f"state after {elapsed:.1f}s ({len(key_list)} keys, block_ids={failed_blocks}, "
+            f"transfer_generation={generation!r}): its blocks may still be written by the "
+            "transport and this vLLM build cannot quarantine the claim. Restart the engine."
+        )
+        self._restart_required_error = error
+        logger.error(
+            "KV receive failed with an unknown transport writer state on a Core "
+            "without the permanent-quarantine contract: req=%s tp_rank=%d keys=%d "
+            "codes=%s block_ids=%s call=%.1fs. No finished or failed receive record "
+            "is published; stopping the engine to keep the claim's blocks out of the "
+            "allocator.",
+            req_id,
+            self.tp_rank,
+            len(key_list),
+            sorted(set(codes)),
+            failed_blocks,
+            elapsed,
+        )
+        raise error
 
     def drain(self) -> None:
         """Wait for copies before callers publish or release source buffers.
@@ -328,9 +534,13 @@ class KVTransferThread(threading.Thread):
                 pending.task_done()
         self.raise_if_failed()
 
-    def set_finished_request(self, req_id):
+    def set_finished_request(self, req_id, transfer_generation: int | None = None):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
+            if transfer_generation is None:
+                self.finished_request_generations.pop(req_id, None)
+            else:
+                self.finished_request_generations[req_id] = transfer_generation
 
     def _batch_copy(
         self,
@@ -1361,6 +1571,10 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             if queued is not None:
                 failed.append(queued)
             self.request_queue.task_done()
+        # A receive that failed with an unknown transport writer state on a
+        # Core without the quarantine contract must never be published as a
+        # terminal: its claim's blocks may still be written.
+        failed = [request for request in failed if request.req_id not in self._uncertain_writer_req_ids]
         self._finish_failed_receives(failed)
 
     def _reject_failed_submission(self, request_data: ReqMeta) -> None:
@@ -1368,6 +1582,9 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         self._finish_failed_receives([request_data])
 
     def _finish_failed_receives(self, requests: list[ReqMeta]) -> None:
+        requests = [request for request in requests if request.req_id not in self._uncertain_writer_req_ids]
+        if not requests:
+            return
         logger.error("KV pool receive failed for requests=%s", [request.req_id for request in requests])
         for request in requests:
             request.can_save = False
@@ -1377,19 +1594,41 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         with self.done_task_lock:
             self.failed_requests.update(request.req_id for request in requests if len(request.block_ids_by_group) > 1)
             self.finished_requests.update(request.req_id for request in requests)
+            for request in requests:
+                generation = getattr(getattr(request, "load_spec", None), "transfer_generation", None)
+                if generation is None:
+                    self.finished_request_generations.pop(request.req_id, None)
+                else:
+                    self.finished_request_generations[request.req_id] = generation
 
     def get_and_clear_receive_results(
         self, loading_req_ids: set[str], preempted_req_ids: set[str]
     ) -> tuple[set[str], set[str]]:
         """Consume each completed receive with its failure status under the same lock."""
+        finished, failed, _ = self.get_and_clear_receive_results_with_generations(loading_req_ids, preempted_req_ids)
+        return finished, failed
+
+    def get_and_clear_receive_results_with_generations(
+        self, loading_req_ids: set[str], preempted_req_ids: set[str]
+    ) -> tuple[set[str], set[str], dict[str, int]]:
+        """Consume completed receives, failures and attempt generations atomically."""
         with self.done_task_lock:
             self.finished_requests.difference_update(preempted_req_ids)
             self.failed_requests.difference_update(preempted_req_ids)
+            for req_id in preempted_req_ids:
+                self.finished_request_generations.pop(req_id, None)
             finished = self.finished_requests & loading_req_ids
             failed = self.failed_requests & finished
             self.finished_requests.difference_update(finished)
             self.failed_requests.difference_update(failed)
-        return finished, failed
+            generations = {
+                req_id: generation
+                for req_id, generation in self.finished_request_generations.items()
+                if req_id in finished
+            }
+            for req_id in finished:
+                self.finished_request_generations.pop(req_id, None)
+        return finished, failed, generations
 
     def _handle_request(self, req_meta: ReqMeta):
         try:
@@ -1401,6 +1640,11 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 return
 
             token_len = load_spec.token_len
+            # The attempt identity is captured ONCE here, from the load spec
+            # the scheduler-role connector built at admission; every finished
+            # record of this handler echoes it unchanged (never a current
+            # request lookup).
+            generation = load_spec.transfer_generation
             # Per-attempt evidence bookkeeping. The transfer identity is
             # captured ONCE here, from the load spec the scheduler-role
             # connector built when the attempt was scheduled -- never
@@ -1432,7 +1676,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 if loaded is False:
                     self._finish_failed_receives([req_meta])
                 else:
-                    self.set_finished_request(req_id)
+                    self.set_finished_request(req_id, generation)
                 return
 
             addr_list = []
@@ -1503,7 +1747,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     # attestation, so the delivery fails closed -- never a
                     # non-terminal entry left parked in the buffer.
                     evidence.finalize()
-                self.set_finished_request(req_id)
+                self.set_finished_request(req_id, generation)
                 return
             # With explicit memory locations, rotate keys within each group and restore input order.
             # Otherwise rotate the whole batch together with its block IDs.
@@ -1523,11 +1767,16 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 len(key_list),
                 key_list[:3],
             )
-            load_get_start = time.perf_counter() if self._record_operation_cb is not None else 0.0
+            load_get_start = time.perf_counter()
+            writer_unknown = False
             if memory_locations is None:
-                ret = self.m_store.get(key_list, addr_list, size_list)
+                get_with_state = getattr(self.m_store, "get_with_writer_state", None)
+                if get_with_state is not None:
+                    ret, writer_unknown = get_with_state(key_list, addr_list, size_list)
+                else:
+                    ret = self.m_store.get(key_list, addr_list, size_list)
             else:
-                ret = get_bulk_by_memory_location(
+                ret, writer_unknown = _get_bulk_by_memory_location_with_state(
                     self.m_store,
                     key_list,
                     addr_list,
@@ -1541,6 +1790,19 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     time.perf_counter() - load_get_start,
                     len(key_list),
                 )
+            if writer_unknown:
+                # The GET failed without the transport being known to be
+                # finished: no record below may say otherwise.
+                self._handle_uncertain_writer(
+                    req_meta,
+                    key_list,
+                    block_id_list,
+                    ret,
+                    evidence,
+                    time.perf_counter() - load_get_start,
+                    generation,
+                )
+                return
             if evidence is not None:
                 # The structured evidence channel owns load failures when the
                 # evidence path is active: the flat request-level and
@@ -1556,7 +1818,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                     for logical, code in zip(logical_id_list, ret):
                         evidence.note_block_outcome(logical, code == 0)
                 evidence.finalize()
-                self.set_finished_request(req_id)
+                self.set_finished_request(req_id, generation)
                 return
             # A hybrid request must acknowledge a failed import as a unit.
             if (
@@ -1582,7 +1844,7 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 group_ids,
                 len(key_list),
             )
-            self.set_finished_request(req_id)
+            self.set_finished_request(req_id, generation)
         except BatchResultShapeError as exc:
             logger.error("Invalid KV GET results for request %s: %s", req_meta.req_id, exc)
             self._finish_failed_receives([req_meta])
