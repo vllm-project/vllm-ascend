@@ -849,7 +849,7 @@ notes:
       hardware: [ascend_910b, ascend_910c, ascend_950dt]
       variants: [ascend_w4a8, ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]
     body: |-
-      `enable_static_kernel` is set to `false` by default to shorten cold-start compilation time. To further improve decode performance in long-running deployments, set `"enable_static_kernel": true` under `ascend_compilation_config` in `--additional-config` on single-node services or on the PD Decode role (expect longer initial graph capture and static-kernel compilation).
+      `enable_static_kernel` is set to `false` by default to shorten cold-start compilation time. To further improve decode performance in long-running deployments, set `"enable_static_kernel": true` under `ascend_compilation_config` in `--additional-config` on single-node services or on the PD Decode role, and set `--gpu-memory-utilization` to `0.85` (expect longer initial graph capture and static-kernel compilation).
 hardware_notes:
   ascend_910b:
     title: Atlas A2 setup (nightly-main and 128g shm)
@@ -900,8 +900,8 @@ guide_sections:
       and two-node 1P1D (`TP4 x PP2` Prefill on node 1 + `TP2 x DP4` Decode on node 2).
 
     `enable_static_kernel` is set to `false` across all presets by default to avoid multi-hour
-    cold-start compilation; enable `"enable_static_kernel": true` on Decode or single-node services
-    when tuning steady-state decode throughput.
+    cold-start compilation; when enabling `"enable_static_kernel": true` on Decode or single-node
+    services to tune steady-state decode throughput, also set `--gpu-memory-utilization 0.85`.
 
     #### Two-node A2 1P1D prerequisites and placeholders
 
