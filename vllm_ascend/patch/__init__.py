@@ -84,6 +84,7 @@
 #       requests simultaneously in a single scheduling session. This can impact the overall system throughput
 #       and performance in some scenarios.
 #    How：
+#       Use the scheduler's native local prefix lookup before connector loads.
 #       Set --additional-config '{"enable_balance_scheduling": true}' or
 #       set environmental variable VLLM_ASCEND_BALANCE_SCHEDULING=1 (deprecated).
 #    Related PR (if no, explain why):
@@ -280,11 +281,11 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
-#   Target: HybridKVCacheCoordinator.find_longest_cache_hit_per_group
-#   Why: A connector can skip missing draft tokens.
-#   How: Reconcile shorter draft hits before transfer.
-#   Related PR: https://github.com/vllm-project/vllm/pull/67547
-#   Future plan: Remove when vLLM handles lagging draft windows on transfer.
+#   Target: KVCacheManager.get_computed_blocks_for_connector on v0.35.0
+#   Why: The connector can skip missing draft KV when the target hits deeper.
+#   How: Reconcile divergent attention hits and retain the shared prefix boundary.
+#   Related PR: https://github.com/vllm-project/vllm/pull/66132
+#   Future plan: Remove the backport when v0.35.0 support ends.
 #
 # ** 9a. File: platform/patch_single_type_kv_cache_manager.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

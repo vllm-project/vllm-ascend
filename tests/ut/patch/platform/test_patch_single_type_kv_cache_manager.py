@@ -40,7 +40,7 @@ class TestDFlashPrefixCache(TestCase):
     def _init_cache(self, unit=64, draft_block=4608, length=6000, lookahead=0, shared_checkpoint=False):
         config, cache = _plan_dflash_cache(unit, draft_block)
         scheduler, granularity = resolve_kv_cache_block_sizes(cache, config)
-        self.coordinator = KVCacheManager(
+        self.manager = KVCacheManager(
             kv_cache_config=cache,
             max_model_len=16384,
             max_in_flight_tokens=8192,
@@ -48,12 +48,16 @@ class TestDFlashPrefixCache(TestCase):
             hash_block_size=granularity,
             num_hash_lookahead_tokens=lookahead,
             enable_mamba_shared_prefix_checkpoint=shared_checkpoint,
-        ).coordinator
+        )
+        self.coordinator = self.manager.coordinator
         self.pool = self.coordinator.block_pool
         self.draft = self.coordinator.single_type_managers[DRAFT]
         self.request = SimpleNamespace(
             request_id="prompt",
             num_prompt_tokens=length,
+            num_tokens=length,
+            prefix_cache_hit_limit=None,
+            get_max_cache_hit_length=lambda bound: length - 1 if bound is None else min(bound, length - 1),
             block_hashes=[i.to_bytes(8, "big") for i in range(1, length // granularity + 1)],
             shared_prefix_boundary=0,
         )
@@ -149,16 +153,24 @@ class TestDFlashPrefixCache(TestCase):
         self.pool.evict_blocks({blocks[DRAFT][-1].block_id})
         self.assertEqual(coordinator.find_longest_cache_hit(*lookup)[1], 4608)
 
-    def test_connector_reloads_short_draft_page(self):
+    def test_connector_keeps_target_hit_when_only_gdn_lags(self):
         self._init_cache(length=9600)
+        for gid in (TARGET, DRAFT):
+            self.pool.cache_full_blocks(self.request, self.pool.get_new_blocks(2), 0, 2, 4608, gid)
+        self.coordinator.new_step_starts()
+        _, local, boundary, diverged = self.manager.get_computed_blocks_for_connector(self.request)
+        self.assertEqual((local, boundary, diverged), (9216, 0, True))
+
+    def test_connector_reloads_short_draft_page(self):
+        self._init_cache(length=9600, shared_checkpoint=True)
         for gid in (TARGET, GDN):
             self.pool.cache_full_blocks(self.request, self.pool.get_new_blocks(2), 0, 2, 4608, gid)
         tail = self.pool.get_new_blocks(1)[0]
         self.pool.cache_partial_block(self.request, tail, 5504, DRAFT, 4608)
-        blocks, hits = self._lookup(9599, 9600)
-        self.assertEqual(hits, (4608, 4608, 4608))
-        local = hits[TARGET]
-        self.draft.add_local_computed_blocks("decode", blocks[DRAFT], local, 9600 - local)
+        self.assertEqual(self._lookup(9599, 9600)[1], (9216, 5504, 9216))
+        blocks, local, boundary, diverged = self.manager.get_computed_blocks_for_connector(self.request)
+        self.assertEqual((local, boundary, diverged), (4608, 9216, False))
+        self.draft.add_local_computed_blocks("decode", blocks.blocks[DRAFT], local, 9600 - local)
         self.draft.allocate_external_computed_blocks("decode", local, 9600 - local, num_tokens_main_model=9600)
         page = self.draft.req_to_blocks["decode"][1]
         self.assertIsNot(page, tail)
