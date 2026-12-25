@@ -170,6 +170,10 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self._init_backend(parallel_config, extra_config)
         self._init_kv_events(vllm_config)
         self._previous_save_batch: KVCacheStoreBatch | None = None
+        # The transfer-attempt identities of the receives drained by the last
+        # get_finished(), forwarded beside the finished set when the Core
+        # terminal-identity contract is present.
+        self._last_recv_generations: dict[str, int] = {}
         self.physical_layer_to_group_layers: dict[int, list[tuple[int, int]]] = {}
         self._global_to_local_layer: dict[int, int] = {}
         self.kv_send_thread: KVTransferThread | None = None
@@ -1234,12 +1238,41 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         runs last in post_forward: release the staging so the next step
         drains afresh.
         """
+        statements = self._take_non_terminal_attestations()
         if getattr(self, "evidence_buffer", None) is None:
-            return []
+            return statements
         staged = self._evidence_step_attempts()
-        attestations = [evidence.to_attestation() for evidence in staged]
         self._evidence_staged = None
-        return attestations
+        return statements + [evidence.to_attestation() for evidence in staged]
+
+    def _take_non_terminal_attestations(self) -> list:
+        """Liveness statements of receives that failed with an unknown transport
+        writer state, whatever the failure policy (they are not evidence)."""
+        take = getattr(self.kv_recv_thread, "take_non_terminal_attestations", None)
+        return list(take()) if take is not None else []
+
+    def _get_with_writer_state(self, keys, addrs, sizes) -> tuple[list | None, bool]:
+        """The backend GET and whether its result may come with a native writer
+        still running (backends without the classifier never do)."""
+        get_with_state = getattr(self.m_store, "get_with_writer_state", None)
+        if get_with_state is not None:
+            return get_with_state(keys, addrs, sizes)
+        return self.m_store.get(keys, addrs, sizes), False
+
+    def _sync_get_or_raise(self, req_id: str, keys, addrs, sizes) -> list | None:
+        """GET of the synchronous load path (load_async=False). The forward
+        cannot park a claim: a failure with an unknown transport writer state
+        ends the worker here, before anything reuses the blocks."""
+        started = time.perf_counter()
+        ret, writer_unknown = self._get_with_writer_state(keys, addrs, sizes)
+        if writer_unknown:
+            raise RuntimeError(
+                f"KV load of request {req_id} failed with an unknown transport "
+                f"writer state after {time.perf_counter() - started:.1f}s ({len(keys)} "
+                "keys): its blocks may still be written by the transport. Restart "
+                "the engine."
+            )
+        return ret
 
     def wait_for_previous_save(self) -> None:
         save_batch = self._previous_save_batch
@@ -1262,6 +1295,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         self._previous_save_batch = None
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
+        self._last_recv_generations = {}
         if self.kv_send_thread is not None:
             send_thread = self.kv_send_thread
             for req_id in meta.preempted_req_ids:
@@ -1294,9 +1328,10 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         if self.kv_recv_thread is not None:
             if self.load_async and not self.use_layerwise:
                 assert isinstance(self.kv_recv_thread, KVCacheStoreRecvingThread)
-                done_recving, failed = self.kv_recv_thread.get_and_clear_receive_results(
+                done_recving, failed, generations = self.kv_recv_thread.get_and_clear_receive_results_with_generations(
                     meta.loading_req_ids, meta.preempted_req_ids
                 )
+                self._last_recv_generations.update(generations)
             else:
                 self.kv_recv_thread.discard_finished_requests(meta.preempted_req_ids)
 
@@ -1304,6 +1339,11 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         # acknowledgement, with failure set so HiSparse cannot publish its pages.
         done_recving.update(meta.cancelled_load_req_ids)
         failed.update(meta.cancelled_load_req_ids)
+        cancelled_generations = getattr(meta, "cancelled_load_generations", None) or {}
+        for req_id in meta.cancelled_load_req_ids:
+            generation = cancelled_generations.get(req_id)
+            if generation is not None:
+                self._last_recv_generations[req_id] = generation
         if failed:
             with self._invalid_block_ids_lock:
                 self._failed_requests.update(failed)
@@ -1329,7 +1369,25 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             len(done_recving),
             self.tp_rank,
         )
+        # A receive that failed with an unknown transport writer state on a
+        # Core without the permanent-quarantine contract cannot publish a
+        # terminal record; stop the engine so its claim's blocks stay out of
+        # the allocator.
+        restart_error = getattr(self.kv_recv_thread, "restart_required_error", None)
+        if restart_error is not None:
+            error = restart_error()
+            if error is not None:
+                raise error
         return done_sending, done_recving
+
+    def get_last_recv_generations(self) -> dict[str, int]:
+        """The attempt generations drained by the last get_finished() call.
+
+        The scheduler-role connector forwards this beside the finished set on
+        a Core that echoes terminal receive attempt identities; on a pin
+        without the contract the dict is never consumed.
+        """
+        return dict(self._last_recv_generations)
 
     def ensure_store_initialized(self) -> None:
         ensure_initialized = getattr(self.m_store, "ensure_initialized", None)
@@ -2089,7 +2147,7 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
-            ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            ret = self._sync_get_or_raise(request.req_id, key_list_c, addr_list_c, size_list_c)
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
@@ -2280,7 +2338,7 @@ class KVPoolWorker(BaseKVPoolWorker):
         )
         load_get_start = time.perf_counter()
         self._wait_for_block_zeroing_before_get()
-        ret = self.m_store.get(keys_c, addrs_c, sizes_c)
+        ret = self._sync_get_or_raise("<tp-mismatch load>", keys_c, addrs_c, sizes_c)
         self._record_kv_connector_operation(
             "load_get",
             time.perf_counter() - load_get_start,

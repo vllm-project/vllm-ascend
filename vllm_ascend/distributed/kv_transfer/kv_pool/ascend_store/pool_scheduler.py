@@ -28,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
+    load_attestations_field_available,
     terminal_identity_contract_available,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence import contract_available, evidence_enabled
@@ -1007,6 +1008,19 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                 request_and_blocks = self._unfinished_requests.get(request_id)
                 if request_and_blocks is not None and not request_and_blocks[0].is_finished():
                     self._failed_external_load_req_ids.add(request_id)
+        # A non-terminal attestation is a liveness statement of a receive that
+        # failed with an unknown transport writer state: no finished record
+        # will follow for it. The channel only exists on a Core that ships the
+        # recovery evidence contract; on the supported pins the legacy flat
+        # channels own every outcome.
+        attestations = (
+            getattr(connector_output, "load_attestations", None) if load_attestations_field_available() else None
+        )
+        uncertain = {attestation.request_id for attestation in attestations or () if not attestation.terminal}
+        if uncertain:
+            # Stop naming them as loading and never offer the hit again.
+            self._async_loading_req_ids.difference_update(uncertain)
+            self._failed_external_load_req_ids.update(uncertain)
         super().update_connector_output(connector_output)
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:
