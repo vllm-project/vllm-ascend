@@ -4,6 +4,7 @@
 
 import torch
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.utils import refill_derived
 from vllm.models.bailing_v3.common.kda import BailingMoeV3KimiDeltaAttention
@@ -20,6 +21,14 @@ class AscendBailingMoeV3KimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
     _requires_kda_state_copy = True
     use_contiguous_conv_indices = True
     _conv_weight: torch.Tensor
+    _spec_token_rows: torch.Tensor
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.num_speculative_tokens:
+            config = get_current_vllm_config()
+            capacity = config.scheduler_config.max_num_seqs * config.uniform_decode_query_len
+            self.register_buffer("_spec_token_rows", torch.arange(capacity, dtype=torch.int32), persistent=False)
 
     def get_attn_backend(self):
         return AscendGDNHostMetadataBackend
@@ -137,7 +146,7 @@ class AscendBailingMoeV3KimiDeltaAttention(BailingMoeV3KimiDeltaAttention):
             )
             if speculative:
                 # A captured draft batch can include unused token rows.
-                rows = torch.arange(n, device=starts.device, dtype=starts.dtype)
+                rows = self._spec_token_rows[:n]
                 return torch.where((rows < starts[-1]).view(1, -1, 1, 1), decoded, 0.0)
             if n == packed.shape[0]:
                 return decoded

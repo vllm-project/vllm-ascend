@@ -24,9 +24,15 @@ def test_bailing_kda_registration():
 
 
 @pytest.fixture
-def layer():
-    layer = object.__new__(AscendBailingMoeV3KimiDeltaAttention)
-    torch.nn.Module.__init__(layer)
+def layer(monkeypatch):
+    def init(self):
+        torch.nn.Module.__init__(self)
+        self.num_speculative_tokens = 2
+
+    config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=2), uniform_decode_query_len=3)
+    monkeypatch.setattr(kda, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(BailingMoeV3KimiDeltaAttention, "__init__", init)
+    layer = AscendBailingMoeV3KimiDeltaAttention()
     layer.prefix = "model.layers.0.self_attn"
     layer.A_log = layer.dt_bias = torch.zeros(1)
     layer.lower_bound = -5.0
@@ -36,13 +42,18 @@ def layer():
     return layer
 
 
-def test_reload_preserves_graph_weight_address(layer):
+def test_reload_preserves_graph_addresses(layer):
     packed = layer._conv_weight
+    rows = layer._spec_token_rows
+    assert dict(layer.named_buffers())["_spec_token_rows"] is rows
+    assert "_spec_token_rows" not in layer.state_dict()
     assert packed.is_contiguous()
     torch.testing.assert_close(packed, layer.conv1d.weight.squeeze(1).T.bfloat16())
     layer.conv1d.weight[4:].add_(7)
     layer.process_weights_after_loading()
     assert layer._conv_weight is packed
+    assert layer._spec_token_rows is rows
+    torch.testing.assert_close(rows, torch.arange(6, dtype=torch.int32))
     torch.testing.assert_close(packed, layer.conv1d.weight.squeeze(1).T.bfloat16())
 
 

@@ -48,8 +48,8 @@ class AscendBailingMoeV3ModelState(AscendMambaHybridModelState):
             # Padding can contain stale positions. Ascend kernels consume two
             # copies of the row of coefficients selected for the active tokens.
             c, s = self.rope.select_cos_sin(positions)
-            cos[:num_tokens].copy_(c.repeat(1, 2)[:, None, None, :])
-            sin[:num_tokens].copy_(s.repeat(1, 2)[:, None, None, :])
+            torch.cat((c, c), dim=-1, out=cos[:num_tokens, 0, 0, :])
+            torch.cat((s, s), dim=-1, out=sin[:num_tokens, 0, 0, :])
         if num_tokens < padded_tokens:
             cos[num_tokens:padded_tokens].fill_(1)
             sin[num_tokens:padded_tokens].zero_()
