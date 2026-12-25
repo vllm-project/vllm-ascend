@@ -28,7 +28,7 @@ def is_capacity_only(vllm_config: VllmConfig) -> bool:
     extra = transfer.kv_connector_extra_config
     return (
         transfer.kv_role == "kv_consumer"
-        and getattr(transfer, "kv_connector", None) == "AscendStoreConnector"
+        and transfer.kv_connector == "AscendStoreConnector"
         and not extra.get("enable_lookup", False)
         and not extra.get("save_decode_cache", False)
         and "store_tp_size" not in extra

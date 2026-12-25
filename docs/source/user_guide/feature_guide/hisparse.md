@@ -376,41 +376,30 @@ For example, eight 56 GiB pools on one Decode host require 448 GiB
 
 #### Contributing Decode DRAM to the KV pool
 
-With disaggregated SFA serving, Prefill can reuse prefixes stored in spare Decode
-DRAM while HiSparse maintains its own Host mirror. Budget pool capacity
-separately from HiSparse's `host_pool_gib` on each worker.
+Start with [Prefill and Decode disaggregation](#prefill-and-decode-disaggregation)
+and follow the [AscendStore guide](kv_cache_pool_ascend_store.md) to configure
+the same MemCache or Mooncake Store (default) pool on both endpoints.
+Budget each Decode worker's contribution separately from HiSparse's `host_pool_gib`.
+In standalone MemCache mode, the LocalService provides the capacity, so workers
+must contribute zero DRAM and HBM.
 
 On non-A5 devices, including A3, Decode pooling with `AscendStoreConnector`
 requires HDK 26.1.0 or later. The A3 setup instructions for HDK 25.5.x
 apply only when Decode pooling is disabled.
 
-Use the same [AscendStore backend](kv_cache_pool_ascend_store.md) on both endpoints.
+- On Prefill, add `AscendStoreConnector` with `enable_lookup=true` to the
+  `kv_producer` MultiConnector. Keep HiSparse on Decode only.
+- On Decode, use `--no-enable-prefix-caching` and `eager_host_mirror=true`.
+  Disable Store lookup and saves, and omit `store_tp_size`. Either `load_async`
+  setting is valid because this Store never loads request KV.
+- Keep `transfer_backend=memfabric` on `MooncakeConnectorV2` for either pool
+  backend. The example uses Pull. For Push, set `use_layerwise=true` on
+  `MooncakeConnectorV2` at both ends. Keep `use_layerwise=false` on the
+  Decode `AscendStoreConnector` in both modes.
 
-- **MemCache** — Set `backend=memcache` as in the example below. Configure the
-  MetaService and LocalServices. In standalone mode, the LocalService provides
-  capacity and the worker must contribute zero DRAM and HBM.
-- **Mooncake Store** — Set `backend=mooncake` (the AscendStore default). Point
-  both clients at the same Mooncake master. Set `protocol=ascend` and configure
-  the per-worker `global_segment_size` in the file selected by `MOONCAKE_CONFIG_PATH`.
-  For example, use `"0"` on Prefill and `"8GB"` on Decode for a 32 GiB pool with
-  four Decode workers. Check for a `MOONCAKE_GLOBAL_SEGMENT_SIZE` override.
-
-On Prefill, use a `kv_producer` MultiConnector with `MooncakeConnectorV2`
-(`transfer_backend=memfabric`, `use_layerwise=false`) and `AscendStoreConnector`
-(`enable_lookup=true`). Keep HiSparse on Decode only. Changing the pool backend
-does not change the MemFabric P/D transport.
-Use the same block size and MemFabric protocol on both endpoints. The example
-uses Pull. For Push, set Mooncake's `use_layerwise` to `true` on both endpoints,
-use eager Prefill and matching TP sizes, and set `PP=PCP=DCP=1` on both endpoints.
-Keep the Decode AscendStore connector's `use_layerwise` disabled.
-
-On Decode, disable local prefix caching with `--no-enable-prefix-caching`.
-Enable `eager_host_mirror` and set `PP=PCP=DCP=1` on Decode.
-Choose a speculative decoding method supported by the model and the selected
-HiSparse transport. For Qwen3.8-Flash-Next, set the same method
-and `num_speculative_tokens` on Prefill and Decode. With different settings,
-both services can start but KV transfer can fail on the first request due to
-missing draft layers or incompatible KV block sizes.
+For Qwen3.8-Flash-Next, match the speculative decoding method and
+`num_speculative_tokens` on both endpoints. A mismatch can cause missing
+draft layers or incompatible KV block sizes on the first request.
 
 Use the following built-in connectors in this order with
 `--kv-transfer-config`. Choose the Host pool size for your workload.
@@ -447,16 +436,17 @@ Use the following built-in connectors in this order with
 }
 ```
 
-The Decode Store contributes capacity without looking up prefixes, saving
-generated KV or registering model buffers. Leave `load_async` disabled and
-omit `store_tp_size`. MooncakeConnectorV2 handles the request transfer.
-
-To verify reuse, set the Prefill contribution to zero and use only the Decode
-node as a capacity provider. Confirm the expected capacity on the Mooncake
-master or MemCache MetaService. Clear the local Prefill prefix cache between
-two identical requests and check the Prefill
+To verify reuse, set the Prefill contribution to zero and confirm the expected
+Decode capacity on the Mooncake master or MemCache MetaService. Send the same
+request twice. Between requests, clear only the local Prefill cache with
+`POST /reset_prefix_cache?reset_external=false`. Check the Prefill
 [pool counters](#monitoring-ascendstore-prefix-reuse). Decode external hits
 can include P/D transfers and do not establish a pool hit.
+
+With Mooncake Store, an external reset from either endpoint can clear the
+entire shared master, including Prefill entries. For Decode maintenance
+with unchanged weights, use `sleep(level=1, reset_connector=False)` to
+preserve the pool. Keep the default reset when weights change.
 
 #### Prefill DCP with HiSparse on Decode
 

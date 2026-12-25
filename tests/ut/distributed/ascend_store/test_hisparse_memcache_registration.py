@@ -680,8 +680,11 @@ def test_memcache_hisparse_get_fails_when_sdk_result_count_differs(memcache_back
 def test_hisparse_rejects_unsupported_store_mode(extra_config, kv_role):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True)),
-        kv_transfer_config=SimpleNamespace(kv_role=kv_role, kv_connector_extra_config=extra_config),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="AscendStoreConnector", kv_role=kv_role, kv_connector_extra_config=extra_config
+        ),
     )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role="hisparse_source", layer_names=[])])
     with pytest.raises(ValueError, match="requires whole-block transfers"):
@@ -844,8 +847,10 @@ def test_hisparse_reports_all_incompatible_bulk_store_options(monkeypatch, tmp_p
     monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(path))
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True)),
         kv_transfer_config=SimpleNamespace(
+            kv_connector="AscendStoreConnector",
             kv_role="kv_consumer",
             kv_connector_extra_config={"backend": "memcache", "use_layerwise": True, "load_async": False},
         ),

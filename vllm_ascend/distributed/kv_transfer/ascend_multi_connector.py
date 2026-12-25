@@ -61,6 +61,7 @@ def _normalize_hisparse_metrics(data: dict[str, Any]) -> None:
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
     _async_restore_source: "HiSparseConnector | None" = None
+    _pending_capacity_store: "KVConnectorBaseType | None" = None
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -228,6 +229,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self._draft_host_mirror_save_hook: HiSparseDraftHostMirrorSaveHook | None = None
         if (
             role == KVConnectorRole.WORKER
+            and not self._decode_capacity
             and has_hisparse_cache_layout(kv_cache_config)
             and vllm_config.speculative_config is not None
         ):
@@ -334,12 +336,32 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             provider.wait_for_layer_reuse(layer_idx)
 
     def _shutdown_decode_capacity(self) -> None:
-        # Unwind only fully constructed children. Stop Mooncake before releasing
-        # HiSparse's registered Host memory, including on Store init failure.
+        # Construction order is HiSparse, PD, Store. The capacity-only Store
+        # owns no request buffers, so its failure must not block PD shutdown.
         children = getattr(self, "_connectors", [])
-        while children:
-            children[-1].shutdown()
-            children.pop()
+        if len(children) == 3:
+            self._pending_capacity_store = children.pop()
+        store_error = None
+        if self._pending_capacity_store is not None:
+            try:
+                self._pending_capacity_store.shutdown()
+            except Exception as exc:
+                store_error = exc
+            else:
+                self._pending_capacity_store = None
+
+        # PD can still access HiSparse Host memory until it stops successfully.
+        # Retain failed children for retry, including during partial construction.
+        try:
+            while children:
+                children[-1].shutdown()
+                children.pop()
+        except Exception as exc:
+            if store_error is not None:
+                raise store_error from exc
+            raise
+        if store_error is not None:
+            raise store_error
 
     def shutdown(self) -> None:
         if self._decode_capacity:

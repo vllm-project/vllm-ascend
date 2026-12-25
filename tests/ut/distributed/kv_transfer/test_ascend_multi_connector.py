@@ -974,7 +974,6 @@ def _decode_capacity_config():
     [
         (1, "transfer_backend", None),
         (1, "transfer_backend", "mooncake"),
-        (2, "load_async", True),
         (2, "backend", "mooncake_memfabric"),
         (2, "backend", "yuanrong"),
         (2, "enable_lookup", True),
@@ -1012,24 +1011,6 @@ def test_decode_capacity_rejects_unsupported_transport_before_creating_children(
     with patch.object(MultiConnector, "__init__") as init, pytest.raises(ValueError, match="supported PD transport"):
         AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
     init.assert_not_called()
-
-
-@pytest.mark.parametrize("supported", [False, True])
-def test_decode_capacity_delegates_transport_validation(supported):
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import (
-        validate_hisparse_decode_topology,
-    )
-    from vllm_ascend.hisparse import host_pool
-
-    config = _decode_capacity_config()
-    transfer = config.kv_transfer_config
-    children = transfer.kv_connector_extra_config["connectors"]
-    if supported:
-        children[1] = {"kv_connector": "OtherPDConnector", "kv_role": "kv_consumer"}
-    expected = nullcontext() if supported else pytest.raises(ValueError, match="supported PD transport")
-    with patch.object(host_pool, "uses_memfabric_pd", return_value=supported) as uses_pd, expected:
-        validate_hisparse_decode_topology(config)
-    uses_pd.assert_called_once_with(transfer)
 
 
 @pytest.mark.parametrize("invalid", ["order", "duplicate", "role", "custom", "mirror"])
@@ -1073,80 +1054,74 @@ def test_decode_capacity_requires_transfer_config():
         validate_hisparse_decode_topology(SimpleNamespace(kv_transfer_config=None))
 
 
-@pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
-@pytest.mark.parametrize(
-    ("method", "benchmark", "host_backend"),
-    [(None, None, None), (None, False, "memfabric"), (None, True, "acl"), ("mtp", None, None), ("ngram", None, None)],
-)
-@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
-def test_decode_capacity_uses_native_pd_without_store_views(layerwise, method, benchmark, host_backend, backend):
+def _decode_capacity_children(config):
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
-    from vllm_ascend.core.kv_cache_config_builder import _apply_hisparse_ascendstore_admission
-    from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.capacity import (
         validate_hisparse_decode_topology,
     )
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import is_hisparse_ascendstore_enabled
     from vllm_ascend.hisparse.connector import HiSparseConnector
 
-    config = _decode_capacity_config()
-    if method is not None:
-        config.speculative_config = SimpleNamespace(method=method, num_speculative_tokens=1)
-    entries = config.kv_transfer_config.kv_connector_extra_config["connectors"]
-    if host_backend is not None:
-        entries[0]["kv_connector_extra_config"]["transfer_backend"] = host_backend
-    pd = entries[1]["kv_connector_extra_config"]
-    if layerwise or benchmark is not None:
-        pd["use_layerwise"] = layerwise
-    if benchmark is not None:
-        pd["local_decode_benchmark"] = benchmark
-    store = entries[2]["kv_connector_extra_config"]
-    if method is None:
-        store.clear()
-    if method is not None or backend != "mooncake":
-        store["backend"] = backend
     validate_hisparse_decode_topology(config)
-    groups = [object()]
-    assert _apply_hisparse_ascendstore_admission(config, groups) is groups
-    assert not is_hisparse_ascendstore_enabled(config, SimpleNamespace(hisparse_host_num_blocks=8))
     with patch.object(
         KVConnectorFactory,
         "get_connector_class",
         side_effect=[HiSparseConnector, MooncakeConnectorV2, AscendStoreConnector],
     ):
-        children = AscendMultiConnector._get_connector_classes_and_configs(config)
+        return AscendMultiConnector._get_connector_classes_and_configs(config)
+
+
+@pytest.mark.parametrize(
+    ("layerwise", "backend"),
+    [(False, "memcache"), (False, None), (True, "memcache"), (True, "mooncake")],
+    ids=["pull-memcache", "pull-default-mooncake", "push-memcache", "push-mooncake"],
+)
+def test_decode_capacity_uses_native_pd_without_store_views(layerwise, backend):
+    from vllm_ascend.core.kv_cache_config_builder import _apply_hisparse_ascendstore_admission
+    from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import is_hisparse_ascendstore_enabled
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+
+    config = _decode_capacity_config()
+    entries = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    entries[0]["kv_connector_extra_config"]["transfer_backend"] = "acl"
+    if layerwise:
+        entries[1]["kv_connector_extra_config"]["use_layerwise"] = True
+    store = entries[2]["kv_connector_extra_config"]
+    if backend is None:
+        store.clear()
+    else:
+        store["backend"] = backend
+        store["load_async"] = True
+    groups = [object()]
+    assert _apply_hisparse_ascendstore_admission(config, groups) is groups
+    assert not is_hisparse_ascendstore_enabled(config, SimpleNamespace(hisparse_host_num_blocks=8))
+    children = _decode_capacity_children(config)
     expected = hisparse_pd._HiSparseMooncakePushConnector if layerwise else hisparse_pd._HiSparseMooncakePullConnector
     assert [cls for cls, _ in children] == [HiSparseConnector, expected, AscendStoreConnector]
     assert config.kv_transfer_config.kv_connector == "MultiConnector"
-    pd_cls, pd_config = children[1]
-    scheduler_name = "MooncakePushConnectorScheduler" if layerwise else "MooncakePullConnectorScheduler"
-    with patch(f"vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector.{scheduler_name}"):
+    assert children[-1][1].kv_transfer_config.kv_connector == "AscendStoreConnector"
+
+
+def test_decode_capacity_forwards_local_decode_benchmark():
+    config = _decode_capacity_config()
+    entries = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    entries[1]["kv_connector_extra_config"]["local_decode_benchmark"] = True
+    pd_cls, pd_config = _decode_capacity_children(config)[1]
+    with patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector.MooncakePullConnectorScheduler"):
         mooncake = pd_cls(pd_config, KVConnectorRole.SCHEDULER, SimpleNamespace(kv_cache_groups=[object()]))
         req = SimpleNamespace(request_id="req", num_prompt_tokens=32, kv_transfer_params=None)
         mooncake.on_new_request(req)
-        if benchmark:
-            assert req.kv_transfer_params["do_virtual"] is True
-        else:
-            assert req.kv_transfer_params is None
+        assert req.kv_transfer_params["do_virtual"] is True
         mooncake.shutdown()
-    child_config = children[-1][1]
-    assert child_config.kv_transfer_config.kv_connector == "AscendStoreConnector"
-    cache = SimpleNamespace(hisparse_host_num_blocks=8)
-    module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector"
-    with patch(f"{module}.create_kv_pool_scheduler"):
-        scheduler = AscendStoreConnector(child_config, KVConnectorRole.SCHEDULER, cache)
-        assert not scheduler.can_put
-        assert scheduler.backend_name == backend
-        assert not scheduler.has_pending_bulk_save()
-        assert not scheduler.requires_mamba_state_copy_after_load
-        scheduler.shutdown()
 
 
 @pytest.mark.parametrize("backend", ["memcache", "mooncake"])
-def test_decode_capacity_store_skips_request_kv(backend, monkeypatch):
+@pytest.mark.parametrize("load_async", [False, True])
+def test_decode_capacity_store_skips_request_kv(backend, load_async, monkeypatch):
     import torch
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
@@ -1160,7 +1135,7 @@ def test_decode_capacity_store_skips_request_kv(backend, monkeypatch):
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
 
     store = _decode_capacity_config().kv_transfer_config.kv_connector_extra_config["connectors"][-1]
-    store["kv_connector_extra_config"]["backend"] = backend
+    store["kv_connector_extra_config"].update(backend=backend, load_async=load_async)
     config = create_vllm_config()
     config.kv_transfer_config = KVTransferConfig(**store)
     config.cache_config.enable_prefix_caching = False
@@ -1189,10 +1164,15 @@ def test_decode_capacity_store_skips_request_kv(backend, monkeypatch):
     ):
         scheduler = AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
         cleanup.callback(scheduler.shutdown)
+        assert not scheduler.can_put
+        assert scheduler.backend_name == backend
+        assert not scheduler.has_pending_bulk_save()
+        assert not scheduler.requires_mamba_state_copy_after_load
         worker = AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
         cleanup.callback(worker.shutdown)
 
         worker.register_kv_caches({"layers.0.attn": torch.empty(1), "layers.0.indexer": torch.empty(1)})
+        assert worker.connector_worker.load_async is load_async
         assert worker.connector_worker._transfer_layout is None
         request = create_request(1, num_tokens=128, block_size=128, do_remote_prefill=True)
         assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
@@ -1222,6 +1202,7 @@ def test_decode_capacity_unwinds_pd_before_hisparse(fail_init, layerwise):
 
     config = _decode_capacity_config()
     config.model_config = None
+    config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=1)
     entries = config.kv_transfer_config.kv_connector_extra_config["connectors"]
     entries[1]["kv_connector_extra_config"]["use_layerwise"] = layerwise
     cache = SimpleNamespace(
@@ -1242,6 +1223,7 @@ def test_decode_capacity_unwinds_pd_before_hisparse(fail_init, layerwise):
         patch.object(KVConnectorFactory, "get_connector_class", side_effect=[source, MooncakeConnectorV2, store]),
         patch.object(MultiConnector, "all_children_support_hma", return_value=True),
         patch.object(hisparse_pd, expected_worker, autospec=True) as worker,
+        patch.object(AscendMultiConnector, "_configure_draft_host_mirror_save_hook") as configure_hook,
         patch.object(MooncakeBaseConnector, "shutdown", side_effect=lambda: calls.append("pd")),
     ):
         if fail_init:
@@ -1250,6 +1232,7 @@ def test_decode_capacity_unwinds_pd_before_hisparse(fail_init, layerwise):
             assert calls == ["pd", "hisparse"]
         else:
             connector = AscendMultiConnector(config, KVConnectorRole.WORKER, cache)
+            configure_hook.assert_not_called()
             connector.shutdown()
             connector.shutdown()
             assert calls == ["store", "pd", "hisparse"]
@@ -1258,18 +1241,39 @@ def test_decode_capacity_unwinds_pd_before_hisparse(fail_init, layerwise):
             worker.return_value.shutdown.assert_called_once_with()
 
 
-def test_decode_capacity_keeps_hisparse_alive_until_pd_shutdown_succeeds():
-    source, pd, store = MagicMock(), MagicMock(), MagicMock()
-    pd.shutdown.side_effect = [RuntimeError("Mooncake is still using Host memory"), None]
+@pytest.mark.parametrize(
+    ("failures", "first", "retry"),
+    [
+        (("pd",), ["store", "pd"], ["pd", "hisparse"]),
+        (("store",), ["store", "pd", "hisparse"], ["store"]),
+        (("store", "pd"), ["store", "pd"], ["store", "pd", "hisparse"]),
+        (("store", "hisparse"), ["store", "pd", "hisparse"], ["store", "hisparse"]),
+    ],
+)
+def test_decode_capacity_retries_shutdown_without_freeing_live_host_memory(failures, first, retry):
+    calls = []
+    pending = set(failures)
+
+    def close(name):
+        calls.append(name)
+        if name in pending:
+            pending.remove(name)
+            raise RuntimeError(name)
+
     connector = AscendMultiConnector.__new__(AscendMultiConnector)
     connector._decode_capacity = True
-    connector._connectors = [source, pd, store]
-    with pytest.raises(RuntimeError, match="still using Host memory"):
+    connector._connectors = []
+    for name in ("hisparse", "pd", "store"):
+        child = MagicMock()
+        child.shutdown.side_effect = lambda name=name: close(name)
+        connector._connectors.append(child)
+    with pytest.raises(RuntimeError, match=failures[0]):
         connector.shutdown()
-    source.shutdown.assert_not_called()
+    assert calls == first
+    calls.clear()
     connector.shutdown()
-    store.shutdown.assert_called_once_with()
-    source.shutdown.assert_called_once_with()
+    connector.shutdown()
+    assert calls == retry
 
 
 def test_decode_capacity_preserves_native_resident_admission():
