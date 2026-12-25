@@ -5,7 +5,7 @@
 !!! note
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
-    
+
     **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
 
 Kimi K3 is a native multimodal Mixture-of-Experts (MoE) model. Its language backbone combines Kimi Delta Attention (KDA) with periodic Gated Multi-head Latent Attention (MLA), and uses Stable LatentMoE for expert computation. The model also integrates a MoonViT vision encoder and supports text, image understanding, reasoning, and tool calling.
@@ -17,6 +17,13 @@ The current release includes a subset of the Kimi K3 optimization features that 
 These configurations position Kimi K3 for native multimodal inference, reasoning and tool calling, and multi-node mixed Prefill/Decode or PD separation deployments on 950DT products, Atlas 800I A3, and Atlas 800I A2. Additional optimization features and configuration guidance will be added in later releases after validation.
 
 ## 2 Supported Features
+
+!!! warning "arch92 status"
+
+    The initial `AttnResFwd` code path for Ascend arch92 is not yet validated
+    with the target CANN version or on arch92 hardware. This does not add validated
+    Kimi K3 serving support for arch92; use the validated configurations listed
+    below.
 
 !!! important
 
