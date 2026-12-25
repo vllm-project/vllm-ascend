@@ -39,7 +39,7 @@ def _native_config(groups, num_blocks=3):
             KVCacheTensor(
                 size=num_blocks * spec.page_size_bytes,
                 layers=[name],
-                layer_stride=0,
+                layer_stride=num_blocks * spec.page_size_bytes,
                 block_stride=spec.page_size_bytes,
             )
             for group in groups
@@ -95,7 +95,11 @@ def test_reuse_layout_matches_round_robin_buffer_assignments():
     layout = _plan(config, runtime, {AttentionSpec: True})
     assert layout.prefetch_layer_map[7] == (1,)
     assert layout.prefetch_layer_map[8] == (2,)
-    assert [tensor.layers for tensor in layout.kv_cache_tensors][:3] == [[names[0]], names[1::6], names[2::6]]
+    slots_by_offset: dict[int, list[str]] = {}
+    for tensor in layout.kv_cache_tensors:
+        assert len(tensor.layers) == 1 and tensor.layer_stride == config.num_blocks * tensor.block_stride > 0
+        slots_by_offset.setdefault(tensor.offset, []).extend(tensor.layers)
+    assert list(slots_by_offset.values())[:3] == [[names[0]], names[1::6], names[2::6]]
     assert sorted(name for tensor in layout.kv_cache_tensors for name in tensor.layers) == sorted(names)
 
 
@@ -283,14 +287,16 @@ def test_layout_resolves_two_source_dependencies_on_one_target_layer():
     config = _native_config([_group(attn_names, attention), _group(state_names, state, MambaManager)])
     layout = _plan(config, _runtime(3, 1, layerwise_independent_layers=[]), {AttentionSpec: True, MambaSpec: True})
     assert layout.prefetch_layer_map == {2: (0, 1)}
-    assert set(layout.kv_cache_tensors[0].layers) == set(attn_names + state_names)
+    assert len({tensor.offset for tensor in layout.kv_cache_tensors}) == 1
+    assert {name for tensor in layout.kv_cache_tensors for name in tensor.layers} == set(attn_names + state_names)
 
 
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
         ({"size": 1}, "exceeds its backing"),
-        ({"block_stride": 0}, "positive block strides"),
+        ({"layer_stride": 0}, "positive layer and block strides"),
+        ({"block_stride": 0}, "positive layer and block strides"),
         ({"offset": 1}, "is not aligned"),
     ],
 )

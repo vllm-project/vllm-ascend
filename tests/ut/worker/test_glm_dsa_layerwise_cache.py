@@ -107,7 +107,10 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     assert layout.prefetch_layer_map[10] == (0, 6)
     assert layout.draft_entry_names == draft_entries
     assert layout.reused_cache_names == specs.keys() - draft_entries
-    assert len(layout.kv_cache_tensors) == 10
+    assert len({(t.offset, t.block_stride) for t in layout.kv_cache_tensors}) == 10
+    assert all(
+        len(t.layers) == 1 and t.layer_stride == config.num_blocks * t.block_stride > 0 for t in layout.kv_cache_tensors
+    )
     expected_bytes = config.num_blocks * bytes_per_block
     assert get_layerwise_reuse_backing_bytes(config) == expected_bytes
     worker_config = apply_layerwise_kv_cache_plan(config, transfer_config, layout)
@@ -156,8 +159,9 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         assert [view.data_ptr() for view in caches[entries[10]]] == [
             view.data_ptr() for view in caches[entries[source_layer]]
         ]
+    offsets_by_name = {tensor.layers[0]: tensor.offset for tensor in layout.kv_cache_tensors}
     for name in draft_entries:
-        assert all(name not in tensor.layers or tensor.layers == [name] for tensor in layout.kv_cache_tensors)
+        assert sum(offset == offsets_by_name[name] for offset in offsets_by_name.values()) == 1
 
     for name in main_entries.values():
         components = caches[name]

@@ -2272,9 +2272,9 @@ def test_prepare_kernel_block_sizes_uses_logical_size_for_dsv4():
 
 
 def test_prepare_ascend_kernel_block_sizes_splits_alias_layouts():
-    """Layerwise alias layouts must keep their kernel block split (#57169)."""
+    """Positive-stride layerwise alias layouts split while block-outermost layouts do not."""
     spec = _make_dsv4_mla_spec(256, 4)
-    layer_names = ["model.layers.0.self_attn"]
+    layer_names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
     attn_groups = [
         [
             AttentionGroup(
@@ -2292,22 +2292,23 @@ def test_prepare_ascend_kernel_block_sizes_splits_alias_layouts():
             num_blocks=2,
             kv_cache_tensors=[
                 KVCacheTensor(
-                    size=2 * page_bytes,
-                    layers=layer_names,
+                    size=2 * block_stride,
+                    layers=[name],
+                    offset=0,
                     layer_stride=layer_stride,
                     block_stride=block_stride,
                 )
+                for name in layer_names
             ],
             kv_cache_groups=[KVCacheGroupSpec(layer_names=layer_names, kv_cache_spec=spec)],
         )
         return prepare_ascend_kernel_block_sizes(kv_cache_config, attn_groups)
 
-    # Layerwise reuse aliases the layers inside one physical slot
-    # (`layer_stride == 0`) while the pages stay dense, so SFA still gets its
-    # 128-token kernel blocks instead of the 256-token manager block.
-    assert selected_kernel_block_sizes(layer_stride=0, block_stride=page_bytes) == [128]
-    # Block-outermost packing interleaves the layers' pages between blocks,
-    # which no split can address, so #57169 keeps the manager block size.
+    # Layerwise reuse emits singleton descriptors sharing one offset with
+    # layer_stride = num_blocks * block_stride, so upstream splits 256 -> 128.
+    assert selected_kernel_block_sizes(layer_stride=2 * page_bytes, block_stride=page_bytes) == [128]
+    # Block-outermost packing (0 < layer_stride < block_stride, e.g. TurboQuant)
+    # interleaves layers inside each block, so upstream keeps the manager size.
     assert selected_kernel_block_sizes(layer_stride=page_bytes, block_stride=2 * page_bytes) == [spec.block_size]
 
 
@@ -3599,7 +3600,7 @@ def test_main_allocator_builds_qwen_gqa_and_gdn_views(
         size=gdn_offset + num_blocks * page_bytes,
         layers=["gqa"],
         offset=offset,
-        layer_stride=0,
+        layer_stride=num_blocks * page_bytes,
         block_stride=page_bytes,
     )
     groups = [

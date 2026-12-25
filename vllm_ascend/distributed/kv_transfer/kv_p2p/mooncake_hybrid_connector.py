@@ -130,17 +130,19 @@ def _reconstruct_shared_pages(
 ) -> list[_SharedPage]:
     """Rebuild shared physical pages from descriptors and runtime views.
 
-    ``layer_stride == 0`` retains the legacy ``shared_by`` contract: all
-    descriptor layers alias one standalone tensor. For nonzero layer strides,
-    a layer's physical start is ``base + offset + index * layer_stride`` and
+    A layer's physical start is ``base + offset + index * layer_stride`` and
     component placements within the first block of a slot share one page.
     Runtime view addresses can differ from descriptor placements when the
     backend exposes an inner-page component.
     """
-    pages_by_key: dict[tuple[str, int, int], list[tuple[str, int]]] = {}
-    page_strides: dict[tuple[str, int, int], int] = {}
+    pages_by_key: dict[tuple[int, int], list[tuple[str, int]]] = {}
+    page_strides: dict[tuple[int, int], int] = {}
     strided_placements: list[tuple[str, int, int, int]] = []
-    for descriptor_idx, descriptor in enumerate(kv_cache_config.kv_cache_tensors):
+    for descriptor in kv_cache_config.kv_cache_tensors:
+        if descriptor.layer_stride <= 0:
+            raise ValueError(
+                f"Expected positive layer_stride for shared page reconstruction, got {descriptor.layer_stride}."
+            )
         descriptor_layers: list[tuple[str, int, tuple[torch.Tensor, ...]]] = []
         for layer_idx, layer_name in enumerate(get_kv_cache_tensor_layers(descriptor)):
             placement_start = descriptor.offset + layer_idx * descriptor.layer_stride
@@ -151,19 +153,6 @@ def _reconstruct_shared_pages(
                     as_kv_cache_tensors(kv_caches[layer_name]),
                 )
             )
-
-        if descriptor.layer_stride == 0:
-            page_base = min(tensor.data_ptr() for _, _, layer_tensors in descriptor_layers for tensor in layer_tensors)
-            page_key = ("shared_by", descriptor_idx, 0)
-            pages_by_key[page_key] = [
-                (
-                    layer_name,
-                    min(tensor.data_ptr() for tensor in layer_tensors) - page_base,
-                )
-                for layer_name, _, layer_tensors in descriptor_layers
-            ]
-            page_strides[page_key] = descriptor.block_stride
-            continue
 
         descriptor_base = min(
             min(tensor.data_ptr() for tensor in layer_tensors) - placement_start
@@ -189,7 +178,7 @@ def _reconstruct_shared_pages(
 
     for layer_name, stride, start, pointer in strided_placements:
         base = page_bases[stride, start]
-        page_key = ("strided", stride, base)
+        page_key = (stride, base)
         pages_by_key.setdefault(page_key, []).append((layer_name, pointer - base))
         page_strides[page_key] = stride
 

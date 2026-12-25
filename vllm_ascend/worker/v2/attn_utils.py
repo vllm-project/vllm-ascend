@@ -1425,11 +1425,8 @@ def create_kv_cache_runtime_views(
             ):
                 # Upstream single-tensor specs without an Ascend hook (e.g.
                 # extract_hidden_states and generic circular buffers) use
-                # upstream's [B, H, N, D] views directly. Narrow descriptor to
-                # this layer and keep layer_stride > 0 for compute_layout_strides.
-                layer_descriptor = replace(
-                    descriptor, layers=[name], offset=start, layer_stride=descriptor.block_stride
-                )
+                # upstream's [B, H, N, D] views directly.
+                layer_descriptor = replace(descriptor, layers=[name], offset=start)
                 (caches[name],) = create_kv_cache_views(
                     backing,
                     layer_spec,
@@ -1555,22 +1552,12 @@ def unified_allocate_kv_cache(
     )
     if vllm_version_is("0.35.0"):
         return caches
-    # Ascend uses zero layer stride for singleton and rotating slots.
-    # Core requires a positive stride. Give each alias a singleton descriptor
-    # at the same offset without mutating the planner's sharing information.
-    placement = kv_cache_config
-    if any(t.layer_stride == 0 for t in kv_cache_config.kv_cache_tensors):
-        tensors = []
-        for tensor in kv_cache_config.kv_cache_tensors:
-            if tensor.layer_stride:
-                tensors.append(tensor)
-                continue
-            # Unified allocation only admits layer-outermost layouts.
-            stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
-            for name in tensor.layers:
-                tensors.append(replace(tensor, layers=[name], layer_stride=stride))
-        placement = replace(kv_cache_config, kv_cache_tensors=tensors)
-    memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), placement.layer_spans(layout))
+    memory = KVCacheMemory(
+        (buf,),
+        ((buf,),),
+        kv_cache_config.segments(layout),
+        kv_cache_config.layer_spans(layout),
+    )
     return KVCacheViews(caches, memory, group_sizes)
 
 

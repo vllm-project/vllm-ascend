@@ -71,16 +71,21 @@ def test_layerwise_plan_shares_each_physical_slot(reuse, indexer_c8):
     worker_config = apply_layerwise_kv_cache_plan(config, transfer, layout)
     assert config.kv_cache_tensors == original_tensors
     descriptors = worker_config.kv_cache_tensors
-    assert len({descriptor.offset for descriptor in descriptors}) == len(descriptors)
     expected_bytes = num_blocks * (4 * main_spec.page_size_bytes + 3 * indexer_spec.page_size_bytes)
     assert {descriptor.size for descriptor in descriptors} == {expected_bytes}
     assert all(
-        descriptor.layer_stride == 0 and descriptor.offset + num_blocks * descriptor.block_stride <= expected_bytes
+        len(descriptor.layers) == 1
+        and descriptor.layer_stride == num_blocks * descriptor.block_stride > 0
+        and descriptor.offset + num_blocks * descriptor.block_stride <= expected_bytes
         for descriptor in descriptors
     )
     covered = [name for descriptor in descriptors for name in descriptor.layers]
     assert sorted(covered) == sorted(main_names + indexer_names)
     assert len(covered) == len(set(covered))
+    assert len({(descriptor.offset, descriptor.block_stride) for descriptor in descriptors}) == 7
+    offset_by_name = {descriptor.layers[0]: descriptor.offset for descriptor in descriptors}
+    assert offset_by_name[main_names[1]] == offset_by_name[main_names[3]]
+    assert len({offset_by_name[name] for name in (*main_names[:3], main_names[-1], *indexer_names)}) == 7
 
     assert layout.reused_cache_names == frozenset((main_names[1], main_names[3]))
     assert layout.draft_entry_names == frozenset((main_names[-1],))

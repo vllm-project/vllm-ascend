@@ -308,7 +308,7 @@ def materialize_deepseek_v4_tensors(layout: DeepseekV4CacheLayout, num_blocks: i
                 size=backing_size,
                 layers=[layer_name],
                 offset=slot * tuple_stride + page_offsets[layout.mtp_page_size],
-                layer_stride=0,
+                layer_stride=tuple_stride,
                 block_stride=layout.mtp_page_size,
             )
         )

@@ -114,6 +114,7 @@ def pool_bytes_per_block(groups):
 
 
 def cache_config(groups, num_blocks):
+    specs = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     layout = packed_layout(groups)
     page_bytes = sum(size for size, _ in layout)
     logger.info(
@@ -128,12 +129,15 @@ def cache_config(groups, num_blocks):
     slot_base = 0
     for stride, offsets in layout:
         for name, offset in offsets.items():
+            # Layers in each group are packed inside one physical block slot,
+            # so use page_size_bytes (<= block_stride) to preserve block-outermost
+            # segment and kernel-block-size semantics in upstream Core.
             descriptors.append(
                 KVCacheTensor(
                     size=backing_size,
                     layers=[name],
                     offset=slot_base + offset,
-                    layer_stride=0,
+                    layer_stride=specs[name].page_size_bytes,
                     block_stride=stride,
                 )
             )
