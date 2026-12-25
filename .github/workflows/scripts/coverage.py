@@ -77,7 +77,10 @@ for p in ut_files:
 
 # Operator files share one scheduling group on a single runner, so
 # per-file time estimates are optional.
-_OPS_ET_PREFIX = "tests/e2e/pull_request/two_card/ops/"
+_OPS_ET_PREFIX = (
+    "tests/e2e/pull_request/two_card/ops/",
+    "tests/e2e/pull_request/ops/",
+)
 ops_files = {p for p in e2e_files if p.replace("\\", "/").startswith(_OPS_ET_PREFIX)}
 
 # Need estimated_times: E2E + NPU UT (file-level), except the packed operator set.
