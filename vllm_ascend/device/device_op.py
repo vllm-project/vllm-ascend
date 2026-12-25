@@ -51,12 +51,9 @@ _SFA_PADDED_QUERY_GROUP_SIZE = 128
 
 def _pack_mxfp4_scale(scale: torch.Tensor) -> torch.Tensor:
     """Present four flat E8M0 scale bytes as the operator's (D/64, 2) pairs."""
-    e8m0 = getattr(torch, "float8_e8m0fnu", None)
-    if e8m0 is None:
-        raise RuntimeError("MXFP4 indexer scales require torch.float8_e8m0fnu")
     if tuple(scale.shape[-2:]) != (2, 2):
         scale = scale.unflatten(-1, (2, 2))
-    return scale.view(e8m0)
+    return scale.view(torch.float8_e8m0fnu)
 
 
 def _write_index_key(dst_dtype: torch.dtype, key, slot_mapping, data_cache, scale_cache) -> None:

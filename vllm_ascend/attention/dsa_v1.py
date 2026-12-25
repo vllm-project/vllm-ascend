@@ -793,7 +793,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
     _request_capacity_factor: ClassVar[int] = 1
 
     def _get_indexer_quant_mode(self):
-        """QLI quant_mode directly from the model's indexer dtype."""
+        """QLI quant_mode directly from the bound indexer cache dtype."""
         return _INDEXER_QUANT_MODE_BY_DTYPE[self.kv_cache_spec.dtype]
 
     def _use_specialized_metadata(self) -> bool:
