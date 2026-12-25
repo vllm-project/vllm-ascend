@@ -25,10 +25,11 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
 from vllm_ascend.attention.kv_cache_compat import (
     KVCacheGroupSpec,
     SlidingWindowMLASpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     legacy_manager_config,
 )
@@ -138,13 +139,10 @@ def paired_sfa_cache_groups(config, specs, *, layer_configs=None):
     assert isinstance(full.kv_cache_spec, UniformTypeKVCacheSpecs)
     windowed, separate, shared_draft = {}, {}, {}
     for name, spec in sorted(draft.items(), key=lambda item: extract_layer_index(item[0])):
-        if (
-            isinstance(spec, SlidingWindowSpec)
-            and not isinstance(spec, SlidingWindowMLASpec)
-            and spec.tokens_per_state == 1
-        ):
+        is_sliding = layer_configs[name].manager_cls is SlidingWindowManager
+        if is_sliding and not isinstance(spec, SlidingWindowMLASpec) and spec.tokens_per_state == 1:
             windowed[name] = spec
-        elif isinstance(spec, SlidingWindowSpec) or spec.dcp_sharded != full.kv_cache_spec.dcp_sharded:
+        elif is_sliding or spec.dcp_sharded != full.kv_cache_spec.dcp_sharded:
             # Windows and different sharding need independent block tables.
             separate[name] = spec
         else:
