@@ -185,9 +185,7 @@ All nodes use the same Mistral Large 4 W8A8C8 (MXFP8) checkpoint and software bu
 
 #### Prepare the DP Launcher {: #prepare-the-dp-launcher }
 
-Download [`launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py) on both Decode nodes (D0 and D1).
-
-The launcher starts one vLLM process per local DP rank. Each Decode node runs two DP ranks, with four NPUs per rank.
+Download [`launch_online_dp.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/external_online_dp/launch_online_dp.py) on both Decode nodes (D0 and D1). The launcher starts one vLLM process per local DP rank. In this PD disaggregation example, each Decode node runs two DP ranks with four NPUs per rank.
 
 #### Start the Prefill Node
 
