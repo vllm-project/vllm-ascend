@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import threading
 from types import MethodType
+from typing import Any
 
 import pytest
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -56,7 +57,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
 # The pytest fixture of the harness module, re-exported for this module.
 engine_factory = _engine_factory
 
-KVLoadAttestation = getattr(_vllm_outputs, "KVLoadAttestation", None)
+KVLoadAttestation: Any = getattr(_vllm_outputs, "KVLoadAttestation", None)
 
 pytestmark = [
     pytest.mark.cpu_test,

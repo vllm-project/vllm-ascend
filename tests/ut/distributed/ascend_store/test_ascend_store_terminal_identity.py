@@ -15,6 +15,7 @@ releasing or promoting anything.
 from __future__ import annotations
 
 import threading
+from typing import Any
 
 import pytest
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
@@ -71,7 +72,7 @@ def _with_extra_rank(engine, output_factory):
 
 
 def _terminal(req_id: str, generation: int | None) -> ModelRunnerOutput:
-    kwargs = {"finished_recving": {req_id}}
+    kwargs: dict[str, Any] = {"finished_recving": {req_id}}
     if generation is not None:
         kwargs["finished_recving_generations"] = {req_id: generation}
     return ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput(**kwargs))
@@ -256,7 +257,7 @@ def test_quorum_with_ambiguous_generation_emits_no_identity(second_generation):
     rank0 = ModelRunnerOutput.with_kv_conn_output_only(
         KVConnectorOutput(finished_recving={"r"}, finished_recving_generations={"r": 7})
     )
-    rank1_output = {"finished_recving": {"r"}}
+    rank1_output: dict[str, Any] = {"finished_recving": {"r"}}
     if second_generation is not None:
         rank1_output["finished_recving_generations"] = {"r": second_generation}
     rank1 = ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput(**rank1_output))

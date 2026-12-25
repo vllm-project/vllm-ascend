@@ -43,6 +43,7 @@ import threading
 from collections.abc import Callable, Sequence
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -89,7 +90,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import bl
 # recovery evidence and terminal receive attempt-identity contracts. The
 # module is skipped on the supported pins, which keep their legacy behavior
 # (pinned by test_ascend_store_supported_pin_compat.py).
-RepairResultReport = getattr(_vllm_outputs, "RepairResultReport", None)
+RepairResultReport: Any = getattr(_vllm_outputs, "RepairResultReport", None)
 
 pytestmark = pytest.mark.skipif(
     not (evidence_contract_available() and terminal_identity_contract_available()),
