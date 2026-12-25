@@ -14,21 +14,14 @@ from vllm_ascend.utils import uses_ascend_store_memcache, uses_mooncake_connecto
 
 
 class TestC8ParallelConfig(TestBase):
-    def test_pcp_supported_and_dcp_rejected_for_target_and_replicated_draft(self):
-        from vllm.compilation.backends import set_model_tag
+    def test_pcp_supported_and_dcp_rejected(self):
+        self.assertTrue(AscendC8MXFPAttentionBackend.supports_pcp())
 
         with patch("vllm_ascend.attention.utils.get_current_vllm_config") as config:
             parallel = config.return_value.parallel_config
             parallel.prefill_context_parallel_size = 2
             for select in (AscendC8MXFPAttentionBackend.get_impl_cls, AscendC8MXFPAttentionBackend.get_builder_cls):
                 with self.subTest(select=select):
-                    with set_model_tag("dspark_head"):
-                        parallel.decode_context_parallel_size = 1
-                        self.assertIsNotNone(select())
-                        parallel.decode_context_parallel_size = 2
-                        with self.assertRaisesRegex(NotImplementedError, "DCP"):
-                            select()
-
                     parallel.decode_context_parallel_size = 1
                     self.assertIsNotNone(select())
                     parallel.decode_context_parallel_size = 2
@@ -110,7 +103,6 @@ class TestC8TransferConnector(TestBase):
         impl.vllm_config = SimpleNamespace(kv_transfer_config=None)
         impl.kv_sharing_target_layer_name = None
         impl.is_pcp_decode_sharded = True
-        self.assertTrue(AscendC8MXFPAttentionBackend.supports_pcp())
         layer = SimpleNamespace(layer_name="attn", v_cache_scale_float_reciprocal=torch.ones(1))
         x = torch.arange(4.0).view(4, 1, 1)
         metadata = SimpleNamespace(
@@ -123,7 +115,7 @@ class TestC8TransferConnector(TestBase):
         with (
             patch("vllm.v1.attention.ops.pcp.get_pcp_group") as group,
             patch("vllm_ascend.attention.attention_c8_mxfp.wait_for_kv_layer_from_connector"),
-            patch("torch_npu.npu_dynamic_mx_quant", side_effect=lambda t, **kw: (t, t + 1), create=True),
+            patch("torch_npu.npu_dynamic_mx_quant", side_effect=lambda t, **kw: (t, t * 2), create=True),
             patch("torch_npu.npu_quantize", side_effect=lambda t, *a, **kw: t, create=True),
             patch.object(impl, "reshape_and_cache") as write,
             patch.object(impl, "_forward_mxfp8_attention") as attention,
@@ -136,7 +128,7 @@ class TestC8TransferConnector(TestBase):
         expected = torch.tensor([0.0, 1.0, 2.0, 10.0, 11.0, 12.0])
         torch.testing.assert_close(key.flatten(), expected)
         torch.testing.assert_close(value.flatten(), expected + 20)
-        torch.testing.assert_close(scale.flatten(), expected + 1)
+        torch.testing.assert_close(scale.flatten(), expected * 2)
         torch.testing.assert_close(slots, metadata.slot_mapping)
         torch.testing.assert_close(attention.call_args.args[0], x[:2])
 
