@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.utils import enable_custom_op
 
 
 @pytest.mark.skipif(
-    not get_current_hardware_profile().supports(HardwareCapability.HC_POST_PRE_NORM),
-    reason="HcPostPreNorm is configured for Ascend A2/A3",
+    get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD
+    or not enable_custom_op()
+    or getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None) is None,
+    reason="HcPostPreNorm is only built and enabled on Ascend A2/A3",
 )
 @pytest.mark.parametrize(
     ("num_tokens", "capture_graph"),
@@ -28,7 +32,8 @@ from vllm_ascend.utils import enable_custom_op
     ],
 )
 def test_hc_post_pre_norm_matches_split_path(num_tokens, capture_graph):
-    assert enable_custom_op()
+    from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
+
     torch.manual_seed(13)
     hidden_size = 5120
     streams = 4
@@ -45,6 +50,7 @@ def test_hc_post_pre_norm_matches_split_path(num_tokens, capture_graph):
     base = torch.rand(24, device="npu")
     weight = torch.randn(hidden_size, dtype=torch.bfloat16, device="npu")
     ops = torch.ops._C_ascend
+    layer = SimpleNamespace(hc_mult=streams, norm_eps=norm_eps, **kwargs)
     args = (attn_out, residual, attn_post, attn_comb, attn_pre, fn, scale, base, weight)
 
     def fused(**output_options):
@@ -57,10 +63,9 @@ def test_hc_post_pre_norm_matches_split_path(num_tokens, capture_graph):
         )
 
     def check(actual):
-        updated = ops.npu_hc_post(
-            attn_out.unsqueeze(0), residual.unsqueeze(0), attn_post.unsqueeze(0), attn_comb.unsqueeze(0)
-        ).squeeze(0)
-        mixed, post, comb, pre = ops.npu_hc_pre_v3(updated, fn, scale, base, attn_pre, norm_eps=norm_eps, **kwargs)
+        # Follow the model's split path when its backing operators migrate to CANN.
+        updated = DeepseekV41DecoderLayer.hc_post(layer, attn_out, residual, attn_post, attn_comb)
+        mixed, post, comb, pre = DeepseekV41DecoderLayer.hc_pre(layer, updated, fn, scale, base, attn_pre)
         y, y_fp32 = ops.npu_rms_norm_cast(mixed, weight, norm_eps)
         torch.testing.assert_close(actual[2], updated, rtol=0, atol=0)
         torch.testing.assert_close(actual[0], y, rtol=0.016, atol=0.002)

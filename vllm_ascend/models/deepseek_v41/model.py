@@ -1162,6 +1162,17 @@ def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torc
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
 
 
+def _is_disaggregated_pd(transfer) -> bool:
+    if transfer is None:
+        return False
+    pd_roles = ("kv_producer", "kv_consumer")
+    if transfer.kv_role in pd_roles or transfer.kv_connector == "DecodeBenchConnector":
+        return True
+    return transfer.kv_connector == "MultiConnector" and any(
+        child.get("kv_role") in pd_roles for child in transfer.kv_connector_extra_config.get("connectors", [])
+    )
+
+
 def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> bool:
     from vllm_ascend.ascend_forward_context import use_cann_megamoe
     from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
@@ -1233,7 +1244,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp",
             is_draft_layer=is_draft_layer,
         )
-        self.kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        self._is_disaggregated_pd = _is_disaggregated_pd(getattr(vllm_config, "kv_transfer_config", None))
         self.use_deepgemm_mega_mhc = (
             config.hc_mult == 4
             and config.hidden_size % 1024 == 0
@@ -1311,7 +1322,37 @@ class DeepseekV41DecoderLayer(nn.Module):
         ).squeeze(0)
 
     def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
-        outputs, fp32, ffn_done, _ = DeviceOperator.megamhc(
+        # MegaMoE writes directly into expert buffers and requires an unchanged local token layout.
+        if (
+            self.use_deepgemm_mega_mhc
+            and not self.use_sequence_parallel
+            and not self.use_pcp
+            and x.shape[0] > 0
+            and x.dtype == residual.dtype == self.post_attention_layernorm.weight.dtype == torch.bfloat16
+            and (fused_ffn := getattr(self.mlp, "forward_after_mega_mhc", None)) is not None
+            and self.mlp.tp_size == 1
+        ):
+            outputs = fused_ffn(
+                x,
+                residual,
+                attn_mixes.pre,
+                attn_mixes.post,
+                attn_mixes.comb,
+                self.hc_ffn_fn,
+                self.hc_ffn_scale,
+                self.hc_ffn_base,
+                self.post_attention_layernorm.weight,
+                self.norm_eps,
+                self.hc_eps,
+                self.hc_sinkhorn_iters,
+                input_ids=input_ids,
+                image_token_mask=image_token_mask,
+            )
+            if outputs is not None:
+                residual, x, post, comb, pre = outputs
+                return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
+
+        outputs, fp32, _ = DeviceOperator.megamhc(
             x,
             residual,
             attn_mixes,
@@ -1324,22 +1365,17 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_sinkhorn_iters,
             hc_post=self.hc_post,
             hc_pre=self.hc_pre,
-            transfer=self.kv_transfer_config,
+            is_disaggregated=self._is_disaggregated_pd,
             deepgemm_enabled=self.use_deepgemm_mega_mhc,
-            mlp=self.mlp,
-            use_sequence_parallel=self.use_sequence_parallel,
-            use_pcp=self.use_pcp,
-            input_ids=input_ids,
-            image_token_mask=image_token_mask,
+            return_fp32=not self.use_deepgemm_mega_mhc and self.mlp.needs_fp32_router_input,
         )
         residual, x, post, comb, pre = outputs
-        if not ffn_done:
-            x = self.mlp(
-                x,
-                input_ids=input_ids,
-                already_sequence_parallel=self.use_sequence_parallel,
-                hidden_states_fp32=fp32,
-            )
+        x = self.mlp(
+            x,
+            input_ids=input_ids,
+            already_sequence_parallel=self.use_sequence_parallel,
+            hidden_states_fp32=fp32,
+        )
         return residual, x, MHCMixes(pre=pre, post=post, comb=comb)
 
     def _prepare_attention_input(self, hidden_states, pre_mix):
@@ -1347,7 +1383,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         return self.input_layernorm(x), MHCMixes(pre=pre, post=post, comb=comb)
 
     def _prepare_cross_layer_input(self, x, residual, ffn_mixes: MHCMixes, mhc_state: DecoderMHCState, hc_post):
-        outputs, _, _, packed_qkv = DeviceOperator.megamhc(
+        outputs, _, packed_qkv = DeviceOperator.megamhc(
             x,
             residual,
             ffn_mixes,
@@ -1359,7 +1395,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.hc_eps,
             self.hc_sinkhorn_iters,
             hc_post=hc_post,
-            transfer=self.kv_transfer_config,
+            is_disaggregated=self._is_disaggregated_pd,
             deepgemm_enabled=self.use_deepgemm_mega_mhc,
             can_pack_qkv=self._can_emit_packed_attention_input,
         )
@@ -2551,8 +2587,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     )
             next_idx = layer.layer_idx + 1
             next_layer = self.layers[next_idx] if next_idx < fusion_end else None
-            if next_idx in self.aux_hidden_state_layers and not DeviceOperator.mhc_with_aux_hidden_states:
-                next_layer = None
             hidden_states, pre_mix = layer(
                 positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )
@@ -2598,8 +2632,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 aux.append(residual)
             next_idx = layer_idx + 1
             next_layer = self.layers[next_idx] if next_idx < self.end_layer else None
-            if next_idx in self.aux_hidden_state_layers and not DeviceOperator.mhc_with_aux_hidden_states:
-                next_layer = None
             hidden_states, pre_mix = layer(
                 positions, hidden_states, pre_mix, None, input_ids=input_ids, next_layer=next_layer, mhc_state=mhc_state
             )

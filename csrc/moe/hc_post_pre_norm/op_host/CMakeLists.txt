@@ -7,10 +7,7 @@ endif()
 
 add_op_to_compiled_list()
 
-# The tiling calls HcPreTiling on the host. Kernel sources also use headers
-# from both dependencies when building only hc_post_pre_norm.
 set(hc_post_pre_norm_depends
-    moe/hc_pre
     moe/rms_norm_cast
     CACHE INTERNAL "Dependencies for hc_post_pre_norm"
 )

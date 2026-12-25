@@ -8,11 +8,7 @@
 #include "hc_post_pre_norm_config.h"
 #include "kernel_operator.h"
 
-#if __has_include("../../hc_pre/op_kernel/hc_pre_base.h")
-  #include "../../hc_pre/op_kernel/hc_pre_base.h"
-#else
-  #include "../hc_pre/hc_pre_base.h"
-#endif
+#include "hc_post_pre_norm_base.h"
 
 namespace HcPostPreNorm {
 
@@ -44,8 +40,8 @@ class KernelPostMix {
     pipe->InitBuffer(fp32InputBuf_, (kRoutes + 1) * kTileElements * sizeof(float));
     pipe->InitBuffer(accumulatorBuf_, kRoutes * kTileElements * sizeof(float));
     pipe->InitBuffer(productsBuf_, kRoutes * kTileElements * sizeof(float) + kBankOffset);
-    pipe->InitBuffer(weightsBuf_, (kRoutes + 2) * HcPre::BLOCK_SIZE);
-    pipe->InitBuffer(broadcastBuf_, (kRoutes + 2) * HcPre::REPEAT_SIZE);
+    pipe->InitBuffer(weightsBuf_, (kRoutes + 2) * BLOCK_SIZE);
+    pipe->InitBuffer(broadcastBuf_, (kRoutes + 2) * REPEAT_SIZE);
   }
 
   __aicore__ inline void Process() {
@@ -68,8 +64,8 @@ class KernelPostMix {
   static constexpr uint32_t kRoutes = kHcMult;
   static constexpr uint32_t kTileElements = 1024;
   static constexpr uint32_t kTilesPerRow = kHiddenSize / kTileElements;
-  static constexpr uint32_t kFp32BlockElements = HcPre::BLOCK_SIZE / sizeof(float);
-  static constexpr uint32_t kRepeatElements = HcPre::REPEAT_SIZE / sizeof(float);
+  static constexpr uint32_t kFp32BlockElements = BLOCK_SIZE / sizeof(float);
+  static constexpr uint32_t kRepeatElements = REPEAT_SIZE / sizeof(float);
   static constexpr uint32_t kBankOffset = 256;
   static_assert(kHiddenSize % kTileElements == 0 && kTileElements % kRepeatElements == 0);
 
@@ -85,19 +81,19 @@ class KernelPostMix {
     auto weights = weightsBuf_.Get<float>();
     auto broadcast = broadcastBuf_.Get<float>();
     // CopyIn pads each four-element row to one UB block for Brcb.
-    HcPre::CopyIn(attnPreGm_[offset], weights, 1, kRoutes);
-    HcPre::CopyIn(attnPostGm_[offset], weights[kFp32BlockElements], 1, kRoutes);
-    HcPre::CopyIn(attnCombGm_[offset * kRoutes], weights[2 * kFp32BlockElements], kRoutes, kRoutes);
+    CopyIn(attnPreGm_[offset], weights, 1, kRoutes);
+    CopyIn(attnPostGm_[offset], weights[kFp32BlockElements], 1, kRoutes);
+    CopyIn(attnCombGm_[offset * kRoutes], weights[2 * kFp32BlockElements], kRoutes, kRoutes);
     WaitForPipe<HardEvent::MTE2_V>();
     for (uint32_t i = 0; i < kRoutes + 2; ++i) {
       Brcb(broadcast[i * kRepeatElements], weights[i * kFp32BlockElements], 1,
-           {HcPre::DEFAULT_BLOCK_STRIDE, HcPre::DEFAULT_REPEAT_STRIDE});
+           {DEFAULT_BLOCK_STRIDE, DEFAULT_REPEAT_STRIDE});
     }
     PipeBarrier<PIPE_V>();
   }
 
   __aicore__ inline void BroadcastMul(LocalTensor<float> dst, LocalTensor<float> src, LocalTensor<float> weights) {
-    const BinaryRepeatParams params = {1, 1, 0, HcPre::DEFAULT_REPEAT_STRIDE, HcPre::DEFAULT_REPEAT_STRIDE, 0};
+    const BinaryRepeatParams params = {1, 1, 0, DEFAULT_REPEAT_STRIDE, DEFAULT_REPEAT_STRIDE, 0};
     for (uint32_t route = 0; route < kRoutes; ++route) {
       Mul(dst[route * kTileElements], src, weights[route * kFp32BlockElements], kRepeatElements,
           kTileElements / kRepeatElements, params);
@@ -119,8 +115,8 @@ class KernelPostMix {
     auto products = productsBuf_.Get<float>()[kBankOffset / sizeof(float)];
     auto broadcast = broadcastBuf_.Get<float>();
 
-    HcPre::CopyIn(attnOutGm_[activationOffset], bf16Input, 1, count);
-    HcPre::CopyIn(residualGm_[residualOffset], bf16Input[count], kRoutes, count, rowGap);
+    CopyIn(attnOutGm_[activationOffset], bf16Input, 1, count);
+    CopyIn(residualGm_[residualOffset], bf16Input[count], kRoutes, count, rowGap);
     WaitForPipe<HardEvent::MTE2_V>();
     Cast(fp32Input, bf16Input, RoundMode::CAST_NONE, (kRoutes + 1) * count);
     PipeBarrier<PIPE_V>();
@@ -136,12 +132,12 @@ class KernelPostMix {
     // Pre consumes the same BF16 residual that is written to GM.
     Cast(updated, accumulator, RoundMode::CAST_RINT, kRoutes * count);
     PipeBarrier<PIPE_V>();
-    HcPre::ProcessYHc4(mixed, updated, weightsBuf_.Get<float>(), broadcast, fp32Input, accumulator, 1, count,
-                       /*needBrc=*/false);
+    ProcessYHc4(mixed, updated, weightsBuf_.Get<float>(), broadcast, fp32Input, accumulator, 1, count,
+                /*needBrc=*/false);
 
     WaitForPipe<HardEvent::V_MTE3>();
-    HcPre::CopyOut(updated, newResidualGm_[residualOffset], kRoutes, count, rowGap);
-    HcPre::CopyOut(mixed, mixedInputGm_[activationOffset], 1, count);
+    CopyOut(updated, newResidualGm_[residualOffset], kRoutes, count, rowGap);
+    CopyOut(mixed, mixedInputGm_[activationOffset], 1, count);
     WaitForPipe<HardEvent::MTE3_MTE2>();
   }
 

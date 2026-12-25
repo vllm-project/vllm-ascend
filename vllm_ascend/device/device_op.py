@@ -72,14 +72,14 @@ def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pr
     residual = hc_post(x, residual, mixes.post, mixes.comb)
     if hc_pre is None:
         # Keep the original FFN Post / next-layer Attention Pre execution order.
-        return (residual, None, mixes.post, mixes.comb, mixes.pre), None, False, None
+        return (residual, None, mixes.post, mixes.comb, mixes.pre), None, None
     hidden, post, comb, pre = hc_pre(residual, projection, scale, base, mixes.pre)
-    return (residual, norm(hidden), post, comb, pre), None, False, None
+    return (residual, norm(hidden), post, comb, pre), None, None
 
 
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
-    mhc_with_aux_hidden_states = False
+    _hc_post_pre_norm = None
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
@@ -273,45 +273,31 @@ class BaseDeviceAdaptor:
         *,
         hc_post,
         hc_pre=None,
-        transfer=None,
-        deepgemm_enabled=False,
-        mlp=None,
-        use_sequence_parallel=False,
-        use_pcp=False,
-        input_ids=None,
-        image_token_mask=None,
+        return_fp32: bool = False,
+        is_disaggregated: bool = False,
+        deepgemm_enabled: bool = False,
         can_pack_qkv=None,
     ):
-        """Use HcPostPreNorm on A2/A3 for supported colocated workloads.
-
-        Return the standard (residual, hidden, post, comb, pre) outputs,
-        optional FP32 router input, FFN completion flag and optional packed QKV.
-        """
-        from vllm_ascend.utils import enable_custom_op
-
-        disaggregated = False
-        if transfer is not None:
-            pd_roles = ("kv_producer", "kv_consumer")
-            disaggregated = transfer.kv_role in pd_roles or transfer.kv_connector == "DecodeBenchConnector"
-            if not disaggregated and transfer.kv_connector == "MultiConnector":
-                disaggregated = any(
-                    child.get("kv_role") in pd_roles
-                    for child in transfer.kv_connector_extra_config.get("connectors", [])
-                )
-
+        """Return mHC outputs, optional FP32 router input and optional packed QKV."""
+        # The A2/A3 kernel specializes the post-mix layout for DeepSeek V4.1 Flash.
         if (
-            cls is not BaseDeviceAdaptor
-            or disaggregated
+            is_disaggregated
             or x.shape[0] == 0
             or residual.shape[1:] != (4, 5120)
             or iterations < 1
             or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16)
-            or not enable_custom_op()
-            or (op := getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None)) is None
         ):
             return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
 
-        return_fp32 = mlp is not None and mlp.needs_fp32_router_input
+        op = cls._hc_post_pre_norm
+        if op is None:
+            # Resolve lazily after device setup. Do not cache a missing registration.
+            from vllm_ascend.utils import enable_custom_op
+
+            if not enable_custom_op() or (op := getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None)) is None:
+                return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+            cls._hc_post_pre_norm = op
+
         bias_loaded = getattr(norm, "bias_loaded", False)
         hidden, fp32, residual, post, comb, pre = op(
             x,
@@ -334,7 +320,7 @@ class BaseDeviceAdaptor:
             hidden.add_(norm.bias)
             if return_fp32:
                 fp32 = hidden.float()
-        return (residual, hidden, post, comb, pre), fp32, False, None
+        return (residual, hidden, post, comb, pre), fp32, None
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
@@ -1313,7 +1299,6 @@ class BaseDeviceAdaptor:
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
-    mhc_with_aux_hidden_states = True
 
     @classmethod
     def megamhc(
@@ -1331,16 +1316,12 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         *,
         hc_post,
         hc_pre=None,
-        transfer=None,
-        deepgemm_enabled=False,
-        mlp=None,
-        use_sequence_parallel=False,
-        use_pcp=False,
-        input_ids=None,
-        image_token_mask=None,
+        return_fp32: bool = False,
+        is_disaggregated: bool = False,
+        deepgemm_enabled: bool = False,
         can_pack_qkv=None,
     ):
-        """Use DeepGEMM on A5, preserving the optional MegaMoE and packed QKV paths."""
+        """Use DeepGEMM on A5, with optional packed QKV output."""
         if not deepgemm_enabled or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
             return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
 
@@ -1360,23 +1341,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             hc_eps,
             iterations,
         )
-        if mlp is not None:
-            fused_ffn = getattr(mlp, "forward_after_mega_mhc", None)
-            # Direct expert-buffer writes require the unchanged local token layout.
-            if (
-                fused_ffn is not None
-                and not use_sequence_parallel
-                and not use_pcp
-                and mlp.tp_size == 1
-                and x.shape[0] > 0
-            ):
-                outputs = fused_ffn(*args, input_ids=input_ids, image_token_mask=image_token_mask)
-                if outputs is not None:
-                    return outputs, None, True, None
-        elif can_pack_qkv is not None and can_pack_qkv(x):
+        if can_pack_qkv is not None and can_pack_qkv(x):
             residual, hidden, post, comb, pre, activation, qkv_scale = mega_mhc_qkv(*args)
-            return (residual, hidden, post, comb, pre), None, False, (activation, qkv_scale)
-        return mega_mhc(*args), None, False, None
+            return (residual, hidden, post, comb, pre), None, (activation, qkv_scale)
+        return mega_mhc(*args), None, None
 
     @staticmethod
     def mistral_mla_query(
@@ -2550,6 +2518,26 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
 
 class Ascend310PDeviceAdaptor(BaseDeviceAdaptor):
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        **kwargs,
+    ):
+        return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
     @classmethod
     def reshape_and_cache(
         cls,

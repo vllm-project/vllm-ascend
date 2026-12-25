@@ -8,7 +8,6 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
 
-from vllm_ascend.device.device_op import BaseDeviceAdaptor
 from vllm_ascend.models.deepseek_v41 import decoder_replay_layers as replay_mod
 from vllm_ascend.models.deepseek_v41 import model as model_mod
 from vllm_ascend.models.deepseek_v41.model import DeepseekV41Model, MHCMixes
@@ -306,7 +305,6 @@ def _make_replay_model(monkeypatch, num_layers, replay_start, selected, compacte
     monkeypatch.setattr(model_mod, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
     seen = []
     fused_layers = []
-    monkeypatch.setattr(model_mod, "DeviceOperator", BaseDeviceAdaptor)
 
     class Layer:
         engram = None
@@ -414,9 +412,7 @@ def test_model_replays_only_layers_after_kv_sources(
     else:
         expected = [(i, all_rows) for i in range(num_layers)]
     assert seen == expected
-    assert fused_layers == [
-        i for i in range(1, num_layers) if cross_layer_fusion and i != replay_start and i not in selected
-    ]
+    assert fused_layers == [i for i in range(1, num_layers) if cross_layer_fusion and i != replay_start]
     assert output[:, 0].tolist() == ([0, 0, num_layers + 1, num_layers + 1] if compacted else [num_layers + 1] * 4)
     assert len(aux) == len(selected)
     for actual, index in zip(aux, selected):

@@ -14,7 +14,10 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
 @pytest.mark.parametrize("registered", [True, False])
-def test_megamhc_custom_op_availability(registered):
+@pytest.mark.parametrize("adapter", [BaseDeviceAdaptor, Ascend310PDeviceAdaptor])
+def test_megamhc_custom_op_availability(registered, adapter, monkeypatch):
+    monkeypatch.setattr(BaseDeviceAdaptor, "_hc_post_pre_norm", None)
+    enabled = registered and adapter is BaseDeviceAdaptor
     ops = SimpleNamespace()
     x = torch.empty(1, 5120, dtype=torch.bfloat16)
     residual = x[:, None].expand(-1, 4, -1)
@@ -24,9 +27,9 @@ def test_megamhc_custom_op_availability(registered):
     hc_post = mock.Mock(return_value=residual)
     with (
         mock.patch.object(torch.ops, "_C_ascend", ops),
-        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=True),
+        mock.patch("vllm_ascend.utils.enable_custom_op", return_value=True) as enable,
     ):
-        outputs, fp32, ffn_done, packed_qkv = BaseDeviceAdaptor.megamhc(
+        args = (
             x,
             residual,
             SimpleNamespace(post=None, comb=None, pre=None),
@@ -37,14 +40,22 @@ def test_megamhc_custom_op_availability(registered):
             1e-6,
             1e-6,
             3,
-            hc_post=hc_post,
         )
+        outputs, fp32, packed_qkv = adapter.megamhc(*args, hc_post=hc_post)
+        # A missing registration must not prevent a later call from finding the op.
+        ops.npu_hc_post_pre_norm = op
+        adapter.megamhc(*args, hc_post=hc_post)
+        if adapter is Ascend310PDeviceAdaptor:
+            enable.assert_not_called()
+        else:
+            assert enable.call_count == (1 if registered else 2)
     updated, hidden, _, _, _ = outputs
     assert updated is residual
-    assert fp32 is None and not ffn_done and packed_qkv is None
-    assert (hidden is x) == registered
-    assert hc_post.call_count == int(not registered)
-    assert op.call_count == int(registered)
+    assert fp32 is None and packed_qkv is None
+    assert (hidden is x) == enabled
+    expected_calls = (1 + int(registered)) if adapter is BaseDeviceAdaptor else 0
+    assert op.call_count == expected_calls
+    assert hc_post.call_count == 2 - expected_calls
 
 
 @pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
