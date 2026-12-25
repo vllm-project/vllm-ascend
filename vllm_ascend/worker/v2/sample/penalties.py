@@ -508,7 +508,11 @@ def _bincount_kernel(
     block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if block_idx * BLOCK_SIZE < prompt_len:
         mask = block < prompt_len
-        prompt_tokens = tl.load(all_token_ids_ptr + req_state_idx * all_token_ids_stride + block, mask=mask)
+        prompt_tokens = tl.load(
+            all_token_ids_ptr + req_state_idx * all_token_ids_stride + block,
+            mask=mask,
+            other=0,
+        )
         idx = prompt_tokens // 32
 
         bit_idx = prompt_tokens % 32
@@ -523,7 +527,11 @@ def _bincount_kernel(
     if (block_idx + 1) * BLOCK_SIZE >= prompt_len:
         mask = block < prefill_len
         mask &= block >= prompt_len
-        output_tokens = tl.load(all_token_ids_ptr + req_state_idx * all_token_ids_stride + block, mask=mask)
+        output_tokens = tl.load(
+            all_token_ids_ptr + req_state_idx * all_token_ids_stride + block,
+            mask=mask,
+            other=0,
+        )
         tl.atomic_add(
             output_bin_counts_ptr + req_state_idx * output_bin_counts_stride + output_tokens,
             1,
