@@ -24,6 +24,7 @@ from vllm import envs
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
+    get_pp_group,
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
@@ -41,6 +42,7 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
+from vllm_ascend.lora.fused_moe import has_lora
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
 from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_mlp import maybe_record_event
@@ -49,6 +51,7 @@ from vllm_ascend.ops.fused_moe.routed_experts_capture import collect_local_routi
 from vllm_ascend.ops.fused_moe.shared_experts import (
     AscendSharedExperts,
     PreparedSharedExpertExecution,
+    SharedExpertMLPPath,
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
     shared_expert_gate_add_is_local,
@@ -762,6 +765,29 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         router_input = router_logits if router_logits.dtype == torch.float32 else hidden_states.float()
         return F.linear(router_input, gate.weight_fp32)
 
+    def _defer_shared_gate_up(self, prepared: PreparedSharedExpertInput) -> bool:
+        """Leave the routed GEMMs uncontended on large replicated TP2 shards."""
+        shared = self.ascend_shared_experts
+        x = prepared.hidden_states
+        return (
+            getattr(shared, "multistream_overlap", False)
+            and not prepared.is_gathered
+            and x.ndim == 2
+            and x.shape[0] >= 2048
+            and x.shape[1] == 4096
+            and x.dtype == torch.bfloat16
+            and self.moe_config.is_sequence_parallel
+            and self.moe_config.tp_group.world_size == 2
+            and get_pp_group().world_size == 4
+            and get_ascend_device_type() is AscendDeviceType.A5
+            and not _EXTRA_CTX.is_draft_model
+            and get_moe_comm_type_for_layer(_EXTRA_CTX, getattr(self, "layer_name", None)) is MoECommType.ALLGATHER
+            and shared.parallel_mode() is SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP
+            and getattr(shared.layer, "expert_gate", None) is not None
+            and not has_lora(shared.lora_context)
+            and shared._select_mlp_path() is SharedExpertMLPPath.LINEAR_WRAPPER
+        )
+
     def _prepare_shared_for_router_overlap(
         self,
         prepared_shared_input: PreparedSharedExpertInput,
@@ -770,6 +796,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         shared_experts = self.ascend_shared_experts
         assert shared_experts is not None
         if not getattr(shared_experts, "multistream_overlap", False):
+            return None
+        if self._defer_shared_gate_up(prepared_shared_input):
             return None
         return shared_experts.prepare_for_router_overlap(
             prepared_shared_input,
@@ -901,6 +929,15 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             )
             assert isinstance(milestones, RoutedMoEMilestones)
             milestones.shared_input_ready = shared_input_ready
+            # The normal lazy shared path prepares its input once. Start Gate-Up
+            # at local combine so it can overlap unpermutation and output RS.
+            # No new event or dependency on the completed reduction is needed.
+            if (
+                submitted_gate_up is None
+                and milestones.routed_combine_start is not None
+                and self._defer_shared_gate_up(prepared_shared_input)
+            ):
+                router_output_ready = milestones.routed_combine_start
             milestones.router_output_ready = router_output_ready
             if prepared_shared_input.is_gathered:
                 milestones.routed_finalize_done = torch.npu.current_stream().record_event()
