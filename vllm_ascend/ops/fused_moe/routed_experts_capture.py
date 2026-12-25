@@ -68,7 +68,8 @@ def finalize_deferred_routing_gather(
     gather: DeferredRoutingGather,
 ) -> None:
     """Gather all captured layers' sharded routing rows in one TP all_gather."""
-    if gather.local_rows <= 0 or gather.total_rows <= 0 or gather.tp_size <= 1:
+    # Decide on TP-wide values only: skipping on rank-local rows would strand peers in all_gather.
+    if gather.total_rows <= 0 or gather.tp_size <= 1:
         return
 
     buf = capturer.device_buffer
@@ -79,6 +80,8 @@ def finalize_deferred_routing_gather(
         local_shard,
         get_tp_group().device_group,
     )
+    if gather.local_rows <= 0:
+        return
     # Check after the collective so a rank-local error cannot strand its peers in all_gather.
     if gather.local_rows > buf.shape[0]:
         raise ValueError(
@@ -128,8 +131,8 @@ def collect_local_routing_rows(
             and dbo_current_ubatch_token_offset() == 0
             and max_shard_rows <= state.max_buffer_rows
         ):
-            if local_rows <= 0:
-                return topk_ids[:0]
+            # Record the gather even without local rows, so this rank still joins the post-forward
+            # all_gather, as it would in the immediate path below.
             prepare_num_tokens = (
                 int(prepare.num_tokens) if comm_type != MoECommType.ALLTOALL and prepare.replace_allreduce else None
             )
