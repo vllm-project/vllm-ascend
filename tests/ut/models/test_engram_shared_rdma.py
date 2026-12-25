@@ -14,6 +14,7 @@ import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -113,8 +114,8 @@ def test_hixl_engine_passes_explicit_options_to_native(rdma, monkeypatch):
             self.name = name
 
         def __call__(self, *args):
-            if self.name == "engram_hixl_create_v2":
-                calls.append(args[:4])
+            if self.name.startswith("engram_hixl_create"):
+                calls.append((self.name, *args[:-1]))
             return 0
 
     class Library:
@@ -124,11 +125,13 @@ def test_hixl_engine_passes_explicit_options_to_native(rdma, monkeypatch):
             return function
 
     monkeypatch.setattr(rdma.ctypes, "CDLL", lambda path: Library())
+    rdma.HixlEngine("owner:123", 2, "fake.so", listen_port=26666, device_roce=True)
     rdma.HixlEngine("owner:123", 2, "fake.so", listen_port=26666)
     rdma.HixlEngine("reader:123", 1, "fake.so", local_comm_res="/tmp/ub-{physical}.json")
     assert calls == [
-        (b"owner:123", 2, b"26666", None),
-        (b"reader:123", 1, None, b"/tmp/ub-{physical}.json"),
+        ("engram_hixl_create_roce", b"owner:123", 2, b"26666"),
+        ("engram_hixl_create_v2", b"owner:123", 2, b"26666", None),
+        ("engram_hixl_create_v2", b"reader:123", 1, None, b"/tmp/ub-{physical}.json"),
     ]
 
 
@@ -180,33 +183,31 @@ def test_reader_preserves_control_socket_timeout(rdma, monkeypatch, timeout_seco
 
 
 def test_same_nic_reader_uses_another_owner_device(rdma, monkeypatch):
-    owner = object.__new__(rdma.SharedOwner)
-    owner.server_address = ("10.0.0.1", 29500)
-    owner.device = 0
-    owner.physical_device = 10
-    owner.engine = object()
-    owner.engine_endpoint = "10.0.0.1:29501"
-    owner.library_path = None
-    owner.fabric = "roce"
-    owner.listen_port = 26666
-    owner.local_comm_res = None
-    owner.alternate_engine = owner.alternate_endpoint = None
-    owner.lock = threading.Lock()
+    monkeypatch.setattr(rdma, "_physical_device_id", lambda device: 10)
     monkeypatch.setattr(torch, "npu", SimpleNamespace(device_count=lambda: 2), raising=False)
     created = []
 
-    def engine(endpoint, device, library_path, **kwargs):
-        created.append((endpoint, device, kwargs))
-        return object()
+    def engine(endpoint, device, library_path, *, listen_port, local_comm_res, device_roce):
+        created.append((endpoint, device, listen_port, device_roce))
+        return Mock(spec=["close"])
 
     monkeypatch.setattr(rdma, "HixlEngine", engine)
-    assert owner.engine_for_reader("10.0.0.2", 10) == (owner.engine, owner.engine_endpoint)
-    # Different visibility masks can map logical 0 to different physical IDs.
-    assert owner.engine_for_reader("10.0.0.1", 11) == (owner.engine, owner.engine_endpoint)
-    alternate = owner.engine_for_reader("10.0.0.1", 10)
-    assert alternate[1] == "10.0.0.1:29502"
-    assert owner.engine_for_reader("10.0.0.1", 10) == alternate
-    assert created == [("10.0.0.1:29502", 1, {"listen_port": 26666, "local_comm_res": None})]
+    with rdma.SharedOwner(
+        "model",
+        "127.0.0.1:0",
+        "127.0.0.1:29501",
+        listen_port=26666,
+        device_roce=True,
+        metadata={"tables": {}},
+        table_loader=dict,
+    ) as owner:
+        assert owner.engine_for_reader("10.0.0.2", 10) == (owner.engine, owner.engine_endpoint)
+        # Different visibility masks can map logical 0 to different physical IDs.
+        assert owner.engine_for_reader("127.0.0.1", 11) == (owner.engine, owner.engine_endpoint)
+        alternate = owner.engine_for_reader("127.0.0.1", 10)
+        assert alternate[1] == "127.0.0.1:29502"
+        assert owner.engine_for_reader("127.0.0.1", 10) == alternate
+        assert created == [("127.0.0.1:29501", 0, 26666, True), ("127.0.0.1:29502", 1, 26666, True)]
 
 
 @pytest.mark.parametrize("abrupt", [False, True])
@@ -459,7 +460,16 @@ def test_lookup_plan_accepts_larger_capacity_and_rejects_overflow(rdma):
         rdma._lookup_plan({"op": "lookup", "layer": "1", "count": 72001}, tables, 72000)
 
 
-def test_owner_ready_file_failure_stops_service(rdma, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "backend,options,device_roce",
+    [
+        ("a2", ["--listen-port", "26666"], True),
+        ("a2", ["--local-comm-res", "device.json"], False),
+        ("a5", [], False),
+        ("a5", ["--fabric", "ub"], False),
+    ],
+)
+def test_owner_ready_file_failure_stops_service(rdma, monkeypatch, tmp_path, backend, options, device_roce):
     stop = threading.Event()
     calls = []
     constructed = []
@@ -475,7 +485,7 @@ def test_owner_ready_file_failure_stops_service(rdma, monkeypatch, tmp_path):
         lock = threading.Lock()
 
         def __init__(self, *args, **kwargs):
-            constructed.append(True)
+            constructed.append(kwargs.get("device_roce", False))
 
         def serve_forever(self):
             stop.wait()
@@ -517,7 +527,8 @@ def test_owner_ready_file_failure_stops_service(rdma, monkeypatch, tmp_path):
         [
             "owner",
             "--backend",
-            "a2",
+            backend,
+            *options,
             "--model",
             "model",
             "--endpoint",
@@ -544,7 +555,7 @@ def test_owner_ready_file_failure_stops_service(rdma, monkeypatch, tmp_path):
     sys.argv[-1] = str(tmp_path / "missing" / "ready.json")
     with pytest.raises(FileNotFoundError, match="parent directory"):
         cli.main()
-    assert constructed == [True]
+    assert constructed == [device_roce]
 
 
 @pytest.mark.parametrize("close_fails", [False, True])
@@ -700,52 +711,124 @@ def test_shard_ranges_cover_uneven_table(rdma):
         rdma.shard_range(2, 0, 3)
 
 
-def _fake_remote_reader_factory(events, engine, metadata, *, shard_count=3, fail_ack_at=None):
-    class FakeReader:
-        def __init__(self, index, transport, timeout_seconds):
-            events.append(("attach", index, transport is not None))
-            self.timeout_seconds = timeout_seconds
-            self.index = index
-            self.shard = {"index": index, "count": shard_count}
-            self.metadata = metadata
-            self.supports_batch = True
-            self.engine = engine
-            self.generation = str(index)
-            self.wire = SimpleNamespace(close=lambda: events.append(("wire-close", index)))
-            self.failed = False
-            self.closed = False
-            self.buffer = object()
+@pytest.fixture
+def reader_io(rdma, monkeypatch):
+    """Drive real reader constructors with CPU buffers and simulated owner and HIXL I/O."""
+    metadata = {"tables": {"2": {"row_bytes": 288}}}
+    monkeypatch.setattr(rdma, "checkpoint_metadata", lambda model: metadata)
+    monkeypatch.setattr(rdma, "_physical_device_id", lambda device: device)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_device=lambda: 0), raising=False)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda shape, dtype, device: empty(shape, dtype=dtype))
+    events: list[Any] = []
+    wires = []
+    replies = {}
+    lib = Mock()
 
-        def _retire_lease(self):
-            if self.index == fail_ack_at:
-                raise ConnectionError("ack failed")
-            events.append(("retire", self.index))
-            self.closed = True
+    def connect(address, timeout):
+        wire = socket.socket()
+        wire.bind(("127.0.0.1", 0))
+        wires.append(wire)
+        return wire
 
-    def reader(model, endpoint, *, capacity, library_path, listen_port, local_comm_res, transport, timeout_seconds):
-        return FakeReader(int(endpoint), transport, timeout_seconds)
+    def send(wire, message):
+        index = wires.index(wire)
+        events.append((message["op"], index))
+        if message["op"] == "attach":
+            replies[wire] = dict(
+                metadata=metadata,
+                generation=str(index),
+                engine=f"owner:{index}",
+                address=1,
+                shard={"index": index, "count": lib.owner_count},
+                batch_lookup=True,
+            )
+        else:
+            assert message == {"op": "close", "generation": str(index)}
+            replies[wire] = {"closed": index != lib.fail_ack_at}
 
-    return reader
+    def create(*args):
+        args[-1]._obj.value = 1
+        return 0
+
+    def close(handle):
+        events.append("engine-close")
+        return int(lib.fail_close)
+
+    lib.owner_count = 3
+    lib.fail_close = False
+    lib.fail_ack_at = None
+    lib.engram_hixl_create_v2.side_effect = create
+    lib.engram_hixl_register.return_value = 0
+    lib.engram_hixl_connect.return_value = 0
+    lib.engram_hixl_close.side_effect = close
+    lib.engram_hixl_error.return_value = b"close failed"
+    monkeypatch.setattr(rdma.ctypes, "CDLL", lambda path: lib)
+    monkeypatch.setattr(rdma.socket, "create_connection", connect)
+    monkeypatch.setattr(rdma, "_send", send)
+    monkeypatch.setattr(rdma, "_receive", replies.pop)
+    yield lib, events, wires
+    for wire in wires:
+        wire.close()
+    rdma._held_readers.clear()
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_engine_init_failure_retires_first_lease(rdma, reader_io, sharded):
+    lib, events, wires = reader_io
+    lib.owner_count = 2 if sharded else 1
+    lib.engram_hixl_create_v2.side_effect = None
+    lib.engram_hixl_create_v2.return_value = 1
+    lib.engram_hixl_error.return_value = b"HIXL Initialize failed"
+    with pytest.raises(RuntimeError, match="HIXL Initialize failed"):
+        if sharded:
+            rdma.ShardedRemoteReader("model", ["a:1", "b:2"], capacity=1)
+        else:
+            rdma.RemoteReader("model", "a:1", capacity=1)
+    assert events == [("attach", 0), ("close", 0)]
+    assert wires[0].fileno() == -1 and not rdma._held_readers
+
+
+@pytest.mark.parametrize("owners,cleanup_error", [(1, None), (2, None), (2, "close"), (2, "ack")])
+def test_connect_failure_rolls_back_attached_leases(rdma, reader_io, owners, cleanup_error):
+    lib, events, wires = reader_io
+    lib.owner_count = owners
+    lib.fail_close = cleanup_error == "close"
+    lib.fail_ack_at = 0 if cleanup_error == "ack" else None
+    lib.engram_hixl_connect.side_effect = [0] * (owners - 1) + [503900]
+    lib.engram_hixl_error.side_effect = [b"HIXL Connect rc=503900", b"close failed"]
+    with pytest.raises(RuntimeError, match="HIXL Connect rc=503900"):
+        if owners == 1:
+            rdma.RemoteReader("model", "owner:1", capacity=1)
+        else:
+            rdma.ShardedRemoteReader("model", ["owner:1", "owner:2"], capacity=1)
+    expected = [] if lib.fail_close else [("close", i) for i in range(owners)]
+    assert events == [("attach", i) for i in range(owners)] + ["engine-close", *expected]
+    held = {reader.generation for reader in rdma._held_readers}
+    assert held == {None: set(), "close": {"0", "1"}, "ack": {"0"}}[cleanup_error]
+    assert all(reader.failed and reader.buffer is not None for reader in rdma._held_readers)
+    assert {str(i) for i, wire in enumerate(wires) if wire.fileno() != -1} == held
 
 
 @pytest.mark.parametrize("timeout_seconds", [None, 300])
-def test_multi_owner_reuses_transport_and_retires_all_leases(rdma, monkeypatch, timeout_seconds):
-    events: list[Any] = []
-    engine = SimpleNamespace(close=lambda: events.append("engine-close"))
-    metadata = {"identity": "checkpoint", "tables": {}}
-    monkeypatch.setattr(rdma, "RemoteReader", _fake_remote_reader_factory(events, engine, metadata))
-    multi = rdma.ShardedRemoteReader("model", ["0", "1", "2"], capacity=16, timeout_seconds=timeout_seconds)
-    assert [reader.timeout_seconds for reader in multi.readers] == [timeout_seconds] * 3
+def test_multi_owner_reuses_transport_and_retires_all_leases(rdma, reader_io, timeout_seconds):
+    lib, events, wires = reader_io
+    multi = rdma.ShardedRemoteReader("model", ["a:1", "b:2", "c:3"], capacity=16, timeout_seconds=timeout_seconds)
+    assert [wire.gettimeout() for wire in wires] == [timeout_seconds or 120] * 3
+    assert all(r.engine is multi.readers[0].engine and r.buffer is multi.readers[0].buffer for r in multi.readers)
+    assert lib.engram_hixl_register.call_count == 1
     multi.close()
     multi.close()
-    assert events[:3] == [("attach", 0, False), ("attach", 1, True), ("attach", 2, True)]
-    assert events.count("engine-close") == 1
-    assert [event for event in events if isinstance(event, tuple) and event[0] == "retire"] == [
-        ("retire", 0),
-        ("retire", 1),
-        ("retire", 2),
+    assert events == [
+        ("attach", 0),
+        ("attach", 1),
+        ("attach", 2),
+        "engine-close",
+        ("close", 0),
+        ("close", 1),
+        ("close", 2),
     ]
-    assert events.index("engine-close") < events.index(("retire", 0))
+    assert all(wire.fileno() == -1 for wire in wires)
 
 
 @pytest.mark.parametrize("code_dtype", [torch.int8, torch.float8_e4m3fn])
@@ -933,20 +1016,14 @@ def test_sharded_reader_rejects_fewer_than_two_endpoints(rdma, endpoints):
         rdma.ShardedRemoteReader("model", endpoints, capacity=1)
 
 
-def test_sharded_reader_retires_later_owners_after_partial_close(rdma, monkeypatch):
-    events: list[Any] = []
-    engine = SimpleNamespace(close=lambda: events.append("engine-close"))
-    metadata = {"identity": "checkpoint", "tables": {}}
-    monkeypatch.setattr(rdma, "RemoteReader", _fake_remote_reader_factory(events, engine, metadata, fail_ack_at=1))
-    reader = rdma.ShardedRemoteReader("model", ["0", "1", "2"], capacity=16)
-    try:
-        with pytest.raises(ConnectionError, match="ack failed"):
-            reader.close()
-        assert events[3:] == ["engine-close", ("retire", 0), ("retire", 2)]
-        assert events.count("engine-close") == 1
-        assert reader.readers[0].closed and reader.readers[2].closed
-        assert not reader.readers[1].closed and reader.readers[1] in rdma._held_readers
-        with pytest.raises(RuntimeError, match="failed or closed"):
-            reader._lookup([], [], [], [])
-    finally:
-        rdma._held_readers.clear()
+def test_sharded_reader_retires_later_owners_after_partial_close(rdma, reader_io):
+    lib, events, _ = reader_io
+    lib.fail_ack_at = 1
+    reader = rdma.ShardedRemoteReader("model", ["a:1", "b:2", "c:3"], capacity=16)
+    with pytest.raises(RuntimeError, match="owner did not retire"):
+        reader.close()
+    assert events[3:] == ["engine-close", ("close", 0), ("close", 1), ("close", 2)]
+    assert reader.readers[0].closed and reader.readers[2].closed
+    assert not reader.readers[1].closed and reader.readers[1] in rdma._held_readers
+    with pytest.raises(RuntimeError, match="failed or closed"):
+        reader._lookup([], [], [], [])

@@ -168,13 +168,24 @@ def checkpoint_metadata(model):
 class HixlEngine:
     """Use the installed C++ API without depending on its Python ABI."""
 
-    def __init__(self, endpoint, device, library_path=None, *, listen_port=None, local_comm_res=None):
+    def __init__(
+        self, endpoint, device, library_path=None, *, listen_port=None, local_comm_res=None, device_roce=False
+    ):
         self.device = device
         path = library_path or Path(__file__).resolve().parents[3] / "libengram_hixl.so"
         self.lib = ctypes.CDLL(str(path))
         ptr, size, char = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p
+        port = str(listen_port).encode() if listen_port is not None else None
+        args = [endpoint.encode(), device, port]
+        if device_roce:
+            create = self.lib.engram_hixl_create_roce
+            create.argtypes = [char, ctypes.c_int, char, ctypes.POINTER(ptr)]
+        else:
+            create = self.lib.engram_hixl_create_v2
+            create.argtypes = [char, ctypes.c_int, char, char, ctypes.POINTER(ptr)]
+            args.append(os.fsencode(local_comm_res) if local_comm_res else None)
+        create.restype = ctypes.c_int
         definitions = {
-            "engram_hixl_create_v2": [char, ctypes.c_int, char, char, ctypes.POINTER(ptr)],
             "engram_hixl_register": [ptr, size, size, ctypes.c_int, ctypes.POINTER(ptr)],
             "engram_hixl_deregister": [ptr, ptr],
             "engram_hixl_connect": [ptr, char],
@@ -182,20 +193,12 @@ class HixlEngine:
             "engram_hixl_close": [ptr],
             "engram_pack_rows": [size, size, size, ptr, size, size],
         }
-        for name, args in definitions.items():
-            getattr(self.lib, name).argtypes = args
+        for name, argtypes in definitions.items():
+            getattr(self.lib, name).argtypes = argtypes
             getattr(self.lib, name).restype = ctypes.c_int
         self.lib.engram_hixl_error.restype = char
         self.handle = ptr()
-        self.check(
-            self.lib.engram_hixl_create_v2(
-                endpoint.encode(),
-                device,
-                str(listen_port).encode() if listen_port is not None else None,
-                os.fsencode(local_comm_res) if local_comm_res else None,
-                ctypes.byref(self.handle),
-            )
-        )
+        self.check(create(*args, ctypes.byref(self.handle)))
 
     def check(self, rc):
         if rc:
@@ -242,7 +245,7 @@ class RemoteReader:
         listen_port=None,
         local_comm_res=None,
         metadata=None,
-        transport=None,
+        _shards=None,
         timeout_seconds=None,
     ):
         if not 0 < capacity <= MAX_ROWS:
@@ -253,14 +256,16 @@ class RemoteReader:
         self._last_use = None
         self.engine = None
         self.buffer = None
+        self.generation = None
+        transport = _shards[0] if _shards else None
         if metadata is None:
             # Sharded readers share one local checkpoint; the first reader samples it.
             metadata = transport.metadata if transport is not None else checkpoint_metadata(model)
         host, port = endpoint.rsplit(":", 1)
         timeout = 120 if timeout_seconds is None else timeout_seconds
         self.wire = socket.create_connection((host, int(port)), timeout)
-        _configure_socket(self.wire, timeout)
         try:
+            _configure_socket(self.wire, timeout)
             _send(
                 self.wire,
                 dict(
@@ -280,6 +285,9 @@ class RemoteReader:
             self.supports_batch = ready.get("batch_lookup", False)
             self.capacity = capacity
             self.generation = ready["generation"]
+            # The group owns every attached lease, including the shard whose Connect fails.
+            if _shards is not None:
+                _shards.append(self)
             self.remote_address = ready["address"]
             self.peer = ready["engine"].encode()
             if transport is None:
@@ -303,13 +311,14 @@ class RemoteReader:
             assert self.engine is not None
             self.engine.check(self.engine.lib.engram_hixl_connect(self.engine.handle, self.peer))
         except BaseException:
-            # Keep registered local memory alive if initialization did not complete.
-            if self.engine is not None:
-                _hold_reader(self)
-                if transport is not None:
-                    _hold_reader(transport)
-            else:
+            if self.generation is None:
                 self.wire.close()
+            elif _shards is None:
+                # No READ can be in flight during construction. Preserve the original error.
+                try:
+                    self.close()
+                except Exception:
+                    logging.getLogger(__name__).exception("Failed to close shared Engram reader after attach")
             raise
 
     @staticmethod
@@ -422,8 +431,8 @@ class RemoteReader:
                 # Only dequantization consumes this registered buffer.
                 if self._last_use is not None:
                     self._last_use.synchronize()
-                assert self.engine is not None
-                self.engine.close()
+                if self.engine is not None:
+                    self.engine.close()
                 self._retire_lease()
             except BaseException:
                 _hold_reader(self)
@@ -470,17 +479,18 @@ class ShardedRemoteReader:
                     library_path=library_path,
                     listen_port=listen_port,
                     local_comm_res=local_comm_res,
-                    transport=self.readers[0] if self.readers else None,
+                    _shards=self.readers,
                     timeout_seconds=timeout_seconds,
                 )
-                self.readers.append(reader)
                 if reader.shard != {"index": index, "count": len(endpoints)}:
                     raise ValueError("remote Engram owner shard layout mismatch")
                 if not reader.supports_batch:
                     raise ValueError("sharded Engram requires batch lookup support")
         except BaseException:
-            with suppress(Exception):
+            try:
                 self.close()
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to close sharded Engram reader after attach")
             raise
 
     def _ensure_open(self):
@@ -584,8 +594,8 @@ class ShardedRemoteReader:
         try:
             if self._last_use is not None:
                 self._last_use.synchronize()
-            assert self.readers[0].engine is not None
-            self.readers[0].engine.close()
+            if self.readers[0].engine is not None:
+                self.readers[0].engine.close()
         except BaseException:
             for reader in self.readers:
                 _hold_reader(reader)
@@ -678,6 +688,7 @@ class SharedOwner(socketserver.ThreadingTCPServer):
         listen_port=None,
         local_comm_res=None,
         fabric="roce",
+        device_roce=False,
         metadata=None,
         table_loader=None,
         shard_index=0,
@@ -691,13 +702,15 @@ class SharedOwner(socketserver.ThreadingTCPServer):
         self.device = device
         self.physical_device = _physical_device_id(device)
         self.engine_endpoint = engine_endpoint
-        self.library_path = library_path
-        self.listen_port = listen_port
-        self.local_comm_res = local_comm_res
         self.fabric = fabric
-        self.engine = HixlEngine(
-            engine_endpoint, device, library_path, listen_port=listen_port, local_comm_res=local_comm_res
+        self._make_engine = functools.partial(
+            HixlEngine,
+            library_path=library_path,
+            listen_port=listen_port,
+            local_comm_res=local_comm_res,
+            device_roce=device_roce,
         )
+        self.engine = self._make_engine(engine_endpoint, device)
         self.alternate_engine = None
         self.alternate_endpoint = None
         self.tables = {}
@@ -759,13 +772,7 @@ class SharedOwner(socketserver.ThreadingTCPServer):
                     raise RuntimeError("Colocated Engram requires another visible owner NPU for RoCE")
                 host, port = self.engine_endpoint.rsplit(":", 1)
                 self.alternate_endpoint = f"{host}:{int(port) + 1}"
-                self.alternate_engine = HixlEngine(
-                    self.alternate_endpoint,
-                    devices[0],
-                    self.library_path,
-                    listen_port=self.listen_port,
-                    local_comm_res=self.local_comm_res,
-                )
+                self.alternate_engine = self._make_engine(self.alternate_endpoint, devices[0])
         return self.alternate_engine, self.alternate_endpoint
 
     def process_request(self, request, client_address):
