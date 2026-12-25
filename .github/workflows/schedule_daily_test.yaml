@@ -323,10 +323,15 @@ jobs:
       - name: Check for changes
         id: check
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           if git diff --quiet .github/workflows/configs/estimated_times.yaml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "No changes to estimated_times.yaml."
           else
+            status=$?
+            if (( status != 1 )); then
+              exit "$status"
+            fi
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "estimated_times.yaml has been updated:"
             git diff .github/workflows/configs/estimated_times.yaml
