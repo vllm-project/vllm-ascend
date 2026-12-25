@@ -614,7 +614,7 @@ def _dense_prefill_context(layer, query, kv, positions, start):
     scores.mul_(layer.scale).masked_fill_(~visible.unsqueeze(0), -torch.inf)
     sink = layer.learnable_sink_param.view(-1, 1, 1).expand(-1, num_queries, -1)
     probs = torch.cat((scores, sink), dim=-1).softmax(dim=-1)[..., :-1]
-    context = torch.matmul(probs, kv[:, : layer.latent_dim].float())
+    context = torch.matmul(probs, keys[:, : layer.latent_dim])
 
     snapshot = layer.topk_snapshot
     if snapshot is not None:
