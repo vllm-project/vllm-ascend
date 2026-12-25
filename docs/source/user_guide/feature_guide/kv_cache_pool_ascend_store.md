@@ -729,6 +729,18 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
 
 For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
 
+### Reset Scope {: #mooncake-reset-scope }
+
+`POST /reset_prefix_cache` (requires `VLLM_SERVER_DEV_MODE=1`) clears the local HBM prefix cache only. Adding `reset_external=true` also resets the pool: the connector drains this engine's send queue and then calls `remove_all(force=True)` on the Mooncake master, which deletes **every object on that master**, including entries written by other engines that share it. Draining the local send queue does not pause writers on other engines, so coordinate all writers before a master-wide reset.
+
+- Keep `reset_external=false` (the default) when you only want to drop the local cache and keep the pool entries.
+- If weights change, prevent reuse of KV computed with the old weights; restarting the workers alone does not invalidate persisted pool objects.
+- The reset is refused while blocks are still referenced by running requests or in-flight transfers. The endpoint returns `{"success": false}` and can be retried.
+- Mooncake layerwise is not supported. The connector logs `AscendStoreConnector reset_cache does not support Mooncake layerwise.` and the reset does not happen.
+- With `store_tp_size` (shared pool), a reset is rejected with `Shared pool reset requires a new cache_prefix; global deletion is not allowed`.
+- The Memcache and Yuanrong backends do not implement this reset path.
+- Sleeping at level 1 or 2, or calling `release_kv_cache_memory()`, also resets a configured KV connector by default. Pass `reset_connector=False` to `llm.sleep()` to keep the pool entries.
+
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
 
 With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
