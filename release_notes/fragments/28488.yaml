@@ -1,0 +1,10 @@
+pr: 28488
+entries:
+  - category: feature
+    text: >-
+      Added experimental zero-calibration online W8A16-NZ linear quantization
+      on Ascend NPU via --quantization-config
+      '{"linear": {"weight": "int8_per_channel_static", "activation": null}}',
+      reducing BF16 weight memory and accelerating small-to-medium batch decode
+      using npu_weight_quant_batchmatmul.
+    hardware: [A2, A3]

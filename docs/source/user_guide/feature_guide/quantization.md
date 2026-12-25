@@ -186,6 +186,19 @@ python -m vllm.entrypoints.api_server \
     --trust-remote-code
 ```
 
+### Online Weight-Only Quantization (W8A16-NZ, Experimental)
+
+For BF16/FP16 dense checkpoints without pre-quantized ModelSlim artifacts, you can enable zero-calibration online per-channel symmetric INT8 weight-only quantization (`W8A16-NZ`) using vLLM's `--quantization-config` flag. Weights are quantized layer-by-layer during loading, converted to `FRACTAL_NZ`, and executed with `torch_npu.npu_weight_quant_batchmatmul` while keeping activations in full BF16/FP16:
+
+```bash
+vllm serve /path/to/your/bf16_model \
+    --tensor-parallel-size 2 \
+    --dtype bfloat16 \
+    --quantization-config '{"linear": {"weight": "int8_per_channel_static", "activation": null}}'
+```
+
+You can optionally include `"lm_head": {"weight": "int8_per_channel_static", "activation": null}` or exclude specific modules (such as vision towers) via `"ignore": ["vision_encoder.*"]`.
+
 ## References
 
 - [ModelSlim GitCode](https://gitcode.com/Ascend/msmodelslim)
