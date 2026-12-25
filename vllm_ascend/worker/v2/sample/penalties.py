@@ -18,11 +18,10 @@
 # This file is a part of the vllm-ascend project.
 #
 
-import os
-
 import torch
 from vllm.triton_utils import tl, triton
 
+import vllm_ascend.envs as envs
 from vllm_ascend.ops.triton.triton_utils import (
     get_vectorcore_num,
     init_device_properties_triton,
@@ -31,10 +30,6 @@ from vllm_ascend.ops.triton.triton_utils import (
 # Empirically verified power-of-2 UB ceiling on Ascend 910B/A3 (192 KB VectorCore UB).
 _MAX_VOCAB_BLOCK_SIZE = 4096
 _MIN_ADAPTIVE_BLOCK_SIZE = 512
-
-
-def _disable_penalties_opt() -> bool:
-    return os.getenv("VLLM_ASCEND_DISABLE_PENALTIES_OPT", "0").lower() in ("1", "true", "yes")
 
 
 def _get_num_workers() -> int:
@@ -98,7 +93,6 @@ def _penalties_kernel_legacy(
     use_penalty = use_rep_penalty or use_freq_penalty
     use_penalty = use_penalty or use_pres_penalty
     if not use_penalty:
-        # Early return to avoid loading logits.
         return
 
     vocab_program_idx = tl.program_id(1)
@@ -148,6 +142,131 @@ def _penalties_kernel_legacy(
         tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
 
 
+@triton.jit
+def _apply_penalties_tile(
+    logits_row_ptr,
+    counts_row_ptr,
+    pmask_row_ptr,
+    vb,
+    blk_offs,
+    w_offs,
+    bit_masks,
+    vocab_size,
+    num_words,
+    rep_penalty,
+    inv_rep,
+    freq_penalty,
+    pres_penalty,
+    WORDS_PER_BLK: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    MASKED: tl.constexpr,
+    USE_REP: tl.constexpr,
+    USE_FREQ: tl.constexpr,
+    USE_PRES: tl.constexpr,
+):
+    block = vb * BLOCK_SIZE + blk_offs
+    if MASKED:
+        mask = block < vocab_size
+        logits = tl.load(logits_row_ptr + block, mask=mask).to(tl.float32)
+        counts = tl.load(counts_row_ptr + block, mask=mask, other=0)
+    else:
+        logits = tl.load(logits_row_ptr + block).to(tl.float32)
+        counts = tl.load(counts_row_ptr + block)
+
+    if USE_REP or USE_PRES:
+        out_mask = counts != 0
+
+    if USE_REP:
+        w_idx = vb * WORDS_PER_BLK + w_offs
+        if MASKED:
+            packed = tl.load(pmask_row_ptr + w_idx, mask=w_idx < num_words, other=0)
+        else:
+            packed = tl.load(pmask_row_ptr + w_idx)
+        prompt_mask = ((packed[:, None] & bit_masks) != 0).reshape(BLOCK_SIZE)
+        factor = tl.where(logits > 0.0, inv_rep, rep_penalty)
+        logits = tl.where(prompt_mask | out_mask, logits * factor, logits)
+
+    if USE_FREQ:
+        logits -= freq_penalty * counts.to(tl.float32)
+
+    if USE_PRES:
+        logits = tl.where(out_mask, logits - pres_penalty, logits)
+
+    if MASKED:
+        tl.store(logits_row_ptr + block, logits, mask=mask)
+    else:
+        tl.store(logits_row_ptr + block, logits)
+
+
+@triton.jit
+def _apply_penalties_slice(
+    logits_row_ptr,
+    counts_row_ptr,
+    pmask_row_ptr,
+    lo,
+    hi_full,
+    hi,
+    blk_offs,
+    w_offs,
+    bit_masks,
+    vocab_size,
+    num_words,
+    rep_penalty,
+    inv_rep,
+    freq_penalty,
+    pres_penalty,
+    WORDS_PER_BLK: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    USE_REP: tl.constexpr,
+    USE_FREQ: tl.constexpr,
+    USE_PRES: tl.constexpr,
+):
+    for vb in tl.range(lo, hi_full):
+        _apply_penalties_tile(
+            logits_row_ptr,
+            counts_row_ptr,
+            pmask_row_ptr,
+            vb,
+            blk_offs,
+            w_offs,
+            bit_masks,
+            vocab_size,
+            num_words,
+            rep_penalty,
+            inv_rep,
+            freq_penalty,
+            pres_penalty,
+            WORDS_PER_BLK=WORDS_PER_BLK,
+            BLOCK_SIZE=BLOCK_SIZE,
+            MASKED=False,
+            USE_REP=USE_REP,
+            USE_FREQ=USE_FREQ,
+            USE_PRES=USE_PRES,
+        )
+    for vb in tl.range(tl.maximum(lo, hi_full), hi):
+        _apply_penalties_tile(
+            logits_row_ptr,
+            counts_row_ptr,
+            pmask_row_ptr,
+            vb,
+            blk_offs,
+            w_offs,
+            bit_masks,
+            vocab_size,
+            num_words,
+            rep_penalty,
+            inv_rep,
+            freq_penalty,
+            pres_penalty,
+            WORDS_PER_BLK=WORDS_PER_BLK,
+            BLOCK_SIZE=BLOCK_SIZE,
+            MASKED=True,
+            USE_REP=USE_REP,
+            USE_FREQ=USE_FREQ,
+            USE_PRES=USE_PRES,
+        )
+
+
 @triton.jit(do_not_specialize=["total_tiles"])
 def _penalties_kernel(
     logits_ptr,
@@ -175,7 +294,7 @@ def _penalties_kernel(
     quotient = total_tiles // programs
     remainder = total_tiles % programs
     start = pid * quotient + tl.minimum(pid, remainder)
-    end = start + quotient + (pid < remainder)
+    end = start + quotient + tl.where(pid < remainder, 1, 0)
     if start >= end:
         return
 
@@ -216,7 +335,7 @@ def _penalties_kernel(
             has_draft_in_slice = 0
             for prev_pos in tl.range(pos):
                 prev_tok = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
-                if (prev_tok >= slice_lo) and (prev_tok < slice_hi):
+                if (prev_tok >= slice_lo) & (prev_tok < slice_hi):
                     has_draft_in_slice = 1
 
             logits_row_ptr = logits_ptr + token_idx * logits_stride
@@ -228,100 +347,51 @@ def _penalties_kernel(
                 if use_rep:
                     use_fp = use_freq or use_pres
                     if use_fp:
-                        for vb in tl.range(lo, hi_full):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            logits = tl.load(logits_row_ptr + block).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block)
-                            out_mask = counts != 0
-                            packed = tl.load(pmask_row_ptr + vb * WORDS_PER_BLK + w_offs)
-                            prompt_mask = ((packed[:, None] & bit_masks) != 0).reshape(BLOCK_SIZE)
-                            factor = tl.where(logits > 0.0, inv_rep, rep_penalty)
-                            logits = tl.where(prompt_mask | out_mask, logits * factor, logits)
-                            logits -= freq_penalty * counts.to(tl.float32)
-                            logits = tl.where(out_mask, logits - pres_penalty, logits)
-                            tl.store(logits_row_ptr + block, logits)
-                        for vb in tl.range(tl.maximum(lo, hi_full), hi):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            mask = block < vocab_size
-                            logits = tl.load(logits_row_ptr + block, mask=mask).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block, mask=mask, other=0)
-                            out_mask = counts != 0
-                            w_idx = vb * WORDS_PER_BLK + w_offs
-                            packed = tl.load(pmask_row_ptr + w_idx, mask=w_idx < num_words, other=0)
-                            prompt_mask = ((packed[:, None] & bit_masks) != 0).reshape(BLOCK_SIZE)
-                            factor = tl.where(logits > 0.0, inv_rep, rep_penalty)
-                            logits = tl.where(prompt_mask | out_mask, logits * factor, logits)
-                            logits -= freq_penalty * counts.to(tl.float32)
-                            logits = tl.where(out_mask, logits - pres_penalty, logits)
-                            tl.store(logits_row_ptr + block, logits, mask=mask)
+                        _apply_penalties_slice(
+                            logits_row_ptr, counts_row_ptr, pmask_row_ptr,
+                            lo, hi_full, hi, blk_offs, w_offs, bit_masks,
+                            vocab_size, num_words, rep_penalty, inv_rep,
+                            freq_penalty, pres_penalty,
+                            WORDS_PER_BLK=WORDS_PER_BLK, BLOCK_SIZE=BLOCK_SIZE,
+                            USE_REP=True, USE_FREQ=True, USE_PRES=True,
+                        )
                     else:
-                        for vb in tl.range(lo, hi_full):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            logits = tl.load(logits_row_ptr + block).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block)
-                            out_mask = counts != 0
-                            packed = tl.load(pmask_row_ptr + vb * WORDS_PER_BLK + w_offs)
-                            prompt_mask = ((packed[:, None] & bit_masks) != 0).reshape(BLOCK_SIZE)
-                            factor = tl.where(logits > 0.0, inv_rep, rep_penalty)
-                            logits = tl.where(prompt_mask | out_mask, logits * factor, logits)
-                            tl.store(logits_row_ptr + block, logits)
-                        for vb in tl.range(tl.maximum(lo, hi_full), hi):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            mask = block < vocab_size
-                            logits = tl.load(logits_row_ptr + block, mask=mask).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block, mask=mask, other=0)
-                            out_mask = counts != 0
-                            w_idx = vb * WORDS_PER_BLK + w_offs
-                            packed = tl.load(pmask_row_ptr + w_idx, mask=w_idx < num_words, other=0)
-                            prompt_mask = ((packed[:, None] & bit_masks) != 0).reshape(BLOCK_SIZE)
-                            factor = tl.where(logits > 0.0, inv_rep, rep_penalty)
-                            logits = tl.where(prompt_mask | out_mask, logits * factor, logits)
-                            tl.store(logits_row_ptr + block, logits, mask=mask)
+                        _apply_penalties_slice(
+                            logits_row_ptr, counts_row_ptr, pmask_row_ptr,
+                            lo, hi_full, hi, blk_offs, w_offs, bit_masks,
+                            vocab_size, num_words, rep_penalty, inv_rep,
+                            freq_penalty, pres_penalty,
+                            WORDS_PER_BLK=WORDS_PER_BLK, BLOCK_SIZE=BLOCK_SIZE,
+                            USE_REP=True, USE_FREQ=False, USE_PRES=False,
+                        )
                 else:
                     if use_freq and (not use_pres):
-                        for vb in tl.range(lo, hi_full):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            logits = tl.load(logits_row_ptr + block).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block)
-                            logits -= freq_penalty * counts.to(tl.float32)
-                            tl.store(logits_row_ptr + block, logits)
-                        for vb in tl.range(tl.maximum(lo, hi_full), hi):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            mask = block < vocab_size
-                            logits = tl.load(logits_row_ptr + block, mask=mask).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block, mask=mask, other=0)
-                            logits -= freq_penalty * counts.to(tl.float32)
-                            tl.store(logits_row_ptr + block, logits, mask=mask)
+                        _apply_penalties_slice(
+                            logits_row_ptr, counts_row_ptr, pmask_row_ptr,
+                            lo, hi_full, hi, blk_offs, w_offs, bit_masks,
+                            vocab_size, num_words, rep_penalty, inv_rep,
+                            freq_penalty, pres_penalty,
+                            WORDS_PER_BLK=WORDS_PER_BLK, BLOCK_SIZE=BLOCK_SIZE,
+                            USE_REP=False, USE_FREQ=True, USE_PRES=False,
+                        )
                     elif use_pres and (not use_freq):
-                        for vb in tl.range(lo, hi_full):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            logits = tl.load(logits_row_ptr + block).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block)
-                            logits = tl.where(counts != 0, logits - pres_penalty, logits)
-                            tl.store(logits_row_ptr + block, logits)
-                        for vb in tl.range(tl.maximum(lo, hi_full), hi):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            mask = block < vocab_size
-                            logits = tl.load(logits_row_ptr + block, mask=mask).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block, mask=mask, other=0)
-                            logits = tl.where(counts != 0, logits - pres_penalty, logits)
-                            tl.store(logits_row_ptr + block, logits, mask=mask)
+                        _apply_penalties_slice(
+                            logits_row_ptr, counts_row_ptr, pmask_row_ptr,
+                            lo, hi_full, hi, blk_offs, w_offs, bit_masks,
+                            vocab_size, num_words, rep_penalty, inv_rep,
+                            freq_penalty, pres_penalty,
+                            WORDS_PER_BLK=WORDS_PER_BLK, BLOCK_SIZE=BLOCK_SIZE,
+                            USE_REP=False, USE_FREQ=False, USE_PRES=True,
+                        )
                     else:
-                        for vb in tl.range(lo, hi_full):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            logits = tl.load(logits_row_ptr + block).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block)
-                            logits -= freq_penalty * counts.to(tl.float32)
-                            logits = tl.where(counts != 0, logits - pres_penalty, logits)
-                            tl.store(logits_row_ptr + block, logits)
-                        for vb in tl.range(tl.maximum(lo, hi_full), hi):
-                            block = vb * BLOCK_SIZE + blk_offs
-                            mask = block < vocab_size
-                            logits = tl.load(logits_row_ptr + block, mask=mask).to(tl.float32)
-                            counts = tl.load(counts_row_ptr + block, mask=mask, other=0)
-                            logits -= freq_penalty * counts.to(tl.float32)
-                            logits = tl.where(counts != 0, logits - pres_penalty, logits)
-                            tl.store(logits_row_ptr + block, logits, mask=mask)
+                        _apply_penalties_slice(
+                            logits_row_ptr, counts_row_ptr, pmask_row_ptr,
+                            lo, hi_full, hi, blk_offs, w_offs, bit_masks,
+                            vocab_size, num_words, rep_penalty, inv_rep,
+                            freq_penalty, pres_penalty,
+                            WORDS_PER_BLK=WORDS_PER_BLK, BLOCK_SIZE=BLOCK_SIZE,
+                            USE_REP=False, USE_FREQ=True, USE_PRES=True,
+                        )
             else:
                 for vb in tl.range(lo, hi):
                     vb_start = vb * BLOCK_SIZE
@@ -332,7 +402,7 @@ def _penalties_kernel(
                     counts = tl.load(counts_row_ptr + block, mask=mask, other=0)
                     for prev_pos in tl.range(pos):
                         prev_tok = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
-                        if (prev_tok >= vb_start) and (prev_tok < vb_end):
+                        if (prev_tok >= vb_start) & (prev_tok < vb_end):
                             counts = counts + (block == prev_tok).to(tl.int32)
                     out_mask = counts != 0
                     if use_rep:
@@ -363,7 +433,7 @@ def apply_penalties(
     if num_tokens == 0 or vocab_size == 0:
         return
 
-    if _disable_penalties_opt():
+    if envs.VLLM_ASCEND_DISABLE_PENALTIES_OPT:
         BLOCK_SIZE = 4096
         num_vocab_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
         vocab_grid_size = min(num_vocab_blocks, 65535 // num_tokens)
