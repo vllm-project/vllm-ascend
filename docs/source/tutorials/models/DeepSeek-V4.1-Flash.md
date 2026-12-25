@@ -3645,6 +3645,13 @@ For common environment, installation, and parameter issues, refer to the
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 
+### 10.4 Why does `vllm serve` reject `--swa-bounded-replay` or `--no-swa-bounded-replay`?
+
+An `unrecognized arguments` error can occur when the installed vLLM version
+predates these flags. Run `vllm serve --help=all` in the same environment.
+If neither flag is listed, use the launch commands from the documentation
+for your vLLM Ascend release. For example, the v0.30.0 commands omit both flags.
+
 ## 11 Limitations
 
 - The documented A3 deployments use either one server in colocated mode or two
