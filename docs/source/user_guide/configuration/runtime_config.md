@@ -19,7 +19,7 @@ Startup keys (`runtime_config_path`, `runtime_config_hot_reload`, overlay dict) 
 | `report` | object | see below | Report content and truncation |
 | `detector` | object | see below | Detector sections + shared flags |
 
-Hot-reload is **startup-only** (`additional_config.runtime_config_hot_reload`); it is not a JSON field. Sync transport is fixed: **last-PP × all TP** use the merged due bus; other processes poll this JSON file. Finally, restoring a valid configuration with different contents takes effect on the next reload, even if the replacement preserves an older modification time.
+Hot-reload is **startup-only** (`additional_config.runtime_config_hot_reload`); it is not a JSON field. Sync transport is fixed: **last-PP × all TP** use the merged due bus; other processes poll this JSON file. In addition, restoring a valid configuration with different contents takes effect on the next reload, even if the replacement preserves an older modification time.
 
 ## actions
 
@@ -98,11 +98,6 @@ Each nested detector section supports:
 | `len_low_threshold` | float | `1.4` | Length ratio at low rate |
 | `high_threshold` | float | `0.96` | High acceptance rate threshold |
 | `len_high_threshold` | float | `2.8` | Length ratio at high rate |
-
-Hard constraints: `low_threshold < high_threshold` and
-`len_low_threshold < len_high_threshold`. A config update that violates
-either is **rejected as a whole** at load / reload (previous values are
-kept, an error is logged, and the update is not half-applied).
 
 Per-req INFO short-log throttle is a fixed internal interval (2s), not a JSON field.
 
