@@ -20,10 +20,9 @@ enum Extra : int {
   UniqueCount,
   TokenOwnerOff,
   ExchangeTokens,
-  ExchangeOrigCols,
-  UnsortedRowMask
+  ExchangeOrigCols
 };
-static_assert(UnsortedRowMask < kDescriptorWords);
+static_assert(ExchangeOrigCols < kDescriptorWords);
 // UB offsets are in 32-bit words relative to storage, after Params.
 // [0, MergeScratch)       input selections, then column routes
 // [MergeScratch, AboveCutoff)  page tables and merge lists, then rank index,
@@ -182,6 +181,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void verify_or_sort_batch(P
                                                                                int batchStart, int batchRows) {
   constexpr int kMaxMrgSortToken = 1 << 21;
   const int tid = threadIdx.x;
+  if (batchStart == 0 && tid < 8) scratch[RowCount + tid] = 0;
   if (tid < 8) scratch[ScanTmp + 24 + tid] = 0;
   asc_syncthreads();
   for (int r = 0; r < batchRows; ++r) {
@@ -271,7 +271,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void verify_or_sort_batch(P
       scratch[ValidColumns + globalRow] = validTotal;
       scratch[ScanTmp + 4 * r + 1] = validTotal;
       scratch[ScanTmp + 4 * r + 2] = validTotal;
-      params[UnsortedRowMask] |= (1ULL << globalRow);
+      scratch[RowCount + globalRow] = 1;
     }
     asc_syncthreads();
   }
@@ -1453,7 +1453,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
     const int bias = prior - scratch[Prefix + row * 64];
     const int colStep = 1 << shift;
     const int colInit = begin + (tid & (colStep - 1));
-    const bool unsortedRow = ((params[UnsortedRowMask] >> row) & 1ULL) != 0;
+    const bool unsortedRow = scratch[RowCount + row] != 0;
     GlobalRows origColsRow = unsortedRow ? ((GlobalRows)params[ExchangeOrigCols] + row * kTopK) : nullptr;
     if (useCachedTokens) {
       for (int col = colInit; col < end; col += colStep) {
@@ -1629,7 +1629,6 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
   auto scratch = (LocalWords)storage.GetPhyAddr();
   const int teamSize = params[CoresPerRequest], rank = block % teamSize, request = block / teamSize;
   params[CoreRank] = rank;
-  params[UnsortedRowMask] = 0;
   auto mem = storage.ReinterpretCast<int32_t>();
   // Unassigned teams join the barrier without reading request data.
   const bool active = request < int(params[Requests]);
@@ -1646,8 +1645,7 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
     const int rawEnd = scratch[ScanTmp + 9];
     const int end = validRows < rawEnd ? validRows : rawEnd;
     const int state = scratch[ScanTmp + 16];
-    const int capRows = int(params[Capacity]) / kTopK;
-    const int maxRows = 8 < capRows ? 8 : capRows;
+    constexpr int maxRows = MergeScratch / kTopK;
     params[ActiveRows] = validRows;
     params[FirstRow] = first;
     params[RowLimit] = end;
