@@ -371,29 +371,15 @@ def test_capacity_error_keeps_reader_closable(rdma, monkeypatch):
     ],
 )
 @pytest.mark.parametrize("close_fails", [False, True])
-def test_model_init_failure_retires_attached_reader(rdma, monkeypatch, reader_path, close_fails):
+def test_model_init_failure_retires_attached_reader(rdma, reader_io, reader_path, close_fails):
     path = Path(rdma.__file__).resolve().parents[1] / "engram_lifecycle.py"
     spec = importlib.util.spec_from_file_location("engram_lifecycle_test", path)
     assert spec is not None and spec.loader is not None
     lifecycle = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lifecycle)
-    calls = []
-    reader = object.__new__(rdma.RemoteReader)
-    reader.closed = reader.failed = False
-    reader._operation_lock = threading.Lock()
-    reader._last_use = None
-    reader.engine = SimpleNamespace(close=lambda: calls.append("engine.close"))
-    reader.wire = SimpleNamespace(close=lambda: calls.append("wire.close"))
-    reader.buffer = object()
-    reader.generation = "generation"
-
-    def send(wire, message):
-        calls.append("lease.close")
-        if close_fails:
-            raise OSError("connection lost")
-
-    monkeypatch.setattr(rdma, "_send", send)
-    monkeypatch.setattr(rdma, "_receive", lambda wire: {"closed": True})
+    lib, events, wires = reader_io
+    lib.fail_send = close_fails
+    reader = rdma.RemoteReader("model", "owner:1", capacity=1)
 
     class Model:
         @lifecycle.close_engram_on_init_failure(reader_path)
@@ -406,18 +392,13 @@ def test_model_init_failure_retires_attached_reader(rdma, monkeypatch, reader_pa
             setattr(current, reader_path[-1], reader)
             raise ValueError("original model error")
 
-    try:
-        with pytest.raises(ValueError, match="original model error"):
-            Model()
-        assert calls[:2] == ["engine.close", "lease.close"]
-        assert reader.failed is close_fails
-        assert reader.closed is not close_fails
-        if close_fails:
-            assert reader in rdma._held_readers
-        else:
-            assert calls[-1] == "wire.close"
-    finally:
-        rdma._held_readers.discard(reader)
+    with pytest.raises(ValueError, match="original model error"):
+        Model()
+    assert events == [("attach", 0), "engine-close", ("close", 0)]
+    assert reader.failed is close_fails
+    assert reader.closed is not close_fails
+    assert reader.buffer is None and wires[0].fileno() == -1
+    assert reader not in rdma._held_readers
 
 
 def test_model_init_cleanup_ignores_unattached_and_success(rdma):
@@ -464,6 +445,7 @@ def test_lookup_plan_accepts_larger_capacity_and_rejects_overflow(rdma):
     "backend,options,device_roce",
     [
         ("a2", ["--listen-port", "26666"], True),
+        ("a2", ["--local-comm-res", ""], True),
         ("a2", ["--local-comm-res", "device.json"], False),
         ("a5", [], False),
         ("a5", ["--fabric", "ub"], False),
@@ -745,7 +727,15 @@ def reader_io(rdma, monkeypatch):
             )
         else:
             assert message == {"op": "close", "generation": str(index)}
+            if lib.fail_send:
+                raise OSError("connection lost")
             replies[wire] = {"closed": index != lib.fail_ack_at}
+
+    def receive(wire):
+        reply = replies.pop(wire)
+        if "closed" in reply and lib.timeout_on_close:
+            raise TimeoutError("owner did not reply")
+        return reply
 
     def create(*args):
         args[-1]._obj.value = 1
@@ -757,6 +747,8 @@ def reader_io(rdma, monkeypatch):
 
     lib.owner_count = 3
     lib.fail_close = False
+    lib.fail_send = False
+    lib.timeout_on_close = False
     lib.fail_ack_at = None
     lib.engram_hixl_create_v2.side_effect = create
     lib.engram_hixl_register.return_value = 0
@@ -766,7 +758,7 @@ def reader_io(rdma, monkeypatch):
     monkeypatch.setattr(rdma.ctypes, "CDLL", lambda path: lib)
     monkeypatch.setattr(rdma.socket, "create_connection", connect)
     monkeypatch.setattr(rdma, "_send", send)
-    monkeypatch.setattr(rdma, "_receive", replies.pop)
+    monkeypatch.setattr(rdma, "_receive", receive)
     yield lib, events, wires
     for wire in wires:
         wire.close()
@@ -774,9 +766,11 @@ def reader_io(rdma, monkeypatch):
 
 
 @pytest.mark.parametrize("sharded", [False, True])
-def test_engine_init_failure_retires_first_lease(rdma, reader_io, sharded):
+@pytest.mark.parametrize("timeout_on_close", [False, True])
+def test_engine_init_failure_retires_first_lease(rdma, reader_io, sharded, timeout_on_close):
     lib, events, wires = reader_io
     lib.owner_count = 2 if sharded else 1
+    lib.timeout_on_close = timeout_on_close
     lib.engram_hixl_create_v2.side_effect = None
     lib.engram_hixl_create_v2.return_value = 1
     lib.engram_hixl_error.return_value = b"HIXL Initialize failed"
@@ -805,7 +799,7 @@ def test_connect_failure_rolls_back_attached_leases(rdma, reader_io, owners, cle
     expected = [] if lib.fail_close else [("close", i) for i in range(owners)]
     assert events == [("attach", i) for i in range(owners)] + ["engine-close", *expected]
     held = {reader.generation for reader in rdma._held_readers}
-    assert held == {None: set(), "close": {"0", "1"}, "ack": {"0"}}[cleanup_error]
+    assert held == ({"0", "1"} if cleanup_error == "close" else set())
     assert all(reader.failed and reader.buffer is not None for reader in rdma._held_readers)
     assert {str(i) for i, wire in enumerate(wires) if wire.fileno() != -1} == held
 
@@ -867,28 +861,28 @@ def test_batch_reader_falls_back_without_touching_transport(rdma):
     assert reader.lookup_layers(tables, hashes, None) is None
 
 
-def test_close_fences_only_owned_buffer_before_retiring_lease(rdma, monkeypatch):
-    order = []
-    reader = object.__new__(rdma.RemoteReader)
-    reader.closed = False
-    reader.failed = False
-    reader._operation_lock = threading.Lock()
-    reader._last_use = SimpleNamespace(synchronize=lambda: order.append("last_use"))
-    reader.engine = SimpleNamespace(close=lambda: order.append("engine"))
-    reader.wire = SimpleNamespace(close=lambda: order.append("wire"))
-    reader.generation = "generation"
-    reader.buffer = object()
+@pytest.mark.parametrize("fence_fails", [False, True])
+def test_close_fences_only_owned_buffer_before_retiring_lease(rdma, reader_io, fence_fails):
+    _, events, wires = reader_io
+    reader = rdma.RemoteReader("model", "owner:1", capacity=1)
 
-    def no_device_fence():
-        raise AssertionError("unrelated device work must not gate lease retirement")
+    def synchronize():
+        events.append("last_use")
+        if fence_fails:
+            raise RuntimeError("buffer still in use")
 
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(synchronize=no_device_fence), raising=False)
-    monkeypatch.setattr(rdma, "_send", lambda *args: order.append("owner_close"))
-    monkeypatch.setattr(rdma, "_receive", lambda *args: {"closed": True})
+    reader._last_use = SimpleNamespace(synchronize=synchronize)
+    if fence_fails:
+        with pytest.raises(RuntimeError, match="buffer still in use"):
+            reader.close()
+        assert events == [("attach", 0), "last_use"]
+        assert reader in rdma._held_readers and reader.buffer is not None
+        assert wires[0].fileno() != -1
+        return
     reader.close()
     reader.close()
-    assert order == ["last_use", "engine", "owner_close", "wire"]
-    assert reader.closed and reader.buffer is None
+    assert events == [("attach", 0), "last_use", "engine-close", ("close", 0)]
+    assert reader.closed and reader.buffer is None and wires[0].fileno() == -1
 
 
 def test_failed_read_retains_buffer_and_rejects_reuse(rdma, monkeypatch):
@@ -1017,13 +1011,17 @@ def test_sharded_reader_rejects_fewer_than_two_endpoints(rdma, endpoints):
 
 
 def test_sharded_reader_retires_later_owners_after_partial_close(rdma, reader_io):
-    lib, events, _ = reader_io
+    lib, events, wires = reader_io
     lib.fail_ack_at = 1
     reader = rdma.ShardedRemoteReader("model", ["a:1", "b:2", "c:3"], capacity=16)
     with pytest.raises(RuntimeError, match="owner did not retire"):
         reader.close()
     assert events[3:] == ["engine-close", ("close", 0), ("close", 1), ("close", 2)]
     assert reader.readers[0].closed and reader.readers[2].closed
-    assert not reader.readers[1].closed and reader.readers[1] in rdma._held_readers
+    assert not reader.readers[1].closed and reader.readers[1].failed
+    assert all(shard.buffer is None for shard in reader.readers)
+    assert all(wire.fileno() == -1 for wire in wires) and not rdma._held_readers
+    with pytest.raises(RuntimeError, match="external recovery"):
+        reader.close()
     with pytest.raises(RuntimeError, match="failed or closed"):
         reader._lookup([], [], [], [])
