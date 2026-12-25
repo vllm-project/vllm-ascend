@@ -338,6 +338,9 @@ def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("kv_transfer", [False, True])
 def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_size, packed, kv_transfer):
+    from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+
     from tests import kv_cache_utils as cache_storage
 
     runtime.cache_config.block_size = block_size
@@ -425,6 +428,12 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     expected[index_start : index_start + data_bytes].view(data.dtype).fill_(3)
     expected[index_start + data_bytes : index_start + data_bytes + scale_bytes].view(scales.dtype).fill_(5)
     torch.testing.assert_close(backing, expected)
+
+    pages = [caches.memory.span_view(span, planned.num_blocks) for span in caches.memory.segments]
+    assert sum(page.numel() for page in pages) == backing.numel()
+    copy_kv_cache_blocks_inplace(pages, planned.num_blocks, [KVCacheBlockCopy(src_block_id=0, dst_block_id=1)])
+    assert torch.equal(data[1], data[0]) and torch.equal(scales[1], scales[0])
+    assert torch.equal(views[folded][1], views[folded][0])
 
 
 def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(runtime, monkeypatch):

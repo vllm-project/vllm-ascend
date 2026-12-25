@@ -2,7 +2,7 @@
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
@@ -30,6 +30,20 @@ if TYPE_CHECKING:
 
 # One buffer for the current layer and one for the next layer's prefetch.
 KVPP_SCRATCH_BUFFER_COUNT = 2
+
+
+def expand_layerwise_aliases(config: KVCacheConfig) -> list[KVCacheTensor]:
+    """Represent a shared slot with one positive-stride descriptor per alias."""
+    tensors = []
+    for tensor in config.kv_cache_tensors:
+        if tensor.layer_stride:
+            tensors.append(tensor)
+        else:
+            tensors.extend(
+                replace(tensor, layers=[name], layer_stride=tensor.block_stride * config.num_blocks)
+                for name in tensor.layers
+            )
+    return tensors
 
 
 def get_layer_kv_cache_specs(

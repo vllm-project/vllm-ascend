@@ -23,7 +23,7 @@ from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.model_executor.models.utils import PPMissingLayer
@@ -194,9 +194,6 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             if hasattr(layer, "linear_attn"):
                 layer.linear_attn.use_contiguous_conv_indices = True
                 layer.linear_attn.use_packed_gdn = True
-                # QSA lays the GDN states out in separate regions of its shared slot.
-                if getattr(vllm_config.attention_config, "hisparse_config", None) is None:
-                    layer.linear_attn.bind_kv_cache = AttentionLayerBase.bind_kv_cache.__get__(layer.linear_attn)
         if use_pcp:
             from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
 

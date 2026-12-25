@@ -124,7 +124,14 @@ from .c8_formats import (
     uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
-from .cache_config import is_qsa_hisparse_enabled, make_qsa_indexer_views, use_hnd_kv_cache_layout
+from .cache_config import (
+    QSA_INDEXER_KERNEL_BLOCK_SIZE,
+    is_qsa_hisparse_enabled,
+    make_qsa_indexer_views,
+    qsa_cache_views,
+    qsa_page_views,
+    use_hnd_kv_cache_layout,
+)
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
@@ -231,7 +238,6 @@ except ImportError:  # pragma: no cover - CPU-only import environments
 # carries the resulting valid-type/misc ignores.
 UpstreamQSABackend = upstream_qsa.Qwen4ExpQSABackend  # type: ignore[attr-defined]
 
-QSA_INDEXER_KERNEL_BLOCK_SIZE = 512
 # Single-request TND grouped-query tiling bounds for A2/A3 CANN INT8 GBSA (`quant_mode=7`).
 # Below 512 query tokens per-row GBSA dispatch avoids grouped-tiling overhead; above
 # 10,240 KV tokens the prefill-only producer runs Union BF16 pages (or per-row fallback).
@@ -2110,7 +2116,11 @@ def _large_indexer_pages_allowed(vllm_config: VllmConfig | None) -> bool:
 
 class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
     def bind_kv_cache(self, page):
-        self.kv_cache = make_qsa_indexer_views(page)
+        if page.dtype == torch.uint8:
+            _, spans, blocks, _ = self.qsa_page_layout
+            self.kv_cache = make_qsa_indexer_views(page, qsa_page_views(page, spans, blocks))
+        else:
+            self.kv_cache = page.transpose(1, 2)
 
     def __init__(self, *, vllm_config: VllmConfig, **kwargs) -> None:
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
@@ -2744,14 +2754,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         )
 
     def bind_kv_cache(self, kv_cache: QSAKVCache | torch.Tensor) -> None:
-        # Quantized scale regions are resolved with the model's shared slab.
-        if (
-            isinstance(kv_cache, torch.Tensor)
-            and kv_cache.ndim == 4
-            and layer_kv_format(self) is not QSAKVCacheFormat.BF16
-        ):
-            self.kv_cache = kv_cache
-            return
+        if isinstance(kv_cache, torch.Tensor) and (plan := getattr(self, "qsa_page_layout", None)) is not None:
+            spec, spans, blocks, layout = plan
+            kv_cache = qsa_cache_views(kv_cache, spec, qsa_page_views(kv_cache, spans, blocks), layout)
         if layer_kv_format(self).is_mx:
             QSAMXFPVScale.bind(self, kv_cache)
             return

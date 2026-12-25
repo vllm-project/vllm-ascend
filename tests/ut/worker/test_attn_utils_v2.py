@@ -31,7 +31,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils as worker_utils
 from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
-from vllm.v1.worker.utils import AttentionGroup, customize_layer_config
+from vllm.v1.worker.utils import AttentionGroup, customize_layer_config, prepare_kernel_block_sizes
 
 from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import (
@@ -96,7 +96,6 @@ from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
 from vllm_ascend.models.kv_cache_config_builder import _get_kv_cache_config_deepseek_v4_main
 from vllm_ascend.utils import enable_sfa, get_kv_cache_tensor_layers, vllm_version_is
-from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 from vllm_ascend.worker.v2 import model_runner as v2_model_runner
 from vllm_ascend.worker.v2 import utils as v2_utils
@@ -977,6 +976,10 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
         (base,) = caches.memory.base_tensors
         assert caches.memory.registration_tensors[0][0] is base
         assert base.nbytes == backing_size
+        # The two large layers alias one slot. MTP owns a separate trailing slot.
+        assert len(caches.memory.segments) == 3
+        assert caches.memory.layer_spans[large_name] == caches.memory.layer_spans[aliased_large_name]
+        assert caches.memory.layer_spans[mtp_name][0] in caches.memory.segments
         for name, (view,) in caches.items():
             (span,) = caches.memory.layer_spans[name]
             assert caches.memory.address(span) == view.data_ptr()
@@ -1253,8 +1256,6 @@ def test_get_kv_cache_spec_without_hisparse_config(monkeypatch, config):
 def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
     monkeypatch, hisparse_enabled, supported_width, has_state_padding
 ):
-    from vllm.v1.hisparse import binding as upstream_binding
-
     from tests.ut.kvpp_utils import make_layer_cache_configs
     from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
     from vllm_ascend.hisparse import binding as ascend_binding
@@ -1311,7 +1312,7 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
     align = MagicMock(wraps=ascend_binding.align_hisparse_indexer_specs)
     monkeypatch.setattr(ascend_binding, "align_hisparse_indexer_specs", align)
     resolved = MagicMock(side_effect=resolve)
-    monkeypatch.setattr(upstream_binding, "resolve_hisparse_specs", resolved)
+    monkeypatch.setattr(upstream_attn_utils, "resolve_hisparse_specs", resolved)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
     cache_config = SimpleNamespace()
     if has_state_padding:
@@ -1324,7 +1325,7 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
     if not supported_width:
         with pytest.raises(ValueError, match="Ascend HiSparse C8 layer main requires"):
             get_kv_cache_spec(config)
-        resolved.assert_not_called()
+        resolved.assert_called_once()
         return
 
     configs = get_kv_cache_layer_configs(config)
@@ -1989,7 +1990,7 @@ def test_prepare_kernel_block_sizes_uses_logical_size_for_dsv4():
     assert upstream_attn_utils.prepare_kernel_block_sizes(kv_cache_config, attn_groups) == [spec.block_size]
 
 
-def test_prepare_ascend_kernel_block_sizes_splits_alias_layouts():
+def test_prepare_kernel_block_sizes_splits_alias_layouts():
     """Layerwise alias layouts must keep their kernel block split (#57169)."""
     spec = _make_dsv4_mla_spec(256, 4)
     layer_names = ["model.layers.0.self_attn"]
@@ -2022,7 +2023,11 @@ def test_prepare_ascend_kernel_block_sizes_splits_alias_layouts():
             kv_cache_config.kv_cache_tensors.append(
                 KVCacheTensor(size=2 * page_bytes, layers=layer_names, layer_stride=0, block_stride=page_bytes)
             )
-        sizes = prepare_ascend_kernel_block_sizes(kv_cache_config, attn_groups)
+        from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases
+
+        tensors = expand_layerwise_aliases(kv_cache_config)
+        assert all(t.layer_stride > 0 for t in tensors)
+        sizes = prepare_kernel_block_sizes(replace(kv_cache_config, kv_cache_tensors=tensors), attn_groups)
         assert len(kv_cache_config.kv_cache_tensors) == 1 + int(with_alias)
         return sizes
 

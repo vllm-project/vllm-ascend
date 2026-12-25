@@ -281,6 +281,10 @@ def test_runner_materializes_three_recover_views_without_aliasing(monkeypatch):
     assert checkpoint.offset + checkpoint.page_size_bytes <= replay.offset
     assert replay.offset + replay.page_size_bytes <= slot.page_size_bytes
 
+    spans = caches.memory.layer_spans[layer]
+    assert [span.offset for span in spans] == [conv.offset, checkpoint.offset, replay.offset]
+    assert all(span.block_stride == slot.block_stride for span in spans)
+    assert sum(s.offset == slot.offset for s in caches.memory.segments) == 1
     views = caches[layer]
     assert views[2].dtype == torch.float32
     for view, region in zip(views, (conv, checkpoint, replay), strict=True):
@@ -1357,10 +1361,9 @@ def test_qsa_hisparse_dense_mtp_draft_preserves_blnhc_layout():
     [(256, 128), (384, 128), (768, 128), (512, 512)],
 )
 def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manager_block_size, kernel_block_size):
-    from vllm.v1.worker.utils import AttentionGroup
+    from vllm.v1.worker.utils import AttentionGroup, prepare_kernel_block_sizes
 
     from vllm_ascend.models.qwen4_exp import qsa
-    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     groups, runtime_config = _qsa_page_test_config(manager_block_size)
     config = get_qwen4_exp_kv_cache_config(runtime_config, groups, 10**9, num_blocks=3)
@@ -1392,6 +1395,8 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     if kernel_block_size == 512:
         assert group.backend is qsa.AscendQSACompressedKeyBackend
         assert pcp_layer.get_attn_backend() is qsa.AscendPCPQSACompressedKeyBackend
+        attn_groups[0].backend = qsa.AscendQSABackend
+        block_sizes = prepare_kernel_block_sizes(config, [[g] for g in attn_groups])
         assert block_sizes[2] == manager_block_size
     else:
         assert group.backend is qsa.AscendQSAIndexerBackend
@@ -1532,10 +1537,9 @@ def test_compressed_key_cache_follows_aligned_runtime_block_size(
 
 
 def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compressed_cache_cls):
-    from vllm.v1.worker.utils import AttentionGroup, select_common_block_size
+    from vllm.v1.worker.utils import AttentionGroup, prepare_kernel_block_sizes, select_common_block_size
 
     from vllm_ascend.models.qwen4_exp import qsa
-    from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 
     specs = {name: group.kv_cache_spec for group in groups for name in group.layer_names}
     owners = _prepare_qsa_composite_groups(specs)
@@ -1572,7 +1576,7 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
             backend = layers[name].get_attn_backend()
             by_backend.setdefault((backend, spec), AttentionGroup(backend, [], spec, i)).layer_names.append(name)
         grouped.append(list(by_backend.values()))
-    block_sizes = prepare_ascend_kernel_block_sizes(config, grouped)
+    block_sizes = prepare_kernel_block_sizes(config, grouped)
     attn_groups = [group for group_list in grouped for group in group_list]
     for group in attn_groups:
         kernel_size = select_common_block_size(

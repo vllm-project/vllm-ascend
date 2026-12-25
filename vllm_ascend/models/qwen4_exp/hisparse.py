@@ -3,16 +3,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import cast
 
 import torch
 import torch_npu
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.models.qwen4_exp.common import qsa_indexer
 from vllm.models.qwen4_exp.common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
@@ -123,24 +119,6 @@ class AscendQSAHiSparseBackend(AscendQSABackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return (KVCacheLayout.BLNHC,)
-
-
-def bind_qsa_hisparse_kv_caches(forward_context: dict[str, AttentionLayerBase], layer_names: Iterable[str]) -> None:
-    """Expose each side cache's layer view without changing the connector's allocation."""
-    for layer_name in layer_names:
-        # Connector-only allocations have no layer. Use the views that already
-        # carry the kernel block remapping for the layers that do exist.
-        layer = forward_context.get(layer_name)
-        kv_cache = getattr(layer, "kv_cache", None)
-        if not isinstance(kv_cache, torch.Tensor):
-            continue
-        if isinstance(layer, MambaBase) or (
-            isinstance(layer, AscendQwen4ExpQSAAttention) and getattr(layer, "hisparse_cache", None) is None
-        ):
-            layer.bind_kv_cache(kv_cache)
-        elif isinstance(layer, (qsa_indexer.QSARawKeyCache, qsa_indexer.QSACompressedKeyCache)):
-            if kv_cache.ndim == 4 and kv_cache.shape[1] == 1:
-                layer.bind_kv_cache(kv_cache)
 
 
 def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> None:

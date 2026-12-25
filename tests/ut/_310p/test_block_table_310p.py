@@ -83,7 +83,7 @@ def test_attention_metadata_uses_preexpanded_310p_block_table(_pin_memory, for_c
         kernel_block_size=64,
         metadata_builders=[builder],
     )
-    builder.block_table_is_kernel_granular = True
+    group.kernel_block_size = None
 
     if for_capture:
         group.build_metadata_for_cudagraph_capture(common_metadata)

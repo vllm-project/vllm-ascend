@@ -135,8 +135,8 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.kv_cache_placement import get_layer_kv_cache_specs
-from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
+from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases, get_layer_kv_cache_specs
+from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_metadata import (
     adapt_kv_cache_layer_configs,
@@ -195,7 +195,6 @@ class NPUModelRunner(GPUModelRunner):
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
-        self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -513,11 +512,25 @@ class NPUModelRunner(GPUModelRunner):
         window = registry.activate() if registry is not None else nullcontext()
         if getattr(self, "speculator", None) is not None:
             self.speculator.pcp_manager = self.pcp_manager
+        from vllm_ascend.models.qwen4_exp.cache_config import Qwen4KVCacheConfig
+
+        if isinstance(kv_cache_config, Qwen4KVCacheConfig):
+            kv_cache_config.prepare_layers(
+                self.compilation_config.static_forward_context, self.cache_config.get_resolved_kv_cache_layout()
+            )
         with window:
             super().initialize_kv_cache(
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
+
+        # Copy each device slot once, including aliased V4 layers and MTP pages.
+        if (memory := getattr(getattr(self, "kv_caches_by_layer", None), "memory", None)) is not None:
+            self.kv_caches = [
+                memory.span_view(s, kv_cache_config.num_blocks)
+                for s in memory.segments
+                if s.pool == 0 and memory.base_tensors[0].device == self.device
+            ]
 
     def _has_target_flashmla_attention(self) -> bool:
         # Draft attention has its own graph dispatch. Only target layers may
@@ -535,9 +548,8 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
-        self._cow_page_views = {}
         # Match V1's physical buffer plan without mutating the scheduler's
-        # logical cache configuration. Allocation must honor zero-stride aliases.
+        # logical cache configuration.
         kv_cache_config = deepcopy(kv_cache_config)
         sparse_cfg = self.ascend_config.sparse_kv_offload_config
         configure_dspark_kv_transfer(
@@ -552,6 +564,7 @@ class NPUModelRunner(GPUModelRunner):
         )
         reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
         if reuse_layout is not None:
+            kv_cache_config.kv_cache_tensors = expand_layerwise_aliases(kv_cache_config)
             persistent_draft_names = resident_draft_names.union(
                 getattr(kv_cache_config, "dspark_draft_layer_names", ()),
                 getattr(kv_cache_config, "dflash_draft_layer_names", ()),
@@ -688,9 +701,6 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
         expert_offload.shutdown(self)
-        cow_page_views = getattr(self, "_cow_page_views", None)
-        if cow_page_views is not None:
-            cow_page_views.clear()
 
         model = getattr(self, "model", None)
         # Include private/shared UVA owners, which have no MemFabric client.
@@ -981,18 +991,6 @@ class NPUModelRunner(GPUModelRunner):
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
-
-    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
-        if not scheduler_output.kv_cache_block_copies:
-            return super().update_requests(scheduler_output)
-        with defer_grouped_kv_cache_copies(
-            scheduler_output,
-            getattr(self, "kv_cache_config", None),
-            getattr(self, "kv_caches_by_layer", None),
-            getattr(self, "replayssm_block_copy_tensors", None),
-            getattr(self, "_cow_page_views", None),
-        ):
-            super().update_requests(scheduler_output)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)

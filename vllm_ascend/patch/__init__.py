@@ -793,56 +793,7 @@
 #
 # ** 22. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.attn_utils.resolve_hisparse_specs`
-#    Why:
-#       HiSparse derives hot pages from C8 source rows that require Ascend tile alignment.
-#    How:
-#       Adapt the collector's HiSparse resolver to align sources before Core resolution
-#       and finalize indexer and recurrent layouts afterwards.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/61452
-#    Future Plan:
-#       Remove when Core supports backend-specific HiSparse source and indexer alignment.
-#
-#   2. `DeepseekV32IndexerCache.get_attn_backend`
-#    Why:
-#       SFA indexer cache layers require the Ascend cache-only backend;
-#       the upstream indexer backend is GPU-specific.
-#    How：
-#       Route SFA indexer cache layers to the existing
-#       `AscendSFAIndexerBackend`, or `AscendHiSparseIndexerBackend` when
-#       HiSparse is enabled. The model wrapper uses the cache's backend choice.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm-ascend/pull/13069
-#    Future Plan:
-#       Remove this patch once upstream adds a backend hook for KV cache spec
-#       construction or v2 worker no longer depends on the shared v1 helper.
-#
-#   3. `vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes`
-#    Why:
-#       vLLM #57169 stops splitting a cache group whose KV tensors are
-#       block-outermost packed (`block_stride > layer_stride`). Ascend layerwise
-#       reuse aliases layers inside one physical slot (`layer_stride == 0`), so
-#       the group silently keeps the manager block size while NoPE SFA
-#       addresses 256-token blocks although its backend, metadata builder and
-#       block table all expect 128-token kernel blocks, so KV is read wrong.
-#    How：
-#       Re-run the selection with an alias-aware packing check
-#       (`0 < layer_stride < block_stride`) so alias layouts still split.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/57169
-#    Future Plan:
-#       Remove this patch once upstream stops treating alias layouts as packed.
-#
-#   4. `vllm.v1.worker.utils.AttentionGroup._with_kernel_block_table`
-#    Why:
-#       310P V2 already supplies kernel block IDs.
-#    How:
-#       Skip expansion for groups marked as kernel-granular.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/57169
-#    Future Plan:
-#       Remove when 310P target and draft paths supply manager block IDs.
+#   The Transformers attention registration handles non-contiguous layouts.
 #
 # ** 23. File: worker/patch_block_table.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1022,23 +973,7 @@
 #       during device filtering without truncating connector cache entries.
 #       Until then, keep the copied initializer aligned with supported vLLM.
 #
-#   2. `vllm.v1.worker.gpu.model_runner.copy_kv_cache_blocks_inplace`
-#    Why:
-#       Runner cache flattening alone does not establish that upstream's
-#       storage-copy paths support every Ascend segmented cache layout.
-#    How:
-#       Rebind the helper imported by the MRv2 runner to the existing Ascend
-#       implementation, which copies individual tensor segments and deduplicates
-#       views by data_ptr. Its existing layout restrictions still apply.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm-ascend/pull/17451
-#    Future Plan:
-#       Remove this rebind once the upstream helper is validated for supported
-#       Ascend layouts, including segmented Conv/SSM storage, shared views and
-#       multiple kernel blocks per scheduler block. If #17451 is integrated,
-#       consolidate the duplicate runner rebind into one patch module.
-#
-#   3. `vllm.v1.worker.gpu.model_runner.dispatch_cg_and_sync_dp`
+#   2. `vllm.v1.worker.gpu.model_runner.dispatch_cg_and_sync_dp`
 #    Why:
 #       With sharded PCP decode, the dispatch token count is rank-local, but
 #       the runner still passes the global request count, so no uniform decode
