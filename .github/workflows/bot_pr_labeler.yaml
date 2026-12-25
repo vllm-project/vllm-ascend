@@ -22,7 +22,7 @@ jobs:
     runs-on: linux-cpu-1
     timeout-minutes: 15
     steps:
-      - name: Reconcile merge conflict labels
+      - name: Sync merge-conflicts and clear fast-track
         # Labeling is best effort. The hourly scan can pick up missed changes.
         continue-on-error: true
         env:
@@ -32,9 +32,9 @@ jobs:
           curl -fsSL --retry 3 --retry-connrefused --connect-timeout 10 --max-time 30 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github.raw+json" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/merge_conflict_label.py" \
-            -o "$RUNNER_TEMP/merge_conflict_label.py"
-          python3 -u "$RUNNER_TEMP/merge_conflict_label.py"
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/pr_labeler.py" \
+            -o "$RUNNER_TEMP/pr_labeler.py"
+          python3 -u "$RUNNER_TEMP/pr_labeler.py" sync
 
       - name: Fetch path label rules from the PR base branch
         id: labeler_config

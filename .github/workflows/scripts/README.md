@@ -25,6 +25,28 @@ they are not wired into any CI lane.
 | `nightly_result_label.py` | Applies/removes the `nightly-failure` label; used by `bot_nightly_result_label.yaml`. |
 | `ai_review.py` | AI code review agent runner; used by `ai_review.yml`. |
 
+## PR triage
+
+| Workflow | [`pr_labeler.py`](pr_labeler.py) command | What it does |
+| --- | --- | --- |
+| PR Create | `label-first-timer` | Adds `first-time-contributor` when a first-time contributor opens a PR. |
+| PR Labeler | `sync` | Updates `merge-conflicts` and removes `fast-track` on a new push or a confirmed conflict. |
+| CI Gate Status | `update-fast-track` | Adds `fast-track` to eligible PRs when all tests selected for the current commit pass. Removes it if any fail. |
+
+A manual change to `first-time-contributor` or `fast-track` stops the bot from
+managing that label for the rest of the PR. A separate `actions/labeler` step
+syncs path labels using the PR's base branch rules.
+
+In `pr_labeler.py`, `FAST_TRACK_ALLOWLIST` and `FAST_TRACK_DENYLIST`
+start empty and accept lowercase author logins. They apply only to `fast-track`.
+The denylist takes precedence. The allowlist waives only the need for five
+merged PRs or a follow-up commit.
+
+The head commit counts as a follow-up when its `committedDate` is later than
+the latest `submittedAt` from another human reviewer. The check ignores who
+pushed the commit. It excludes reviews by the PR author and accounts with
+GitHub's `Bot` type or a `[bot]` suffix.
+
 ## Nightly, upstream and scheduled suites
 
 | File | Purpose |
