@@ -40,7 +40,7 @@ class MooncakeEngramPool:
         # a shard and use only the SDK's contributor order for row ownership.
         namespace = f"deepseek-v41/{checkpoint}/{config.mooncake_group}"
         options = engram.EngramStoreConfig(
-            backend="memfabric",
+            backend="memfabric_gva",
             assignment="auto",
             group_size=config.world_size,
             node_id=uuid4().hex,
@@ -78,10 +78,10 @@ class MooncakeEngramPool:
             return
         if self.loaded != set(range(len(self.names))) or len(tables) != len(self.names):
             raise RuntimeError("Mooncake Engram requires all layers to finish loading before publication")
-        self.store.populate_and_sync(self.staging)
+        views = self.store.populate_and_sync(self.staging, table_owners=None)
         for table in tables:
             slot = table.layer_hash_index
-            view = self.store.mapped_rows(self.names[slot])
+            view = views.get(self.names[slot]) if views else None
             if view is not None:
                 self.views[slot] = view
             else:

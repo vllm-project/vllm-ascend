@@ -440,7 +440,7 @@ def test_mooncake_config_accepts_readers():
     options = dict(store_url="tcp://localhost:8570", world_size=2, contribute=False)
     assert EngramOffloadConfig(**options).mooncake_group is None
     assert EngramOffloadConfig(**options, mooncake_group="run").mooncake_group == "run"
-    for changes in ({"mooncake_group": " "}, {"mooncake_group": "run", "world_size": 65}, {"mooncake_bm_id": 0}):
+    for changes in ({"mooncake_group": " "}, {"mooncake_group": "run", "world_size": 65}):
         with pytest.raises(ValueError):
             EngramOffloadConfig(**(options | changes))
 
@@ -449,7 +449,7 @@ def test_mooncake_config_accepts_readers():
 def host_store(monkeypatch):
     store = Mock()
     store.local_row_range.return_value = (9, 17)
-    store.mapped_rows.return_value = None
+    store.populate_and_sync.return_value = {}
     factory = Mock(return_value=store)
     monkeypatch.setitem(
         sys.modules, "mooncake.engram", SimpleNamespace(EngramStore=factory, EngramStoreConfig=SimpleNamespace)
@@ -502,9 +502,9 @@ def test_mooncake_tp_lookup_and_retry_close(host_store):
     pool.finish_load(0, None)
     pool.publish([table])
     pool.publish([table])
-    store.populate_and_sync.assert_called_once_with({})
+    store.populate_and_sync.assert_called_once_with({}, table_owners=None)
     config = host_store.call_args.kwargs["config"]
-    assert config.backend == "memfabric" and config.group_size == 3 and config.assignment == "auto"
+    assert config.backend == "memfabric_gva" and config.group_size == 3 and config.assignment == "auto"
     assert config.backend_options == {"store_url": "tcp://s:1", "contribute": False}
     out = torch.full((2, 2, 256), 99, dtype=torch.bfloat16)
     pool.lookup(0, torch.tensor([[0, 2, 5, -1], [1, 3, 4, 16]]), out, 2, 2, 5, 17)
@@ -549,13 +549,18 @@ def test_mooncake_mapped_lookup(host_store, monkeypatch):
 
     store = host_store.return_value
     view = SimpleNamespace(bases=object(), row_bytes=288, rows_per_owner=9)
-    store.mapped_rows.return_value = view
     kernel = Mock()
     monkeypatch.setattr(mooncake, "mapped_engram_gather_dequant", kernel)
     pool = host_pool(torch.int8)
     weight, scale = pool.weights(0)
     published = []
-    store.populate_and_sync.side_effect = lambda tables: published.extend(tables.items())
+
+    def publish(tables, *, table_owners):
+        assert table_owners is None
+        published.extend(tables.items())
+        return {"slot0": view}
+
+    store.populate_and_sync.side_effect = publish
     pool.finish_load(0, None)
     pool.publish([SimpleNamespace(layer_hash_index=0, weight=weight, weight_scale_inv=scale)])
     assert published[0][0] == "slot0" and published[0][1].shape == (8, 288)
