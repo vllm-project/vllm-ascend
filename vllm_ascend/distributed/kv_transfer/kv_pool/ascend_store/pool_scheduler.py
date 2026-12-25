@@ -578,8 +578,11 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             target_token_len = self.get_running_target_token_len(request, num_new_tokens)
             if request_tracker.token_ids is not None:
                 # Speculative rejection can advance num_computed_tokens beyond
-                # the tracker's recorded token_ids. Append from the tracker's
-                # own length so accepted tokens are not skipped.
+                # the tracker's recorded token_ids, or roll it back past a
+                # stale rejected tail. Drop any stale tail first, then append
+                # from the tracker's own length so accepted tokens are kept.
+                if len(request_tracker.token_ids) > num_current_tokens:
+                    del request_tracker.token_ids[num_current_tokens:]
                 token_ids_len = len(request_tracker.token_ids)
                 if token_ids_len < target_token_len:
                     request_tracker.token_ids.extend(request.all_token_ids[token_ids_len:target_token_len])
