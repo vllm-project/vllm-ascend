@@ -241,6 +241,18 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Route quantized-KV sparse flash attention through CANN
+    # cann_ops_transformer.kv_quant_sparse_flash_attention.
+    KV_QUANT_SPARSE_FLASH_ATTENTION_DELIVERED = auto()
+    # Route BF16 lightning indexer through CANN cann_ops_transformer
+    # (lightning_indexer / lightning_indexer_metadata) instead of PTA npu_lightning_indexer.
+    LIGHTNING_INDEXER_DELIVERED = auto()
+    # Route BF16 sparse flash attention through CANN
+    # cann_ops_transformer.sparse_flash_attention instead of the in-tree custom op.
+    SPARSE_FLASH_ATTENTION_DELIVERED = auto()
+    # Route MX SwiGLU+quant through the CANN-delivered cann_ops_nn.swiglu_group_quant operator.
+    # TODO: remove once #26274 retires custom npu_swiglu_group_quant.
+    SWIGLU_GROUP_QUANT_DELIVERED = auto()
 
 
 class WeightFormat(Enum):
