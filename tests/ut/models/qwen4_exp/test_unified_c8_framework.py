@@ -16,9 +16,10 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import allocate_kv_cache, copy_kv_cache_blocks_inplace
 
-from tests.kv_cache_utils import get_kv_cache_spec
-from tests.ut.models.test_qwen4_exp_cache_config import _allocate_mrv2_kv_cache, _groups
-from vllm_ascend.attention.kv_cache_compat import UniformTypeKVCacheSpecs
+from tests import kv_cache_utils as cache_storage
+from tests.ut.models.test_qwen4_exp_cache_config import _groups
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread

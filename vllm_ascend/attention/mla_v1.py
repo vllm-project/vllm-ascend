@@ -254,8 +254,9 @@ class AscendMLAAttention(MLAAttention):
         use_flashmla = getattr(self.impl, "use_flashmla", None)
         if getattr(self.impl, "enable_kv_nz", False):
             # The NZ kernel tiles each dense component after binding.
-            if use_flashmla is not None and getattr(vllm_config, "kv_transfer_config", None) is None:
-                values.update(mla_cache_layout="component_major", contiguous_cache_components=True)
+            if use_flashmla is not None:
+                values["mla_cache_layout"] = "component_major"
+                values["contiguous_cache_components"] = getattr(vllm_config, "kv_transfer_config", None) is None
         elif use_flashmla is not None:
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
             # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.

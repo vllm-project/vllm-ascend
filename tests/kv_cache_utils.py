@@ -133,6 +133,8 @@ def allocate_cache(
             elif isinstance(backend, type) and issubclass(backend, KVCacheViewMixin):
                 layer.get_attn_backend = lambda backend=backend: backend
                 backend_layers[name] = layer
+    if allocate is None and getattr(runtime, "kv_transfer_config", None) is not None:
+        allocate = lambda size: transfer_utils.allocate_transfer_buffer(size, 2 * 1024 * 1024, device)
     with patch.object(core_attn, "get_shared_kv_cache_layers", return_value=shared_layers):
         caches = core_attn.init_kv_cache(
             context, config, device, kernel_block_sizes, runtime, attn_groups=groups, allocate=allocate

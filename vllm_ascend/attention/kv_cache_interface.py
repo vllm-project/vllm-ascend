@@ -34,12 +34,30 @@ from vllm_ascend.attention.kv_cache_compat import (
     legacy_block_table_width,
 )
 
+_MultiComponentBase: Any = getattr(kvi, "MultiComponentSpec", object)
+
 
 @dataclass(frozen=True, kw_only=True)
-class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
+class AscendGQASpec(kvi.AttentionSpec, _MultiComponentBase):  # type: ignore[misc]
     """Each kernel page stores all K heads followed by all V heads."""
 
-    slice_for_tp_transfer = kvi.MultiComponentSpec.slice_for_tp_transfer
+    contiguous_cache_components: bool = False
+    if hasattr(kvi, "MultiComponentSpec"):
+        slice_for_tp_transfer = kvi.MultiComponentSpec.slice_for_tp_transfer
+    else:
+
+        def split(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+            blocks, heads, tokens, _ = cache.shape
+            block_stride, head_stride, state_stride, _ = cache.stride()
+            hnd = head_stride >= state_stride
+            offset = cache.storage_offset()
+            views = {}
+            for name, dim in (("k", self.head_size), ("v", self.head_size_v)):
+                width = dim * self.dtype.itemsize
+                strides = (block_stride, tokens * width, width, 1) if hnd else (block_stride, width, heads * width, 1)
+                views[name] = cache.as_strided((blocks, heads, tokens, width), strides, offset)
+                offset += heads * tokens * width
+            return views
 
     @property
     def components(self) -> dict[str, KVCacheSpec]:
@@ -330,43 +348,57 @@ class KVCacheViewMixin:
     """Interpret bound Core pages without changing the manager tensors."""
 
     @classmethod
-    def bind_kv_cache(cls, layer, page, spec):
+    def bind_kv_cache(cls, layer, page, spec, config=None):
         layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
         if isinstance(spec, AscendGQASpec):
-            parts = spec.split(page.view(torch.uint8))
-            layer.kv_cache = tuple(
-                (part if layout == KVCacheLayout.LBHNC else part.transpose(1, 2)).view(page.dtype)
-                for part in parts.values()
-            )
+            dense = getattr(cls, "get_dense_kv_cache_layout", None)
+            if (
+                config is not None
+                and len(config.kv_cache_groups) == 1
+                and dense is not None
+                and dense(spec, layout) == "planes"
+            ):
+                layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config))
+            else:
+                parts = spec.split(page.view(torch.uint8))
+                layer.kv_cache = tuple(
+                    (part if layout == KVCacheLayout.LBHNC else part.transpose(1, 2)).view(page.dtype)
+                    for part in parts.values()
+                )
         elif type(spec) in (kvi.AttentionSpec, SlidingWindowSpec) or isinstance(
             spec, (AscendCacheComponents, AscendSlidingWindowMLASpec, FullAttentionSpec)
         ):
-            layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout))
+            layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config))
 
     @classmethod
     def get_kv_cache_view(cls, spec, page, *, layout=None, config=None, size=None, transfer=False, name=None):
-        if config is None:
-            # Core has already split the manager page into physical kernel slots.
-            ratio, rem = divmod(spec.num_states, page.shape[2])
-            if rem or not ratio or page.shape[0] % ratio:
+        del transfer, name
+        ratio, rem = divmod(spec.num_states, page.shape[2])
+        if rem or not ratio:
+            raise ValueError("Cache rows do not form whole manager pages.")
+        if config is None or not hasattr(config, "num_blocks"):
+            if page.shape[0] % ratio:
                 raise ValueError("Cache rows do not form whole manager pages.")
-            blocks, size = page.shape[0] // ratio, spec.block_size // ratio
+            blocks = page.shape[0] // ratio
         else:
             blocks = config.num_blocks
         # The logical block can span several indexer CP ranks.
         if isinstance(spec, AscendSFAIndexerCacheSpec):
-            size = page.shape[2] if config is None else min(size, spec.num_states)
-        planes = False
-        if transfer:
-            dense = getattr(cls, "get_dense_kv_cache_layout", None)
-            planes = uses_contiguous_cache_components(cls, spec) or (
-                len(config.kv_cache_groups) == 1 and dense is not None and dense(spec, layout) == "planes"
-            )
+            size = page.shape[2] if size is None else min(size, spec.num_states)
+        elif size is None:
+            size = spec.block_size // ratio
+        dense = getattr(cls, "get_dense_kv_cache_layout", None)
+        planes = uses_contiguous_cache_components(cls, spec) or (
+            config is not None
+            and len(config.kv_cache_groups) == 1
+            and dense is not None
+            and dense(spec, layout) == "planes"
+        )
         if isinstance(spec, (AscendPackedAttentionSpec, AscendSFAIndexerCacheSpec)):
             shapes, dtypes = spec.get_runtime_shapes_and_dtypes(blocks, size)
         else:
             shapes, dtypes = cls.get_runtime_shapes_and_dtypes(spec, blocks, layout=layout, kernel_block_size=size)
-        if config is None and shapes[0][0] == page.shape[0]:
+        if not (planes and len(shapes) > 1) and config is None and shapes[0][0] == page.shape[0]:
             return create_cache_component_views(page, shapes, dtypes)
         # Core can already expose several kernel blocks per manager page.
         ratio, remainder = divmod(page.shape[0], blocks)
@@ -374,7 +406,7 @@ class KVCacheViewMixin:
             raise ValueError("Core views must contain whole manager pages.")
         pitch = page.stride(0) * page.element_size() * ratio
         pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
-        if planes:
+        if planes and len(shapes) > 1 and pitch == spec.page_size_bytes and pages.is_contiguous():
             return create_contiguous_cache_component_views(pages, shapes, dtypes, blocks * pitch)
         return create_cache_component_views(pages, shapes, dtypes)
 
@@ -662,16 +694,20 @@ def create_cache_component_views(
     elif (blocks - 1) * block_stride + size > raw_tensor.nbytes:
         raise ValueError("Cache view exceeds the backing allocation")
     # Core pages already carry the layer offset and physical block stride.
-    if slots.ndim != 4 or slots.stride(0) != block_stride:
+    if slots.ndim != 4 or slots.shape[1] != 1 or slots.shape[2] != 1 or slots.stride(0) != block_stride:
         slots = slots.as_strided((blocks, 1, 1, size), (block_stride, size, size, 1))
-    spec = kvi.MultiComponentSpec(
-        block_size=1,
-        component_specs=tuple(
-            (str(i), kvi.ComponentSpec(block_size=1, state_content_bytes=width)) for i, width in enumerate(widths)
-        ),
-    )
+    if hasattr(kvi, "MultiComponentSpec"):
+        spec = kvi.MultiComponentSpec(
+            block_size=1,
+            component_specs=tuple(
+                (str(i), kvi.ComponentSpec(block_size=1, state_content_bytes=width)) for i, width in enumerate(widths)
+            ),
+        )
+        parts = spec.split(slots).values()
+    else:  # v0.35 has no MultiComponentSpec.
+        parts = slots.split(widths, dim=-1)
     views = []
-    for part, shape, dtype in zip(spec.split(slots).values(), cache_shapes, cache_dtypes, strict=True):
+    for part, shape, dtype in zip(parts, cache_shapes, cache_dtypes, strict=True):
         if part.storage_offset() % dtype.itemsize or part.stride(0) % dtype.itemsize:
             raise ValueError(f"Cache component placement is not aligned to {dtype}.")
         views.append(part[:, 0, 0].view(dtype).view(shape))

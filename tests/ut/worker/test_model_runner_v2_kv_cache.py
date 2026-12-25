@@ -131,6 +131,7 @@ def test_shared_mla_uses_final_spec_after_core_binding():
         kv_lora_rank=8,
         qk_rope_head_dim=4,
         mla_cache_layout="component_major",
+        contiguous_cache_components=False,
     )
     group = SimpleNamespace(layer_names=["owner"], kv_cache_specs={"owner": spec})
     config = SimpleNamespace(kv_cache_groups=[group])

@@ -478,7 +478,7 @@ class AscendSFABackend(SFACacheBackendMixin, AttentionBackend):
         device_views = super().get_kv_cache_view(spec, page, **kwargs)
         if not getattr(spec, "store_on_host", False):
             return device_views
-        host: tuple[torch.Tensor | None, ...] = (None, None)
+        host: tuple[torch.Tensor | None, ...] = (None,) * len(device_views)
         if get_tp_group().rank_in_group == 0:
             buffers = empty_aligned_int8_cpu_tensors([v.nbytes for v in device_views], KV_CACHE_BUFFER_ALIGNMENT)
             host = tuple(buf.view(v.dtype).view(v.shape) for buf, v in zip(buffers, device_views, strict=True))

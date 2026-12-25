@@ -54,9 +54,9 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec, bridge_attention_layout
 from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, AscendPackedAttentionSpec
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, requires_contiguous_pa_kv_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
-from vllm_ascend.utils import is_qfa_int8_kv_quant
+from vllm_ascend.utils import is_qfa_int8_kv_quant, vllm_version_is
 
 if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
@@ -86,6 +86,10 @@ def adapt_kv_cache_layer_configs(
             if type(spec) is AttentionSpec and spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
                 config = replace(config, spec=qfa_int8_cache_spec(spec))
                 configs[name] = replace(config, spec=bridge_attention_layout(config, AscendQFAInt8CacheSpec))
+            elif type(spec) is AscendGQASpec:
+                layer = vllm_config.compilation_config.static_forward_context[name]
+                if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+                    configs[name] = replace(config, spec=replace(spec, contiguous_cache_components=True))
             continue
         layer = vllm_config.compilation_config.static_forward_context[name]
         if (
@@ -108,6 +112,8 @@ def adapt_kv_cache_layer_configs(
 
         full_spec_cls = type(spec) if isinstance(spec, AscendPackedAttentionSpec) else FullAttentionSpec
         layout = bridge_attention_layout(config, full_spec_cls)
+        if type(layout) is FullAttentionSpec and requires_contiguous_pa_kv_cache(layer, vllm_config, layout):
+            layout = replace(layout, contiguous_cache_components=True)
         if layout is not configs[name].spec:
             configs[name] = replace(config, spec=layout)
 
@@ -275,7 +281,8 @@ def build_attn_metadata(
         slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
     )
     kv_cache_groups = kv_cache_config.kv_cache_groups
-    tq_groups = kv_cache_config.global_kv_cache_groups or kv_cache_groups
+    global_groups = () if vllm_version_is("0.35.0") else kv_cache_config.global_kv_cache_groups
+    tq_groups = global_groups or kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(tq_groups)
     formatted_slot_mappings = None
     if batch_tq_slots:
@@ -300,7 +307,14 @@ def build_attn_metadata(
                 # Group geometry is fixed for this builder. Keep one device tensor
                 # so metadata preparation does not add an H2D copy on every step.
                 block_sizes = torch.tensor(
-                    [next(iter(group.kv_cache_specs.values())).num_states for group in tq_groups],
+                    [
+                        (
+                            group.distinct_specs[0]
+                            if vllm_version_is("0.35.0")
+                            else next(iter(group.kv_cache_specs.values()))
+                        ).num_states
+                        for group in tq_groups
+                    ],
                     dtype=slot_mappings.dtype,
                     device=slot_mappings.device,
                 ).unsqueeze(1)
@@ -361,7 +375,8 @@ def build_attn_metadata(
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )
-        common_attn_metadata.pcp_partitioned = pcp_partitioned
+        if not vllm_version_is("0.35.0"):
+            common_attn_metadata.pcp_partitioned = pcp_partitioned
         if common_metadata_callback is not None:
             common_metadata_callback(i, common_attn_metadata)
 

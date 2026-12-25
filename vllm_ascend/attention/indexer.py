@@ -1305,7 +1305,8 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
         return AscendHiSparseIndexerMetadataBuilder
 
     @staticmethod
-    def bind_kv_cache(layer, page, spec: AscendSFAIndexerCacheSpec):
+    def bind_kv_cache(layer, page, spec: AscendSFAIndexerCacheSpec, config=None):
+        del config
         if page.ndim != 4 or page.shape[1] != spec.num_kv_heads:
             raise ValueError(f"Unexpected HiSparse indexer cache shape: {tuple(page.shape)}")
         if spec.cache_sparse_li_c8:

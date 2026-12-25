@@ -2,6 +2,8 @@ from functools import cache
 
 import torch
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
+from vllm.v1.worker import utils as _worker_utils
+from vllm.v1.worker.gpu import attn_utils as _gpu_attn_utils
 
 # vLLM #63384 moved OLMoE to the Transformers backend, whose
 # `vllm_attention_forward` bakes a layout-dependent `aten.view`.
@@ -53,3 +55,28 @@ AttentionInterface.register = classmethod(_register_attention_impl)
 # forward in place.
 if _VLLM_ATTENTION_IMPL in ALL_ATTENTION_FUNCTIONS:
     ALL_ATTENTION_FUNCTIONS.register(_VLLM_ATTENTION_IMPL, ALL_ATTENTION_FUNCTIONS[_VLLM_ATTENTION_IMPL])
+
+
+_orig_prepare_kernel_block_sizes = _worker_utils.prepare_kernel_block_sizes
+
+
+def _prepare_kernel_block_sizes(kv_cache_config, attn_groups):
+    block_sizes = _orig_prepare_kernel_block_sizes(kv_cache_config, attn_groups)
+    for gid, (group, groups) in enumerate(zip(kv_cache_config.kv_cache_groups, attn_groups, strict=True)):
+        if any(getattr(g.backend, "selects_kernel_blocks_per_attention_group", False) for g in groups):
+            block_sizes[gid] = group.block_size
+    return block_sizes
+
+
+_worker_utils.prepare_kernel_block_sizes = _prepare_kernel_block_sizes
+_gpu_attn_utils.prepare_kernel_block_sizes = _prepare_kernel_block_sizes
+
+if hasattr(_worker_utils.AttentionGroup, "map_kv_cache_to_kernel_blocks"):
+    _orig_map_kv_cache_to_kernel_blocks = _worker_utils.AttentionGroup.map_kv_cache_to_kernel_blocks
+
+    def _map_kv_cache_to_kernel_blocks(self, kv_cache: torch.Tensor) -> torch.Tensor:
+        if getattr(self.backend, "uses_qsa_page_major_kv_view", False):
+            return kv_cache
+        return _orig_map_kv_cache_to_kernel_blocks(self, kv_cache)
+
+    _worker_utils.AttentionGroup.map_kv_cache_to_kernel_blocks = _map_kv_cache_to_kernel_blocks

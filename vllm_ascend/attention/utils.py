@@ -41,6 +41,7 @@ from vllm_ascend.utils import (
     _is_glm_model,
     get_ascend_config,
     is_pd_decode_recompute_scheduler_enabled,
+    vllm_version_is,
 )
 
 if TYPE_CHECKING:
@@ -398,6 +399,20 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
     return bool(pa_shape_list) if runtime_shape is None else runtime_shape in pa_shape_list
 
 
+def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
+    """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
+
+    impl = getattr(layer, "impl", None)
+    return (
+        type(impl) is AscendAttentionBackendImpl
+        and impl.sliding_window is None
+        and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
+        and spec.page_size_bytes == spec.real_page_size_bytes
+        and using_paged_attention(None, vllm_config, spec.head_size)
+    )
+
+
 def is_dcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
     if vllm_config is None:
         vllm_config = get_current_vllm_config()
@@ -514,9 +529,10 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         self._pcp_partitioned = value
 
     def replace(self, **kwargs):
-        # dataclasses.replace would copy the derived True when switching
-        # from a target context to replicated draft attention.
-        kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
+        if not vllm_version_is("0.35.0"):
+            # dataclasses.replace would copy the derived True when switching
+            # from a target context to replicated draft attention.
+            kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
         return super().replace(**kwargs)
 
     # TODO: Remove it when vLLM no longer uses this function.
@@ -536,7 +552,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
-            pcp_partitioned=self._pcp_partitioned,
+            **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,

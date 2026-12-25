@@ -59,13 +59,14 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionS
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import get_sfa_pcp_global_metadata
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 from vllm_ascend.attention.mxfp_v_scale import QSAMXFPVScale
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
@@ -1852,16 +1853,8 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
     def bind_kv_cache(layer, page, spec):
         if getattr(layer, "hisparse_cache", None) is not None:
             return
-        scales = (layer.k_scale_cache.kv_cache, layer.v_scale_cache.kv_cache) if isinstance(spec, QSAMXSpec) else ()
-        layer.bind_kv_cache(qsa_cache_views(page, spec.num_kv_heads, spec.head_size, scales))
-
-        compressed = layer.indexer.compressed_key_cache
-        if hasattr(compressed, "scale_cache"):
-            keys, scale = compressed.kv_cache, compressed.scale_cache.kv_cache
-            if keys.shape[-1] == INDEXER_MXFP4_KEY_BYTES:
-                compressed.kv_cache = keys, scale.view(torch.float8_e8m0fnu).unflatten(-1, (-1, 2))
-            else:
-                compressed.kv_cache = keys.view(torch.float8_e4m3fn), scale.view(torch.float32)
+        layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
+        layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout, config=config, size=GBSA_PAGE_SIZE))
 
     @staticmethod
     def get_name() -> str:
