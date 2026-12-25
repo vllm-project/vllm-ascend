@@ -246,11 +246,6 @@ DEEPSEEK_V4_CASE = WeightUpdateModelCase(
     # the real safetensors header of ``experts.0.w1.weight`` == [2048, 4096].
     expert_intermediate_size=2048,
     extra_server_args=("--tokenizer-mode", "deepseek_v4"),
-    skip_reason=(
-        "DeepSeek-V4-Flash is skipped in both lanes for now: its reload needs "
-        "the attention-sink fix that lives in #16355, and the two-card HCCL "
-        "lane has an open problem with the model as well"
-    ),
 )
 
 
