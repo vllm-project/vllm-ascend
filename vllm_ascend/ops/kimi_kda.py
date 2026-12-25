@@ -21,6 +21,7 @@ from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecis
 from vllm.model_executor.utils import refill_derived
 from vllm.models.kimi_k3.nvidia.kda import (
     KimiK3DeltaAttention,
+    _KimiGDNMergedColumnParallelLinear,
     _make_decode_conv1d_weight_loader,
 )
 from vllm.v1.attention.backend import AttentionBackend
@@ -42,10 +43,10 @@ from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjecti
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
     HeadParallelMergedColumnLinear,
-    HeadParallelReplicatedMergedColumnLinear,
     HeadParallelRowLinear,
     get_head_parallel_rank,
     get_head_parallel_size,
+    get_projection_parallel_size,
     load_head_shard,
 )
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
@@ -94,16 +95,13 @@ def _pack_qkv_beta(qkv: torch.Tensor, beta: torch.Tensor) -> torch.Tensor:
     return torch.cat((qkv, beta), dim=-1)
 
 
-class KimiKDAInputParallelLinear(HeadParallelReplicatedMergedColumnLinear):
+class KimiKDAInputParallelLinear(_KimiGDNMergedColumnParallelLinear, HeadParallelMergedColumnLinear):
     def __init__(self, input_size: int, output_sizes: list[int], tp_size: int, **kwargs) -> None:
-        super().__init__(
-            input_size,
-            output_sizes,
-            replicated_shard_ids=(4,),
-            tp_size=tp_size,
-            replicate_small_block_scales=True,
-            **kwargs,
-        )
+        parallel_size = get_projection_parallel_size()
+        if tp_size != parallel_size:
+            raise ValueError(f"Replicated shard TP size {tp_size} does not match projection group size {parallel_size}")
+        super().__init__(input_size, output_sizes, replicated_shard_id=4, tp_size=tp_size, **kwargs)
+        self.replicated_shard_ids = frozenset({self.replicated_shard_id})
 
 
 class _KDAFusedBFGLinear(MergedColumnParallelLinear):

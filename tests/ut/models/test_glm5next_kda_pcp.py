@@ -101,21 +101,27 @@ def parallel_groups(monkeypatch):
 
 @pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
-@pytest.mark.parametrize("explicit_group", [False, True])
-def test_pcp_merged_projection_loads_heads_and_replicates_low_rank_shards(
-    parallel_groups, loader_name, rank, explicit_group
+@pytest.mark.parametrize("group_kind", ["tp", "pcp", "explicit"])
+def test_merged_projection_loads_heads_and_replicates_low_rank_shards(
+    monkeypatch, parallel_groups, loader_name, rank, group_kind
 ):
-    group = None
-    if explicit_group:
-        # QKV IProj TP owns its shard rank independently of the default PCP rank.
-        group = SimpleNamespace(world_size=4, rank_in_group=rank)
+    sizes = [8, 8, 8, 4, 2, 2]
+    projection: type[head_parallel.ReplicatedMergedColumnLinear] = head_parallel.HeadParallelMergedColumnLinear
+    kwargs = {}
+    if group_kind == "tp":
+        parallel_groups.world_size = 1
+        parallel_groups.rank_in_group = 0
+        monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 4)
+        monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: rank)
+        projection = head_parallel.ReplicatedMergedColumnLinear
+    elif group_kind == "explicit":
+        # QKV IProj TP owns its shard rank and size independently of PCP.
+        parallel_groups.world_size = 2
+        parallel_groups.rank_in_group = 1
+        kwargs["tp_group"] = SimpleNamespace(world_size=4, rank_in_group=rank)
     else:
         parallel_groups.rank_in_group = rank
-    sizes = [8, 8, 8, 4, 2, 2]
-    layer = head_parallel.HeadParallelReplicatedMergedColumnLinear(
-        3, sizes, replicated_shard_ids=(4, 5), tp_size=4, tp_group=group, bias=False, params_dtype=torch.float32
-    )
-    assert layer.pcp_group is (None if explicit_group else parallel_groups)
+    layer = projection(3, sizes, replicated_shard_ids=(4, 5), bias=False, params_dtype=torch.float32, **kwargs)
     weights = [
         torch.arange(size * 3, dtype=torch.float32).reshape(size, 3) + 100 * sid for sid, size in enumerate(sizes)
     ]
@@ -129,27 +135,6 @@ def test_pcp_merged_projection_loads_heads_and_replicates_low_rank_shards(
     assert layer.tp_size == layer.weight.tp_size == 4
     assert sizes == [8, 8, 8, 4, 2, 2]
     parallel_groups.all_gather.assert_not_called()
-
-
-@pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
-def test_glm_default_loader_keeps_rank_for_small_block_scale(parallel_groups, loader_name, monkeypatch):
-    layer = head_parallel.HeadParallelReplicatedMergedColumnLinear(
-        3, [8, 8, 8, 4, 2, 2], replicated_shard_ids=(4, 5), tp_size=4, bias=False
-    )
-    expected_rank = parallel_groups.rank_in_group
-
-    def check_rank(param, loaded_weight, shard_id):
-        assert layer.tp_rank == param.tp_rank == expected_rank
-        assert shard_id == 3
-
-    base_loader = Mock(side_effect=check_rank)
-    monkeypatch.setattr(linear.MergedColumnParallelLinear, loader_name, base_loader)
-    loader = getattr(layer, loader_name)
-    scale = parameter.BlockQuantScaleParameter(data=torch.zeros(1, 1), input_dim=1, output_dim=0, weight_loader=loader)
-    layer.weight_scale = scale
-    layer.update_param_tp_status()
-    loader(scale, torch.ones_like(scale), 3)
-    base_loader.assert_called_once()
 
 
 @pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
@@ -258,6 +243,8 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
     if recover:
         validate_glm_recoverssm(vllm_config)
 
+    monkeypatch.setattr("vllm.distributed.parallel_state.get_tp_group", head_parallel.get_tp_group)
+    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
     monkeypatch.setattr(gdn_base, "get_tensor_model_parallel_world_size", linear.get_tensor_model_parallel_world_size)
     monkeypatch.setattr(gdn_base, "get_tensor_model_parallel_rank", linear.get_tensor_model_parallel_rank)
     monkeypatch.setattr(model_kda, "get_current_vllm_config", lambda: vllm_config)
@@ -301,7 +288,7 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
         assert layer.recoverssm_records is None
     assert layer.local_projection_size == 1024 // size
     assert layer.use_pcp_head_sharding == (pcp_size > 1)
-    assert isinstance(layer.in_proj_qkvbfg_a, head_parallel.HeadParallelReplicatedMergedColumnLinear) == (
+    assert isinstance(layer.in_proj_qkvbfg_a, head_parallel.HeadParallelMergedColumnLinear) == (
         layer.use_pcp_head_sharding or input_proj_tp_size > 1
     )
     assert isinstance(layer.o_proj, head_parallel.HeadParallelRowLinear) == layer.use_pcp_head_sharding
@@ -331,51 +318,33 @@ def test_pcp_head_count_must_be_divisible(monkeypatch, parallel_groups):
 
 
 @pytest.mark.parametrize("loader_name", ["weight_loader", "weight_loader_v2"])
-@pytest.mark.parametrize("direction", ["column", "row"])
-@pytest.mark.parametrize("communicate", [False, True])
-def test_explicit_projection_group_loads_and_communicates_independently(
-    monkeypatch, parallel_groups, loader_name, direction, communicate
+@pytest.mark.parametrize("gather_output", [False, True])
+def test_explicit_column_projection_group_loads_and_gathers_independently(
+    monkeypatch, parallel_groups, loader_name, gather_output
 ):
-    # An explicit projection group replaces both default groups, even when
-    # TP and PCP are nontrivial. Its weights and collectives use only its ranks.
-    tp_group = SimpleNamespace(world_size=2, rank_in_group=1, all_gather=Mock(), all_reduce=Mock())
+    tp_group = SimpleNamespace(world_size=2, rank_in_group=1, all_gather=Mock())
     monkeypatch.setattr(head_parallel, "get_tp_group", lambda: tp_group)
-    group = SimpleNamespace(world_size=2, rank_in_group=1, all_gather=Mock(), all_reduce=Mock())
-    if direction == "column":
-        layer = head_parallel.HeadParallelColumnLinear(
-            8, 8, tp_group=group, bias=False, gather_output=communicate, params_dtype=torch.float32
-        )
-    else:
-        layer = head_parallel.HeadParallelRowLinear(
-            8, 8, tp_group=group, bias=False, reduce_results=communicate, params_dtype=torch.float32
-        )
+    group = SimpleNamespace(world_size=2, rank_in_group=1, all_gather=Mock())
+    layer = head_parallel.HeadParallelColumnLinear(
+        8, 8, tp_group=group, bias=False, gather_output=gather_output, params_dtype=torch.float32
+    )
     weight = torch.arange(64, dtype=torch.float32).reshape(8, 8)
     getattr(layer, loader_name)(layer.weight, weight)
     assert layer.tp_rank == layer.weight.tp_rank == 1
     assert layer.tp_size == layer.weight.tp_size == 2
+    torch.testing.assert_close(layer.weight, weight[4:])
     x = torch.arange(8, dtype=torch.float32).reshape(1, 8)
+    local = x @ weight[4:].T
     full = x @ weight.T
-    if direction == "column":
-        torch.testing.assert_close(layer.weight, weight[4:])
-        local = x @ weight[4:].T
-        group.all_gather.return_value = full
-        output = layer(x)[0]
-        collective = group.all_gather
-        if communicate:
-            assert collective.call_args.kwargs == {"dim": -1}
+    group.all_gather.return_value = full
+    torch.testing.assert_close(layer(x)[0], full if gather_output else local)
+    if gather_output:
+        torch.testing.assert_close(group.all_gather.call_args.args[0], local)
+        assert group.all_gather.call_args.kwargs == {"dim": -1}
     else:
-        torch.testing.assert_close(layer.weight, weight[:, 4:])
-        local = x[:, 4:] @ weight[:, 4:].T
-        group.all_reduce.return_value = full
-        output = layer(x[:, 4:])[0]
-        collective = group.all_reduce
-    torch.testing.assert_close(output, full if communicate else local)
-    assert collective.call_count == int(communicate)
-    if communicate:
-        torch.testing.assert_close(collective.call_args.args[0], local)
-    for unused in (parallel_groups, tp_group):
-        unused.all_gather.assert_not_called()
-        unused.all_reduce.assert_not_called()
+        group.all_gather.assert_not_called()
+    parallel_groups.all_gather.assert_not_called()
+    tp_group.all_gather.assert_not_called()
 
 
 @pytest.mark.parametrize("reduce_results", [False, True])

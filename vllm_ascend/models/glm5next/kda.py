@@ -39,7 +39,7 @@ from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
-    HeadParallelReplicatedMergedColumnLinear,
+    HeadParallelMergedColumnLinear,
     HeadParallelRowLinear,
     ReplicatedMergedColumnLinear,
     get_head_parallel_rank,
@@ -260,7 +260,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.tp_size = get_head_parallel_size(vllm_config.parallel_config)
             self.tp_rank = get_head_parallel_rank()
             column_linear = HeadParallelColumnLinear
-            merged_linear = HeadParallelReplicatedMergedColumnLinear
+            merged_linear = HeadParallelMergedColumnLinear
             row_linear = HeadParallelRowLinear
 
         self.head_dim = config.linear_head_dim
@@ -274,15 +274,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         projection_size = self.head_dim * self.num_heads
         self.local_projection_size = divide(projection_size, self.tp_size)
-        projection_tp_size = self.tp_size
         merged_linear_kwargs = {}
         self.projection_tp: KDAInputProjectionTP | None = None
         qkv_iproj_tp_size = get_ascend_config().finegrained_tp_config.qkv_iproj_tensor_parallel_size
         if qkv_iproj_tp_size > 1:
             group = get_qkv_iproj_tp_group()
-            projection_tp_size = group.world_size
             self.projection_tp = KDAInputProjectionTP(group, self.num_heads, self.head_dim)
-            merged_linear = HeadParallelReplicatedMergedColumnLinear
+            merged_linear = HeadParallelMergedColumnLinear
             merged_linear_kwargs["tp_group"] = group
 
         # Merge q, k, v, b, f_a, g_a projections into one GEMM (6→1 launches).
@@ -299,7 +297,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.head_dim,  # g_a (shard 5, replicated)
             ],
             replicated_shard_ids=(4, 5),
-            tp_size=projection_tp_size,
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvbfg_a",
@@ -580,7 +577,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if (
             indices is not None
             and get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_PACKED_OUTPUT)
-            and self.o_proj.pcp_group is not None
             and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
             and getattr(self.o_norm, "supports_token_indices", False)
         ):

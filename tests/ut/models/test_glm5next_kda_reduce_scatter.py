@@ -17,7 +17,6 @@ from vllm_ascend.ops.head_parallel import HeadParallelRowLinear
         ("pcp", False, False),
         ("pcp", True, True),
         ("singleton_pcp", True, False),
-        ("explicit_tp", True, True),
     ],
 )
 def test_pcp_output_reduction_matches_allreduce_then_local_mapping(rank, group_kind, use_mapping, expect_scatter):
@@ -41,7 +40,7 @@ def test_pcp_output_reduction_matches_allreduce_then_local_mapping(rank, group_k
         layer.pcp_group = group
         layer.tp_group = SimpleNamespace(world_size=1)
     else:
-        layer.pcp_group = None if group_kind == "explicit_tp" else SimpleNamespace(world_size=1)
+        layer.pcp_group = SimpleNamespace(world_size=1)
         layer.tp_group = group
     inputs = torch.arange(16, dtype=torch.float32).reshape(8, 2)
     mapping = torch.tensor([0, 7, 1, 6, 2, 5, 3, 4])
