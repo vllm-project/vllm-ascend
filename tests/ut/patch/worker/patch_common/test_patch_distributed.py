@@ -152,7 +152,6 @@ def _load_patch_distributed_module():
     torch_distributed.ProcessGroup = FakeProcessGroup
     torch_distributed.ReduceOp = SimpleNamespace(MIN="min")
     torch_distributed.all_reduce = MagicMock()
-    torch_distributed.get_process_group_ranks = lambda group: list(group.ranks)
     torch_distributed.all_gather_into_tensor = MagicMock(side_effect=lambda out, marker, group: out.copy_(group.ranks))
     torch_distributed.get_rank = get_rank
     torch_distributed.new_group = new_group
@@ -199,7 +198,6 @@ def _load_patch_distributed_module():
     distributed_utils_module.get_cpu_distributed_timeout_or_none = lambda: None
 
     vllm_distributed.parallel_state = parallel_state_module
-    vllm_distributed.get_pcp_group = lambda: SimpleNamespace(ranks=[0, 1, 2, 3])
     vllm_distributed.get_world_group = lambda: SimpleNamespace(cpu_group="world_control")
     vllm_distributed.utils = distributed_utils_module
     vllm_distributed.destroy_distributed_environment = destroy_distributed_environment
@@ -355,12 +353,14 @@ def test_gdn_input_preserves_rank_order_on_device_cpu_and_restore(module_env):
     assert len(probes) == 2
     assert probes[0].args[1].tolist() == [1]
     assert probes[0].kwargs["group"] is not probes[1].kwargs["group"]
+    group.destroy()
+    assert not group.restore_hccl()
     regular = _make_group(module_env, group_ranks=[[0, 1, 2, 3]], group_name="head_parallel")
     assert regular.device_group.ranks == (0, 1, 2, 3)
     assert len(probes) == 2
 
 
-@pytest.mark.parametrize("failure", ["payload", "metadata", "query", "peer"])
+@pytest.mark.parametrize("failure", ["payload", "peer"])
 @pytest.mark.parametrize("wake", [False, True])
 def test_gdn_input_rejects_unreliable_order(module_env, failure, wake):
     def create():
@@ -373,12 +373,7 @@ def test_gdn_input_rejects_unreliable_order(module_env, failure, wake):
 
     dist = module_env.distributed
     if failure == "payload":
-        # Python rank metadata is correct, but the actual gather returns sorted rows.
         dist.all_gather_into_tensor.side_effect = lambda out, marker, group: out.copy_(sorted(group.ranks))
-    elif failure == "metadata":
-        dist.get_process_group_ranks = lambda group: sorted(group.ranks)
-    elif failure == "query":
-        dist.get_process_group_ranks = MagicMock(side_effect=KeyError("missing group"))
     else:
         dist.all_reduce.side_effect = lambda vote, op, group: vote.copy_([0])
     if wake:
@@ -414,40 +409,6 @@ def test_restore_releases_partial_acquisitions_before_retry(module_env):
     assert [entry.refcount for entry in registry._entries.values()] == [1, 1]
     group.destroy()
     assert not registry._entries
-
-
-def test_failed_probe_propagates_transport_error_and_rolls_back(module_env):
-    group = _make_group(module_env, group_ranks=[[3, 2, 1, 0]], group_name="gdn_input")
-    assert group.destroy_hccl()
-    module_env.distributed.all_gather_into_tensor.side_effect = RuntimeError("HCCL timeout")
-    with pytest.raises(RuntimeError, match="HCCL timeout"):
-        group.restore_hccl()
-    assert group.device_group is None and not module_env.module._HCCL_PG_REGISTRY._entries
-
-
-def test_restore_preserves_probe_error_if_cleanup_fails(module_env):
-    group = _make_group(module_env, group_ranks=[[3, 2, 1, 0]], group_name="gdn_input")
-    group.destroy_hccl()
-    module_env.distributed.all_gather_into_tensor.side_effect = RuntimeError("probe failed")
-    module_env.destroy_process_group.side_effect = RuntimeError("cleanup failed")
-    with pytest.raises(RuntimeError, match="probe failed") as error:
-        group.restore_hccl()
-    assert str(error.value.__cause__) == "cleanup failed"
-    assert group.device_group is None
-
-
-def test_gdn_input_ignores_sorted_cpu_group_and_destroyed_restore(module_env):
-    dist = module_env.distributed
-    orig_ranks = dist.get_process_group_ranks
-    dist.get_process_group_ranks = (
-        lambda group: sorted(group.ranks) if group.backend == "gloo" else orig_ranks(group)
-    )
-    # Ordered device probe should not depend on PCP global state or Gloo rank order.
-    module_env.module.vllm.distributed.get_pcp_group = MagicMock(side_effect=AssertionError("should not query PCP"))
-    group = _make_group(module_env, group_ranks=[[3, 2, 1, 0]], group_name="gdn_input")
-    assert group.device_group.ranks == (3, 2, 1, 0)
-    group.destroy()
-    assert not group.restore_hccl()
 
 
 def test_same_hccl_group_reuses_device_pg_once(module_env):

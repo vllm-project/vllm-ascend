@@ -1638,54 +1638,35 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
     def _matches_dual_chunk_order(self, context) -> bool:
-        # Check the same host slices on every rank, once per metadata build.
-        # Every rank must own a complete head chunk of `width` rows at local
-        # [0:width) and any trailing tail rows at [width:width + tail_len).
-        # Natural PCP padding then lands contiguously at [num_tokens:2*P*width),
-        # past the live rows sliced by GDN core attention.
+        # Every rank must own a full head chunk at local [0:width) and any live
+        # tail rows at [width:width + tail_len), leaving trailing PCP padding at
+        # [num_tokens:2*P*width) past the live rows sliced by GDN attention.
         segments = getattr(context, "segments_by_rank", None)
-        if not segments or len(segments) != self.pcp_size:
+        if not segments or self.pcp_size <= 1 or len(segments) != self.pcp_size:
             return False
         width, remainder = divmod(context.local_num_tokens, 2)
-        if not width or remainder:
-            return False
         num_tokens = context.global_batch.num_tokens
-        if not (self.pcp_size * width < num_tokens <= 2 * self.pcp_size * width):
+        if not width or remainder or not (self.pcp_size * width < num_tokens <= 2 * self.pcp_size * width):
             return False
         for rank, pair in enumerate(segments):
+            expected = [(0, slice(rank * width, (rank + 1) * width), slice(0, width))]
             tail_start = (2 * self.pcp_size - 1 - rank) * width
             tail_len = min(width, max(0, num_tokens - tail_start))
-            expected_len = 2 if tail_len else 1
-            if len(pair) != expected_len:
-                return False
-            head = pair[0]
-            if (
-                head.global_batch_req_idx != 0
-                or head.global_batch_slice != slice(rank * width, (rank + 1) * width)
-                or head.rank_local_batch_slice != slice(0, width)
-            ):
-                return False
             if tail_len:
-                tail = pair[1]
-                if (
-                    tail.global_batch_req_idx != 0
-                    or tail.global_batch_slice != slice(tail_start, tail_start + tail_len)
-                    or tail.rank_local_batch_slice != slice(width, width + tail_len)
-                ):
-                    return False
+                expected.append((0, slice(tail_start, tail_start + tail_len), slice(width, width + tail_len)))
+            actual = [(s.global_batch_req_idx, s.global_batch_slice, s.rank_local_batch_slice) for s in pair]
+            if actual != expected:
+                return False
         return True
 
     def _attach_pcp(self, metadata, context):
         metadata = super()._attach_pcp(metadata, context)
         metadata.pcp_dual_gather = (
-            context is not None
-            and self.pcp_size > 1
+            self.pcp_size > 1
             and self.head_parallel_size == self.pcp_size
-            and context.local_token_indices is not None
-            and 0 < context.global_batch.num_tokens <= self.pcp_size * context.local_num_tokens
+            and metadata.num_prefills == 1
+            and context is not None
             and metadata.num_actual_tokens == context.global_batch.num_tokens
-            and metadata.num_prefills == context.global_batch.num_reqs == 1
-            and metadata.num_decodes == metadata.num_spec_decodes == 0
             and self._matches_dual_chunk_order(context)
         )
         return metadata

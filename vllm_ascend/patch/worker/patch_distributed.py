@@ -208,20 +208,11 @@ class GroupCoordinatorPatch(GroupCoordinator):
 
     def _verify_rank_order(self) -> None:
         # Probe after *all* subgroups have been created, including on wake.
-        # The Python rank map alone cannot establish the order of received rows.
-        expected = list(self.ranks)
         device = "npu" if self.backend == "hccl" else "cpu"
         marker = torch.tensor([self.rank], dtype=torch.int32, device=device)
         received = marker.new_empty((self.world_size,))
         torch.distributed.all_gather_into_tensor(received, marker, group=self.device_group)
-        ordered = received.cpu().tolist() == expected
-        # Never skip the vote if just one process cannot read its local c10d
-        # rank map. Transport errors from the gather or the vote still propagate.
-        try:
-            ordered = ordered and torch.distributed.get_process_group_ranks(self.device_group) == expected
-        except (KeyError, RuntimeError, ValueError):
-            logger.exception("Cannot verify the ordered device group rank map for %s", self.unique_name)
-            ordered = False
+        ordered = received.cpu().tolist() == list(self.ranks)
         if not all_ranks_agree(ordered, vllm.distributed.get_world_group().cpu_group):
             raise GroupRankOrderError(f"Ordered process group {self.unique_name} did not preserve rank order")
 
@@ -296,19 +287,12 @@ class GroupCoordinatorPatch(GroupCoordinator):
             self._init_device_groups(create_cpu_group=False)
             assert self.device_group is not None
             self._init_device_communicator()
-        except Exception as exc:
-            try:
-                self.destroy_hccl()
-            except Exception as cleanup_error:
-                self.device_group = None
-                logger.exception("Failed to roll back HCCL restoration for %s", self.unique_name)
-                raise exc from cleanup_error
-            if isinstance(exc, GroupRankOrderError):
-                logger.warning(
-                    "Ordered group %s lost rank order on wake; disabling its device group.",
-                    self.unique_name,
-                )
-                return False
+        except GroupRankOrderError:
+            self.destroy_hccl()
+            logger.warning("Ordered group %s lost rank order on wake; disabling its device group.", self.unique_name)
+            return False
+        except Exception:
+            self.destroy_hccl()
             raise
         return True
 

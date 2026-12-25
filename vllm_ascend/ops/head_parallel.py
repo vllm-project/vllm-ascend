@@ -17,15 +17,9 @@ from vllm_ascend.distributed.utils import GroupRankOrderError, all_gather_async,
 
 def create_reverse_pcp_group() -> GroupCoordinator | None:
     """Reverse each existing PCP group without assuming contiguous world ranks."""
-    pcp = get_pcp_group()
-    # Ascend's GroupCoordinator patch retains the complete topology for HCCL restore.
-    groups = getattr(pcp, "group_ranks", None)
+    groups = getattr(get_pcp_group(), "group_ranks", None)
     world = get_world_group()
-    try:
-        supports_order = "sort_ranks" in signature(torch.distributed.new_group).parameters
-    except (TypeError, ValueError):
-        supports_order = False
-    # All processes create subgroups in the same order, including non-members.
+    supports_order = "sort_ranks" in signature(torch.distributed.new_group).parameters
     if not all_ranks_agree(bool(groups) and supports_order, world.cpu_group):
         logger.warning("Ordered PCP groups are unavailable. Using the standard GDN gather.")
         return None
@@ -38,7 +32,6 @@ def create_reverse_pcp_group() -> GroupCoordinator | None:
             use_device_communicator=False,
         )
     except GroupRankOrderError:
-        # The coordinator has already rolled back the failed order probe.
         logger.warning("Reverse PCP rank order was not preserved. Using the standard GDN gather.")
         return None
 
@@ -49,12 +42,8 @@ def gather_pcp_head_tail(hidden_states: torch.Tensor, pcp: GroupCoordinator, rev
         return hidden_states
     if reverse.world_size != pcp.world_size or not hidden_states.shape[0] or hidden_states.shape[0] % 2:
         raise ValueError("Dual PCP gather requires matching groups and two equal nonempty chunks")
-    # Rank r owns chunk r followed by chunk 2P-1-r. The two collectives write
-    # disjoint halves in ascending and descending PCP rank order. Order them
-    # sequentially on the current stream (async_op=False) rather than
-    # overlapping two HCCL communicators: under HCCL_OP_EXPANSION_MODE=AIV,
-    # back-to-back concurrent AIV collectives across distinct communicators can
-    # deadlock on device AIV resources without a stream dependency.
+    # Rank r owns chunk r followed by chunk 2P-1-r. Run both gathers sequentially
+    # on the current stream (async_op=False) to avoid AIV cross-communicator deadlocks.
     head, tail = hidden_states.contiguous().chunk(2, dim=0)
     output = hidden_states.new_empty((pcp.world_size * hidden_states.shape[0], *hidden_states.shape[1:]))
     first, second = output.chunk(2, dim=0)

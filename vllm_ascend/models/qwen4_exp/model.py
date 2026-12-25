@@ -23,7 +23,6 @@ from typing_extensions import Self
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pcp_group, get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.logger import logger
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
@@ -164,7 +163,6 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         head_parallel_group = None
         reverse_pcp_group = None
         if use_pcp:
-            from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
             from vllm_ascend.ops.head_parallel import (
                 create_head_parallel_group,
                 create_reverse_pcp_group,
@@ -191,40 +189,35 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 and _supports_eager_prefill_pcp_gather(vllm_config)
             ):
                 reverse_pcp_group = create_reverse_pcp_group()
-        try:
-            # PCP has separate cache and graph paths. Keep its scratch buffers private.
-            self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
-            with share_target_topk_buffers(self._share_qsa_topk_buffers):
-                super().__init__(vllm_config=vllm_config, prefix=prefix)
-            self._head_parallel_group = head_parallel_group
-            self._reverse_pcp_group = reverse_pcp_group
-            for layer in self.layers[self.start_layer : self.end_layer]:
-                if not hasattr(layer, "linear_attn"):
-                    continue
-                # Share the first block-table column across GDN layers in this step.
-                attn = layer.linear_attn
-                attn.use_contiguous_conv_indices = True
-                attn.use_packed_gdn = True
-                if use_pcp:
-                    shard_gdn_heads_over_pcp(attn, parallel, head_parallel_group=head_parallel_group)
-                    attn.reverse_pcp_group = reverse_pcp_group
-            # With max_num_seqs=1 the PLE query-start buffer has a static length of
-            # two. Marking that length dynamic makes TorchDynamo reject the static
-            # specialization used by PLE during FULL_DECODE_ONLY graph capture.
-            dynamic_arg_dims = getattr(self, "_dynamic_arg_dims", None)
-            if dynamic_arg_dims is not None:
-                self._dynamic_arg_dims = {
-                    name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
-                }
-        except Exception:
-            # Only the additional groups created by this model belong to us.
-            for group in (reverse_pcp_group, head_parallel_group):
-                if group is not None:
-                    try:
-                        group.destroy()
-                    except Exception:
-                        logger.exception("Failed to release Qwen4Exp GDN group after initialization error")
-            raise
+        # PCP has separate cache and graph paths. Keep its scratch buffers private.
+        self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
+        with share_target_topk_buffers(self._share_qsa_topk_buffers):
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._head_parallel_group = head_parallel_group
+        self._reverse_pcp_group = reverse_pcp_group
+        model_layers = self.layers[self.start_layer : self.end_layer]
+        # The host metadata builder can prepare the first block-table column
+        # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
+        # instead of slicing/copying it again in every CausalConv1d call.
+        for layer in model_layers:
+            if hasattr(layer, "linear_attn"):
+                layer.linear_attn.use_contiguous_conv_indices = True
+                layer.linear_attn.use_packed_gdn = True
+        if use_pcp:
+            from vllm_ascend.attention.gdn import shard_gdn_heads_over_pcp
+
+            for layer in model_layers:
+                if hasattr(layer, "linear_attn"):
+                    shard_gdn_heads_over_pcp(layer.linear_attn, parallel, head_parallel_group=self._head_parallel_group)
+                    layer.linear_attn.reverse_pcp_group = reverse_pcp_group
+        # With max_num_seqs=1 the PLE query-start buffer has a static length of
+        # two. Marking that length dynamic makes TorchDynamo reject the static
+        # specialization used by PLE during FULL_DECODE_ONLY graph capture.
+        dynamic_arg_dims = getattr(self, "_dynamic_arg_dims", None)
+        if dynamic_arg_dims is not None:
+            self._dynamic_arg_dims = {
+                name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
+            }
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))

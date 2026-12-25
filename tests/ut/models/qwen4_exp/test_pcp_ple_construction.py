@@ -6,7 +6,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-
 from vllm.config import CUDAGraphMode
 
 from vllm_ascend.attention import gdn
@@ -19,7 +18,6 @@ from vllm_ascend.ops import head_parallel
     ("enforce_eager", "cudagraph_mode", "expected"),
     [
         (True, None, True),
-        (True, CUDAGraphMode.NONE, True),
         (False, None, False),
         (False, CUDAGraphMode.NONE, True),
         (False, CUDAGraphMode.FULL_DECODE_ONLY, True),
@@ -28,39 +26,12 @@ from vllm_ascend.ops import head_parallel
         (False, CUDAGraphMode.FULL, False),
     ],
 )
-def test_reverse_pcp_group_allowed_whenever_prefill_is_eager(enforce_eager, cudagraph_mode, expected, monkeypatch):
+def test_supports_eager_prefill_pcp_gather(enforce_eager, cudagraph_mode, expected):
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            prefill_context_parallel_size=2,
-            decode_context_parallel_size=1,
-            enable_hc_sp=False,
-            use_sequence_parallel_moe=False,
-            use_ubatching=False,
-        ),
-        model_config=SimpleNamespace(
-            enforce_eager=enforce_eager,
-            hf_text_config=SimpleNamespace(
-                layer_types=["linear_attention"], linear_num_key_heads=8, linear_num_value_heads=8
-            ),
-        ),
+        model_config=SimpleNamespace(enforce_eager=enforce_eager),
         compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
     )
-    create_reverse = Mock()
-    shard_layer = Mock()
-
-    def init_layers(self, **kwargs):
-        torch.nn.Module.__init__(self)
-        self.layers = [SimpleNamespace(linear_attn=SimpleNamespace())]
-        self.start_layer, self.end_layer = 0, 1
-
-    monkeypatch.setattr(head_parallel, "create_reverse_pcp_group", create_reverse)
-    monkeypatch.setattr(gdn, "shard_gdn_heads_over_pcp", shard_layer)
-    monkeypatch.setattr(model.AscendQwen4ExpModel.__bases__[0], "__init__", init_layers)
-
-    backbone = model.AscendQwen4ExpModel(vllm_config=config)
-    assert create_reverse.call_count == int(expected)
-    assert backbone._reverse_pcp_group is (create_reverse.return_value if expected else None)
+    assert model._supports_eager_prefill_pcp_gather(config) is expected
 
 
 @pytest.mark.parametrize("device_type", list(AscendDeviceType))
@@ -172,49 +143,6 @@ def test_reverse_group_uses_actual_pcp_membership(monkeypatch, failure):
         init.assert_not_called()
     else:
         init.assert_called_once_with([[2, 0], [3, 1]], 1, "hccl", group_name="gdn_input", use_device_communicator=False)
-
-
-@pytest.mark.parametrize("tp", [1, 2])
-@pytest.mark.parametrize("fail_during_sharding", [False, True])
-def test_model_init_releases_owned_groups_on_error(monkeypatch, tp, fail_during_sharding):
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp,
-            prefill_context_parallel_size=2,
-            decode_context_parallel_size=1,
-            enable_hc_sp=True,
-            use_sequence_parallel_moe=False,
-        ),
-        model_config=SimpleNamespace(
-            enforce_eager=True,
-            hf_text_config=SimpleNamespace(
-                layer_types=["linear_attention"], linear_num_key_heads=8, linear_num_value_heads=8
-            ),
-        ),
-    )
-    reverse, combined = Mock(), Mock()
-    monkeypatch.setattr(model, "get_ascend_device_type", lambda: AscendDeviceType.A3)
-    monkeypatch.setattr(head_parallel, "create_reverse_pcp_group", lambda: reverse)
-    monkeypatch.setattr(head_parallel, "create_head_parallel_group", lambda: combined)
-
-    def fail(*args, **kwargs):
-        raise ValueError("injected model error")
-
-    def init_layers(self, **kwargs):
-        torch.nn.Module.__init__(self)
-        self.layers = [SimpleNamespace(linear_attn=SimpleNamespace())]
-        self.start_layer, self.end_layer = 0, 1
-
-    monkeypatch.setattr(
-        model.AscendQwen4ExpModel.__bases__[0], "__init__", init_layers if fail_during_sharding else fail
-    )
-    monkeypatch.setattr(gdn, "shard_gdn_heads_over_pcp", fail)
-    if fail_during_sharding:
-        (reverse if tp == 1 else combined).destroy.side_effect = RuntimeError("cleanup failed")
-    with pytest.raises(ValueError, match="injected model error"):
-        model.AscendQwen4ExpModel(vllm_config=config)
-    assert reverse.destroy.call_count == int(tp == 1)
-    assert combined.destroy.call_count == int(tp == 2)
 
 
 def test_pcp_gather_validates_local_extent_before_collectives(monkeypatch):

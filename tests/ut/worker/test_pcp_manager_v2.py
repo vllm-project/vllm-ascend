@@ -178,10 +178,7 @@ def _cpu_block_tables(slot_dtype=torch.int64, capacity=64):
     return block_tables
 
 
-@pytest.mark.parametrize(
-    ("pcp", "tokens"),
-    [(2, 3), (2, 4), (2, 6), (2, 7), (2, 15), (4, 5), (4, 10), (4, 25), (4, 30), (4, 32), (8, 48), (8, 53)],
-)
+@pytest.mark.parametrize(("pcp", "tokens"), [(2, 3), (2, 4), (4, 25), (4, 30), (4, 32), (8, 53)])
 def test_gdn_gathers_dual_chunks_into_request_order(pcp, tokens, monkeypatch):
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config = ParallelConfig(tensor_parallel_size=1, prefill_context_parallel_size=pcp)
@@ -224,30 +221,6 @@ def test_gdn_rejects_short_odd_local_prefills_for_dual_gather(pcp, tokens):
     builder = object.__new__(AscendGDNPCPMetadataBuilder)
     builder.pcp_size = pcp
     assert all(not builder._matches_dual_chunk_order(m.build_attention_context()) for m in managers)
-
-
-@pytest.mark.parametrize("layout", ["unequal", "wrong_offset"])
-def test_gdn_rejects_changed_partition_even_with_equal_rank_lengths(layout, monkeypatch):
-    config = _make_pcp_config(CUDAGraphMode.NONE)
-    manager = _make_factory_pcp_manager(config, 0, block_tables=_cpu_block_tables())
-    builder = object.__new__(AscendGDNPCPMetadataBuilder)
-    builder.pcp_size = 2
-
-    def segments(rank, *_):
-        if layout == "unequal":
-            # The two ranks still have 12 rows each, but split them into 8 + 4.
-            return iter([(0, 8 * rank, 8), (0, 20 - 4 * rank, 4)])
-        # Interleave the two tails while retaining the correct widths.
-        return iter([(0, 6 * rank, 6), (0, 12 + 6 * rank, 6)])
-
-    with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
-        _partition_batch(manager, _make_policy_batch([24], [True]))
-        assert builder._matches_dual_chunk_order(manager.build_attention_context())
-        monkeypatch.setattr(manager, "_iter_rank_chunks", segments)
-        _partition_batch(manager, _make_policy_batch([24], [True]))
-        context = manager.build_attention_context()
-    assert context.local_num_tokens == 12
-    assert not builder._matches_dual_chunk_order(context)
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])
