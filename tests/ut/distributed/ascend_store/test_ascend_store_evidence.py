@@ -560,7 +560,7 @@ class _WorkerHarnessMixin:
         from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 
         worker = make_worker(
-            self,
+            self,  # type: ignore[arg-type]
             kv_role="kv_consumer",
             extra_config={"backend": "mooncake", "load_async": False, **(extra_config or {})},
             num_hidden_layers=LAYERS,
