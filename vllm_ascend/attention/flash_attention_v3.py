@@ -299,13 +299,13 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 buffer = scheduler_metadata[spec]
                 if tiling.numel() * tiling.element_size() > buffer.untyped_storage().nbytes():
                     raise RuntimeError("FA3 scheduler metadata exceeds its graph-stable buffer capacity")
-                buffer.resize_(tiling.shape).copy_(tiling)
+                self._store_scheduler_metadata(buffer.resize_(tiling.shape), tiling)
             elif is_graph_capture_size:
                 # 950 metadata appends an int32 KV offset per request. Reserve
                 # that tail once so changing active batch size keeps the address.
                 reserve = self.max_num_reqs * common.seq_lens.element_size()
                 buffer = tiling.new_empty(tiling.numel() + reserve)
-                scheduler_metadata[spec] = buffer[: tiling.numel()].copy_(tiling)
+                scheduler_metadata[spec] = self._store_scheduler_metadata(buffer[: tiling.numel()], tiling)
             else:
                 scheduler_metadata[spec] = tiling
         pcp_partitioned = common.pcp_partitioned
@@ -357,6 +357,10 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
             num_splits=0,
         )
 
+    @staticmethod
+    def _store_scheduler_metadata(buffer: torch.Tensor, tiling: torch.Tensor) -> torch.Tensor:
+        return buffer.copy_(tiling)
+
     def update_draft_decode_metadata(self, metadata: AscendFlashAttentionMetadata) -> None:
         # The upstream loop owns the lengths and slot mappings. Record one
         # scheduler update per distinct layout before FA3 reads this step's KV.
@@ -373,7 +377,7 @@ class AscendFlashAttentionMetadataBuilder(AttentionMetadataBuilder[AscendFlashAt
                 max_query_len=metadata.max_query_len,
                 causal=metadata.causal,
             )
-            buffer.copy_(tiling)
+            self._store_scheduler_metadata(buffer, tiling)
 
     def build_for_cudagraph_capture(
         self,
