@@ -222,8 +222,6 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     ) -> bool:
         """Check whether the selected PCP rows can use the fused projection."""
         metadata = self._get_attention_metadata()
-        if getattr(metadata, "num_spec_decodes", 0) != 0:
-            return False
         batch = getattr(getattr(metadata, "pcp_context", None), "global_batch", None)
         if batch is not None and (batch.is_dummy or not batch.is_prefilling_np.all()):
             return False
@@ -253,7 +251,12 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             metadata = self._get_attention_metadata()
         # Missing metadata includes dummy/profile runs. Decode and mixed
         # batches stay on the existing path, including FULL_DECODE_ONLY capture.
-        if metadata is None or getattr(metadata, "num_prefills", 0) <= 0 or getattr(metadata, "num_decodes", None) != 0:
+        if (
+            metadata is None
+            or getattr(metadata, "num_prefills", 0) <= 0
+            or getattr(metadata, "num_decodes", None) != 0
+            or getattr(metadata, "num_spec_decodes", 0) != 0
+        ):
             return False
         if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[0] == 0:
             return False
