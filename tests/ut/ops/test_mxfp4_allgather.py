@@ -3,12 +3,18 @@
 
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
+from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.ops.fused_moe import prepare_finalize as pf
-from vllm_ascend.ops.fused_moe.routed_experts import AscendFusedTopKRouter, AscendRoutedExperts
+from vllm_ascend.ops.fused_moe import routed_experts as re_mod
+from vllm_ascend.ops.fused_moe.routed_experts import (
+    AscendFusedTopKRouter,
+    AscendGroupedTopKRouter,
+    AscendRoutedExperts,
+)
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
@@ -107,3 +113,95 @@ class TestMXFP4AllGather(TestCase):
                 self.assertFalse(AscendRoutedExperts._can_quantize_before_dp(layer))
         router.custom_routing_function = lambda *args: None
         self.assertFalse(AscendRoutedExperts._can_quantize_before_dp(layer))
+
+    def test_forward_with_preselected_comm_gates_mxfp4_prepare_quant_type(self):
+        x = torch.ones(2, 64, dtype=torch.bfloat16)
+        logits = torch.zeros(2, 8)
+
+        class _CustomRouter(AscendFusedTopKRouter):
+            pass
+
+        cases = (
+            ("fused_router", AscendFusedTopKRouter(top_k=2, global_num_experts=8), True, False, QuantType.W4A4MXFP),
+            (
+                "grouped_router",
+                AscendGroupedTopKRouter(top_k=2, global_num_experts=8, num_expert_group=None, topk_group=None),
+                True,
+                False,
+                QuantType.W4A4MXFP,
+            ),
+            (
+                "custom_routing_function",
+                AscendFusedTopKRouter(top_k=2, global_num_experts=8, custom_routing_function=lambda *args: None),
+                True,
+                False,
+                QuantType.NONE,
+            ),
+            ("custom_router_subclass", _CustomRouter(top_k=2, global_num_experts=8), True, False, QuantType.NONE),
+            (
+                "apply_router_weight_on_input",
+                AscendFusedTopKRouter(top_k=2, global_num_experts=8),
+                True,
+                True,
+                QuantType.NONE,
+            ),
+            (
+                "lora_or_disallowed_dp_quant",
+                AscendFusedTopKRouter(top_k=2, global_num_experts=8),
+                False,
+                False,
+                QuantType.NONE,
+            ),
+        )
+        for case_name, router, allow_dp_quant, apply_weight, expected_quant_type in cases:
+            with self.subTest(case=case_name):
+                layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+                torch.nn.Module.__init__(layer)
+                layer.quant_method = SimpleNamespace(
+                    quant_method=SimpleNamespace(quant_type=QuantType.W4A4MXFP),
+                    apply=lambda **kw: SimpleNamespace(routed_out=kw["x"]),
+                )
+                layer.moe_config = SimpleNamespace(is_sequence_parallel=False, pcp_size=1, num_experts=8)
+                layer.router = router
+                layer._allow_mxfp4_dp_quant = allow_dp_quant
+                layer.apply_router_weight_on_input = apply_weight
+                layer.enable_npugraph_ex_static_kernel = False
+                layer.mix_placement = False
+                layer.return_with_event = False
+                layer._select_experts = Mock(return_value=(torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int32)))
+
+                method = re_mod.AllGatherCommImpl.__new__(re_mod.AllGatherCommImpl)
+                method.prepare = Mock(
+                    return_value=SimpleNamespace(
+                        hidden_states=x,
+                        router_logits=logits,
+                        mc2_mask=None,
+                        padded_hidden_states_shape=None,
+                        pertoken_scale=None,
+                    )
+                )
+                method.finalize = lambda **kw: kw["hidden_states"]
+
+                extra_ctx = SimpleNamespace(
+                    moe_comm_type=MoECommType.ALLGATHER,
+                    in_profile_run=False,
+                    is_draft_model=False,
+                    max_tokens_across_dp=2,
+                    moe_comm_method=None,
+                )
+                with (
+                    patch.object(re_mod, "_EXTRA_CTX", extra_ctx),
+                    patch.object(re_mod, "get_forward_context", return_value=SimpleNamespace()),
+                    patch.object(re_mod, "get_moe_comm_method", return_value=method),
+                ):
+                    layer._forward_with_preselected_comm(
+                        x,
+                        logits,
+                        None,
+                        None,
+                        mega_gate=None,
+                        prequantized_mx=None,
+                    )
+
+                method.prepare.assert_called_once()
+                self.assertEqual(method.prepare.call_args.kwargs["quant_type"], expected_quant_type)
