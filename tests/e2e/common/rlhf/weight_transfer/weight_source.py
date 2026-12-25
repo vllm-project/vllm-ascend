@@ -28,6 +28,7 @@ import shutil
 import struct
 import sys
 import tempfile
+from abc import abstractmethod
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from functools import cache, cached_property
@@ -244,7 +245,39 @@ def _sampled_tensor(
     return tensor.to(device=device, dtype=dtype)
 
 
-class FixedRandomWeightSource(WeightSource):
+class _SyntheticWeightSource(WeightSource):
+    """Cache the layout, but generate fresh tensors for each checkpoint or update."""
+
+    _case: WeightUpdateModelCase
+    _metadata: list[ParamMeta]
+    _transfer_device: torch.device | None = None
+
+    @property
+    def case_id(self) -> str:
+        return self._case.id
+
+    # Both supported vLLM versions require a cached property for the transfer plan.
+    @cached_property
+    def metadata(self) -> list[ParamMeta]:
+        return self._metadata
+
+    @abstractmethod
+    def _make_tensor(self, meta: ParamMeta) -> torch.Tensor: ...
+
+    def _iter_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for meta in self.metadata:
+            yield meta.name, self._make_tensor(meta)
+
+    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
+        if self._transfer_device is None:
+            with torch.no_grad():
+                yield from self._iter_tensors()
+            return
+        for name, tensor in self._iter_tensors():
+            yield name, tensor.to(self._transfer_device)
+
+
+class FixedRandomWeightSource(_SyntheticWeightSource):
     """Generate every reduced-model parameter deterministically on demand.
 
     A meta-device Transformers model provides the complete checkpoint-facing
@@ -360,7 +393,8 @@ class FixedRandomWeightSource(WeightSource):
             return case.checkpoint_name_map(name)
         return name
 
-    def _make_tensor(self, name: str, shape: tuple[int, ...], dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    def _make_tensor(self, meta: ParamMeta) -> torch.Tensor:
+        name, shape, dtype = meta.name, meta.shape, meta.dtype
         if name in self._buffer_values:
             buffer = self._buffer_values[name]
             if tuple(buffer.shape) != shape or buffer.dtype != dtype:
@@ -377,23 +411,6 @@ class FixedRandomWeightSource(WeightSource):
             norm_suffixes=("norm.weight",),
             integer_topk_names=None,
         )
-
-    @cached_property
-    def metadata(self) -> list[ParamMeta]:
-        return self._metadata
-
-    def __iter__(self):
-        with torch.no_grad():
-            for meta in self.metadata:
-                yield meta.name, self._make_tensor(meta.name, meta.shape, meta.dtype)
-
-    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        """vLLM drives updates through `iter_full()`."""
-        yield from self.__iter__()
-
-    @property
-    def case_id(self) -> str:
-        return self._case.id
 
     def write_checkpoint(self, directory: str | Path) -> None:
         """Materialize this source's payload as a normally-loadable checkpoint.
@@ -426,7 +443,7 @@ class FixedRandomWeightSource(WeightSource):
         _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
         shard_size = self._case.checkpoint_shard_size_bytes
         if shard_size is None:
-            state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self}
+            state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self.iter_full()}
             save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
         else:
             required_bytes = sum(math.prod(meta.shape) * meta.dtype.itemsize for meta in self.metadata)
@@ -815,7 +832,7 @@ def _dsv41_fetch_header(shard: str, model: str) -> dict:
     return header
 
 
-class DeepseekV41WeightSource(WeightSource):
+class DeepseekV41WeightSource(_SyntheticWeightSource):
     """Generate the reduced V4.1 payload's tensors deterministically on demand.
 
     Same contract as ``FixedRandomWeightSource`` — stable per name, regenerated
@@ -959,20 +976,11 @@ class DeepseekV41WeightSource(WeightSource):
         )
         return specs
 
-    # -- WeightSource -------------------------------------------------------
-
-    # ``WeightSource.__init_subclass__`` rejects a plain method here: engines
-    # read the metadata repeatedly and plan from it, so it must be computed once
-    # and never change. Same contract as ``FixedRandomWeightSource``.
-    @cached_property
-    def metadata(self) -> list[ParamMeta]:
-        return self._metadata
-
-    def _make_tensor(self, spec: ParamMeta) -> torch.Tensor:
+    def _make_tensor(self, meta: ParamMeta) -> torch.Tensor:
         return _sampled_tensor(
-            spec.name,
-            spec.shape,
-            spec.dtype,
+            meta.name,
+            meta.shape,
+            meta.dtype,
             self._device,
             payload_seed=self.seed,
             num_experts=self._num_experts,
@@ -980,19 +988,6 @@ class DeepseekV41WeightSource(WeightSource):
             norm_suffixes=("norm.weight", "attn_sink"),
             integer_topk_names=("tid2eid", "eid2tid"),
         )
-
-    def __iter__(self) -> Iterator[tuple[str, torch.Tensor]]:
-        with torch.no_grad():
-            for spec in self.metadata:
-                yield spec.name, self._make_tensor(spec)
-
-    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        """vLLM drives weight updates through ``iter_full()``."""
-        yield from self.__iter__()
-
-    @property
-    def case_id(self) -> str:
-        return self._case.id
 
     def write_checkpoint(self, directory: str | Path) -> None:
         """Materialise this source's payload as a normally-loadable checkpoint.
@@ -1016,7 +1011,7 @@ class DeepseekV41WeightSource(WeightSource):
         _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
         # A few GiB per shard, so the 49 GiB payload never has to sit in host
         # memory all at once.
-        _write_sharded_safetensors(target, iter(self), _DSV41_SHARD_BYTES, filename_prefix="model")
+        _write_sharded_safetensors(target, self.iter_full(), _DSV41_SHARD_BYTES, filename_prefix="model")
         # Every tensor above was materialised on the NPU and then copied to CPU.
         # The caching allocator keeps those blocks, and at 40 layers the retained
         # total is enough to starve the server that starts next on the same chip
@@ -1045,7 +1040,7 @@ def _step5_meta_layout(backbone_dir: Path, reduced_config: dict) -> list[tuple[s
     return [(name, tuple(t.shape), str(t.dtype).removeprefix("torch.")) for name, t in sorted(state.items())]
 
 
-class Step5WeightSource(WeightSource):
+class Step5WeightSource(_SyntheticWeightSource):
     """Generate identical CPU-sampled weights for startup loading and IPC."""
 
     seed = FIXED_WEIGHT_SEED
@@ -1053,8 +1048,9 @@ class Step5WeightSource(WeightSource):
     def __init__(self, case: WeightUpdateModelCase, device: torch.device) -> None:
         from modelscope import snapshot_download
 
-        self.case_id = case.id
-        self.device = device
+        self._case = case
+        # Checkpoints stay on CPU. Only live IPC needs tensors on the trainer device.
+        self._transfer_device = device
         # ModelScope 1.37 restricts mixed patterns to inference/ and skips root tokenizer files.
         self.asset_dir = Path(snapshot_download(case.model, allow_file_pattern=list(CHECKPOINT_ASSET_PATTERNS)))
         backbone_files = ["inference/model.py", "inference/vision_encoder.py", "inference/kernel.py"]
@@ -1066,19 +1062,15 @@ class Step5WeightSource(WeightSource):
             metadata = pool.submit(_step5_meta_layout, backbone_dir, self.config).result()
         self._metadata = [ParamMeta(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
 
-    @cached_property
-    def metadata(self) -> list[ParamMeta]:
-        return self._metadata
-
-    def _make_tensor(self, spec: ParamMeta) -> torch.Tensor:
+    def _make_tensor(self, meta: ParamMeta) -> torch.Tensor:
         cpu = torch.device("cpu")
         for suffix, value in ((".gamma", 0.1), (".ssmax_s", 1.0), (".bias", 0.0)):
-            if spec.name.endswith(suffix):
-                return torch.full(spec.shape, value, dtype=spec.dtype, device=cpu)
+            if meta.name.endswith(suffix):
+                return torch.full(meta.shape, value, dtype=meta.dtype, device=cpu)
         return _sampled_tensor(
-            spec.name,
-            spec.shape,
-            spec.dtype,
+            meta.name,
+            meta.shape,
+            meta.dtype,
             cpu,
             payload_seed=self.seed,
             num_experts=0,
@@ -1087,20 +1079,12 @@ class Step5WeightSource(WeightSource):
             integer_topk_names=None,
         )
 
-    def _cpu_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
-        for spec in self.metadata:
-            yield spec.name, self._make_tensor(spec)
-
-    def iter_full(self) -> Iterator[tuple[str, torch.Tensor]]:
-        for name, tensor in self._cpu_tensors():
-            yield name, tensor.to(self.device)
-
     def write_checkpoint(self, directory: str | Path) -> None:
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
         _copy_checkpoint_assets(self.asset_dir, target)
         (target / "config.json").write_text(json.dumps(self.config))
-        _write_sharded_safetensors(target, self._cpu_tensors(), shard_limit=256 << 20)
+        _write_sharded_safetensors(target, self._iter_tensors(), shard_limit=256 << 20)
 
 
 def packed_buffer_size_for(source: WeightSource) -> int:
