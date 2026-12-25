@@ -1,0 +1,8 @@
+pr: 28489
+entries:
+  - category: performance
+    text: >-
+      LayerwisePoolConnector can distribute replicated MLA writes across prefill ranks
+      with `balance_replica_writes`, batch layer saves with `producer_save_layers`,
+      and overlap prefix publication with tail execution using `producer_prefix_overlap`.
+      These options are opt-in under `kv_connector_extra_config`.
