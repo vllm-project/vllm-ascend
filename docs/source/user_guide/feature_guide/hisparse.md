@@ -380,6 +380,10 @@ With disaggregated SFA serving, Prefill can reuse prefixes stored in spare Decod
 DRAM while HiSparse maintains its own Host mirror. Budget pool capacity
 separately from HiSparse's `host_pool_gib` on each worker.
 
+On non-A5 devices, including A3, Decode pooling with `AscendStoreConnector`
+requires HDK 26.1.0 or later. The A3 setup instructions for HDK 25.5.x
+apply only when Decode pooling is disabled.
+
 Use the same [AscendStore backend](kv_cache_pool_ascend_store.md) on both endpoints.
 
 - **MemCache** — Set `backend=memcache` as in the example below. Configure the

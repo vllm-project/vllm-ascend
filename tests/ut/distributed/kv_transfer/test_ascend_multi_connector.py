@@ -1,7 +1,7 @@
 """Tests for Ascend-specific MultiConnector allocation fan-out."""
 
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -1145,17 +1145,71 @@ def test_decode_capacity_uses_native_pd_without_store_views(layerwise, method, b
         scheduler.shutdown()
 
 
-def test_decode_capacity_worker_does_not_register_or_transfer_request_kv():
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
+@pytest.mark.parametrize("backend", ["memcache", "mooncake"])
+def test_decode_capacity_store_skips_request_kv(backend, monkeypatch):
+    import torch
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheGroupRole
 
-    worker = KVPoolWorker.__new__(KVPoolWorker)
-    worker.capacity_only = True
-    worker.kv_cache_config = SimpleNamespace(hisparse_host_num_blocks=8)
-    worker.use_recoverssm = False
-    worker.m_store = MagicMock()
-    worker.register_kv_caches({"layer": object()})
-    worker.m_store.register_buffer.assert_not_called()
-    assert worker._transfer_layout is None
+    from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request, create_vllm_config
+    from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import backend_map
+
+    store = _decode_capacity_config().kv_transfer_config.kv_connector_extra_config["connectors"][-1]
+    store["kv_connector_extra_config"]["backend"] = backend
+    config = create_vllm_config()
+    config.kv_transfer_config = KVTransferConfig(**store)
+    config.cache_config.enable_prefix_caching = False
+    # Use a nonzero TP rank to avoid opening the rank-zero lookup socket.
+    config.parallel_config.tensor_parallel_size = 2
+    config.parallel_config.rank = 1
+    source = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    indexer = AscendSFAIndexerCacheSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    groups = [
+        KVCacheGroup.from_layers({"layers.0.attn": FullAttentionManager.layer_config(source)}, host_resident=True),
+        KVCacheGroup.from_layers(
+            {"layers.0.indexer": FullAttentionManager.layer_config(indexer)}, role=KVCacheGroupRole.HISPARSE_INDEXER
+        ),
+    ]
+    cache = KVCacheConfig(4, [], groups, hash_block_size=128, hisparse_host_num_blocks=8)
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    target = backend_map[backend]
+    backend_cls = MagicMock()
+    monkeypatch.setitem(sys.modules, target["path"], SimpleNamespace(**{target["name"]: backend_cls}))
+    with (
+        ExitStack() as cleanup,
+        patch.object(pool_worker, "get_tensor_model_parallel_rank", return_value=1),
+        patch.object(pool_worker, "get_tensor_model_parallel_world_size", return_value=2),
+        patch.object(pool_worker, "get_pcp_group", return_value=group),
+        patch.object(pool_worker, "get_dcp_group", return_value=group),
+    ):
+        scheduler = AscendStoreConnector(config, KVConnectorRole.SCHEDULER, cache)
+        cleanup.callback(scheduler.shutdown)
+        worker = AscendStoreConnector(config, KVConnectorRole.WORKER, cache)
+        cleanup.callback(worker.shutdown)
+
+        worker.register_kv_caches({"layers.0.attn": torch.empty(1), "layers.0.indexer": torch.empty(1)})
+        assert worker.connector_worker._transfer_layout is None
+        request = create_request(1, num_tokens=128, block_size=128, do_remote_prefill=True)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        scheduler.update_state_after_alloc(request, KVCacheBlocks(([], [])), 0)
+        output = SchedulerOutput.make_empty()
+        output.preempted_req_ids = set()
+        output.scheduled_new_reqs = [NewRequestData.from_request(request, ([1], [1]), list(request.all_token_ids))]
+        output.num_scheduled_tokens = {request.request_id: 128}
+        output.total_num_scheduled_tokens = 128
+        metadata = scheduler.build_connector_meta(output)
+        assert not metadata.requests
+        worker.bind_connector_metadata(metadata)
+        worker.start_load_kv(SimpleNamespace())
+        worker.wait_for_save()
+        assert worker.get_finished({request.request_id}) == (set(), set())
+        # The Store still initializes its capacity, but never registers or transfers request KV.
+        assert backend_cls.return_value.method_calls == [call.ensure_initialized()]
 
 
 @pytest.mark.parametrize("fail_init", [False, True])

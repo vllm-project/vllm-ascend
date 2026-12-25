@@ -2,8 +2,8 @@ pr: 28040
 entries:
   - category: feature
     text: >-
-      HiSparse Decode workers can now contribute spare DRAM to MemCache or Mooncake
-      Store for Prefill prefix reuse during disaggregated MemFabric Pull.
-      On Decode, place AscendStoreConnector after HiSparseConnector and
-      MooncakeConnectorV2. Disable lookup and Decode cache saving. Budget
-      this DRAM separately from the HiSparse Host mirror.
+      HiSparse Decode workers can contribute spare DRAM to MemCache or Mooncake
+      Store for Prefill prefix reuse with MemFabric Pull or layerwise Push.
+      On Decode, use `--no-enable-prefix-caching` and set `enable_lookup=false`,
+      `save_decode_cache=false`, and `use_layerwise=false` on AscendStoreConnector.
+      Budget pool capacity separately from the HiSparse Host mirror.
