@@ -245,7 +245,7 @@ def _pd_kv_pool() -> dict[str, Any]:
 def _pd_config_mapping() -> dict[str, Any]:
     """Two-node PD deployment: node 0 prefill (DP2 x TP2 x CP4), node 1 decode (DP8 x TP2)."""
     hosts = os.environ.get("KV_POOL_CLUSTER_HOSTS", "")
-    cluster_hosts = [host for host in hosts.split(",") if host] or None
+    cluster_hosts = [host.strip() for host in hosts.split(",") if host.strip()] or None
     prefill_envs = {
         **PD_ENV_COMMON,
         "HCCL_BUFFSIZE": "1024",
