@@ -21,7 +21,6 @@ Synthetic model sources share the seeding scheme and tensor sampler:
 import contextlib
 import hashlib
 import json
-import math
 import multiprocessing
 import os
 import shutil
@@ -41,6 +40,7 @@ import torch
 from transformers import AutoModelForCausalLM
 from vllm import envs
 from vllm.distributed.weight_transfer.base import ParamMeta, WeightSource
+from vllm.distributed.weight_transfer.packed_tensor import _nbytes
 from vllm.transformers_utils.config import AutoConfig
 
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
@@ -405,7 +405,7 @@ class FixedRandomWeightSource(_SyntheticWeightSource):
             state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self.iter_full()}
             save_file(state, str(target / "model.safetensors"), metadata={"format": "pt"})
         else:
-            required_bytes = sum(math.prod(meta.shape) * meta.dtype.itemsize for meta in self.metadata)
+            required_bytes = sum(_nbytes(meta.shape, meta.dtype) for meta in self.metadata)
             _write_sharded_safetensors(
                 target,
                 self.iter_full(),
@@ -990,8 +990,7 @@ def packed_buffer_size_for(source: WeightSource) -> int:
     raises ``ValueError: Tensor ... exceeds buffer_size_bytes``. Keep the 1 GiB
     floor and add 128 MiB of headroom above the largest tensor.
     """
-    metadata = source.metadata
-    max_tensor_bytes = max(math.prod(meta.shape) * meta.dtype.itemsize for meta in metadata)
+    max_tensor_bytes = max(_nbytes(meta.shape, meta.dtype) for meta in source.metadata)
     return max(max_tensor_bytes + 128 * 2**20, 2**30)
 
 
