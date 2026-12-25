@@ -2038,11 +2038,12 @@ class KVPoolWorker(BaseKVPoolWorker):
                 ):
                     if evidence is not None and group_id == 0:
                         # Evidence counts single-group (block, layer) cells:
-                        # one cell per expected block, layers folded.
+                        # one cell per expected block, layers folded. Use the
+                        # physical id the iterator resolved (not block_ids[logical]:
+                        # the iterator applies a block-table offset).
                         logical = start // group_block_size
-                        if logical < len(block_ids):
-                            evidence.note_expected_block(logical)
-                            evidence.block_ids[logical] = block_ids[logical]
+                        evidence.note_expected_block(logical)
+                        evidence.block_ids[logical] = block_id
                     addr, size, block_id = self.token_database.prepare_value(
                         start,
                         end,
@@ -2055,6 +2056,15 @@ class KVPoolWorker(BaseKVPoolWorker):
                     size_list.append(size)
                     block_id_list.append(block_id)
                     logical_id_list.append(start // group_block_size)
+                if evidence is not None and group_id == 0:
+                    # The scheduler's expected set is the transfer promise, not
+                    # only the keys the enumeration attempted: an unhashed or
+                    # filtered tail is expected-but-failed, never silently
+                    # dropped (never treat a missing key as proof).
+                    evidence.note_promised_range(
+                        load_spec.vllm_cached_tokens // group_block_size,
+                        -(-load_spec.kvpool_cached_tokens // group_block_size),
+                    )
             if not key_list:
                 if evidence is not None:
                     # Nothing to load for this rank: a terminal but VACUOUS

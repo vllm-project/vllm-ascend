@@ -231,6 +231,21 @@ class AscendStoreAttemptEvidence:
         for block in logical_blocks:
             self.note_block_outcome(block, False)
 
+    def note_promised_range(self, start_block: int, end_block: int) -> None:
+        """Account for the COMPLETE promised block range of the attempt.
+
+        The scheduler's expected-object set is the transfer's promise, not
+        only the subset of keys the enumeration happened to attempt. A
+        promised block that produced no key (an unhashed or filtered tail)
+        is an expected block with no successful GET: it is recorded as
+        failed rather than silently dropped from the expected set, so the
+        delivery fails closed instead of treating the missing key as proof.
+        """
+        for logical in range(start_block, end_block):
+            if logical not in self.expected_blocks:
+                self.expected_blocks.add(logical)
+                self.note_block_outcome(logical, False)
+
     def finalize(self) -> None:
         """Mark the attempt terminal. Called exactly once, when the load
         handler for the request completes on any path (success, per-key GET
