@@ -190,7 +190,8 @@ class LayerwiseCachePlanner:
         preserve_native_bindings = self.reuse_policy.preserve_native_cache_entry_bindings
         # Block stride in bytes -> cache entry names eligible for rotation.
         reusable_entries_by_stride: dict[int, list[str]] = defaultdict(list)
-        # Each native pack keeps the entries that share one native view together.
+        # Block stride in bytes -> list of packs, one per native cache view.
+        # Each pack maps cache group ID -> (global layer ID, cache entry name).
         native_packs_by_stride: dict[int, list[dict[int, tuple[int, str]]]] = defaultdict(list)
         # Cache entry name -> length of its native cache view in bytes.
         cache_view_sizes: dict[str, int] = {}
