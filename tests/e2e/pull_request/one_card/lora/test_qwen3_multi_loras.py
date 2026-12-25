@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Any, TypedDict
 from unittest.mock import patch
@@ -33,6 +34,16 @@ _SINGLE_LORA_PROMPTS = [
     "The capital of France is",
     "In computer science, a hash table is",
 ]
+# Logprobs are requested only for the alternating-batch greedy comparisons so
+# a flip can be diagnosed as a BF16 top-2 near-tie instead of a regression.
+_NEAR_TIE_TOP_K = 5
+# Initial top-1/top-2 logprob gap tolerance in nats. The gap equals the logit
+# margin because log_softmax cancels in the subtraction. 0.1 nats is an ~10.5%
+# top-2 probability ratio and sits inside the compiled-vs-eager decode
+# logprob tolerance used in tests/e2e/pull_request/utils.py (0.1378 nats),
+# consistent with BF16 roundoff (~0.39% relative). Calibrate from the margins
+# emitted by repeated NPU CI runs before tightening.
+_NEAR_TIE_LOGPROB_MARGIN = 0.1
 LORA_NAME_PATH_MAP = {
     "Alice": "charent/self_cognition_Alice",
     "Bob": "charent/self_cognition_Bob",
@@ -191,17 +202,87 @@ def _write_qwen3_qkv_lora(root: Path) -> str:
     return str(root)
 
 
-def _generate_token_ids(
+def _generate_tokens_and_logprobs(
     llm: Any,
     prompts: list[str],
     sampling_params: SamplingParams,
     lora_request: LoRARequest | None,
-) -> list[list[int]]:
+) -> tuple[list[list[int]], list[list[dict[int, float]]]]:
     outputs = llm.generate(prompts, sampling_params, lora_request=lora_request, use_tqdm=False)
-    token_ids = [list(output.outputs[0].token_ids) for output in outputs]
+    token_ids: list[list[int]] = []
+    logprobs: list[list[dict[int, float]]] = []
+    for output in outputs:
+        completion = output.outputs[0]
+        token_ids.append(list(completion.token_ids))
+        completion_logprobs = completion.logprobs
+        assert completion_logprobs is not None, "SamplingParams.logprobs must be enabled for diagnostics"
+        logprobs.append(
+            [{token_id: float(logprob.logprob) for token_id, logprob in step.items()} for step in completion_logprobs]
+        )
     assert len(token_ids) == len(prompts)
     assert all(len(seq) == _SINGLE_LORA_MAX_TOKENS for seq in token_ids)
-    return token_ids
+    assert all(len(steps) == _SINGLE_LORA_MAX_TOKENS for steps in logprobs)
+    return token_ids, logprobs
+
+
+def _top_two_logprobs(step_logprobs: dict[int, float]) -> list[tuple[int, float]]:
+    ranked = sorted(step_logprobs.items(), key=lambda item: item[1], reverse=True)
+    assert len(ranked) >= 2, f"Expected at least two logprobs per step, got {step_logprobs}"
+    return ranked[:2]
+
+
+def _assert_same_or_near_tie(
+    token_ids_a: list[list[int]],
+    token_ids_b: list[list[int]],
+    logprobs_a: list[list[dict[int, float]]],
+    logprobs_b: list[list[dict[int, float]]],
+    label: str,
+) -> None:
+    """Fail unless each mismatch is a first-token flip between the same top-2 candidates."""
+    assert len(token_ids_a) == len(token_ids_b) == len(logprobs_a) == len(logprobs_b)
+    for prompt_idx, (seq_a, seq_b) in enumerate(zip(token_ids_a, token_ids_b)):
+        if seq_a == seq_b:
+            continue
+        assert len(seq_a) == len(seq_b), (
+            f"{label}: prompt {prompt_idx} output lengths differ: {len(seq_a)} vs {len(seq_b)}"
+        )
+        first_diff = next(i for i, (token_a, token_b) in enumerate(zip(seq_a, seq_b)) if token_a != token_b)
+        token_a, token_b = seq_a[first_diff], seq_b[first_diff]
+        step_a = logprobs_a[prompt_idx][first_diff]
+        step_b = logprobs_b[prompt_idx][first_diff]
+        top2_a = _top_two_logprobs(step_a)
+        top2_b = _top_two_logprobs(step_b)
+        top2_ids_a = {top2_a[0][0], top2_a[1][0]}
+        top2_ids_b = {top2_b[0][0], top2_b[1][0]}
+        missing_from_topk = [token for token in (token_a, token_b) if token not in step_a or token not in step_b]
+        gap_a = abs(step_a[token_a] - step_a[token_b]) if token_a in step_a and token_b in step_a else None
+        gap_b = abs(step_b[token_a] - step_b[token_b]) if token_a in step_b and token_b in step_b else None
+        is_near_tie = (
+            not missing_from_topk
+            and top2_ids_a == {token_a, token_b}
+            and top2_ids_b == {token_a, token_b}
+            and gap_a is not None
+            and gap_b is not None
+            and gap_a < _NEAR_TIE_LOGPROB_MARGIN
+            and gap_b < _NEAR_TIE_LOGPROB_MARGIN
+        )
+        if is_near_tie:
+            assert gap_a is not None and gap_b is not None
+            warnings.warn(
+                f"{label}: prompt {prompt_idx} first differs at token {first_diff}; "
+                f"accepting BF16 top-2 near-tie {token_a} vs {token_b} with margins "
+                f"{gap_a:.4f}/{gap_b:.4f} nats < {_NEAR_TIE_LOGPROB_MARGIN:.4f}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            continue
+        raise AssertionError(
+            f"{label}: prompt {prompt_idx} diverged at token {first_diff} without a BF16 top-2 near-tie: "
+            f"tokens=({token_a}, {token_b}), top2_a={top2_a}, top2_b={top2_b}, "
+            f"margins=({gap_a}, {gap_b}), threshold={_NEAR_TIE_LOGPROB_MARGIN} nats, "
+            f"missing_from_top{_NEAR_TIE_TOP_K}={missing_from_topk}, "
+            f"token_ids_a={seq_a}, token_ids_b={seq_b}"
+        )
 
 
 @pytest.mark.skipif(
@@ -229,7 +310,12 @@ def test_single_lora_triton_v2_aclgraph_alternating_batches(
 
     adapter_dir = _write_qwen3_qkv_lora(tmp_path / "qwen3-0.6b-qkv-r8")
     lora_req = LoRARequest("qkv-r8", 1, adapter_dir)
-    sampling_params = SamplingParams(temperature=0.0, max_tokens=_SINGLE_LORA_MAX_TOKENS, ignore_eos=True)
+    sampling_params = SamplingParams(
+        temperature=0.0,
+        max_tokens=_SINGLE_LORA_MAX_TOKENS,
+        ignore_eos=True,
+        logprobs=_NEAR_TIE_TOP_K,
+    )
 
     common_kwargs: dict[str, Any] = {
         "dtype": "bfloat16",
@@ -276,19 +362,19 @@ def test_single_lora_triton_v2_aclgraph_alternating_batches(
 
             # Cycle 1: LoRA-active -> base-only; Cycle 2: LoRA-active -> base-only.
             llm.collective_rpc("single_lora_v2_audit", args=("reset",))
-            lora_1 = _generate_token_ids(llm, _SINGLE_LORA_PROMPTS, sampling_params, lora_req)
+            lora_1, lora_1_lp = _generate_tokens_and_logprobs(llm, _SINGLE_LORA_PROMPTS, sampling_params, lora_req)
             lora_1_snap = llm.collective_rpc("single_lora_v2_audit", args=("snapshot",))[0]
 
             llm.collective_rpc("single_lora_v2_audit", args=("reset",))
-            base_1 = _generate_token_ids(llm, _SINGLE_LORA_PROMPTS, sampling_params, None)
+            base_1, base_1_lp = _generate_tokens_and_logprobs(llm, _SINGLE_LORA_PROMPTS, sampling_params, None)
             base_1_snap = llm.collective_rpc("single_lora_v2_audit", args=("snapshot",))[0]
 
             llm.collective_rpc("single_lora_v2_audit", args=("reset",))
-            lora_2 = _generate_token_ids(llm, _SINGLE_LORA_PROMPTS, sampling_params, lora_req)
+            lora_2, lora_2_lp = _generate_tokens_and_logprobs(llm, _SINGLE_LORA_PROMPTS, sampling_params, lora_req)
             lora_2_snap = llm.collective_rpc("single_lora_v2_audit", args=("snapshot",))[0]
 
             llm.collective_rpc("single_lora_v2_audit", args=("reset",))
-            base_2 = _generate_token_ids(llm, _SINGLE_LORA_PROMPTS, sampling_params, None)
+            base_2, base_2_lp = _generate_tokens_and_logprobs(llm, _SINGLE_LORA_PROMPTS, sampling_params, None)
             base_2_snap = llm.collective_rpc("single_lora_v2_audit", args=("snapshot",))[0]
         finally:
             llm.collective_rpc("single_lora_v2_audit", args=("uninstall",))
@@ -311,13 +397,33 @@ def test_single_lora_triton_v2_aclgraph_alternating_batches(
         )
 
     assert lora_1 != base_1, "Synthetic QKV LoRA adapter did not change greedy outputs"
-    assert lora_2 == lora_1, "Alternating LoRA-active outputs diverged across cycles"
-    assert base_2 == base_1, "Alternating base-only outputs diverged across cycles"
+    _assert_same_or_near_tie(
+        lora_1,
+        lora_2,
+        lora_1_lp,
+        lora_2_lp,
+        "Alternating LoRA-active cycles",
+    )
+    _assert_same_or_near_tie(
+        base_1,
+        base_2,
+        base_1_lp,
+        base_2_lp,
+        "Alternating base-only cycles",
+    )
 
     with VllmRunner(_SINGLE_LORA_MODEL_PATH, enforce_eager=True, **common_kwargs) as ref_runner:
-        base_eager = _generate_token_ids(ref_runner.model, _SINGLE_LORA_PROMPTS, sampling_params, None)
+        base_eager, base_eager_lp = _generate_tokens_and_logprobs(
+            ref_runner.model, _SINGLE_LORA_PROMPTS, sampling_params, None
+        )
 
-    assert base_1 == base_eager, "Compiled FULL_DECODE_ONLY base-only outputs diverged from eager base reference"
+    _assert_same_or_near_tie(
+        base_1,
+        base_eager,
+        base_1_lp,
+        base_eager_lp,
+        "Compiled FULL_DECODE_ONLY base-only vs eager base reference",
+    )
 
 
 def format_chatml_messages(prompt: str):
