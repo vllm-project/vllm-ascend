@@ -23,15 +23,17 @@ per-head static V descale). One QFA call per step covers decode and
 prefill alike.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING
 
 import torch
 import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
@@ -171,6 +173,21 @@ def qfa_int8_paged_cache_views(
         make_page_strided_cache_view(raw_tensor, kd_shape, torch.float32, pitch, k_elems),
         make_page_strided_cache_view(raw_tensor, v_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
     )
+
+
+class AscendQFAInt8AttentionBackend(AscendAttentionBackend):
+    """Backend for QFA INT8 KV cache layers (PA_NZ K, K_descale, V packets)."""
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        packed = qfa_int8_cache_spec(spec)
+        if type(packed) is not AttentionSpec:
+            return packed
+        return AscendQFAInt8CacheSpec(**{f.name: getattr(packed, f.name) for f in fields(packed) if f.init})
+
+    @staticmethod
+    def get_impl_cls() -> type["AscendQFA3Int8Impl"]:
+        return AscendQFA3Int8Impl
 
 
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):

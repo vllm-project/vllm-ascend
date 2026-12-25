@@ -46,7 +46,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_layer_config, groups_with_metadata_builders
 
-from vllm_ascend.attention.attention_int8_gqa import AscendQFAInt8CacheSpec, qfa_int8_cache_spec
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -56,7 +55,7 @@ from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, AscendPacked
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, requires_contiguous_pa_kv_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
-from vllm_ascend.utils import is_qfa_int8_kv_quant, vllm_version_is
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
@@ -83,10 +82,7 @@ def adapt_kv_cache_layer_configs(
         ):
             continue
         if config.manager_cls is FullAttentionManager and spec.state_content_bytes is None:
-            if type(spec) is AttentionSpec and spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
-                config = replace(config, spec=qfa_int8_cache_spec(spec))
-                configs[name] = replace(config, spec=bridge_attention_layout(config, AscendQFAInt8CacheSpec))
-            elif type(spec) is AscendGQASpec:
+            if type(spec) is AscendGQASpec:
                 layer = vllm_config.compilation_config.static_forward_context[name]
                 if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
                     configs[name] = replace(config, spec=replace(spec, contiguous_cache_components=True))
