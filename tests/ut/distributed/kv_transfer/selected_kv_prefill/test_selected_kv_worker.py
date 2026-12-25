@@ -747,7 +747,8 @@ def _drive_queues(worker, metadata, layer, reads, writes):
             assert gvas.dtype.kind in "iu" and list(zip(addrs, szs, gvas, strict=True)) == exp
 
 
-def test_aborted_preparation_cannot_submit_until_next_dual_group_step(grouped_worker):
+@P("expired", [False, True])
+def test_aborted_preparation_cannot_submit_until_next_dual_group_step(grouped_worker, expired):
     w, meta = grouped_worker, ACM(set())
     w.current_layer, meta.scheduler_gva_read_lease = 1, SGL(0, {"k": GVA}, float("inf"))
     raises(RuntimeError, "scheduler_gva_read_lease", w.prepare_layerwise_step, meta)
@@ -778,6 +779,8 @@ def test_aborted_preparation_cannot_submit_until_next_dual_group_step(grouped_wo
     leased = set(meta.requests[0].transfer.load_keys)
     assert not be.close.called and len(leased) == 2 and w._step_load_keys == leased
     assert w._step_lease_deadline is not None and w._step_leased_gva_meta == {GVA: 1 << 20, GVA + (1 << 20): 1 << 20}
+    if expired:
+        w._step_lease_deadline = 0.0
     cs, main, (key, sc) = w.kv_caches, 128 * 656, w.kv_caches[ml(1, "indexer.k_cache")]
     c1 = [(cs[ml(1)][0], 1, main), (key, 1, 2 * main), (sc, 1, 2 * main + 128 * 128)]
     c1.append((cs[ml(1, "swa_cache")][0], 2, 1 << 20))
@@ -786,11 +789,17 @@ def test_aborted_preparation_cannot_submit_until_next_dual_group_step(grouped_wo
         writes = [(t[3].data_ptr(), t[3].nbytes, GVA + (2 << 20) + off) for t, _, off in views]
         _drive_queues(w, meta, layer, reads, writes)
     assert w.get_finished({"load"}, meta) == (set(), set())
-    assert be.batch_remove_lease.call_count == 2 and sorted(be.batch_remove_lease.call_args.args[0]) == sorted(leased)
+    if expired:
+        be.batch_remove_lease.assert_called_once_with(["previous"])
+        assert not w.has_preparation_load_errors()
+    else:
+        assert be.batch_remove_lease.call_count == 2 and sorted(be.batch_remove_lease.call_args.args[0]) == sorted(
+            leased
+        )
 
 
-@P("sel,hist", [(False, 128), (True, 128), (True, 129)])
-def test_registered_c8_queues_keep_indexer_scale_tail_and_writes(monkeypatch, patched_npu_env, sel, hist):
+@P("sel,hist,expired", [(False, 128, False), (True, 128, False), (True, 129, False), (True, 129, True)])
+def test_registered_c8_queues_keep_indexer_scale_tail_and_writes(monkeypatch, patched_npu_env, sel, hist, expired):
     monkeypatch.setattr(attention_fence, "_attention_load_gate", None)
     case = ct.registered_sfa(selected=sel)
     worker, cache, be = case.worker, case.worker.kv_cache_config, case.worker.m_store
@@ -836,11 +845,17 @@ def test_registered_c8_queues_keep_indexer_scale_tail_and_writes(monkeypatch, pa
         if hist == 129:
             reads.extend((ptr + 2 * size, size, tail + offset) for ptr, size, offset in columns)
         writes = [(ptr + 3 * size, size, dst + offset) for ptr, size, offset in columns]
-        _drive_queues(worker, meta, layer, reads, writes)
+        _drive_queues(worker, meta, layer, reads, [] if expired and layer == 1 else writes)
         if sel:
+            if expired and layer == 0:
+                worker._step_lease_deadline = 0.0
             e = entries[layer]
             rt.before_attention(e.layer_name, topk, e.caches, **bkw, page_rows=e.page_rows)
             rt.after_attention(e.layer_name)
+            if expired:
+                # The missed direct load invalidates block 1. The native sender separately
+                # reports the unpublished save of block 3 when it drains the last layer.
+                assert worker.get_block_ids_with_load_errors() == ({1} if layer == 0 else {3})
     if sel:
         assert req.is_last_chunk and not worker.kv_recv_thread.finished_requests
         rt.finish()
@@ -848,6 +863,10 @@ def test_registered_c8_queues_keep_indexer_scale_tail_and_writes(monkeypatch, pa
         worker.wait_for_previous_save()
     assert worker.get_finished(set(), meta) == (set(), set())
     worker.shutdown()
+    if expired:
+        be.batch_write_finish.assert_not_called()
+        be.batch_remove_lease.assert_not_called()
+        return
     be.batch_write_finish.assert_called_once_with(save.transfer.save_keys, [0])
     rem = be.batch_remove_lease.call_args_list
     assert len(rem) == 1 and sorted(rem[0].args[0]) == sorted(req.transfer.load_keys) and be.close.called
@@ -971,7 +990,7 @@ def test_selected_recv_thread_put_only_isolation_and_monotonic_suffix(grouped_wo
         group_builders=[builder],
         load_abort_event=w._layer_load_aborted,
     )
-    recv.check_read_lease = lambda *_: None
+    recv.check_step = lambda *_: None
     recv.save_disabled = save_disabled = threading.Event()
     assert not recv._cancelled() and not recv.is_fatal_or_cancelled() and not recv.layer_load_failed(0)
 

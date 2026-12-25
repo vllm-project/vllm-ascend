@@ -32,8 +32,9 @@ LEASE_TTL, _EMPTY = gva.LAYERWISE_READ_LEASE_TTL_MS / 1000, AscendConnectorMetad
 _t12, _nop = (lambda: torch.tensor([[1, 2]], dtype=i32)), (lambda *a: None)
 _reader = lambda: MagicMock(is_unsynced=False, take_step_fence=MagicMock(return_value=(True, None)))
 _info = lambda addr=ct.HI_GVA, size=4096: ns(size=lambda: size, gva_list=lambda: [addr])
-_DECLINED = ["batch", "unmapped", "truncated", "export_error", "invalid_blocks", "columns", "unleased"]
-_SDMA = [("native", "expired"), ("gate", "stale"), ("gate", "abort"), ("queued", "stop")]
+_DECLINED = ["batch", "unmapped", "truncated", "export_error", "invalid_blocks", "columns", "unleased", "no_deadline"]
+_SDMA = [("native", "expired"), ("native", "expired_fail"), ("gate", "expired"), ("reuse", "expired_fail")]
+_SDMA += [("gate", "stale"), ("gate", "retired"), ("gate", "abort"), ("queued", "stop")]
 _SDMA += [("reuse", "stop"), ("copy", "abort"), ("disabled", "abort"), ("disabled", "failed")]
 
 
@@ -56,6 +57,7 @@ def test_mixed_batch_strided_pages_save_conflict_and_partial_domain(sim_env):
     pool, gvas, export = ct.register_sim_pool(ops, lib, 24, size, mapped_pages=range(20))
     loads = [1, 2, 3, 4, 5, 6, 7, 9, 10, 14, 15, 18, 19, 20]
     w = ct.sh_worker(24, 1, gvas, size, loads, save_shared=ct.make_shared(np.array([2, 18]), gvas[[2, 18]]))
+    w._step_lease_deadline = float("inf")
     w.layer_load_tasks[0].append(other := ct.make_task(0, ct.make_shared(np.array([12]), gvas[[12]]), [], group_id=1))
     e0 = ct.entry(ml(0), 128, 4, (cache,), (2048,), (528,), (stride,))
     rt = ct.make_rt(w, [e0], exporter=export, bounds=(16, 4, 8192), max_topk_width=2051, min_history_tokens=512)
@@ -88,6 +90,7 @@ def test_three_steps_share_topk_and_rotate_slots(sim_env, monkeypatch, num_slots
     slots = [torch.zeros(4, 128, 1, 656, dtype=i8) for _ in range(num_slots)]
     entries = [ct.entry(ml(i), 128, 1, (slots[i % num_slots],), (i * st,), (656,), lid=i) for i in range(3)]
     w, rc, wt = ct.sh_worker(4, 3, gvas, 3 * st, [1, 2]), "record", "wait"
+    w._step_lease_deadline = float("inf")
     rt, table = ct.make_rt(w, entries, exporter=export), _t12()
     req, native, log = ct.make_req("rot", 256, 2, [1, 2, 3], gvas[[1, 2]]), w.layer_load_tasks, env.event_log
     cp, cs, h2d = env.compute_stream.npu_stream, rt._copy_stream.npu_stream, rt._h2d_stream.npu_stream
@@ -145,6 +148,7 @@ def test_distinct_topk_owners_keep_separate_unions_and_protect_partial_tail(sim_
     pages, partial, size = list(range(1, 130)), history % 128 != 0, 128 * 656 + 1024
     pool, gvas, export = ct.register_sim_pool(ops, lib, 130, size)
     w = ct.sh_worker(130, 2, gvas, size, pages if partial else pages[:-1])
+    w._step_lease_deadline = float("inf")
     (caches := torch.zeros(2, 130, 128, 1, 656, dtype=i8))[:, -1].fill_(0x3A)
     entries = [ct.entry(ml(i), 128, 1, (c,), (1024,), (656,), lid=i) for i, c in enumerate(caches)]
     rt = ct.make_rt(w, entries, exporter=export, bounds=(16, 2, 32768), owner_by_layer={ml(0): ml(0), ml(1): ml(1)})
@@ -180,6 +184,7 @@ def test_sfa_window_one_token_prefill_and_decode(sim_env, monkeypatch, widths, n
     offsets, size = tuple(1024 + 128 * sum(rbs[:i]) for i in range(len(rbs))), 1024 + 128 * sum(rbs)
     pool, gvas, export = ct.register_sim_pool(ops, lib, 4, size)
     w, topk = ct.sh_worker(4, 1, gvas, size, [1, 2]), torch.tensor([[3, 133]], dtype=i32)
+    w._step_lease_deadline = float("inf")
     rt = ct.make_rt(w, [ct.entry(ml(0), 128, 1, main, offsets, rbs)], exporter=export)
     so, batch = ct.make_inputs((ct.make_req("r", 256, 1, [1, 2, 3], gvas[1:3]), 1))
     trace, af, sfa = MagicMock(), attention_fence, sfa_v1
@@ -269,7 +274,8 @@ def step(mock_ops, lease_clock):
 
 
 def test_idle_attention_runs_native_when_ready_and_rejects_failed_or_closed(mock_ops, monkeypatch):
-    (_, rt, req), impl, native = ct.make_step(), ct.make_sfa_impl(enable_sparse_sfa_c8=True), MagicMock()
+    (w, rt, req), impl, native = ct.make_step(), ct.make_sfa_impl(enable_sparse_sfa_c8=True), MagicMock()
+    w._step_lease_deadline = float("inf")
     unbind = runtime.bind_attention(impl, ml(0), rt)
     monkeypatch.setattr(sfa_v1.AscendSFAImpl, "_execute_sparse_flash_attention_process", native)
     meta = ns(block_table=torch.zeros(1, 2, dtype=i32), num_actual_tokens=1, block_size=128)
@@ -287,19 +293,38 @@ def test_idle_attention_runs_native_when_ready_and_rejects_failed_or_closed(mock
     unbind()
 
 
-def test_duplicate_ready_submits_follower_once(step, mock_ops):
+@P("expiry", [None, "owner_copy", "ready", "copy_wait"])
+def test_duplicate_ready_submits_or_skips_follower_once(step, mock_ops, patched_npu_env, lease_clock, expiry):
     w, rt, req = step
     assert rt.bind(*ct.make_inputs((req, 1)))
-    table = torch.zeros(1, 2, dtype=i32)
+    ring, table = rt.step.ring, torch.zeros(1, 2, dtype=i32)
+
+    def expire(*_):
+        lease_clock.now = LEASE_TTL
+
+    if expiry == "owner_copy":
+        rt.on_layer_load_ready(1)
+        mock_ops.selected_kv_inplace_copy.side_effect = expire
     _attend(rt, table=table)
     mock_ops.selected_kv_inplace_copy.assert_called_once()
+    assert w._save_disabled.is_set() == (expiry == "owner_copy")
+    if expiry == "ready":
+        expire()
+    elif expiry == "copy_wait":
+        rt._copy_stream.wait_event = expire
     rt.on_layer_load_ready(1)
+    assert w.get_block_ids_with_load_errors() == ({1, 2} if expiry else set())
     rt.on_layer_load_ready(1)
     _attend(rt, 1, table=table)
     rt.finish()
     _finish(w)
-    w.m_store.batch_remove_lease.assert_called_once_with(["held"])
-    assert mock_ops.selected_kv_union_plan.call_count == 1 and mock_ops.selected_kv_inplace_copy.call_count == 2
+    assert not w.get_block_ids_with_load_errors() and not w.is_layer_get_failed(1)
+    assert w.m_store.batch_remove_lease.call_args_list == ([] if expiry else [call(["held"])])
+    assert mock_ops.selected_kv_union_plan.call_count == 1
+    assert mock_ops.selected_kv_inplace_copy.call_count == (1 if expiry else 2)
+    if expiry == "copy_wait":
+        log, cp = patched_npu_env.event_log, patched_npu_env.compute_stream.npu_stream
+        assert log.index((cp, "wait", ring.main_evs[ml(1)])) < log.index((cp, "record", ring.ddr_done))
 
 
 @P("fault", _DECLINED)
@@ -307,6 +332,8 @@ def test_declined_bind_keeps_native_reads_without_staging(step, patched_npu_env,
     w, rt, req = step
     if fault == "unleased":
         w._step_leased_gva_meta.clear()
+    elif fault == "no_deadline":
+        w._step_lease_deadline = None
     elif fault == "invalid_blocks":
         w._invalid_block_ids.add(1)
     native, leased = w.layer_load_tasks, w._step_leased_gva_meta.copy()
@@ -327,7 +354,7 @@ def test_declined_bind_keeps_native_reads_without_staging(step, patched_npu_env,
         rt.exporter, warn = MagicMock(side_effect=export), MagicMock()
         monkeypatch.setattr(runtime.logger, "warning_once", warn)
         assert not rt.bind(so, batch)
-        assert rt.exporter.call_count == int(fault not in ("unleased", "invalid_blocks"))
+        assert rt.exporter.call_count == int(fault not in ("unleased", "no_deadline", "invalid_blocks"))
         assert fault != "export_error" or warn.call_count == 1
     assert w.layer_load_tasks is native and native[0][0].shared_block_data is shared
     assert w._step_leased_gva_meta == leased and w._step_load_keys == {"held"}
@@ -399,10 +426,12 @@ def test_sdma_rechecks_step_after_waits(step, lease_clock, mock_ops, wait, outco
     assert recv.group_builders[0].build_addrs(t0.shared_block_data, 1).gvas_array.size == (4 if wait == "native" else 2)
 
     def interrupt(*args, **kwargs):
-        if outcome == "expired":
+        if outcome in ("expired", "expired_fail", "stale", "retired"):
             lease_clock.now = LEASE_TTL
-        elif outcome == "stale":
+        if outcome == "stale":
             w.layer_load_tasks[1] = []
+        elif outcome == "retired":
+            w._loads_retired = True
         elif outcome in ("abort", "stop"):
             cancel = recv.stop if outcome == "stop" else w._step_cancelled.set
             cancel()
@@ -415,17 +444,21 @@ def test_sdma_rechecks_step_after_waits(step, lease_clock, mock_ops, wait, outco
         w.sync_save_events[0].synchronize = interrupt
     elif wait != "copy":
         data.load_gate._event.synchronize = interrupt
-    recv._batch_copy = MagicMock(return_value=-1, side_effect=interrupt if wait == "copy" else None)
-    if outcome in ("expired", "stale"):
-        RE("read lease expired" if outcome == "expired" else "retired step", recv._handle_request, data)
+    recv._batch_copy = MagicMock(
+        return_value=0 if outcome == "expired" else -1, side_effect=interrupt if wait == "copy" else None
+    )
+    if outcome in ("retired", "stale"):
+        RE("retired step", recv._handle_request, data)
         RE("asynchronous transfer", recv.raise_if_failed)
     else:
         recv._handle_request(data)
         recv.raise_if_failed()
     assert w.layer_load_finished_events[1].is_set() and not recv.request_queue.unfinished_tasks
-    assert recv.layer_load_failed(1) == (outcome == "failed") and not recv.layer_load_failed(0)
-    assert recv._batch_copy.call_count == int(wait == "copy") and w._save_disabled.is_set() == (outcome == "failed")
-    assert w._invalid_block_ids == (set(req.block_ids_by_group[0]) if outcome == "failed" else set())
+    failed = outcome in ("failed", "expired_fail")
+    assert recv.layer_load_failed(1) == failed and not recv.layer_load_failed(0)
+    assert recv._batch_copy.call_count == int(wait == "copy" or outcome in ("expired", "expired_fail"))
+    assert w._save_disabled.is_set() == failed and recv.load_disabled.is_set() == (failed or wait == "disabled")
+    assert w.get_block_ids_with_load_errors() == (set(req.block_ids_by_group[0]) if failed else set())
     if outcome == "stop":
         _attend(rt)
         mock_ops.selected_kv_inplace_copy.assert_called_once()
@@ -733,6 +766,7 @@ def test_pp_topk_reuse_stops_at_local_writer_and_step_boundary(pp_stage, first_s
     shared = ct.make_shared(np.array([1, 2]), gvas[1:3])
     native = [[ct.make_task(i, shared, [])] for i in range(4)]
     w._step_leased_gva_meta = dict.fromkeys(map(int, gvas[1:3]), size)
+    w._step_lease_deadline = float("inf")
     inputs = ct.make_inputs((ct.make_req("pp", 256, 2, [1, 2, 3], gvas[1:3]), 2))
     meta = ns(block_table=_t12(), num_actual_tokens=2, block_size=128)
     remote, local = torch.full_like(receive[:2], -1), torch.full_like(receive[:2], -1)
@@ -925,6 +959,7 @@ def test_finish_hands_off_at_post_and_next_native_submit_waits_for_compute(step,
     w.prepare_layerwise_step(_EMPTY)
     inner.pre_forward.side_effect = None
     w.layer_load_tasks, w._step_leased_gva_meta, w._step_load_keys = native, leases, {"native"}
+    w._step_lease_deadline = LEASE_TTL
     w.num_prefetch_layers, recv = 0, w.kv_recv_thread
     conn.pre_forward(so, input_batch=batch)
     inner.pre_forward.assert_called_with(so, input_batch=batch)
@@ -956,51 +991,74 @@ def test_finish_hands_off_at_post_and_next_native_submit_waits_for_compute(step,
     w.shutdown()
 
 
-@P("fault", ["prepare", "export", "export_failure", "staging", "record", "owner", "follower", "submit", "reenter"])
-def test_connector_failure_retires_reads_after_abort(step, inner, patched_npu_env, mock_ops, lease_clock, fault):
+@P("when", ["before", "export", "export_failure", "ring_wait", "h2d"])
+def test_expiry_before_publication_preserves_native_loads(step, inner, patched_npu_env, lease_clock, when):
+    w, rt, req = step
+    conn, native, ring = runtime.SelectedKVConnector(inner, rt), w.layer_load_tasks, rt._ring[0]
+
+    def expire(*_):
+        lease_clock.now = LEASE_TTL
+
+    def export(gvas, *_):
+        if when in ("export", "export_failure"):
+            expire()
+        if when == "export_failure":
+            raise ValueError("export failed")
+        return gvas
+
+    rt.exporter = MagicMock(side_effect=export)
+    if when == "before":
+        expire()
+    elif when == "ring_wait":
+        ring.ddr_fence = ns(synchronize=expire)
+    elif when == "h2d":
+        ring.h2d_ev.record = expire
+    conn.pre_forward(*ct.make_inputs((req, 1)))
+    assert rt.exporter.call_count == int(when != "before")
+    assert not rt.has_unretired_step and w.layer_load_tasks is native
+    assert ring.h2d_ev.synchronized == int(when in ("ring_wait", "h2d"))
+
+    recv, w.num_prefetch_layers = w.kv_recv_thread, 0
+    recv._batch_copy = MagicMock(return_value=0)
+    _submit_while_leased(w, "held")
+    recv._handle_request(recv.request_queue.get_nowait())
+    w.wait_for_layer_load()
+    assert recv._batch_copy.call_args.args[0].size == 4 and not w.has_preparation_load_errors()
+    conn.finish_forward()
+    _finish(w)
+    assert not (w._has_unretired_step() or patched_npu_env.sync.called or w.m_store.batch_remove_lease.called)
+
+
+@P("fault", ["prepare", "record", "submit", "reenter"])
+def test_connector_failure_retires_reads_after_abort(step, inner, patched_npu_env, mock_ops, fault):
     w, rt, req = step
     conn, (so, batch) = runtime.SelectedKVConnector(inner, rt), ct.make_inputs((req, 1))
     fail = RuntimeError("injected")
-
-    def expire(v, *_):
-        lease_clock.now = LEASE_TTL
-        if fault == "export_failure":
-            raise ValueError("export failed")
-        return v
 
     if fault == "reenter":
         conn.pre_forward(so, input_batch=batch)
         assert rt.step is not None
         conn.pre_forward(so, input_batch=batch)
         assert inner.pre_forward.call_args_list == [call(so, input_batch=batch)] * 2
-    elif fault in ("owner", "follower", "submit"):
+    elif fault == "submit":
         conn.pre_forward(so, input_batch=batch)
-        if fault != "owner":
-            _attend(rt)
-        if fault == "submit":
-            w._submit_ready_layer_loads()
-            mock_ops.selected_kv_inplace_copy.side_effect = fail
-        else:
-            lease_clock.now = LEASE_TTL
-        action = partial(_attend, rt) if fault == "owner" else partial(rt.on_layer_load_ready, 1)
-        RE("injected|read lease expired", action)
-        assert mock_ops.selected_kv_inplace_copy.call_count == {"owner": 0, "follower": 1, "submit": 2}[fault]
+        _attend(rt)
+        w._submit_ready_layer_loads()
+        mock_ops.selected_kv_inplace_copy.side_effect = fail
+        RE("injected", rt.on_layer_load_ready, 1)
+        assert mock_ops.selected_kv_inplace_copy.call_count == 2
         RE("step has failed", conn.finish_forward)
         inner.finish_forward.assert_called_once()
         conn.reset_capture_state()
     else:
         if fault == "prepare":
             inner.pre_forward.side_effect = fail
-        elif fault in ("export", "export_failure"):
-            rt.exporter = expire
         else:
-            rt._ring[0].h2d_ev.record = expire if fault == "staging" else MagicMock(side_effect=fail)
-        msg = "injected" if fault in ("prepare", "record") else "read lease expired"
-        RE(msg, conn.pre_forward, so, batch)
+            rt._ring[0].h2d_ev.record = MagicMock(side_effect=fail)
+        RE("injected", conn.pre_forward, so, batch)
     assert rt.step is None and not w._step_load_keys and not w._step_leased_gva_meta
-    assert patched_npu_env.sync.call_count == int(fault not in ("prepare", "export", "export_failure"))
-    expired = fault in ("export", "export_failure", "staging", "owner", "follower")
-    assert w.m_store.batch_remove_lease.call_args_list == ([] if expired else [call(["held"])])
+    assert patched_npu_env.sync.call_count == int(fault != "prepare")
+    w.m_store.batch_remove_lease.assert_called_once_with(["held"])
     conn.close()
     assert not rt.scratch
     if fault == "submit":
@@ -1012,14 +1070,20 @@ def test_connector_failure_retires_reads_after_abort(step, inner, patched_npu_en
         w.m_store.close.assert_called_once()
 
 
-@P("fault", ["close", "handoff", "query", "shutdown"])
+@P("fault", ["h2d", "close", "handoff", "query", "shutdown"])
 def test_failed_sync_quarantines_workspace_leases_and_store(mock_ops, patched_npu_env, fault):
     def poison():
         w, rt, req = ct.make_step()
-        w._step_load_keys = {"held"}
-        assert rt.bind(*ct.make_inputs((req, 1)))
-        refs = [weakref.ref(x) for x in (rt, rt.scratch[0], rt.outputs[0], rt.step.ring.dev_bases)]
+        w._step_load_keys, w._step_lease_deadline = {"held"}, float("inf")
+        ring = rt._ring[0]
+        refs = [weakref.ref(x) for x in (rt, rt.scratch[0], rt.outputs[0], ring.dev_bases)]
         fail = RuntimeError("injected")
+        if fault == "h2d":
+            ring.h2d_ev.record = lambda *_: setattr(w, "_step_lease_deadline", 0.0)
+            ring.h2d_ev.synchronize = MagicMock(side_effect=fail)
+            RE("injected", rt.bind, *ct.make_inputs((req, 1)))
+        else:
+            assert rt.bind(*ct.make_inputs((req, 1)))
         if fault == "close":
             patched_npu_env.sync.side_effect = fail
             RE("injected", rt.close)
@@ -1029,7 +1093,7 @@ def test_failed_sync_quarantines_workspace_leases_and_store(mock_ops, patched_np
                 RE("did not exit", w.shutdown, join_timeout=0.01)
                 join.assert_called_once()
             patched_npu_env.sync.assert_not_called()
-        else:
+        elif fault in ("handoff", "query"):
             _attend(rt)
             rt.finish()
             target, attr = (rt, "take_step_fence") if fault == "handoff" else (rt._completed_slot.ddr_done, "query")
@@ -1068,28 +1132,44 @@ def test_bind_declines_soft_preparation_errors(step, signal):
     assert w.layer_load_tasks is native
 
 
-@P("trigger", ["fatal_before", "send_fatal_before", "cancel_before", "fatal_export", "cancel_export"])
-def test_bind_propagates_fatal_and_hard_cancel(step, trigger):
+@P(
+    "when,failure",
+    [
+        ("before", "recv"),
+        ("before", "send"),
+        ("before", "cancel"),
+        ("export", "recv"),
+        ("export", "cancel"),
+        ("h2d", "cancel"),
+        ("union", "send"),
+    ],
+)
+def test_fatal_and_hard_cancel_take_priority_over_expiry(step, lease_clock, mock_ops, when, failure):
     w, rt, req = step
     so, batch = ct.make_inputs((req, 1))
-    if trigger == "fatal_before":
-        w.kv_recv_thread._fatal_error = RuntimeError("boom")
-    elif trigger == "send_fatal_before":
-        w.kv_send_thread._fatal_error = RuntimeError("boom")
-    elif trigger == "cancel_before":
-        w._step_cancelled.set()
-    else:
 
-        def fail_export(*_):
-            if trigger == "fatal_export":
-                w.kv_recv_thread._fatal_error = RuntimeError("boom")
-            else:
-                w._step_cancelled.set()
+    def interrupt(*_):
+        lease_clock.now = LEASE_TTL
+        if failure == "cancel":
+            w._step_cancelled.set()
+        else:
+            getattr(w, f"kv_{failure}_thread")._fatal_error = RuntimeError("boom")
+        if when == "export":
             raise ValueError("export failed")
 
-        rt.exporter = fail_export
-    RE("asynchronous transfer" if "fatal" in trigger else "Layerwise load aborted", rt.bind, so, batch)
-    assert rt.step is None
+    if when == "before":
+        interrupt()
+    elif when == "export":
+        rt.exporter = interrupt
+    elif when == "h2d":
+        rt._ring[0].h2d_ev.record = interrupt
+    else:
+        assert rt.bind(so, batch)
+        mock_ops.selected_kv_union_plan.side_effect = interrupt
+    action = partial(_attend, rt) if when == "union" else partial(rt.bind, so, batch)
+    RE("Layerwise load aborted" if failure == "cancel" else "asynchronous transfer", action)
+    assert (rt.step is not None) == (when == "union") and not w.get_block_ids_with_load_errors()
+    mock_ops.selected_kv_inplace_copy.assert_not_called()
 
 
 def test_mid_step_put_only_failure_keeps_selected_and_next_step_healthy(step, mock_ops, lease_clock):
@@ -1132,52 +1212,74 @@ def test_mid_step_put_only_failure_keeps_selected_and_next_step_healthy(step, mo
     assert mock_ops.selected_kv_inplace_copy.call_count == 4
 
 
-def test_mid_step_owner_get_failure_suppresses_kernels_and_recovers(step, patched_npu_env, mock_ops, lease_clock):
+@P("fault", ["get", "expired", "expired_during_union"])
+def test_mid_step_owner_failure_suppresses_kernels_and_recovers(step, patched_npu_env, mock_ops, lease_clock, fault):
     w, rt, req = step
     w.layerwise_offload = True
     native, leases = w.layer_load_tasks, w._step_leased_gva_meta.copy()
     prev_ev = rt._prev_compute_done = ct.FakeEvent(False)
-    so, batch = ct.make_inputs((req, 1))
-    table = torch.zeros(1, 2, dtype=i32)
+    # Block 2 is shared with a native request. Only block 1 loses its Main-KV load on expiry.
+    dense = ct.make_req("native", 128, 1, [2, 4], [ct.HI_GVA + 2])
+    so, batch = ct.make_inputs((req, 1), (dense, 1))
+    table, topk = torch.tensor([[1, 2], [2, 4]], dtype=i32), torch.zeros(2, 8, dtype=i32)
     assert rt.bind(so, batch)
+    assert w.layer_load_tasks[0][0].shared_block_data.block_mask.tolist() == [True, False]
     ring, recv = rt.step.ring, w.kv_recv_thread
     w.num_prefetch_layers = 0
     w._submit_ready_layer_loads()
     assert prev_ev.synchronized == 1 and rt._prev_compute_done is None
     data0 = recv.request_queue.get_nowait()
     data0.transfer_tasks[0].block_ranges = [LayerBlockRange(req, 0, 2)]
-    recv._batch_copy = MagicMock(return_value=-1)
+    get_failed = fault == "get"
+    recv._batch_copy = MagicMock(return_value=-1 if get_failed else 0)
     recv._handle_request(data0)
-    assert w.is_layer_get_failed(0) and w.is_layer_get_failed(1)
+    assert w.is_layer_get_failed(0) == w.is_layer_get_failed(1) == get_failed
     w.wait_for_layer_load()
 
     patched_npu_env.event_log.clear()
     prev_ev2 = rt._prev_compute_done = ct.FakeEvent(False)
-    _attend(rt, 0, table=table)
+    if fault == "expired":
+        lease_clock.now = LEASE_TTL
+    elif fault == "expired_during_union":
+        mock_ops.selected_kv_union_plan.side_effect = lambda *_: setattr(lease_clock, "now", LEASE_TTL)
+    _attend(rt, 0, topk, table)
     cp = patched_npu_env.compute_stream.npu_stream
     assert (cp, "wait", ring.h2d_ev) in patched_npu_env.event_log
     assert (cp, "wait", prev_ev2) in patched_npu_env.event_log
     assert rt.step.follower is None
-    _attend(rt, 1, table=table)
+    assert w._save_disabled.is_set() and w._layer_load_aborted.is_set() and not w._step_cancelled.is_set()
+    if not get_failed:
+        w.current_layer = 1
+        w._submit_ready_layer_loads()
+        recv._handle_request(recv.request_queue.get_nowait())
+        w.wait_for_layer_load()
+        assert recv._batch_copy.call_count == 2 and recv._batch_copy.call_args.args[0].size == 3
+        assert not recv.load_disabled.is_set() and not w.is_layer_get_failed(1)
+    _attend(rt, 1, topk, table)
     assert (cp, "record", ring.ddr_done) in patched_npu_env.event_log
-    assert mock_ops.selected_kv_union_plan.call_count == mock_ops.selected_kv_inplace_copy.call_count == 0
+    assert mock_ops.selected_kv_union_plan.call_count == int(fault == "expired_during_union")
+    mock_ops.selected_kv_inplace_copy.assert_not_called()
     rt.finish()
+    assert (cp, "record", ring.compute_done) in patched_npu_env.event_log
     _finish(w)
-    w.m_store.batch_remove_lease.assert_called_once_with(["held"])
-    assert not w._has_unretired_step()
+    assert w.m_store.batch_remove_lease.call_args_list == ([call(["held"])] if get_failed else [])
+    assert not (w._has_unretired_step() or patched_npu_env.sync.called)
 
     assert w.get_failed_requests() == set()
-    assert w.get_block_ids_with_load_errors() == set(req.block_ids_by_group[0])
+    assert w.get_block_ids_with_load_errors() == (set(req.block_ids_by_group[0]) if get_failed else {1})
+    mock_ops.reset_mock(side_effect=True)
     w.prepare_layerwise_step(_EMPTY)
     w.layer_load_tasks, w._step_leased_gva_meta, w._step_load_keys = native, leases, {"next"}
     w._step_lease_deadline = lease_clock.now + LEASE_TTL
     assert rt.bind(so, batch)
-    _attend(rt, 0, table=table)
+    _attend(rt, 0, topk, table)
+    assert (cp, "wait", ring.compute_done) in patched_npu_env.event_log
     rt.on_layer_load_ready(1)
-    _attend(rt, 1, table=table)
+    _attend(rt, 1, topk, table)
     rt.finish()
     _finish(w)
     assert mock_ops.selected_kv_union_plan.call_count == 1 and mock_ops.selected_kv_inplace_copy.call_count == 2
+    w.m_store.batch_remove_lease.assert_called_with(["next"])
 
 
 def test_mid_step_pending_follower_get_failure_drops_follower(step, mock_ops):
@@ -1209,7 +1311,8 @@ def test_mid_step_pending_follower_get_failure_drops_follower(step, mock_ops):
     _finish(w)
 
 
-def test_mid_step_launched_follower_joins_copy_done_when_failed(step, patched_npu_env, mock_ops):
+@P("signal", ["get_failure", "expiry"])
+def test_launched_follower_joins_copy_done(step, patched_npu_env, mock_ops, lease_clock, signal):
     w, rt, req = step
     table = torch.zeros(1, 2, dtype=i32)
     assert rt.bind(*ct.make_inputs((req, 1)))
@@ -1224,7 +1327,11 @@ def test_mid_step_launched_follower_joins_copy_done_when_failed(step, patched_np
     _attend(rt, 0, table=table)
     assert rt.step.follower is not None and (copy_done := rt.step.follower.copy_done) is not None
 
-    recv._record_failed_get_layer(1)
+    if signal == "get_failure":
+        recv._record_failed_get_layer(1)
+    else:
+        lease_clock.now = LEASE_TTL
+        rt.on_layer_load_ready(1)
     patched_npu_env.event_log.clear()
     _attend(rt, 1, table=table)
     cp = patched_npu_env.compute_stream.npu_stream
@@ -1233,6 +1340,7 @@ def test_mid_step_launched_follower_joins_copy_done_when_failed(step, patched_np
     assert wait_idx < ddr_idx and rt.step.follower is None
     rt.finish()
     _finish(w)
+    assert not w.has_preparation_load_errors()
     assert mock_ops.selected_kv_inplace_copy.call_count == 2
 
 
