@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
+import torch_npu
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
@@ -43,6 +44,8 @@ def _make_linear_layer(output_size=128, input_size=128):
     return layer
 
 
+@patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True)
+@patch.object(torch_npu, "hifloat4_scale", torch.float32, create=True)
 class TestAscendW4A8HIF4MXFP8LinearMethod(TestBase):
     @patch(f"{MODULE}.get_dynamic_mx_quant_scale_alg", return_value=0)
     @patch(f"{MODULE}.get_current_vllm_config")
