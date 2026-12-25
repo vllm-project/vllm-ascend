@@ -56,31 +56,37 @@ class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
             for name, dim in (("k", self.head_size), ("v", self.head_size_v))
         }
 
-    def get_runtime_shapes_and_dtypes(
-        self,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        """Describe dense K/V runtime views for this spec."""
-        block_size = self.block_size if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or self.block_size % block_size:
-            raise ValueError("Attention kernel block size must divide the manager block size.")
-        if (
-            self.tokens_per_state != 1
-            or self.num_head_slots is not None
-            or self.state_content_bytes is not None
-            or self.kv_quant_mode not in (kvi.KVQuantMode.NONE, kvi.KVQuantMode.FP8_PER_TENSOR, kvi.KVQuantMode.CUSTOM)
-        ):
-            raise ValueError("Dense attention runtime views require one unpacked K/V row per token.")
-        runtime_blocks = num_blocks * (self.block_size // block_size)
-        if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
-            prefix = (runtime_blocks, self.num_kv_heads, block_size)
-        elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
-            prefix = (runtime_blocks, block_size, self.num_kv_heads)
-        else:
-            raise ValueError(f"Unsupported KV cache layout {layout.name}.")
-        return ((*prefix, self.head_size), (*prefix, self.head_size_v)), (self.dtype, self.dtype)
+
+def _split_contiguous_gqa_planes(
+    pages: torch.Tensor,
+    spec: AscendGQASpec,
+    layout: KVCacheLayout,
+    num_blocks: int,
+    kernel_block_size: int,
+) -> tuple[torch.Tensor, ...]:
+    """Slice a contiguous component-major GQA buffer directly from spec.components."""
+    if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
+        raise ValueError("Attention kernel block size must divide the manager block size.")
+    runtime_blocks = num_blocks * (spec.block_size // kernel_block_size)
+    if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
+        def _shape(comp: KVCacheSpec) -> tuple[int, ...]:
+            return (runtime_blocks, comp.num_kv_heads, kernel_block_size, comp.head_size)
+    elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
+        def _shape(comp: KVCacheSpec) -> tuple[int, ...]:
+            return (runtime_blocks, kernel_block_size, comp.num_kv_heads, comp.head_size)
+    else:
+        raise ValueError(f"Unsupported KV cache layout {layout.name}.")
+    flat = pages.view(torch.int8).view(-1)
+    offset = 0
+    views: list[torch.Tensor] = []
+    for comp in spec.components.values():
+        shape = _shape(comp)
+        nbytes = math.prod(shape) * get_dtype_size(comp.dtype)
+        views.append(flat[offset : offset + nbytes].view(comp.dtype).view(shape))
+        offset += nbytes
+    if offset != flat.numel():
+        raise ValueError("Contiguous cache components require dense unpadded layer blocks.")
+    return tuple(views)
 
 
 def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
@@ -490,10 +496,21 @@ class KVCacheViewMixin:
             uses_contiguous_cache_components(cls, spec)
             or (config is not None and dense is not None and dense(spec, layout) == "planes")
         )
+        if isinstance(spec, AscendGQASpec):
+            ratio, remainder = divmod(page.shape[0], blocks)
+            if remainder or not ratio:
+                raise ValueError("Core views must contain whole manager pages.")
+            pitch = page.stride(0) * page.element_size() * ratio
+            pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
+            if planes and pitch == spec.page_size_bytes and pages.is_contiguous():
+                return _split_contiguous_gqa_planes(pages, spec, layout, blocks, size)
+            parts = spec.split(page.view(torch.uint8))
+            return tuple(
+                (part if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC) else part.transpose(1, 2)).view(comp.dtype)
+                for part, comp in zip(parts.values(), spec.components.values(), strict=True)
+            )
         if isinstance(spec, (AscendPackedAttentionSpec, AscendSFAIndexerCacheSpec)):
             shapes, dtypes = spec.get_runtime_shapes_and_dtypes(blocks, size)
-        elif isinstance(spec, AscendGQASpec):
-            shapes, dtypes = spec.get_runtime_shapes_and_dtypes(blocks, layout=layout, kernel_block_size=size)
         else:
             shapes, dtypes = cls.get_runtime_shapes_and_dtypes(spec, blocks, layout=layout, kernel_block_size=size)
         if not (planes and len(shapes) > 1) and config is None and shapes[0][0] == page.shape[0]:
