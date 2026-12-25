@@ -154,7 +154,7 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
     non_pcp_calls: list[tuple[str, object]] = []
     pcp_calls: list[tuple[str, object]] = []
 
-    def run_case(world_size: int, calls: list[tuple[str, object]], *, head_sharded: bool = False):
+    def run_case(world_size: int, calls: list[tuple[str, object]], *, head_sharded: bool = False, missing=None):
         group = type(
             "Group",
             (),
@@ -208,6 +208,9 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
             raising=False,
         )
 
+        if missing:
+            monkeypatch.delattr(torch.ops._C_ascend, missing)
+
         def fake_chunk_fwd_o(*args, **kwargs):
             calls.append(("o", kwargs["chunk_offsets"]))
             return _DummyTensor("o")
@@ -235,6 +238,11 @@ def test_chunk_gated_delta_rule_fwd_threads_prebuilt_chunk_offsets(
 
     run_case(1, non_pcp_calls)
     assert non_pcp_calls == []
+
+    for missing in ("chunk_gated_delta_rule_fwd_h_vllm", "chunk_fwd_o_vllm"):
+        fallback_calls = []
+        run_case(1, fallback_calls, missing=missing)
+        assert fallback_calls == [("o", chunk_offsets)]
 
     run_case(2, pcp_calls)
     assert pcp_calls == [("o_update", chunk_offsets)]

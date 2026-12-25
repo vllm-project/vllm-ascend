@@ -17,7 +17,7 @@ from vllm.forward_context import get_forward_context
 
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_h  # noqa: F401
 from .chunk_delta_hupdate import chunk_gated_delta_rule_fwd_hupdate
-from .chunk_o import chunk_fwd_o  # noqa: F401
+from .chunk_o import chunk_fwd_o
 from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
 from .cumsum import chunk_local_cumsum
 from .l2norm import l2norm_fwd
@@ -98,7 +98,13 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens_host = tuple(cu_seqlens.tolist())
     if chunk_indices_chunk64_host is None and chunk_indices_chunk64 is not None:
         chunk_indices_chunk64_host = tuple(chunk_indices_chunk64.flatten().tolist())
-    if checkpoint_output is not None or use_triton_recurrence:
+    # A wheel without the AscendC extension still has both Triton kernels.
+    # PCP chains state across ranks and requires the existing AscendC path.
+    triton_only = get_pcp_group().world_size == 1 and (
+        not hasattr(torch.ops._C_ascend, "chunk_gated_delta_rule_fwd_h_vllm")
+        or not hasattr(torch.ops._C_ascend, "chunk_fwd_o_vllm")
+    )
+    if checkpoint_output is not None or use_triton_recurrence or triton_only:
         if get_pcp_group().world_size != 1:
             raise ValueError("GDN internal checkpoints require PCP=1")
         # Keep FP32 snapshots of the recurrence before each 64-token chunk.
@@ -117,6 +123,13 @@ def chunk_gated_delta_rule_fwd(
             checkpoint_offsets=checkpoint_offsets,
             checkpoint_state_dtype=checkpoint_state_dtype,
         )
+        if triton_only:
+            o = chunk_fwd_o(
+                q, k, v_new, h, g=g, scale=scale, cu_seqlens=cu_seqlens, chunk_offsets=chunk_offsets_chunk64
+            ).to(torch.bfloat16)
+            if SUPPRESS_LEVEL < 3:
+                return g, o, A, final_state, None, None, None
+            return g, o, A, final_state, w, h.to(torch.bfloat16), v_new.to(torch.bfloat16)
         h = h.transpose(1, 2).contiguous()
         v_new = v_new.transpose(1, 2).contiguous()
     else:
