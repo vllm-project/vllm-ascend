@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Layerwise MXFP8 methods.
+"""Layerwise online quantization methods for Ascend.
 
 Use the online bases to create high-precision meta parameters and install
 layerwise loaders. The Ascend adapters own layout conversion and inference.
@@ -13,9 +13,8 @@ from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
 from vllm.model_executor.utils import replace_parameter
 
-from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod, AscendLinearMethod
-
-from .w8a8_mxfp8 import (
+from .method_adapters import AscendFusedMoEMethod, AscendLinearMethod
+from .methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DynamicFusedMoEMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
     quantize_mxfp8_weight,

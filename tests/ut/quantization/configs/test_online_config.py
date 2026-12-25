@@ -16,9 +16,10 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
+from vllm_ascend.quantization import online_methods
 from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod, AscendLinearMethod
-from vllm_ascend.quantization.methods.w8a8 import online_mxfp8, w8a8_mxfp8
+from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8
 
 
 class TestAscendOnlineQuantizationConfig(TestBase):
@@ -48,8 +49,8 @@ class TestAscendOnlineQuantizationConfig(TestBase):
         experts.moe_config = Mock()
         for mode, expected in (
             ("direct", AscendFusedMoEMethod),
-            ("layerwise", online_mxfp8.AscendMxfp8OnlineMoEMethod),
-            ("auto", online_mxfp8.AscendMxfp8OnlineMoEMethod),
+            ("layerwise", online_methods.AscendMxfp8OnlineMoEMethod),
+            ("auto", online_methods.AscendMxfp8OnlineMoEMethod),
         ):
             with self.subTest(mode=mode):
                 method = self._get_method(mode, experts, "mlp.experts")
@@ -103,7 +104,7 @@ class TestAscendOnlineQuantizationConfig(TestBase):
 
         layer = self.layer
         layer.quant_method = self._get_method("layerwise", layer, "proj")
-        self.assertIsInstance(layer.quant_method, online_mxfp8.AscendMxfp8OnlineLinearMethod)
+        self.assertIsInstance(layer.quant_method, online_methods.AscendMxfp8OnlineLinearMethod)
         layer.skip_weight_nz_conversion = True
         layer.tp_rank, layer.tp_size = 0, 1
         with (

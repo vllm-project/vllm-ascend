@@ -35,7 +35,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
         if spec is None or spec.weight != kMxfp8Static:
             raise NotImplementedError("Ascend online quantization only supports MXFP8")
 
-        from ..methods.w8a8.online_mxfp8 import AscendMxfp8OnlineLinearMethod, AscendMxfp8OnlineMoEMethod
+        from ..online_methods import AscendMxfp8OnlineLinearMethod, AscendMxfp8OnlineMoEMethod
 
         if issubclass(layer_cls, RoutedExperts):
             return AscendMxfp8OnlineMoEMethod
