@@ -440,6 +440,25 @@ class WeightUpdateTestWorkerExtension:
             }
         return result
 
+    def snapshot_online_mxfp8(self):
+        """Check the live checkpoint methods and return graph-visible addresses."""
+        from vllm.model_executor.model_loader.reload.direct import reloads_directly
+
+        model = self.get_model()
+        assert reloads_directly(model)
+        addresses = {}
+        for prefix, layer in model.named_modules():
+            if not getattr(layer, "quantizes_on_load", False):
+                continue
+            names = ("w13_weight", "w2_weight") if hasattr(layer, "w13_weight") else ("weight",)
+            for name in names:
+                weight = getattr(layer, name)
+                scale = getattr(layer, f"{name}_scale")
+                assert weight.dtype == torch.float8_e4m3fn, (prefix, name, weight.dtype)
+                assert scale.dtype == torch.uint8 and scale.numel() > 0, (prefix, name, scale.dtype)
+                addresses[f"{prefix}.{name}"] = (weight.data_ptr(), scale.data_ptr())
+        return addresses
+
     def snapshot_weight_update_models(self):
         result = {}
         for name, model in (("target", self.get_model()), ("draft", self.get_draft_model())):

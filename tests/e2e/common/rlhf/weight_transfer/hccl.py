@@ -8,6 +8,7 @@ Draft coverage updates D1 and restores the initial D0 weights.
 """
 
 import os
+from collections.abc import Callable
 from contextlib import contextmanager
 
 import pytest
@@ -48,7 +49,9 @@ TRAINER_DEVICE_INDEX = INFERENCE_DEVICE_INDEX + 1
 GPU_MEMORY_UTILIZATION = 0.75
 
 
-def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, *, reload_mode: str):
+def run_hccl_weight_transfer_transaction(
+    case: WeightUpdateModelCase, packed: bool, *, reload_mode: str, check_weights: Callable | None = None
+):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= TRAINER_DEVICE_INDEX:
         pytest.skip("HCCL weight transfer e2e test requires at least 2 NPUs.")
 
@@ -93,6 +96,8 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         assert dummy_signature != reference, f"{case.id}: dummy and cold A produced identical signatures"
         if reload_mode == "direct":
             assert reference != references[seed_b], f"{case.id}: cold A and B produced identical signatures"
+        if check_weights is not None:
+            check_weights(server)
         client = server.get_client()
 
         engine = create_hccl_trainer(
@@ -105,6 +110,8 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
                 post_control(server, "pause")
                 engine.send_weights()
                 post_control(server, "resume")
+                if check_weights is not None:
+                    check_weights(server)
                 signature = generation_signature(
                     client, case.model, prompts=case.prompts, image_prompt=case.image_prompt
                 )
