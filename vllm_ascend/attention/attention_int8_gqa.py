@@ -35,7 +35,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
-from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec, create_cache_component_views
+from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_pcp_enabled,
@@ -353,20 +353,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     # ------------------------------------------------------------------
     # write path
     # ------------------------------------------------------------------
-    def _packet_views(self, kv_cache):
-        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
-            if getattr(self, "_cache_page", None) is not kv_cache:
-                blocks, heads, tokens, _ = kv_cache.shape
-                shapes = qfa_int8_packet_shapes(blocks, heads, self.head_size, tokens)
-                self._packet = create_cache_component_views(kv_cache, shapes, (torch.int8, torch.float32, torch.int8))
-                self._cache_page = kv_cache
-            return self._packet
-        if len(kv_cache) != 3:
-            raise RuntimeError(
-                f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
-            )
-        return kv_cache
-
     def reshape_and_cache(  # type: ignore[override]
         self,
         query: torch.Tensor,
@@ -386,7 +372,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         if key is None or value is None or num_actual_tokens == 0:
             return query, key, value, output
 
-        kv_cache = self._packet_views(kv_cache)
         k_nz, k_descale, v_nz = kv_cache
 
         # Per-token-head dynamic K quantization: payload + FP32 descale [T, N].
@@ -459,7 +444,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             raise NotImplementedError("A3 QFA INT8 does not support sliding-window attention.")
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER_DECODER):
             raise NotImplementedError(f"A3 QFA INT8 does not support attn_type={self.attn_type}.")
-        kv_cache = self._packet_views(kv_cache)
 
         num_tokens = attn_metadata.num_actual_tokens
         if num_tokens <= 0:

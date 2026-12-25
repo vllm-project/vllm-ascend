@@ -56,18 +56,6 @@ class AscendGQASpec(kvi.AttentionSpec, kvi.MultiComponentSpec):
             for name, dim in (("k", self.head_size), ("v", self.head_size_v))
         }
 
-    @classmethod
-    def kernel_views(cls, page: torch.Tensor, head_size: int, hnd: bool):
-        _, heads, tokens, width = page.shape
-        spec = cls(
-            block_size=tokens, num_kv_heads=heads, head_size=head_size, head_size_v=width - head_size, dtype=page.dtype
-        )
-        return spec.kernel_page_views(page, hnd)
-
-    def kernel_page_views(self, page, hnd):
-        parts = self.split(page.view(torch.uint8))
-        return tuple((part if hnd else part.transpose(1, 2)).view(page.dtype) for part in parts.values())
-
 
 def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
     """Dense GQA stores one uncompressed K vector and V vector per head and token."""
@@ -345,8 +333,14 @@ class KVCacheViewMixin:
     def bind_kv_cache(cls, layer, page, spec):
         layout = KVCacheLayout.LBHNC if page.stride(1) > page.stride(2) else KVCacheLayout.LBNHC
         if isinstance(spec, AscendGQASpec):
-            layer.kv_cache = spec.kernel_page_views(page, layout == KVCacheLayout.LBHNC)
-        elif isinstance(spec, (AscendCacheComponents, AscendSlidingWindowMLASpec, FullAttentionSpec)):
+            parts = spec.split(page.view(torch.uint8))
+            layer.kv_cache = tuple(
+                (part if layout == KVCacheLayout.LBHNC else part.transpose(1, 2)).view(page.dtype)
+                for part in parts.values()
+            )
+        elif type(spec) in (kvi.AttentionSpec, SlidingWindowSpec) or isinstance(
+            spec, (AscendCacheComponents, AscendSlidingWindowMLASpec, FullAttentionSpec)
+        ):
             layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, layout=layout))
 
     @classmethod

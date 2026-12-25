@@ -644,7 +644,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
         self.key_cache = None
         self.value_cache = None
-        self._cache_page = None
         self.is_kv_producer = (
             self.vllm_config.kv_transfer_config is not None and self.vllm_config.kv_transfer_config.is_kv_producer
         )
@@ -944,19 +943,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
         return output
 
     def _set_kv_cache(self, kv_cache):
-        if kv_cache is None or (isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 0):
-            return False
         if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
-            if getattr(self, "_cache_page", None) is not kv_cache:
-                self.key_cache, self.value_cache = AscendGQASpec.kernel_views(
-                    kv_cache, getattr(self, "cache_head_size", self.head_size), self.use_bnsd_kv_cache
-                )
-                self._cache_page = kv_cache
-        elif len(kv_cache) >= 2:
-            self._cache_page = None
-            self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
-        else:
+            raise ValueError("Expected bound K/V views, got an unsplit cache page.")
+        if kv_cache is None or (isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 0) or len(kv_cache) < 2:
             return False
+        self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
         return True
 
     def _get_kv_cache_block_size(self, cache: torch.Tensor) -> int:

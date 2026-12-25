@@ -53,7 +53,6 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_paged_cache_views,
 )
 from vllm_ascend.attention.attention_int8_gqa import (
-    AscendQFA3Int8Impl,
     AscendQFAInt8CacheSpec,
     qfa_int8_paged_cache_views,
 )
@@ -3164,9 +3163,10 @@ def test_quantized_backend_binds_padded_core_pages(mxfp):
         views = AscendC8MXFPAttentionBackend.packet_views(page.view(torch.float8_e4m3fn), 64, 64)
         offsets = [0, 4096, 4224, 8320]
     else:
-        impl = SimpleNamespace(head_size=64)
-        views = AscendQFA3Int8Impl._packet_views(impl, page)
-        assert AscendQFA3Int8Impl._packet_views(impl, page) is views
+        spec = AscendQFAInt8CacheSpec(
+            block_size=64, num_kv_heads=1, head_size=64, dtype=torch.int8, state_content_bytes=132
+        )
+        views = AscendAttentionBackend.get_kv_cache_view(spec, page)
         offsets = [0, 4096, 4352]
     assert [v.data_ptr() - page.data_ptr() for v in views] == offsets
     for view in views:
