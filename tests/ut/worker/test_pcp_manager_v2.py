@@ -1014,7 +1014,7 @@ def test_partition_batch_preserves_fia_dummy_layout() -> None:
 @pytest.mark.parametrize("pcp_rank", [0, 1])
 def test_partition_batch_preserves_speculative_target_inputs(pcp_rank) -> None:
     from vllm_ascend.attention.attention_v1 import AscendAttentionState
-    from vllm_ascend.worker.v2.attn_utils import build_attn_state
+    from vllm_ascend.worker.v2.attn_metadata import build_attn_state
 
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.speculative_config = SimpleNamespace(method="mtp")

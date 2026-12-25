@@ -7,10 +7,11 @@ import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.kv_cache_utils import create_kv_cache_runtime_views
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, Glm5NextKPoolIndexerBackend
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.attention import Indexer
-from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
 @pytest.mark.parametrize("dtype", ["mxfp4", "nvfp4"])
@@ -33,7 +34,7 @@ def _view_kpool_indexer_cache(layer_name: str, spec: AscendMLAAttentionSpec, raw
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
     )
     return create_kv_cache_runtime_views(
         config,

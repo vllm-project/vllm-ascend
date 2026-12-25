@@ -12,8 +12,6 @@ from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
-from vllm_ascend.models import kv_cache_config_builder
 from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -21,14 +19,16 @@ from vllm_ascend.attention.kv_cache_compat import (
     SlidingWindowSpec,
     bridge_attention_layout,
 )
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.models import kv_cache_config_builder
 from vllm_ascend.models.kimi_k3 import paired_sfa_cache
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
     paired_sfa_cache_groups,
     paired_sfa_pool_bytes,
 )
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
 
 def make_specs():

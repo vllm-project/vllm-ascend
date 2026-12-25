@@ -29,7 +29,6 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     adjust_dcp_kv_cache_interleave_size,
     validate_dcp_kv_interleave,
 )
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import (
     _validate_adaptive_verification_config,
@@ -49,6 +48,7 @@ from vllm_ascend.models.config import (
     _validate_model_config,
     validate_model_config,
 )
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.patch.platform.patch_kimi_k31_config import KimiK31Config
 from vllm_ascend.platform import (
     NPUPlatform,

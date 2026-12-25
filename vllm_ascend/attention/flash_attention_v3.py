@@ -25,13 +25,12 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
 from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    KVCacheRuntimeShapes,
     is_pcp_enabled,
     notify_kv_cache_written,
     split_decodes_and_prefills,
@@ -59,7 +58,7 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
     return envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND", "BLHNC")
 
 
-class AscendFlashAttentionBackend(AttentionBackend):
+class AscendFlashAttentionBackend(KVCacheViewMixin, AttentionBackend):
     accept_output_buffer = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.
@@ -70,21 +69,9 @@ class AscendFlashAttentionBackend(AttentionBackend):
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so FA3 drafts
     # remain compatible with heterogeneous DCP/DSpark and BLHNC layouts.
-    @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe FA3 K/V components using AscendAttentionBackend's dense layout."""
-        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
-            spec,
-            num_blocks,
-            layout=layout,
-            kernel_block_size=kernel_block_size,
-        )
+    customize_spec = staticmethod(AscendAttentionBackend.customize_spec)
+    get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
+    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
 
     @staticmethod
     def get_name() -> str:
@@ -455,7 +442,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         layer: AttentionLayer,
         key: torch.Tensor,
         value: torch.Tensor,
-        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
         slot_mapping: torch.Tensor,
     ) -> None:
         # Also used by speculative proposers that insert context K/V separately.
@@ -478,7 +465,7 @@ class AscendFlashAttentionImpl(AttentionImpl[AscendFlashAttentionMetadata]):
         query: torch.Tensor,
         key: torch.Tensor | None,
         value: torch.Tensor | None,
-        kv_cache: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: AscendFlashAttentionMetadata | None,
         output: torch.Tensor | None = None,
         output_scale: torch.Tensor | None = None,

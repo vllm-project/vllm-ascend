@@ -11,7 +11,6 @@ import torch.nn.functional as F
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.v1.kv_cache_interface import AttentionSpec
-from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
@@ -20,7 +19,6 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
-from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
 
@@ -175,21 +173,8 @@ class AscendFlashAttentionBackend(AscendAttentionBackend):
     def supports_pcp(cls) -> bool:
         return True
 
-    @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe FlashAttn K/V components using AscendAttentionBackend's dense layout."""
-        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
-            spec,
-            num_blocks,
-            layout=layout,
-            kernel_block_size=kernel_block_size,
-        )
+    get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
+    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
 
     @staticmethod
     def get_supported_head_sizes():
@@ -202,6 +187,7 @@ class AscendFlashAttentionBackend(AscendAttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec):
+        spec = super().customize_spec(spec)
         head_size = cls.get_padded_head_size(spec.head_size)
         head_size_v = cls.get_padded_head_size(spec.head_size_v)
         if (head_size, head_size_v) == (spec.head_size, spec.head_size_v):

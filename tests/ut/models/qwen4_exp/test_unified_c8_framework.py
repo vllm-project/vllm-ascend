@@ -16,10 +16,11 @@ from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBack
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
 from tests.ut.models.test_qwen4_exp_cache_config import _groups
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, UniformTypeKVCacheSpecs
+from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.models.qwen4_exp import oscar, qsa, union_layout
@@ -35,7 +36,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_pool_bytes_per_block,
 )
-from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
 
 def test_int8_recipe_is_recognized():
@@ -156,7 +156,7 @@ def test_dcp_rejects_mismatched_compression_ratio(monkeypatch):
 def test_bf16_qsa_cache_planning(monkeypatch):
     layer, config = _make_qsa(monkeypatch, cache_dtype="auto")
     config.compilation_config = SimpleNamespace(static_forward_context={"target": layer})
-    spec = attn_utils_v2.get_kv_cache_spec(config)["target"]
+    spec = cache_storage.get_kv_cache_spec(config)["target"]
     assert spec.dtype == torch.bfloat16 and not spec.is_draft
     assert spec.num_head_slots == 2 and spec.state_content_bytes == 256 * 2
     assert layer.get_kv_cache_spec(config).dtype == torch.bfloat16
@@ -174,7 +174,7 @@ def test_qsa_cache_planning_with_bf16_draft(monkeypatch, cache_dtype, kv_format,
     draft, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype, draft=True)
     draft.is_draft_layer = True
     config.compilation_config = SimpleNamespace(static_forward_context={"target": target, "draft": draft})
-    specs = attn_utils_v2.get_kv_cache_spec(config)
+    specs = cache_storage.get_kv_cache_spec(config)
 
     assert config.cache_config.cache_dtype == cache_dtype
     assert target.qsa_kv_format is kv_format
@@ -235,11 +235,10 @@ def _allocate_unified_qsa_kv_cache(
             else:
                 backend = qsa.AscendQSABackend
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend, num_heads=1)
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
     block_sizes = [128] * len(config.kv_cache_groups)
-    return attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), layout, block_sizes)
+    return cache_storage.allocate_cache(config, torch.device("cpu"), layout, block_sizes, shared_layers={})
 
 
 @pytest.mark.parametrize(
@@ -331,9 +330,7 @@ def test_mixed_qsa_cache_keeps_mxfp_stride_and_private_bf16_pages(monkeypatch, c
         assert key.dtype == value.dtype == torch.bfloat16
         assert tensors[name].block_stride == bf16.page_size_bytes
 
-    monkeypatch.setattr(attn_utils_v2, "get_layerwise_reuse_layout", lambda *_: object())
-    with pytest.raises(ValueError, match="layerwise cache reuse"):
-        _allocate_unified_qsa_kv_cache(config, monkeypatch, layout=KVCacheLayout.LBHNC)
+    assert any(not getattr(spec, "supports_layerwise_reuse", True) for spec in specs.values())
 
 
 @pytest.mark.parametrize("tp_size,rank,head", [(2, 1, 1), (4, 1, 0), (4, 2, 1)])
@@ -360,17 +357,19 @@ def test_qsa_mx_rejects_invalid_cache_before_rebinding(monkeypatch, cache_dtype)
     layer.kv_cache = original
     for invalid in (torch.empty(4), (torch.empty(0), torch.empty(0))):
         with pytest.raises(ValueError, match="K/V and two scale caches"):
-            layer.bind_kv_cache(invalid)
+            qsa.QSAMXFPVScale.bind(layer, invalid)
         assert layer.kv_cache is original
 
 
 def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypatch):
-    layer, _ = _make_qsa(monkeypatch, draft=True, heads=2)
-    block_size, width = 4, layer.num_kv_heads * layer.head_dim
+    layer, config = _make_qsa(monkeypatch, draft=True, heads=2)
+    block_size, width = 128, layer.num_kv_heads * layer.head_dim
     # Keep padding between blocks so a contiguous reshape would address the wrong rows.
     storage = torch.zeros(3, 2 * block_size * width + 16, dtype=torch.bfloat16)
     cache = storage[:, :-16].view(3, 2, block_size, width)
     layer.bind_kv_cache(cache)
+    spec = replace(layer.get_kv_cache_spec(config), block_size=block_size)
+    layer.get_attn_backend().bind_kv_cache(layer, cache, spec)
     key, value = layer.kv_cache
     assert key.shape == value.shape == (3, block_size, layer.num_kv_heads, layer.head_dim)
     key.fill_(1)
@@ -383,16 +382,17 @@ def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypat
     assert layer.kv_cache is views
     layer.hisparse_cache = Mock()
     layer.bind_kv_cache(cache)
+    layer.get_attn_backend().bind_kv_cache(layer, cache, spec)
     assert layer.kv_cache is cache
 
 
 @pytest.mark.parametrize("hnd", [False, True])
 @pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
 def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+    from vllm.v1.worker.utils import bind_kv_cache_to_layers
 
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda self: None)
-    owner, _ = _make_qsa(monkeypatch, heads=2, cache_dtype=cache_dtype)
+    owner, config = _make_qsa(monkeypatch, heads=2, cache_dtype=cache_dtype)
     with pytest.raises(ValueError, match="static E8M0"):
         owner.process_weights_after_loading()
     scale = owner.attn.v_cache_scale
@@ -417,7 +417,14 @@ def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
     alias.kv_sharing_target_layer_name = "gbsa"
     context = {"gbsa": owner, "alias": alias}
     views = (key, key, torch.empty(1), cache)
-    bind_kv_cache_to_layers({"gbsa": views, "alias": views}, context)
+    page = torch.empty(3, 2, 256, width * 2, dtype=torch.uint8, device="meta")
+    bind_kv_cache_to_layers(dict.fromkeys(context, page), context)
+    backend = owner.get_attn_backend()
+    monkeypatch.setattr(backend, "get_kv_cache_view", Mock(return_value=views))
+    spec = owner.get_kv_cache_spec(config)
+    for layer in context.values():
+        assert layer.kv_cache is page
+        backend.bind_kv_cache(layer, page, spec)
     assert owner.kv_cache is alias.kv_cache is views
     assert owner.static_kv_cache_components == alias.static_kv_cache_components == (3,)
     assert not hasattr(alias, "mxfp_v_scale")

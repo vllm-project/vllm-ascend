@@ -10,6 +10,8 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
+from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import (
     ManualExecutor,
     attach_kvpp_backends,
@@ -22,13 +24,13 @@ from tests.ut.kvpp_utils import (
     make_kvpp_specs,
     make_layer_cache_configs,
 )
+from vllm_ascend.distributed import kvpp as transport_module
 from vllm_ascend.worker.kv_cache_placement import (
     apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
-from vllm_ascend.distributed import kvpp as transport_module
-from vllm_ascend.worker.v2 import attn_utils, kvpp
+from vllm_ascend.worker.v2 import kvpp
 
 
 class TestKVPPRuntime(TestCase):
@@ -263,10 +265,10 @@ class TestKVPPRuntime(TestCase):
                 )
                 cache = apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
                 with (
-                    patch.object(attn_utils, "get_current_vllm_config", return_value=config),
-                    patch.object(attn_utils, "get_layers_from_vllm_config", return_value=context),
+                    patch.object(cache_storage, "get_current_vllm_config", return_value=config),
+                    patch.object(cache_storage, "get_layers_from_vllm_config", return_value=context),
                 ):
-                    caches = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
+                    caches = allocate_cache(cache, torch.device("cpu"), KVCacheLayout.LBNHC, [2])
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(
                     vllm_config=config, kv_cache_config=cache, static_forward_context=context, kv_caches=caches
                 )

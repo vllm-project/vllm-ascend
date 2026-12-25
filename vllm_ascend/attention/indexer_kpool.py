@@ -44,16 +44,17 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendIndexerKPoolTailSpec,
+    AscendMLAAttentionSpec,
+    KVCacheViewMixin,
+    get_kv_cache_compression_ratio,
+)
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
-)
-from vllm_ascend.attention.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
-    AscendMLAAttentionSpec,
-    get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
@@ -770,7 +771,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         return self.build(0, common_attn_metadata, fast_build=True, **kwargs)
 
 
-class AscendIndexerKPoolBackend(AttentionBackend):
+class AscendIndexerKPoolBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend for the compressed indexer keys."""
 
     @staticmethod
@@ -982,8 +983,13 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         return self.build(0, common_attn_metadata, fast_build=True, draft_index=draft_index, **kwargs)
 
 
-class AscendIndexerKPoolTailBackend(AttentionBackend):
+class AscendIndexerKPoolTailBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend for the GLM-Next compressor tail."""
+
+    @staticmethod
+    def bind_kv_cache(layer, page, spec, config=None):
+        del spec, config
+        layer.kv_cache = (page.squeeze(1),)
 
     @staticmethod
     def get_impl_cls():

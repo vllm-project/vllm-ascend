@@ -1,5 +1,4 @@
 import contextlib
-import typing
 from dataclasses import dataclass
 
 import numpy as np
@@ -21,9 +20,7 @@ from vllm.distributed import (
 )
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
 )
@@ -351,87 +348,6 @@ def resolve_sparse_kv_offload_store_url(
             f"must be a valid TCP port, got {store_port}."
         )
     return f"tcp://127.0.0.1:{store_port}"
-
-
-def allocate_kv_cache_tensors_for_sparse_kv_offload(
-    k_tensor_size: int,
-    v_tensor_size: int,
-    alignment: int,
-    tp_rank: int,
-    keep_device_kv_cache: bool,
-    npu_kv_cache_allocate_func: typing.Callable,
-):
-    if tp_rank == 0:
-        [k_tensor_cpu, v_tensor_cpu] = empty_aligned_int8_cpu_tensors(
-            [k_tensor_size, v_tensor_size],
-            alignment,
-        )
-    else:
-        k_tensor_cpu = None
-        v_tensor_cpu = None
-
-    if keep_device_kv_cache:
-        k_tensor = npu_kv_cache_allocate_func(
-            k_tensor_size,
-            alignment,
-        )
-        v_tensor = npu_kv_cache_allocate_func(
-            v_tensor_size,
-            alignment,
-        )
-    else:
-        k_tensor = None
-        v_tensor = None
-
-    return (k_tensor, v_tensor, k_tensor_cpu, v_tensor_cpu, k_tensor_size + v_tensor_size)
-
-
-def reshape_kv_cache_tensors_for_sparse_kv_offload(
-    raw_cache_tensors: tuple,
-    current_kv_cache_spec: AttentionSpec,
-    attn_backend: type[AttentionBackend],
-    tp_rank: int,
-    vllm_config: VllmConfig,
-    sparse_kv_offload_config: SparseKVOffloadConfig,
-):
-    raw_k_tensor, raw_v_tensor, raw_k_tensor_cpu, raw_v_tensor_cpu, sum_page_size_bytes = raw_cache_tensors
-    assert sum_page_size_bytes % current_kv_cache_spec.page_size_bytes == 0
-    num_blocks = sum_page_size_bytes // current_kv_cache_spec.page_size_bytes
-    kv_cache_shape = attn_backend.get_kv_cache_shape(
-        num_blocks,
-        current_kv_cache_spec.block_size,
-        current_kv_cache_spec.num_kv_heads,
-        current_kv_cache_spec.head_size,
-    )
-    mla_num_blocks, mla_block_size, num_kv_heads, _ = kv_cache_shape
-    k_dim = vllm_config.model_config.hf_text_config.kv_lora_rank
-    v_dim = vllm_config.model_config.hf_text_config.qk_rope_head_dim
-    k_shape = (
-        mla_num_blocks,
-        mla_block_size,
-        num_kv_heads,
-        k_dim,
-    )
-    v_shape = (
-        mla_num_blocks,
-        mla_block_size,
-        num_kv_heads,
-        v_dim,
-    )
-    k_cache_dtype = v_cache_dtype = current_kv_cache_spec.dtype
-
-    k_cache = raw_k_tensor.view(k_cache_dtype).view(k_shape) if raw_k_tensor is not None else None
-    v_cache = raw_v_tensor.view(v_cache_dtype).view(v_shape) if raw_v_tensor is not None else None
-
-    if tp_rank == 0:
-        k_cache_cpu = raw_k_tensor_cpu.view(k_cache_dtype).view(k_shape)
-        v_cache_cpu = raw_v_tensor_cpu.view(v_cache_dtype).view(v_shape)
-    else:
-        k_cache_cpu = None
-        v_cache_cpu = None
-
-    topk_buffer_k, topk_buffer_v = allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config)
-    return (k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v)
 
 
 def reset_sparse_kv_offload_request_owners(vllm_config: VllmConfig) -> None:

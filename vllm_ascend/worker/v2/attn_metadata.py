@@ -1,0 +1,598 @@
+# Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/attn_utils.py
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+
+
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from contextlib import contextmanager
+from copy import copy
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import torch
+import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer  # type: ignore[import-not-found]
+import vllm.v1.worker.gpu.spec_decode.speculator as _speculator
+from vllm.config import (
+    ParallelConfig,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+)
+from vllm.distributed import get_dcp_group
+from vllm.model_executor.layers.attention.attention import Attention
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheLayerConfig,
+)
+from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.utils import AttentionGroup, customize_layer_config, groups_with_metadata_builders
+
+from vllm_ascend.attention.attention_int8_gqa import AscendQFAInt8CacheSpec, qfa_int8_cache_spec
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
+from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
+from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec, bridge_attention_layout
+from vllm_ascend.attention.kv_cache_interface import AscendGQASpec, AscendPackedAttentionSpec
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, requires_contiguous_pa_kv_cache
+from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
+from vllm_ascend.utils import is_qfa_int8_kv_quant, vllm_version_is
+
+if TYPE_CHECKING:
+    from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
+    from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
+
+
+def adapt_kv_cache_layer_configs(
+    vllm_config: VllmConfig, configs: dict[str, KVCacheLayerConfig]
+) -> dict[str, KVCacheLayerConfig]:
+    """Attach Ascend storage layouts to Core's collected and customized layer configs."""
+    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+        from vllm_ascend.hisparse.binding import resolve_ascend_hisparse_specs
+
+        configs = resolve_ascend_hisparse_specs(
+            vllm_config, configs, vllm_config.compilation_config.static_forward_context
+        )
+    for name, config in configs.items():
+        spec = config.spec
+        if type(spec) not in (AttentionSpec, AscendGQASpec, FullAttentionSpec, SlidingWindowSpec) and not isinstance(
+            spec, AscendPackedAttentionSpec
+        ):
+            continue
+        if config.manager_cls is FullAttentionManager and spec.state_content_bytes is None:
+            if type(spec) is AttentionSpec and spec.dtype == torch.int8 and is_qfa_int8_kv_quant(vllm_config):
+                config = replace(config, spec=qfa_int8_cache_spec(spec))
+                configs[name] = replace(config, spec=bridge_attention_layout(config, AscendQFAInt8CacheSpec))
+            elif type(spec) is AscendGQASpec:
+                layer = vllm_config.compilation_config.static_forward_context[name]
+                if requires_contiguous_pa_kv_cache(layer, vllm_config, spec):
+                    configs[name] = replace(config, spec=replace(spec, contiguous_cache_components=True))
+            continue
+        layer = vllm_config.compilation_config.static_forward_context[name]
+        if (
+            config.is_draft
+            and issubclass(config.manager_cls, SlidingWindowManager)
+            and isinstance(layer, Attention)
+            and spec.page_size_padded is not None
+            and spec.page_size_padded < spec.real_page_size_bytes
+        ):
+            # v0.35 can give a draft the target's undersized page. Recompute
+            # the kernel block size without changing the target configuration.
+            draft_config = copy(vllm_config)
+            draft_config.cache_config = copy(vllm_config.cache_config)
+            draft_config.cache_config.skip_page_size_padded = None
+            draft = layer.get_kv_cache_config(draft_config)
+            assert draft is not None
+            draft = customize_layer_config(layer.get_attn_backend(), draft, name)
+            config = replace(draft, is_draft=True, spec=replace(draft.spec, dcp_sharded=spec.dcp_sharded))
+            spec = config.spec
+
+        full_spec_cls = type(spec) if isinstance(spec, AscendPackedAttentionSpec) else FullAttentionSpec
+        layout = bridge_attention_layout(config, full_spec_cls)
+        if type(layout) is FullAttentionSpec and requires_contiguous_pa_kv_cache(layer, vllm_config, layout):
+            layout = replace(layout, contiguous_cache_components=True)
+        if layout is not configs[name].spec:
+            configs[name] = replace(config, spec=layout)
+
+    return configs
+
+
+def _get_parallel_config_for_attn_metadata(attn_groups: list[list[AttentionGroup]]) -> ParallelConfig | None:
+    """Use the attention builder's KV layout when no config was passed."""
+    # Draft graph capture has no current vLLM config, but its attention
+    # builders retain the draft config used to create their KV layout.
+    for groups in attn_groups:
+        for group in groups:
+            builder_config = getattr(group.get_metadata_builder(0), "vllm_config", None)
+            if builder_config is not None:
+                return builder_config.parallel_config
+
+    vllm_config = get_current_vllm_config_or_none()
+    return vllm_config.parallel_config if vllm_config is not None else None
+
+
+def initialize_kernel_block_table_buffers(
+    attn_groups: Iterable[AttentionGroup], max_num_reqs: int, manager_table_widths: Sequence[int]
+) -> None:
+    """Reserve Ascend mapping capacity before warmup or graph capture.
+
+    Upstream sizes Group mappings for scheduler requests. PCP can expose two
+    local rows per request, and FIA can append a padding request. Reallocate
+    once during initialization so mapping never resizes graph-owned storage.
+    Use actual manager-table widths because encoder tables can be wider than
+    the decoder-based allocation made by AttentionGroup.
+    """
+    for group in attn_groups:
+        if any(
+            getattr(builder, "block_table_is_kernel_granular", False) is True
+            for builder in getattr(group, "metadata_builders", ())
+        ):
+            group.kernel_block_size = None
+            group.kernel_block_table = None
+            continue
+        table = group.kernel_block_table
+        if table is None:
+            continue
+        assert group.kernel_block_size is not None
+        blocks_per_manager = group.kv_cache_spec.block_size // group.kernel_block_size
+        required_columns = manager_table_widths[group.kv_cache_group_id] * blocks_per_manager
+        rows = max(table.shape[1], max_num_reqs)
+        columns = max(table.shape[2], required_columns)
+        if rows == table.shape[1] and columns == table.shape[2]:
+            continue
+        expanded = table.new_zeros((table.shape[0], rows, columns))
+        expanded[:, : table.shape[1], : table.shape[2]].copy_(table)
+        group.kernel_block_table = expanded
+
+
+def build_attn_metadata(
+    *,
+    attn_groups: list[list[AttentionGroup]],
+    num_reqs: int,
+    num_actual_reqs: int | None = None,
+    num_tokens: int,
+    query_start_loc_gpu: torch.Tensor,
+    query_start_loc_cpu: torch.Tensor,
+    max_query_len: int,
+    seq_lens: torch.Tensor,
+    max_seq_len: int,
+    block_tables: Sequence[torch.Tensor],
+    slot_mappings: torch.Tensor,
+    kv_cache_config: KVCacheConfig,
+    dcp_local_seq_lens: torch.Tensor | None = None,
+    # extra attributes for ascend npus.
+    parallel_config: ParallelConfig | None = None,
+    seq_lens_np: np.ndarray | None = None,
+    seq_lens_cpu_upper_bound: torch.Tensor | None = None,
+    num_computed_tokens_cpu: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    attn_state: Any | None = None,
+    graph_pad_size: int = -1,
+    num_actual_tokens: int | None = None,
+    num_input_tokens: int | None = None,
+    is_prefilling: torch.Tensor | None = None,
+    pcp_partitioned: bool = False,
+    pcp_context: "AscendPCPAttentionContext | None" = None,
+    model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    for_cudagraph_capture: bool = False,
+    causal: bool | Mapping[int, bool] = True,
+    full_graph_mode: bool = False,
+    req_ids_tensor: torch.Tensor | None = None,
+    token_to_req: torch.Tensor | None = None,
+    offload_dummy: bool = False,
+    req_topk_buffer_slots: torch.Tensor | None = None,
+    req_topk_buffer_active: torch.Tensor | None = None,
+    req_topk_buffer_stable_prefixes: torch.Tensor | None = None,
+    copy_sfa_draft_index: int | None = None,
+    copy_sfa_restore_tails: bool = False,
+    draft_layer_names: set[str] | None = None,
+    draft_index: int = 0,
+    slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
+    common_metadata_callback=None,
+    pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Build attention metadata for Ascend NPUs."""
+    # Keep cache-group indices aligned with block_tables and slot_mappings.
+    attn_groups = [groups_with_metadata_builders(groups) for groups in attn_groups]
+
+    if seq_lens_np is None:
+        if seq_lens_cpu_upper_bound is not None:
+            # FIA needs a CPU-side seq_lens upper bound for each request when
+            # speculative decoding does not provide exact CPU sequence lengths.
+            seq_lens_np = seq_lens_cpu_upper_bound[:num_reqs].numpy()
+        else:
+            # The batch maximum is a looser bound and can further reduce
+            # FIA accuracy by overstating individual KV sequence lengths.
+            seq_lens_np = np.full(num_reqs, max_seq_len, dtype=np.int32)
+
+    seq_lens_cpu = torch.from_numpy(seq_lens_np[:num_reqs])
+    if seq_lens_cpu_upper_bound is None:
+        # seq_lens_cpu is already an upper bound (possibly exact), so reuse it
+        # when no separate CPU upper bound was supplied.
+        seq_lens_cpu_upper_bound = seq_lens_cpu
+
+    # Upstream prepares device-local lengths before building attention metadata.
+    # Ascend FIA also needs a CPU list. Partition the existing CPU view here,
+    # once per batch, without introducing a device-to-host synchronization.
+    dcp_local_seq_lens_cpu = None
+    if dcp_local_seq_lens is not None:
+        if parallel_config is None:
+            parallel_config = _get_parallel_config_for_attn_metadata(attn_groups)
+        assert parallel_config is not None, "DCP metadata requires an attention builder or vLLM parallel config."
+        dcp_local_seq_lens_cpu = get_dcp_local_seq_lens(
+            seq_lens_cpu,
+            dcp_size=parallel_config.decode_context_parallel_size,
+            dcp_rank=get_dcp_group().rank_in_group,
+            cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
+        )
+
+    # Upstream speculative-decoding callers do not provide Ascend's separate
+    # scheduled-token and padded-input-token counts. Without these fields,
+    # ``num_tokens`` is the only available count and correctly serves as both
+    # the actual token count and the model input token count.
+    if num_actual_tokens is None:
+        num_actual_tokens = num_tokens
+    if num_input_tokens is None:
+        num_input_tokens = num_tokens
+    if num_actual_reqs is None:
+        num_actual_reqs = num_reqs
+
+    # positions will not be used directly in graph modes, so it is saft to create it here.
+    if positions is None:
+        positions = torch.zeros(num_input_tokens, dtype=torch.int64, device=query_start_loc_gpu.device)
+
+    attn_metadata: dict[str, Any] = {}
+    step_metadata_builders: list[tuple[list[str], Any]] = []
+    # Share request-level DSA metadata across cache groups in one execution.
+    common_ratio_to_sas_metadata: dict[Any, Any] = {}
+    common_v41_batch_metadata: dict[Hashable, Any] = {}
+    flashmla_swa_groups: list[SWAGroup] = []
+    packed_slot_groups: list[PackedSlotGroup] | None = (
+        [] if full_graph_mode and pcp_context is None and not for_cudagraph_capture else None
+    )
+    # TODO(vllm-project/vllm#74277): Revisit/drop local active_seq_lens and
+    # slot_mapping_rows handling once vllm-ascend aligns with upstream build_attn_metadata.
+    active_seq_lens = seq_lens if seq_lens.shape[0] == num_reqs else seq_lens[:num_reqs]
+    # Reuse pre-sliced 1D row views when provided to avoid per-group tensor slicing.
+    group_slot_mappings: tuple[torch.Tensor, ...] | torch.Tensor = (
+        slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
+    )
+    kv_cache_groups = kv_cache_config.kv_cache_groups
+    global_groups = () if vllm_version_is("0.35.0") else kv_cache_config.global_kv_cache_groups
+    tq_groups = global_groups or kv_cache_groups
+    batch_tq_slots = uses_turboquant_groups(tq_groups)
+    formatted_slot_mappings = None
+    if batch_tq_slots:
+        dsa_builder = next(
+            (
+                builder
+                for cache_group in attn_groups
+                for attn_group in cache_group
+                if isinstance(builder := attn_group.get_metadata_builder(0), AscendDSAMetadataBuilder)
+            ),
+            None,
+        )
+        # TurboQuant is also the packed SFA main cache, which has no DSA
+        # metadata builder and does not consume a formatted slot mapping.
+        if dsa_builder is not None:
+            block_sizes = dsa_builder.tq_group_block_sizes
+            if (
+                block_sizes is None
+                or block_sizes.dtype != slot_mappings.dtype
+                or block_sizes.device != slot_mappings.device
+            ):
+                # Group geometry is fixed for this builder. Keep one device tensor
+                # so metadata preparation does not add an H2D copy on every step.
+                block_sizes = torch.tensor(
+                    [
+                        (
+                            group.distinct_specs[0]
+                            if vllm_version_is("0.35.0")
+                            else next(iter(group.kv_cache_specs.values()))
+                        ).num_states
+                        for group in tq_groups
+                    ],
+                    dtype=slot_mappings.dtype,
+                    device=slot_mappings.device,
+                ).unsqueeze(1)
+                dsa_builder.tq_group_block_sizes = block_sizes
+            plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
+            formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
+    for i, kv_cache_spec in enumerate(kv_cache_groups):
+        # Resident/hot storage groups have no Attention metadata consumer.
+        if not attn_groups[i]:
+            continue
+        block_table = block_tables[i]
+        slot_mapping = group_slot_mappings[i]
+        # Hybrid drafters can configure causality per KV cache group.
+        group_causal = causal if isinstance(causal, bool) else causal.get(i, True)
+        common_v41_metadata: dict[Hashable, Any] = {}
+
+        common_attn_metadata_extra_kwargs = (
+            model_specific_attn_metadata.get_extra_common_attn_kwargs(i, num_reqs)
+            if model_specific_attn_metadata is not None
+            else {}
+        )
+        v41_prefill_override = "is_prefilling" in common_attn_metadata_extra_kwargs
+        common_is_prefilling = common_attn_metadata_extra_kwargs.pop(
+            "is_prefilling",
+            is_prefilling,
+        )
+        common_attn_metadata = AscendCommonAttentionMetadata(
+            query_start_loc=query_start_loc_gpu,
+            query_start_loc_cpu=query_start_loc_cpu,
+            seq_lens_cpu=seq_lens_cpu,
+            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            seq_lens=active_seq_lens,
+            num_reqs=num_reqs,
+            num_computed_tokens_cpu=num_computed_tokens_cpu,
+            num_actual_tokens=num_actual_tokens,
+            max_query_len=max_query_len,
+            draft_index=draft_index,
+            block_table_tensor=block_table,
+            slot_mapping=slot_mapping,
+            positions=positions,
+            attn_state=attn_state,
+            graph_pad_size=graph_pad_size,
+            num_input_tokens=num_input_tokens,
+            is_prefilling=common_is_prefilling,
+            max_seq_len=max_seq_len,
+            causal=group_causal,
+            req_ids_tensor=req_ids_tensor,
+            token_to_req=token_to_req,
+            offload_dummy=offload_dummy,
+            req_topk_buffer_slots=req_topk_buffer_slots,
+            req_topk_buffer_active=req_topk_buffer_active,
+            req_topk_buffer_stable_prefixes=req_topk_buffer_stable_prefixes,
+            copy_sfa_draft_index=copy_sfa_draft_index,
+            copy_sfa_restore_tails=copy_sfa_restore_tails,
+            dcp_local_seq_lens=dcp_local_seq_lens,
+            dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
+            pcp_context=pcp_context,
+            pcp_cache_group_idx=i if pcp_context is not None else None,
+            **common_attn_metadata_extra_kwargs,
+        )
+        if not vllm_version_is("0.35.0"):
+            common_attn_metadata.pcp_partitioned = pcp_partitioned
+        if common_metadata_callback is not None:
+            common_metadata_callback(i, common_attn_metadata)
+
+        for attn_group in attn_groups[i]:
+            attn_metadata_builder = attn_group.get_metadata_builder(0)
+            if callable(getattr(attn_metadata_builder, "prepare_step_metadata", None)):
+                step_metadata_builders.append((attn_group.layer_names, attn_metadata_builder))
+            is_dsa_builder = isinstance(attn_metadata_builder, AscendDSAMetadataBuilder)
+            is_v41_builder = isinstance(attn_metadata_builder, AscendDSAV41MetadataBuilder)
+            is_sfa_builder = isinstance(attn_metadata_builder, AscendSFAMetadataBuilder)
+            is_qsa_indexer = isinstance(attn_metadata_builder, QSAMetadataBuilder)
+            layer_common = common_attn_metadata
+            if is_qsa_indexer and num_reqs > num_actual_reqs:
+                # FULL graph padding appends dummy request boundaries to the
+                # shared query_start_loc, while QSA reads the CPU tail as its
+                # mapped-token count. Expose only the live request boundaries.
+                layer_common = layer_common.replace(
+                    query_start_loc_cpu=layer_common.query_start_loc_cpu[: num_actual_reqs + 1],
+                )
+            backend = getattr(attn_group, "backend", None)
+            is_qsa_group = is_qsa_indexer or getattr(backend, "uses_qsa_page_major_kv_view", False)
+            if is_qsa_group:
+                if pcp_context is not None and (full_graph_mode or for_cudagraph_capture):
+                    layer_common = layer_common.replace(graph_pad_size=num_input_tokens)
+                elif full_graph_mode and num_input_tokens > num_actual_tokens:
+                    # QSA sizes LI and GBSA tiling buffers from num_actual_tokens.
+                    # Replay needs the captured row count. The indexer's CPU
+                    # query boundary still marks the end of the live rows.
+                    layer_common = layer_common.replace(num_actual_tokens=num_input_tokens)
+            metadata_variants = [(attn_group.layer_names, layer_common)]
+            if is_sfa_builder and draft_layer_names:
+                target_names = [name for name in attn_group.layer_names if name not in draft_layer_names]
+                draft_names = [name for name in attn_group.layer_names if name in draft_layer_names]
+                if draft_names:
+                    draft_common = copy(common_attn_metadata)
+                    draft_common.copy_sfa_draft_index = 0
+                    draft_common.copy_sfa_restore_tails = False
+                    metadata_variants = ([(target_names, common_attn_metadata)] if target_names else []) + [
+                        (draft_names, draft_common)
+                    ]
+            attn_metadata_extra_kwargs = (
+                model_specific_attn_metadata.get_extra_attn_kwargs(
+                    attn_metadata_builder,
+                    num_reqs,
+                )
+                if not for_cudagraph_capture and model_specific_attn_metadata is not None
+                else {}
+            )
+            if is_dsa_builder:
+                # DSA cache groups share request-level metadata during replay.
+                attn_metadata_extra_kwargs.update(
+                    num_actual_reqs=num_actual_reqs,
+                    common_ratio_to_sas_metadata=common_ratio_to_sas_metadata,
+                    # FULL graphs replay the padded batch; DSA PCP restore
+                    # indices must span the padded extent. Mirror the V4.1
+                    # branch so the flag also reaches builders during capture.
+                    full_graph_mode=full_graph_mode or for_cudagraph_capture,
+                )
+                if formatted_slot_mappings is not None:
+                    attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
+            elif is_v41_builder:
+                # Only query overrides affect SMLA; unrelated model-specific
+                # fields must not disable sharing of batch coordinates or RoPE.
+                smla_override = bool(
+                    {"replay_start", "replay_max_seq_len", "replay_seq_lens", "ori_sparse_indices", "num_query_heads"}
+                    & attn_metadata_extra_kwargs.keys()
+                )
+                attn_metadata_extra_kwargs.update(
+                    num_actual_reqs=num_actual_reqs,
+                    common_v41_metadata=common_v41_metadata,
+                    common_v41_batch_metadata=common_v41_batch_metadata,
+                    flashmla_swa_groups=flashmla_swa_groups
+                    if pcp_context is None and not for_cudagraph_capture
+                    else None,
+                    packed_slot_groups=packed_slot_groups,
+                    v41_prefill_override=v41_prefill_override,
+                    v41_smla_override=smla_override,
+                    # Upstream capture prepares metadata with runtime mode
+                    # NONE and for_cudagraph_capture=True. Keep V4.1 indexer
+                    # branches in the graph even for a short dummy sequence.
+                    full_graph_mode=full_graph_mode or for_cudagraph_capture,
+                )
+            # Map manager block IDs to this AttentionGroup's kernel blocks
+            # before building metadata for either execution or graph capture.
+            group_pcp_context = pcp_context.for_attention_group(attn_group) if pcp_context is not None else None
+            for variant_names, variant_common in metadata_variants:
+                if group_pcp_context is not pcp_context:
+                    variant_common = replace(variant_common, pcp_context=group_pcp_context)
+                if for_cudagraph_capture and not attn_metadata_extra_kwargs:
+                    metadata = attn_group.build_metadata_for_cudagraph_capture(variant_common)
+                elif for_cudagraph_capture:
+                    metadata = attn_metadata_builder.build_for_cudagraph_capture(
+                        attn_group._with_kernel_block_table(variant_common),
+                        **attn_metadata_extra_kwargs,
+                    )
+                else:
+                    if isinstance(attn_metadata_builder, GDNAttentionMetadataBuilder):
+                        attn_metadata_extra_kwargs["num_actual_reqs"] = num_actual_reqs
+                    metadata = attn_group.build_metadata(
+                        common_prefix_len=0,
+                        common_attn_metadata=variant_common,
+                        **attn_metadata_extra_kwargs,
+                    )
+                if is_dsa_builder:
+                    # Preserve sharing even if a builder replaces one of the
+                    # dictionaries while constructing its metadata.
+                    common_ratio_to_sas_metadata = attn_metadata_builder.common_ratio_to_sas_metadata  # type: ignore[assignment]
+                for layer_name in variant_names:
+                    attn_metadata[layer_name] = metadata
+    # Builders queue compatible SWA groups so one launch can refresh their persistent
+    # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
+    if packed_slot_groups:
+        from vllm_ascend.ops.triton.packed_cache_slot_mapping import flush_packed_cache_slot_mappings
+
+        flush_packed_cache_slot_mappings(packed_slot_groups)
+    if flashmla_swa_groups:
+        from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import flush_swa_groups
+
+        flush_swa_groups(flashmla_swa_groups)
+    if pre_step_metadata_callback is not None:
+        pre_step_metadata_callback(attn_metadata)
+    if step_metadata_builders:
+        rows = min(num_actual_tokens, int(query_start_loc_cpu[num_actual_reqs]))
+        prepared_metadata_ids: set[int] = set()
+        for layer_names, builder in step_metadata_builders:
+            builder.prepare_step_metadata(attn_metadata, layer_names, rows, prepared_metadata_ids)
+    return attn_metadata
+
+
+def build_attn_state(
+    vllm_config: VllmConfig,
+    seq_lens_np: np.ndarray,
+    num_reqs,
+    num_scheduled_tokens,
+    num_valid_tokens,
+    kv_cache_config: KVCacheConfig | None = None,
+):
+    """Build attention state for npu's attention backend."""
+    if vllm_config.model_config.runner_type == "pooling":
+        if kv_cache_config is None:
+            raise RuntimeError("Pooling attention state requires KVCacheConfig.")
+        kv_cache_groups = kv_cache_config.kv_cache_groups
+        # Encoder-only models (e.g. BERT/BGE) keep no KV cache, so they produce
+        # no kv cache groups and always run as uncached prefill.
+        if not kv_cache_groups:
+            attn_state = AscendAttentionState.PrefillNoCache
+        else:
+            attn_state = AscendAttentionState.PrefillCacheHit
+    elif np.array_equal(seq_lens_np[:num_reqs], num_scheduled_tokens):
+        attn_state = AscendAttentionState.PrefillNoCache
+    # We assume it is the decode stage, where prefill occurs
+    # but only one token is not hit in cache.
+    elif np.all(num_scheduled_tokens == 1):
+        attn_state = AscendAttentionState.DecodeOnly
+    # Speculative decoding or splitfuse.
+    elif np.all(num_valid_tokens == 1) or vllm_config.scheduler_config.enable_chunked_prefill:
+        attn_state = AscendAttentionState.ChunkedPrefill
+    else:
+        attn_state = AscendAttentionState.PrefillCacheHit
+    return attn_state
+
+
+_BUILD_ATTN_METADATA_MODULE = _speculator
+
+
+@contextmanager
+def build_attn_metadata_wrapper(builder=None):
+    """Context manager to override attention metadata building for Ascend NPUs."""
+    original_func = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata
+    try:
+        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = build_attn_metadata if builder is None else builder
+        yield
+    finally:
+        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = original_func
+
+
+@contextmanager
+def build_attn_metadata_factory(
+    positions,
+    pad,
+    is_prefilling=None,
+    seq_lens_cpu=None,
+    *,
+    attn_state=None,
+    draft_index: int = 0,
+    parallel_config=None,
+    offload_kwargs=None,
+    transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
+    | None = None,
+):
+    """Wrap build_attn_metadata with Ascend draft-model context.
+
+    The generic (Ascend) ``build_attn_metadata`` reads ``positions`` inside the
+    DSA/MLA ``build_decode_metadata`` for cos/sin, but the flat upstream
+    speculator path does not forward them. Attention state is left to the
+    caller/backend instead of forcing the legacy speculative state. Must run inside
+    ``build_attn_metadata_wrapper()``.
+    """
+    raw = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata  # cache
+
+    def build_draft_metadata(*args, **kwargs):
+        kwargs["positions"] = positions[:pad]
+        if is_prefilling is not None:
+            kwargs["is_prefilling"] = is_prefilling
+        kwargs["attn_state"] = attn_state
+        kwargs["draft_index"] = draft_index
+        kwargs["parallel_config"] = parallel_config
+        if seq_lens_cpu is not None:
+            kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
+        if offload_kwargs is not None:
+            kwargs.update(offload_kwargs)
+        if transform_model_metadata is not None:
+            kwargs["model_specific_attn_metadata"] = transform_model_metadata(
+                kwargs.get("model_specific_attn_metadata")
+            )
+        return raw(*args, **kwargs)
+
+    with build_attn_metadata_wrapper(build_draft_metadata):
+        yield

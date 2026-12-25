@@ -14,9 +14,15 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
+from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
-from vllm_ascend.attention.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendMiniMaxM3Int8CacheSpec,
+    AscendSFAIndexerCacheSpec,
+    create_cache_component_views,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
@@ -24,8 +30,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
-from vllm_ascend.models.qwen4_exp.cache_config import make_qsa_int8_c8_kernel_page_cache
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -254,14 +259,8 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
     num_blocks = 2
     raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
     if qsa:
-        caches = make_qsa_int8_c8_kernel_page_cache(
-            raw,
-            spec=spec,
-            num_blocks=num_blocks,
-            storage_offset=0,
-            block_stride=spec.page_size_bytes,
-            kv_cache_layout=layout,
-        )
+        shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(spec, num_blocks, layout=layout)
+        caches = create_cache_component_views(raw, shapes, dtypes, spec.page_size_bytes)
     else:
         caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
@@ -369,9 +368,9 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
         additional_config={},
         kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(
-        attn_utils,
+        cache_storage,
         "get_layers_from_vllm_config",
         lambda *_: {
             "layer.0": SimpleNamespace(get_attn_backend=lambda: backend),
@@ -379,7 +378,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
             "layer.0.indexer": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
         },
     )
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
+    caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))

@@ -39,6 +39,10 @@ class NanoSparseBackend(AscendAttentionBackend):
     """Store packed K|V and the index key in the same runner-owned page."""
 
     @classmethod
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        layer.bind_kv_cache(cls.get_kv_cache_view(spec, page, config=config))
+
+    @classmethod
     def get_runtime_shapes_and_dtypes(cls, spec, num_blocks, layout=None, kernel_block_size=None):
         block = spec.block_size if kernel_block_size is None else kernel_block_size
         if (
@@ -59,6 +63,8 @@ class NanoSparseAttention(Attention):
     binds_materialized_kv_cache = True
 
     def bind_kv_cache(self, kv_cache):
+        if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4:
+            return super().bind_kv_cache(kv_cache)
         if len(kv_cache) == 2:
             kv_cache = (self._join_cache_views(*kv_cache),)
         if len(kv_cache) != 1:

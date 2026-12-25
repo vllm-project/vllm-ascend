@@ -218,9 +218,9 @@
 # kv cache
 /vllm_ascend/models/kv_cache_config_builder.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/quantization/kv_cache_dtype_handlers.py @kunpengW-code @lcfenglinwan
+/vllm_ascend/attention/kv_cache_compat.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/attention/kv_cache_interface.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 /vllm_ascend/worker/kv_cache_placement.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
-/vllm_ascend/core/single_type_kv_cache_manager.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu
 
 # Core framework
 /vllm_ascend/__init__.py @wangxiyuan
@@ -262,7 +262,7 @@
 /vllm_ascend/worker/v2/model_states @zzzzwwjj
 /vllm_ascend/worker/v2/model_states/diffusion_gemma.py @zzzzwwjj @do420
 /vllm_ascend/worker/v2/aclgraph_utils.py @yiz-liu @drslark
-/vllm_ascend/worker/v2/attn_utils.py @Angazenn @zzzzwwjj @zhenwenqi2024 @drslark
+/vllm_ascend/worker/v2/attn_metadata.py @Angazenn @zzzzwwjj @zhenwenqi2024 @drslark
 /vllm_ascend/worker/v2/block_table.py @Tflowers-0129 @zzzzwwjj
 /vllm_ascend/worker/v2/eplb.py @freyfwt
 /vllm_ascend/worker/v2/input_batch.py @yiz-liu @zzzzwwjj
@@ -294,6 +294,7 @@
 /vllm_ascend/models/deepseek_v4/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v4/mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_v41 @lcfenglinwan @GDzhu01 @linfeng-yuan
+/vllm_ascend/models/deepseek_v41/cache_config.py @yzeyu71 @Angazenn @zhenwenqi2024 @yiz-liu @lcfenglinwan @GDzhu01 @linfeng-yuan
 /vllm_ascend/models/deepseek_v41/engram @QwertyJack
 /vllm_ascend/models/deepseek_v41/dspark.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/deepseek_mtp.py @lcfenglinwan @GDzhu01 @linfeng-yuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman

@@ -8,12 +8,12 @@ import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.distributed.kvpp import BroadcastKVPPTransport
+from vllm_ascend.distributed.parallel_state import get_kvpp_group
 from vllm_ascend.worker.kv_cache_placement import (
     bundle_bytes,
     get_kvpp_allocation_plan,
 )
-from vllm_ascend.distributed.kvpp import BroadcastKVPPTransport
-from vllm_ascend.distributed.parallel_state import get_kvpp_group
 
 
 def _uses_layerwise_store(transfer: Any) -> bool:

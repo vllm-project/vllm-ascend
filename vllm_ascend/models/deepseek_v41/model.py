@@ -86,8 +86,8 @@ from vllm_ascend.attention.dsa_v41 import (
     dsa_v41_write_kv,
     scatter_cache_sk,
 )
-from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.attention.kv_cache_interface import resolve_bounded_replay
+from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (

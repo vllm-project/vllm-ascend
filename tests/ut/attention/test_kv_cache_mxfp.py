@@ -6,6 +6,7 @@ from dataclasses import replace
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackend,
@@ -16,8 +17,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_paged_cache_views,
 )
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 
 
 def _spec(ratio=1, heads=1, v_dim=256, padding=0):
@@ -120,7 +120,7 @@ def test_cyclic_copy_moves_all_four_payloads_with_nonzero_offset(ratio):
     before = [t.view(torch.uint8).clone().unflatten(0, (3, ratio)) for t in views]
     copies = [KVCacheBlockCopy(src_block_id=0, dst_block_id=2), KVCacheBlockCopy(src_block_id=2, dst_block_id=0)]
     # Duplicated entries catch repeated copies of an aliased region in a cycle.
-    copy_kv_cache_blocks_inplace([views, views], 3, copies)
+    copy_kv_cache_blocks_inplace([raw.view(3, -1)] * 2, 3, copies)
     for view, snapshot in zip(views, before):
         pages = view.view(torch.uint8).unflatten(0, (3, ratio))
         assert torch.equal(pages[0], snapshot[2])

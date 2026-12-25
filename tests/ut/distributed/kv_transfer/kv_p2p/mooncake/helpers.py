@@ -8,7 +8,12 @@ from unittest.mock import MagicMock
 import torch
 from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec
 
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, LegacyMambaSpec, SlidingWindowSpec
+from vllm_ascend.attention.kv_cache_compat import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    LegacyMambaSpec,
+    SlidingWindowSpec,
+)
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendSFAIndexerCacheSpec,

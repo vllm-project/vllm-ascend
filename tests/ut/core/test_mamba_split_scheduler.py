@@ -22,7 +22,6 @@ from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
-    register_all_kvcache_specs,
 )
 
 
@@ -81,7 +80,6 @@ def _make_scheduler(
     connector.take_events.return_value = ()
     monkeypatch.setattr(scheduler_module.KVConnectorFactory, "create_connector", lambda **kwargs: connector)
 
-    register_all_kvcache_specs(None)
     groups = [
         KVCacheGroupSpec(
             ["attention"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)

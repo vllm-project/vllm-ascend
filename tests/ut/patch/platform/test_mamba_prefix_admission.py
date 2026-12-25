@@ -12,7 +12,6 @@ from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
-    register_all_kvcache_specs,
 )
 from vllm_ascend.patch.platform import patch_mamba_manager
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import AscendHybridKVCacheCoordinator
@@ -25,7 +24,6 @@ def upstream_reservation(manager, **kwargs):
 
 
 def make_coordinator():
-    register_all_kvcache_specs(None)
     specs = [
         FullAttentionSpec(block_size=b, num_kv_heads=1, head_size=8, dtype=torch.bfloat16) for b in (251904, 50688)
     ] + [
@@ -118,7 +116,6 @@ def test_external_extension_of_partial_local_hit_counts_state_once():
 
 
 def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
-    register_all_kvcache_specs(None)
     specs = [FullAttentionSpec(block_size=1536, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)] + [
         LegacyMambaSpec(block_size=1536, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         for _ in range(3)

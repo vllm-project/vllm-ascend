@@ -3,14 +3,17 @@ from flash_attn_npu_v3 import flash_attn_with_kvcache as _fa3_fn  # type: ignore
 from vllm.v1.attention.backend import AttentionBackend  # type: ignore
 
 from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendAttentionMetadataBuilder,
 )
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 
 
-class AscendFABackend(AttentionBackend):
-    def __init__(self):
-        super().__init__()
+class AscendFABackend(KVCacheViewMixin, AttentionBackend):
+    customize_spec = staticmethod(AscendAttentionBackend.customize_spec)
+    get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
+    get_runtime_shapes_and_dtypes = staticmethod(AscendAttentionBackend.get_runtime_shapes_and_dtypes)
 
     @staticmethod
     def get_name() -> str:

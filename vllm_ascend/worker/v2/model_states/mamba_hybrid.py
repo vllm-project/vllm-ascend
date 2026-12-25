@@ -24,10 +24,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import numpy.typing as npt
 import torch
-from vllm.config import get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker import mamba_utils
@@ -54,7 +52,7 @@ from vllm_ascend.utils import (
     model_uses_kpool_indexer,
     vllm_version_is,
 )
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -145,13 +143,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
-        if kv_cache_config.hisparse_host_num_blocks is not None:
-            layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
-            for layer in get_layers_from_vllm_config(self.vllm_config, MambaBase, layer_names).values():
-                # The connector keeps the raw page. Only the layer needs its state views.
-                if isinstance(layer.kv_cache, torch.Tensor):
-                    layer.bind_kv_cache(layer.kv_cache)
+        # MambaHybridModelState does not chain the default model-state hook.
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        AscendModelState.initialize_kv_cache(self, kv_cache_config, block_tables)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;

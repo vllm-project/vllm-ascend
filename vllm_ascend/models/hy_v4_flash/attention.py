@@ -807,6 +807,7 @@ def _prefill_output_gate_stream(device):
 
 
 class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
+    binds_materialized_kv_cache = True
     supports_dcp = False
     ops: Any
     _decode_key_projection: torch.Tensor | None

@@ -26,7 +26,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_v_scale_page_bytes,
     scatter_mxfp_pa_nz_kv_cache,
 )
-from vllm_ascend.attention.mxfp_v_scale import MXFPVScale, fill_mxfp_v_scale_cache
+from vllm_ascend.attention.mxfp_v_scale import fill_mxfp_v_scale_cache
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import (
     AscendC8MXFPKVCacheAttentionMethod,
     _quant_weight_loader,
@@ -338,9 +338,7 @@ class TestAscendC8MXFPKVCacheAttentionMethod(TestBase):
 
         self.assertIs(layer.attn_backend, AscendC8MXFPAttentionBackend)
         self.assertIsInstance(layer.impl, AscendC8MXFPAttentionBackendImpl)
-        self.assertEqual(layer.kv_cache_adapter, MXFPVScale.bind)
         self.assertNotIn("bind_kv_cache", vars(layer))
-        self.assertNotIn("binds_materialized_kv_cache", vars(layer))
         self.assertFalse(layer.impl.enable_hamming_sparse)
         self.assertEqual(AscendAttentionBackend.get_supported_kernel_block_sizes(), [128])
         self.assertEqual(AscendC8MXFPAttentionBackend.get_supported_kernel_block_sizes(), [512])

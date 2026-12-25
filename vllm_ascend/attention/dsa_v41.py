@@ -28,7 +28,6 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -39,23 +38,24 @@ from vllm_ascend.attention.dsa_v1 import (
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
 )
-from vllm_ascend.attention.utils import (
-    KVCacheRuntimeShapes,
-    is_dcp_enabled,
-    maybe_save_kv_layer_to_connector,
-    wait_for_kv_layer_from_connector,
-)
 from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.attention.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
+    KVCacheViewMixin,
     get_kv_cache_compression_ratio,
+)
+from vllm_ascend.attention.utils import (
+    is_dcp_enabled,
+    maybe_save_kv_layer_to_connector,
+    wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
+    AscendCircularBufferManager,
     uses_a5_packed_cache,
 )
 from vllm_ascend.ops.rope_dsv4 import (
@@ -2135,7 +2135,7 @@ def _get_v41_role_builder(role: str):
     }[role]
 
 
-class DeepseekV41CacheBackend(AttentionBackend):
+class DeepseekV41CacheBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend: supplies layout and metadata, not an AttentionImpl."""
 
     @staticmethod
@@ -2172,17 +2172,7 @@ class DeepseekV41CacheBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return SUPPORTED_KV_CACHE_LAYOUTS
 
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Expose NHD data/scale pages, including packed A5 byte widths."""
-        return AscendDSABackend.get_runtime_shapes_and_dtypes(
-            spec, num_blocks, layout=layout, kernel_block_size=kernel_block_size
-        )
+    get_runtime_shapes_and_dtypes = staticmethod(AscendDSABackend.get_runtime_shapes_and_dtypes)
 
 
 class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):
@@ -2218,6 +2208,7 @@ class DeepseekV41FoldedIndexBackend(_DeepseekV41RoleBackend):
 
 
 class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
+    binds_materialized_kv_cache = True
     supports_dcp = False
 
     def __init__(self, vllm_config, prefix, spec):
@@ -2247,8 +2238,6 @@ class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
             FullAttentionManager,
             SlidingWindowManager,
         )
-
-        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 
         spec = self.get_kv_cache_spec(vllm_config)
         if isinstance(spec, CircularBufferSpec):

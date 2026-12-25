@@ -51,7 +51,7 @@ def _make_vllm_config(**overrides):
 
 
 def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
-    from vllm_ascend.patch.worker import patch_attn_utils, patch_bind_kv_cache
+    from vllm_ascend.patch.worker import patch_bind_kv_cache
 
     attn_name = "model.layers.0.self_attn"
     mamba_name = "model.layers.1.linear_attn"
@@ -64,7 +64,6 @@ def test_runner_binds_materialized_kv_cache(monkeypatch) -> None:
     }
 
     assert model_runner_module.bind_kv_cache_to_layers is patch_bind_kv_cache.bind_kv_cache_to_layers
-    assert model_runner_module.bind_kv_cache_to_layers is patch_attn_utils.bind_kv_cache_to_layers
     assert not hasattr(model_runner_module, "bind_kv_cache")
 
     runner = MagicMock()
@@ -731,8 +730,8 @@ def test_copy_kv_cache_blocks_flattens_mamba_lists() -> None:
 
 
 def test_initialize_kv_cache_marks_310p_target_and_draft_groups(monkeypatch) -> None:
-    target_group = SimpleNamespace(metadata_builders=[SimpleNamespace()])
-    draft_group = SimpleNamespace(metadata_builders=[SimpleNamespace()])
+    target_group = SimpleNamespace(kernel_block_size=128)
+    draft_group = SimpleNamespace(kernel_block_size=128)
     target_groups = [[target_group]]
     runner = MagicMock()
     runner.device = torch.device("cpu")
@@ -755,8 +754,8 @@ def test_initialize_kv_cache_marks_310p_target_and_draft_groups(monkeypatch) -> 
         runner.speculator.attn_groups = [[draft_group]]
 
     def init_draft_graph(cudagraph_mode):
-        assert target_group.metadata_builders[0].block_table_is_kernel_granular
-        assert draft_group.metadata_builders[0].block_table_is_kernel_granular
+        assert target_group.kernel_block_size is None
+        assert draft_group.kernel_block_size is None
 
     runner.speculator.set_attn.side_effect = set_draft_attn
     runner.speculator.init_cudagraph_manager.side_effect = init_draft_graph

@@ -77,7 +77,7 @@ def test_qwen4_exp_registry_uses_ascend_wrappers() -> None:
 def test_qwen4_exp_is_wired_only_through_mrv2() -> None:
     model = _source("vllm_ascend/models/qwen4_exp/model.py")
     model_state = _source("vllm_ascend/models/qwen4_exp/model_state.py")
-    v2_attn = _source("vllm_ascend/worker/v2/attn_utils.py")
+    v2_attn = _source("vllm_ascend/worker/v2/attn_metadata.py")
     v2_speculator = _source("vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py")
 
     assert "get_model_state_cls" in model
@@ -109,7 +109,7 @@ def test_qsa_hot_paths_do_not_add_host_tensor_syncs() -> None:
 
 
 def test_qsa_metadata_ignores_full_graph_dummy_request_boundaries() -> None:
-    attn_utils = _source("vllm_ascend/worker/v2/attn_utils.py")
+    attn_utils = _source("vllm_ascend/worker/v2/attn_metadata.py")
     branch_start = attn_utils.index("isinstance(attn_metadata_builder, QSAMetadataBuilder)")
     branch_end = attn_utils.index("metadata_variants =", branch_start)
     branch = attn_utils[branch_start:branch_end]

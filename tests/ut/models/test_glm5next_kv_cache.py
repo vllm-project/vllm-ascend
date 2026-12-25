@@ -21,7 +21,7 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolTailBackend,
     AscendIndexerKPoolTailMetadataBuilder,
 )
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, legacy_manager_config, register_all_kvcache_specs
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, legacy_manager_config
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
@@ -70,7 +70,6 @@ def test_tail_ring_capacity_retains_speculative_lookahead(pool, lookahead, capac
 
 @pytest.mark.parametrize("capacity", [4, 9, 12])
 def test_tail_uses_one_full_precision_page(capacity):
-    register_all_kvcache_specs(None)
     spec = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=capacity,

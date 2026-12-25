@@ -28,12 +28,15 @@ from vllm.v1.worker.gpu.model_states.encoder_decoder import (
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 class AscendEncoderDecoderModelState(EncoderDecoderModelState):
     """Encoder-decoder state using Ascend attention metadata."""
+
+    initialize_kv_cache = AscendModelState.initialize_kv_cache
 
     def prepare_attn(
         self,

@@ -11,13 +11,13 @@ from vllm.config import AttentionConfig
 from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec, MLAAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.kv_cache_utils import create_kv_cache_runtime_views, get_kv_cache_layer_configs
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMambaSpec,
     SlidingWindowSpec,
-    register_all_kvcache_specs,
 )
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.cache_config import (
@@ -27,7 +27,6 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
-from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
 @pytest.mark.parametrize("pool", [4, 16])
@@ -142,12 +141,6 @@ def make_specs(pool: int = 16):
             dtypes=(torch.bfloat16, torch.float32),
         )
     return specs
-
-
-@pytest.fixture(autouse=True)
-def register_cache_specs():
-    # Match production: vLLM registers built-in specs before the Ascend hook.
-    register_all_kvcache_specs(None)
 
 
 @pytest.mark.parametrize("pool", [4, 16])
@@ -397,8 +390,8 @@ def test_sliding_window_draft_caches_use_independent_physical_tensors():
     ids=["no-speculation", "mtp", "dflash2"],
 )
 def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method, num_speculative_tokens):
+    from tests import kv_cache_utils as cache_storage
     from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker.v2 import attn_utils
 
     config = make_config()
     config.speculative_config = (
@@ -437,9 +430,9 @@ def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method,
         )
         for name, spec in (specs | draft_specs).items()
     }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "customize_layer_config", lambda _backend, config, _name: config)
-    get_layer_caches = attn_utils.get_kv_cache_layer_configs
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr("vllm.v1.worker.gpu.attn_utils.customize_layer_config", lambda _backend, config, _name: config)
+    get_layer_caches = get_kv_cache_layer_configs
 
     worker_caches = get_layer_caches(config)
     kda_cache = worker_caches[kda_name]
@@ -447,7 +440,7 @@ def test_worker_and_planner_preserve_glm5_next_native_pages(monkeypatch, method,
     if method == "dflash":
         # A pipeline stage can own recurrent layers and draft KV without target MLA.
         local_layers = {name: layers[name] for name in (kda_name, *draft_specs)}
-        monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: local_layers)
+        monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: local_layers)
         local_kda_cache = get_layer_caches(config)[kda_name]
         assert getattr(local_kda_cache, "spec", local_kda_cache).page_size_bytes == native_kda_page_size
 

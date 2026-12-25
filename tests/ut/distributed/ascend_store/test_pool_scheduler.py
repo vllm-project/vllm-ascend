@@ -326,34 +326,6 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     assert scheduler.layerwise_keys.make_hit_check_keys.call_count == 2
 
 
-def _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_pp_layers):
-    from vllm_ascend.models import kv_cache_config_builder
-
-    kv_config = SimpleNamespace(
-        num_blocks=4,
-        hisparse_host_num_blocks=0,
-        kv_cache_groups=[
-            KVCacheGroupSpec([], draft, is_eagle_group=True),
-            KVCacheGroupSpec([] if empty_pp_layers else list(layer_specs), mixed, is_eagle_group=True),
-            KVCacheGroupSpec(["target-only"], target),
-            KVCacheGroupSpec([], UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={"draft": draft})),
-        ],
-    )
-    original_groups = copy.deepcopy(kv_config.kv_cache_groups)
-    with (
-        patch.object(kv_cache_config_builder, "is_deepseek_v41_cache", return_value=False),
-        patch.object(kv_cache_config_builder, "_get_glm5_next_cache_layout", return_value=None),
-        patch.object(kv_cache_config_builder, "_is_deepseek_v4_groups", return_value=False),
-        patch.object(
-            kv_cache_config_builder.DefaultKVCacheConfigBuilder,
-            "get_kv_cache_config_from_groups",
-            return_value=kv_config,
-        ),
-    ):
-        result = kv_cache_config_builder.get_ascend_kv_cache_config_from_groups(config, kv_config.kv_cache_groups, 0)
-    return result, original_groups
-
-
 def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers):
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup

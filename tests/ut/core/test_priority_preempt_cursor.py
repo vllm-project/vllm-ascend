@@ -37,8 +37,8 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_request,
     create_vllm_config,
 )
-from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBScheduler
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBScheduler
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 
 # The Ascend copies of upstream's ``Scheduler.schedule()`` that preempt running

@@ -8,6 +8,7 @@ from vllm.forward_context import set_forward_context
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests.e2e.pull_request.one_card.attention_utils import (
     BatchSpec,
@@ -17,7 +18,6 @@ from tests.e2e.pull_request.one_card.attention_utils import (
     create_vllm_config,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.attention.kv_cache_compat import EncoderOnlyAttentionSpec, FullAttentionSpec
 
 
 @pytest.fixture(autouse=True)
@@ -86,7 +86,7 @@ class MockAttentionLayer:
 
 
 def run_attention_backend(
-    kv_cache_spec: FullAttentionSpec,
+    kv_cache_spec: AttentionSpec,
     layer_names: list[str],
     vllm_config,
     device: torch.device,
@@ -236,7 +236,7 @@ def _test_npu_attention_correctness(
 
     kv_cache_spec = create_standard_kv_cache_spec(vllm_config)
     if attn_type == AttentionType.ENCODER_ONLY:
-        kv_cache_spec = EncoderOnlyAttentionSpec(
+        kv_cache_spec = AttentionSpec(
             block_size=kv_cache_spec.block_size,
             num_kv_heads=kv_cache_spec.num_kv_heads,
             head_size=kv_cache_spec.head_size,

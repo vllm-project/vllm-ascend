@@ -30,7 +30,6 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
 )
@@ -132,11 +131,6 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         return model_inputs
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
-        if is_qsa_hisparse_enabled(self.vllm_config):
-            from .hisparse import bind_qsa_hisparse_kv_caches
-
-            layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
-            bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
         if self.recoverssm is not None:
             from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm

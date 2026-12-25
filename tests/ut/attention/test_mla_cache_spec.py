@@ -12,15 +12,16 @@ from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, KVQuantMode, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
+from tests.kv_cache_utils import allocate_cache, get_kv_cache_spec
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
-from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
 from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMLAAttentionSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-from vllm_ascend.worker.v2 import attn_utils
 
 
 def _mock_parent_cache_spec(monkeypatch, source):
@@ -81,6 +82,9 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     assert actual.num_query_heads == query_heads
     assert actual.kv_lora_rank == 512
     assert actual.qk_rope_head_dim == 64
+    scaled = replace(actual, scale_dim=1, scale_dtype=torch.float32)
+    assert scaled.state_content_size_bytes == 1152 + torch.float32.itemsize
+    assert scaled.real_page_size_bytes == 64 * source.num_kv_heads * scaled.state_content_size_bytes
     assert actual.real_page_size_bytes == 64 * source.num_kv_heads * 1152
     assert actual.mla_cache_layout == "component_major"
     assert actual.contiguous_cache_components is (model_type != "kimi_linear")
@@ -150,7 +154,7 @@ def _get_owner_spec(monkeypatch, layer, *, model_type="glm_moe_dsa", is_draft=Fa
     )
     _mock_parent_cache_spec(monkeypatch, source)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, hf_text_config=SimpleNamespace(model_type=model_type)),
     )
     return layer.get_kv_cache_spec(config)
 
@@ -182,6 +186,7 @@ def test_sfa_spec_uses_owner_decisions_and_backend_packing(monkeypatch, format_n
 def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.fa_quant_layer = quantized
+    impl.use_flashmla = False
     impl.head_size = 576
     impl.dtype = torch.int8
     layer = _make_owner(impl, AscendMLABackend)
@@ -191,6 +196,39 @@ def test_fa_quant_decision_stays_with_each_owner(monkeypatch, quantized):
     assert spec.page_size_bytes == 128 * (640 if quantized else 1152)
     if quantized:
         assert spec.cache_dtype_str is None
+    assert spec.has_dense_component_planes
+    assert spec.component_bytes == (512 if quantized else 1024, 128)
+    assert spec.rope_dtype == (torch.bfloat16 if quantized else None)
+
+
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_mla_mixed_dtype_split_preserves_page_and_plane_offsets(contiguous):
+    spec = AscendMLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=640,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        dtype=torch.int8,
+        rope_dtype=torch.bfloat16,
+        mla_cache_layout="component_major",
+        contiguous_cache_components=contiguous,
+    )
+    backing = torch.full((16 + 2 * spec.page_size_bytes + 16,), -1, dtype=torch.int8)
+    raw = backing[16:-16]
+    latent, rope = spec.split(raw, 128)
+    assert latent.shape == (4, 128, 1, 512) and latent.dtype == torch.int8
+    assert rope.shape == (4, 128, 1, 64) and rope.dtype == torch.bfloat16
+    assert latent.data_ptr() == raw.data_ptr()
+    assert rope.data_ptr() - raw.data_ptr() == (4 if contiguous else 1) * 128 * 512
+    assert latent.stride(0) == 128 * (512 if contiguous else 640)
+    assert rope.stride(0) * rope.element_size() == 128 * (128 if contiguous else 640)
+    latent.fill_(1)
+    rope.zero_()
+    assert torch.all(backing[:16] == -1) and torch.all(backing[-16:] == -1)
+    assert torch.count_nonzero(raw) == latent.numel()
+    separate = spec.split((torch.empty_like(latent), torch.empty(rope.nbytes, dtype=torch.int8)), 128)
+    assert [(x.shape, x.dtype) for x in separate] == [(latent.shape, latent.dtype), (rope.shape, rope.dtype)]
 
 
 @pytest.mark.parametrize(
@@ -234,10 +272,10 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
         additional_config={},
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_linear")),
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {name: layer})
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: raw)
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {name: layer})
+    monkeypatch.setattr("vllm.v1.worker.utils._allocate_kv_cache_buffer", lambda *_: raw)
+    caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     views = caches[name]
     assert isinstance(views, tuple)
     assert tuple(view.shape for view in views) == tuple((2 * kernel_blocks_per_manager, 128, 1, w) for w in widths)
@@ -285,13 +323,15 @@ def test_mla_rejects_undersized_cache_head(layout):
 
 
 @pytest.mark.parametrize("model_type,is_draft", [("kimi_linear", False), ("glm_moe_dsa", True)])
-def test_mla_rejects_nz_runtime_views(monkeypatch, model_type, is_draft):
+def test_mla_nz_tiles_core_components(monkeypatch, model_type, is_draft):
     impl = SimpleNamespace(enable_kv_nz=True, use_flashmla=False, fa_quant_layer=False)
     layer = _make_owner(impl, AscendMLABackend)
     spec = _get_owner_spec(monkeypatch, layer, model_type=model_type, is_draft=is_draft)
-    assert spec.mla_cache_layout is None
-    with pytest.raises(ValueError, match="mla_cache_layout"):
-        AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
+    assert spec.mla_cache_layout == "component_major"
+    assert spec.contiguous_cache_components
+    shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
+    assert [shape[-1] for shape in shapes] == [512, 64]
+    assert dtypes == (spec.dtype, spec.dtype)
 
 
 def test_mla_binding_keeps_packed_sfa_tuple_and_legacy_flashmla_tensor():
@@ -329,7 +369,7 @@ def test_sfa_owner_reuses_execution_width_without_customizing(monkeypatch):
 )
 @pytest.mark.parametrize("alignment", [None, 256])
 def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, alignment):
-    from vllm_ascend.worker.v2 import attn_utils
+    from tests import kv_cache_utils as cache_storage
 
     source = AscendMLAAttentionSpec(
         block_size=128,
@@ -361,12 +401,12 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
         return replace(spec, head_size=spec.head_size + 1)
 
     monkeypatch.setattr(backend, "customize_spec", customize)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"main": layer})
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {"main": layer})
     config = SimpleNamespace(
         cache_config=SimpleNamespace(cache_dtype="auto"),
         attention_config=SimpleNamespace(indexer_kv_dtype="auto", hisparse_config=None),
     )
-    actual = attn_utils.get_kv_cache_spec(config)["main"]
+    actual = get_kv_cache_spec(config)["main"]
     assert calls == [source]
     assert actual.head_size == source.head_size + 1
     expected_alignment = alignment if alignment is not None else MultipleOf(128)

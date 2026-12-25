@@ -35,6 +35,7 @@ from torch import nn
 # DeepseekV4Config is provided by Transformers on both supported versions.
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm.config import CacheConfig, VllmConfig
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
@@ -129,19 +130,18 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
 
 
 class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
-    def __init__(
-        self,
-        head_dim: int,
-        dtype: torch.dtype,
-        prefix: str,
-        cache_config: CacheConfig,
-        compress_ratio: int = 1,
-    ):
-        super().__init__(head_dim, dtype, prefix, cache_config, compress_ratio)
+    bind_kv_cache = AttentionLayerBase.bind_kv_cache
+
+    @property
+    def scale_dtype(self):
+        return (
+            torch.float32
+            if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
+            else torch.float16
+        )
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return FullAttentionManager.layer_config(spec)
+        return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
@@ -156,9 +156,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             model_version="deepseek_v4",
             cache_dtype_str=self.cache_config.cache_dtype,
             scale_dim=1 if self.head_dim == 128 else 0,
-            scale_dtype=torch.float
-            if get_current_hardware_profile().supports(HardwareCapability.DSV4_COMPRESSED_CACHE)
-            else torch.float16,
+            scale_dtype=self.scale_dtype,
             tokens_per_state=self.compress_ratio,
         )
 

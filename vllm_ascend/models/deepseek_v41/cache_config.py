@@ -12,6 +12,7 @@ from vllm.config.cache import _layout_from_name
 from vllm.config.utils import hash_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
@@ -23,6 +24,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
+    KVCacheBlockSpan,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -35,6 +37,13 @@ from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
 )
+
+
+class AscendCircularBufferManager(CircularBufferManager):
+    # Ring allocations can reuse pages previously owned by attention groups.
+    # Report those IDs to the worker so it zeros the shared backing.
+    zeroes_new_blocks = True
+
 
 STATE_RING_ROWS = 32
 
@@ -379,6 +388,19 @@ def get_deepseek_v41_kv_cache_config(
     return place_deepseek_v41_cache(vllm_config, groups, num_blocks)
 
 
+class DeepseekV41KVCacheConfig(KVCacheConfig):
+    def segments(self, layout):
+        # Each slot starts with its first component. Additional indexers live
+        # inside that slot and SWA/state views can alias its start.
+        segments = []
+        end = 0
+        for tensor in self.kv_cache_tensors:
+            if tensor.offset >= end:
+                segments.append(KVCacheBlockSpan(0, tensor.offset, tensor.block_stride, tensor.block_stride))
+                end = tensor.offset + self.num_blocks * tensor.block_stride
+        return tuple(segments)
+
+
 def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -> KVCacheConfig:
     """Place stage-local resource pages within one shared backing pool."""
     specs = _specs_from_groups(groups)
@@ -405,7 +427,7 @@ def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -
             if is_mla:
                 component_offset += spec.unpadded_page_size_bytes
         slot_offset += num_blocks * page_size
-    return KVCacheConfig(
+    return DeepseekV41KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,

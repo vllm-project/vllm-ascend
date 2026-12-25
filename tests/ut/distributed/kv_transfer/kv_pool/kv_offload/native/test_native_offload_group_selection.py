@@ -21,12 +21,12 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole
 from vllm.v1.kv_offload.base import CanonicalKVCaches
 
 import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector as connector_mod
+from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnectorWorker,
 )
-from vllm_ascend.hisparse.binding import _bind_indexer_views
 
 NUM_BLOCKS = 4
 BLOCK_SIZE = 2
@@ -147,7 +147,10 @@ def test_hisparse_bf16_offloading_preserves_shared_slab_stride(
     page_elements = BLOCK_SIZE * HEAD_SIZE
     slab = torch.arange(NUM_BLOCKS * 3 * page_elements, dtype=DTYPE).reshape(NUM_BLOCKS, 3, page_elements)
     caches = {name: slab[:, layer_id].view(NUM_BLOCKS, 1, BLOCK_SIZE, HEAD_SIZE) for layer_id, name in enumerate(names)}
-    _bind_indexer_views(caches, dict.fromkeys(names, spec), forward_context)
+    for name in names:
+        layer = forward_context[name]
+        AscendHiSparseIndexerBackend.bind_kv_cache(layer, caches[name], spec)
+        caches[name] = layer.kv_cache
     assert [forward_context[name].hisparse_block_stride for name in names] == [3, 3]
     worker.register_kv_caches(caches)
 

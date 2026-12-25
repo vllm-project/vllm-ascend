@@ -43,24 +43,6 @@ class HiSparseLayout:
         """Return sparse layers and recurrent buckets for a custom grouping, if needed."""
         return None
 
-    def resolve_specs(
-        self,
-        vllm_config: VllmConfig,
-        specs: dict[str, KVCacheSpec],
-        attn_layers: Mapping[str, Any],
-        configs: dict[str, Any],
-        c8_sources: dict[str, KVCacheSpec],
-    ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
-        from vllm.v1.hisparse.binding import resolve_hisparse_specs
-
-        resolved_configs = resolve_hisparse_specs(
-            vllm_config,
-            {name: replace(configs[name], spec=spec) for name, spec in specs.items()},
-            attn_layers,
-        )
-        resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
-        return resolved_specs, resolved_configs
-
     def finalize_specs(self, vllm_config: VllmConfig, aligned_specs: dict[str, KVCacheSpec]) -> dict[str, KVCacheSpec]:
         """Return the aligned specs to publish in the layer configs."""
         return aligned_specs
@@ -118,18 +100,6 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 )
         return sparse_layer_entries, recurrent_buckets
 
-    def resolve_specs(
-        self,
-        vllm_config: VllmConfig,
-        specs: dict[str, KVCacheSpec],
-        attn_layers: Mapping[str, Any],
-        configs: dict[str, Any],
-        c8_sources: dict[str, KVCacheSpec],
-    ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
-        if c8_sources:
-            specs = self._prepare_c8_sources(specs, c8_sources, attn_layers)
-        return super().resolve_specs(vllm_config, specs, attn_layers, configs, c8_sources)
-
     def finalize_specs(self, vllm_config: VllmConfig, aligned_specs: dict[str, KVCacheSpec]) -> dict[str, KVCacheSpec]:
         state_padding = getattr(vllm_config.cache_config, "mamba_page_size_padded", None)
         if state_padding is None:
@@ -144,7 +114,7 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
         return final_specs
 
     @staticmethod
-    def _prepare_c8_sources(
+    def prepare_c8_sources(
         specs: dict[str, KVCacheSpec], c8_sources: dict[str, KVCacheSpec], attn_layers: Mapping[str, Any]
     ) -> dict[str, KVCacheSpec]:
         from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
@@ -165,6 +135,17 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 block_stride_alignment=math.lcm(spec.get_block_stride_alignment(), SFA_QSFA_TILE_SIZE * C8_ROW_BYTES),
                 page_size_padded=None,
             )
+            # Core has already derived these pages from the logical source.
+            for suffix in _HISPARSE_PAGE_SUFFIXES:
+                page = specs.get(name + suffix)
+                if page is not None:
+                    specs[name + suffix] = replace(
+                        page,
+                        page_size=specs[name].page_size_bytes,
+                        block_stride_alignment=specs[name].block_stride_alignment
+                        if suffix == HISPARSE_HOT_SUFFIX
+                        else page.block_stride_alignment,
+                    )
         return specs
 
 

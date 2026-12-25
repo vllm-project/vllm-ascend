@@ -11,11 +11,11 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMLADCPDecodeMetadata
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.worker.dcp_utils import DCPManager
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import AscendTargetDependentARSpeculator
 
@@ -54,9 +54,9 @@ def test_v2_common_lengths_are_shared_by_groups(monkeypatch, for_capture, use_dc
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=8 if use_dcp else 1, cp_kv_cache_interleave_size=4)
     )
-    monkeypatch.setattr(attn_utils, "get_dcp_group", lambda: SimpleNamespace(rank_in_group=1))
+    monkeypatch.setattr(metadata_ops, "get_dcp_group", lambda: SimpleNamespace(rank_in_group=1))
     monkeypatch.setattr(
-        attn_utils, "get_current_vllm_config_or_none", lambda: config if config_source == "context" else None
+        metadata_ops, "get_current_vllm_config_or_none", lambda: config if config_source == "context" else None
     )
 
     class Builder:
@@ -89,7 +89,7 @@ def test_v2_common_lengths_are_shared_by_groups(monkeypatch, for_capture, use_dc
     ]
     lengths = torch.tensor([37, 128, 0, 0], dtype=torch.int32)
     device_local = torch.tensor([5, 16, 0, 0], dtype=torch.int32) if use_dcp else None
-    result = attn_utils.build_attn_metadata(
+    result = metadata_ops.build_attn_metadata(
         attn_groups=groups,
         num_reqs=4,
         num_actual_reqs=2,
@@ -161,10 +161,10 @@ def test_full_draft_steps_refresh_local_lengths_without_aliasing(size, rank, int
 def test_draft_factory_forwards_cpu_lengths_and_explicit_config(monkeypatch):
     module = SimpleNamespace(build_attn_metadata=lambda **kwargs: kwargs)
     original = module.build_attn_metadata
-    monkeypatch.setattr(attn_utils, "_BUILD_ATTN_METADATA_MODULE", module)
+    monkeypatch.setattr(metadata_ops, "_BUILD_ATTN_METADATA_MODULE", module)
     lengths = torch.tensor([32, 128, 0, 0], dtype=torch.int32)
     config = SimpleNamespace(decode_context_parallel_size=8, cp_kv_cache_interleave_size=4)
-    with attn_utils.build_attn_metadata_factory(
+    with metadata_ops.build_attn_metadata_factory(
         torch.arange(8),
         4,
         torch.zeros(4, dtype=torch.bool),
@@ -180,11 +180,11 @@ def test_draft_factory_forwards_cpu_lengths_and_explicit_config(monkeypatch):
 
 @pytest.mark.parametrize("context_config", [None, SimpleNamespace(parallel_config=None)])
 def test_v2_dcp_metadata_requires_explicit_or_context_parallel_config(monkeypatch, context_config):
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: context_config)
+    monkeypatch.setattr(metadata_ops, "get_current_vllm_config_or_none", lambda: context_config)
     lengths = torch.tensor([1], dtype=torch.int32)
     offsets = torch.tensor([0, 1], dtype=torch.int32)
     with pytest.raises(AssertionError, match="DCP metadata requires"):
-        attn_utils.build_attn_metadata(
+        metadata_ops.build_attn_metadata(
             attn_groups=[],
             num_reqs=1,
             num_tokens=1,

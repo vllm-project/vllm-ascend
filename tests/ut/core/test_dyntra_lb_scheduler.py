@@ -21,6 +21,7 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_request,
     create_vllm_config,
 )
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.dyntra_lb_scheduler import (
     AsyncDyntraLBScheduler,
     DyntraLBPolicyMixin,
@@ -30,7 +31,6 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     get_dyntra_lb_request_block_num,
     print_scheduler_summary,
 )
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,

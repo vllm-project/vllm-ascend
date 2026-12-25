@@ -34,6 +34,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
 
+from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakePullConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
@@ -853,7 +854,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.worker.v2 import attn_utils
+    from tests import kv_cache_utils as cache_storage
 
     geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=dtype, cache_dtype_str=PACKED_CACHE_FORMAT)
     full = MLAAttentionSpec(**geometry)
@@ -880,12 +881,10 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC),
         additional_config={},
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     # Retain the Ascend allocator's nonzero aligned slice offset.
     storage = torch.zeros(4 * region + 16, dtype=torch.int8)
-    monkeypatch.setattr(
-        attn_utils, "_allocate_int8_cache_tensor", lambda size, alignment, device: storage[16 : 16 + size]
-    )
+    monkeypatch.setattr("vllm.v1.worker.utils._allocate_kv_cache_buffer", lambda size, device: storage[16 : 16 + size])
     runtime_groups = [
         SimpleNamespace(
             kv_cache_spec=spec,
@@ -896,15 +895,18 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
         )
         for index, (spec, names) in enumerate(((full, ["a", "b"]), (sliding, ["c"])))
     ]
-    monkeypatch.setattr(
-        attn_utils, "_resolve_cache_attention_groups", lambda *args: (layers, {"alias": "a"}, runtime_groups)
-    )
 
     def reject_legacy_reshape(*args, **kwargs):
         raise AssertionError("Packed cache allocation must produce final shared runtime views")
 
-    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", reject_legacy_reshape)
-    views = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [kernel_size] * 2)
+    views = allocate_cache(
+        config,
+        torch.device("cpu"),
+        KVCacheLayout.LBHNC,
+        [kernel_size] * 2,
+        attn_groups=runtime_groups,
+        shared_layers={"alias": "a"},
+    )
     assert views["alias"] is views["a"]
     for name in ("a", "b", "c"):
         layers[name].bind_kv_cache(views[name])
@@ -921,14 +923,22 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     for descriptor in descriptors:
         descriptor.size = 4 * region
     descriptors[0].block_stride = 2 * page
-    with pytest.raises(ValueError, match="require dense unpadded layer blocks"):
-        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [kernel_size] * 2)
+    with pytest.raises(
+        ValueError, match="require dense unpadded layer blocks|does not store blocks as contiguous pages"
+    ):
+        allocate_cache(
+            config,
+            torch.device("cpu"),
+            KVCacheLayout.LBHNC,
+            [kernel_size] * 2,
+            attn_groups=runtime_groups,
+            shared_layers={"alias": "a"},
+        )
 
 
 @pytest.mark.parametrize("model_class", [AscendHYV4FlashForCausalLM, AscendHYV4FlashVLForConditionalGeneration])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
 def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, monkeypatch):
-    from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
     from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -995,11 +1005,11 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         assert descriptor.block_stride == full.page_size_bytes
         assert descriptor.layer_stride == 2 * full.page_size_bytes
 
-    from vllm_ascend.worker.v2 import attn_utils
+    from tests import kv_cache_utils as cache_storage
 
     runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBHNC, [64] * 7)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBHNC, [64] * 7)
     for name, cache in caches.items():
         layers[name].bind_kv_cache(cache)
     base = layers["layer.0"].kv_cache.data_ptr()
@@ -1012,8 +1022,8 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
     assert not layers["layer.1"].kv_cache.any()
 
-    # Architecture names cannot establish budget eligibility: the backend
-    # declaration, resolved layout and runner must all permit shared backing.
+    # Connector budgets still depend on the backend's transfer layout.
+    runtime.kv_transfer_config = SimpleNamespace()
     runtime.model_config.hf_text_config.model_type = "declared_layout_model"
     worker = cast(
         worker_module.NPUWorker,
@@ -1024,33 +1034,10 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         ),
     )
     budget = 70 * 6 * full.page_size_bytes
-    for shared_backing, sparse, compressed, layout, declared, expected in (
-        (True, False, False, KVCacheLayout.LBHNC, True, budget),
-        (False, False, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, True, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, True, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.BLHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.LBHNC, False, budget // 7),
-    ):
-        worker.model_runner = SimpleNamespace(
-            supports_standardized_shared_kv_backing=shared_backing, use_sparse=sparse, use_compress=compressed
-        )
-        with (
-            patch.object(runtime.cache_config, "get_resolved_kv_cache_layout", return_value=layout),
-            patch.object(attention_backend.FlashAttentionBackend, "supports_unified_kv_cache", declared),
-            patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
-        ):
+    for shared_backing, expected in ((True, budget), (False, budget // 7)):
+        worker.model_runner = SimpleNamespace(supports_standardized_shared_kv_backing=shared_backing)
+        with patch.object(worker_module, "get_kv_cache_groups", return_value=groups):
             assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == expected
-
-    worker.model_runner = SimpleNamespace(
-        supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False
-    )
-    # One cache owner without the capability must prevent a whole-pool opt-in.
-    with (
-        patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend),
-        patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
-    ):
-        assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
 
 
 @pytest.mark.parametrize(
@@ -1253,8 +1240,8 @@ def test_decode_index_pages_overlay_in_kv_budget(c8):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     cache = torch.zeros(2, 1, 64, 1000, dtype=torch.uint8)
     names = [f"layer.{index}" for index in range(12)]

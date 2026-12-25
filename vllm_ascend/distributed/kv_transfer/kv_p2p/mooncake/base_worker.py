@@ -40,7 +40,6 @@ from vllm_ascend.attention.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
-from vllm_ascend.worker.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakePPTransferMetadata,
@@ -64,6 +63,7 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     validate_register_region_count,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.worker.kv_cache_placement import map_kvpp_layers_to_owners
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig

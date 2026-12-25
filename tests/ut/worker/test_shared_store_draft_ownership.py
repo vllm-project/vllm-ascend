@@ -6,10 +6,11 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
+from tests import kv_cache_utils as cache_storage
+from tests.kv_cache_utils import get_kv_cache_layer_configs
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, legacy_manager_config
 from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec
-from vllm_ascend.worker.v2 import attn_utils
 
 
 @pytest.mark.parametrize("kind", ["attention", "state", "ring"])
@@ -48,8 +49,8 @@ def test_actual_ascend_spec_builder_preserves_module_ownership(monkeypatch, kind
         attention_config=SimpleNamespace(indexer_kv_dtype="auto", hisparse_config=None),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=128),
     )
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: {"owner": layer})
-    actual_config = attn_utils.get_kv_cache_layer_configs(config)["owner"]
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_args, **_kwargs: {"owner": layer})
+    actual_config = get_kv_cache_layer_configs(config)["owner"]
     assert actual_config.is_draft is draft
     actual = actual_config.spec
     assert not getattr(source, "is_draft", False)  # Do not mutate the model's reusable source spec.

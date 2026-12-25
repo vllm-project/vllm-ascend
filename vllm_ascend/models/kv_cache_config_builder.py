@@ -9,7 +9,6 @@ pool accounting, and materialization live here, so the planning module itself
 no longer needs a monkey patch for these decisions.
 """
 
-from collections import defaultdict
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import cast
@@ -20,9 +19,6 @@ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_shar
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block as _upstream_pool_bytes_per_block,
 )
-from vllm.v1.core.kv_cache_planning import (
-    get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
-)
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -30,7 +26,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
-    MambaSpec,
     MLAAttentionSpec,
 )
 
@@ -39,9 +34,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cac
 from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
-    LegacyMambaSpec,
     SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     legacy_group_view,
 )
@@ -49,7 +42,6 @@ from vllm_ascend.attention.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     KVCacheBackingLayout,
     get_shared_backing_layers,
-    may_override_num_blocks,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -66,8 +58,7 @@ from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.layout import get_hybrid_sfa_hisparse_groups
 from vllm_ascend.models.deepseek_v4.cache_config import (
     _get_kv_cache_groups_uniform_groups,
-    get_deepseek_v4_cache_layout,
-    materialize_deepseek_v4_tensors,
+    deepseek_v4_cache_config,
 )
 from vllm_ascend.models.deepseek_v4.cache_config import (
     group_and_unify_kv_cache_specs as group_and_unify_kv_cache_specs,
@@ -76,7 +67,6 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     is_deepseek_v4_groups as _is_deepseek_v4_groups,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
-    get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
     is_deepseek_v41_cache,
@@ -341,7 +331,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             elif (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
                 config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
             elif tq_cache.uses_turboquant_groups(legacy_groups) or _has_deepseek_v4_layout(legacy_groups):
-                config = _place_deepseek_v4_cache(vllm_config, kv_cache_groups, legacy_groups, num_blocks)
+                config = _get_kv_cache_config_deepseek_v4_main(vllm_config, legacy_groups, num_blocks)
             if config is None:
                 config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
             config.kv_cache_groups = kv_cache_groups
@@ -409,7 +399,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if tq_cache.uses_turboquant_groups(kv_cache_groups):
             return tq_cache.pool_bytes_per_block(kv_cache_groups)
         if _is_deepseek_v4_groups(kv_cache_groups) or _has_deepseek_v4_layout(kv_cache_groups):
-            return _deepseek_v4_pool_bytes_per_block(kv_cache_groups)
+            return deepseek_v4_cache_config(kv_cache_groups)[0]
         hy4_bytes = get_hy4_kv_cache_bytes_per_block(vllm_config, native_groups)
         if hy4_bytes is not None:
             return hy4_bytes
@@ -484,83 +474,6 @@ def _get_native_replicated_draft_pools(groups):
     return None
 
 
-def _get_replicated_draft_pools(
-    groups: list[KVCacheGroupSpec],
-) -> list[list[KVCacheGroupSpec]] | None:
-    """Keep contiguous dense draft K/V outside the target/state alias pool."""
-    has_mamba = False
-    target_groups = []
-    draft_pools = []
-    for group in groups:
-        spec = group.kv_cache_spec
-        specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
-        has_mamba |= any(isinstance(layout, (MambaSpec, LegacyMambaSpec)) for layout in specs)
-        if all(
-            isinstance(s, FullAttentionSpec) and not isinstance(s, MLAAttentionSpec) and not s.dcp_sharded
-            for s in specs
-        ):
-            draft_pools.append([group])
-        else:
-            target_groups.append(group)
-    if has_mamba and target_groups and draft_pools:
-        return [target_groups, *draft_pools]
-    return None
-
-
-def _get_deepseek_v4_cache_layout(
-    kv_cache_groups: list[KVCacheGroupSpec],
-) -> tuple[list[int], list[dict[int, list[str]]], list[str], int, int]:
-    """Return the geometry shared by DSV4 planning and memory accounting.
-
-    Precondition: kv_cache_groups[0] is the full-MLA group; its page sizes
-    define the canonical bucket set. Non-full-MLA groups must have been
-    page_size-padded upstream so every layer's page_size matches one of the
-    full-MLA bucket sizes.
-
-    For each group, bucket its layers by page_size_bytes and place each layer
-    at tuple_idx = position-within-bucket.
-    """
-    page_sizes = sorted({spec.page_size_bytes for spec in get_group_layer_layouts(kv_cache_groups[0]).values()})
-
-    # Pre-bucket each group's layers by page_size (registration order within
-    # bucket). bucketed[g_idx][page_size] = [layer_name, ...].
-    mtp_layer_names = []
-    mtp_page_size = 0
-    bucketed: list[dict[int, list[str]]] = []
-    for group in kv_cache_groups:
-        specs = get_group_layer_layouts(group)
-        b: dict[int, list[str]] = defaultdict(list)
-        for name in group.layer_names:
-            padded = getattr(specs[name], "page_size_padded", None)
-            page_size = padded if padded is not None else specs[name].page_size_bytes
-            if "mtp" not in name:
-                b[page_size].append(name)
-            else:
-                mtp_layer_names.append(name)
-                mtp_page_size = page_size
-        bucketed.append(b)
-
-    # num_layer_tuples = longest bucket list across all groups. For the
-    # full-MLA group this equals the count of layers in the largest
-    # per-page-size bucket (= get_num_layer_tuples()); for SWA sub-groups
-    # this equals the sub-group size (each has a single page_size).
-    num_layer_tuples = max(len(layers) for b in bucketed for layers in b.values()) + len(mtp_layer_names)
-
-    return page_sizes, bucketed, mtp_layer_names, mtp_page_size, num_layer_tuples
-
-
-def _deepseek_v4_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int:
-    """Bytes one global block ID consumes across the shared tuple slots.
-
-    vLLM re-plans the ranks with more KV memory against this value. The
-    standardized per-group layout has a different divisor from Ascend's
-    shared-tuple layout, so deriving it from the tuple geometry keeps every
-    rank's ``num_blocks`` consistent.
-    """
-    page_sizes, _, _, _, num_layer_tuples = _get_deepseek_v4_cache_layout(kv_cache_groups)
-    return sum(page_sizes) * num_layer_tuples
-
-
 def _get_kv_cache_config_deepseek_v4_main(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -570,8 +483,7 @@ def _get_kv_cache_config_deepseek_v4_main(
     if tq_cache.uses_turboquant_groups(kv_cache_groups):
         _, tensors = tq_cache.cache_config(kv_cache_groups, num_blocks)
     else:
-        layout = get_deepseek_v4_cache_layout(kv_cache_groups)
-        tensors = materialize_deepseek_v4_tensors(layout, num_blocks)
+        _, tensors = deepseek_v4_cache_config(kv_cache_groups, num_blocks)
 
     return KVCacheConfig(
         num_blocks=num_blocks,
@@ -579,68 +491,6 @@ def _get_kv_cache_config_deepseek_v4_main(
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
-
-
-def get_ascend_kv_cache_config_from_groups(
-    vllm_config: VllmConfig,
-    kv_cache_groups: list[KVCacheGroupSpec],
-    num_blocks: int,
-) -> KVCacheConfig:
-    """Describe Core's block count and preserve scheduler transfer metadata.
-
-    Qwen4 retains its budget-based planner. Independent generic draft pools
-    retain their existing override behavior.
-
-    The transfer and speculation metadata is attached by
-    ``_attach_transfer_and_speculation_metadata`` before returning; see it for
-    why the PD role must ride on the config object.
-    """
-    pools = _get_replicated_draft_pools(kv_cache_groups)
-    if not kv_cache_groups:
-        kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-            vllm_config, kv_cache_groups, num_blocks
-        )
-    elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
-        kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, num_blocks)
-    elif is_step5_groups(kv_cache_groups):
-        kv_cache_config = get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
-    elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
-        kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
-        assert kv_cache_config is not None
-    elif pools is not None:
-        # Preserve #21345's independent-pool override and placement behavior;
-        # this path is separate from the model-planner API migration.
-        pool_bytes = [_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools]
-        num_blocks = may_override_num_blocks(vllm_config, num_blocks)
-        total_size = num_blocks * sum(pool_bytes)
-        kv_cache_tensors: list[KVCacheTensor] = []
-        offset = 0
-        for pool, pool_bytes_per_block in zip(pools, pool_bytes):
-            pool_size = num_blocks * pool_bytes_per_block
-            pool_config = _upstream_get_kv_cache_config_from_groups(vllm_config, pool, pool_size)
-            assert pool_config.num_blocks == num_blocks
-            kv_cache_tensors.extend(
-                replace(tensor, size=total_size, offset=offset + tensor.offset)
-                for tensor in pool_config.kv_cache_tensors
-            )
-            offset += pool_size
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=kv_cache_tensors,
-            kv_cache_groups=kv_cache_groups,
-            prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
-        )
-    elif is_deepseek_v41_cache(kv_cache_groups):
-        kv_cache_config = get_deepseek_v41_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
-    elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
-        kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
-    elif not _is_deepseek_v4_groups(kv_cache_groups):
-        kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-            vllm_config, kv_cache_groups, num_blocks
-        )
-    else:
-        kv_cache_config = _get_kv_cache_config_deepseek_v4_main(vllm_config, kv_cache_groups, num_blocks)
-    return _attach_transfer_and_speculation_metadata(vllm_config, kv_cache_config)
 
 
 def _attach_transfer_and_speculation_metadata(
@@ -691,40 +541,4 @@ def _has_deepseek_v4_layout(groups: list[KVCacheGroupSpec]) -> bool:
         isinstance(spec, MLAAttentionSpec) and spec.model_version == "deepseek_v4"
         for group in groups
         for spec in get_group_layer_layouts(group).values()
-    )
-
-
-def _place_deepseek_v4_cache(vllm_config, groups, layouts, num_blocks: int) -> KVCacheConfig:
-    if tq_cache.uses_turboquant_groups(layouts):
-        _, tensors = tq_cache.cache_config(layouts, num_blocks)
-    else:
-        sizes, buckets, draft_names, draft_size, slots = _get_deepseek_v4_cache_layout(layouts)
-        stride = sum(sizes) * num_blocks
-        offsets = {}
-        offset = 0
-        for size in sizes:
-            offsets[size] = offset
-            offset += size * num_blocks
-        tensors = [
-            KVCacheTensor(
-                size=stride * slots, layers=list(names), offset=offsets[size], layer_stride=stride, block_stride=size
-            )
-            for group in buckets
-            for size, names in group.items()
-        ]
-        tensors.extend(
-            KVCacheTensor(
-                size=stride * slots,
-                layers=[name],
-                offset=(slots - len(draft_names) + idx) * stride + offsets[draft_size],
-                layer_stride=0,
-                block_stride=draft_size,
-            )
-            for idx, name in enumerate(draft_names)
-        )
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=tensors,
-        kv_cache_groups=groups,
-        prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )

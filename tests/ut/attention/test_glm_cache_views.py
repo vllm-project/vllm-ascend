@@ -19,27 +19,31 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
+from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
-from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     SlidingWindowSpec,
     get_group_layer_layouts,
     get_group_layout,
 )
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
+    create_contiguous_cache_component_views,
 )
+from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
+from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2 import attn_utils
 
 
 @pytest.fixture(autouse=True)
@@ -146,19 +150,23 @@ def _allocate_unified(
     raw = torch.full((size,), 33, dtype=torch.int8)
     sizes = kernel_block_sizes or [get_group_layout(group).block_size for group in config.kv_cache_groups]
     with (
-        patch.object(attn_utils, "get_current_vllm_config", return_value=runtime),
-        patch.object(attn_utils, "get_layers_from_vllm_config", return_value=layers),
-        patch.object(attn_utils, "_allocate_int8_cache_tensor", return_value=raw) as allocator,
-        patch.object(attn_utils, "_allocate_kv_cache", side_effect=AssertionError("Must not use legacy allocator")),
-        patch.object(attn_utils, "_reshape_kv_cache_v2", side_effect=AssertionError("Must not use legacy reshape")),
+        patch.object(cache_storage, "get_current_vllm_config", return_value=runtime),
+        patch.object(cache_storage, "get_layers_from_vllm_config", return_value=layers),
+        patch.object(transfer_utils, "allocate_transfer_buffer", return_value=raw) as aligned,
+        patch("vllm.v1.worker.utils._allocate_kv_cache_buffer", return_value=raw) as ordinary,
     ):
-        caches = attn_utils.allocate_kv_cache_main(
+        caches = allocate_cache(
             config,
             torch.device("cpu"),
             runtime.cache_config.get_resolved_kv_cache_layout(),
             sizes,
         )
-        allocator.assert_called_once_with(size, 2 * 1024 * 1024, torch.device("cpu"))
+        if runtime.kv_transfer_config is None:
+            ordinary.assert_called_once_with(size, torch.device("cpu"))
+            aligned.assert_not_called()
+        else:
+            aligned.assert_called_once_with(size, 2 * 1024 * 1024, torch.device("cpu"))
+            ordinary.assert_not_called()
     return raw, caches
 
 
@@ -626,13 +634,11 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
     }
     runtime.compilation_config.static_forward_context = layers
     legacy = MagicMock(return_value={})
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", legacy)
-    monkeypatch.setattr(attn_utils, "_reshape_kv_cache_v2", lambda **kw: kw["kv_cache_raw_tensors"])
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
     sizes = [get_group_layout(group).block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, sizes)
+    caches = allocate_cache(config, torch.device("cpu"), layout, sizes)
     if vllm_version_is("0.35.0"):
         assert caches is legacy.return_value
     else:
@@ -672,18 +678,17 @@ def test_unified_models_fail_fast_on_mismatched_descriptor_sizes(monkeypatch, mo
         ],
         kv_cache_groups=[_make_cache_group(["l0", "l1"], spec)],
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", MagicMock(side_effect=AssertionError("unexpected fallback")))
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
     with pytest.raises(ValueError, match="share one backing allocation"):
-        attn_utils.allocate_kv_cache_main(bad_config, torch.device("cpu"), KVCacheLayout.LBNHC, [4])
+        allocate_cache(bad_config, torch.device("cpu"), KVCacheLayout.LBNHC, [4])
 
 
 @pytest.mark.parametrize("offset,message", [(1, "aligned"), (900, "exceeds")])
 def test_contiguous_component_alignment_and_bounds(offset, message):
     raw = torch.empty(1024, dtype=torch.int8)
     with pytest.raises(ValueError, match=message):
-        attn_utils.create_contiguous_cache_component_views(raw[offset:], [(3, 4, 1, 16)], [torch.float16])
+        create_contiguous_cache_component_views(raw[offset:], [(3, 4, 1, 16)], [torch.float16])
 
 
 @pytest.mark.parametrize("layout,expected_pages", [(KVCacheLayout.LBHNC, (3, 1)), (KVCacheLayout.BLHNC, (1, 2))])
@@ -1199,14 +1204,14 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     from vllm.model_executor.layers.attention import MLAAttention
 
     from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_pp_metadata
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import collect_configured_register_regions
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
     from vllm_ascend.worker.kv_cache_placement import (
         KVPP_SCRATCH_BUFFER_COUNT,
         apply_kvpp_kv_cache_plan,
         create_kvpp_cache_allocation_plan,
     )
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import collect_configured_register_regions
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
     from vllm_ascend.worker.v2 import kvpp as kvpp_mod
 
     runtime = _make_glm_runtime(connector="MooncakePullConnector", enable_kvpp=True)
@@ -1281,33 +1286,23 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     )
 
     allocations = []
-    real_alloc = attn_utils._allocate_int8_cache_tensor
+    real_alloc = transfer_utils.allocate_transfer_buffer
 
     def _capture_alloc(numel, alignment, device):
         tensor = real_alloc(numel, alignment, device)
         allocations.append(tensor)
         return tensor
 
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", _capture_alloc)
-    monkeypatch.setattr(
-        attn_utils,
-        "_allocate_kv_cache",
-        MagicMock(side_effect=AssertionError("KVPP must use unified allocator")),
-    )
-    monkeypatch.setattr(
-        attn_utils,
-        "_reshape_kv_cache_v2",
-        MagicMock(side_effect=AssertionError("KVPP must not use legacy reshape")),
-    )
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(transfer_utils, "allocate_transfer_buffer", _capture_alloc)
     sizes = [get_group_layout(group).block_size for group in worker_config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
+    caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, sizes)
     assert len(allocations) == 1
     assert allocations[0].numel() == backing_size
     assert len(caches[f"model.layers.{kvpp_rank}.self_attn.attn"]) == (1 if packed_sfa_c8 else 2)
     assert caches[f"model.layers.{kvpp_rank}.self_attn.attn"][0].data_ptr() == allocations[0].data_ptr()
-    assert allocations[0].data_ptr() % attn_utils.KV_CACHE_BUFFER_ALIGNMENT == 0
+    assert allocations[0].data_ptr() % KV_CACHE_BUFFER_ALIGNMENT == 0
 
     # KVPPRuntime reuses the attached plan and sees one contiguous byte span per bundle.
     recorded: dict[str, Any] = {}
@@ -1444,5 +1439,5 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     registered = pool_worker.m_store.register_buffer.call_args.args[0]
     assert len(registered) == 1
     assert registered[0].address == allocations[0].data_ptr()
-    assert registered[0].address % attn_utils.KV_CACHE_BUFFER_ALIGNMENT == 0
+    assert registered[0].address % KV_CACHE_BUFFER_ALIGNMENT == 0
     assert registered[0].size_bytes == expected_bundle_bytes + num_blocks * main_spec.page_size_bytes

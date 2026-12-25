@@ -16,7 +16,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
 )
 
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec, KVCacheViewMixin
 from vllm_ascend.worker.kv_cache_placement import register_kvpp_draft_layers
 
 
@@ -178,13 +178,16 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
             def _get_shapes(_spec, num_blocks, layout=None, kernel_block_size=None, s=spec):
                 return ((num_blocks, s.page_size_bytes),), (torch.int8,)
 
+            def make_backend(**attrs):
+                return type("KVPPBackend", (KVCacheViewMixin,), attrs)
+
             common_backend_attrs = dict(
                 get_supported_kernel_block_sizes=lambda _spec=None: [2],
                 get_supported_kernel_block_sizes_for_layers=lambda _spec=None, _names=None: [2],
                 uses_contiguous_cache_components=True,
             )
             if name in drafts:
-                backend = SimpleNamespace(
+                backend = make_backend(
                     full_cls_name=lambda n=name: f"mock.KVPPDraftBackend.{n}",
                     get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
                         ((num_blocks, sp.page_size_bytes // 2), (num_blocks, sp.page_size_bytes // 2)),
@@ -193,7 +196,7 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
                     **common_backend_attrs,
                 )
             elif name.endswith("indexer.k_cache"):
-                backend = SimpleNamespace(
+                backend = make_backend(
                     full_cls_name=lambda n=name: f"mock.KVPPIndexerBackend.{n}",
                     get_runtime_shapes_and_dtypes=lambda _s, num_blocks, layout=None, kernel_block_size=None, sp=spec: (
                         ((num_blocks, sp.head_size * sp.block_size), (num_blocks, sp.scale_dim * sp.block_size * 2)),
@@ -202,7 +205,7 @@ def attach_kvpp_backends(layers, specs, *, drafts=()):
                     **common_backend_attrs,
                 )
             else:
-                backend = SimpleNamespace(
+                backend = make_backend(
                     full_cls_name=lambda n=name: f"mock.KVPPMainBackend.{n}",
                     get_runtime_shapes_and_dtypes=_get_shapes,
                     **common_backend_attrs,

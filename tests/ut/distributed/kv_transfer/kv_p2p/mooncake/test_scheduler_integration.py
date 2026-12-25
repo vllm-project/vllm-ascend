@@ -4,8 +4,8 @@
 
 Mirrors tests/ut/distributed/kv_transfer/kv_p2p/test_hybrid_prefix_truncation.py: the producer
 scheduler truncates the last prompt token before the local prefix-cache
-lookup. Building the real Scheduler mutates process-global state (KVCacheSpec
-registry, prefix-cache hash seed); the autouse fixture below restores it.
+lookup. Building the real Scheduler mutates the prefix-cache hash seed.
+The autouse fixture below restores it.
 """
 
 from unittest.mock import MagicMock
@@ -36,8 +36,6 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
-    KVCacheSpecRegistry,
-    register_all_kvcache_specs,
 )
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 
@@ -56,15 +54,9 @@ HIT_BOUNDARY_BLOCKS = 4
 
 @pytest.fixture(autouse=True)
 def _preserve_global_kv_state():
-    """Restore the KVCacheSpec registry and prefix-cache hash state on exit."""
-    registries = (KVCacheSpecRegistry._managers, KVCacheSpecRegistry._uniform_types)
-    saved_registries = [registry.copy() for registry in registries]
     none_hash_seed = kv_cache_utils._NONE_HASH_SEED
     none_hash = getattr(kv_cache_utils, "NONE_HASH", None)
     yield
-    for registry, saved in zip(registries, saved_registries, strict=True):
-        registry.clear()
-        registry.update(saved)
     kv_cache_utils._NONE_HASH_SEED = none_hash_seed
     if none_hash is not None:
         kv_cache_utils.NONE_HASH = none_hash
@@ -111,7 +103,6 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, kv_
     )
     plan.kv_transfer_config = config.kv_transfer_config
     config.cache_config.num_gpu_blocks = plan.num_blocks
-    register_all_kvcache_specs(None)
     init_none_hash(sha256)
     resolved_block_size, hash_size = resolve_kv_cache_block_sizes(plan, config)
     # Match EngineCore initialization because the connector reads the cache config.

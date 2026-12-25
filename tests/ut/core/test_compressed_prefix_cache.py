@@ -19,7 +19,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.request import Request
 
-from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, is_kv_cache_spec_uniform, register_all_kvcache_specs
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, is_kv_cache_spec_uniform
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 
 pytestmark = pytest.mark.cpu_test
@@ -27,7 +27,6 @@ pytestmark = pytest.mark.cpu_test
 
 @pytest.fixture(autouse=True)
 def _init_hash_seed():
-    register_all_kvcache_specs(None)
     init_none_hash(sha256)
 
 

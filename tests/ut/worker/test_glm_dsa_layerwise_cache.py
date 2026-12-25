@@ -13,13 +13,14 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
+from tests.kv_cache_utils import allocate_cache
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.attention.kv_cache_compat import get_group_layout, register_all_kvcache_specs
-from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.attention.kv_cache_compat import get_group_layout
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadataGroups
@@ -28,12 +29,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     apply_layerwise_kv_cache_plan,
     get_layerwise_reuse_backing_bytes,
 )
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8_c8", "bf16"])
 def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
-    register_all_kvcache_specs(None)
     packed = dtype == torch.float8_e4m3fn
     cache_dtype = "fp8" if packed else "bfloat16"
     text_config = SimpleNamespace(model_type="glm_moe_dsa", num_hidden_layers=78, index_topk=2048)
@@ -112,7 +113,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     assert get_layerwise_reuse_backing_bytes(config) == expected_bytes
     worker_config = apply_layerwise_kv_cache_plan(config, transfer_config, layout)
 
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     attn_layers = {
         name: SimpleNamespace(
             prefix=name,
@@ -124,12 +125,7 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         )
         for name, spec in specs.items()
     }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: attn_layers)
-    monkeypatch.setattr(
-        attn_utils,
-        "_get_attention_kv_cache_dims",
-        lambda name, _: (attn_layers[name].kv_lora_rank, attn_layers[name].qk_rope_head_dim),
-    )
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: attn_layers)
     allocations = []
 
     def allocate(size, alignment, device):
@@ -137,18 +133,8 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         allocations.append(backing)
         return backing
 
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    monkeypatch.setattr(
-        attn_utils,
-        "_allocate_kv_cache",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must use unified allocator")),
-    )
-    monkeypatch.setattr(
-        attn_utils,
-        "_reshape_kv_cache_v2",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("Must not use legacy reshape")),
-    )
-    caches = attn_utils.allocate_kv_cache_main(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
+    monkeypatch.setattr(transfer_utils, "allocate_transfer_buffer", allocate)
+    caches = allocate_cache(worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     (backing,) = allocations
     assert backing.numel() == expected_bytes
     assert all(view.untyped_storage().data_ptr() == backing.data_ptr() for views in caches.values() for view in views)
@@ -182,10 +168,8 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     decode_runtime = SimpleNamespace(**(vars(runtime) | {"kv_transfer_config": decode_transfer}))
     decode_config = builder.get_kv_cache_config_from_groups(decode_runtime, groups, num_blocks=5)
     with monkeypatch.context() as decode_patch:
-        decode_patch.setattr(attn_utils, "get_current_vllm_config", lambda: decode_runtime)
-        decode_caches = attn_utils.allocate_kv_cache_main(
-            decode_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128]
-        )
+        decode_patch.setattr(cache_storage, "get_current_vllm_config", lambda: decode_runtime)
+        decode_caches = allocate_cache(decode_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
 
     monkeypatch.setattr(base_worker.global_te, "register_buffer", lambda *_: None)
     producer = _register_push_worker(runtime, worker_config, caches, "p")

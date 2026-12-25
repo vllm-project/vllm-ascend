@@ -20,7 +20,7 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_vllm_config,
 )
-from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec, register_all_kvcache_specs
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 
 
@@ -57,7 +57,6 @@ def test_prefill_truncation_precedes_local_prefix_lookup(speculative_method, mon
     )
     plan.kv_transfer_config = config.kv_transfer_config
     config.cache_config.num_gpu_blocks = plan.num_blocks
-    register_all_kvcache_specs(None)
     init_none_hash(sha256)
     block_size, hash_size = resolve_kv_cache_block_sizes(plan, config)
     plan.hash_block_size = hash_size

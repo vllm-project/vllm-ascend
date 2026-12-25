@@ -38,7 +38,6 @@ from vllm_ascend.attention.kv_cache_compat import (
     LegacyMambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
-    register_all_kvcache_specs,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -162,7 +161,6 @@ def memory_store(monkeypatch, tmp_path, single_rank_pool_worker):
     monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0")
     monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", "{}")
-    register_all_kvcache_specs(None)
     init_none_hash(sha256)
     return store
 

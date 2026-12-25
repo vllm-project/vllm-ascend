@@ -20,9 +20,9 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention, MiniMaxM3SparseForCausalLM
 from vllm_ascend.models.minimax_m3 import msa_m3 as msa_m3_module
@@ -367,6 +367,15 @@ def test_indexer_cache_uses_sfa_indexer_spec(mock_get_vllm_config: MagicMock) ->
 
     assert type(spec) is AscendSFAIndexerCacheSpec
     assert spec.page_size_bytes * 2 == old_full_spec.page_size_bytes
+    # CP divides logical tokens across ranks before Core maps local kernel slots.
+    sharded = AscendSFAIndexerCacheSpec(
+        block_size=512, indexer_cp_size=2, num_kv_heads=1, head_size=128, dtype=spec.dtype
+    )
+    pages = torch.zeros(4, 2, 128, 128, dtype=spec.dtype)[:, 1:]
+    AscendMiniMaxM3IndexerBackend.bind_kv_cache(index_cache, pages, sharded)
+    (keys,) = index_cache.kv_cache
+    assert keys.shape == (4, 128, 1, 128)
+    assert keys.data_ptr() == pages.data_ptr() and keys.stride(0) == pages.stride(0)
     assert AscendMiniMaxM3IndexerBackend.get_kv_cache_shape(
         num_blocks=4,
         block_size=128,

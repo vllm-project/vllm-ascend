@@ -77,10 +77,11 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
-from vllm_ascend.attention.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
     configure_dspark_kv_transfer,
@@ -107,6 +108,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import allocate_transfer_buffer
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
@@ -135,12 +137,12 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
+from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases, get_layer_kv_cache_specs
+from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
-from vllm_ascend.worker.v2.attn_utils import (
-    _get_layer_kv_cache_specs,
+from vllm_ascend.worker.v2.attn_metadata import (
+    adapt_kv_cache_layer_configs,
     build_attn_state,
-    get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
@@ -200,7 +202,6 @@ class NPUModelRunner(GPUModelRunner):
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
-        self._cow_page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] = {}
         # Adaptive verification uses this flag to apply FIA-specific query
         # boundary and sequence length padding during FULL graph execution.
         self.use_fia = False
@@ -461,12 +462,9 @@ class NPUModelRunner(GPUModelRunner):
         return output
 
     def get_kv_cache_layer_configs(self):
-        configs = get_kv_cache_layer_configs(self.vllm_config)
-        draft_names = getattr(self.speculator, "draft_attn_layer_names", None)
-        if draft_names and getattr(self.speculator, "dcp_size", None) == 1 and self.dcp_size > 1:
-            for name in configs.keys() & draft_names:
-                config = configs[name]
-                configs[name] = replace(config, spec=replace(config.spec, dcp_sharded=False))
+        configs = adapt_kv_cache_layer_configs(self.vllm_config, super().get_kv_cache_layer_configs())
+        if not self.ascend_config.sparse_kv_offload_config.enabled:
+            return configs
         specs = apply_dspark_resident_kv_specs(
             {name: config.spec for name, config in configs.items()},
             self.vllm_config,
@@ -505,6 +503,44 @@ class NPUModelRunner(GPUModelRunner):
         scale_pages = MXFPScalePages(layers.values(), num_blocks)
         self.kv_block_zeroer = MXFPVScaleBlockZeroer(zeroer, scale_pages) if scale_pages.layouts else zeroer
 
+    @contextmanager
+    def _transfer_buffer_allocator(self, kv_cache_config: KVCacheConfig):
+        if self.vllm_config.kv_transfer_config is None or is_hisparse_ascendstore_enabled(
+            self.vllm_config, kv_cache_config
+        ):
+            yield
+            return
+        original_init = vllm_model_runner.init_kv_cache
+
+        def _init_with_aligned_buffer(*args, allocate=None, **kwargs):
+            if allocate is None:
+                allocate = lambda size: allocate_transfer_buffer(size, KV_CACHE_BUFFER_ALIGNMENT, self.device)
+            return original_init(*args, allocate=allocate, **kwargs)
+
+        vllm_model_runner.init_kv_cache = _init_with_aligned_buffer
+        try:
+            yield
+        finally:
+            vllm_model_runner.init_kv_cache = original_init
+
+    def _sync_contiguous_plane_copy_views(self) -> None:
+        if not (hasattr(self, "kv_caches") and hasattr(self, "kv_caches_by_layer")):
+            return
+        context = self.compilation_config.static_forward_context
+        by_id: dict[int, tuple[torch.Tensor, ...]] = {}
+        for name, page in self.kv_caches_by_layer.items():
+            bound = getattr(context.get(name), "kv_cache", None)
+            if (
+                isinstance(bound, tuple)
+                and len(bound) > 1
+                and all(isinstance(t, torch.Tensor) and t.is_contiguous() for t in bound)
+                and isinstance(page, torch.Tensor)
+                and bound[0].stride(0) * bound[0].element_size() < page.stride(0) * page.element_size()
+            ):
+                by_id[id(page)] = bound
+        if by_id:
+            self.kv_caches = [t for page in self.kv_caches for t in by_id.get(id(page), (page,))]
+
     def _initialize_kv_cache_upstream(
         self,
         kv_cache_config: KVCacheConfig,
@@ -519,11 +555,14 @@ class NPUModelRunner(GPUModelRunner):
         # window is optional for them.
         registry = getattr(self, "jit_warmup_registry", None)
         window = registry.activate() if registry is not None else nullcontext()
-        with window:
+        if getattr(self, "speculator", None) is not None:
+            self.speculator.pcp_manager = self.pcp_manager
+        with window, self._transfer_buffer_allocator(kv_cache_config):
             super().initialize_kv_cache(
                 kv_cache_config,
                 kv_cache_allocation_context=kv_cache_allocation_context,
             )
+        self._sync_contiguous_plane_copy_views()
 
     def _has_target_flashmla_attention(self) -> bool:
         # Draft attention has its own graph dispatch. Only target layers may
@@ -541,9 +580,8 @@ class NPUModelRunner(GPUModelRunner):
         kv_cache_config: KVCacheConfig,
         kv_cache_allocation_context: AbstractContextManager | None = None,
     ) -> None:
-        self._cow_page_views = {}
         # Match V1's physical buffer plan without mutating the scheduler's
-        # logical cache configuration. Allocation must honor zero-stride aliases.
+        # logical cache configuration.
         kv_cache_config = deepcopy(kv_cache_config)
         sparse_cfg = self.ascend_config.sparse_kv_offload_config
         configure_dspark_kv_transfer(
@@ -558,6 +596,12 @@ class NPUModelRunner(GPUModelRunner):
         )
         reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
         if reuse_layout is not None:
+            if any(
+                not getattr(spec, "supports_layerwise_reuse", True)
+                for spec in get_layer_kv_cache_specs(kv_cache_config).values()
+            ):
+                raise ValueError("The requested cache layout does not support layerwise cache reuse.")
+            kv_cache_config.kv_cache_tensors = expand_layerwise_aliases(kv_cache_config)
             persistent_draft_names = resident_draft_names.union(
                 getattr(kv_cache_config, "dspark_draft_layer_names", ()),
                 getattr(kv_cache_config, "dflash_draft_layer_names", ()),
@@ -580,6 +624,8 @@ class NPUModelRunner(GPUModelRunner):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
         with graph_manager_wrapper(self):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
+            if sparse_cfg.enabled and hasattr(self, "kv_caches_by_layer"):
+                self._register_sparse_kv_caches(self.kv_caches_by_layer)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
             max_metadata_reqs = (
@@ -610,7 +656,7 @@ class NPUModelRunner(GPUModelRunner):
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
-        layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
+        layer_specs = get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
         if any(is_circular_kv_cache_spec(spec) for spec in layer_specs.values()):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
@@ -692,9 +738,6 @@ class NPUModelRunner(GPUModelRunner):
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
         expert_offload.shutdown(self)
-        cow_page_views = getattr(self, "_cow_page_views", None)
-        if cow_page_views is not None:
-            cow_page_views.clear()
 
         model = getattr(self, "model", None)
         # Include private/shared UVA owners, which have no MemFabric client.
@@ -743,11 +786,14 @@ class NPUModelRunner(GPUModelRunner):
                 raise EngramSharedReleaseError("; ".join(errors))
 
     def _register_sparse_kv_caches(self, kv_caches: dict[str, Any]) -> None:
-        """Bind host pools before the V2 KV connector registers its destinations."""
+        """Register the bound layer views with the sparse offload manager."""
         manager = self.sparse_kv_offload_manager
         if manager is None:
             return
-        manager.register_kv_caches(kv_caches)
+        context = self.compilation_config.static_forward_context
+        manager.register_kv_caches(
+            {name: getattr(context.get(name), "kv_cache", page) for name, page in kv_caches.items()}
+        )
         if not self.ascend_config.sparse_kv_offload_config.use_fused_copy_sfa:
             return
 
@@ -982,18 +1028,6 @@ class NPUModelRunner(GPUModelRunner):
                 super().profile_run(**profile_kwargs)
             finally:
                 self.max_num_tokens = global_tokens
-
-    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
-        if not scheduler_output.kv_cache_block_copies:
-            return super().update_requests(scheduler_output)
-        with defer_grouped_kv_cache_copies(
-            scheduler_output,
-            getattr(self, "kv_cache_config", None),
-            getattr(self, "kv_caches_by_layer", None),
-            getattr(self, "replayssm_block_copy_tensors", None),
-            getattr(self, "_cow_page_views", None),
-        ):
-            super().update_requests(scheduler_output)
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)

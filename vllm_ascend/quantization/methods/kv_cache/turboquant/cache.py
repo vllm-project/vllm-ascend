@@ -133,7 +133,7 @@ def cache_config(groups, num_blocks):
                     size=backing_size,
                     layers=[name],
                     offset=slot_base + offset,
-                    layer_stride=0,
+                    layer_stride=stride * num_blocks,
                     block_stride=stride,
                 )
             )

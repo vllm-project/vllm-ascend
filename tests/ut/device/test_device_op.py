@@ -382,8 +382,8 @@ def test_a5_forward_unpacks_cache_without_indexer(compress_ratio):
 
 
 def test_a5_indexer_reconstructs_combined_cache_from_shared_components():
+    from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
     from vllm_ascend.ops.dsa import _build_kv_cache
-    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
     blocks, tokens, width, stride = 2, 4, 128, 768
     backing = torch.zeros(64 + blocks * stride, dtype=torch.int8)

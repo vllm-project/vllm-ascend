@@ -2451,7 +2451,7 @@ def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2)
     views = mxfp_paged_cache_views(raw[128:-128], kernel_blocks, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
     layer = make_mxfp_layer(heads, v_dim)
     runner = _c8_mxfp_runner({"attn": layer}, num_blocks=num_pages)
-    bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
+    MXFPVScale.bind(layer, views)
     return raw, views, layer, runner, pitch
 
 
@@ -2463,7 +2463,9 @@ def test_binding_c8_v_scales_initializes_only_page_owners():
     alias.v_cache_scale.fill_(42)
     layers = {"first": first, "alias": alias, "second": second}
     shared = (None, None, None, backing[0])
-    bind_kv_cache_to_layers({"first": shared, "alias": shared, "second": (None, None, None, backing[1])}, layers)
+    MXFPVScale.bind(first, shared)
+    MXFPVScale.bind(alias, shared)
+    MXFPVScale.bind(second, (None, None, None, backing[1]))
 
     assert alias.kv_cache is first.kv_cache is shared
     entries = bound_mxfp_v_scales(layers.values())
@@ -2738,20 +2740,20 @@ def test_invalid_dense_c8_binding_preserves_existing_cache():
     layers = {"attn": layer}
     pages = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
     cache = (None, None, None, pages)
-    bind_kv_cache_to_layers({"attn": cache}, layers)
+    MXFPVScale.bind(layer, cache)
     state = layer.mxfp_v_scale
     expected = pages.clone()
 
     for invalid in (torch.empty(4), cache[:2], (*cache, None)):
         with pytest.raises(ValueError, match="K/V and two scale caches"):
-            bind_kv_cache_to_layers({"attn": invalid}, layers)
+            MXFPVScale.bind(layer, invalid)
         assert layer.kv_cache is cache
         assert layer.mxfp_v_scale is state
 
     # The tuple is valid, but its V-scale view requires 256 channels instead of 128.
     incompatible = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 128), dtype=torch.uint8)
     with pytest.raises(RuntimeError, match="shape"):
-        bind_kv_cache_to_layers({"attn": (None, None, None, incompatible)}, layers)
+        MXFPVScale.bind(layer, (None, None, None, incompatible))
     assert layer.kv_cache is cache
     assert layer.mxfp_v_scale is state
 
@@ -2766,12 +2768,12 @@ def test_c8_scale_state_releases_pages_on_rebind_and_detach():
     layer = make_mxfp_layer()
     first = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
     second = torch.empty_like(first)
-    bind_kv_cache_to_layers({"attn": (None, None, None, first)}, {"attn": layer})
+    MXFPVScale.bind(layer, (None, None, None, first))
     runner = _c8_mxfp_runner({"attn": layer})
     _init_c8_zeroer(runner)
     old_pages = ref(first)
     del first
-    bind_kv_cache_to_layers({"attn": (None, None, None, second)}, {"attn": layer})
+    MXFPVScale.bind(layer, (None, None, None, second))
     assert old_pages() is None
     assert torch.equal(second[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
     new_pages = ref(second)

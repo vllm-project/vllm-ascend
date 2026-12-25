@@ -14,6 +14,7 @@ from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.ops import pcp
 from vllm.v1.kv_cache_interface import SparseCacheRole
 
+from tests.kv_cache_utils import get_kv_cache_spec
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
@@ -23,9 +24,9 @@ from vllm_ascend.attention.indexer import (
     QLIMetadataBuffers,
     QLIMetadataConfig,
 )
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.device.device_op import A5DeviceAdaptor
 
 _KERNEL_BLOCK_SIZE = 128
@@ -952,22 +953,25 @@ def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, r
     assert spec.page_size_bytes == replicas * 128 * (68 if c4 else 130 if c8 else 256)
 
     prefix = "model.layers.0.self_attn.indexer.k_cache"
-    old_owner = SimpleNamespace(head_dim=132, prefix=prefix, kv_cache=torch.empty(0), cache_config=config.cache_config)
+    old_owner = SimpleNamespace(
+        dtype=torch.uint8, head_dim=132, prefix=prefix, kv_cache=torch.empty(0), cache_config=config.cache_config
+    )
     config.compilation_config.static_forward_context[prefix] = old_owner
-    owner = AscendSFAIndexerCache(old_owner, spec, backend_cls=AscendSFAIndexerBackend)
+    owner = AscendSFAIndexerCache(old_owner, backend)
     assert config.compilation_config.static_forward_context[prefix] is owner
-    assert owner.get_kv_cache_spec(config) == spec
+    assert owner.get_kv_cache_config(config).spec == replace(spec, is_draft=False, max_tp_shards=1)
     owner.cache_enabled = False
-    assert owner.get_kv_cache_spec(config) is None
+    assert owner.get_kv_cache_config(config) is None
     owner.cache_enabled = True
-    assert owner.get_kv_cache_spec(config) == spec
+    config.cache_config = SimpleNamespace(block_size=256, cache_dtype="auto")
+    assert owner.get_kv_cache_config(config).spec.block_size == 256
     assert owner.get_attn_backend() is AscendSFAIndexerBackend
 
 
 @pytest.mark.parametrize("mtp", [False, True])
 def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
+    from tests import kv_cache_utils as cache_storage
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
-    from vllm_ascend.worker.v2 import attn_utils
 
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -978,23 +982,26 @@ def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
     spec = AscendSFAIndexerCacheSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
     # Deliberately use a name that cannot be mapped to an attention layer.
     source = SimpleNamespace(
-        prefix="cache_owner", head_dim=128, kv_cache=torch.empty(0), cache_config=config.cache_config
+        prefix="cache_owner", dtype=spec.dtype, head_dim=128, kv_cache=torch.empty(0), cache_config=config.cache_config
     )
-    owner = AscendSFAIndexerCache(source, spec, backend_cls=AscendSFAIndexerBackend)
+    backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend._build_cache_spec = MagicMock(return_value=spec)
+    owner = AscendSFAIndexerCache(source, backend)
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.indexer = SimpleNamespace(k_cache=owner)
     impl.has_indexer = True
     impl._is_mtp_layer = mtp
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"cache_owner": owner})
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: {"cache_owner": owner})
     for skip_topk in (False, True, False):
         impl.skip_topk = skip_topk
         enabled = not skip_topk or mtp
         assert owner.cache_enabled is enabled
-        specs = attn_utils.get_kv_cache_spec(config)
+        specs = get_kv_cache_spec(config)
         assert ("cache_owner" in specs) is enabled
         if enabled:
             assert specs["cache_owner"] == replace(spec, block_stride_alignment=MultipleOf(_KERNEL_BLOCK_SIZE))
-            assert owner.cache_spec == spec
+            assert not hasattr(owner, "cache_spec")
 
 
 @pytest.mark.parametrize("quant_mode", [1, 5])

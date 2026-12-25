@@ -26,10 +26,6 @@ class ConvMetadataBuilder(AttentionMetadataBuilder[ConvMetadata]):
 
 
 class AscendInklingSconvBackend(InklingSconvBackend):
-    supports_unified_kv_cache = True
-    # The four streams share one upstream [block, head, token, channel] view.
-    uses_upstream_cache_view = True
-
     @staticmethod
     def get_builder_cls():
         return ConvMetadataBuilder

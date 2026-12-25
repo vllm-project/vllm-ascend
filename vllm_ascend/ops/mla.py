@@ -69,9 +69,17 @@ class IndexerWrapper(nn.Module):
                 self.register_parameter(name, parameter)
 
         backend_factory = getattr(type(vllm_indexer), "get_ascend_indexer_backend_cls", None)
-        backend_cls = (
-            backend_factory(vllm_indexer) if backend_factory is not None else vllm_indexer.k_cache.get_attn_backend()
-        )
+        from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
+
+        if backend_factory is not None:
+            backend_cls = backend_factory(vllm_indexer)
+        elif type(vllm_indexer.k_cache) is DeepseekV32IndexerCache:
+            from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
+
+            hisparse = get_current_vllm_config().attention_config.hisparse_config
+            backend_cls = AscendHiSparseIndexerBackend if hisparse is not None else AscendSFAIndexerBackend
+        else:
+            backend_cls = vllm_indexer.k_cache.get_attn_backend()
         self.impl = backend_cls(vllm_indexer, qk_rope_head_dim)
 
     # Interface consumed by the SFA impl - delegated to the backend impl.

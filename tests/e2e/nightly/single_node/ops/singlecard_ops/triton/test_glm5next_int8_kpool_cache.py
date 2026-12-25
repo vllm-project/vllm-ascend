@@ -8,12 +8,13 @@ import torch_npu  # noqa: F401
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.kv_cache_utils import create_kv_cache_runtime_views
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.glm5_next_cann_keypool import write_keypool_caches
-from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
 def _view_kpool_indexer_cache(layer_name: str, spec: AscendMLAAttentionSpec, raw: torch.Tensor, kernel_block_size: int):
@@ -29,7 +30,7 @@ def _view_kpool_indexer_cache(layer_name: str, spec: AscendMLAAttentionSpec, raw
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
     )
     return create_kv_cache_runtime_views(
         config,

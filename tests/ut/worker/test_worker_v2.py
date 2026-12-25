@@ -898,5 +898,5 @@ def test_mrv2_block_outermost_hybrid_budget_respects_shared_backing(with_kv_tran
             "vllm_ascend.worker.worker.get_kv_cache_groups",
             return_value=groups,
         ):
-            expected = 8230 if use_sparse or use_compress else 12345
+            expected = 8230 if with_kv_transfer and (use_sparse or use_compress) else 12345
             assert worker._scale_kv_cache_memory_for_multi_group(12345) == expected

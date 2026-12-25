@@ -15,40 +15,33 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.request import Request
 
-from vllm_ascend.attention.kv_cache_compat import (
-    ChunkedLocalAttentionSpec,
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
-    register_all_kvcache_specs,
-)
 from vllm_ascend.patch.platform import patch_kv_cache_admission  # noqa: F401
 from vllm_ascend.utils import vllm_version_is
 
 
-def _manager_layout(kind):
-    kwargs = dict(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.float16)
+def _cache_group(kind, block_size=2, window=8, name="layer"):
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
     if kind == "sliding":
-        return SlidingWindowManager, SlidingWindowSpec(sliding_window=8, **kwargs)
-    if kind == "chunked":
-        return ChunkedLocalAttentionManager, ChunkedLocalAttentionSpec(attention_chunk_size=8, **kwargs)
-    return FullAttentionManager, FullAttentionSpec(**kwargs)
+        config = SlidingWindowManager.layer_config(spec, sliding_window=window)
+    elif kind == "chunked":
+        config = ChunkedLocalAttentionManager.layer_config(spec, attention_chunk_size=window)
+    else:
+        config = FullAttentionManager.layer_config(spec)
+    return KVCacheGroup.from_layers({name: config})
 
 
 def _manager(kind="sliding", cap=8197, enable_caching=True, block_pool=None):
-    register_all_kvcache_specs(None)
-    cls, spec = _manager_layout(kind)
+    group = _cache_group(kind)
     if block_pool is None:
         null = KVCacheBlock(block_id=0)
         null.is_null = True
         block_pool = SimpleNamespace(null_block=null)
-    ownership = {"kv_cache_group": KVCacheGroupSpec(["layer"], spec)}
-    return cls(
+    return group.manager_cls(
         block_pool=block_pool,
-        **ownership,
+        kv_cache_group=group,
         enable_caching=enable_caching,
         kv_cache_group_id=0,
         scheduler_block_size=2,
@@ -184,18 +177,17 @@ def test_uncached_inflight_prefill_reserves_only_remaining_capacity(kind):
     max_model_len = 128
     chunk_tokens = 16
     num_blocks = 256
-    register_all_kvcache_specs(None)
-    _, spec = _manager_layout(kind)
+    group = _cache_group(kind)
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=spec)],
+        kv_cache_groups=[group],
     )
     cache = KVCacheManager(
         config,
         max_model_len=max_model_len,
-        scheduler_block_size=spec.block_size,
-        hash_block_size=spec.block_size,
+        scheduler_block_size=group.block_size,
+        hash_block_size=group.block_size,
         max_in_flight_tokens=2 * chunk_tokens,
         enable_caching=False,
     )
@@ -204,7 +196,7 @@ def test_uncached_inflight_prefill_reserves_only_remaining_capacity(kind):
     manager = cache.coordinator.single_type_managers[0]
     assert request.request_id not in manager.num_cached_block
     blocks = manager.req_to_blocks[request.request_id]
-    assert len(blocks) == chunk_tokens // spec.block_size
+    assert len(blocks) == chunk_tokens // group.block_size
     assert all(not block.is_null for block in blocks)
 
     # Scheduling advances this count before the worker finishes the chunk.
@@ -241,20 +233,17 @@ def test_rejected_speculative_tokens_need_no_new_blocks():
 def test_async_remote_admission_leaves_capacity_to_resume_prefill():
     # Reproduce the six shared-pool groups and chunk size from the stalled
     # engine. Use real allocation and scheduler reservation accounting.
-    common = dict(num_kv_heads=1, head_size=8, dtype=torch.float16)
-    specs = [
-        FullAttentionSpec(block_size=128, **common),
-        FullAttentionSpec(block_size=4096, **common),
-        SlidingWindowSpec(block_size=32, sliding_window=128, **common),
-        SlidingWindowSpec(block_size=32, sliding_window=128, **common),
-        SlidingWindowSpec(block_size=2, sliding_window=8, **common),
-        SlidingWindowSpec(block_size=8, sliding_window=128, **common),
-    ]
-    register_all_kvcache_specs(None)
     config = KVCacheConfig(
         num_blocks=13724,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[str(i)], kv_cache_spec=spec) for i, spec in enumerate(specs)],
+        kv_cache_groups=[
+            _cache_group("full", 128, name="0"),
+            _cache_group("full", 4096, name="1"),
+            _cache_group("sliding", 32, 128, "2"),
+            _cache_group("sliding", 32, 128, "3"),
+            _cache_group("sliding", 2, 8, "4"),
+            _cache_group("sliding", 8, 128, "5"),
+        ],
     )
     cache = KVCacheManager(
         config,

@@ -12,23 +12,24 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests import kv_cache_utils as cache_storage
+from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
-from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.attention.kv_cache_compat import (
     SlidingWindowSpec,
-    register_all_kvcache_specs,
 )
 from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     requires_padded_page_layout,
 )
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
 )
 from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
-from vllm_ascend.worker.v2 import attn_utils
 
 MAIN = "model.layers.1.attn"
 INDEXER = "model.layers.1.indexer.k_cache"
@@ -114,8 +115,6 @@ def _make_layers():
 
 
 def _make_plan(num_blocks=3, main_head_size=4, model_type: str | None = "glm5_next_text"):
-    # Match production: vLLM registers built-in specs before the Ascend hook.
-    register_all_kvcache_specs(None)
     config = _make_config(model_type=model_type)
     specs = _make_specs(main_head_size)
     groups = get_glm5_next_kv_cache_groups(config, specs)
@@ -132,24 +131,19 @@ def test_v2_glm_unified_shared_slots_share_one_aligned_backing(monkeypatch):
     )
     layers = _make_layers()
     config.compilation_config.static_forward_context = layers
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
     allocated_sizes = []
-    allocate = attn_utils._allocate_int8_cache_tensor
+    allocate = transfer_utils.allocate_transfer_buffer
 
     def record_allocate(size, alignment, device):
         allocated_sizes.append((size, alignment))
         return allocate(size, alignment, device)
 
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", record_allocate)
-    monkeypatch.setattr(
-        attn_utils,
-        "_allocate_kv_cache",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("GLM-Next must use unified_allocate_kv_cache")),
-    )
+    monkeypatch.setattr(transfer_utils, "allocate_transfer_buffer", record_allocate)
 
-    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [8, 2, 8])
+    caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [8, 2, 8])
 
     expected_backing_size = plan.kv_cache_tensors[0].size
     assert allocated_sizes == [(expected_backing_size, 2 * 1024 * 1024)]
@@ -198,15 +192,14 @@ def test_glm_fp8_indexer_keys_and_scales_share_padded_pages_without_overlapping(
         scale_dtype=torch.float32,
         page_size_padded=640,
     )
-    register_all_kvcache_specs(None)
     groups = get_glm5_next_kv_cache_groups(config, specs)
     plan = get_glm5_next_kv_cache_config(config, groups, num_blocks=3)
     layers = _make_layers()
     config.compilation_config.static_forward_context = layers
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
 
-    caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [kernel_size, 2, 8])
+    caches = allocate_cache(plan, torch.device("cpu"), KVCacheLayout.LBNHC, [kernel_size, 2, 8])
     key, scale = caches[INDEXER]
     descriptor = next(d for d in plan.kv_cache_tensors if INDEXER in get_kv_cache_tensor_layers(d))
     page_bytes = descriptor.block_stride
@@ -250,8 +243,8 @@ def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     from vllm.v1.worker.utils import allocate_kv_cache
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-    from vllm_ascend.models.kv_cache_config_builder import _DSparkKVCacheGroup
     from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+    from vllm_ascend.models.kv_cache_config_builder import _DSparkKVCacheGroup
 
     draft = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
     indexer = AscendMLAAttentionSpec(
@@ -289,7 +282,7 @@ def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     assert caches[INDEXER] is indexer_view
     expected = torch.zeros_like(slab.view(torch.bfloat16))
     for layer_index, name in enumerate(draft_names):
-        key, value = caches[name]
+        key, value = AscendFlashAttentionBackend.get_kv_cache_view(draft, caches[name], layout=KVCacheLayout.LBNHC)
         assert key.shape == value.shape == (2, 128, 8, 64)
         assert key.dtype == value.dtype == torch.bfloat16
         assert key.stride() == value.stride() == (stride_bytes // 2, 512, 64, 1)
@@ -339,9 +332,9 @@ def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups, get_hisparse_page_layer_configs
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole
 
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.binding import _validate_indexer_spec
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = _make_config()
     config.model_config.supports_kv_cache_grouping = False
@@ -414,10 +407,10 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole, prefix_lookup_groups
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
     from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     config = _make_config()
     config.model_config.supports_kv_cache_grouping = False

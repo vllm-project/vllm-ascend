@@ -20,6 +20,7 @@ from vllm.v1.attention.backend import AttentionCGSupport, AttentionMetadataBuild
 from vllm.v1.kv_cache_interface import compute_layer_kv_cache_shape_bytes
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.kv_cache_interface import KVCacheViewMixin
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -166,12 +167,11 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
         return metadata
 
 
-class FlashAttentionBackend(CacheOnlyAttentionBackend):
+class FlashAttentionBackend(KVCacheViewMixin, CacheOnlyAttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["auto", "bfloat16", "fp8"]
     uses_contiguous_cache_components: ClassVar[bool] = True
     # Runtime views honor Core's overlaid pool; allocation and worker budgets
     # use this declaration instead of identifying the model architecture.
-    supports_unified_kv_cache: ClassVar[bool] = True
 
     @staticmethod
     def get_name():

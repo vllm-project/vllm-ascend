@@ -13,6 +13,8 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.selector import AttentionSelectorConfig
 
+from tests import kv_cache_utils as cache_storage
+from tests.kv_cache_utils import get_kv_cache_layer_configs, get_kv_cache_spec
 from vllm_ascend.attention import fa_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import _select_attn_backend_cls, _validate_flash_attn_backend
@@ -24,7 +26,6 @@ from vllm_ascend.attention.fa_v1 import (
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.minimax_m3 import msa_m3
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2 import attn_utils
 
 
 def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1):
@@ -156,8 +157,8 @@ def test_flash_attn_192_cache_spec_integration(monkeypatch, backend):
         attention_config=AttentionConfig(),
         cache_config=SimpleNamespace(cache_dtype="fp8", block_size=128, skip_page_size_padded=None),
     )
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
-    spec = attn_utils.get_kv_cache_spec(config)["draft.attn"]
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
+    spec = get_kv_cache_spec(config)["draft.attn"]
     physical_size = 256 if backend is AscendFlashAttentionBackend else 192
     assert spec.head_size == spec.head_size_v == physical_size
     assert spec.page_size_bytes == 2 * 128 * 8 * physical_size * 2
@@ -641,9 +642,9 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
             _ = original.page_size_bytes
     get_spec = Mock(wraps=getter)
     monkeypatch.setattr(layer, getter_name, get_spec)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
 
-    layer_cache = attn_utils.get_kv_cache_layer_configs(config)["draft.attn"]
+    layer_cache = get_kv_cache_layer_configs(config)["draft.attn"]
     spec = layer_cache.spec
     assert layer_cache.is_draft is is_draft
 

@@ -33,6 +33,7 @@ from torch import nn
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm.config import CacheConfig, VllmConfig
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.compressor import CompressorStateCache
@@ -48,6 +49,8 @@ from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_dev
 
 
 class AscendCompressorStateCache(CompressorStateCache):
+    bind_kv_cache = AttentionLayerBase.bind_kv_cache
+
     def __init__(
         self,
         state_dim: int,

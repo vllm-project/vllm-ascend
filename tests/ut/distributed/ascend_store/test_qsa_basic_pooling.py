@@ -250,8 +250,8 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
     from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
     from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
+    from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
-    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
     main = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, head_size_v=8, dtype=torch.float16)
     raw = CircularBufferSpec(block_size=8, num_kv_heads=1, head_size=4, head_size_v=0, dtype=torch.float16)

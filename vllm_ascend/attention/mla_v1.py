@@ -29,7 +29,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID  # type: ignore
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec, compute_layer_kv_cache_shape_bytes
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -54,6 +54,7 @@ from vllm_ascend.attention.flashmla import (
     get_flashmla_ops,
     split_flashmla_requests,
 )
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, KVCacheViewMixin
 from vllm_ascend.attention.mla_draft_window import MLADraftWindow
 from vllm_ascend.attention.utils import (
     ATTENTION_UPDATE_MAX_INPUTS,
@@ -80,7 +81,6 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -131,7 +131,7 @@ def _quantize_flashmla_kv_rows(pages, num_tokens, scale):
     return torch_npu.npu_quantize(rows.flatten(1).float(), scale, None, torch.float8_e4m3fn, -1, False).view_as(rows)
 
 
-class AscendMLABackend(AttentionBackend):
+class AscendMLABackend(KVCacheViewMixin, AttentionBackend):
     accept_output_buffer: bool = True
 
     @staticmethod
@@ -178,26 +178,7 @@ class AscendMLABackend(AttentionBackend):
         del layout
         if spec.mla_cache_layout is None:
             raise ValueError("MLA runtime views require an explicit mla_cache_layout.")
-        if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
-            raise ValueError("MLA runtime views require component dimensions in the cache spec.")
-        # Keep the legacy 640-byte budget per token for 8-bit NoPE and 16-bit RoPE.
-        # QuantFlashMLA stores both in FP8, so the block stride skips the unused bytes.
-        # TODO(#23913): Once FIA and FlashMLA have separate backends, size each cache
-        # for its storage format (576 bytes per token for QuantFlashMLA).
-        width = spec.kv_lora_rank + spec.qk_rope_head_dim
-        if width > spec.head_size:
-            raise ValueError("MLA component widths exceed the cache head size.")
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("MLA kernel block size must divide the manager block size.")
-        # Dense MLA leaves num_head_slots unset, so spec.num_heads matches the
-        # num_kv_heads used to size each page in AscendMLAAttentionSpec.
-        blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
-        prefix = (blocks, states, heads)
-        if spec.mla_cache_layout == "token_interleaved":
-            return ((*prefix, width),), (spec.dtype,)
-        shapes = ((*prefix, spec.kv_lora_rank), (*prefix, spec.qk_rope_head_dim))
-        return shapes, (spec.dtype, spec.dtype)
+        return spec.get_runtime_shapes_and_dtypes(num_blocks, kernel_block_size)
 
     @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:
@@ -271,7 +252,12 @@ class AscendMLAAttention(MLAAttention):
         query_heads = spec.num_heads if is_kimi else self.num_heads
         # Only dense MLA declares a FlashMLA/FIA choice. Paired SFA sets its own page layout.
         use_flashmla = getattr(self.impl, "use_flashmla", None)
-        if use_flashmla is not None and not getattr(self.impl, "enable_kv_nz", False):
+        if getattr(self.impl, "enable_kv_nz", False):
+            # The NZ kernel tiles each dense component after binding.
+            if use_flashmla is not None:
+                values["mla_cache_layout"] = "component_major"
+                values["contiguous_cache_components"] = getattr(vllm_config, "kv_transfer_config", None) is None
+        elif use_flashmla is not None:
             values["mla_cache_layout"] = "token_interleaved" if use_flashmla else "component_major"
             # Kimi FIA splits each page. Other FIA layers use global NoPE/RoPE planes.
             values["contiguous_cache_components"] = not use_flashmla and not is_kimi
@@ -316,6 +302,9 @@ class AscendMLAAttention(MLAAttention):
                 and getattr(self.impl, "store_kv_cache_on_host", False)
             ),
             head_size=head_size,
+            rope_dtype=getattr(vllm_config.model_config, "dtype", None)
+            if getattr(self.impl, "fa_quant_layer", False)
+            else None,
             dtype=dtype,
             cache_dtype_str=cache_dtype_str,
         )

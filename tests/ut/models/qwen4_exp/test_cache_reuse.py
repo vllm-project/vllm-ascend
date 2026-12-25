@@ -20,6 +20,7 @@ from vllm_ascend.attention.kv_cache_compat import (
     LegacyMambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
     get_cache_reuse_policy,
@@ -36,7 +37,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
 )
 from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 def _groups(*, padded: bool = False):
@@ -257,9 +257,10 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from tests import kv_cache_utils as cache_storage
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
-    from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
+    from vllm_ascend.worker.kv_cache_placement import expand_layerwise_aliases
 
     groups = _groups()
     runtime = _runtime(buffers=2)
@@ -279,19 +280,20 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
             backend = AscendQSABackend
         layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
 
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
+    worker_config.kv_cache_tensors = expand_layerwise_aliases(worker_config)
 
     block_sizes = [
         128 if isinstance(g.kv_cache_spec, (FullAttentionSpec, UniformTypeKVCacheSpecs)) else g.kv_cache_spec.block_size
         for g in worker_config.kv_cache_groups
     ]
-    caches = attn_utils_v2.allocate_kv_cache_main(
+    caches = cache_storage.allocate_cache(
         worker_config,
         torch.device("cpu"),
         KVCacheLayout.LBNHC,
         block_sizes,
+        shared_layers={},
     )
     assert set(caches) == set(specs)
 

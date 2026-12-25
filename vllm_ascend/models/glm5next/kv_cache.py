@@ -95,10 +95,9 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
         static_context[prefix] = self
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return FullAttentionManager.layer_config(spec)
+        return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config
         return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
@@ -155,8 +154,7 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
         static_context[prefix] = self
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return KpoolTailManager.layer_config(spec)
+        return KpoolTailManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         del vllm_config

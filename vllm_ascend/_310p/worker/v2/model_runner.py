@@ -61,7 +61,7 @@ from vllm_ascend.utils import (
     shared_experts_calculation_stream,
     vllm_version_is,
 )
-from vllm_ascend.worker.v2.attn_utils import build_attn_state
+from vllm_ascend.worker.v2.attn_metadata import build_attn_state
 from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -854,8 +854,7 @@ class NPUModelRunner310V2(NPUModelRunner):
         # Skip remapping to preserve 310P's existing block table expansion.
         for groups in metadata_groups:
             for attn_group in groups:
-                for builder in attn_group.metadata_builders:
-                    builder.block_table_is_kernel_granular = True
+                attn_group.kernel_block_size = None
         if self.speculator is not None:
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
