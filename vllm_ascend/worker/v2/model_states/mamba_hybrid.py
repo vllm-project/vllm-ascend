@@ -143,9 +143,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
-        # MambaHybridModelState does not chain the default model-state hook.
         super().initialize_kv_cache(kv_cache_config, block_tables)
-        AscendModelState.initialize_kv_cache(self, kv_cache_config, block_tables)
 
     def _get_aligned_state_index_views(self, indices: torch.Tensor) -> tuple[torch.Tensor, ...]:
         # The gather refreshes values in fixed storage. Reuse only row views;
