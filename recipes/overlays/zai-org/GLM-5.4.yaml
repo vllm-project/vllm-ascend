@@ -82,7 +82,7 @@ variants:
             note: Use the published GLM-5.4 image for 950DT.
 
   ascend_w8a8:
-    model_id: Eco-Tech/GLM-5.4-w8a8c8
+    model_id: Eco-Tech/GLM-5.4-w8a8
     hub: modelscope
     label: W8A8 (Ascend)
     description: Use the ModelScope W8A8 QuaRot checkpoint with INT8 KV and indexer caches.
@@ -1145,7 +1145,7 @@ guide_sections:
       unlimited hard memlock before starting Docker. HiSparse needs 60 GiB
       of host memory per Decode rank (480 GiB per host).
     - **A3 (4 × 16 NPUs).** Prefill and Decode use the W8A8 QuaRot model ID
-      [Eco-Tech/GLM-5.4-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8c8).
+      [Eco-Tech/GLM-5.4-w8a8](https://www.modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8).
       Docker mounts `~/.cache/modelscope` at `/root/.cache/modelscope`.
       Before starting Docker, export `LOCAL_MEDIA_DIR` with the same absolute
       path on all four engine hosts. Mount the directory read-only and
