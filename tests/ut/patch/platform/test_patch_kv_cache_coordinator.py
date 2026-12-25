@@ -20,7 +20,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
@@ -257,7 +257,7 @@ def test_mamba_managers_use_block_pool_lookahead(kv_transfer_config, use_eagle):
 def test_kv_cache_config_builder_mounts_kv_transfer_config(monkeypatch, kv_transfer_config):
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     sentinel_config = SimpleNamespace()
     monkeypatch.setattr(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", lambda *args: sentinel_config)
@@ -282,7 +282,7 @@ def test_kv_cache_config_builder_mounts_kv_transfer_config(monkeypatch, kv_trans
 def test_public_builder_mounts_kv_transfer_config_on_default_path(monkeypatch, kv_transfer_config):
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
 
     # A generic layout matches no Ascend divisor, so the public builder
     # returns through the upstream default materializer. The PD consumer

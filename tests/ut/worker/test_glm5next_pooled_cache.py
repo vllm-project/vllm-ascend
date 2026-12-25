@@ -14,11 +14,11 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     SlidingWindowSpec,
     register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     requires_padded_page_layout,
@@ -250,7 +250,7 @@ def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     from vllm.v1.worker.utils import allocate_kv_cache
 
     from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-    from vllm_ascend.core.kv_cache_config_builder import _DSparkKVCacheGroup
+    from vllm_ascend.models.kv_cache_config_builder import _DSparkKVCacheGroup
     from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
 
     draft = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
@@ -339,8 +339,8 @@ def test_native_hisparse_preserves_c8_indexer_pages_with_dspark():
     from vllm.v1.hisparse.layout import get_hisparse_kv_cache_groups, get_hisparse_page_layer_configs
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.binding import _validate_indexer_spec
 
     config = _make_config()
@@ -414,8 +414,8 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
     from vllm.v1.kv_cache_interface import KVCacheGroupRole, SparseCacheRole, prefix_lookup_groups
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
     from vllm_ascend.hisparse.c8 import restore_c8_indexer_pages
 
@@ -562,7 +562,7 @@ def test_hisparse_dspark_evaluates_total_request_cost(target_head_sizes, baselin
     from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheGroupRole, SparseCacheRole
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
     from vllm_ascend.hisparse import dspark
 
     config = _make_config()

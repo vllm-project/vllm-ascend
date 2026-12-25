@@ -56,12 +56,12 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
 )

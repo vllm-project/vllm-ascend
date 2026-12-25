@@ -26,7 +26,7 @@ from typing import Any, ClassVar, Final
 
 import torch
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.gbsa import GBSAQuantMode
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, MX_GROUP_SIZE, MXFP4_VALUES_PER_BYTE

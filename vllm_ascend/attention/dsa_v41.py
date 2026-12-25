@@ -45,8 +45,8 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.attention.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,

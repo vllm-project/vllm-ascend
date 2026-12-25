@@ -25,7 +25,7 @@ def restore_c8_indexer_pages(
     """Keep one original indexer page per block ID for the native C8 writer."""
     from vllm.v1.kv_cache_interface import KVCacheGroupRole
 
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 
     groups = list(groups)
     for index, group in enumerate(groups):

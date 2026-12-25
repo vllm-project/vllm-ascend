@@ -34,7 +34,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import MooncakePullConnectorScheduler
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullRecvingThread
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -935,7 +935,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.worker import worker as worker_module
 
     resolved = []
@@ -1253,7 +1253,7 @@ def test_decode_index_pages_overlay_in_kv_budget(c8):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+    from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
     from vllm_ascend.models.hy_v4_flash.config import get_hy4_kv_cache_bytes_per_block
 
     cache = torch.zeros(2, 1, 64, 1000, dtype=torch.uint8)

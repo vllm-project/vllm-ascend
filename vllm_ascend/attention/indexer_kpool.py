@@ -50,7 +50,7 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,

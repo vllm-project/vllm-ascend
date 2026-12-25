@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tests.ut.models.qwen4_exp.test_gbsa_preparation import load_cpu_preparation
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.qwen4_exp import gbsa
 from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 from vllm_ascend.worker.v2.attn_utils import create_cache_component_views

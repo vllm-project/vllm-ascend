@@ -30,7 +30,7 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
 )
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
+from vllm_ascend.attention.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer

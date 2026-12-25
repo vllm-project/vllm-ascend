@@ -24,7 +24,7 @@ def test_unified_qsa_runtime_views_respect_kv_layout(layout_name: str, expected_
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+    from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
     from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2
 
@@ -203,7 +203,7 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
+    from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
     from vllm_ascend.worker.v2 import attn_utils as attn_utils_v2

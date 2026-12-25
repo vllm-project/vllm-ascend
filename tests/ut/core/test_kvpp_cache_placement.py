@@ -18,7 +18,7 @@ from tests.ut.kvpp_utils import (
     make_layer_cache_configs,
 )
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core import kv_cache_placement as placement
+from vllm_ascend.worker import kv_cache_placement as placement
 
 
 class TestKVPPLayout(TestCase):

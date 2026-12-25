@@ -33,13 +33,13 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_vllm_config,
 )
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
     KVCacheSpecRegistry,
     register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 
 # Factory registration names -> registered class, mirroring
 # vllm_ascend/distributed/kv_transfer/__init__.py: both load the same V2

@@ -19,8 +19,8 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, get_group_layer_layouts
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, get_group_layer_layouts
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (

@@ -21,8 +21,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention, MiniMaxM3SparseForCausalLM
 from vllm_ascend.models.minimax_m3 import msa_m3 as msa_m3_module

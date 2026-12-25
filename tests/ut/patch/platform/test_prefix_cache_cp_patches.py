@@ -20,8 +20,8 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core import kv_cache_config_builder
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.models import kv_cache_config_builder
+from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
@@ -29,13 +29,13 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_config_builder import (
+from vllm_ascend.models.kv_cache_config_builder import (
     AscendKVCacheConfigBuilder,
     _get_kimi_k3_dspark_mixed_kv_cache_groups,
     _get_kv_cache_config_deepseek_v4_main,
     get_ascend_kv_cache_config_from_groups,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
@@ -72,7 +72,7 @@ def get_kv_cache_coordinator(config, **kwargs):
 
 
 def cache_lookup_params(spec):
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+    from vllm_ascend.attention.kv_cache_compat import legacy_manager_config
 
     return {"block_size": spec.block_size, "manager_config": legacy_manager_config(spec)}
 
@@ -80,7 +80,7 @@ def cache_lookup_params(spec):
 def _native_groups_from_layouts(groups):
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+    from vllm_ascend.attention.kv_cache_compat import get_group_layer_layouts
 
     return [KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(group))) for group in groups]
 
@@ -923,7 +923,7 @@ def test_kimi_k3_dspark_uses_four_mixed_kv_groups(block_size, page_size, draft_u
     mixed_specs = groups[0].kv_cache_spec.kv_cache_specs
     expected_mla_count = 29 if draft_uses_mla else 24
     assert sum(isinstance(spec, MLAAttentionSpec) for spec in mixed_specs.values()) == expected_mla_count
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+    from vllm_ascend.attention.kv_cache_compat import legacy_manager_config
 
     assert all(legacy_manager_config(spec).manager_cls is FullAttentionManager for spec in mixed_specs.values())
 

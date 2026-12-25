@@ -36,7 +36,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
@@ -45,7 +45,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     legacy_group_view,
 )
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     KVCacheBackingLayout,
     get_shared_backing_layers,

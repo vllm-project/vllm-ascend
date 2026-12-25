@@ -16,7 +16,7 @@ from vllm.v1.kv_cache_interface import KVQuantMode
 
 # Importing registers every Ascend handler (including hif8) in the
 # process-global tables the config layer consults.
-import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+import vllm_ascend.quantization.kv_cache_dtype_handlers  # noqa: F401
 
 
 def test_hif8_kv_cache_dtype_resolves_to_uint8_storage():
@@ -27,7 +27,7 @@ def test_hif8_kv_cache_dtype_resolves_to_uint8_storage():
 def test_hif8_handler_reports_custom_quant_mode():
     # CUSTOM keeps the Ascend backend in full control of kernel dispatch:
     # no upstream generic fp8/per-token-head kernel path may claim it.
-    from vllm_ascend.core.kv_cache_dtype_handlers import Hif8AscendHandler
+    from vllm_ascend.quantization.kv_cache_dtype_handlers import Hif8AscendHandler
 
     handler = Hif8AscendHandler()
     assert handler.name == "hif8"

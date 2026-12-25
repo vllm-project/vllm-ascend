@@ -6,9 +6,9 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, legacy_manager_config
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec as MambaSpec
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, legacy_manager_config
+from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec as MambaSpec
+from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec
 from vllm_ascend.worker.v2 import attn_utils
 
 

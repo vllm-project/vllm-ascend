@@ -26,14 +26,14 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     SlidingWindowSpec,
     get_group_layer_layouts,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.models.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -1075,7 +1075,7 @@ def test_mooncake_v2_registers_single_backing_for_glm5_next_pd(connector, monkey
 def test_glm5_next_layerwise_buffer_reuse_routes_to_unified_allocator():
     from vllm.config import KVTransferConfig
 
-    from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
+    from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
         plan_layerwise_cache_reuse,
     )
@@ -1199,7 +1199,7 @@ def test_glm_kvpp_unified_allocation_binds_runtime_mooncake_and_ascend_store(mon
     from vllm.model_executor.layers.attention import MLAAttention
 
     from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_pp_metadata
-    from vllm_ascend.core.kv_cache_placement import (
+    from vllm_ascend.worker.kv_cache_placement import (
         KVPP_SCRATCH_BUFFER_COUNT,
         apply_kvpp_kv_cache_plan,
         create_kvpp_cache_allocation_plan,

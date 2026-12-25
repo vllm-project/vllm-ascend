@@ -8,8 +8,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from vllm_ascend.core.kv_cache_compat import get_group_layout
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import get_group_layout
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

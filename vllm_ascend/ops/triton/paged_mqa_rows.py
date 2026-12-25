@@ -225,7 +225,7 @@ _rows_key = lru_cache(maxsize=128)(_ROWS.dispatch)
 
 
 def register_paged_mqa_rows_warmup(runner):
-    from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
+    from vllm_ascend.attention.kv_cache_interface import get_kv_cache_compression_ratio
     from vllm_ascend.utils import get_config_value, use_deepselect_indexer
 
     attn_groups = getattr(runner, "attn_groups", None)

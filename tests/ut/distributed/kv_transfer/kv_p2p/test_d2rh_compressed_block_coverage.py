@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_d2rh_connector import (
     BaseMooncakeConnectorScheduler,
     MooncakeConnectorScheduler,

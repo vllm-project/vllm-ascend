@@ -8,7 +8,7 @@ import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_placement import (
+from vllm_ascend.worker.kv_cache_placement import (
     bundle_bytes,
     get_kvpp_allocation_plan,
 )

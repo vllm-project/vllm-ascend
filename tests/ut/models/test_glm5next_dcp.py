@@ -17,7 +17,7 @@ import vllm_ascend.attention.indexer_kpool as kpool
 import vllm_ascend.attention.sfa_v1 as sfa
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec
+from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolSpec
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer
 from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 

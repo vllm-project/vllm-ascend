@@ -18,7 +18,7 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_request,
     create_vllm_config,
 )
-from vllm_ascend.core.kv_cache_compat import (
+from vllm_ascend.attention.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,

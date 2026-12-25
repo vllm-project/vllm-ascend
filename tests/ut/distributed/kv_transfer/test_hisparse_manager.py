@@ -149,7 +149,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm.v1.hisparse import layout, runtime
     from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
-    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+    from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec
     from vllm_ascend.hisparse import urma_group
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform

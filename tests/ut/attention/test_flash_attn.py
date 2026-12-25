@@ -21,7 +21,7 @@ from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionImpl,
     AscendFlashAttentionMetadataBuilder,
 )
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.minimax_m3 import msa_m3
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils

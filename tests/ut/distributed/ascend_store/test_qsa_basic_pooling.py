@@ -16,7 +16,7 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 # isort: split
 from tests.ut.distributed.ascend_store import test_pool_scheduler as scheduler_tests
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
+from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
@@ -249,7 +249,7 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name):
     import torch
     from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
-    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+    from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec
     from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
     from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
