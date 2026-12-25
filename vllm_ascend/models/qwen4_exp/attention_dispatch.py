@@ -225,6 +225,8 @@ def dispatch_qsa_attention(
     seq_lens: torch.Tensor,
     output: torch.Tensor,
     request_plan: QSARequestPlan | None,
+    *,
+    c4_scales: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     # None is the decode-only metadata sentinel, including graph capture.
     # Device KV
@@ -258,6 +260,7 @@ def dispatch_qsa_attention(
                 output[rows],
                 request_index=batch.request_indices[0],
                 prepared=prepared,
+                c4_scales=(c4_scales[0][rows], *c4_scales[1:]) if c4_scales is not None else None,
             )
         else:
             qsa_union_gbsa_attention_batch(
@@ -273,9 +276,13 @@ def dispatch_qsa_attention(
                 query_starts=batch.query_starts,
                 request_indices=batch.request_indices,
                 prepared=prepared,
+                c4_scales=(c4_scales[0][rows], *c4_scales[1:]) if c4_scales is not None else None,
             )
     for start, end in request_plan.decode_spans:
         rows = slice(start, end)
+        scales = {}
+        if c4_scales is not None:
+            scales = dict(q_scale=c4_scales[0][rows], k_scale=c4_scales[1], v_scale=c4_scales[2])
         qsa_gbsa_attention(
             query[rows],
             key_cache,
@@ -286,5 +293,6 @@ def dispatch_qsa_attention(
             logical_positions[rows],
             seq_lens,
             output[rows],
+            **scales,
         )
     return output

@@ -523,6 +523,10 @@ def test_prefill_reuses_union_layout_only_for_request_supersets(monkeypatch, cac
         assert torch.equal(meta.qsa_request_cu_q, starts)
         return
     meta = builder.build(0, cast(Any, common))
+    if cache_dtype == "mxfp4":
+        assert meta.qsa_request_plan is not None
+        assert not getattr(meta, "qsa_step_union_active_cols", 0)
+        return
     assert meta.qsa_step_union_active_cols == 1024
     assert meta.qsa_step_union_superset_ok
     assert meta.slot_mapping.numel() == 635
@@ -584,39 +588,39 @@ def test_idle_c8_attention_initializes_output_without_quantizing(monkeypatch):
     quantize.assert_not_called()
 
 
-@pytest.mark.parametrize("hnd", [False, True])
-def test_c4_union_warmup_uses_bound_page_strides(monkeypatch, hnd):
-    from tests.ut.model_executor.warmup.helpers import make_registry
-    from vllm_ascend.ops.triton.qwen4_exp import union_cache
-
-    heads, dim = 2, 192
-    shape = (heads, 128, dim // 2) if hnd else (128, heads, dim // 2)
-    # K, V, and scales are views into differently padded pools.
-    k = torch.empty(2, 2, *shape, dtype=torch.uint8)[:, 0]
-    v = torch.empty(2, 3, *shape, dtype=torch.uint8)[:, 0]
-    scale_shape = (heads, 128, dim // 32) if hnd else (128, heads, dim // 32)
-    ks = torch.empty(2, 4, *scale_shape, dtype=torch.uint8)[:, 0]
-    vs = torch.empty(2, 5, *scale_shape, dtype=torch.uint8)[:, 0]
-    restore = union_cache.union_restore
-    registry = make_registry()
-    layers = [SimpleNamespace(index=i, head_dim=dim) for i in range(2)]
-    with registry.activate():
-        for layer in layers:
-            restore.register_warmup(layer, torch.bfloat16)
-    # Cache binding follows construction. Equal layouts should compile only once.
-    for layer in layers:
-        layer.kv_cache = (k, v, ks, vs)
-    kernel = Mock()
-    monkeypatch.setattr(restore, "kernel", kernel)
-    monkeypatch.setattr(union_cache, "_union_grid", lambda tasks: (tasks,))
-    monkeypatch.setattr("vllm.distributed.is_global_first_rank", lambda: False)
-    registry.warmup()
-    kernel.warmup.assert_called_once()
-    args, meta = kernel.warmup.call_args
-    assert (args[0].dtype, args[1].dtype) == (torch.int64, torch.int32)
-    assert (meta["HEADS"], meta["HND"], meta["DIM"]) == (heads, hnd, dim)
-    assert (meta["K_PAGE_STRIDE"], meta["V_PAGE_STRIDE"]) == (k.stride(0), v.stride(0))
-    assert (meta["KS_PAGE_STRIDE"], meta["VS_PAGE_STRIDE"]) == (ks.stride(0), vs.stride(0))
+@pytest.mark.parametrize("dim", [192, 256])
+def test_c4_union_reads_packed_pages(monkeypatch, dim):
+    layer = SimpleNamespace(
+        qsa_kv_format=QSAKVCacheFormat.MXFP4_C4,
+        indexer=SimpleNamespace(token_topk=32, compress_ratio=4),
+        topk_indices_buffer=torch.zeros(2, 11, dtype=torch.int32),
+    )
+    table = torch.tensor([[1]], dtype=torch.int32)
+    plan = SimpleNamespace(covered_rows=2)
+    metadata = SimpleNamespace(num_actual_tokens=2, qsa_request_plan=plan, block_table=table)
+    impl = qsa.AscendQSAImpl(2, dim, dim**-0.5, 1, "mxfp4")
+    k, v = torch.empty(2, 2, 128, 1, dim // 2, dtype=torch.uint8).unbind(1)
+    ks = torch.empty(2, 128, 1, dim // 32, dtype=torch.uint8)
+    vs = torch.empty(2, 2, 1, dim * 2, dtype=torch.uint8)
+    q = torch.zeros(2, 2, dim, dtype=torch.bfloat16)
+    packed = torch.empty(2, 2, dim // 2, dtype=torch.uint8)
+    scales = torch.empty(2, 2, dim // 64, 2, dtype=torch.uint8)
+    quant = Mock(return_value=(packed, scales))
+    monkeypatch.setattr(qsa.torch_npu, "npu_dynamic_mx_quant", quant)
+    monkeypatch.setattr(qsa.torch_npu, "float4_e2m1fn_x2", object(), raising=False)
+    dispatch = Mock()
+    monkeypatch.setattr(qsa, "dispatch_qsa_attention", dispatch)
+    rows = torch.zeros(2, dtype=torch.int32)
+    impl._dispatch_qsa(layer, q, (k, v, ks, vs), metadata, torch.empty_like(q), rows, rows, rows[:1])
+    quant.assert_called_once()
+    assert quant.call_args.kwargs["scale_alg"] == 2
+    args, kwargs = dispatch.call_args
+    assert args[4] is table and args[-1] is plan
+    for actual, expected in zip(args[:3], (packed, k, v)):
+        assert actual.data_ptr() == expected.data_ptr()
+    for actual, expected in zip(kwargs["c4_scales"], (scales, ks, vs)):
+        assert actual.data_ptr() == expected.data_ptr()
+        assert actual.dtype == torch.float8_e8m0fnu
 
 
 def test_mxfp4_writers_reject_missing_rows_before_launch():

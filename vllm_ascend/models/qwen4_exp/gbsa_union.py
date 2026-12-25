@@ -73,6 +73,7 @@ def _run_union_gbsa(
     *,
     max_query_length: int,
     prepared_metadata=None,
+    c4_scales: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Use the same native attention contract for single and packed requests."""
     kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
@@ -85,14 +86,28 @@ def _run_union_gbsa(
     union_idx, union_count, exact = union_inputs
     common = _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv)
     shape = [UNION_SIZE, BLOCK_Y]
+    head_dim = query.shape[-1]
+    quant_args = {}
     metadata = prepared_metadata
+    if c4_scales is not None:
+        head_dim = output.shape[-1]
+        if head_dim not in (192, 256) or query.shape[-1] * 2 != head_dim or query.dtype != torch.uint8:
+            raise ValueError("C4 Union GBSA requires packed MXFP4 queries with logical dimension 192 or 256")
+        common["quant_mode"] = union_ops.GBSAQuantMode.FP4_E2M1_DYNAMIC_CX
+        metadata = None
+        quant_args = dict(
+            q_dequant_scale=c4_scales[0],
+            k_dequant_scale=c4_scales[1],
+            v_dequant_scale=c4_scales[2],
+            attention_out_dtype=output.dtype,
+        )
     if metadata is None:
         metadata = union_ops.generic_block_sparse_attention_metadata(
             union_idx,
             union_count,
             q_heads,
             kv_heads,
-            query.shape[-1],
+            head_dim,
             shape,
             max_seqlen_q=max_query_length,
             max_seqlen_kv=block_table.shape[1] * GBSA_PAGE_SIZE,
@@ -112,8 +127,9 @@ def _run_union_gbsa(
         metadata=metadata,
         block_table=block_table.contiguous(),
         attn_mask=exact,
-        softmax_scale=query.shape[-1] ** -0.5,
+        softmax_scale=head_dim**-0.5,
         return_softmax_lse=False,
+        **quant_args,
         **output_args,
         **common,
     )
@@ -135,6 +151,7 @@ def qsa_union_gbsa_attention(
     *,
     request_index: int,
     prepared: Any,
+    c4_scales: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     # Lazy import isolates the optional vendor package from model discovery and
     # from stock decode/graph capture. Missing support must fail visibly.
@@ -157,6 +174,7 @@ def qsa_union_gbsa_attention(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
+        c4_scales=c4_scales,
     )
 
 
@@ -174,6 +192,7 @@ def qsa_union_gbsa_attention_batch(
     query_starts: tuple[int, ...],
     request_indices: tuple[int, ...],
     prepared: Any,
+    c4_scales: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Run adjacent packed Prefill requests in one union GBSA launch."""
     from vllm_ascend.ops import gbsa as union_ops
@@ -197,4 +216,5 @@ def qsa_union_gbsa_attention_batch(
         output,
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
+        c4_scales=c4_scales,
     )

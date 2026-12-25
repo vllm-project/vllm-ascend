@@ -12,7 +12,7 @@ from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm_ascend.models.qwen4_exp import attention_dispatch, qsa
 
 
-def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths):
+def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths, *, c4=False):
     starts = [0]
     for length in query_lengths:
         starts.append(starts[-1] + length)
@@ -21,18 +21,42 @@ def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths):
     out = torch.zeros_like(q)
     calls = []
 
-    def gbsa(q, k, v, idx, table, requests, positions, lengths, out):
+    def check_scales(query, scales):
+        if c4:
+            assert torch.equal(scales[0], query + 1)
+            assert scales[1] is q and scales[2] is q
+
+    def gbsa(q, k, v, idx, table, requests, positions, lengths, out, **kwargs):
+        if c4:
+            check_scales(q, (kwargs["q_scale"], kwargs["k_scale"], kwargs["v_scale"]))
         calls.append(("gbsa", q.flatten().tolist()))
         out.fill_(7)
         return out
 
-    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared):
+    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared, c4_scales=None):
+        check_scales(q, c4_scales)
         assert torch.all(requests == request_index)
         calls.append(("union", q.flatten().tolist()))
         out.fill_(7)
         return out
 
-    def union_batch(q, k, v, idx, table, requests, positions, lengths, out, *, query_starts, request_indices, prepared):
+    def union_batch(
+        q,
+        k,
+        v,
+        idx,
+        table,
+        requests,
+        positions,
+        lengths,
+        out,
+        *,
+        query_starts,
+        request_indices,
+        prepared,
+        c4_scales=None,
+    ):
+        check_scales(q, c4_scales)
         assert query_starts[0] == 0 and query_starts[-1] == q.shape[0]
         for start, end, request in zip(query_starts, query_starts[1:], request_indices):
             assert torch.all(requests[start:end] == request)
@@ -49,7 +73,17 @@ def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths):
     plan = attention_dispatch.prepare_qsa_union_batches(plan, seq_lens, table, candidate_slots=4)
     requests = torch.repeat_interleave(torch.arange(len(phases)), torch.tensor(query_lengths))
     attention_dispatch.dispatch_qsa_attention(
-        q, q, q, torch.zeros(total, 7), table, requests, torch.arange(total), seq_lens, out, plan
+        q,
+        q,
+        q,
+        torch.zeros(total, 7),
+        table,
+        requests,
+        torch.arange(total),
+        seq_lens,
+        out,
+        plan,
+        c4_scales=(q + 1, q, q) if c4 else None,
     )
     torch.testing.assert_close(out, torch.full_like(out, 7))
     return calls
@@ -232,6 +266,10 @@ def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, 
         metadata = {"main": main, "other": main, "compressed": common}
         builder.prepare_step_metadata(metadata, list(layers), sum(lengths), set())
 
+        if spec is qsa.QSAMXFP4Spec:
+            schedule.assert_not_called()
+            assert main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata is None
+            continue
         assert resolve.call_count == len(layers)
         assert schedule.call_count == step
         assert main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata is schedule.return_value
@@ -290,3 +328,66 @@ def test_idle_attention_is_scoped_and_never_captured(builder):
     assert builder.build(0, common, is_runtime_idle_dp=True).qsa_idle_eager
     assert not getattr(builder.build(0, common, for_capture=True, is_runtime_idle_dp=True), "qsa_idle_eager", False)
     assert not builder.build(0, common).qsa_idle_eager
+
+
+def test_c4_mixed_batch_slices_scales_with_query(monkeypatch):
+    calls = run_stub_batch(monkeypatch, [True, True, False, True], [2, 3, 1, 4], [2, 3, 8, 4], c4=True)
+    assert {name for name, _ in calls} == {"union", "union_batch", "gbsa"}
+
+
+@pytest.mark.parametrize("dim", [192, 256])
+def test_c4_union_uses_logical_dimension_and_actual_counts(dim):
+    from vllm_ascend.models.qwen4_exp.gbsa_union import _run_union_gbsa
+
+    query = torch.zeros((8, 2, dim // 2), dtype=torch.uint8)
+    cache = torch.empty((2, 128, 1, dim // 2), dtype=torch.uint8)
+    output = torch.empty((8, 2, dim), dtype=torch.bfloat16)
+    scales = tuple(torch.empty(1, dtype=torch.float8_e8m0fnu) for _ in range(3))
+    data = (torch.ones(1, 1, 4), torch.ones(1, 1), torch.ones(1, 1, 16))
+    metadata = Mock(return_value=torch.tensor([4]))
+    run = Mock(return_value=(torch.ones_like(output), None))
+    ops = SimpleNamespace(
+        GBSAQuantMode=attention_dispatch.gbsa.GBSAQuantMode,
+        generic_block_sparse_attention_metadata=metadata,
+        generic_block_sparse_attention=run,
+    )
+    _run_union_gbsa(
+        ops,
+        query,
+        cache,
+        cache,
+        data,
+        torch.tensor([0, 8]),
+        torch.tensor([8]),
+        torch.tensor([[1]]),
+        output,
+        max_query_length=8,
+        prepared_metadata=torch.tensor([0]),
+        c4_scales=scales,
+    )
+    assert metadata.call_args.args[1] is data[1]
+    assert metadata.call_args.args[4] == dim
+    assert metadata.call_args.kwargs["quant_mode"] == 4
+    kwargs = run.call_args.kwargs
+    assert kwargs["metadata"] is metadata.return_value
+    assert kwargs["quant_mode"] == 4
+    assert kwargs["softmax_scale"] == dim**-0.5
+    assert kwargs["attention_out_dtype"] == output.dtype
+    for field, scale in zip(("q_dequant_scale", "k_dequant_scale", "v_dequant_scale"), scales):
+        assert kwargs[field] is scale
+    assert torch.all(output == 1)
+    with pytest.raises(ValueError, match="packed MXFP4"):
+        _run_union_gbsa(
+            ops,
+            query[..., :-1],
+            cache,
+            cache,
+            data,
+            torch.tensor([0, 8]),
+            torch.tensor([8]),
+            torch.tensor([[1]]),
+            output,
+            max_query_length=8,
+            c4_scales=scales,
+        )
+    run.assert_called_once()

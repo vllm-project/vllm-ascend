@@ -102,7 +102,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 )
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, union_restore
+from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import attention_calculation_stream
@@ -1328,7 +1328,28 @@ class AscendQSAImpl(AttentionImplBase[Any]):
 
         if request_plan is not None:
             table = attn_metadata.block_table
-            if kv_format.is_mx or kv_format is QSAKVCacheFormat.INT8_C8:
+            c4_scales = None
+            if kv_format is QSAKVCacheFormat.MXFP4_C4:
+                query = query[:num_tokens]
+                if query.dtype == torch.bfloat16:
+                    # Use the E2M1 scale threshold just below 7 to match the QSA packer.
+                    query, q_scale = torch_npu.npu_dynamic_mx_quant(
+                        query.contiguous(),
+                        dst_type=torch_npu.float4_e2m1fn_x2,
+                        block_size=MX_GROUP_SIZE,
+                        round_mode="round",
+                        scale_alg=2,
+                        dst_type_max=6.999,
+                    )
+                    query = query.view(torch.uint8)
+                else:
+                    query, q_scale = quantize_qsa_mxfp4(query)
+                c4_scales = (
+                    q_scale.view(torch.float8_e8m0fnu),
+                    kv_cache[2].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size // 64, 2)),
+                    kv_cache[3].view(torch.float8_e8m0fnu).unflatten(-1, (self.head_size, 2)),
+                )
+            elif kv_format in (QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.INT8_C8):
                 if current_kv is None:
                     raise ValueError("Quantized Union prefill requires current K/V")
                 layout = _prepare_step_union_layout(
@@ -1344,10 +1365,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                     v_scale=v_scale,
                     restore_indices=layout.restore_indices,
                 )
-                if kv_format is QSAKVCacheFormat.MXFP4_C4:
-                    logger.info_once("QSA Union prefill uses step-local BF16 pages from the C4 cache.")
-                else:
-                    logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
+                logger.info_once("QSA Union prefill uses step-local BF16 pages from the C8 cache.")
             return dispatch_qsa_attention(
                 query[:num_tokens],
                 key_cache,
@@ -1359,6 +1377,7 @@ class AscendQSAImpl(AttentionImplBase[Any]):
                 seq_lens,
                 output[:num_tokens],
                 request_plan,
+                c4_scales=c4_scales,
             )
 
         if kv_format is QSAKVCacheFormat.INT8_C8:
@@ -1481,8 +1500,9 @@ def _resolve_union_config(
             return None
         if index and _compact_qsa_width(member) - 3 != candidate_slots:
             return None
-        # C4/C8 restore preserves the page/head axes. Use the logical head dimension,
-        # since the packed MXFP4 cache stores two values per byte.
+        # The shared zero-count schedule is BF16. C4 needs per-layer Union counts.
+        if cache[0].dtype == torch.uint8:
+            return None
         kv_heads, layout = resolve_qsa_kv_layout(cache[0])
         layer_gbsa_metadata_config = (member.num_heads, kv_heads, member.head_dim, layout)
         if gbsa_metadata_config is not None and gbsa_metadata_config != layer_gbsa_metadata_config:
@@ -1763,7 +1783,7 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
                 common_attn_metadata.num_actual_tokens,
                 phases,
             )
-            if not quantized:
+            if not quantized or isinstance(self.kv_cache_spec, QSAMXFP4Spec):
                 return metadata
             # For dense prefill, materialize a bounded superset of the selected
             # pages. The indexer and the Union mask still select the exact groups.
@@ -2421,8 +2441,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.indexer.raw_key_cache.cache_config = vllm_config.cache_config
             self.indexer.compressed_key_cache.cache_config = vllm_config.cache_config
             self._qsa_model_dtype = vllm_config.model_config.dtype
-            if use_mxfp4 and kv_role == "kv_producer":
-                union_restore.register_warmup(self, self._qsa_model_dtype)
             self.binds_materialized_kv_cache = True
             self.kv_cache_dtype = effective_cache_dtype
             self.kv_cache_torch_dtype = torch.uint8 if use_mxfp4 else torch.float8_e4m3fn

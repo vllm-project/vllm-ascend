@@ -2,7 +2,7 @@
 
 ## Description
 
-On Ascend A5 ([MXFP4](qwen4_exp_qsa_dispatch.md) and [MXFP8](qsa.md)) and
+On Ascend A5 ([MXFP8](qsa.md)) and
 Ascend A2/A3 ([INT8 C8](qwen4_exp_c8.md)), the Qwen4 Exp prefill-only KV
 producer can run Union GBSA on BF16 pages while retaining quantized history
 for subsequent chunks and decode. Each step builds a compact page table. Each
@@ -50,24 +50,16 @@ tokens. Let `P` count physical pages, `R` requests, `C` block-table columns,
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
-| `cache` | Input | Four MX tensors or three INT8 tensors | MXFP8 E4M3 K/V `[P, 128, H, D]` or packed MXFP4 E2M1 K/V `[P, 128, H, D/2]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]`. INT8 uses K/V `[P, 128, H, D]` and FP32 K scales `[P, H, 128, 1]`. |
+| `cache` | Input | Four MX tensors or three INT8 tensors | MXFP8 E4M3 K/V `[P, 128, H, D]`, uint8 K scales `[P, 128, H, D/32]` and V scales `[P, 2, H, 2D]`. INT8 uses K/V `[P, 128, H, D]` and FP32 K scales `[P, H, 128, 1]`. |
 | `v_scale` | Input | FP32 `[H, D]` | Per-channel V scales required only for INT8 C8. |
 | `current_kv` | Input | Two BF16 tensors `[N, H, D]` | Current K/V before cache quantization. Row and channel strides may differ between tensors. |
 | `pages`, `destinations`, `restore_indices` | Input | Integer vectors | The MX path makes each planner vector contiguous. INT8 expects contiguous vectors. The bounded single-request path also permits padded entries. |
 | Returned K/V | Output | Two contiguous BF16 tensors `[max(M, 1), 128, H, D]` | Temporary storage owned by this call |
 
-Each packed E2M1 byte holds two channels, with the even channel in the low nibble.
-For both MX formats, restore K channel `d` by multiplying the decoded payload
+For MXFP8, restore K channel `d` by multiplying the decoded payload
 by the E8M0 scale at `d // 32` for that token. Restore V using the first copy of the
 static scale at channel `d`. Multiplication uses FP32 before conversion to
 BF16. Four 32-token tiles per KV head restore a page.
-
-With JIT warmup enabled, a dedicated C4 producer registers the indexed
-history restore path. After cache binding, the runner compiles once per
-distinct layout, including the K and V page strides. It uses tensor metadata
-without reading cache contents. The source, output and task counts are
-runtime values. An unindexed restore (`restore_indices=None`) has a separate
-signature and remains lazy. Decode consumers do not register this warmup.
 
 For INT8 C8, `_restore_int8_pages` restores K by multiplying the INT8 payload
 `[P, 128, H, D]` or `[P, H, 128, D]` by the per-token FP32 K scale `[P, H, 128, 1]` and restores V
@@ -75,7 +67,7 @@ by multiplying the INT8 payload by the calibrated per-channel FP32 `v_scale`
 `[H, D]` in FP32 before converting to BF16, processing 64-token tiles per KV
 head (`_RESTORE_INT8_ROWS = 64`).
 
-For all three formats, `_scatter_current` runs a vector-core-bounded persistent loop
+For both formats, `_scatter_current` runs a vector-core-bounded persistent loop
 that copies each current BF16 row to its nonnegative destination within
 `[0, max(M, 1) * 128)`, overwriting any restored value there. Only visible rows
 can be consumed. An empty page list returns a single zero page for each output.
@@ -88,7 +80,7 @@ tasks in grid strides. Invalid page IDs or slots skip only that task.
 ## Constraints
 
 - `H` is the local KV head count and `D` is the logical head dimension
-  (192 or 256 for MXFP4, 256 for MXFP8 and INT8 C8). The table shows NHD.
+  (256 for MXFP8 and INT8 C8). The table shows NHD.
   HND swaps the two axes after the page axis for all four MX cache tensors
   and both restored outputs. INT8 C8 K/V pages and restored outputs use
   NHD or HND, with FP32 K scales always in `[P, H, 128, 1]`.
@@ -115,7 +107,7 @@ dispatch. See the [Triton implementation](../qwen4_exp/union_cache.py),
 ## Test cases
 
 Run the planner unit tests and the single-device NPU tests from the repository
-root. `test_qwen4_exp_union_cache.py` targets A5 MXFP4 and MXFP8.
+root. `test_qwen4_exp_union_cache.py` targets A5 MXFP8.
 `test_qwen4_exp_c8.py` requires A2/A3 INT8 sparse-attention hardware. The shared-prefix attention
 comparison also requires the Ascend custom operators.
 
