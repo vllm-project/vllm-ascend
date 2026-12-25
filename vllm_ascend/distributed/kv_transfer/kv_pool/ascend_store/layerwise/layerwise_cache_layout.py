@@ -273,9 +273,7 @@ def get_layerwise_cache_indices(
     draft_owners = set()
     if checkpoint_layers is not None:
         draft_owners = {
-            name.partition(".self_attn.")[0]
-            for name, spec in specs.items()
-            if getattr(spec, "is_draft", False) and ".self_attn." in name
+            name.partition(".self_attn.")[0] for name, spec in specs.items() if getattr(spec, "is_draft", False)
         }
 
     indices = {}

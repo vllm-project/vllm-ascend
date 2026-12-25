@@ -110,12 +110,11 @@ class LayerwiseCachePlanner:
         vllm_config: VllmConfig,
         extra_config: dict[str, Any],
         *,
-        spec_reuse_rules: SpecReuseRules,
-        reuse_policy: CacheReusePolicy | None = None,
+        reuse_policy: CacheReusePolicy,
     ) -> None:
         self.config = config
         self.extra_config = extra_config
-        self.reuse_policy = reuse_policy or CacheReusePolicy(spec_reuse_rules=spec_reuse_rules)
+        self.reuse_policy = reuse_policy
         self.spec_by_entry = get_layerwise_kv_cache_specs(config)
         self.group_id_by_entry = {
             entry_name: group_id
@@ -385,7 +384,6 @@ def plan_layerwise_cache_reuse(
         kv_cache_config,
         vllm_config,
         extra_config,
-        spec_reuse_rules=policy.spec_reuse_rules,
         reuse_policy=policy,
     )
     layout = planner.build()
