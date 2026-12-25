@@ -35,14 +35,10 @@ Each test names the state(s) it pins.
 
 import threading
 import unittest
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 # isort: off
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from tests.ut.distributed.ascend_store.cache_config_helpers import (  # noqa: E402
-    make_resolved_cache_config,
-)
 
 # The PR1-3 evidence contract classes. Under the mocked-vllm UT
 # environment the real dataclasses are injected by the helper below with
@@ -71,9 +67,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ( 
     KeyMetadata,
     LoadSpec,
     ReqMeta,
-)
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import (  # noqa: E402
-    KVPoolWorker,
 )
 
 BLOCK = 16
@@ -534,10 +527,10 @@ class TestEvidenceGates(unittest.TestCase):
         default fail/recompute policies still construct with the legacy
         flat failure channels.
         """
+        from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import (
             pool_worker as pw_mod,
         )
-        from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 
         with patch.object(pw_mod, "contract_available", return_value=False):
             with self.assertRaises(RuntimeError):
