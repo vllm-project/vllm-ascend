@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 """Adapt vLLM 0.35's CUDA device checks and single-tensor cache binding to Ascend."""
 
+import copy
 import sys
 from collections.abc import Sequence
 
@@ -84,8 +85,16 @@ def _extend_kv_cache(runner, kv_cache_config, num_blocks: int) -> None:
 
     cache = runner.extensible_kv_cache
     layout = runner.cache_config.get_resolved_kv_cache_layout()
-    # Phase 1 excludes transfer, so there is no external memory registration.
-    cache.commit(num_blocks, shrink=True)
+    # Use the original groups (before the runner adds sharing aliases), but
+    # locate layers in the runner's component-padded reservation.
+    final_config = copy.copy(kv_cache_config)
+    final_config.num_blocks = num_blocks
+    final_config.kv_cache_tensors = runner.kv_cache_config.kv_cache_tensors
+    final_config.kv_cache_tensors = cache.committed_kv_cache_tensors(final_config, layout, num_blocks)
+    upstream.ensure_kv_transfer_initialized(runner.vllm_config, final_config)
+    if upstream.has_kv_transfer_group() and upstream.get_kv_transfer_group().get_mem_pool_context() is not None:
+        raise ValueError("Ascend extensible KV cache cannot use a connector's own memory pool.")
+    cache.commit(num_blocks, defragment=upstream.registers_kv_cache_memory(runner.vllm_config), shrink=True)
     runner.kv_cache_config.num_blocks = cache.num_committed_blocks
     committed = cache.committed_views(
         runner.kv_cache_config, layout, runner.kernel_block_sizes, vllm_config=runner.vllm_config
@@ -116,11 +125,24 @@ def _unsupported_feature(config: VllmConfig) -> str | None:
         return "enable_elastic_ep"
     transfer = config.kv_transfer_config
     if transfer is not None:
-        if KVCacheAccess.LEGACY_IPC in transfer.kv_cache_access():
-            return "legacy IPC"
         if transfer.uses_custom_mem_pool():
             return "custom_mem_pool"
-        return "kv_transfer_config"
+        # Reject other connectors before importing optional dependencies.
+        if (
+            transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector")
+            or transfer.kv_connector_module_path
+        ):
+            return f"kv_transfer_config for {transfer.kv_connector} (only built-in Mooncake V2 pull is supported)"
+        access = transfer.kv_cache_access()
+        if KVCacheAccess.LEGACY_IPC in access:
+            return "legacy IPC"
+        if access != KVCacheAccess.REGISTERS:
+            return "Mooncake without registration-only KV cache access"
+        extra = transfer.kv_connector_extra_config
+        if extra.get("use_layerwise") or extra.get("layerwise_num_shared_buffers") is not None:
+            return "layerwise Mooncake transfer"
+        if extra.get("transfer_backend", "mooncake") != "mooncake":
+            return "Mooncake transfer_backend other than mooncake"
     if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
         return "non-standard Ascend workers"
     if KVPPConfig.from_vllm_config(config).size > 1:

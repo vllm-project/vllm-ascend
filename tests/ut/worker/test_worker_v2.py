@@ -425,9 +425,11 @@ class TestNPUWorkerV2(TestBase):
                 "vllm.v1.worker.gpu_worker.measure_kv_cache_blocks",
                 side_effect=lambda *a, **kw: events.append("measure") or 8,
             ),
-            patch("vllm.v1.worker.gpu_worker._min_across_ranks", side_effect=lambda count: min(count, 7)),
+            patch("vllm.v1.worker.gpu_worker.get_world_group") as world,
+            patch("vllm.v1.worker.gpu_worker.all_reduce_int", side_effect=lambda group, count: min(count, 7)) as reduce,
         ):
             result = worker.compile_or_warm_up_model()
+        reduce.assert_called_once_with(world.return_value.cpu_group, 8)
         self.assertEqual(result.num_kv_blocks, 7)
         self.assertEqual(requests, {"real": 1})
         self.assertEqual(

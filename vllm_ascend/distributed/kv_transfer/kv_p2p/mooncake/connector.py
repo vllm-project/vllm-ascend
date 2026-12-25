@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -73,6 +74,10 @@ def _uses_memfabric(transfer: KVTransferConfig) -> bool:
 
 class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
     """Common facade for the Mooncake scheduler and worker implementations."""
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        return KVCacheAccess.REGISTERS
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -222,7 +227,10 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
 
     def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
         assert self.connector_worker is not None
-        return self.connector_worker.get_transfer_results()
+        results = self.connector_worker.get_transfer_results()
+        if isinstance(self._connector_metadata, MooncakeConnectorMetadata):
+            results.finished_sending.update(self._connector_metadata.finished_sending)
+        return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Return block IDs whose Mooncake KV load failed."""

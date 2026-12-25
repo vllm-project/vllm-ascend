@@ -11,4 +11,10 @@ On Ascend A3, pass `--enable-extensible-kv-cache` to size the KV cache after war
 
 The feature is off by default. With the feature enabled, the default `--gpu-memory-utilization` changes from `0.92` to `1.0`. This value caps the memory budget. The worker still reserves space for measured activation peaks and allocator growth. Set a lower limit if another process will need HBM later.
 
-Use a standard worker with Triton and device-resident, block-interleaved cache components, such as dense GQA. A single virtual address reservation can span up to 128 GiB. KV transfer, KVPP, sparse KV offload, HiSparse, Xlite graphs, elastic EP, fixed KV memory or block counts, and rotating layer buffers are unsupported. Use `--no-enable-extensible-kv-cache` for these configurations.
+Use a standard worker with Triton and device-resident caches. The worker supports block-interleaved caches such as dense GQA and unpadded contiguous components such as MLA, SFA and indexer keys and scales. Each contiguous component grows independently at a fixed address. The total virtual reservation, including alignment padding, must fit within 128 GiB.
+
+For tensor parallelism and MoE data parallelism, ranks that run in lockstep use the smallest block budget measured across the group. Independent data-parallel replicas can have different capacities.
+
+For same-host prefill/decode disaggregation over Ascend Direct, use `MooncakeConnectorV2` in pull mode or its `MooncakePullConnector` alias on both instances. The connector registers the cache after sizing and registers it again on wake-up. Leave headroom for any additional connector buffers allocated after warmup.
+
+Use `--no-enable-extensible-kv-cache` with other connectors, layerwise transfer or buffer reuse, MemFabric, custom memory pools, legacy IPC, KVPP, sparse KV offload, HiSparse, Xlite graphs, elastic EP, fixed KV memory or block counts, or rotating layer buffers.

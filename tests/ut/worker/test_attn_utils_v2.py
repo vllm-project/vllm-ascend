@@ -173,6 +173,7 @@ def _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled):
     ("cache_kind", "pa_enabled"),
     [
         ("full", False),
+        ("hnd", False),
         ("full", True),
         ("mixed", False),
         ("mixed", True),
@@ -235,6 +236,13 @@ def test_main_allocator_attention_layout(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         quant_config=None,
     )
+    hnd = cache_kind == "hnd"
+    if hnd:
+        if kv_transfer:
+            vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+        vllm_config.cache_config.kv_cache_layout = "LBHNC"
+        vllm_config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBHNC
+        monkeypatch.setattr(attention_v1, "get_current_vllm_config_or_none", lambda: vllm_config)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attention_v1, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(
@@ -249,15 +257,15 @@ def test_main_allocator_attention_layout(
     kv_caches = attn_utils.allocate_kv_cache_main(
         kv_cache_config,
         device=torch.device("cpu"),
-        layout=KVCacheLayout.LBNHC,
+        layout=KVCacheLayout.LBHNC if hnd else KVCacheLayout.LBNHC,
         kernel_block_sizes=[kernel_block_size],
     )
 
     key_cache, value_cache = kv_caches[layer_name]
     expected_shape = (
         num_blocks * block_size // kernel_block_size,
-        kernel_block_size,
-        spec.num_kv_heads,
+        spec.num_kv_heads if hnd else kernel_block_size,
+        kernel_block_size if hnd else spec.num_kv_heads,
         spec.head_size,
     )
     assert key_cache.shape == expected_shape
@@ -266,7 +274,7 @@ def test_main_allocator_attention_layout(
     assert second_key.shape == expected_shape
     assert second_value.shape == expected_shape
     block_elements = kernel_block_size * spec.num_kv_heads * spec.head_size
-    if cache_kind == "c8" or (cache_kind in ("full", "mixed") and not pa_enabled):
+    if cache_kind == "c8" or (cache_kind in ("full", "mixed") and not pa_enabled) or (hnd and not kv_transfer):
         assert not key_cache.is_contiguous()
         assert not value_cache.is_contiguous()
         assert key_cache.stride(0) == value_cache.stride(0) == 2 * block_elements

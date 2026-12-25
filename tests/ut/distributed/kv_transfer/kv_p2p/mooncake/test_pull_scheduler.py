@@ -12,10 +12,12 @@ import pytest
 import torch
 import zmq
 from cachetools import TTLCache
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
@@ -817,6 +819,26 @@ def test_rejected_consumer_completes_producer_delayed_free_without_timeout() -> 
     assert output.finished_sending == {"request-p"}
     assert not producer._reqs_need_send
     assert not producer._sending_thread.delayed_free_requests
+
+
+def test_idle_producer_drains_ack_without_another_forward() -> None:
+    scheduler = make_pull_scheduler()
+    scheduler._sending_thread = make_sending_thread()
+    scheduler._sending_thread.add_delayed_request("sent")
+    scheduler._reqs_need_send["sent"] = time.monotonic()
+    idle = MagicMock(total_num_scheduled_tokens=0)
+    assert not scheduler.build_connector_meta(idle).finished_sending
+    scheduler._sending_thread._handle_finished_request("sent")
+    connector = MooncakePullConnector.__new__(MooncakePullConnector)
+    connector.connector_worker = MagicMock()
+    connector.connector_worker.get_transfer_results.return_value = KVConnectorTransferResults()
+    connector.bind_connector_metadata(scheduler.build_connector_meta(idle))
+    results = connector.get_transfer_results(set())
+    output = ModelRunnerOutput.with_kv_conn_output_only(KVConnectorOutput(finished_sending=results.finished_sending))
+    assert output.kv_connector_output is not None
+    assert output.kv_connector_output.finished_sending == {"sent"}
+    assert not scheduler._reqs_need_send
+    assert not scheduler.build_connector_meta(idle).finished_sending
 
 
 def test_cancel_after_allocation_waits_for_worker_completion() -> None:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
 from contextlib import AbstractContextManager
+from dataclasses import replace
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -12,7 +13,11 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
-from vllm_ascend.worker.v2.attn_utils import device_cache_tensors
+from vllm_ascend.worker.v2.attn_utils import (
+    _resolve_cache_attention_groups,
+    device_cache_tensors,
+    plan_extensible_segments,
+)
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -46,14 +51,6 @@ def initialize_kv_cache(
     extensible: bool = False,
 ) -> None:
     self.extensible_kv_cache = None
-    if extensible:
-        self.extensible_kv_cache = upstream.ExtensibleKVCache(
-            kv_cache_config,
-            self.device,
-            self.cache_config.get_resolved_kv_cache_layout(),
-            export_handle_types=upstream.kv_cache_export_handle_types(self.vllm_config),
-        )
-
     # GPUWorker finalizes the PD interleave before KV cache initialization.
     self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
     kv_cache_config = upstream.deepcopy(kv_cache_config)
@@ -200,6 +197,22 @@ def initialize_kv_cache(
         # After set_attn, so the speculator can size its cudagraph mode
         # to its own attention support.
         self.speculator.init_cudagraph_manager(cudagraph_mode)
+
+    if extensible:
+        from vllm.utils.extensible_tensor import granule_size
+
+        layout = self.cache_config.get_resolved_kv_cache_layout()
+        _, _, groups = _resolve_cache_attention_groups(self.vllm_config, kv_cache_config, self.kernel_block_sizes)
+        layers, segments = plan_extensible_segments(
+            kv_cache_config, layout, groups, self.kernel_block_sizes, granule_size(self.device.index)
+        )
+        kv_cache_config.kv_cache_tensors = layers
+        self.extensible_kv_cache = upstream.ExtensibleKVCache(
+            replace(kv_cache_config, kv_cache_tensors=segments),
+            self.device,
+            layout,
+            export_handle_types=upstream.kv_cache_export_handle_types(self.vllm_config),
+        )
 
     # Capture warmup providers that depend on allocated KV-cache strides.
     # Ascend allocates the backend's kernel-block views directly.

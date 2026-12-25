@@ -1857,7 +1857,8 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         kv_cache_groups=[],
     )
 
-    def _super(self, kv_cache_config, kv_cache_allocation_context=None):
+    def _super(self, kv_cache_config, kv_cache_allocation_context=None, *, extensible):
+        assert not extensible
         self.kv_cache_config = kv_cache_config
         self.attn_groups = []
         self.block_tables = SimpleNamespace(block_tables=[])
@@ -1926,7 +1927,8 @@ def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled)
     checkpoint = object()
     order = []
 
-    def bind_cache(self, bound_config, kv_cache_allocation_context=None):
+    def bind_cache(self, bound_config, kv_cache_allocation_context=None, *, extensible):
+        assert not extensible
         self.kv_cache_config = bound_config
         self.attn_groups = []
         self.block_tables = SimpleNamespace(block_tables=[])

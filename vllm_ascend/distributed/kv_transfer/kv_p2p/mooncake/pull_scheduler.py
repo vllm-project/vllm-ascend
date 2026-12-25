@@ -586,6 +586,11 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         meta = MooncakeConnectorMetadata()
+        # V2 drops empty no-forward outputs. Relay producer ACKs through
+        # the workers on idle steps so delayed blocks drain before sleep
+        # even if no further inference request arrives.
+        if scheduler_output.total_num_scheduled_tokens == 0 and self._reqs_need_send:
+            meta.finished_sending = self._take_finished_sending()
 
         for (
             req_id,
@@ -716,16 +721,19 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         # P side: feed scheduler-received ACKs into vLLM's standard delayed
         # free path. Scheduler._update_from_kv_xfer_finished reads this same
         # KVConnectorOutput immediately after this hook returns.
-        finished_sending = (
-            self._sending_thread.get_and_clear_finished_requests() if self._sending_thread is not None else set()
-        )
-        if finished_sending:
-            for req_id in finished_sending:
-                self._reqs_need_send.pop(req_id, None)
+        if finished_sending := self._take_finished_sending():
             if connector_output.finished_sending is None:
                 connector_output.finished_sending = finished_sending
             else:
                 connector_output.finished_sending.update(finished_sending)
+
+    def _take_finished_sending(self) -> set[str]:
+        if self._sending_thread is None:
+            return set()
+        finished = self._sending_thread.get_and_clear_finished_requests()
+        for req_id in finished:
+            self._reqs_need_send.pop(req_id, None)
+        return finished
 
 
 __all__ = [

@@ -1577,8 +1577,10 @@ class NPUWorker(GPUWorker):
             # Reject rotating slots before upstream padding asserts dense layer strides.
             layout = self.cache_config.get_resolved_kv_cache_layout()
             eligible, reason = can_use_extensible_unified_kv_cache(kv_cache_config, layout, ())
-            if not eligible:
-                raise ValueError(f"Unsupported extensible KV cache: {reason}")
+            # PP stages can receive different tensor placements. All ranks must
+            # exit before the warmup block-count reduction if any cannot allocate.
+            if all_reduce_int(get_world_group().cpu_group, int(not eligible), torch.distributed.ReduceOp.MAX):
+                raise ValueError(f"Unsupported extensible KV cache: {reason or 'incompatible layout on another rank'}")
         super().initialize_from_config(kv_cache_config)
         if extensible:
             return
