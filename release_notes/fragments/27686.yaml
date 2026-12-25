@@ -1,0 +1,8 @@
+pr: 27686
+entries:
+  - category: performance
+    text: >-
+      Layerwise MemCache no longer rounds shared DCP shards up to 2 MiB.
+      The padding could mask underallocation from integer division when
+      averaging layer sizes. Summing the actual sizes avoids truncation.
+      Rebuild the affected KV pool before restarting readers and writers.

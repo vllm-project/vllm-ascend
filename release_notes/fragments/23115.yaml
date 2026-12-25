@@ -1,0 +1,14 @@
+pr: 23115
+entries:
+  - category: breaking
+    text: >-
+      Qwen4 and Qwen3.8-Flash-Next now use layer-outermost layouts for dense QSA.
+      Change `VLLM_KV_CACHE_LAYOUT` from `BLHNC` to `LBHNC` or from `BLNHC` to
+      `LBNHC` to avoid a startup error, or unset it for automatic selection.
+      HiSparse Decode still uses `BLNHC`.
+  - category: breaking
+    text: >-
+      When changing Qwen4 or Qwen3.8-Flash-Next MXFP V scales with a shared
+      KV cache, suspend the KV cache before reloading weights and wake it
+      afterwards. Changing these scales while the shared cache is resident
+      now raises an error to protect live GDN states.
