@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Own the shared Host lifetime without replacing Core worker methods."""
 
+import mmap
+from threading import Event
 from types import SimpleNamespace as NS
+from unittest.mock import MagicMock, sentinel
 
 import pytest
 import torch
@@ -225,6 +228,238 @@ def test_manager_rejects_foreign_host_pool():
 
     with pytest.raises(RuntimeError, match="manager-owned"):
         AscendHiSparseOffloadManager.from_host_pool(NS(registered=torch.empty(1)))
+
+
+@pytest.fixture
+def dp_transfer(monkeypatch, core_hisparse_backend):
+    import vllm.triton_utils as triton_utils
+    from vllm.config import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    from vllm_ascend.device import hardware_profile
+
+    monkeypatch.setattr(KVConnectorFactory, "_registry", {})
+    KVConnectorFactory.register_connector("HiSparseConnector", "vllm_ascend.hisparse.connector", "HiSparseConnector")
+    monkeypatch.setattr(triton_utils, "HAS_TRITON", True)
+    monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: NS(supports=lambda cap: True))
+    return KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 1}
+    )
+
+
+@pytest.mark.parametrize("case", ["missing", "multi", "memfabric", "core_override", "unsupported"])
+def test_dp_mapping_rejects_unsupported_worker_before_allocation(monkeypatch, dp_transfer, config, case):
+    from vllm_ascend.device import hardware_profile
+    from vllm_ascend.hisparse.backend import AscendHiSparseBackend
+
+    if case == "missing":
+        dp_transfer = None
+    elif case == "multi":
+        dp_transfer = config.kv_transfer_config
+    elif case == "memfabric":
+        dp_transfer.kv_connector_extra_config["transfer_backend"] = "memfabric"
+    elif case == "core_override":
+        dp_transfer.kv_connector_module_path = "vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector"
+    else:
+        monkeypatch.setattr(hardware_profile, "get_current_hardware_profile", lambda: NS(supports=lambda cap: False))
+    with pytest.raises(NotImplementedError, match="Triton" if case == "unsupported" else "standalone"):
+        AscendHiSparseBackend().open_dp_host_pool(
+            session=sentinel.session, layout=sentinel.layout, kv_transfer_config=dp_transfer
+        )
+
+
+@pytest.mark.parametrize("failure", [None, "registration", "notification", "rollback"])
+def test_dp_mapping_registers_one_acl_range(monkeypatch, dp_transfer, tmp_path, failure):
+    core = pytest.importorskip("vllm.v1.hisparse.host_mapping")
+    from vllm.v1.kv_cache_interface import KVCacheBlockSpan
+
+    from vllm_ascend import cpu_binding
+    from vllm_ascend.hisparse.backend import AscendHiSparseBackend
+
+    calls: list[str | tuple[str, int]] = []
+
+    def release():
+        if failure == "rollback" and calls[-1] == "pinned":
+            calls.append("retry")
+            raise RuntimeError("unregister failed")
+        calls.append("release")
+
+    def register(tensor):
+        if failure == "registration":
+            raise RuntimeError("ACL registration failed")
+        calls.append(("register", tensor.nbytes))
+        return NS(tensor=tensor, close=release)
+
+    def notify():
+        calls.append("pinned")
+        if failure:
+            raise RuntimeError("notification failed")
+
+    monkeypatch.setattr(host_pool, "MappedHostTensor", register)
+    monkeypatch.setattr(cpu_binding, "register_pinned_host_memory", notify)
+    session = core.HiSparseHostPoolSession(str(tmp_path), 0, 2)
+    page = mmap.PAGESIZE
+    segments = tuple(KVCacheBlockSpan(1, i * 2 * page, page, page) for i in range(2))
+    layout = core.HiSparseHostLayout(2, 4 * page, 4 * page, segments, b"test")
+
+    def open_pool():
+        return AscendHiSparseBackend().open_dp_host_pool(session=session, layout=layout, kv_transfer_config=dp_transfer)
+
+    if failure == "rollback":
+        with pytest.raises(core.HostMappingCleanupError, match="unregister failed") as error:
+            open_pool()
+        error.value.mapping.close()
+        assert calls == [("register", 4 * page), "pinned", "retry", "release"]
+        return
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            open_pool()
+    else:
+        mapping = open_pool()
+        try:
+            assert len(mapping.registration_tensors) == 1 and mapping.registration_tensors[0] is mapping.registered
+            registration = getattr(mapping.registered, "_hisparse_registration", None)
+            assert registration is not None and registration.tensor is mapping.registered
+            del registration
+        finally:
+            mapping.close()
+    assert calls == ([] if failure == "registration" else [("register", 4 * page), "pinned", "release"])
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "fail"])
+def test_dp_mapping_uses_worker_local_aiv_addresses(monkeypatch, dp_transfer, config, mode):
+    """Use real Core descriptors and completion queues even on versions without the mmap API."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as core_worker
+    from vllm.v1.hisparse.types import HiSparsePageTransfer
+
+    from vllm_ascend.hisparse import backend
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+    from vllm_ascend.ops.triton import batch_memcpy
+
+    recorded: list[object] = []
+    completed = False
+    empty = torch.empty
+    pinned: list[torch.Size] = []
+
+    def cpu_empty(*args, pin_memory=False, **kw):
+        result = empty(*args, **kw)
+        if pin_memory and result.ndim == 2:
+            pinned.append(result.shape)
+        return result
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(torch, "npu", MagicMock(), raising=False)
+    monkeypatch.setattr(torch, "Stream", MagicMock)
+    monkeypatch.setattr(torch, "Event", lambda: NS(record=recorded.append, query=lambda: completed))
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: sentinel.compute)
+    config.kv_transfer_config = dp_transfer
+    config.scheduler_config = NS(max_num_batched_tokens=8)
+    config.kernel_config = NS(enable_jit_warmup=False)
+    config.num_lookahead_tokens = 0
+    page = 32
+    mapped_base = 1 << 40
+    host = torch.empty(4 * page, dtype=torch.int8)
+    registration = NS(device="cpu", address_of=lambda view: mapped_base)
+    monkeypatch.setattr(host, "_hisparse_registration", registration, raising=False)
+    device = torch.empty((4, 2, page // 2), dtype=torch.int8)
+    pool = NS(vllm_config=config)
+    runtime = NS(
+        host_pool=pool,
+        host_cache=host.view(8, -1),
+        device_group_index=0,
+        request_state_indices=torch.zeros(1, dtype=torch.int32),
+        is_group_leader=False,
+    )
+    handle = NS(
+        runtime=runtime,
+        slot_mapping=torch.empty(1),
+        view=NS(cache=device, block_size=2),
+        draft_layer=False,
+        residency=None,
+    )
+    shared = backend.AscendHiSparseBackend()
+    monkeypatch.setattr(backend, "get_hisparse_backend", lambda: shared)
+    monkeypatch.setattr(core_worker, "get_hisparse_backend", lambda: shared)
+    worker = AscendHiSparseConnectorWorker(config, sentinel.cache)
+    worker.initialize([handle], ["source"], 1, 4, device.device, [])
+    assert worker.backend is shared
+    pool.dp_mapping = NS(registered=host)
+    worker._init_dma()
+    local = worker.backend
+    assert local is not shared
+    local._D2H_BATCH_LIMIT = 2
+
+    calls: list[tuple[list[int], list[int], list[int]]] = []
+    restoring, resume = Event(), Event()
+
+    def submit(src, dst, sizes, **kwargs):
+        if mode == "async" and src[0] == mapped_base + page:
+            restoring.set()
+            assert resume.wait(10)
+        if mode == "fail" and calls:
+            raise RuntimeError("submit failed")
+        calls.append((src.tolist(), dst.tolist(), sizes.tolist()))
+
+    kernel = MagicMock()
+    kernel.__getitem__.return_value.side_effect = submit
+    monkeypatch.setattr(batch_memcpy, "batch_memcpy_kernel", kernel)
+    transfers = [HiSparsePageTransfer(i, i, (i,)) for i in (1, 2, 3)]
+    offsets = torch.arange(1, 4) * page
+    sizes = torch.full_like(offsets, page)
+    device_ptrs = device.data_ptr() + offsets
+    host_ptrs = host.data_ptr() + offsets
+    with pytest.raises(ValueError, match="outside"):
+        local.swap_blocks_batch(device_ptrs, host_ptrs + 1, sizes)
+    assert not calls
+    if mode == "fail":
+        with pytest.raises(RuntimeError, match="submit failed"):
+            worker._enqueue_transfers(transfers)
+        assert worker.take_transfer_updates() == ([], [])
+        worker._init_dma()
+        with pytest.raises(RuntimeError, match="previously failed"):
+            worker._enqueue_transfers(transfers)
+        pool.dp_mapping = NS(registered=host)
+        with pytest.raises(RuntimeError, match="previously failed"):
+            worker._init_dma()
+        assert worker.backend is local and len(calls) == 1
+        assert local.has_failed_dma and not shared.has_failed_dma
+        return
+
+    restores = [HiSparsePageTransfer(i + 3, i, (i,), True) for i in (1, 2, 3)]
+    with pytest.raises(ValueError, match="outside"), local.host_to_device_dma():
+        local.swap_blocks_batch(device_ptrs, host_ptrs, sizes)
+    pinned.clear()
+    if mode == "async":
+        worker.async_restore = True
+        worker._restore_pages(restores)
+        try:
+            assert restoring.wait(10)
+            worker._enqueue_transfers(transfers)
+        finally:
+            resume.set()
+            worker._restore_executor.shutdown()
+        worker._restore_futures[0].result()
+    else:
+        worker._enqueue_transfers(transfers)
+        worker._restore_pages(restores)
+    assert pinned == [(3, 3), (3, 3)]
+    translated = mapped_base + offsets
+    assert calls == [
+        (a.tolist(), b.tolist(), n.tolist())
+        for src, dst in ((device_ptrs, translated), (translated, device_ptrs))
+        for a, b, n in zip(src.split(2), dst.split(2), sizes.split(2), strict=True)
+    ]
+    spill = worker._pending_dma_descriptors[0]
+    restore = (worker._restore_worker if mode == "async" else worker)._pending_dma_descriptors[-1]
+    assert torch.equal(spill[1].dst, host_ptrs) and torch.equal(restore[1].src, host_ptrs)
+    assert recorded == [worker.dma_stream, worker.dma_stream, sentinel.compute, sentinel.compute]
+    ids = list(range(1, 7))
+    assert worker.take_transfer_updates() == (ids[3:] + ids[:3] if mode == "async" else ids, [])
+    completed = True
+    assert worker.take_transfer_updates() == ([], ids)
+    pool.dp_mapping = None
+    worker._init_dma()
+    assert worker.backend is shared
 
 
 @pytest.mark.usefixtures("core_hisparse_backend")

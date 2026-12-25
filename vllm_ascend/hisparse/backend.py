@@ -11,11 +11,13 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import logger
-from vllm.v1.hisparse.backend import HiSparseBackend
+from vllm.v1.hisparse.backend import HiSparseBackend, get_hisparse_backend
 
 from vllm_ascend.utils import get_aux_stream, vllm_version_is
 
 if TYPE_CHECKING:
+    from vllm.config import KVTransferConfig
+    from vllm.v1.hisparse import host_mapping
     from vllm.v1.hisparse.runtime import HiSparseIndexGroup, HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -26,6 +28,16 @@ if TYPE_CHECKING:
 def initialize_worker_dma(worker) -> None:
     from vllm_ascend.hisparse.recycled_invalidate import RecycledGroupInvalidator
 
+    # Core caches the platform backend process-wide. Only a mapped worker
+    # needs a local transfer backend. Older Core pools lack dp_mapping.
+    mapping = getattr(worker.cache_handles[0].runtime.host_pool, "dp_mapping", None)
+    previous = worker.backend.mapping if isinstance(worker.backend, _MappedTransferBackend) else None
+    if previous is not mapping:
+        if not isinstance(worker.backend, AscendHiSparseBackend):
+            raise TypeError("DP-shared HiSparse requires the Ascend backend")
+        if worker.backend.has_failed_dma:
+            raise RuntimeError("HiSparse DMA submission previously failed. Restart this worker before rebinding.")
+        worker.backend = _MappedTransferBackend(mapping) if mapping is not None else get_hisparse_backend()
     if worker.is_host_writer:
         # Core stages int64 slots; the Ascend slot producer uses int32.
         staging = worker._slot_mapping_staging
@@ -152,10 +164,14 @@ class AscendHiSparseBackend(HiSparseBackend):
     _D2H_BATCH_LIMIT = 2047
 
     def __init__(self) -> None:
-        self._failed_dma_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        self._failed_dma_batches: list[tuple[torch.Tensor, ...]] = []
         self._dma_restore: ContextVar[tuple[bool, MappedHostTensor | None]] = ContextVar(
             "hisparse_dma_restore", default=(False, None)
         )
+
+    @property
+    def has_failed_dma(self) -> bool:
+        return bool(self._failed_dma_batches)
 
     @contextmanager
     def host_to_device_dma(self, mapping: MappedHostTensor | None = None):
@@ -200,6 +216,50 @@ class AscendHiSparseBackend(HiSparseBackend):
         registration = tensor._hisparse_registration
         registration.close()
         del tensor._hisparse_registration
+
+    def open_dp_host_pool(
+        self,
+        *,
+        session: host_mapping.HiSparseHostPoolSession,
+        layout: host_mapping.HiSparseHostLayout,
+        kv_transfer_config: KVTransferConfig | None,
+    ) -> host_mapping.HiSparseHostMapping:
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+        from vllm.triton_utils import HAS_TRITON
+
+        from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+        from vllm_ascend.hisparse.connector import HiSparseConnector
+        from vllm_ascend.hisparse.host_pool import _uses_memfabric
+
+        # A module override can resolve the same name to Core's worker, which
+        # would submit CPU addresses to SDMA instead of mapped addresses to AIV.
+        if (
+            isinstance(self, AscendSharedHostHiSparseBackend)
+            or kv_transfer_config is None
+            or kv_transfer_config.kv_connector != "HiSparseConnector"
+            or _uses_memfabric(kv_transfer_config)
+            or KVConnectorFactory.get_connector_class(kv_transfer_config) is not HiSparseConnector
+        ):
+            raise NotImplementedError("DP sharing requires standalone Ascend HiSparseConnector without MemFabric")
+        if not HAS_TRITON or not get_current_hardware_profile().supports(HardwareCapability.TRITON_BATCH_MEMCPY):
+            raise NotImplementedError("DP-shared HiSparse requires Ascend Triton batch memcpy")
+
+        from vllm.v1.hisparse import host_mapping
+
+        from vllm_ascend.cpu_binding import register_pinned_host_memory
+
+        # Keep one ACL mapping for address_of() across all layers.
+        mapping = host_mapping.open_mmap_host_pool(session, layout, backend=self)
+        try:
+            register_pinned_host_memory()
+        except BaseException:
+            # Core takes ownership only when this method returns.
+            try:
+                mapping.close()
+            except BaseException as error:
+                raise host_mapping.HostMappingCleanupError(mapping, error) from error
+            raise
+        return mapping
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
         from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
@@ -343,3 +403,53 @@ class AscendSharedHostHiSparseBackend(AscendHiSparseBackend):
     """Expose shared Host support during Core cache planning."""
 
     supports_shared_host_pool = True
+
+
+class _MappedTransferBackend(AscendHiSparseBackend):
+    """Use AIV addresses for file-backed KV. CPU pointers may fail with SDMA."""
+
+    def __init__(self, mapping: host_mapping.HiSparseHostMapping) -> None:
+        super().__init__()
+        self.mapping = mapping
+
+    def swap_blocks_batch(self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor) -> None:
+        from vllm_ascend.ops.triton.batch_memcpy import batch_memcpy_kernel
+
+        if self.has_failed_dma:
+            raise RuntimeError("HiSparse mapped transfer previously failed. Restart this worker.")
+        restoring, imported = self._dma_restore.get()
+        if imported is not None:
+            raise ValueError("Cannot use MemFabric with a DP-shared HiSparse pool")
+        if any(
+            t.device.type != "cpu" or t.dtype != torch.int64 or t.ndim != 1 or t.shape != sizes.shape
+            for t in (src, dst, sizes)
+        ):
+            raise ValueError("HiSparse requires equal-length int64 CPU descriptor arrays")
+        if not sizes.numel():
+            return
+
+        host = self.mapping.registered
+        registration: MappedHostTensor | None = getattr(host, "_hisparse_registration", None)
+        if registration is None:
+            raise RuntimeError("Missing HiSparse AIV host registration")
+        base = registration.address_of(host)
+        # Spill and restore can overlap. Use a separate pinned table per
+        # submission so torch_npu tracks its lifetime on the copying stream.
+        table = torch.empty((3, sizes.numel()), dtype=torch.int64, device="cpu", pin_memory=True)
+        torch.stack((src, dst, sizes), out=table)
+        offsets = table[0 if restoring else 1]
+        offsets.sub_(host.data_ptr())
+        if ((sizes <= 0) | (offsets < 0) | (offsets > host.nbytes - sizes)).any():
+            raise ValueError("HiSparse transfer outside the DP host mapping")
+        offsets.add_(base)
+        device_table = torch.empty_like(table, device=registration.device)
+        try:
+            device_table.copy_(table, non_blocking=True)
+            # Bound the grid and stay on Core's current stream. Its existing
+            # event covers both descriptor upload and all KV writes.
+            for chunk in device_table.split(self._D2H_BATCH_LIMIT, dim=1):
+                batch_memcpy_kernel[(chunk.size(1),)](chunk[0], chunk[1], chunk[2], BLOCK_SIZE=2048)
+        except BaseException:
+            # Earlier chunks may be in flight without a completion event.
+            self._failed_dma_batches.append((table, device_table))
+            raise
