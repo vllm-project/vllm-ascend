@@ -119,6 +119,19 @@ def test_split_topk_lse(rows, k, v):
         x[3] = -3
         x[3, np.linspace(0, v - 1, 12, dtype=int)] = 16
         x[3, -2] = 17
+    scores, ids, lse, origin = run_split(ops, tl, x, splits, block, k)
+    expected = np.argsort(-x, axis=1, kind="stable")[:, :k]
+    np.testing.assert_array_equal(ids, expected)
+    if rows == 8:
+        np.testing.assert_array_equal(ids[2], np.arange(k))
+        np.testing.assert_array_equal(ids[3], np.r_[v - 2, np.linspace(0, v - 1, 12, dtype=int)[: k - 1]])
+    np.testing.assert_array_equal(origin, 0)
+    np.testing.assert_allclose(lse, np.log(np.exp(x.astype(np.float64)).sum(1)), rtol=1e-6)
+    np.testing.assert_array_equal(scores, np.take_along_axis(x, expected, axis=1) - lse[:, None])
+
+
+def run_split(ops, tl, x, splits, block, k):
+    rows, v = x.shape
     pm, ps = (np.empty(rows * splits, np.float32) for _ in range(2))
     pv = np.empty(rows * splits * k, np.float32)
     pi = np.empty(rows * splits * k, np.int32)
@@ -131,20 +144,57 @@ def test_split_topk_lse(rows, k, v):
         tl.pid = (row,)
         ops._merge_topk_lse(
             *map(Pointer, (pm, ps, pv, pi, scores, ids, lse, origin)),
+            v,
             splits,
             1 << (splits - 1).bit_length(),
             k,
             1 << (splits * k - 1).bit_length(),
             True,
         )
-    expected = np.argsort(-x, axis=1, kind="stable")[:, :k]
-    np.testing.assert_array_equal(ids, expected)
-    if rows == 8:
-        np.testing.assert_array_equal(ids[2], np.arange(k))
-        np.testing.assert_array_equal(ids[3], np.r_[v - 2, np.linspace(0, v - 1, 12, dtype=int)[: k - 1]])
+    return scores, ids, lse, origin
+
+
+@pytest.mark.parametrize("m", [1, 2, 8, 16])
+def test_split_dummy_capture(m):
+    tl = Language()
+    ops = methods(
+        TREE / "topk_lse_v2.py",
+        ["_split_geometry", "_choose_splits_block", "_candidate_key", "_split_topk_lse", "_merge_topk_lse"],
+        tl=tl,
+    )
+    v, k = 129280, 8
+    splits, block = ops._split_geometry(m, v, k)
+    # Exercise one independent row at each root/frontier split geometry.
+    x = np.zeros((3, v), np.float32)
+    x[0] = np.nan
+    x[1] = -np.inf
+    x[2, 0] = np.nan
+    scores, ids, lse, origin = run_split(ops, tl, x, splits, block, k)
+    assert ((ids >= 0) & (ids < v)).all()
+    np.testing.assert_array_equal(ids, np.arange(k)[None, :] + np.array([[0], [0], [1]]))
     np.testing.assert_array_equal(origin, 0)
-    np.testing.assert_allclose(lse, np.log(np.exp(x.astype(np.float64)).sum(1)), rtol=1e-6)
-    np.testing.assert_array_equal(scores, np.take_along_axis(x, expected, axis=1) - lse[:, None])
+    np.testing.assert_allclose(lse, np.log([v, v, v - 1]), rtol=1e-6)
+    np.testing.assert_array_equal(scores, np.broadcast_to(-lse[:, None], scores.shape))
+
+
+@pytest.mark.parametrize("invalid", [-1, 129280, 2147483647])
+def test_merge_rejects_invalid_partial_id(invalid):
+    tl = Language()
+    tl.pid = (0,)
+    ops = methods(TREE / "topk_lse_v2.py", ["_merge_topk_lse"], tl=tl)
+    ids = np.full(1, -99, np.int64)
+    buffers = (
+        np.zeros(1, np.float32),
+        np.ones(1, np.float32),
+        np.zeros(1, np.float32),
+        np.array([invalid], np.int32),
+        np.empty(1, np.float32),
+        ids,
+        np.empty(1, np.float32),
+        np.empty(1, np.int64),
+    )
+    ops._merge_topk_lse(*map(Pointer, buffers), 129280, 1, 1, 1, 16, False)
+    assert ids[0] == 0
 
 
 @pytest.mark.parametrize("max_q,bh", [(8, 4), (9, 2), (16, 2)])
@@ -328,9 +378,15 @@ def test_capture_uses_preallocated_workspace():
         TREE / "topk_lse_v2.py", ["reserve_candidates", "_get_lse_workspace"], torch=torch, _LSE_WORKSPACES={}
     )
     ws = ops.reserve_candidates(device, 8, 8, 6)
+    root = ops.reserve_candidates(device, 2, 8, 24)
+    frontier = ops.reserve_candidates(device, 16, 8, 3)
+    assert root is not frontier
+    assert any(call.args[0] == (16, 3, 8) for call in torch.empty.call_args_list)
     npu.is_current_stream_capturing = lambda: True
     torch.empty.reset_mock()
     assert ops.reserve_candidates(device, 8, 8, 6) is ws
+    assert ops.reserve_candidates(device, 2, 8, 24) is root
+    assert ops.reserve_candidates(device, 16, 8, 3) is frontier
     npu.current_stream = lambda device: NS(npu_stream=8)
     assert ops.reserve_candidates(device, 8, 8, 6) is None
     torch.empty.assert_not_called()
@@ -347,19 +403,23 @@ def test_hc_row_delayed_collapse_with_masked_nan(live):
     def store(dst, off, v, *args, **kwargs):
         dst[off : off + 64] = v
 
+    def destructive_madd(lhs, rhs, acc, mask):
+        lhs[:] = lhs.astype(np.float64) * rhs + acc
+        return lhs
+
     reg = NS(
         create_mask=lambda *args, **kwargs: True,
         vreinterpret=lambda a, t: a.view(t),
         vload=lambda a, off: a[off : off + 256 // a.itemsize],
         vbitwise_and=lambda a, b, mask: a & b,
-        vdup=lambda a, mask: np.ravel(a)[0],
+        vdup=lambda a, mask: np.full(64, np.ravel(a)[0], dtype=np.float32),
         vdups=lambda a, t, mask: t(a),
         veqs=lambda a, b, mask: a == b,
         varange=lambda start, t: np.arange(64, dtype=t),
         vreduce_sum=lambda x, mask: x.sum(),
         vselect=lambda a, b, cond_mask: np.where(cond_mask, a, b),
         vmul=lambda a, b, mask: a * b,
-        vmadd=lambda x, w, acc, mask: (x.astype(np.float64) * w + acc).astype(np.float32),
+        vmadd=destructive_madd,
         vadd=lambda a, b, mask: a + b,
         vstore_pack=store,
         vcast=lambda a, *args, **kwargs: a,
@@ -392,7 +452,9 @@ def test_hc_row_delayed_collapse_with_masked_nan(live):
         mix[:base] = np.nan
         mix[base + 4 :] = np.nan
     comb[16:] = np.nan
+    original = old.copy()
     ops._post_row(x, old.ravel(), out.ravel(), pre, post, flags, comb, collapsed, base)
+    np.testing.assert_array_equal(old, original)
     expected = np.zeros_like(out)
     for i in (0, 3, 1, 2):
         expected[:] = expected + comb[4 * i : 4 * i + 4, None].astype(np.float64) * old[i]
@@ -406,7 +468,7 @@ def test_hc_row_delayed_collapse_with_masked_nan(live):
     np.testing.assert_array_equal(collapsed, narrow(y))
 
 
-@pytest.mark.parametrize("requests,tokens,rows", [(4, 32, 4), (None, 6, 6), (None, 32, 8)])
+@pytest.mark.parametrize("requests,tokens,rows", [(1, 8, 1), (2, 16, 2), (4, 32, 4), (None, 6, 6), (None, 32, 8)])
 def test_dflash_capture_descriptor(monkeypatch, requests, tokens, rows):
     reserve = Mock()
     geometry = methods(TREE / "topk_lse_v2.py", ["_split_geometry", "_choose_splits_block"])

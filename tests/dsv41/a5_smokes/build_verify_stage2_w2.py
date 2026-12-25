@@ -305,8 +305,33 @@ def build_and_check_kv(opts):
     check(KV_OP, actual, stock_kv(args, opts.eps), "KV Parameter graph")
 
 
+def verify_dummy_topk():
+    v = 129280
+    for requests in (2, 1):
+        for parents in (1, 8):
+            x = torch.empty((requests, parents, v), dtype=torch.bfloat16, device="npu")
+            call = partial(split._fused_candidates, x, 8, False)
+            for mode in ("nan", "negative_inf", "one_nan"):
+                if mode == "one_nan":
+                    x.zero_()
+                    x[..., 0] = float("nan")
+                else:
+                    x.fill_(float("nan") if mode == "nan" else -torch.inf)
+                label = f"DSpark dummy requests={requests} parents={parents} {mode}"
+                scores, ids, _, lse = call()
+                expected = torch.arange(8, device=x.device, dtype=torch.int64) + int(mode == "one_nan")
+                exact((ids,), (expected.expand_as(ids),), label)
+                if not (torch.isfinite(scores).all() and torch.isfinite(lse).all()):
+                    raise AssertionError(label)
+                # Force the fused path on the recording stream, with the
+                # same keep_origin_chain=False setting as DSpark.
+                verify_replay(lambda call=call: call()[:2], (scores, ids), label)
+                print("PASS", label, flush=True)
+
+
 def verify_topk(opts):
-    for m in (1, 8, 32, 33, 64, 88, 96):
+    verify_dummy_topk()
+    for m in (1, 2, 8, 16, 32, 33, 64, 88, 96):
         x = torch.randn((1, m, 129280), generator=torch.Generator().manual_seed(m)).bfloat16().npu()
         call = partial(split.select_candidates_topk_lse_v2, x, 8, keep_origin_chain=True)
         for tied in (None, False, True):
@@ -408,7 +433,9 @@ def main():
     opts.sinkhorn = int(config.get("hc_sinkhorn_iters", 20))
     opts.hc_eps = float(config.get("hc_eps", 1e-6))
     torch.npu.set_device(0)
-    print("Wave S2.4 / S3", torch.npu.get_device_name(0), artifact_path(HC_OP, H), flush=True)
+    # Exercise the opt-in HC wrapper in this standalone process only.
+    os.environ["VLLM_ASCEND_CBD_HC_POST_NORM"] = "1"
+    print("Wave S3.1", torch.npu.get_device_name(0), artifact_path(HC_OP, H), flush=True)
     failed = []
     for label, run in (
         ("HC", partial(build_and_check_hc, opts)),

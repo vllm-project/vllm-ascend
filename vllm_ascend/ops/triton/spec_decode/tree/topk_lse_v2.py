@@ -36,10 +36,15 @@ if triton is not None:
             cols = off + tl.arange(0, BLOCK)
             mask = cols < end
             x = tl.load(X + base + cols, mask, other=-float("inf")).to(tl.float32)
+            # A NaN can win the signed key but cannot equal itself at merge.
+            # Exclude nonfinite dummy logits from both the key and the LSE.
+            magnitude = x.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+            x = tl.where(magnitude < 0x7F800000, x, -float("inf"))
             # Keep the split geometry and FP32 reduction order of the baseline.
             nm = tl.maximum(acc_m, tl.max(x, axis=0))
-            scale = tl.where(acc_m == -float("inf"), 0.0, tl.exp(acc_m - nm))
-            terms = tl.where(mask & (nm != -float("inf")), tl.exp(x - nm), 0.0)
+            shift = tl.where(nm == -float("inf"), 0.0, nm)
+            scale = tl.where(acc_m == -float("inf"), 0.0, tl.exp(acc_m - shift))
+            terms = tl.where(mask & (nm != -float("inf")), tl.exp(x - shift), 0.0)
             acc_s = acc_s * scale + tl.sum(terms, axis=0)
             acc_m = nm
             keys = tl.where(mask, _candidate_key(x, cols - start), 2147483647)
@@ -68,6 +73,7 @@ if triton is not None:
         Ids,
         Lse,
         Origin,
+        V,
         S: tl.constexpr,
         PAD: tl.constexpr,
         K: tl.constexpr,
@@ -79,8 +85,12 @@ if triton is not None:
         pm = tl.load(PM + row * S + split, split < S, other=-float("inf"))
         ps = tl.load(PS + row * S + split, split < S, other=0.0)
         gm = tl.max(pm, axis=0)
-        terms = tl.where((split < S) & (pm != -float("inf")), ps * tl.exp(pm - gm), 0.0)
-        lse = gm + tl.log(tl.sum(terms, axis=0))
+        # Treat an entirely invalid capture row as uniform zero logits.
+        empty = gm == -float("inf")
+        shift = tl.where(empty, 0.0, gm)
+        terms = tl.where((split < S) & (pm != -float("inf")), ps * tl.exp(pm - shift), 0.0)
+        total = tl.where(empty, V * 1.0, tl.sum(terms, axis=0))
+        lse = shift + tl.log(total)
         tl.store(Lse + row, lse)
         lane = tl.arange(0, C)
         offsets = row * S * K + lane
@@ -89,8 +99,11 @@ if triton is not None:
         for j in tl.static_range(K):
             value = tl.max(vals, axis=0)
             token = tl.min(tl.where(vals == value, ids, 2147483647), axis=0)
-            tl.store(Ids + row * K + j, token.to(tl.int64))
-            tl.store(Scores + row * K + j, value - lse)
+            # DSpark feeds IDs straight into markov_embed. Never publish
+            # the no-match sentinel or an invalid partial index.
+            safe_token = tl.where((token >= 0) & (token < V), token, j)
+            tl.store(Ids + row * K + j, safe_token.to(tl.int64))
+            tl.store(Scores + row * K + j, tl.where(empty, 0.0, value) - lse)
             vals = tl.where(ids == token, -float("inf"), vals)
             ids = tl.where(ids == token, 2147483647, ids)
         if KEEP:
@@ -266,6 +279,7 @@ def _fused_candidates(logits, k, keep):
         ids,
         lse,
         origin,
+        v,
         splits,
         triton.next_power_of_2(splits),
         k,

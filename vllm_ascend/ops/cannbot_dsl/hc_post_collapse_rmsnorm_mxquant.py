@@ -26,7 +26,8 @@ def _coefficient(values, index, full):
 
 @jit
 def _madd(acc, x, w, full):
-    return reg.vmadd(x, w, acc, mask=full)
+    # vmadd overwrites its first operand. Only the broadcast coefficient is dead.
+    return reg.vmadd(w, x, acc, mask=full)
 
 
 @jit

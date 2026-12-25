@@ -277,6 +277,7 @@ def test_bf16_ulp_order(cbd, monkeypatch):
 
 
 def test_preload_before_capture(cbd, monkeypatch):
+    monkeypatch.setenv("VLLM_ASCEND_CBD_HC_POST_NORM", "1")
     load = Mock(side_effect=lambda path: Mock())
     monkeypatch.setitem(sys.modules, "cannbot_dsl", NS(load=load))
     cbd.loader._ready = lambda _: True
@@ -326,7 +327,7 @@ def test_extra_context_blocks_first_load(cbd, monkeypatch):
     load.assert_not_called()
     ctx.additional_kwargs["capturing"] = False
     cbd.loader.preload_all()
-    assert load.call_count == 6
+    assert load.call_count == 5
     ctx.additional_kwargs["capturing"] = True
     assert cbd.lookup("rmsnorm_mxquant", 5120) is load.return_value
 
@@ -596,6 +597,8 @@ def test_hc_mask_fallback_and_mx_outputs(cbd, monkeypatch):
     fn = Mock()
     cbd.lookup = Mock(return_value=fn)
     mask = Tensor((16,), "bool")
+    assert cbd.hc_post_norm(x, r, mixes, norm, mask) is None
+    monkeypatch.setenv("VLLM_ASCEND_CBD_HC_POST_NORM", "1")
     out = cbd.hc_post_norm(x, r, mixes, norm, mask)
     assert [v.shape for v in out] == [(16, 4, 5120), (16, 5120), (16, 5120), (16, 80, 2)]
     pre, post, flags = fn.call_args.args[2:5]
