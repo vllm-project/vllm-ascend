@@ -8,5 +8,5 @@ entries:
       and unquantized weights. On an Ascend A3 server (910_9362, 4 cards,
       DP2xTP2) running Qwen3-30B-A3B W4A8 with `step_interval=2`, the
       per-layer commit time
-      drops by about 39%; the gain scales with how often rearrangement
+      drops by about 34%; the gain scales with how often rearrangement
       runs. No configuration change is needed.
