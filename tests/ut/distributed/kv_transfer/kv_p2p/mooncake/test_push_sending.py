@@ -173,7 +173,9 @@ def wait_for_completions(worker):
 
 @pytest.fixture
 def worker(monkeypatch, request):
-    spec = Mock(spec=AttentionSpec, dcp_sharded=True)
+    spec = Mock(spec=push_worker.AttentionSpec)
+    spec.sliding_window = None
+    spec.is_circular = False
     config = SimpleNamespace(
         speculative_config=None,
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="test")),
@@ -1717,7 +1719,7 @@ def test_layer_transfer_vector_addresses(mode):
     name = "model.layers.0.attn"
     worker._layer_indices = {name: 0}
     worker.layer_name_to_spec_index = {name: 0}
-    spec_type = push_worker.MLAAttentionSpec if mode == "whole" else AttentionSpec
+    spec_type = push_worker.MLAAttentionSpec if mode == "whole" else push_worker.AttentionSpec
     worker.kv_cache_specs = [Mock(spec=spec_type, is_circular=False)]
     worker.transfer_metadata = replace(
         descriptor(),
@@ -1787,8 +1789,9 @@ def test_qsa_compressed_push_request_accepts_prefill_only_pcp(
     worker.dcp_rank = 0
     worker._layer_indices = {layer_name: 0}
     worker.layer_name_to_spec_index = {layer_name: 0}
-    worker.kv_cache_specs = [make_attention_spec(manager_block_size)]
-    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(worker.kv_cache_specs[0])])
+    worker.kv_cache_specs = [
+        Mock(spec=push_worker.AttentionSpec, sliding_window=None, is_circular=False, dcp_sharded=False)
+    ]
     worker.transfer_metadata = replace(
         descriptor(layer_name),
         block_size=manager_block_size,
