@@ -255,7 +255,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
     def __init__(self, config: StairConfig | None = None) -> None:
         if config is None:
             active = ascend_config._ASCEND_CONFIG
-            config = active.eplb_config.stair_config if active is not None else StairConfig()
+            stair_cfg = getattr(getattr(active, "eplb_config", None), "stair_config", None)
+            config = stair_cfg if stair_cfg is not None else StairConfig()
         self.config = config
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None

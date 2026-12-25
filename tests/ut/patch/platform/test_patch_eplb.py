@@ -12,13 +12,16 @@ import torch
 from vllm.config import EPLBConfig, ParallelConfig, VllmConfig
 from vllm.config import parallel as parallel_module
 from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
+from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.platforms import current_platform
 from vllm.v1.executor.multiproc_executor import WorkerProc
 
 from tests.ut.distributed.eplb.test_hixl_communicator import _shared_models
-from vllm_ascend.ascend_config import EplbConfig
+from vllm_ascend import ascend_config
+from vllm_ascend.ascend_config import EplbConfig, StairConfig
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
@@ -1252,12 +1255,6 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
 
 
 def test_upstream_eplb_state_creates_default_stair_policy(monkeypatch):
-    from vllm.distributed.eplb.eplb_state import EplbState
-
-    from vllm_ascend import ascend_config
-    from vllm_ascend.ascend_config import StairConfig
-    from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
-
     with _npu_parallel_config_platform():
         parallel_config = ParallelConfig(
             tensor_parallel_size=2,
@@ -1273,6 +1270,11 @@ def test_upstream_eplb_state_creates_default_stair_policy(monkeypatch):
     default_state = EplbState(parallel_config, torch.device("cpu"))
     assert isinstance(default_state.policy, StairEplbPolicy)
     assert default_state.policy.config == StairConfig()
+
+    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", SimpleNamespace(eplb_config=None))
+    partial_stub_state = EplbState(parallel_config, torch.device("cpu"))
+    assert isinstance(partial_stub_state.policy, StairEplbPolicy)
+    assert partial_stub_state.policy.config == StairConfig()
 
     custom_stair = StairConfig(load_window_bins=32)
     monkeypatch.setattr(
