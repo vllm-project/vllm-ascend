@@ -1268,6 +1268,44 @@ def test_compressed_qsa_large_pages_require_explicit_block_size_under_kv_transfe
         assert layer.get_attn_backend() is expected_backend
 
 
+@pytest.mark.parametrize(
+    ("role", "explicit_size", "dcp_size", "keys_per_page"),
+    [
+        (None, None, 1, 128),
+        ("kv_producer", None, 1, 128),
+        ("kv_consumer", None, 1, 128),
+        ("kv_consumer", 128, 1, 32),
+        ("kv_consumer", 1024, 1, 128),
+        ("kv_consumer", None, 2, 32),
+    ],
+)
+def test_int8_indexer_page_negotiation(role, explicit_size, dcp_size, keys_per_page):
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    transfer = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role) if role else None
+    groups, config = _qsa_page_test_config(
+        explicit_size or 128, user_specified_block_size=explicit_size is not None, kv_transfer_config=transfer
+    )
+    config.parallel_config.decode_context_parallel_size = dcp_size
+    cache = qsa.AscendQSACompressedKeyCache(
+        head_size=132,
+        dtype=torch.int8,
+        prefix=groups[2].layer_names[0],
+        cache_config=config.cache_config,
+        compress_ratio=4,
+        vllm_config=config,
+    )
+    if explicit_size is None and dcp_size == 1:
+        backend = cache.get_attn_backend()
+        assert not backend.supports_block_size(1152)
+        assert backend.supports_block_size(1536)
+        config.cache_config.block_size = 1536
+    kernel_size = select_common_block_size(config.cache_config.block_size, [cache.get_attn_backend()])
+    assert kernel_size // cache.compress_ratio == keys_per_page
+
+
 def test_large_page_gate_accepts_config_without_kv_transfer_field() -> None:
     # Upstream UT fixtures build SimpleNamespace configs that only carry
     # cache_config and compilation_config; a missing kv_transfer_config must
