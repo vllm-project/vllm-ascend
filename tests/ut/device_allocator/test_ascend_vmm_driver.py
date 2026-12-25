@@ -3,7 +3,7 @@
 
 import ctypes
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from vllm_ascend.device_allocator import vmm_driver as vmm
 
@@ -37,11 +37,10 @@ class TestAscendVmmDriver(unittest.TestCase):
             return 0
 
         self.lib.aclrtReserveMemAddress.side_effect = reserve
-        size = 128 << 30
+        size = 144 << 30
         ptr = self.driver.reserve(size)
         self.assertEqual(ptr, 1 << 42)
-        with self.assertRaisesRegex(ValueError, "128 GiB"):
-            self.driver.reserve(size + 1)
+        self.lib.aclrtReserveMemAddress.assert_called_once_with(ANY, size, 0, None, 0)
         with self.assertRaisesRegex(ValueError, "export"):
             self.driver.create(4096, 0, 1)
         self.lib.reset_mock()
@@ -49,6 +48,13 @@ class TestAscendVmmDriver(unittest.TestCase):
         self.driver.unmap(ptr, size)
         self.driver.free_reserved(ptr, size)
         self.assertEqual(self.lib.mock_calls, [call.aclrtUnmapMem(ptr), call.aclrtReleaseMemAddress(ptr)])
+
+    def test_reservation_failure_reports_size_and_acl_error(self):
+        self.lib.aclrtReserveMemAddress.return_value = 207001
+        self.lib.aclGetRecentErrMsg.return_value = b"allocation failed"
+        with self.assertRaisesRegex(RuntimeError, r"144\.00 GiB.*single-reservation limit.*207001: allocation failed"):
+            self.driver.reserve(144 << 30)
+        self.lib.aclrtReleaseMemAddress.assert_not_called()
 
     def test_probe_unwinds_after_second_map_failure(self):
         self.lib.aclrtMapMem.side_effect = [0, 207001]

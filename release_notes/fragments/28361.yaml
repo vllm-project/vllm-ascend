@@ -10,4 +10,4 @@ entries:
       or MooncakePushConnector without shared layer buffers for
       disaggregation (with default `gpu_memory_utilization` resolving to `1.0`
       when unset).
-    hardware: [A3]
+    hardware: [A3, A5]

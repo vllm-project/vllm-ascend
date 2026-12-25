@@ -17,7 +17,6 @@ ACL_MEM_ALLOCATION_TYPE_PINNED = 0
 ACL_HBM_MEM_HUGE = 4
 ACL_MEM_LOCATION_TYPE_DEVICE = 1
 ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM = 0
-MAX_RESERVATION_BYTES = 128 << 30
 
 
 class AclrtMemLocation(ct.Structure):
@@ -94,10 +93,15 @@ class AscendVmmDriver(VmmDriver):
         return size.value
 
     def reserve(self, size: int) -> int:
-        if size > MAX_RESERVATION_BYTES:
-            raise ValueError(f"Ascend VMM reservation of {size} bytes exceeds the 128 GiB single-reservation limit.")
+        # Single-reservation limits vary by device. Ascend950DT accepts more than 128 GiB.
         ptr = ct.c_void_p()
-        self._check(self._fns["address_reserve"](ct.byref(ptr), size, 0, None, 0))
+        result = self._fns["address_reserve"](ct.byref(ptr), size, 0, None, 0)
+        if result:
+            raise RuntimeError(
+                f"aclrtReserveMemAddress failed for {size} bytes ({size / (1 << 30):.2f} GiB). "
+                "Check the device's single-reservation limit and available virtual address space. "
+                f"ACL error {result}: {self.error_string(result)}"
+            )
         assert ptr.value is not None
         return ptr.value
 
