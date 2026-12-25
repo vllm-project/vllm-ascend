@@ -27,6 +27,7 @@ vLLM Ascend Plugin
 ---
 *Latest News* 🔥
 
+- TODO glm53+megatree
 - [2026/12] We released the new release candidate [v0.35.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.35.0rc1)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.35.0rc1/) to start using vLLM Ascend Plugin on Ascend.
 - [2026/12] We released the new post release [v0.30.0.post2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to start using vLLM Ascend Plugin on Ascend.
 - [2026/10] We released the new official version [v0.30.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.30.0/) to start using vLLM Ascend Plugin on Ascend.
