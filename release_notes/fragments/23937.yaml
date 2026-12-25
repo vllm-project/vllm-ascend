@@ -16,6 +16,7 @@ entries:
     text: >-
       Remove the
       `vllm_ascend.patch.platform.patch_balance_schedule:BalanceScheduler.schedule`
-      entry from saved profiling-symbols YAML files before restarting the
-      service, because that profiling target no longer exists.
-      Existing symbols files are not overwritten automatically.
+      entry from saved profiling symbols YAML files before restarting the service.
+      Existing files are not updated automatically.
+      If you keep the entry, the profiler collects no events for that symbol
+      because its target no longer exists.
