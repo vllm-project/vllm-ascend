@@ -405,6 +405,8 @@ def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypat
     storage = torch.zeros(3, 2 * block_size * width + 16, dtype=torch.bfloat16)
     cache = storage[:, :-16].view(3, 2, block_size, width)
     layer.bind_kv_cache(cache)
+    spec = SimpleNamespace(num_kv_heads=layer.num_kv_heads, head_size=layer.head_dim)
+    layer.get_attn_backend().bind_kv_cache(layer, cache, spec)
     key, value = layer.kv_cache
     assert key.shape == value.shape == (3, block_size, layer.num_kv_heads, layer.head_dim)
     key.fill_(1)
@@ -417,6 +419,7 @@ def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypat
     assert layer.kv_cache is views
     layer.hisparse_cache = Mock()
     layer.bind_kv_cache(cache)
+    layer.get_attn_backend().bind_kv_cache(layer, cache, spec)
     assert layer.kv_cache is cache
 
 

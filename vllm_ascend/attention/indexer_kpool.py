@@ -1021,6 +1021,10 @@ class AscendIndexerKPoolTailBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend for the GLM-Next compressor tail."""
 
     @staticmethod
+    def bind_kv_cache(layer, page, spec):
+        layer.kv_cache = (page.squeeze(1),)
+
+    @staticmethod
     def get_impl_cls():
         return None
 

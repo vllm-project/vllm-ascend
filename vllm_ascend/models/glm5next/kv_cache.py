@@ -96,21 +96,11 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
-    def bind_kv_cache(self, page):
-        self.get_attn_backend().bind_kv_cache(self, page, self.get_kv_cache_spec(None))
-
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
-        # Core needs the byte width of a pooled K and its scale to size the
-        # shared slab. The two components are bound as separate page views.
-        from vllm_ascend.hisparse.utils import is_hisparse_enabled
-
-        use_hisparse = is_hisparse_enabled(vllm_config)
-        if use_hisparse and self.dtype not in (torch.float8_e4m3fn, torch.int8):
-            raise ValueError("Pooled HiSparse requires an FP8 or INT8 indexer.")
-        scale_dtype = {torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8)
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        del vllm_config
         return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
@@ -167,9 +157,6 @@ class Glm5NextTailCache(nn.Module, AttentionLayerBase):
         if prefix in static_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
-
-    def bind_kv_cache(self, page):
-        self.kv_cache = (page.squeeze(1),)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         return KpoolTailManager.layer_config(self.get_kv_cache_spec(vllm_config))

@@ -52,6 +52,7 @@ from vllm.distributed import (
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
@@ -91,7 +92,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
-from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec, KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.pp_transport.pp_util import (
     PPTransportDataType,
     add_pp_transport_tensors,
@@ -126,7 +127,7 @@ sequence_parallel_chunk = sp_shard
 
 
 class AscendDeepseekV4SWACache(VllmDeepseekV4SWACache):
-    bind_kv_cache = KVCacheViewMixin.bind_kv_cache
+    bind_kv_cache = AttentionLayerBase.bind_kv_cache
 
     def __init__(
         self,

@@ -579,9 +579,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AscendMiniMaxM3SparseBackend]:
         return self.attn_backend
 
-    def bind_kv_cache(self, page):
-        self.get_attn_backend().bind_kv_cache(self, page, self._main_spec(page.shape[2]))
-
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
@@ -591,9 +588,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         if indexer_cp > 1 and vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
             # Match Index K's logical span in the native unified cache.
             block_size *= indexer_cp
-        return self._main_spec(block_size)
-
-    def _main_spec(self, block_size: int):
         spec_cls = AscendMiniMaxM3Int8CacheSpec if self.kv_cache_torch_dtype == torch.int8 else FullAttentionSpec
         physical_head_dim = self.head_dim
         if getattr(self, "main_kv_cache_format", "native") == "a8c4":

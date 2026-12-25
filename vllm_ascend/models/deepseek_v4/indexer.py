@@ -35,13 +35,13 @@ from torch import nn
 # DeepseekV4Config is provided by Transformers on both supported versions.
 from transformers import DeepseekV2Config, DeepseekV3Config, DeepseekV4Config
 from vllm.config import CacheConfig, VllmConfig
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
-from vllm_ascend.attention.kv_cache_interface import create_cache_component_views
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata, Compressor
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
@@ -130,15 +130,7 @@ def get_indexer_k_dtype(vllm_config: VllmConfig) -> torch.dtype:
 
 
 class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
-    def bind_kv_cache(self, page):
-        blocks, heads, tokens, width = page.shape
-        if width == self.head_dim:
-            self.kv_cache = (page.transpose(1, 2),)
-            return
-        prefix = (blocks, tokens, heads)
-        self.kv_cache = create_cache_component_views(
-            page, ((*prefix, self.head_dim), (*prefix, 1)), (page.dtype, self.scale_dtype)
-        )
+    bind_kv_cache = AttentionLayerBase.bind_kv_cache
 
     @property
     def scale_dtype(self):
