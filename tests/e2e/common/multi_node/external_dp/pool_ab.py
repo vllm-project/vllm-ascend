@@ -34,8 +34,10 @@ from tests.e2e.common.multi_node.external_dp.external_dp_config import (
 from tests.e2e.common.multi_node.external_dp.runtime import (
     ExternalDPProxyLauncher,
     ExternalDPServerManager,
+    RankProcess,
     build_proxy_server_cmd,
     create_kv_pool_manager,
+    rank_label,
     wait_ranks_ready,
 )
 from tests.e2e.common.multi_node.external_dp.utils import read_log_tail, start_logged_process
@@ -74,6 +76,59 @@ POOL_METRICS = (
 
 
 LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_LOG_ERROR_TAIL_LINES", "200"))
+# Mooncake logs this per rank once its pool segment is mounted.
+POOL_MOUNT_MARKER = b"Mounting segment"
+POOL_MOUNT_POLL_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_POLL_S", "5"))
+POOL_MOUNT_TIMEOUT_SECONDS = float(os.environ.get("KV_POOL_PD_MOUNT_TIMEOUT_S", "300"))
+
+
+def _pool_logs_mount_marker(config: ExternalDPConfig) -> bool:
+    """Only the Mooncake store logs the mount marker."""
+    return config.kv_pool is not None and config.kv_pool.type == "mooncake"
+
+
+def _template_uses_store_connector(config: ExternalDPConfig, node_index: int) -> bool:
+    """Whether this node's launch template attaches an AscendStoreConnector."""
+    if node_index < 0 or node_index >= len(config.launch_templates):
+        return False
+    arguments = config.launch_templates[node_index].server_cmd_template
+    if "--kv-transfer-config" not in arguments:
+        return False
+    transfer = json.loads(arguments[arguments.index("--kv-transfer-config") + 1])
+    connectors = transfer.get("kv_connector_extra_config", {}).get("connectors", [])
+    return any(connector.get("kv_connector") == "AscendStoreConnector" for connector in connectors)
+
+
+def _store_connector_rank_processes(
+    config: ExternalDPConfig, rank_processes: list[RankProcess]
+) -> list[RankProcess]:
+    return [item for item in rank_processes if _template_uses_store_connector(config, item[1].node_index)]
+
+
+def _wait_pool_mounts(case_name: str, rank_processes: list[RankProcess], *, timeout: float) -> None:
+    """Block until every local rank with a store connector has mounted its pool segment."""
+    if not rank_processes:
+        return
+    pending = {log_file: rank_label(rank) for _process, rank, log_file in rank_processes}
+    started = time.monotonic()
+    while pending:
+        for log_file in list(pending):
+            with contextlib.suppress(OSError):
+                if POOL_MOUNT_MARKER in log_file.read_bytes():
+                    pending.pop(log_file)
+        if not pending:
+            break
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            labels = ", ".join(sorted(pending.values()))
+            print(f"[kv_pool_pd] leg={case_name} pool segments not mounted after {int(elapsed)}s: {labels}", flush=True)
+            return
+        time.sleep(POOL_MOUNT_POLL_SECONDS)
+    print(
+        f"[kv_pool_pd] leg={case_name} pool segments mounted on all "
+        f"{len(rank_processes)} store-connector local rank(s)",
+        flush=True,
+    )
 
 
 def _dump_leg_logs(case_name: str, node_index: int) -> None:
@@ -130,6 +185,11 @@ class PoolABCase:
     # default keeps the aggregate of the last five waves.
     trim_perf_waves: bool = False
     reset_pool_leg_local_cache: bool = False
+    # Start the pool leg first by default; cases can opt into the control leg
+    # first to isolate errors on engines that need no pool to come up.
+    pool_first: bool = True
+    # Optional post-perf hook, e.g. a case's tier-3 readback check.
+    after_perf: Callable[[Any], None] | None = None
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -217,6 +277,21 @@ def _leg_config(base: ExternalDPConfig, *, use_pool: bool) -> ExternalDPConfig:
                 ]
         templates.append(NodeTemplate(envs=dict(template.envs), server_cmd_template=arguments))
     return replace(base, launch_templates=templates, kv_pool=base.kv_pool if use_pool else None)
+
+
+def _log_leg_config(config: ExternalDPConfig, *, case_name: str, node_index: int) -> None:
+    """Print the effective connector config of each launch template for CI logs."""
+    pool_type = config.kv_pool.type if config.kv_pool is not None else "none"
+    for index, template in enumerate(config.launch_templates):
+        arguments = template.server_cmd_template
+        kv_transfer_config = "none"
+        if "--kv-transfer-config" in arguments:
+            kv_transfer_config = arguments[arguments.index("--kv-transfer-config") + 1]
+        print(
+            f"[kv_pool_pd] leg={case_name} node={node_index} template={index} "
+            f"pool={pool_type} kv_transfer_config={kv_transfer_config}",
+            flush=True,
+        )
 
 
 # --- leg control channel ----------------------------------------------------
@@ -518,6 +593,7 @@ def _driver_leg(
 ):
     """Start every node and the proxy for one leg, yield the watch client, then tear down."""
     config = _leg_config(base, use_pool=use_pool)
+    _log_leg_config(config, case_name=case_name, node_index=node_index)
     log_root = LOG_ROOT / case_name
     pool_manager = create_kv_pool_manager(
         config=config,
@@ -547,8 +623,21 @@ def _driver_leg(
                     kill_process_group=True,
                 ) as proxy:
                     proxy.wait_ready(timeout=PROXY_READY_TIMEOUT_SECONDS)
-                    # Ranks turn healthy before the KV transfer backend finishes
-                    # mounting, so let it settle before the first request.
+                    # Let the pool backend finish mounting before the first request.
+                    if use_pool and _pool_logs_mount_marker(config):
+                        mount_ranks = _store_connector_rank_processes(config, manager.rank_processes)
+                        if mount_ranks:
+                            _wait_pool_mounts(
+                                case_name,
+                                mount_ranks,
+                                timeout=POOL_MOUNT_TIMEOUT_SECONDS,
+                            )
+                        else:
+                            print(
+                                f"[kv_pool_pd] leg={case_name} no local rank uses AscendStoreConnector; "
+                                "skip pool mount wait",
+                                flush=True,
+                            )
                     settle_seconds = float(os.environ.get("KV_POOL_PD_LEG_SETTLE_S", "60"))
                     if settle_seconds > 0:
                         time.sleep(settle_seconds)
@@ -601,6 +690,7 @@ def _run_follower_legs(
                 use_pool = bool(message.get("use_pool"))
                 leg = str(message["leg"])
                 config = _leg_config(base, use_pool=use_pool)
+                _log_leg_config(config, case_name=leg, node_index=node_index)
                 log_root = LOG_ROOT / leg
                 try:
                     with (
@@ -626,6 +716,21 @@ def _run_follower_legs(
                             rank_processes=manager.rank_processes,
                             startup_diagnostics=True,
                         )
+                        # Report ready only after this node's pool segments are mounted.
+                        if use_pool and _pool_logs_mount_marker(config):
+                            mount_ranks = _store_connector_rank_processes(config, manager.rank_processes)
+                            if mount_ranks:
+                                _wait_pool_mounts(
+                                    leg,
+                                    mount_ranks,
+                                    timeout=POOL_MOUNT_TIMEOUT_SECONDS,
+                                )
+                            else:
+                                print(
+                                    f"[kv_pool_pd] leg={leg} no local rank uses AscendStoreConnector; "
+                                    "skip pool mount wait",
+                                    flush=True,
+                                )
                         channel.send({"event": "ready"})
                         stop = channel.recv()
                         if stop.get("cmd") != "stop":
@@ -678,7 +783,22 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
 
     def accuracy(runner: Any) -> list[float]:
         outputs = runner.generate_greedy([prefix], max_tokens=case.accuracy_max_tokens)
-        answer = extract_pool_answer(outputs[0][1])
+        token_ids, text = outputs[0]
+        completion_ids = token_ids[len(prefix) :] if len(token_ids) > len(prefix) else token_ids
+        try:
+            answer = extract_pool_answer(text)
+        except AssertionError as exc:
+            print(
+                f"[kv_pool_acc] case={case.case_name} answer extraction failed: {exc} "
+                f"text={text!r} completion_ids={list(completion_ids)[:64]!r} total_tokens={len(token_ids)}",
+                flush=True,
+            )
+            raise
+        print(
+            f"[kv_pool_acc] case={case.case_name} answer={answer!r} expected={case.secret!r} "
+            f"text={text!r} completion_ids={list(completion_ids)[:64]!r} total_tokens={len(token_ids)}",
+            flush=True,
+        )
         assert answer == case.secret, answer
         print(f"[kv_pool_acc] secret answer={answer}", flush=True)
         return [1.0]
@@ -700,6 +820,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             answer_secret=case.secret,
             # DSpark cold/hit generation is not bit-identical; skip H3 for it.
             check_output=case.check_output,
+            max_tokens=case.accuracy_max_tokens,
             tag=case.case_name,
         )
         summary["hit_outputs"] = summary["hit_outputs"][:1]
@@ -719,7 +840,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
 
         run_pool_ab(
             case_name=case.case_name,
-            pool_first=True,
+            pool_first=case.pool_first,
             build_leg=build_leg,
             accuracy=accuracy,
             hit=hit,
@@ -734,4 +855,5 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             reset_control_local=case.reset_pool_leg_local_cache,
             perf_assert_equal_hits=case.perf_shared_tokens is not None,
             trim_perf_waves=case.trim_perf_waves,
+            after_perf=case.after_perf,
         )

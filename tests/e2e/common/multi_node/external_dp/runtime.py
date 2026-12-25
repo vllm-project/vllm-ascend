@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -196,6 +197,9 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             current_node_index=self.current_node_index,
         )
         store_config["master_server_address"] = self.master_address
+        ssd_offload_root = store_config.get("ssd_offload_path")
+        if ssd_offload_root:
+            self._prepare_ssd_offload_root(str(ssd_offload_root))
         self._write_text_atomic(
             self.config_path,
             json.dumps(store_config, indent=2, ensure_ascii=False),
@@ -208,6 +212,27 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             "Generated Mooncake config for node %d: %s",
             self.current_node_index,
             self.config_path,
+        )
+
+    def _prepare_ssd_offload_root(self, root: str) -> None:
+        os.makedirs(root, exist_ok=True)
+        probe = Path(root) / ".kv_pool_pd_offload_probe"
+        try:
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+        except OSError as exc:
+            raise RuntimeError(
+                f"mooncake tier-3 SSD offload root {root!r} is not writable on this node ({exc}); "
+                "point kv_pool.config.ssd_offload_path at a writable host directory"
+            ) from exc
+        stale_rank_dirs = [path for path in Path(root).glob("rank_*") if path.is_dir()]
+        for path in stale_rank_dirs:
+            shutil.rmtree(path, ignore_errors=True)
+        logger.info(
+            "Mooncake SSD offload root ready on node %d: %s (%d stale rank directories removed)",
+            self.current_node_index,
+            root,
+            len(stale_rank_dirs),
         )
 
     def _start_service(self) -> None:
@@ -223,6 +248,7 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             str(MOONCAKE_EVICTION_RATIO),
             "--default_kv_lease_ttl",
             str(MOONCAKE_DEFAULT_KV_LEASE_TTL),
+            *self.mooncake_config.master_extra_args,
         ]
         inherited_library_path = os.environ.get("LD_LIBRARY_PATH", "")
         library_path_parts = [*MOONCAKE_LIBRARY_PATHS]
@@ -410,6 +436,7 @@ class ServerCommandBuilder:
             "LOCAL_RANK": str(rank.local_rank),
             "TP_SIZE": str(rank.tp_size),
             "CP_SIZE": str(rank.cp_size),
+            "PCP_SIZE": str(rank.pcp_size),
             "SP_SIZE": str(rank.sp_size),
             "PP_SIZE": str(rank.pp_size),
             "DP_ADDRESS": rank.dp_address,

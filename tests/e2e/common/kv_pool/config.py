@@ -105,10 +105,15 @@ def parse_kv_pool_config(raw_kv_pool: Any) -> KVPoolConfig | None:
         raise TypeError("kv_pool.config must be a mapping")
     kv_pool: KVPoolConfig
     if pool_type == "mooncake":
+        raw_extra_args = raw_kv_pool.get("master_extra_args", [])
+        if isinstance(raw_extra_args, str) or not isinstance(raw_extra_args, (list, tuple)):
+            raise TypeError("kv_pool.master_extra_args must be a list of CLI flag strings")
+        master_extra_args = tuple(str(flag) for flag in raw_extra_args)
         kv_pool = MooncakeKVPoolConfig(
             config=dict(pool_config),
             master_port=int(raw_kv_pool["master_port"]),
             metrics_port=int(raw_kv_pool["metrics_port"]),
+            master_extra_args=master_extra_args,
         )
     else:
         kv_pool = MemcacheKVPoolConfig(
