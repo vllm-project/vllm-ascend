@@ -2,15 +2,20 @@
 import unittest
 from importlib import import_module
 from types import SimpleNamespace
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
+from torch import nn
 from vllm import ModelRegistry
 from vllm.config import CacheConfig, CompilationConfig, CompilationMode, CUDAGraphMode, ParallelConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayout, KVCacheTensor, MambaSpec
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.models.mistral5.config import Mistral5NanoConfig
-from vllm_ascend.models.mistral5.gdp_metadata import NanoGDPMetadataBuilder
+from vllm_ascend.models.mistral5.gdp_metadata import NanoGDPBackend, NanoGDPMetadataBuilder
 from vllm_ascend.models.mistral5.ops import (
     batch_causal_conv,
     combine_tokens,
@@ -20,6 +25,9 @@ from vllm_ascend.models.mistral5.ops import (
     routed_clamped_relu2,
     write_decode_states,
 )
+from vllm_ascend.models.mistral5.sparse import NanoSparseAttention, NanoSparseBackend
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+from vllm_ascend.worker.v2 import attn_utils
 
 
 class TestMistral5Nano(unittest.TestCase):
@@ -394,3 +402,137 @@ class TestMistral5Nano(unittest.TestCase):
         x = torch.linspace(-20, 20, 128).bfloat16()
         expected = (16.0 * torch.tanh(x.float() / 16.0)).bfloat16().relu().square()
         torch.testing.assert_close(routed_clamped_relu2(x, 16.0), expected, rtol=0, atol=0)
+
+    def test_unified_kv_cache_allocation_and_binding(self):
+        """Verify Mistral 5 target, multimodal, and MTP caches allocate and bind via the unified path."""
+        num_blocks = 2
+        cases = [
+            ("sparse_split_pages", "mistral5", "mistral5", True, True, 256, 128),
+            ("dense_multimodal", "pixtral", "mistral5", False, True, 128, 128),
+            ("mtp_standalone", "mistral5_mtp", "mistral5_mtp", True, False, 128, 128),
+        ]
+        for name, outer_type, text_type, sparse, with_gdp, block_size, kernel_block_size in cases:
+            with self.subTest(case=name):
+                mqa_spec = FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=512 if sparse else 256,
+                    head_size_v=128 if sparse else 256,
+                    dtype=torch.bfloat16,
+                )
+                page_bytes = mqa_spec.page_size_bytes
+                layer_bytes = num_blocks * page_bytes
+                mqa_layers = ["model.layers.1.self_attn.attn", "model.layers.2.self_attn.attn"]
+                groups: list[KVCacheGroupSpec] = []
+                placements: list[tuple[list[str], int]] = []
+                offsets: dict[str, int] = {}
+                owners: dict[str, Any] = {}
+                offset = 0
+                if with_gdp:
+                    gdp_name = "model.layers.0.self_attn"
+                    gdp_spec = MambaSpec(
+                        block_size=block_size,
+                        shapes=((3, 16), (2, 4, 8)),
+                        dtypes=(torch.bfloat16, torch.float32),
+                        page_size_padded=page_bytes,
+                    )
+                    groups.append(KVCacheGroupSpec(layer_names=[gdp_name], kv_cache_spec=gdp_spec))
+                    placements.append(([gdp_name], offset))
+                    offsets[gdp_name] = offset
+                    offset += layer_bytes
+                    owners[gdp_name] = SimpleNamespace(get_attn_backend=lambda: NanoGDPBackend)
+                groups.append(KVCacheGroupSpec(layer_names=mqa_layers, kv_cache_spec=mqa_spec))
+                placements.append((mqa_layers, offset))
+                for idx, layer_name in enumerate(mqa_layers):
+                    offsets[layer_name] = offset + idx * layer_bytes
+                    if sparse:
+                        layer = NanoSparseAttention.__new__(NanoSparseAttention)
+                        nn.Module.__init__(layer)
+                        layer.get_attn_backend = lambda: NanoSparseBackend
+                        owners[layer_name] = layer
+                    else:
+                        owners[layer_name] = SimpleNamespace(get_attn_backend=lambda: AscendAttentionBackend)
+                offset += len(mqa_layers) * layer_bytes
+                plan = KVCacheConfig(
+                    num_blocks=num_blocks,
+                    kv_cache_tensors=[
+                        KVCacheTensor(
+                            size=offset,
+                            layers=layer_list,
+                            offset=desc_offset,
+                            layer_stride=layer_bytes,
+                            block_stride=page_bytes,
+                        )
+                        for layer_list, desc_offset in placements
+                    ],
+                    kv_cache_groups=groups,
+                )
+                runtime = SimpleNamespace(
+                    additional_config={},
+                    kv_transfer_config=None,
+                    model_config=SimpleNamespace(
+                        hf_config=SimpleNamespace(model_type=outer_type),
+                        hf_text_config=SimpleNamespace(model_type=text_type),
+                    ),
+                )
+                with (
+                    patch.object(attn_utils, "get_current_vllm_config", return_value=runtime),
+                    patch.object(attn_utils, "get_layers_from_vllm_config", return_value=owners),
+                    patch.object(
+                        attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("unexpected legacy path"))
+                    ),
+                ):
+                    caches = attn_utils.allocate_kv_cache_main(
+                        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [kernel_block_size] * len(groups)
+                    )
+
+                self.assertEqual(set(caches), set(offsets))
+                first_name = next(iter(caches))
+                first_view = caches[first_name][0]
+                base_ptr = first_view.data_ptr() - offsets[first_name]
+                self.assertEqual(
+                    {view.untyped_storage().data_ptr() for parts in caches.values() for view in parts},
+                    {first_view.untyped_storage().data_ptr()},
+                )
+                ratio = block_size // kernel_block_size
+                for layer_name, parts in caches.items():
+                    expected_ptr = base_ptr + offsets[layer_name]
+                    expected_stride = page_bytes // ratio if layer_name in mqa_layers else page_bytes
+                    for view in parts:
+                        self.assertEqual(view.data_ptr(), expected_ptr)
+                        self.assertEqual(view.stride(0) * view.element_size(), expected_stride)
+                        expected_ptr += view[0].nbytes
+                    if layer_name in mqa_layers and sparse:
+                        self.assertEqual(len(parts), 1)
+                        self.assertEqual(parts[0].shape, (num_blocks * ratio, kernel_block_size, 640))
+                        self.assertEqual(parts[0].dtype, torch.bfloat16)
+                        self.assertTrue(parts[0].is_contiguous())
+                    elif layer_name in mqa_layers:
+                        self.assertEqual(
+                            [v.shape for v in parts], [(num_blocks * ratio, kernel_block_size, 1, 256)] * 2
+                        )
+
+                # Verify concrete byte-level write isolation across layers and sibling components.
+                base_byte_offset = first_view.storage_offset() * first_view.element_size() - offsets[first_name]
+                backing = torch.empty(0, dtype=torch.int8).set_(
+                    first_view.untyped_storage(), base_byte_offset, (offset,), (1,)
+                )
+                for layer_idx, (layer_name, parts) in enumerate(caches.items(), start=1):
+                    before = backing.clone()
+                    for comp_idx, view in enumerate(parts):
+                        view.fill_(layer_idx + comp_idx * 0.5)
+                    start, end = offsets[layer_name], offsets[layer_name] + layer_bytes
+                    for comp_idx, view in enumerate(parts):
+                        self.assertTrue(torch.all(view == layer_idx + comp_idx * 0.5))
+                    torch.testing.assert_close(backing[:start], before[:start])
+                    torch.testing.assert_close(backing[end:], before[end:])
+
+                if sparse:
+                    bind_kv_cache_to_layers(caches, owners)
+                    bound_layer = owners[mqa_layers[0]]
+                    self.assertEqual(bound_layer.kv_cache, caches[mqa_layers[0]])
+                    (page,) = caches[mqa_layers[0]]
+                    with self.assertRaisesRegex(ValueError, "single packed"):
+                        bound_layer.bind_kv_cache((page[..., :512], page[..., 512:]))
+                    with self.assertRaisesRegex(ValueError, "contiguous BF16"):
+                        bound_layer.bind_kv_cache((page.transpose(0, 1),))

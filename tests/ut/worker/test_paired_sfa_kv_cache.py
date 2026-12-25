@@ -171,25 +171,17 @@ def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm
     assert raw[0].count_nonzero() == raw[2:].count_nonzero() == 0
 
 
-def test_k31_unified_allocation_with_empty_attention_group(monkeypatch, vllm_config):
-    # No local SFA or Indexer layers. The two KDA groups still share main-page slots.
-    plan, specs = make_paired_cache(vllm_config, torch.float32, local_layers=(0, 1, 2))
-    assert not plan.kv_cache_groups[0].kv_cache_specs
-    layers = {name: SimpleNamespace(get_attn_backend=lambda: KimiKDAHostMetadataBackend) for name in specs}
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(
-        attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("unexpected legacy allocation"))
-    )
-    caches = attn_utils.allocate_kv_cache_main(
-        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups)
-    )
-    assert caches.keys() == specs.keys()
-    first, shared, separate = (caches[f"model.layers.{i}.linear_attn"][0] for i in range(3))
-    assert first.data_ptr() == shared.data_ptr()
-    assert separate.data_ptr() == first.data_ptr() + NUM_BLOCKS * BLOCK_SIZE * 656
-    first[1].fill_(1)
-    assert shared[1].eq(1).all()
-    assert shared[0].count_nonzero() == separate.count_nonzero() == 0
+def _paired_layer_owners(specs):
+    owners = {}
+    for name, spec in specs.items():
+        if isinstance(spec, AscendSFAIndexerCacheSpec):
+            backend = AscendSFAIndexerBackend
+        elif isinstance(spec, MambaSpec):
+            backend = KimiKDAHostMetadataBackend
+        else:
+            backend = AscendMLABackend if spec.is_draft else AscendSFABackend
+        owners[name] = SimpleNamespace(get_attn_backend=lambda b=backend: b)
+    return owners
 
 
 def test_k31_unified_paired_cache_mooncake_registration(monkeypatch, vllm_config):
@@ -202,13 +194,7 @@ def test_k31_unified_paired_cache_mooncake_registration(monkeypatch, vllm_config
     main, indexer = "model.layers.3.attn", "model.layers.3.indexer.k_cache"
     draft = "model.layers.8.attn"
     kda = ("model.layers.0.linear_attn", "model.layers.1.linear_attn")
-    layers = {
-        main: SimpleNamespace(get_attn_backend=lambda: AscendSFABackend),
-        indexer: SimpleNamespace(get_attn_backend=lambda: AscendSFAIndexerBackend),
-        draft: SimpleNamespace(get_attn_backend=lambda: AscendMLABackend),
-        **{name: SimpleNamespace(get_attn_backend=lambda: KimiKDAHostMetadataBackend) for name in kda},
-    }
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: _paired_layer_owners(specs))
     unified = Mock(wraps=attn_utils.unified_allocate_kv_cache)
     monkeypatch.setattr(attn_utils, "unified_allocate_kv_cache", unified)
     caches = attn_utils.allocate_kv_cache_main(
@@ -271,10 +257,18 @@ def test_paired_cache_allocates_one_backing(
     if kv_transfer:
         vllm_config.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     plan, specs = make_paired_cache(vllm_config, scale_dtype, with_draft=with_draft, local_layers=local_layers)
+    if local_layers == (0, 1, 2):
+        assert not plan.kv_cache_groups[0].kv_cache_specs
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: _paired_layer_owners(specs))
+    monkeypatch.setattr(
+        attn_utils, "_allocate_kv_cache", Mock(side_effect=AssertionError("unexpected legacy allocation"))
+    )
     allocate = Mock(wraps=torch.zeros)
     monkeypatch.setattr(attn_utils.torch, "zeros", allocate)
 
-    caches = attn_utils._allocate_kv_cache(plan, shared_layers={}, device=torch.device("cpu"))
+    caches = attn_utils.allocate_kv_cache_main(
+        plan, torch.device("cpu"), KVCacheLayout.LBNHC, [BLOCK_SIZE] * len(plan.kv_cache_groups)
+    )
 
     main_layer_bytes = NUM_BLOCKS * BLOCK_SIZE * 656
     indexer_layer_bytes = NUM_BLOCKS * BLOCK_SIZE * (128 + get_dtype_size(scale_dtype))
@@ -302,22 +296,37 @@ def test_paired_cache_allocates_one_backing(
     )
     assert caches.keys() == specs.keys()
     first_name = next(iter(caches))
-    base_ptr = caches[first_name].data_ptr() - offsets[first_name]
+    first_view = caches[first_name][0]
+    base_ptr = first_view.data_ptr() - offsets[first_name]
     if kv_transfer:
         assert base_ptr % ALIGNMENT == 0
-    storage_ptrs = {cache.untyped_storage().data_ptr() for cache in caches.values()}
+    storage_ptrs = {view.untyped_storage().data_ptr() for parts in caches.values() for view in parts}
     assert len(storage_ptrs) == 1
-    for name, cache in caches.items():
-        assert cache.data_ptr() == base_ptr + offsets[name]
-        assert cache.numel() == plan.num_blocks * specs[name].page_size_bytes
+    for name, parts in caches.items():
+        expected_offset = offsets[name]
+        for view in parts:
+            assert view.data_ptr() == base_ptr + expected_offset
+            assert view.stride(0) * view.element_size() == specs[name].page_size_bytes
+            expected_offset += view[0].nbytes
 
-    first = caches[first_name]
-    backing = first.as_strided((offset,), (1,), first.storage_offset() - offsets[first_name])
-    for index, (name, cache) in enumerate(caches.items(), start=1):
+    base_byte_offset = first_view.storage_offset() * first_view.element_size() - offsets[first_name]
+    backing = torch.empty(0, dtype=torch.int8).set_(first_view.untyped_storage(), base_byte_offset, (offset,), (1,))
+    for index, (name, parts) in enumerate(caches.items(), start=1):
         before = backing.clone()
-        cache.fill_(index)
-        start, end = offsets[name], offsets[name] + cache.numel()
-        assert torch.all(backing[start:end] == index)
+        for view in parts:
+            view.fill_(index)
+        start = offsets[name]
+        end = start + plan.num_blocks * specs[name].page_size_bytes
+        for view in parts:
+            assert torch.all(view == index)
+        if name == "model.layers.0.linear_attn" and "model.layers.1.linear_attn" in caches:
+            assert all(torch.all(view == index) for view in caches["model.layers.1.linear_attn"])
+        page_bytes = specs[name].page_size_bytes
+        used_bytes = sum(view[0].nbytes for view in parts)
+        torch.testing.assert_close(
+            backing[start:end].view(plan.num_blocks, page_bytes)[:, used_bytes:],
+            before[start:end].view(plan.num_blocks, page_bytes)[:, used_bytes:],
+        )
         torch.testing.assert_close(backing[:start], before[:start])
         torch.testing.assert_close(backing[end:], before[end:])
 
