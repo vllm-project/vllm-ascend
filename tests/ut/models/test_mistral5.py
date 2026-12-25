@@ -113,7 +113,7 @@ class TestMistral5Nano(unittest.TestCase):
                 self.assertEqual(config.hf_config.text_config.nano_topk, 2048)
                 self.assertIsNone(config.model_arch_config.quantization_config)
 
-    def test_nano_decode_graph_is_opt_in(self):
+    def test_mistral5_graph_modes_are_opt_in(self):
         config = SimpleNamespace(
             model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(hidden_size=3072)),
             compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL),
@@ -135,11 +135,16 @@ class TestMistral5Nano(unittest.TestCase):
             hf_text_config=SimpleNamespace(model_type="mistral5_mtp")
         )
         Mistral5NanoConfig.verify_and_update_config(config)
+        config.model_config.enforce_eager = False
+        config.compilation_config = CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.PIECEWISE, use_breakable_cudagraph=True
+        )
+        with self.assertRaisesRegex(ValueError, "piecewise graphs require speculation disabled"):
+            Mistral5NanoConfig.verify_and_update_config(config)
         config.model_config.hf_text_config.hidden_size = 5632
         with self.assertRaisesRegex(ValueError, "Flash requires speculation disabled"):
             Mistral5NanoConfig.verify_and_update_config(config)
         config.speculative_config = None
-        config.model_config.enforce_eager = False
         config.compilation_config = CompilationConfig()
         Mistral5NanoConfig.verify_and_update_config(config)
         self.assertEqual(config.compilation_config.cudagraph_mode, CUDAGraphMode.NONE)
@@ -147,19 +152,17 @@ class TestMistral5Nano(unittest.TestCase):
         Mistral5NanoConfig.verify_and_update_config(config)
         self.assertEqual(config.compilation_config.mode, CompilationMode.NONE)
         self.assertEqual(config.compilation_config.cudagraph_mode, CUDAGraphMode.FULL_DECODE_ONLY)
-        config.compilation_config = CompilationConfig(cudagraph_mode=CUDAGraphMode.PIECEWISE)
-        with self.assertRaisesRegex(ValueError, "Nano without MTP"):
-            Mistral5NanoConfig.verify_and_update_config(config)
-        config.model_config.hf_text_config.hidden_size = 3072
-        for mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE):
-            with self.subTest(mode=mode):
-                config.compilation_config = CompilationConfig(cudagraph_mode=mode, use_breakable_cudagraph=False)
-                with self.assertRaisesRegex(ValueError, "breakable"):
+        for hidden_size in (3072, 5632):
+            config.model_config.hf_text_config.hidden_size = hidden_size
+            for mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE):
+                with self.subTest(hidden_size=hidden_size, mode=mode):
+                    config.compilation_config = CompilationConfig(cudagraph_mode=mode, use_breakable_cudagraph=False)
+                    with self.assertRaisesRegex(ValueError, "breakable"):
+                        Mistral5NanoConfig.verify_and_update_config(config)
+                    config.compilation_config.use_breakable_cudagraph = True
                     Mistral5NanoConfig.verify_and_update_config(config)
-                config.compilation_config.use_breakable_cudagraph = True
-                Mistral5NanoConfig.verify_and_update_config(config)
-                self.assertEqual(config.compilation_config.cudagraph_mode, mode)
-                self.assertEqual(config.compilation_config.mode, CompilationMode.NONE)
+                    self.assertEqual(config.compilation_config.cudagraph_mode, mode)
+                    self.assertEqual(config.compilation_config.mode, CompilationMode.NONE)
         config.compilation_config = CompilationConfig(cudagraph_mode=CUDAGraphMode.FULL)
         with self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY"):
             Mistral5NanoConfig.verify_and_update_config(config)

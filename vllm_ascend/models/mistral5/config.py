@@ -84,13 +84,13 @@ class Mistral5NanoConfig(VerifyAndUpdateConfig):
                 compilation.cudagraph_mode = CUDAGraphMode.NONE
             mode = compilation.cudagraph_mode
             if mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE):
-                if spec is not None or vllm_config.model_config.hf_text_config.hidden_size != 3072:
-                    raise ValueError("Mistral 5 piecewise graphs require Nano without MTP")
+                if spec is not None:
+                    raise ValueError("Mistral 5 piecewise graphs require speculation disabled")
                 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
                 if not is_breakable_cudagraph_enabled(compilation):
                     raise ValueError(
-                        "Nano requires breakable graphs for piecewise capture. Set VLLM_USE_BREAKABLE_CUDAGRAPH=1."
+                        "Mistral 5 requires breakable graphs for piecewise capture. Set VLLM_USE_BREAKABLE_CUDAGRAPH=1."
                     )
             elif mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
                 raise ValueError(
