@@ -74,7 +74,7 @@ inline void resolve_plan(const at::Tensor& logical, const at::Tensor& starts, co
               "HiSparse resolve plan requires matching Hot state with 4K-16K slots in steps of 2K");
   TORCH_CHECK(max_union_rows >= logical.size(1) && max_union_rows <= tags.size(1),
               "HiSparse resolve plan requires TopK <= max_union_rows <= Hot capacity");
-  constexpr int64_t kMaxFallbackTokensPerBlock = 16384;
+  constexpr int64_t kMaxFallbackTokensPerBlock = 32768;
   const int64_t min_exchange =
       requests * team_size * (16 + 2 * (tags.size(1) / 32)) + team_size * kMaxFallbackTokensPerBlock;
   TORCH_CHECK(exchange.dim() == 1 && exchange.numel() >= min_exchange,

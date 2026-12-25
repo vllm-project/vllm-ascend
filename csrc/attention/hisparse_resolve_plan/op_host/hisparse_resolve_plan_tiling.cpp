@@ -9,7 +9,7 @@ namespace optiling {
 namespace {
 constexpr int64_t kTopK = 2048;
 constexpr int64_t kPage = 128;
-constexpr int64_t kMaxFallbackTokensPerBlock = 16384;
+constexpr int64_t kMaxFallbackTokensPerBlock = 32768;
 constexpr uint32_t kTeamUbBytes = 216 * 1024;
 constexpr uint64_t kDcacheBytes = 32 * 1024;
 

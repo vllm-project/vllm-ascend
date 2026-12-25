@@ -104,12 +104,14 @@ __simt_callee__ inline int resident_physical_row(LocalWords pages, GlobalRows ba
 
 __simt_callee__ inline int count_prior_bits(unsigned mask, int i) { return __popc(mask & ((1U << (i & 31)) - 1)); }
 
-__simt_callee__ inline void clear_rows(Params params, int first, int end) {
+__simt_callee__ inline void clear_rows(Params params, int first, int end, bool clearErrors = true) {
   const bool hasSwaps = params[SwapHost] != 0;
   const bool hasCounts = params[SwapCounts] != 0;
   const bool hasAttention = params[AttentionIndices] != 0;
+  const bool hasErrors = clearErrors && params[Errors] != 0;
   for (int row = first; row < end; ++row) {
     if (hasCounts && threadIdx.x == 0) ((GlobalRows)params[SwapCounts])[row] = 0;
+    if (hasErrors && threadIdx.x < 8) ((GlobalRows)params[Errors])[row * 8 + threadIdx.x] = 0;
     if (params[RefillPlan]) {
       GlobalRows plan = (GlobalRows)params[RefillPlan] + row * kRefillStride;
       if (threadIdx.x < kRefillTailWords) asc_stcg(plan + kTopK + threadIdx.x, int32_t{0});

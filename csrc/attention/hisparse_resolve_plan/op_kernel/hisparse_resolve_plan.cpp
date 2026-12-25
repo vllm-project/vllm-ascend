@@ -71,9 +71,11 @@ extern "C" __global__ __aicore__ void hisparse_resolve_plan(
     params[plan_team::Exchange] = reinterpret_cast<uintptr_t>(exchange);
     const uint64_t summaryWords =
         t.requests * t.coresPerRequest * (plan_team::SummaryWords + 2ULL * (t.capacity / 32ULL));
-    const uint64_t tokenOffset = summaryWords + static_cast<uint64_t>(AscendC::GetBlockIdx()) * plan_team::MaxHotSlots;
-    params[plan_team::ExchangeTokens] =
-        reinterpret_cast<uintptr_t>(reinterpret_cast<__gm__ int32_t*>(exchange) + tokenOffset);
+    const uint64_t tokenOffset =
+        summaryWords + static_cast<uint64_t>(AscendC::GetBlockIdx()) * (2ULL * plan_team::MaxHotSlots);
+    __gm__ int32_t* blockScratch = reinterpret_cast<__gm__ int32_t*>(exchange) + tokenOffset;
+    params[plan_team::ExchangeTokens] = reinterpret_cast<uintptr_t>(blockScratch);
+    params[plan_team::ExchangeOrigCols] = reinterpret_cast<uintptr_t>(blockScratch + plan_team::MaxHotSlots);
     // Launch at most one hardware wave. Every AIV enters the same number
     // of barriers, including unused teams in the last round.
     const int blocks = AscendC::GetBlockNum();

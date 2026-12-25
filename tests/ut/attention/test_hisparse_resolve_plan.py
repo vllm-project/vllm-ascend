@@ -11,9 +11,13 @@ from vllm_ascend.hisparse import resolve_plan as resolve_plan_mod
 from vllm_ascend.hisparse.resolve_plan import ResolvePlan, _get_shared_exchange, supports_resolve_plan
 
 
-def _make_config(*, pcp=1, dcp=1, block_size=128, dtype=torch.bfloat16, max_model_len=131072):
+def _make_config(*, pcp=1, dcp=1, dbo=False, block_size=128, dtype=torch.bfloat16, max_model_len=131072):
     return SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp,
+            decode_context_parallel_size=dcp,
+            enable_dbo=dbo,
+        ),
         cache_config=SimpleNamespace(block_size=block_size),
         model_config=SimpleNamespace(dtype=dtype, max_model_len=max_model_len),
     )
@@ -33,6 +37,7 @@ def test_supports_resolve_plan_accepts_model_dtypes_and_checks_bounds(monkeypatc
 
     assert supports_resolve_plan(_make_runtime(), _make_config(dtype=dtype), 2048)
     assert supports_resolve_plan(_make_runtime(stride=10240, max_union_rows=8192), _make_config(dtype=dtype), 2048)
+    assert not supports_resolve_plan(_make_runtime(), _make_config(dbo=True), 2048)
     assert not supports_resolve_plan(_make_runtime(), _make_config(block_size=64), 2048)
     assert not supports_resolve_plan(_make_runtime(), _make_config(pcp=2), 2048)
     assert not supports_resolve_plan(_make_runtime(), _make_config(max_model_len=(1 << 20) + 1), 2048)
@@ -68,7 +73,9 @@ def test_can_resolve_gracefully_rejects_unsupported_runtime_inputs():
         "valid_counts": None,
         "source_block_size": 128,
         "resident_block_size": 128,
+        "host_cache": torch.empty((256, 16), dtype=torch.uint8),
         "hot_cache": torch.empty((64, 128, 16), dtype=torch.uint8),
+        "attention_block_stride": 128,
         "max_union_rows": 4096,
         "source_block_table": torch.ones((2, 8), dtype=torch.int32),
         "resident_block_table": torch.zeros((4, 8), dtype=torch.int32),
@@ -76,31 +83,54 @@ def test_can_resolve_gracefully_rejects_unsupported_runtime_inputs():
         "request_ids": torch.tensor([0, 0, 1, 1], dtype=torch.int32),
         "num_valid_rows": torch.tensor([4], dtype=torch.int32),
         "hot_block_table": torch.ones((2, 32), dtype=torch.int32),
+        "device_global_indices": torch.full((4, 4096), -1, dtype=torch.int32),
+        "lru_slots": torch.zeros((4, 4096), dtype=torch.int16),
+        "hot_indices": torch.full((4, 2048), -1, dtype=torch.int32),
+        "attention_indices": torch.full((4, 2048), -1, dtype=torch.int32),
+        "swap_host_physical_rows": None,
+        "swap_device_physical_rows": None,
+        "swap_counts": None,
+        "stats": torch.zeros(2, dtype=torch.int64),
+        "overlap_plan": None,
     }
     assert planner.can_resolve(base_args, qsl, seq_lens, slots)
-    with_counts = {**base_args, "valid_counts": torch.ones(4, dtype=torch.int32)}
-    assert not planner.can_resolve(with_counts, qsl, seq_lens, slots)
+    assert planner.can_resolve(base_args, qsl, seq_lens, slots.to(torch.int64))
+
+    # Reject mismatched dtypes, 2-D metadata tensors, and incomplete optional swap tuples without throwing.
+    assert not planner.can_resolve(base_args, qsl.to(torch.int64), seq_lens, slots)
+    assert not planner.can_resolve(base_args, qsl, seq_lens.unsqueeze(0), slots)
+    assert not planner.can_resolve(base_args, qsl, seq_lens.to(torch.int64), slots)
+    assert not planner.can_resolve(base_args, qsl, seq_lens, slots.unsqueeze(0))
+    assert not planner.can_resolve(base_args, qsl, seq_lens, slots.to(torch.float32))
+    assert not planner.can_resolve(
+        {**base_args, "valid_counts": torch.ones(4, dtype=torch.int32)}, qsl, seq_lens, slots
+    )
     assert not planner.can_resolve({**base_args, "source_block_size": 64}, qsl, seq_lens, slots)
     assert not planner.can_resolve({**base_args, "resident_block_size": 64}, qsl, seq_lens, slots)
     assert not planner.can_resolve(
         {**base_args, "hot_cache": torch.empty((64, 64, 16), dtype=torch.uint8)}, qsl, seq_lens, slots
+    )
+    assert not planner.can_resolve(
+        {**base_args, "swap_counts": torch.zeros(4, dtype=torch.int32)}, qsl, seq_lens, slots
     )
     assert not planner.can_resolve(base_args, qsl, seq_lens, None)
 
 
 def test_sync_after_fallback_reconstructs_cached_tokens_and_preserves_state_zero():
     planner = object.__new__(ResolvePlan)
+    planner.resolve_op = None
     planner.cached_tokens = torch.full((4, 16), -1, dtype=torch.int32)
-    planner.cached_tokens[0, 0] = 999  # Will be overwritten by live state 0, not by padded -1 row.
+    planner.cached_tokens[0, 0] = 999  # Must be overwritten by live state 0, never by padded -1 rows.
     planner.cached_tokens[2, 3] = 777  # Untouched state 2 must remain intact.
 
-    # Request 0 -> state 0; Request 1 -> state 1; Request 2 -> padded (-1).
-    states = torch.tensor([0, 1, -1], dtype=torch.int32)
+    # Include both leading and trailing -1 padded states around state 0 and state 1.
+    states = torch.tensor([-1, 0, 1, -1], dtype=torch.int32)
     source = torch.tensor(
         [
+            [99, 99, 99, 99],  # padded slot 0 (-1): must be ignored
             [10, 25, 0, 40],  # state 0: logical page 0->blk 10, page 1->blk 25, page 3->blk 40
             [50, 12, 33, 0],  # state 1: logical page 0->blk 50, page 1->blk 12, page 2->blk 33
-            [10, 25, 0, 40],
+            [10, 25, 0, 40],  # padded slot 3 (-1): must be ignored
         ],
         dtype=torch.int32,
     )
