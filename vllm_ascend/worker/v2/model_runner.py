@@ -79,6 +79,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
+from vllm_ascend.compilation.static_kernel import StaticKernelMode, static_kernel_mode
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -700,7 +701,7 @@ class NPUModelRunner(GPUModelRunner):
                 if id(module) not in owner_ids and callable(getattr(module, "close_host_offload", None))
             )
         config = self.ascend_config.ascend_compilation_config
-        if config.enable_static_kernel and not config.enable_npugraph_ex:
+        if config.enable_static_kernel and static_kernel_mode(self.vllm_config, config) is StaticKernelMode.WARMUP:
             torch.npu.synchronize()
             breakable_cudagraph.BreakableCUDAGraphWrapper.clear_all_graphs()
             CUDAGraphWrapper.clear_all_graphs()
@@ -789,6 +790,11 @@ class NPUModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
+        if profile_only:
+            config = self.ascend_config.ascend_compilation_config
+            if config.enable_static_kernel and config.enable_npugraph_ex:
+                if static_kernel_mode(self.vllm_config, config) is StaticKernelMode.WARMUP:
+                    raise ValueError("Collective static kernel warmup does not support graph memory profiling")
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
             encoder_runner = getattr(self.model_state, "encoder_runner", None)
             encoder_manager = getattr(encoder_runner, "cudagraph_manager", None)

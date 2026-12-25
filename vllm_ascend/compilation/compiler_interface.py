@@ -36,7 +36,7 @@ from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_config import AscendCompilationConfig, get_ascend_config
-from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime
+from vllm_ascend.compilation.static_kernel import StaticKernelMode, initialize_static_kernel_runtime, static_kernel_mode
 from vllm_ascend.utils import COMPILATION_PASS_KEY
 
 
@@ -108,6 +108,7 @@ def _configure_backend(
     vllm_config: VllmConfig,
     process_kwargs_options: Callable | None = None,
 ) -> None:
+    compile_in_fx = static_kernel_mode(vllm_config, ascend_compilation_config) is StaticKernelMode.FX
     if process_kwargs_options is not None:
         # npugraph_ex (both old and new): build options dict and use _process_kwargs_options.
         # It maps flat option names to nested config paths for old versions,
@@ -120,7 +121,7 @@ def _configure_backend(
             "clone_input": False,
             "clone_output": False,
         }
-        if ascend_compilation_config.enable_static_kernel:
+        if compile_in_fx:
             options["static_kernel_compile"] = True
             # Set sym_range to limit static kernel compilation to specified batch sizes.
             # PIECEWISE graphs capture and replay exactly at the cudagraph capture
@@ -151,7 +152,7 @@ def _configure_backend(
         config.debug.run_eagerly = True
         # Disable reinplace pass to avoid gelu fallback to CPU causing host-device copy error.
         config.debug.aclgraph.disable_reinplace_inplaceable_ops_pass = True
-        if ascend_compilation_config.enable_static_kernel:
+        if compile_in_fx:
             config.experimental_config.aclgraph._aclnn_static_shape_kernel = True
             config.experimental_config.aclgraph._aclnn_static_shape_kernel_sym_value_range = (
                 _compute_decode_cudagraph_batch_sizes(vllm_config)
@@ -257,6 +258,10 @@ class AscendCompiler(CompilerInterface):
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
         }
+        if ascend_compilation_config.enable_static_kernel:
+            # Serialized FX artifacts embed static_kernel_compile. Do not load
+            # graphs produced before the switch to explicit collective warmup.
+            factors["static_kernel_mode"] = static_kernel_mode(vllm_config, ascend_compilation_config).name
         logger.info("AscendCompiler hash factors: %s", factors)
         return factors
 
@@ -265,7 +270,7 @@ class AscendCompiler(CompilerInterface):
         self.cache_dir = cache_dir
         self.disable_cache = disable_cache
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
-        if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
+        if static_kernel_mode(self.vllm_config, ascend_compilation_config) is StaticKernelMode.FX:
             initialize_static_kernel_runtime(self.vllm_config)
 
     def compile(

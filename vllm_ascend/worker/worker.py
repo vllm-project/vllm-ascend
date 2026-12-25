@@ -83,7 +83,12 @@ import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
-from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
+from vllm_ascend.compilation.static_kernel import (
+    StaticKernelMode,
+    initialize_static_kernel_runtime,
+    release_static_kernels,
+    static_kernel_mode,
+)
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
@@ -328,7 +333,7 @@ class NPUWorker(GPUWorker):
         self._kvpp_cache_allocation_plan: KVPPPhysicalCachePlan | None = None
 
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
-        if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
+        if static_kernel_mode(vllm_config, ascend_compilation_config) is StaticKernelMode.FX:
             # Prevent duplicate triggers, execute the exit logic only once
             shutdown_request = False
 
@@ -699,14 +704,16 @@ class NPUWorker(GPUWorker):
         # for more details
         self.device = self._init_device()
         compilation = get_ascend_config().ascend_compilation_config
-        static_kernel_compilation = "disabled"
-        if compilation.enable_static_kernel:
-            static_kernel_compilation = (
-                "enabled through model compilation" if compilation.enable_npugraph_ex else "enabled during graph warmup"
+        mode = static_kernel_mode(self.vllm_config, compilation)
+        if compilation.enable_static_kernel and mode is StaticKernelMode.DISABLED:
+            logger.warning_once(
+                "Skipping static kernel compilation: the configured workers or graph mode do not support "
+                "collective per-shape warmup.",
+                scope="global",
             )
         logger.info_once(
             "Static kernel compilation is %s. SuperKernel is %s.",
-            static_kernel_compilation,
+            mode.value,
             "enabled" if compilation.enable_super_kernel else "disabled",
             scope="global",
         )
@@ -730,7 +737,7 @@ class NPUWorker(GPUWorker):
 
         model_runner = NPUModelRunner(self.vllm_config, self.device)
         compilation = get_ascend_config().ascend_compilation_config
-        if compilation.enable_static_kernel and not compilation.enable_npugraph_ex:
+        if static_kernel_mode(self.vllm_config, compilation) is StaticKernelMode.WARMUP:
             initialize_static_kernel_runtime(self.vllm_config, capture=True)
             self._static_kernel_runtime_initialized = True
         return model_runner

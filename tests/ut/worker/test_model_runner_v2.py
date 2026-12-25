@@ -541,8 +541,19 @@ def test_no_zeroer_before_cache_initialization():
     runner._zero_null_block()
 
 
-def test_capture_skips_memory_profile_and_cleans_each_recapture():
+@pytest.mark.parametrize("static_warmup", [False, True])
+def test_capture_skips_memory_profile_and_cleans_each_recapture(static_warmup):
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.ascend_config = SimpleNamespace(
+        ascend_compilation_config=SimpleNamespace(enable_static_kernel=True, enable_npugraph_ex=True)
+    )
+    runner.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            world_size_across_dp=8 if static_warmup else 1, pipeline_parallel_size=1, use_ubatching=False
+        ),
+        is_mm_encoder_only=False,
+        speculative_config=None,
+    )
     events = Mock()
     runner.kv_block_zeroer = events
 
@@ -555,10 +566,15 @@ def test_capture_skips_memory_profile_and_cleans_each_recapture():
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper"),
         patch("vllm_ascend.worker.v2.model_runner.communicator_switch"),
     ):
-        assert runner.capture_model(profile_only=True) == 42
+        if static_warmup:
+            with pytest.raises(ValueError, match="does not support graph memory profiling"):
+                runner.capture_model(profile_only=True)
+        else:
+            assert runner.capture_model(profile_only=True) == 42
         assert runner.capture_model() == 42
         assert runner.capture_model() == 42
-    assert events.mock_calls == [call.capture(True)] + [call.capture(False), call.zero_block_ids([0])] * 2
+    expected = [] if static_warmup else [call.capture(True)]
+    assert events.mock_calls == expected + [call.capture(False), call.zero_block_ids([0])] * 2
 
 
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():

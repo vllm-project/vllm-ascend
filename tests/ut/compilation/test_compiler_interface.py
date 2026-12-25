@@ -29,7 +29,11 @@ except ImportError:
         "npugraph_ex._acl_concrete_graph.static_kernel"
     )
 
-from vllm_ascend.compilation.compiler_interface import _configure_backend, npugraph_ex_compile  # noqa: E402
+from vllm_ascend.compilation.compiler_interface import (  # noqa: E402
+    AscendCompiler,
+    _configure_backend,
+    npugraph_ex_compile,
+)
 
 for _name in _installed_stub_names:
     # Drop the temporary stubs again so importlib.util.find_spec() keeps
@@ -38,14 +42,18 @@ for _name in _installed_stub_names:
     sys.modules.pop(_name, None)
 
 
-def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
+def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False, world_size=1):
     vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size_across_dp=world_size, pipeline_parallel_size=1, use_ubatching=False),
+        is_mm_encoder_only=False,
+        speculative_config=None,
         compilation_config=SimpleNamespace(
             cudagraph_mode=mode,
             cudagraph_capture_sizes=capture_sizes,
         ),
     )
     ascend_compilation_config = SimpleNamespace(
+        enable_npugraph_ex=True,
         enable_static_kernel=True,
         enable_super_kernel=enable_super_kernel,
     )
@@ -104,6 +112,7 @@ def test_sym_range_covers_split_prefill_and_decode_grids():
     """Newer vllm resolves prefill token sizes and decode request sizes
     separately; under PIECEWISE both grids must enter the sym_range."""
     vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size_across_dp=1),
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.PIECEWISE,
             cudagraph_capture_sizes=[4096],
@@ -111,7 +120,9 @@ def test_sym_range_covers_split_prefill_and_decode_grids():
             decode_cudagraph_capture_request_sizes=[16, 2048],
         ),
     )
-    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    ascend_compilation_config = SimpleNamespace(
+        enable_static_kernel=True, enable_super_kernel=False, enable_npugraph_ex=True
+    )
     captured = {}
 
     def process_kwargs_options(config, payload):
@@ -125,6 +136,53 @@ def test_super_kernel_options_enabled():
     options = _run_configure_backend(CUDAGraphMode.PIECEWISE, [16], enable_super_kernel=True)
 
     assert options["super_kernel_optimize"] is True
+
+
+def test_distributed_fx_graph_cannot_lazily_compile_a_new_symbol():
+    # A shape that occurs on just one TP pair must not start a world collective.
+    options = _run_configure_backend(CUDAGraphMode.PIECEWISE, [4, 5, 6, 8], world_size=8)
+    assert options["force_eager"] is True
+    assert not options.get("static_kernel_compile", False)
+
+
+def test_distributed_legacy_backend_cannot_lazily_compile_either():
+    graph_options = SimpleNamespace(_aclnn_static_shape_kernel=False)
+    backend = SimpleNamespace(
+        debug=SimpleNamespace(aclgraph=SimpleNamespace()),
+        experimental_config=SimpleNamespace(aclgraph=graph_options),
+    )
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size_across_dp=8, pipeline_parallel_size=1, use_ubatching=False),
+        is_mm_encoder_only=False,
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, cudagraph_capture_sizes=[4, 5, 6, 8]),
+    )
+    _configure_backend(backend, SimpleNamespace(enable_static_kernel=True, enable_npugraph_ex=True), cfg)
+    assert not graph_options._aclnn_static_shape_kernel
+
+
+def test_distributed_artifacts_do_not_reuse_the_old_lazy_compile_key():
+    config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False, enable_npugraph_ex=True)
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size_across_dp=8, pipeline_parallel_size=1, use_ubatching=False),
+        speculative_config=None,
+        is_mm_encoder_only=False,
+    )
+    with patch(
+        "vllm_ascend.compilation.compiler_interface.get_ascend_config",
+        return_value=SimpleNamespace(ascend_compilation_config=config),
+    ):
+        compiler = AscendCompiler()
+        assert compiler.compile_factors(cfg)["static_kernel_mode"] == "WARMUP"
+        cfg.parallel_config.world_size_across_dp = 1
+        assert compiler.compile_factors(cfg)["static_kernel_mode"] == "FX"
+        # A rank-local config must never re-enable lazy compilation in a larger default group.
+        with (
+            patch("vllm_ascend.compilation.static_kernel.torch.distributed.is_initialized", return_value=True),
+            patch("vllm_ascend.compilation.static_kernel.torch.distributed.get_world_size", return_value=8),
+        ):
+            assert compiler.compile_factors(cfg)["static_kernel_mode"] == "DISABLED"
 
 
 @pytest.mark.parametrize("cache_dir", ["cache", None])

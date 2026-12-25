@@ -288,7 +288,7 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enable_npugraph_ex`               | bool | `True` | Whether to enable npugraph_ex backend.                                                 |
-| `enable_static_kernel` | bool | `False` | Whether to enable static kernel. Suitable for scenarios where shape changes are minimal and some time is available for static kernel compilation. Works under both full-graph and piecewise cudagraph modes. |
+| `enable_static_kernel` | bool | `False` | Enable static kernels for full or piecewise graphs. With multi-worker `npugraph_ex`, kernels are prepared during V2 graph warmup. New shapes during serving run ordinary operators without starting collective compilation. Capture-time preparation requires PP=1, compatible target/draft TP groups, per-shape warmup and isolated kernel installation. Configurations without a compatible full-worker warmup (for example microbatch capture) skip static compilation; graph memory profiling is not supported with collective preparation. |
 | `enable_super_kernel` | bool | Inherits `enable_static_kernel` | Whether to enable Super Kernel optimization. When omitted, it follows `enable_static_kernel`; set it explicitly to override that behavior. Super Kernel requires static kernel. |
 | `fuse_norm_quant`  | bool | `True` | Whether to enable fuse_norm_quant pass. |
 | `fuse_qknorm_rope` | bool | `True` | Whether to enable fuse_qknorm_rope pass. If Triton is not in the environment, set it to False. |

@@ -42,7 +42,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
-from vllm_ascend.compilation.static_kernel import prepare_static_kernels
+from vllm_ascend.compilation.static_kernel import StaticKernelMode, prepare_static_kernels, static_kernel_mode
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
@@ -78,7 +78,7 @@ class AscendGraphManagerMixin:
 
             ensure_hisparse_prefetch_streams(self.vllm_config.compilation_config.static_forward_context)
         config = get_ascend_config().ascend_compilation_config
-        if not config.enable_static_kernel or config.enable_npugraph_ex:
+        if static_kernel_mode(self.vllm_config, config) is not StaticKernelMode.WARMUP:
             forward_fn(CUDAGraphMode.NONE)
             return
 

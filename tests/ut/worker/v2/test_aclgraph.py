@@ -84,10 +84,16 @@ def test_target_capture_orders_pcp_input_reuse(case):
 
 
 @pytest.mark.parametrize(
-    ("static_kernel", "npugraph_ex", "expect_prepare"),
-    [(True, False, True), (False, False, False), (True, True, False)],
+    ("static_kernel", "npugraph_ex", "world", "pp", "expect_prepare"),
+    [
+        (True, False, 1, 1, True),
+        (False, False, 1, 1, False),
+        (True, True, 1, 1, False),
+        (True, True, 8, 1, True),
+        (True, True, 8, 2, False),
+    ],
 )
-def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_prepare):
+def test_capture_static_kernel_warmup(static_kernel, npugraph_ex, world, pp, expect_prepare):
     desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1)
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     manager.device = torch.device("cpu")
@@ -98,6 +104,12 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
     manager.graphs = {}
     manager.pool = None
     manager.vllm_config = MagicMock()
+    manager.vllm_config.attention_config.hisparse_config = None
+    manager.vllm_config.parallel_config = SimpleNamespace(
+        world_size_across_dp=world, pipeline_parallel_size=pp, tensor_parallel_size=1, use_ubatching=False
+    )
+    manager.vllm_config.is_mm_encoder_only = False
+    manager.vllm_config.speculative_config = None
     manager.compilation_config = manager.vllm_config.compilation_config
     manager.max_num_reqs = 1
     config = SimpleNamespace(enable_static_kernel=static_kernel, enable_npugraph_ex=npugraph_ex)
@@ -128,6 +140,25 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
         prepare.assert_not_called()
     warmup_forward.assert_called_once_with(CUDAGraphMode.NONE)
     capture_forward.assert_called_once_with(CUDAGraphMode.FULL)
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_static_kernel_collection_synchronizes_only_outside_capture(capturing):
+    compiler = MagicMock(side_effect=lambda collect, **_: collect())
+    static_kernel = SimpleNamespace(compile_static_kernel=compiler)
+    forward = MagicMock()
+    config = SimpleNamespace(enable_super_kernel=False)
+
+    with (
+        patch.dict("sys.modules", {"npugraph_ex._acl_concrete_graph.static_kernel": static_kernel}),
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=capturing),
+        patch.object(torch.npu, "synchronize") as synchronize,
+    ):
+        aclgraph_utils.prepare_static_kernels(forward, config)
+
+    compiler.assert_called_once()
+    forward.assert_called_once_with(CUDAGraphMode.NONE)
+    assert synchronize.call_count == int(not capturing)
 
 
 def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode_request_sizes, **kwargs):
