@@ -87,7 +87,6 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    allocate_cache_backing,
     get_layerwise_reuse_layout,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
@@ -830,16 +829,6 @@ def _allocate_kv_cache(
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
     alignment = KV_CACHE_BUFFER_ALIGNMENT
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config, shared_layers)
-    reuse_layout = get_layerwise_reuse_layout(kv_cache_config)
-    if reuse_layout is not None:
-        if any(not getattr(spec, "supports_layerwise_reuse", True) for spec in layer_kv_cache_spec.values()):
-            raise ValueError("The requested cache layout does not support layerwise cache reuse.")
-        return allocate_cache_backing(
-            kv_cache_config,
-            layer_kv_cache_spec,
-            lambda size: _allocate_int8_cache_tensor(size, alignment, device),
-            reuse_layout.cache_view_sizes,
-        )
 
     attn_layers: dict[str, AttentionLayerBase] | None = None
     has_mamba = any(isinstance(spec, MambaSpec) for spec in layer_kv_cache_spec.values())
@@ -1272,11 +1261,8 @@ def create_kv_cache_runtime_views(
             elif isinstance(layer_spec, CircularBufferSpec) or is_hidden_state_cache_spec(layer_spec):
                 # Upstream single-tensor specs without an Ascend hook (e.g.
                 # extract_hidden_states and generic circular buffers) use
-                # upstream's views directly. Narrow descriptor to this layer
-                # and keep layer_stride > 0 for compute_layout_strides.
-                layer_descriptor = replace(
-                    descriptor, layers=[name], offset=start, layer_stride=descriptor.block_stride
-                )
+                # upstream's views directly.
+                layer_descriptor = replace(descriptor, layers=[name], offset=start)
                 (caches[name],) = create_kv_cache_views(
                     backing,
                     layer_spec,
@@ -1412,21 +1398,12 @@ def unified_allocate_kv_cache(
         # v0.36.0 predates KVCacheMemory/KVCacheViews: the runner binds the
         # per-layer views directly, so return the plain layer dict.
         return caches
-    # Ascend uses zero layer stride for singleton and rotating slots.
-    # Core requires a positive stride. Give each alias a singleton descriptor
-    # at the same offset without mutating the planner's sharing information.
-    placement = kv_cache_config
-    if has_zero_stride:
-        tensors = []
-        for tensor in kv_cache_config.kv_cache_tensors:
-            if tensor.layer_stride:
-                tensors.append(tensor)
-                continue
-            stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
-            for name in tensor.layers:
-                tensors.append(replace(tensor, layers=[name], layer_stride=stride))
-        placement = replace(kv_cache_config, kv_cache_tensors=tensors)
-    memory = KVCacheMemory((buf,), ((buf,),), placement.segments(layout), placement.layer_spans(layout))
+    memory = KVCacheMemory(
+        (buf,),
+        ((buf,),),
+        kv_cache_config.segments(layout),
+        kv_cache_config.layer_spans(layout),
+    )
     return KVCacheViews(caches, memory, group_sizes)
 
 

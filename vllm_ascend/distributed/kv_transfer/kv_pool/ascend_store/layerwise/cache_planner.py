@@ -190,8 +190,6 @@ class LayerwiseCachePlanner:
         # Block stride in bytes -> list of packs, one per native cache view.
         # Each pack maps cache group ID -> (global layer ID, cache entry name).
         native_packs_by_stride: dict[int, list[dict[int, tuple[int, str]]]] = defaultdict(list)
-        # Cache entry name -> length of its native cache view in bytes.
-        cache_view_sizes: dict[str, int] = {}
         # Each slot is (byte offset in backing, block stride in bytes, entry names).
         slot_layouts: list[tuple[int, int, list[str]]] = []
         backing_bytes = 0
@@ -346,17 +344,25 @@ class LayerwiseCachePlanner:
             for layer, sources in save_dependencies_by_layer.items():
                 if any(source >= layer for source in sources):
                     raise ValueError(f"Invalid KV reuse dependency for layer {layer}: {sorted(sources)}")
+            # Emit one singleton descriptor per entry sharing each physical
+            # slot's offset with a positive layer stride so upstream Core
+            # (segments, layer_spans, prepare_kernel_block_sizes) sees dense
+            # layer-outermost aliases directly without layer_stride == 0.
             kv_cache_tensors = tuple(
                 KVCacheTensor(
-                    size=backing_bytes, layers=entry_names, layer_stride=0, block_stride=block_stride, offset=offset
+                    size=backing_bytes,
+                    layers=[entry_name],
+                    layer_stride=num_blocks * block_stride,
+                    block_stride=block_stride,
+                    offset=offset,
                 )
                 for offset, block_stride, entry_names in slot_layouts
+                for entry_name in entry_names
             )
         return LayerwiseReuseLayout(
             layers=self.target_layer_ids,
             cache_layer_indices=self.layer_id_by_entry,
             kv_cache_tensors=kv_cache_tensors,
-            cache_view_sizes=cache_view_sizes,
             prefetch_layer_map={layer: tuple(sorted(sources)) for layer, sources in save_dependencies_by_layer.items()},
             independent_layers=independent,
             num_prefetch_layers=settings.num_prefetch_layers,

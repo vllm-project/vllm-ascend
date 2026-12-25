@@ -1655,7 +1655,7 @@ def test_pp_overflow_gdn_layers_allocate_extra_private_slots(monkeypatch) -> Non
     assert all(args[0] == 1 for args in warnings)
 
 
-def test_hidden_state_cache_views_support_zero_layer_stride() -> None:
+def test_hidden_state_cache_views_support_shared_offset_slots() -> None:
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
@@ -1664,18 +1664,22 @@ def test_hidden_state_cache_views_support_zero_layer_stride() -> None:
     spec = HiddenStateCacheSpec(block_size=16, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
     offset = 64
     block_stride = spec.page_size_bytes
-    backing_size = offset + num_blocks * block_stride
-    # Layerwise cache reuse aliases layers in one slot using layer_stride == 0.
-    descriptor = KVCacheTensor(
-        size=backing_size,
-        layers=names,
-        layer_stride=0,
-        block_stride=block_stride,
-        offset=offset,
-    )
+    layer_stride = num_blocks * block_stride
+    backing_size = offset + layer_stride
+    # Layerwise cache reuse aliases layers in one slot via shared offset and positive layer_stride.
+    descriptors = [
+        KVCacheTensor(
+            size=backing_size,
+            layers=[name],
+            layer_stride=layer_stride,
+            block_stride=block_stride,
+            offset=offset,
+        )
+        for name in names
+    ]
     config = KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_tensors=[descriptor],
+        kv_cache_tensors=descriptors,
         kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
     )
     layers = {name: SimpleNamespace(get_attn_backend=lambda: CacheOnlyAttentionBackend) for name in names}
@@ -1867,19 +1871,22 @@ def test_qsa_indexer_uses_contiguous_components_only_for_quantized_compressed() 
     # _has_contiguous_cache_in_cross_group_slot.
     num_blocks = 2
     slot_stride = max(raw_spec.page_size_bytes, bf16_compressed.page_size_bytes)
-    shared_tensor = KVCacheTensor(
-        size=num_blocks * slot_stride,
-        layers=[
+    shared_tensors = [
+        KVCacheTensor(
+            size=num_blocks * slot_stride,
+            layers=[name],
+            layer_stride=num_blocks * slot_stride,
+            block_stride=slot_stride,
+            offset=0,
+        )
+        for name in (
             "model.layers.11.self_attn.indexer.raw_key_cache",
             "model.layers.11.self_attn.indexer.compressed_key_cache",
-        ],
-        layer_stride=0,
-        block_stride=slot_stride,
-        offset=0,
-    )
+        )
+    ]
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_tensors=[shared_tensor],
+        kv_cache_tensors=shared_tensors,
         kv_cache_groups=[
             KVCacheGroupSpec(["model.layers.11.self_attn.indexer.raw_key_cache"], raw_spec),
             KVCacheGroupSpec(["model.layers.11.self_attn.indexer.compressed_key_cache"], bf16_compressed),

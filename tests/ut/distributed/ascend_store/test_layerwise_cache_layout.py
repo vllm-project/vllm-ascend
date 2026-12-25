@@ -31,7 +31,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     CacheReusePolicy,
     LayerwiseCacheConfig,
-    allocate_cache_backing,
     apply_layerwise_kv_cache_plan,
     get_cache_layer_indices,
     get_cache_views,
@@ -52,7 +51,7 @@ def _native_config(groups, num_blocks=3):
             KVCacheTensor(
                 size=num_blocks * spec.page_size_bytes,
                 layers=[name],
-                layer_stride=0,
+                layer_stride=num_blocks * spec.page_size_bytes,
                 block_stride=spec.page_size_bytes,
             )
             for group in groups
@@ -112,7 +111,11 @@ def test_reuse_layout_matches_round_robin_buffer_assignments():
     layout = _plan(config, runtime, {AttentionSpec: True})
     assert layout.prefetch_layer_map[7] == (1,)
     assert layout.prefetch_layer_map[8] == (2,)
-    assert [tensor.layers for tensor in layout.kv_cache_tensors][:3] == [[names[0]], names[1::6], names[2::6]]
+    slots_by_offset: dict[int, list[str]] = {}
+    for tensor in layout.kv_cache_tensors:
+        assert len(tensor.layers) == 1 and tensor.layer_stride == config.num_blocks * tensor.block_stride > 0
+        slots_by_offset.setdefault(tensor.offset, []).extend(tensor.layers)
+    assert list(slots_by_offset.values())[:3] == [[names[0]], names[1::6], names[2::6]]
     assert sorted(name for tensor in layout.kv_cache_tensors for name in tensor.layers) == sorted(names)
 
 
@@ -335,26 +338,21 @@ def test_registered_glm_reuse_preserves_resident_components_and_native_views(num
     assert layout.draft_entry_names == {draft}
     assert layout.reused_cache_names == set(names[1:])
     assert layout.prefetch_layer_map == {2: (1,), 3: (2,)}
-    assert set(layout.cache_view_sizes) == set(names + indexer_names + [draft])
     specs = dict.fromkeys(names + [draft], main) | dict.fromkeys(indexer_names, indexer)
     native_views = get_cache_views(config, specs)
-    assert layout.cache_view_sizes == {name: end - start for name, (_, start, end) in native_views.items()}
     worker_config = apply_layerwise_kv_cache_plan(config, runtime.kv_transfer_config, layout)
     assert get_layerwise_reuse_layout(worker_config) is layout
     assert get_layerwise_reuse_layout(config) is None
-    allocated_sizes: list[int] = []
-
-    def allocate(size):
-        allocated_sizes.append(size)
-        return torch.empty(size, dtype=torch.uint8)
-
-    tensors = allocate_cache_backing(worker_config, specs, allocate, layout.cache_view_sizes)
+    views = get_cache_views(worker_config, specs)
+    assert {name: end - start for name, (_, start, end) in views.items()} == {
+        name: end - start for name, (_, start, end) in native_views.items()
+    }
     # Independent layer, one rotating slot, and the persistent MTP cache.
     expected_bytes = num_blocks * (3 * main.page_size_bytes + 3 * indexer.page_size_bytes)
-    assert allocated_sizes == [expected_bytes]
-    assert tensors[names[1]] is tensors[names[2]] is tensors[names[3]]
-    offsets = {tensors[name].data_ptr() for name in [names[0], names[1], draft, *indexer_names]}
-    assert len(offsets) == 6
+    assert {tensor.size for tensor in worker_config.kv_cache_tensors} == {expected_bytes}
+    assert views[names[1]][1:] == views[names[2]][1:] == views[names[3]][1:]
+    windows = {views[name][1:] for name in [names[0], names[1], draft, *indexer_names]}
+    assert len(windows) == 6
 
 
 def test_layout_resolves_two_source_dependencies_on_one_target_layer():
@@ -365,14 +363,16 @@ def test_layout_resolves_two_source_dependencies_on_one_target_layer():
     config = _native_config([_group(attn_names, attention), _group(state_names, state, MambaManager)])
     layout = _plan(config, _runtime(3, 1, layerwise_independent_layers=[]), {AttentionSpec: True, MambaSpec: True})
     assert layout.prefetch_layer_map == {2: (0, 1)}
-    assert set(layout.kv_cache_tensors[0].layers) == set(attn_names + state_names)
+    assert len({tensor.offset for tensor in layout.kv_cache_tensors}) == 1
+    assert {name for tensor in layout.kv_cache_tensors for name in tensor.layers} == set(attn_names + state_names)
 
 
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
         ({"size": 1}, "exceeds its backing"),
-        ({"block_stride": 0}, "positive block strides"),
+        ({"layer_stride": 0}, "positive layer and block strides"),
+        ({"block_stride": 0}, "positive layer and block strides"),
         ({"offset": 1}, "is not aligned"),
     ],
 )

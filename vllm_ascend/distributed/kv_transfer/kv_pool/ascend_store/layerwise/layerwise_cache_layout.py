@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Shared cache types, configuration values, byte views and allocation."""
+"""Shared cache types, configuration values and byte views."""
 
 from __future__ import annotations
 
@@ -37,8 +37,6 @@ class LayerwiseReuseLayout:
     layers: tuple[int, ...]
     cache_layer_indices: dict[str, int]
     kv_cache_tensors: tuple[KVCacheTensor, ...]
-    # Preserve each native physical window, including padding and components.
-    cache_view_sizes: dict[str, int]
     # Target layer -> source layers whose saves must finish before buffer reuse.
     # A target may reuse several buffers, e.g. {4: (0, 2)} waits for both saves.
     # Empty saves signal completion independently, so waiting only for the
@@ -100,9 +98,7 @@ def cache_view_alignment(spec: KVCacheSpec) -> int:
     return alignment
 
 
-def get_cache_views(
-    config: KVCacheConfig, specs: dict[str, KVCacheSpec], view_sizes: dict[str, int] | None = None
-) -> dict[str, tuple[int, int, int]]:
+def get_cache_views(config: KVCacheConfig, specs: dict[str, KVCacheSpec]) -> dict[str, tuple[int, int, int]]:
     """Validate physical byte windows without collecting packs or planning reuse."""
     if config.num_blocks <= 0:
         raise ValueError("Cache views require at least one block")
@@ -113,19 +109,15 @@ def get_cache_views(
             continue
         if not tensor.layers or tensor.size <= 0:
             raise ValueError("Cache descriptors require layers and positive backing capacity")
-        if tensor.layer_stride < 0 or tensor.block_stride <= 0 or tensor.offset < 0:
-            raise ValueError("Cache descriptors require nonnegative offsets and positive block strides")
+        if tensor.layer_stride <= 0 or tensor.block_stride <= 0 or tensor.offset < 0:
+            raise ValueError("Cache descriptors require nonnegative offsets and positive layer and block strides")
         for ordinal, name in enumerate(tensor.layers):
             start = tensor.offset + ordinal * tensor.layer_stride
             spec = specs[name]
             alignment = cache_view_alignment(spec)
             if start % alignment or tensor.block_stride % alignment:
                 raise ValueError(f"Cache view for {name} is not aligned to its element sizes")
-            end = (
-                start + view_sizes[name]
-                if view_sizes is not None
-                else min(start + config.num_blocks * tensor.block_stride, tensor.size)
-            )
+            end = min(start + config.num_blocks * tensor.block_stride, tensor.size)
             required = (
                 start + (config.num_blocks - 1) * tensor.block_stride + min(spec.page_size_bytes, tensor.block_stride)
             )
@@ -135,30 +127,6 @@ def get_cache_views(
                 raise ValueError("Each cache view must occur in exactly one descriptor")
             views[name] = (index, start, end)
     return views
-
-
-def allocate_cache_backing(
-    config: KVCacheConfig,
-    specs: dict[str, KVCacheSpec],
-    allocate: Callable[[int], torch.Tensor],
-    view_sizes: dict[str, int],
-) -> dict[str, torch.Tensor]:
-    """Allocate one backing and preserve identical byte views for aliased layers."""
-    if any(tensor.host_resident for tensor in config.kv_cache_tensors):
-        raise NotImplementedError("Explicit cache backing allocation requires device-resident tensors")
-    views = get_cache_views(config, specs, view_sizes)
-    sizes = {tensor.size for tensor in config.kv_cache_tensors}
-    if len(sizes) != 1:
-        raise ValueError("Layerwise cache descriptors must share one backing capacity")
-    backing = allocate(sizes.pop())
-    regions = {}
-    result = {}
-    for name, (_, start, end) in views.items():
-        region = (start, end)
-        if region not in regions:
-            regions[region] = backing[start:end]
-        result[name] = regions[region]
-    return result
 
 
 def get_physical_layer_index(layer_name: str, base_layers: int, *, checkpoint_layers: int | None = None) -> int:

@@ -88,9 +88,8 @@ DeepseekV32IndexerCache.get_attn_backend = _get_ascend_sfa_indexer_backend
 # vLLM #51718 made this the live allocation symbol used by init_kv_cache.
 vllm.v1.worker.gpu.attn_utils.allocate_kv_cache = allocate_kv_cache_main
 
-# vLLM #57169's packed-KV heuristic reads Ascend layerwise alias layouts
-# (`layer_stride == 0`) as block-outermost packing and drops the kernel-block
-# split, so correct the selection before `init_attn_backend` consumes it.
+# QSA cache groups can contain backends with different exact page sizes; pass
+# their manager block size through so each AttentionGroup selects its own.
 vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes = prepare_ascend_kernel_block_sizes
 
 # vLLM main (#53781) routes init_kv_cache through bind_kv_cache_to_layers,
