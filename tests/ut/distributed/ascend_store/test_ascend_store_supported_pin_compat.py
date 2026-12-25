@@ -30,12 +30,13 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.test_ascend_store_async_load_liveness import (
     BLOCK,
     PREFIX_A,
-    Request,
     RequestStatus,
     consumer_tokens,
-    engine_factory,
     expected_block_values,
     seed_store,
+)
+from tests.ut.distributed.ascend_store.test_ascend_store_async_load_liveness import (
+    engine_factory as _engine_factory,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend
@@ -48,6 +49,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.contract import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence import evidence_enabled
 
 pytestmark = [pytest.mark.cpu_test]
+
+# Re-export the liveness harness fixture (ruff cannot see fixture injection).
+engine_factory = _engine_factory
 
 CLAIM_BLOCKS = len(PREFIX_A) // BLOCK
 

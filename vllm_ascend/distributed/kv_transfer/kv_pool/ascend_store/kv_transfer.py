@@ -86,9 +86,7 @@ def _get_bulk_by_memory_location_with_state(
         batch_addrs = [addrs[i] for i in indices]
         batch_sizes = [sizes[i] for i in indices]
         if get_with_state is not None:
-            codes, uncertain = get_with_state(
-                batch_keys, batch_addrs, batch_sizes, memory_location=memory_location
-            )
+            codes, uncertain = get_with_state(batch_keys, batch_addrs, batch_sizes, memory_location=memory_location)
             writer_unknown = writer_unknown or bool(uncertain)
         else:
             codes = backend.get(batch_keys, batch_addrs, batch_sizes, memory_location=memory_location)
@@ -342,28 +340,32 @@ class KVTransferThread(threading.Thread):
     ) -> tuple[set[str], dict[str, int]]:
         """Drain the finished set and its attempt generations under one lock."""
         with self.done_task_lock:
+            generation_map = getattr(self, "finished_request_generations", None)
+            if generation_map is None:
+                generation_map = {}
+                self.finished_request_generations = generation_map
             if req_ids is None:
                 finished_requests = self.finished_requests.copy()
                 self.finished_requests.clear()
-                generations = self.finished_request_generations.copy()
-                self.finished_request_generations.clear()
+                generations = generation_map.copy()
+                generation_map.clear()
             else:
                 finished_requests = self.finished_requests & req_ids
                 self.finished_requests -= finished_requests
                 generations = {
-                    req_id: generation
-                    for req_id, generation in self.finished_request_generations.items()
-                    if req_id in finished_requests
+                    req_id: generation for req_id, generation in generation_map.items() if req_id in finished_requests
                 }
                 for req_id in finished_requests:
-                    self.finished_request_generations.pop(req_id, None)
+                    generation_map.pop(req_id, None)
         return finished_requests, generations
 
     def discard_finished_requests(self, req_ids: set[str]) -> None:
         with self.done_task_lock:
             self.finished_requests -= req_ids
-            for req_id in req_ids:
-                self.finished_request_generations.pop(req_id, None)
+            generation_map = getattr(self, "finished_request_generations", None)
+            if generation_map is not None:
+                for req_id in req_ids:
+                    generation_map.pop(req_id, None)
 
     def raise_if_failed(self) -> None:
         if self._fatal_error is not None:
@@ -405,9 +407,7 @@ class KVTransferThread(threading.Thread):
         finished/failed record is published and the worker raises.
         """
         if quarantine_contract_available():
-            self._quarantine_uncertain_receive(
-                req_meta, key_list, block_id_list, ret, evidence, elapsed, generation
-            )
+            self._quarantine_uncertain_receive(req_meta, key_list, block_id_list, ret, evidence, elapsed, generation)
             return
         self._fail_closed_uncertain_writer(req_meta, key_list, block_id_list, ret, evidence, elapsed, generation)
 
@@ -542,10 +542,16 @@ class KVTransferThread(threading.Thread):
     def set_finished_request(self, req_id, transfer_generation: int | None = None):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
+            generation_map = getattr(self, "finished_request_generations", None)
+            if generation_map is None:
+                if transfer_generation is None:
+                    return
+                generation_map = {}
+                self.finished_request_generations = generation_map
             if transfer_generation is None:
-                self.finished_request_generations.pop(req_id, None)
+                generation_map.pop(req_id, None)
             else:
-                self.finished_request_generations[req_id] = transfer_generation
+                generation_map[req_id] = transfer_generation
 
     def _batch_copy(
         self,
@@ -1587,7 +1593,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         self._finish_failed_receives([request_data])
 
     def _finish_failed_receives(self, requests: list[ReqMeta]) -> None:
-        requests = [request for request in requests if request.req_id not in self._uncertain_writer_req_ids]
+        uncertain = getattr(self, "_uncertain_writer_req_ids", ())
+        requests = [request for request in requests if request.req_id not in uncertain]
         if not requests:
             return
         logger.error("KV pool receive failed for requests=%s", [request.req_id for request in requests])
@@ -1599,12 +1606,16 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
         with self.done_task_lock:
             self.failed_requests.update(request.req_id for request in requests if len(request.block_ids_by_group) > 1)
             self.finished_requests.update(request.req_id for request in requests)
+            generation_map = getattr(self, "finished_request_generations", None)
+            if generation_map is None:
+                generation_map = {}
+                self.finished_request_generations = generation_map
             for request in requests:
                 generation = getattr(getattr(request, "load_spec", None), "transfer_generation", None)
                 if generation is None:
-                    self.finished_request_generations.pop(request.req_id, None)
+                    generation_map.pop(request.req_id, None)
                 else:
-                    self.finished_request_generations[request.req_id] = generation
+                    generation_map[request.req_id] = generation
 
     def get_and_clear_receive_results(
         self, loading_req_ids: set[str], preempted_req_ids: set[str]
@@ -1618,21 +1629,21 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
     ) -> tuple[set[str], set[str], dict[str, int]]:
         """Consume completed receives, failures and attempt generations atomically."""
         with self.done_task_lock:
+            generation_map = getattr(self, "finished_request_generations", None)
+            if generation_map is None:
+                generation_map = {}
+                self.finished_request_generations = generation_map
             self.finished_requests.difference_update(preempted_req_ids)
             self.failed_requests.difference_update(preempted_req_ids)
             for req_id in preempted_req_ids:
-                self.finished_request_generations.pop(req_id, None)
+                generation_map.pop(req_id, None)
             finished = self.finished_requests & loading_req_ids
             failed = self.failed_requests & finished
             self.finished_requests.difference_update(finished)
             self.failed_requests.difference_update(failed)
-            generations = {
-                req_id: generation
-                for req_id, generation in self.finished_request_generations.items()
-                if req_id in finished
-            }
+            generations = {req_id: generation for req_id, generation in generation_map.items() if req_id in finished}
             for req_id in finished:
-                self.finished_request_generations.pop(req_id, None)
+                generation_map.pop(req_id, None)
         return finished, failed, generations
 
     def _handle_request(self, req_meta: ReqMeta):
