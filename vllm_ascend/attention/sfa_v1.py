@@ -99,7 +99,7 @@ from vllm_ascend.utils import (
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
-    vllm_version_is,
+    packed_fp4_page_sized_by_mamba_patch,
 )
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
@@ -676,7 +676,7 @@ class AscendSFABackend(AttentionBackend):
 
             return customize_hisparse_source_spec(spec)
         if (
-            not vllm_version_is("0.35.0")
+            not packed_fp4_page_sized_by_mamba_patch()
             and isinstance(spec, MLAAttentionSpec)
             and spec.cache_dtype_str == "fp4"
         ):

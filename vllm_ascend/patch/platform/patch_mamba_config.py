@@ -9,7 +9,7 @@ from vllm.model_executor.models.config import MambaModelConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
 
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import packed_fp4_page_sized_by_mamba_patch
 
 
 def _get_sparse_index_kpool(model_config) -> int | None:
@@ -43,7 +43,7 @@ def _using_sparse_sfa_c8(vllm_config, model_config) -> bool:
 
 def _using_sparse_sfa_fp4(vllm_config, model_config) -> bool:
     """Mirror AscendConfig.enable_sparse_sfa_fp4 gating at config time."""
-    if vllm_config.cache_config.cache_dtype != "fp4":
+    if getattr(vllm_config.cache_config, "cache_dtype", None) != "fp4":
         return False
     from vllm_ascend.utils import model_uses_kpool_indexer
 
@@ -88,13 +88,10 @@ def verify_and_update_config(cls, vllm_config) -> None:
     cache_config = vllm_config.cache_config
     model_config = vllm_config.model_config
     index_kpool = _get_sparse_index_kpool(model_config)
-    # Packed FP4 is sized by this patch only on v0.35.0: its MLA page does not
-    # ask the backend for a row width (vLLM #70960). Newer vLLM reads the width
-    # from AscendSFABackend.customize_spec, so skip the geometry here.
-    skip_fp4_geometry = (
-        index_kpool is not None
-        and not vllm_version_is("0.35.0")
-        and _using_sparse_sfa_fp4(vllm_config, model_config)
+    # Packed FP4 is sized by this patch only on v0.35.0 (vLLM #70960); newer
+    # vLLM reads the width from AscendSFABackend.customize_spec.
+    skip_fp4_geometry = not packed_fp4_page_sized_by_mamba_patch() and _using_sparse_sfa_fp4(
+        vllm_config, model_config
     )
     if index_kpool is not None and not skip_fp4_geometry:
         parallel_config = vllm_config.parallel_config

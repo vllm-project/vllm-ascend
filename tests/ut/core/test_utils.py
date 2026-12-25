@@ -292,6 +292,14 @@ class TestUtils(TestBase):
         # Later dual-lane UTs must re-read the installed vllm version.
         utils.vllm_version_is.cache_clear()
 
+    def test_packed_fp4_page_sized_by_mamba_patch(self):
+        for installed, expected in (("0.35.0", True), ("0.35.0+empty", True), ("0.36.0", False)):
+            utils.vllm_version_is.cache_clear()
+            with mock.patch.dict(os.environ, {"VLLM_VERSION": installed}):
+                self.assertEqual(utils.packed_fp4_page_sized_by_mamba_patch(), expected, installed)
+        # Later dual-lane UTs must re-read the installed vllm version.
+        utils.vllm_version_is.cache_clear()
+
     def test_get_max_hidden_layers(self):
         from transformers import PretrainedConfig
 

@@ -106,11 +106,6 @@ def is_mega_moe_supported() -> bool:
     return _MEGA_MOE_SUPPORTED
 
 
-def _has_cann_ops_transformer() -> bool:
-    """Whether the ops-transformer package with the packed FP4 kernels is installed."""
-    return importlib.util.find_spec("cann_ops_transformer") is not None
-
-
 def validate_additional_config_bool(value: Any, path: str) -> bool:
     """Apply the same pydantic bool rules to values read before config init."""
     try:
@@ -832,8 +827,7 @@ class AscendConfig:
       options consumed by the factory before schema validation.
     - ``refresh`` forces reconstruction of the cached singleton config.
     - Pure-derived fields computed automatically and not user-settable:
-      ``enable_sp_by_pass``, ``pd_tp_ratio``, ``pd_head_ratio``,
-      ``num_head_replica``.
+      ``pd_tp_ratio``, ``pd_head_ratio``, ``num_head_replica``.
     - Deprecated top-level scheduler keys (``enable_balance_scheduling``,
       ``recompute_scheduler_enable``, ``short_request_first_config``,
       ``batch_job_sched_config``) still resolve,
@@ -1429,7 +1423,7 @@ class AscendConfig:
                 "--kv-cache-dtype fp4 requires the packed FP4 SFA operator, which is not supported by "
                 "the current hardware profile."
             )
-        if not _has_cann_ops_transformer():
+        if importlib.util.find_spec("cann_ops_transformer") is None:
             raise RuntimeError(
                 "--kv-cache-dtype fp4 requires the cann_ops_transformer package "
                 "(packed FP4 sparse MLA and kv_compress_epilog); install the "

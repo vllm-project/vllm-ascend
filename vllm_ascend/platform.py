@@ -68,6 +68,7 @@ from vllm_ascend.utils import (
     is_decoder_append_prefill_scheduler,
     is_moe_model,
     model_uses_kpool_indexer,
+    packed_fp4_page_sized_by_mamba_patch,
     pad_num_tokens,
     refresh_block_size,
     update_cudagraph_capture_sizes,
@@ -527,8 +528,7 @@ class NPUPlatform(Platform):
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
         cache_dtype = vllm_config.cache_config.cache_dtype
-        # TODO: Remove the packed FP4 branch once v0.35.0 is no longer supported.
-        packed_fp4_on_patch = cache_dtype == "fp4" and vllm_version_is("0.35.0")
+        packed_fp4_on_patch = cache_dtype == "fp4" and packed_fp4_page_sized_by_mamba_patch()
         if (
             vllm_config.model_config.use_mla
             and (cache_dtype in ("int8", "fp8") or packed_fp4_on_patch)

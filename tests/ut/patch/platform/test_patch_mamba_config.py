@@ -38,7 +38,7 @@ from vllm_ascend.patch.platform.patch_mamba_config import (
     _using_kv_store,
 )
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode, packed_fp4_page_sized_by_mamba_patch
 
 
 def _model_config(**text_config):
@@ -252,7 +252,7 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
     # One packed FP4 row is 256 payload bytes plus 32 bf16 group scales.
     fp4_row_bytes = get_sfa_fp4_packed_head_dim(512)
     assert fp4_row_bytes == 320
-    if not vllm_version_is("0.35.0"):
+    if not packed_fp4_page_sized_by_mamba_patch():
         from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
         forwarded = AscendIndexerKPoolBackend.customize_spec(
@@ -283,7 +283,7 @@ def test_backend_alignment_preserves_kpool_fp4_page_geometry(prefix_caching):
             for shape, dtype in zip(mamba_shapes, mamba_dtypes, strict=True)
         )
         runner_block_size = 14336
-        if vllm_version_is("0.35.0"):
+        if packed_fp4_page_sized_by_mamba_patch():
             assert config.cache_config.block_size == runner_block_size
             assert config.cache_config.block_size * fp4_row_bytes == mamba_raw_page_size
 
