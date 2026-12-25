@@ -517,14 +517,18 @@ that queued reads finish in time. Native SDMA relies on the MemCache SDK
 return status even after the local deadline.
 
 Without a live lease, the worker falls back to full SDMA before publishing
-the plan. After publication, expiry stops new direct reads and further saves
-for the step. The worker reports load failures for blocks missing a direct
-read. Native GET or snapshot save failures can also affect other requests in
-the batch. With multiple KV cache groups, AscendStore logs flat block IDs
-locally because IDs can repeat across groups. It can still report failed
-requests to the scheduler. Incomplete KV can corrupt output for the current
-request and later requests that reuse the prefix. Fatal transfer and
-synchronization errors still raise exceptions.
+the plan. After publication, the worker checks the lease before each new
+direct read. If a check detects expiry, the worker skips the remaining
+direct reads and disables further saves for that step. It still waits for
+reads already submitted and reports load failures for blocks missing a
+direct read.
+
+Native GET or snapshot save failures can also affect other requests in the
+batch. With multiple KV cache groups, block IDs can repeat across groups.
+AscendStore logs the number of invalid block IDs and discards the ambiguous
+IDs. It can still report failed requests to the scheduler. Incomplete KV can
+corrupt output for the current request and later requests that reuse the
+prefix. Fatal transfer and synchronization errors still raise exceptions.
 
 **Pipeline parallelism (PP)**
 
