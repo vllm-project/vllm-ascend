@@ -3,6 +3,7 @@
 
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -93,16 +94,16 @@ def test_project_decode_qkv_and_project_wo_dispatch(monkeypatch):
     prolog_run = MagicMock(return_value=(torch.ones((2, 64, 512), dtype=torch.bfloat16), None, None))
     epilogue_run = MagicMock()
 
-    root_mod = ModuleType("flashinfer")
-    catlass_mod = ModuleType("flashinfer.catlass_dsl")
-    models_mod = ModuleType("flashinfer.catlass_dsl.models")
-    dsv41_mod = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1")
-    prolog_mod = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1.mla_prolog_950")
-    prolog_kernels_mod = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1.mla_prolog_950.kernels")
+    root_mod: Any = ModuleType("flashinfer")
+    catlass_mod: Any = ModuleType("flashinfer.catlass_dsl")
+    models_mod: Any = ModuleType("flashinfer.catlass_dsl.models")
+    dsv41_mod: Any = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1")
+    prolog_mod: Any = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1.mla_prolog_950")
+    prolog_kernels_mod: Any = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1.mla_prolog_950.kernels")
     prolog_kernels_mod.run = prolog_run
     prolog_mod.kernels = prolog_kernels_mod
-    epilogue_mod = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1.mla_epilogue_950")
-    epilogue_op_mod = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1.mla_epilogue_950.mla_epilogue_950")
+    epilogue_mod: Any = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1.mla_epilogue_950")
+    epilogue_op_mod: Any = ModuleType("flashinfer.catlass_dsl.models.deepseek_v4_1.mla_epilogue_950.mla_epilogue_950")
     epilogue_op_mod.run = epilogue_run
     epilogue_mod.mla_epilogue_950 = epilogue_op_mod
     root_mod.catlass_dsl = catlass_mod
