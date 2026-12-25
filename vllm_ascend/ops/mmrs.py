@@ -10,6 +10,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -162,7 +163,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         if self._can_direct_reduce_scatter(parallel_output, output):
             dist.reduce_scatter_tensor(output, parallel_output.contiguous(), group=self.comm_group.device_group)
             return output
-        output.copy_(sp_reduce_scatter(parallel_output))
+        output.copy_(self.reduce_scatter(parallel_output))
         return output
 
     def run(self, input_: torch.Tensor) -> torch.Tensor:
@@ -219,6 +220,13 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         )
         return basic and torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_ND
 
+    @staticmethod
+    def reduce_scatter(output: torch.Tensor, *, tp_group: GroupCoordinator | None = None) -> torch.Tensor:
+        """Reduce-scatter projected rows, with SP padding for the standard TP group."""
+        if tp_group is not None:
+            return tp_group.reduce_scatter(output, dim=0)
+        return sp_reduce_scatter(output)
+
     def _run_fallback(self, input_: torch.Tensor) -> torch.Tensor:
         """Plain MM + ReduceScatter fallback returning the SP token shard."""
         assert self.quant_method is not None
@@ -228,7 +236,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         output = self.quant_method.apply(self.layer, input_parallel, bias)
         # The caller dropped its external ReduceScatter; this op returns
         # the SP token shard on every path.
-        return sp_reduce_scatter(output)
+        return self.reduce_scatter(output)
 
     def _run_fused(self, input_: torch.Tensor) -> torch.Tensor:
         """BF16 MM + ReduceScatter through the fused path.
