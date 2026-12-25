@@ -118,6 +118,10 @@ class AscendLargeHeadMetadata(AscendMetadata):
     # ---- flash-attention-npu v4 fields ----
     fa4_block_table: torch.Tensor | None = None
     fa4_seqused_k: torch.Tensor | None = None
+    # Eager FA4 only: device ``seqused_k`` built once per metadata object by
+    # ``eager_fa4`` from the live host lengths and shared by every layer in the
+    # group, instead of rebuilding it on each layer's forward.
+    fa4_eager_seqused_k: torch.Tensor | None = None
     fa4_cu_seqlens_q: torch.Tensor | None = None
     fa4_max_qlen: int = 1
     # True when the per-token FA4 tensors are the capture-time buffers that the
@@ -411,8 +415,9 @@ class AscendLargeHeadAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         Prefill and mixed batches larger than the largest token-keyed capture
         bucket run eagerly, so no captured launch holds the v4 buffer pointers:
         the step can pass its own per-request block table and cumulative query
-        lengths. ``eager_fa4`` rebuilds ``seqused_k`` from the CPU lengths, so
-        only the static per-step geometry is bound here.
+        lengths. ``eager_fa4`` builds ``seqused_k`` once per metadata object from
+        the live host lengths (after any draft-step patch), so only the static
+        per-step geometry is bound here.
         """
         actual_seq_lengths_q = metadata.actual_seq_lengths_q
         block_tables = metadata.block_tables
@@ -614,12 +619,11 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
         query_lens = _query_lengths(metadata.actual_seq_lengths_q)
         if query_lens and max(query_lens) <= 1:
             # Decode steps keep one query per request (padded rows carry a
-            # zero-length query): ``pa_seq_lens`` would alias the device
-            # ``seq_lens`` tensor, which the draft speculator does not refresh
-            # after capture, so rebuild from the CPU list.
-            return metadata.block_tables, torch.tensor(
-                metadata.seq_lens_list, dtype=torch.int32, device=metadata.block_tables.device
-            )
+            # zero-length query). Keep context_lens on the host like the stock
+            # PA path and the expanded PA view: PagedAttention does not need a
+            # device copy here, and ``seq_lens`` can be stale because the draft
+            # speculator refreshes only ``seq_lens_list`` in its step copies.
+            return metadata.block_tables, torch.tensor(metadata.seq_lens_list, dtype=torch.int32)
         metadata.pa_rows_expanded = False
         if not expand_pa_per_token_rows(metadata):
             raise RuntimeError(
@@ -794,7 +798,7 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
         attn_metadata: AscendLargeHeadMetadata,
         output: torch.Tensor | None = None,
     ):
-        """Uncaptured FA4 step: rebuild the dynamic lengths from CPU metadata."""
+        """Uncaptured FA4 step: bind the dynamic lengths from host metadata."""
         block_table = attn_metadata.fa4_block_table
         cu_seqlens_q = attn_metadata.fa4_cu_seqlens_q
         if block_table is None or cu_seqlens_q is None:
@@ -802,7 +806,20 @@ class AscendLargeHeadAttentionBackendImpl(AscendAttentionBackendImpl):
                 "The large-head FA4 strategy needs fa4_block_table/fa4_cu_seqlens_q, but the "
                 f"metadata of layer {self._layer_name!r} is incomplete."
             )
-        seqused_k = torch.tensor(attn_metadata.seq_lens_list, dtype=torch.int32, device=query.device)
+        # One metadata object is shared by every layer in the attention group, so
+        # build the device copy once per step instead of per layer. ``seq_lens_cpu``
+        # is the host mirror that the draft speculator refreshes in place (and it
+        # is aliased by ``seq_lens`` on builder-created metadata); slice it to the
+        # query rows so padded block-table rows stay excluded.
+        num_rows = len(attn_metadata.seq_lens_list)
+        seqused_k = attn_metadata.fa4_eager_seqused_k
+        if seqused_k is None:
+            seq_lens_cpu = attn_metadata.seq_lens_cpu
+            if seq_lens_cpu is not None and seq_lens_cpu.shape[0] >= num_rows:
+                seqused_k = seq_lens_cpu[:num_rows].to(device=query.device, dtype=torch.int32)
+            else:
+                seqused_k = torch.tensor(attn_metadata.seq_lens_list, dtype=torch.int32, device=query.device)
+            attn_metadata.fa4_eager_seqused_k = seqused_k
         key_cache, value_cache = self._fa4_kv_caches()
         query_view, out_view = self._fa4_qo_views(query, output)
         fa4_varlen_paged_attention(

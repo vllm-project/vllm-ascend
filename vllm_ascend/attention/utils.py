@@ -490,8 +490,10 @@ def expand_pa_per_token_rows(metadata) -> bool:
         return False
     counts = torch.tensor(query_lens, dtype=torch.long, device=block_tables.device)
     metadata.pa_block_tables = block_tables.repeat_interleave(counts, dim=0)
-    # The FULL capture queries the PagedAttention workspace from this tensor.
-    # Keep it on the host: a device tensor forces a capture-time sync.
+    # The PagedAttention workspace query reads context_lens on the host, and it
+    # is re-run on every graph replay in UpdatableGraph.update. Keep this on the
+    # host (the stock PA path also hands the op its host seq_lens mirror): a
+    # device tensor would force a sync at capture and replay time.
     metadata.pa_seq_lens = torch.tensor(context_lens, dtype=torch.int32)
     metadata.pa_rows_expanded = True
     return True

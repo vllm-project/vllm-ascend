@@ -169,6 +169,7 @@ def _metadata(**overrides):
         num_decodes=2,
         actual_seq_lengths_q=[1, 2],
         seq_lens=torch.tensor([3, 4], dtype=torch.int32),
+        seq_lens_cpu=None,
         seq_lens_gpu=None,
         seq_lens_list=[3, 4],
         large_head_strategy="",
@@ -178,6 +179,7 @@ def _metadata(**overrides):
         pa_rows_expanded=False,
         fa4_block_table=None,
         fa4_seqused_k=None,
+        fa4_eager_seqused_k=None,
         fa4_cu_seqlens_q=None,
         fa4_max_qlen=1,
         fa4_max_seqlen_k=0,
@@ -1146,6 +1148,8 @@ def test_eager_pa_tables_rebuilds_decode_lengths_without_expanding(scope):
 
     assert tables is block_table
     assert context_lens.dtype == torch.int32
+    assert context_lens.device.type == "cpu"
+    assert context_lens is not metadata.seq_lens
     assert context_lens.tolist() == [5, 6]
     scope["expand_pa_per_token_rows"].assert_not_called()
 
@@ -1354,6 +1358,38 @@ def test_eager_fa4_rebuilds_seqused_k_from_cpu_lengths(scope):
     assert kwargs["query"].shape == (63, 8, 512)
     assert kwargs["out"].shape == (63, 8, 512)
     assert kwargs["causal"] is True
+
+
+def test_eager_fa4_slices_host_lengths_and_caches_device_seqused_k(scope):
+    impl = _fa4_impl(scope)
+    block_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 4, 63], dtype=torch.int32)
+    metadata = _metadata(
+        fa4_static_view=False,
+        fa4_block_table=block_table,
+        fa4_seqused_k=None,
+        fa4_cu_seqlens_q=cu_seqlens_q,
+        fa4_max_qlen=59,
+        fa4_max_seqlen_k=0,
+        seq_lens_list=[64, 59],
+        # Longer host mirror: only the query rows are bound, and the cast to
+        # int32 happens on the host before the single device copy.
+        seq_lens_cpu=torch.tensor([64, 59, 0], dtype=torch.int64),
+    )
+    query = torch.zeros((63, 8, 512), dtype=torch.float16)
+    output = torch.zeros((63, 8, 512), dtype=torch.float16)
+
+    impl.eager_fa4(query, metadata, output)
+    first = scope["fa4_varlen_paged_attention"].call_args.kwargs["seqused_k"]
+    assert first.dtype == torch.int32
+    assert first.tolist() == [64, 59]
+    assert metadata.fa4_eager_seqused_k is first
+
+    # The metadata object is shared by every layer in the attention group, so
+    # the next layer reuses the device tensor instead of rebuilding it.
+    impl.eager_fa4(query, metadata, output)
+    second = scope["fa4_varlen_paged_attention"].call_args.kwargs["seqused_k"]
+    assert second is first
 
 
 def _fake_module(name, **attrs):
