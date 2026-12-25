@@ -555,30 +555,18 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 ## GDN internal prefill checkpoints
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
-The option remains disabled by default pending numerical and performance
-qualification of the alternate prefill recurrence on supported NPUs.
-Requires prefix caching in align mode and vLLM with #60050. The optimization is
-experimental. Eligible GDN layers require BF16,
-K=V=128, PCP=1 and no ubatching. The upstream all-layer capability check preserves split
-prefill when another recurrent layer cannot export checkpoints.
-KV transfer configurations and legacy EAGLE/MTP block dropping without
-lookahead hashes fall back to existing prefill scheduling: the scheduler and
-worker cannot safely assume the same internal checkpoint boundary in these modes.
+It is disabled by default. On supported A2/A3 paths, checkpoint prefill uses the
+fused FLA kernel when available and falls back to Triton otherwise. Other
+adaptor families keep the existing prefill fallback.
 
-Checkpoint-bearing prefill uses the existing Triton recurrence instead of the
-Ascend C FwdH implementation to export only selected FP32 chunk-start states.
-Convolution history and recurrent state are written through the shared upstream
-checkpoint exporter. Enabled layers use the same Triton recurrence for cold
-prefills and cache-hit tails, including tails without a new checkpoint. At an
-exported boundary, the cold FP32 accumulator is rounded to the configured SSM
-cache dtype before continuing, matching the state restored by a cache hit.
-Decode is unchanged. This backend change needs numerical
-and performance qualification; skipping a model forward does not guarantee a
-net speedup. A persistent FP32 scratch buffer is allocated during profiling, of size
-`max_num_seqs * local_value_heads * 128 * 128 * 4` bytes. Eligible layers
-with the same VllmConfig, device and state shape share it; ubatching is excluded.
-Checkpoint export retains a view of the pre-convolution input; the pinned FLA
-convolution allocates its output separately.
-Small prefix match units can increase checkpoint traffic.
+The option requires prefix caching in align mode, BF16 GDN layers with K=V=128,
+PCP=1 and no ubatching. For an eager non-pooled `MooncakeConnectorV2`
+producer, it also requires `kv_role=kv_producer`, `prefill` and `decode`
+topologies, the default scheduler, sparse retention and PCP=DCP=1. The producer
+publishes one terminal GDN or PLE state page per group for the decoder, while MTP
+scratch pages remain local. Decode behavior is unchanged.
+
+Legacy transfer and speculative scheduling modes that cannot preserve the
+checkpoint boundary keep the existing prefill fallback.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.

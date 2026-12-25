@@ -43,6 +43,7 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -53,7 +54,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -2119,7 +2120,23 @@ class _QSAIndexerCacheBinding:
 
 
 class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
-    pass
+    def get_kv_cache_config(self, vllm_config):
+        # Newer planners already include the ring in block-size alignment.
+        if hasattr(self, "get_block_size_alignment"):
+            return super().get_kv_cache_config(vllm_config)
+        span = self.compress_ratio + vllm_config.num_speculative_tokens
+        capacity = round_up(span, self.compress_ratio)
+        block_size = self.cache_config.block_size
+        if block_size % capacity == 0:
+            return super().get_kv_cache_config(vllm_config)
+        while capacity < block_size and block_size % capacity:
+            capacity += self.compress_ratio
+        if block_size % capacity:
+            return super().get_kv_cache_config(vllm_config)
+        spec = AttentionSpec(
+            block_size=capacity, num_kv_heads=1, head_size=self.head_size, head_size_v=0, dtype=self.dtype
+        )
+        return CircularBufferManager.layer_config(spec)
 
 
 def _align_compressed_key_kv_cache_config(layer: Any, config: Any, vllm_config: VllmConfig) -> Any:
