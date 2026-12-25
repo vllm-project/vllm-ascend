@@ -1,0 +1,12 @@
+pr: 26917
+entries:
+  - category: feature
+    text: >-
+      HY4 Flash on Ascend 950 now supports experimental pipeline parallelism
+      with DFly speculative decoding and asynchronous scheduling. For
+      standalone eager execution, use --pipeline-parallel-size 2 --enforce-eager
+      --speculative-config '{"method":"dfly","num_speculative_tokens":5}'.
+      Dedicated MooncakeConnectorV2 pull consumers can also use FULL_DECODE_ONLY
+      with TP1, DP1, PP2, ModelSlim W4A8, FP8 KV cache and five draft tokens.
+      Disable sequence-parallel MoE and keep all target KV and index layers
+      used by DFly on the last stage.

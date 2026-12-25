@@ -1530,6 +1530,39 @@ def test_per_layer_width_separates_topology_and_block_mapping_caches():
     assert [call.args[2] for call in thread._compute_group_block_ids.call_args_list] == [1, 4]
 
 
+@pytest.mark.parametrize("same_group", [False, True])
+def test_execute_bucket_scopes_block_ids_to_producer_group(same_group: bool) -> None:
+    # A decode stage has just two layers from a three-layer producer.
+    thread = make_thread(
+        engine=MagicMock(),
+        layer_names=["layer.1", "layer.2"],
+        spec_indices=[0, 0],
+        group_indices=[0, 0],
+        layer_block_sizes=[16, 16],
+        block_size_scales=[[1], [1]],
+        block_shapes=[[(1, 16, 4)], [(1, 16, 4)]],
+        block_strides=[[128], [128]],
+        block_lens=[[128], [128]],
+        kv_caches_base_addr=[[1000], [2000]],
+    )
+    remote = replace(
+        make_pp_metadata(layer_names=["layer.0", "layer.1", "layer.2"]),
+        group_indices=[0, 1, 1 if same_group else 2],
+    )
+    entries = {0: {(0, 1): [("req", [9], [5])], (1, 2): [("req", [9], [7])]}}
+    thread.engine.batch_transfer_sync_read.return_value = 0
+    if same_group:
+        with pytest.raises(ValueError, match="block IDs differ within spec"):
+            thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+        thread.engine.batch_transfer_sync_read.assert_not_called()
+        return
+
+    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 1, 1, remote, entries)
+    thread.engine.batch_transfer_sync_read.assert_called_once_with(
+        "10.0.0.1:9000", [1000 + 9 * 128, 2000 + 9 * 128], [6000 + 5 * 128, 7000 + 7 * 128], [128, 128]
+    )
+
+
 def test_execute_bucket_calls_mooncake_and_raises_on_negative_return() -> None:
     thread = make_thread(engine=MagicMock())
     post_read = MagicMock()

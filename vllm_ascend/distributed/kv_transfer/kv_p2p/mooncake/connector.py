@@ -299,6 +299,19 @@ class MooncakePullConnector(MooncakeBaseConnector):
         else:
             raise ValueError(f"Unsupported KVConnectorRole: {role}")
 
+    def shutdown(self) -> None:
+        if self.connector_scheduler is not None:
+            super().shutdown()
+            return
+        worker = self.connector_worker
+        if (
+            worker is not None
+            and self.kv_transfer_config.get_from_extra_config("close_dedicated_pull_engine", False) is True
+        ):
+            if type(worker) is not MooncakePullConnectorWorker:
+                raise RuntimeError("Dedicated pull shutdown only supports the standard Mooncake worker")
+            worker.close_dedicated_transfer_engine()
+
     def _create_scheduler(
         self, vllm_config: VllmConfig, kv_cache_config: "KVCacheConfig"
     ) -> MooncakePullConnectorScheduler:
