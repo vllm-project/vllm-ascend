@@ -177,6 +177,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, dict):
+            assert self.attention_layer_name is not None
             metadata = metadata.get(self.attention_layer_name)
         # Fusion is restricted to pure prefills with attention metadata.
         # GDN counts speculative decodes separately, so num_decodes can be zero
