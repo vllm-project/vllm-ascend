@@ -324,6 +324,23 @@ class TestQwenMoEAdapter(unittest.TestCase):
             parameter.data = self.op.pack_nz(parameter.data).flatten()
         return layer, layouts
 
+    def test_weights_are_copied_once_per_tensor(self):
+        copies = []
+        original_cpu = torch.Tensor.cpu
+
+        def record_copy(tensor):
+            if tensor.dtype in (torch.int8, torch.int32):
+                copies.append(tuple(tensor.shape))
+            return original_cpu(tensor)
+
+        with (
+            patch.object(torch.Tensor, "cpu", record_copy),
+            patch.object(self.op, "alias_nz_storage", side_effect=lambda owner, shape: owner.view(shape)),
+        ):
+            layer, layouts = self.shared_storage_layer()
+            self.op.ExpertCarriers(layer, layouts)
+        self.assertEqual(copies, [(2, 32, 64), (2, 16, 32), layouts["w13"].shape, layouts["w2"].shape])
+
     def test_carriers_share_original_allocation_and_keep_it_alive(self):
         layer, layouts = self.shared_storage_layer()
         with patch.object(self.op, "alias_nz_storage", side_effect=lambda owner, shape: owner.view(shape)):

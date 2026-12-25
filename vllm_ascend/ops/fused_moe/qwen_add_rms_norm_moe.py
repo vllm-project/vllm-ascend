@@ -167,7 +167,7 @@ def pack_nz(packed: torch.Tensor) -> torch.Tensor:
 def validate_assist(
     packed: torch.Tensor, scale: torch.Tensor, assist: torch.Tensor, *, fingerprint: bool = False
 ) -> tuple[str, ...]:
-    """Load-time CPU validation, one expert at a time to bound temporary memory."""
+    """Copy each weight once and unpack one expert at a time on the CPU."""
     experts, _, half_n = packed.shape
     n = INT4_PER_BYTE * half_n
     if scale.dtype != torch.int64 or assist.dtype != torch.float32:
@@ -181,9 +181,10 @@ def validate_assist(
     scales = bits.to(torch.int32).view(torch.float32)
     if not torch.isfinite(scales).all() or not torch.all(scales > 0):
         raise UnsupportedQwenMoE("scale_values")
+    packed_cpu = packed.detach().cpu()
     digests = []
     for expert in range(experts):
-        cpu_bytes = packed[expert].detach().cpu()
+        cpu_bytes = packed_cpu[expert]
         raw = cpu_bytes.to(torch.int32)
         low, high = raw & 15, (raw >> 4) & 15
         low = torch.where(low >= INT4_OFFSET, low - 16, low)
@@ -198,8 +199,8 @@ def validate_assist(
     return tuple(digests)
 
 
-def byte_digest(tensor: torch.Tensor) -> str:
-    return hashlib.sha256(tensor.detach().cpu().contiguous().numpy().tobytes()).hexdigest()
+def byte_digest(cpu_tensor: torch.Tensor) -> str:
+    return hashlib.sha256(cpu_tensor.contiguous().numpy().tobytes()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -283,10 +284,9 @@ class ExpertCarriers(torch.nn.Module):
             alias = alias_nz_storage(owner, layout.shape)
             if len(layout.digests) != layout.shape[0]:
                 raise UnsupportedQwenMoE("nz_fingerprint_shape")
-            # Check ALL experts, bounded CPU staging. No second device copy.
-            for expert, expected in enumerate(layout.digests):
-                if byte_digest(alias[expert]) != expected:
-                    raise UnsupportedQwenMoE("nz_physical_bytes_mismatch")
+            # Stage one weight at a time and compare every expert on the CPU.
+            if any(byte_digest(expert) != expected for expert, expected in zip(alias.detach().cpu(), layout.digests)):
+                raise UnsupportedQwenMoE("nz_physical_bytes_mismatch")
             self.register_buffer(stem, alias, persistent=False)
 
     def is_current(self) -> bool:
