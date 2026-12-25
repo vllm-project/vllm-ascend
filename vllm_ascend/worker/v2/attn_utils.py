@@ -508,6 +508,8 @@ def build_attn_metadata(
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
             elif is_v41_builder:
+                if attn_metadata_builder.batch_swa_slot_mapping:
+                    attn_metadata_extra_kwargs["v41_group_slots"] = (slot_mappings, i)
                 # Only query overrides affect SMLA; unrelated model-specific
                 # fields must not disable sharing of batch coordinates or RoPE.
                 smla_override = bool(

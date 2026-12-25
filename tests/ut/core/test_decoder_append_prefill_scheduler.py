@@ -520,7 +520,7 @@ def platform_runtime(monkeypatch):
 def make_platform_config(*, async_enabled=False, role="kv_consumer", recompute=False):
     config = SimpleNamespace(
         additional_config={},
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        cache_config=SimpleNamespace(enable_prefix_caching=True, cache_dtype="auto"),
         kv_transfer_config=SimpleNamespace(kv_role=role, kv_connector="TestConnector", has_connector=lambda _: False),
         scheduler_config=SimpleNamespace(scheduler_cls=None, async_scheduling=async_enabled, policy="fcfs"),
         parallel_config=SimpleNamespace(data_parallel_size=1, nnodes_within_dp=1, worker_cls="test.Worker"),

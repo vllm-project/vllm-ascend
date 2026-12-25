@@ -34,6 +34,7 @@ from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
 
@@ -991,7 +992,24 @@ class AscendConfig:
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
+        from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
+
         vc = vllm_config
+        if vc.cache_config.cache_dtype == INT8_SWA_BF16:
+            from vllm_ascend.utils import is_deepseek_v41
+
+            option = f"--kv-cache-dtype {INT8_SWA_BF16}"
+            if vc.model_config is None or not is_deepseek_v41(vc.model_config.hf_config):
+                raise ValueError(f"{option} requires a DeepSeek V4.1 model.")
+            if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+                raise ValueError(f"{option} requires an Ascend A2 or A3 device.")
+            parallel = vc.parallel_config
+            if (
+                parallel.pipeline_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or vc.kv_transfer_config is not None
+            ):
+                raise ValueError(f"{option} requires worker-local KV without PP, DCP or KV transfer.")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

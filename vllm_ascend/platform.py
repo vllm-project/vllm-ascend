@@ -1162,6 +1162,8 @@ def _setup_worker_and_scheduler(
     vllm_config: VllmConfig,
     ascend_config,
 ) -> None:
+    from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
+
     # Select worker class and refresh block size.
     parallel_config = vllm_config.parallel_config
     if parallel_config and parallel_config.worker_cls == "auto":
@@ -1175,6 +1177,14 @@ def _setup_worker_and_scheduler(
             parallel_config.worker_cls = hardware_profile.default_worker_cls
 
     refresh_block_size(vllm_config)
+    cache_config = vllm_config.cache_config
+    if cache_config.cache_dtype == INT8_SWA_BF16 and cache_config.block_size not in (32, 64, 96, 128):
+        # C2 halves the rows per page. Sparse attention and QLI require 16-row alignment.
+        # Above 128 tokens, BF16 SWA pages exceed the 128 KiB C2 ring page.
+        raise ValueError(
+            f"--kv-cache-dtype {INT8_SWA_BF16} requires --block-size to be 32, 64, 96 or 128, "
+            f"got {cache_config.block_size}."
+        )
 
     # Select specialized scheduler class
     scheduler_config = ascend_config.scheduler_config
