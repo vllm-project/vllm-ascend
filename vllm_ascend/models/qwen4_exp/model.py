@@ -163,12 +163,14 @@ def _uses_qwen4_hc_mix(vllm_config: VllmConfig) -> bool:
     spec = getattr(vllm_config, "speculative_config", None)
     draft_cfg = getattr(spec, "draft_model_config", None)
     if getattr(spec, "method", None) == "dflash":
-        if vllm_config.parallel_config.pipeline_parallel_size != 1:
-            return False
         if "DFlash2DraftModel" not in (getattr(draft_cfg, "architectures", None) or ()):
             return False
         hf_config = getattr(draft_cfg, "hf_config", None)
         source = getattr(hf_config, "aux_hidden_state", None)
+        if source == "block_input":
+            raise ValueError("Invalid DFlash2 aux_hidden_state: block_input. Use hc_mix or hc_mean.")
+        if vllm_config.parallel_config.pipeline_parallel_size != 1:
+            return False
         if source == "hc_mix":
             return True
         artifact = getattr(hf_config, "specforge_artifact", None)

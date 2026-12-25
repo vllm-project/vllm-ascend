@@ -211,6 +211,7 @@ def test_qwen4_speculative_config_baseline_behavior(
         ("", "sglang", 1, True),
         ("hc_mix", None, 1, True),
         ("block_input", "sglang", 1, False),
+        ("block_input", "sglang", 2, False),
         ("hc_mean", "sglang", 1, False),
         (None, "other", 1, False),
         (None, "sglang", 2, False),
@@ -227,6 +228,10 @@ def test_dflash2_legacy_hc_mix(source, fmt, pp, enabled):
     else:
         hf.aux_hidden_state = source
     hf.specforge_artifact = {"format": fmt}
+    if source == "block_input":
+        with pytest.raises(ValueError, match="aux_hidden_state"):
+            model._uses_qwen4_hc_mix(config)
+        return
     assert model._uses_qwen4_hc_mix(config) is enabled
     if vllm_version_is("0.35.0"):
         backbone = _make_backbone(model, vllm_config=config)
