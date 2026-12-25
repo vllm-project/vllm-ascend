@@ -1,0 +1,6 @@
+pr: 23902
+entries:
+  - category: bugfix
+    text: >-
+      Retain asynchronous AscendStore KV load claims until their transport
+      writer state is known, preventing premature reuse of reserved KV blocks.
