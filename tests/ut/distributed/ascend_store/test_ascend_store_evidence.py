@@ -279,7 +279,6 @@ class TestAttemptEvidenceAccounting(unittest.TestCase):
         self.assertEqual(att.expected_objects, 0)
         self.assertFalse(att.certifies_content())
 
-
 class TestEvidenceBufferGenerations(unittest.TestCase):
     """Generation isolation and cleanup."""
 
@@ -485,10 +484,25 @@ class TestEvidenceGates(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 self.assertFalse(evidence_enabled("repair", **{**kw, **overrides}))
 
-    def test_missing_contract_stays_off(self):
+    def test_explicit_repair_without_contract_fails_closed(self):
+        # An EXPLICIT repair policy against a Core without the structured
+        # evidence contract must fail closed at init, never silently fall
+        # back to flat channels that cannot prove content identity.
         kw = self._ok_kwargs()
         kw["contract_importable"] = False
-        self.assertFalse(evidence_enabled("repair", **kw))
+        with self.assertRaises(RuntimeError) as ctx:
+            evidence_enabled("repair", **kw)
+        self.assertIn("repair", str(ctx.exception))
+        self.assertIn("evidence contract", str(ctx.exception))
+
+    def test_default_policies_ignore_missing_contract(self):
+        # The default fail/recompute policies import and run against a Core
+        # without the contract: no raise, evidence stays off (legacy flat).
+        kw = self._ok_kwargs()
+        kw["contract_importable"] = False
+        for policy in ("fail", "recompute", None):
+            with self.subTest(policy=policy):
+                self.assertFalse(evidence_enabled(policy, **kw))
 
     def test_contract_available_matches_environment(self):
         # Under this suite the stand-in contract is installed, so the
@@ -497,35 +511,35 @@ class TestEvidenceGates(unittest.TestCase):
 
     def test_worker_wiring_uses_contract_availability(self):
         """The pool worker's evidence activation must follow the actual
-        contract availability (not a hardcoded True), so that upstream
-        Core without PR1-3 keeps the legacy flat failure channels.
-
-        Regression test for the wiring: patching contract_available to
-        False must produce a worker whose evidence buffer is None and
-        whose flat failure channels are active.
+        contract availability (not a hardcoded True): an explicit repair
+        policy without the contract fails closed at worker init, while the
+        default fail/recompute policies still construct with the legacy
+        flat failure channels.
         """
         from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import (
             pool_worker as pw_mod,
         )
+        from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 
         with patch.object(pw_mod, "contract_available", return_value=False):
-            # Re-create the worker-side activation decision the way
-            # pool_worker does at init: the importable flag comes from
-            # the actual contract availability.
-            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.evidence import (
-                evidence_enabled,
-            )
-
-            active = evidence_enabled(
-                "repair",
-                contract_importable=False,  # what contract_available() returns
-                num_prefix_cacheable_groups=1,
-                num_kv_cache_groups=1,
-                use_hybrid=False,
-                use_layerwise=False,
-            )
-            self.assertFalse(active, "evidence must be disabled when the contract is unavailable")
-            # The flat failure channels are the only path left.
+            with self.assertRaises(RuntimeError):
+                make_worker(
+                    self,
+                    kv_role="kv_consumer",
+                    extra_config={"backend": "mooncake", "load_async": False},
+                    num_hidden_layers=LAYERS,
+                    kv_load_failure_policy="repair",
+                )
+            for policy in ("fail", "recompute"):
+                with self.subTest(policy=policy):
+                    worker = make_worker(
+                        self,
+                        kv_role="kv_consumer",
+                        extra_config={"backend": "mooncake", "load_async": False},
+                        num_hidden_layers=LAYERS,
+                        kv_load_failure_policy=policy,
+                    )
+                    self.assertIsNone(worker.evidence_buffer)
 
 
 class _WorkerHarnessMixin:
@@ -534,16 +548,13 @@ class _WorkerHarnessMixin:
     def _make_evidence_worker(self, extra_config=None):
         from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.evidence_enabled",
-            return_value=True,
-        ):
-            worker = make_worker(
-                self,
-                kv_role="kv_consumer",
-                extra_config={"backend": "mooncake", "load_async": False, **(extra_config or {})},
-                num_hidden_layers=LAYERS,
-            )
+        worker = make_worker(
+            self,
+            kv_role="kv_consumer",
+            extra_config={"backend": "mooncake", "load_async": False, **(extra_config or {})},
+            num_hidden_layers=LAYERS,
+            kv_load_failure_policy="repair",
+        )
         worker.kv_cache_config = None
         worker.m_store = MagicMock()
         return worker
@@ -622,7 +633,6 @@ class TestSyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         self.assertEqual(att.loaded_objects, 0)
         self.assertTrue(att.well_formed())
         self.assertEqual(worker.get_block_ids_with_load_errors(), set())
-
     def test_whole_batch_exception_with_partial_hash_hits_keeps_the_evidence_fold(self):
         # [3'] main's fine-grained prefix matching (#21167) turns on
         # enable_partial_hash_hits and widens the flat whole-batch predicate;
@@ -764,16 +774,13 @@ class TestSyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         # The shared harness's hf_text_config is MagicMock(spec=[]): the
         # num_hidden_layers attribute is genuinely absent (no synthesized
         # fallback), which is exactly the unsupported-config shape.
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.evidence_enabled",
-            return_value=True,
-        ):
-            with self.assertRaises(ValueError) as ctx:
-                make_worker(
-                    self,
-                    kv_role="kv_consumer",
-                    extra_config={"backend": "mooncake", "load_async": False},
-                )
+        with self.assertRaises(ValueError) as ctx:
+            make_worker(
+                self,
+                kv_role="kv_consumer",
+                extra_config={"backend": "mooncake", "load_async": False},
+                kv_load_failure_policy="repair",
+            )
         self.assertIn("num_hidden_layers", str(ctx.exception))
         self.assertIn("repair", str(ctx.exception))
 
@@ -888,7 +895,6 @@ class TestAsyncLoadEvidence(_WorkerHarnessMixin, unittest.TestCase):
         att = ev.to_attestation()
         self.assertEqual(att.failed_objects, N_BLOCKS * LAYERS)
         self.assertEqual(att.loaded_objects, 0)
-
     def test_async_exception_handler_drops_identity_matched_evidence(self):
         # [3/4] exception during cleanup: the crashed attempt's entry is
         # dropped; the delivery later fails closed on the missing
@@ -1002,6 +1008,7 @@ class TestFlatChannelCompatibility(_WorkerHarnessMixin, unittest.TestCase):
             self,
             kv_role="kv_consumer",
             extra_config={"backend": "mooncake", "load_async": False},
+            kv_load_failure_policy=policy,
         )
         worker.kv_cache_config = None
         worker.m_store = MagicMock()
