@@ -1,221 +1,155 @@
-test_name: "Qwen3.8-27B-w8a8c8-A5-PD"
-model: "Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8"
-num_nodes: 3
-npu_per_node: 8
-dp_load_balancing: external
-
-routing:
-  type: "disaggregated_prefill"
-  groups:
-    prefiller: [0, 1]
-    decoder: [2]
-
-config:
-
-  - node_index: 0
-    port_start: 9090
-    dp_rpc_port: 13321
-    dp_size: 1
-    dp_size_local: 1
-    dp_rank_start: 0
-    tp_size: 1
-    dp_address: "${NODE_0_IP}"
-
-
-  - node_index: 1
-    port_start: 9090
-    dp_rpc_port: 13321
-    dp_size: 1
-    dp_size_local: 1
-    dp_rank_start: 0
-    tp_size: 1
-    dp_address: "${NODE_1_IP}"
-
-
-  - node_index: 2
-    port_start: 10000
-    dp_rpc_port: 13322
-    dp_size: 1
-    dp_size_local: 1
-    dp_rank_start: 0
-    tp_size: 1
-    dp_address: "${NODE_2_IP}"
-
-env_common: &env_common
-  VLLM_USE_MODELSCOPE: "true"
-  SERVER_PORT: "${PORT}"
-  ASCEND_RT_VISIBLE_DEVICES: "${VISIBLE_DEVICES}"
-  ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
-  PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
-  OMP_PROC_BIND: "false"
-  OMP_NUM_THREADS: "1"
-  TASK_QUEUE_ENABLE: "1"
-  ASCEND_BUFFER_POOL: "0:0"
-
-
-templates:
-  # Prefill #1 -> Mooncake producer engine_id 3
-  - node_index: 0
+test_cases:
+  - name: "Qwen3.8-27B-w8a8c8-A5-PD"
+    model: &model "Eco-Tech/Qwen3.8-27B-w8a8c8-mxfp8"
+    service_mode: "pd"
     envs:
-      <<: *env_common
-    server_cmd_template:
-      - --host
-      - "0.0.0.0"
-      - --port
-      - ${PORT}
-      - --tensor-parallel-size
-      - ${TP_SIZE}
-      - --kv-cache-dtype
-      - "mxfp8"
-      - --max-model-len
-      - "262144"
-      - --max-num-batched-tokens
-      - "16384"
-      - --max-num-seqs
-      - "32"
-      - --gpu-memory-utilization
-      - "0.90"
-      - --enforce-eager
-      - --enable-prefix-caching
-      - --speculative-config
-      - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
-      - --trust-remote-code
-      - --async-scheduling
-      - --quantization
-      - "ascend"
-      - --allowed-local-media-path
-      - "/"
-      - --mm-processor-cache-gb
-      - "3"
-      - --mm-encoder-tp-mode
-      - "data"
-      - --mm-processor-cache-type
-      - "shm"
-      - --enforce-eager
-      - --enable-prefix-caching
-      - --additional-config
-      - '{"enable_cpu_binding": true}'
-      - --distributed-executor-backend
-      - "mp"
-      - --no-disable-hybrid-kv-cache-manager
-      - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "3", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 1}, "decode": {"dp_size": 1, "tp_size": 1}}}'
+      ASCEND_RT_VISIBLE_DEVICES: "0,1,2"
+      PREFILL_PORT: "DEFAULT_PORT"
+      PREFILL_PORT_2: "DEFAULT_PORT"
+      DECODE_PORT: "DEFAULT_PORT"
+      PROXY_PORT: "DEFAULT_PORT"
+      VLLM_USE_MODELSCOPE: "true"
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+      OMP_PROC_BIND: "false"
+      OMP_NUM_THREADS: "1"
+      TASK_QUEUE_ENABLE: "1"
+      ASCEND_BUFFER_POOL: "0:0"
+    pd_server_cmds:
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $PREFILL_PORT
+        - --master-port
+        - "29601"
+        - --tensor-parallel-size
+        - "1"
+        - --kv-cache-dtype
+        - "mxfp8"
+        - --max-model-len
+        - "262144"
+        - --max-num-batched-tokens
+        - "16384"
+        - --max-num-seqs
+        - "32"
+        - --gpu-memory-utilization
+        - "0.90"
+        - --enforce-eager
+        - --enable-prefix-caching
+        - --speculative-config
+        - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
+        - --trust-remote-code
+        - --async-scheduling
+        - --quantization
+        - "ascend"
+        - --allowed-local-media-path
+        - "/"
+        - --additional-config
+        - '{"enable_cpu_binding": true}'
+        - --distributed-executor-backend
+        - "mp"
+        - --no-disable-hybrid-kv-cache-manager
+        - --kv-transfer-config
+        - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "3", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 1}, "decode": {"dp_size": 1, "tp_size": 1}}}'
 
-  - node_index: 1
-    envs:
-      <<: *env_common
-    server_cmd_template:
-      - --host
-      - "0.0.0.0"
-      - --port
-      - ${PORT}
-      - --tensor-parallel-size
-      - ${TP_SIZE}
-      - --kv-cache-dtype
-      - "mxfp8"
-      - --max-model-len
-      - "262144"
-      - --max-num-batched-tokens
-      - "16384"
-      - --max-num-seqs
-      - "32"
-      - --gpu-memory-utilization
-      - "0.90"
-      - --enforce-eager
-      - --enable-prefix-caching
-      - --speculative-config
-      - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
-      - --trust-remote-code
-      - --async-scheduling
-      - --quantization
-      - "ascend"
-      - --allowed-local-media-path
-      - "/"
-      - --mm-processor-cache-gb
-      - "3"
-      - --mm-encoder-tp-mode
-      - "data"
-      - --mm-processor-cache-type
-      - "shm"
-      - --enforce-eager
-      - --enable-prefix-caching
-      - --additional-config
-      - '{"enable_cpu_binding": true}'
-      - --distributed-executor-backend
-      - "mp"
-      - --no-disable-hybrid-kv-cache-manager
-      - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58011", "engine_id": "4", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 1}, "decode": {"dp_size": 1, "tp_size": 1}}}'
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $PREFILL_PORT_2
+        - --master-port
+        - "29602"
+        - --tensor-parallel-size
+        - "1"
+        - --kv-cache-dtype
+        - "mxfp8"
+        - --max-model-len
+        - "262144"
+        - --max-num-batched-tokens
+        - "16384"
+        - --max-num-seqs
+        - "32"
+        - --gpu-memory-utilization
+        - "0.90"
+        - --enforce-eager
+        - --enable-prefix-caching
+        - --speculative-config
+        - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
+        - --trust-remote-code
+        - --async-scheduling
+        - --quantization
+        - "ascend"
+        - --allowed-local-media-path
+        - "/"
+        - --additional-config
+        - '{"enable_cpu_binding": true}'
+        - --distributed-executor-backend
+        - "mp"
+        - --no-disable-hybrid-kv-cache-manager
+        - --kv-transfer-config
+        - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58011", "engine_id": "4", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 1}, "decode": {"dp_size": 1, "tp_size": 1}}}'
 
-  # Decode -> Mooncake consumer engine_id 2
-  - node_index: 2
-    envs:
-      <<: *env_common
-    server_cmd_template:
-      - --host
-      - "0.0.0.0"
-      - --port
-      - ${PORT}
-      - --tensor-parallel-size
-      - ${TP_SIZE}
-      - --kv-cache-dtype
-      - "mxfp8"
-      - --max-model-len
-      - "262144"
-      - --max-num-batched-tokens
-      - "512"
-      - --max-num-seqs
-      - "32"
-      - --enable-prefix-caching
-      - --gpu-memory-utilization
-      - "0.95"
-      - --speculative-config
-      - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
-      - --trust-remote-code
-      - --async-scheduling
-      - --api-server-count
-      - "1"
-      - --quantization
-      - "ascend"
-      - --allowed-local-media-path
-      - "/"
-      - --mm-processor-cache-gb
-      - "3"
-      - --mm-encoder-tp-mode
-      - "data"
-      - --mm-processor-cache-type
-      - "shm"
-      - --compilation-config
-      - '{"cudagraph_capture_sizes": [1, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128], "cudagraph_mode": "FULL_DECODE_ONLY"}'
-      - --additional-config
-      - '{"enable_cpu_binding": true, "recompute_scheduler_enable": true}'
-      - --distributed-executor-backend
-      - "mp"
-      - --no-disable-hybrid-kv-cache-manager
-      - --kv-transfer-config
-      - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58080", "engine_id": "2", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 1}, "decode": {"dp_size": 1, "tp_size": 1}}}'
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $DECODE_PORT
+        - --master-port
+        - "29603"
+        - --tensor-parallel-size
+        - "1"
+        - --kv-cache-dtype
+        - "mxfp8"
+        - --max-model-len
+        - "262144"
+        - --max-num-batched-tokens
+        - "512"
+        - --max-num-seqs
+        - "32"
+        - --enable-prefix-caching
+        - --gpu-memory-utilization
+        - "0.95"
+        - --speculative-config
+        - '{"method": "qwen3_5_mtp", "num_speculative_tokens": 3}'
+        - --trust-remote-code
+        - --async-scheduling
+        - --api-server-count
+        - "1"
+        - --quantization
+        - "ascend"
+        - --allowed-local-media-path
+        - "/"
+        - --compilation-config
+        - '{"cudagraph_capture_sizes": [1, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124, 128], "cudagraph_mode": "FULL_DECODE_ONLY"}'
+        - --additional-config
+        - '{"enable_cpu_binding": true, "recompute_scheduler_enable": true}'
+        - --distributed-executor-backend
+        - "mp"
+        - --no-disable-hybrid-kv-cache-manager
+        - --kv-transfer-config
+        - '{"kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58080", "engine_id": "2", "kv_connector_extra_config": {"prefill": {"dp_size": 1, "tp_size": 1}, "decode": {"dp_size": 1, "tp_size": 1}}}'
+    benchmarks:
+      perf_warm_up:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 4
+        max_out_len: 1024
+        batch_size: 1
+        request_rate: 0
+        baseline: 0
+        threshold: 0.97
 
-benchmarks:
-  perf_warm_up:
-    case_type: performance
-    dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
-    request_conf: vllm_api_stream_chat
-    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
-    num_prompts: 4
-    max_out_len: 1024
-    batch_size: 1
-    request_rate: 0
-    baseline: 0
-    threshold: 0.97
-
-  perf_128k_1k_prefix90:
-    case_type: performance
-    dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
-    request_conf: vllm_api_stream_chat
-    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
-    num_prompts: 160
-    max_out_len: 1024
-    batch_size: 16
-    request_rate: 0
-    baseline: 709.269
-    threshold: 0.97
+      perf_128k_1k_prefix90:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 160
+        max_out_len: 1024
+        batch_size: 16
+        request_rate: 0
+        baseline: 709.269
+        threshold: 0.97

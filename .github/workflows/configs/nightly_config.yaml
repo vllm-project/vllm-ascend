@@ -261,10 +261,6 @@ a5:
         size: 2
         # /nightly DeepSeek-V4.1-Flash-A5-PD
         run-on-recipe: true
-      - name: Qwen3.8-27B-w8a8c8-A5-PD
-        config_file_path: Qwen3.8-27B-w8a8c8-A5-PD.yaml
-        config_base_path: tests/SIT/cases/models/configs/Qwen
-        size: 3
 #      - name: GLM-5.3-Flash-W8A8-MXFP8-A5-PD
 #        config_file_path: GLM-5.3-Flash-W8A8-MXFP8-A5-PD.yaml
 #        config_base_path: tests/SIT/cases/models/configs/GLM
@@ -369,4 +365,7 @@ a5:
         os: linux-a5-8
         config_file_path: Step-5-Preview-w8a8-mxfp8-E176.yaml
         config_base_path: tests/SIT/cases/models/configs/Step
-
+      - name: Qwen3.8-27B-w8a8c8-A5-PD
+        os: linux-a5-8
+        config_file_path: Qwen3.8-27B-w8a8c8-A5-PD.yaml
+        config_base_path: tests/SIT/cases/models/configs/Qwen
