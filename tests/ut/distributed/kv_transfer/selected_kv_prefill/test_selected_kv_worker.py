@@ -218,7 +218,9 @@ def test_worker_defers_ops_until_start_with_final_layout(monkeypatch, tmp_path, 
     mp(worker_module.gpu_worker, "ensure_kv_transfer_initialized", order.transfer)
     mp(worker_module.gpu_worker, "ensure_kv_transfer_shutdown", order.stop)
     mp(worker_module.gpu_worker, "ensure_ec_transfer_shutdown", Mock())
-    mp("vllm.distributed.kv_transfer.ensure_kv_transfer_shutdown", order.stop)
+    # Match the controller's lazy import. The parent package can retain a stale attribute after sys.modules is restored.
+    transfer = importlib.import_module("vllm.distributed.kv_transfer")
+    mp(transfer, "ensure_kv_transfer_shutdown", order.selected_stop)
     mp(worker_module.GPUWorker, "__init__", init_base)
     for t in ("utils.adapt_patch", "ops.register_dummy_fusion_op", "logger.configure_ascend_file_logging"):
         mp(f"vllm_ascend.{t}", Mock())
@@ -246,7 +248,7 @@ def test_worker_defers_ops_until_start_with_final_layout(monkeypatch, tmp_path, 
         order.start.assert_called_once_with(runner, runner.kv_cache_config)
     w.shutdown()
     setup = ["transfer", "allocate", "wrap", "start"] if enabled else ["transfer", "allocate", "wrap"]
-    teardown = ["stop", "stop", "shutdown"] if enabled else ["stop", "shutdown"]
+    teardown = ["selected_stop", "stop", "shutdown"] if enabled else ["stop", "shutdown"]
     assert [c[0] for c in order.mock_calls] == ["device", *setup, *teardown]
     if not enabled:
         pc.worker_cls = "custom.Worker"
