@@ -59,6 +59,9 @@ set(VLLM_ASCEND_CUSTOM_OP
 if(SOC_VERSION MATCHES "ascend950")
     message(STATUS "Hardware ${SOC_VERSION} detected: skip vllm_ascend_kernels compile")
 else()
+    if(SOC_VERSION MATCHES "ascend910_93.*")
+        list(APPEND VLLM_ASCEND_CUSTOM_OP ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/qfa_quant_cache/kernel.cpp)
+    endif()
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
@@ -111,6 +114,10 @@ set(
   ${TORCH_NPU_INCLUDE_DIRS}
   ${ASCEND_HOME_PATH}/include
 )
+
+if(SOC_VERSION MATCHES "ascend910_93.*")
+    list(APPEND VLLM_ASCEND_SRC ${CMAKE_CURRENT_SOURCE_DIR}/csrc/kernels/qfa_quant_cache/binding.cpp)
+endif()
 
 pybind11_add_module(vllm_ascend_C ${VLLM_ASCEND_SRC})
 if(SOC_VERSION MATCHES "ascend910_93.*")

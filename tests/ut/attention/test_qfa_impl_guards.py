@@ -143,3 +143,43 @@ def test_v_cache_scale_keeps_fp32_calibration_bits():
     layer.v_cache_scale.weight_loader(layer.v_cache_scale, calibrated)
     assert layer.v_cache_scale.dtype == torch.float32
     assert torch.equal(layer.v_cache_scale.data, calibrated)
+
+
+@pytest.mark.parametrize("case", ["decode", "spec", "prefill", "shared", "large", "unavailable", "unpadded"])
+def test_qfa_decode_dispatch(case):
+    from vllm_ascend.attention import attention_int8_gqa as qfa
+
+    impl = _impl_with(_config())
+    impl._fused_quant_cache_16q2kv = case != "unavailable"
+    impl.kv_sharing_target_layer_name = "producer" if case == "shared" else None
+    impl.reshape_and_cache = MagicMock()
+    impl._step_slot_index = MagicMock(return_value=(torch.tensor([1]), torch.tensor([0])))
+    state = qfa.AscendAttentionState
+    n = 513 if case == "large" else 1
+    metadata = SimpleNamespace(
+        num_actual_tokens=n,
+        attn_state={"prefill": state.PrefillNoCache, "spec": state.SpecDecoding}.get(case, state.DecodeOnly),
+        slot_mapping=torch.arange(n),
+    )
+    query = torch.empty((n, 16, 256), dtype=torch.bfloat16)
+    key = torch.empty((n, 2, 256), dtype=torch.bfloat16)
+    pitch = 65536 if case == "unpadded" else 132096
+    cache = torch.empty_strided((2, 2, 8, 128, 32), (pitch, 32768, 4096, 32, 1), dtype=torch.int8)
+    scales = torch.empty_strided((2, 2, 128, 1), (pitch // 4, 128, 1, 1))
+    with (
+        patch.object(torch.ops._C_ascend, "qfa_quant_cache_16q2kv", create=True) as fused,
+        patch.object(qfa, "notify_kv_cache_written") as notify,
+        patch.object(qfa.torch_npu, "npu_dynamic_quant", return_value=(query, torch.ones(n, 16))) as quant,
+    ):
+        result = impl._prepare_qfa_inputs(query, key, key, (cache, scales, cache), metadata, None, torch.ones(2))
+        if case in ("decode", "spec"):
+            assert result is fused.return_value
+            fused.assert_called_once()
+            notify.assert_called_once()
+            quant.assert_not_called()
+            impl.reshape_and_cache.assert_not_called()
+        else:
+            fused.assert_not_called()
+            quant.assert_called_once()
+            assert result[1].shape == (16, n)
+            assert impl.reshape_and_cache.call_count == (0 if case == "shared" else 1)

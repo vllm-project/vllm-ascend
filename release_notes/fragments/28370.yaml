@@ -1,0 +1,5 @@
+pr: 28370
+entries:
+  - category: performance
+    text: Atlas A3 can fuse INT8 quantization and cache writes during decoding and speculative verification for Qwen3.6-35B with 16 query heads and two local KV heads. Rebuild the Ascend extension to enable this operator.
+    hardware: [A3]
