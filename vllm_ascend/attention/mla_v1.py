@@ -10,6 +10,7 @@ from vllm.compilation import backends
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.logger import logger
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.attention.mla_attention import (
     MLAAttention,
     MLACommonMetadataBuilder,
@@ -69,6 +70,7 @@ from vllm_ascend.attention.utils import (
     is_dcp_enabled,
     is_pcp_enabled,
     is_replicated_draft_model_tag,
+    mark_fused_preprocess_lora_unsupported,
     maybe_save_kv_layer_to_connector,
     merge_prefill_chunks,
     notify_kv_cache_written,
@@ -1509,11 +1511,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         return self._v_up_proj(x)
 
     # Return `ql_nope`, `q_pe`
-    def _q_proj_and_k_up_proj(self, x):
-        q_nope, q_pe = (
-            self.q_proj(x)[0]
-            .view(-1, self.q_projection_heads, self.qk_head_dim)
-            .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+    def _q_proj_and_k_up_proj(self, x, *, projected_q=None):
+        query = self.q_proj(x)[0] if projected_q is None else projected_q
+        q_nope, q_pe = query.view(-1, self.q_projection_heads, self.qk_head_dim).split(
+            [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
         )
 
         # Convert from (B, N, P) to (N, B, P)
@@ -1535,6 +1536,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         return None
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
+        mark_fused_preprocess_lora_unsupported(self, None)
         # NOTE: We currently do not support quant kv_b_proj.
         assert isinstance(self.kv_b_proj.quant_method, UnquantizedLinearMethod)
         # NOTE: Weight will be reshaped next, we need to revert and transpose it.
@@ -1616,6 +1618,32 @@ class AscendMLAImpl(MLAAttentionImpl):
             self._prepare_flashmla_writer_buffers()
             if self.use_quant_flashmla and self._quant_flashmla_prolog_workspace is None:
                 self._prepare_quant_flashmla_prolog_workspace()
+        self._check_fused_preprocess_lora_compatibility()
+
+    def _check_fused_preprocess_lora_compatibility(self) -> None:
+        # The final MLAPO flag includes the post-load weight-method fallback.
+        if (
+            (self.enable_mlapo or self.fa_quant_layer)
+            and not getattr(self, "is_pcp_decode_sharded", False)
+            and not getattr(self, "qkv_a_gate_fused", False)
+        ):
+            mark_fused_preprocess_lora_unsupported(self, "MLA fused preprocessing")
+            return
+        if getattr(self, "_prolog_v3_weights", None) is not None:
+            mark_fused_preprocess_lora_unsupported(self, "MLA PROLOG_V3")
+            return
+        # Offloaded and DCP writers can prepare their packed weights lazily.
+        # Admit them using the same cache contract before LoRA manager setup.
+        if not getattr(self, "use_mla_rope", False) or not self.supports_prolog_v3_writer():
+            return
+        config = self.vllm_config
+        if enable_sfa(config) and not self.use_flashmla:
+            return
+        layer = config.compilation_config.static_forward_context.get(self.layer_name)
+        if isinstance(layer, MLAAttention) and supports_strided_mla_cache(
+            config, layer, layer.get_kv_cache_config(config).spec, require_workspace=False
+        ):
+            mark_fused_preprocess_lora_unsupported(self, "MLA PROLOG_V3")
 
     def _prepare_flashmla_writer_buffers(self) -> None:
         """Keep a bounded dense PROLOG workspace alive across graph replay."""
@@ -3728,7 +3756,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             return local_num_input_tokens - attn_metadata.num_decode_tokens
         return attn_metadata.num_actual_tokens - attn_metadata.num_decode_tokens
 
-    def mla_preprocess_prefill(self, q_c, kv_no_split, kv_cache, attn_metadata, written_kv=None, *, row_offset=0):
+    def mla_preprocess_prefill(
+        self, q_c, kv_no_split, kv_cache, attn_metadata, written_kv=None, *, row_offset=0, projected_q=None
+    ):
         """``written_kv`` holds normalized (k_pe, k_nope) of every local token
         when the caller has already written this step's KV cache."""
         num_decode_tokens = attn_metadata.num_decode_tokens
@@ -3738,7 +3768,11 @@ class AscendMLAImpl(MLAAttentionImpl):
         start = num_decode_tokens - row_offset
         prefill_kv_no_split = kv_no_split[start : start + num_prefill_kv_tokens]
         prefill_q_c = q_c[start : start + num_actual_prefill_tokens]
-        prefill_q = self.q_proj(prefill_q_c)[0].view(-1, self.q_projection_heads, self.qk_head_dim)
+        prefill_q = (
+            self.q_proj(prefill_q_c)[0]
+            if projected_q is None
+            else projected_q[start : start + num_actual_prefill_tokens]
+        ).view(-1, self.q_projection_heads, self.qk_head_dim)
         if self.dcp_q_replicate_enabled:
             prefill_q = self.q_proj._local_view(prefill_q)
         prefill_q_pe = prefill_q[..., self.qk_nope_head_dim :]
@@ -3771,14 +3805,19 @@ class AscendMLAImpl(MLAAttentionImpl):
         prefill_k_pe = prefill_k_pe.expand((*prefill_k_nope.shape[:-1], -1))
         return PrefillMLAPreprocessResult(prefill_q_nope, prefill_q_pe, prefill_k_nope, prefill_k_pe, prefill_value)
 
-    def mla_preprocess_decode(self, q_c, kv_no_split, kv_cache, attn_metadata, written_kv=None):
+    def mla_preprocess_decode(self, q_c, kv_no_split, kv_cache, attn_metadata, written_kv=None, *, projected_q=None):
         """``written_kv`` holds normalized (k_pe, k_nope) of every local token
         when the caller has already written this step's KV cache."""
         num_decode_tokens = attn_metadata.num_decode_tokens
         decode_q_c = q_c[:num_decode_tokens]
         cos = attn_metadata.decode.cos
         sin = attn_metadata.decode.sin
-        decode_ql_nope, decode_q_pe = self._q_proj_and_k_up_proj(decode_q_c)
+        if projected_q is None:
+            decode_ql_nope, decode_q_pe = self._q_proj_and_k_up_proj(decode_q_c)
+        else:
+            decode_ql_nope, decode_q_pe = self._q_proj_and_k_up_proj(
+                decode_q_c, projected_q=projected_q[:num_decode_tokens]
+            )
         decode_ql_nope, decode_q_pe = self.reorg_decode_q(
             decode_ql_nope,
             decode_q_pe,
@@ -3878,6 +3917,12 @@ class AscendMLAImpl(MLAAttentionImpl):
             q_c = hidden_states
             kv_no_split = self.kv_a_proj_with_mqa(hidden_states)[0]  # type: ignore[misc]
 
+        # Punica routing describes the complete batch. Project before splitting
+        # mixed batches so prefill rows cannot inherit a decode request's adapter.
+        projected_q = None
+        if has_decode and has_prefill and isinstance(self.q_proj, BaseLayerWithLoRA):
+            projected_q = self.q_proj(q_c)[0]
+
         decode_preprocess_res = None
         prefill_preprocess_res = None
         # Sharded decode writes other ranks' KV even without local queries; a
@@ -3905,10 +3950,14 @@ class AscendMLAImpl(MLAAttentionImpl):
             )
         # Preprocess for decode tokens
         if has_decode:
-            decode_preprocess_res = self.mla_preprocess_decode(q_c, kv_no_split, kv_cache, attn_metadata, written_kv)
+            decode_preprocess_res = self.mla_preprocess_decode(
+                q_c, kv_no_split, kv_cache, attn_metadata, written_kv, projected_q=projected_q
+            )
         # Preprocess for prefill tokens
         if has_prefill:
-            prefill_preprocess_res = self.mla_preprocess_prefill(q_c, kv_no_split, kv_cache, attn_metadata, written_kv)
+            prefill_preprocess_res = self.mla_preprocess_prefill(
+                q_c, kv_no_split, kv_cache, attn_metadata, written_kv, projected_q=projected_q
+            )
         # Let the connector record any sync primitive it needs once the paged KV
         # cache for this layer has been written. No-op for connectors that don't
         # implement on_kv_cache_written; the decision to actually transfer is made
@@ -4176,7 +4225,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         if gate is not None:
             flash_attention_gate(o_proj_input, gate)
         # O proj
-        output[...] = self.o_proj(o_proj_input, is_prefill=prefill_preprocess_res is not None)[0]
+        output[...] = self.o_proj(o_proj_input)[0]
 
         del o_proj_input
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))

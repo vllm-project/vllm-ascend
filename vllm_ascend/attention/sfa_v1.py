@@ -53,6 +53,7 @@ from vllm_ascend.attention.utils import (
     get_tq_packed_bytes,
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
+    mark_fused_preprocess_lora_unsupported,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     split_decodes_and_prefills,
@@ -1245,6 +1246,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         return getattr(getattr(layer, "quant_method", None), "quant_method", None)
 
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
+        mark_fused_preprocess_lora_unsupported(self, None, indexer_wq_b=getattr(self.indexer, "wq_b", None))
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         self._quant_type = type(quant_method) if quant_method is not None else None
 
@@ -1283,6 +1285,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             return False
         self._nope_native_indexer_query = (
             self.qk_rope_head_dim == 0 and self.has_indexer and not hasattr(self.indexer.wq_b, "weight_scale")
+        )
+        # Quantized indexer queries read wq_b.weight directly in npu_quant_matmul.
+        # NoPE's native BF16 query still calls the projection module.
+        mark_fused_preprocess_lora_unsupported(
+            self,
+            "SFA PROLOG_V3",
+            indexer_wq_b=self.indexer.wq_b if self.has_indexer and not self._nope_native_indexer_query else None,
         )
         self._process_weights_for_fused_prolog_v3()
         return True
