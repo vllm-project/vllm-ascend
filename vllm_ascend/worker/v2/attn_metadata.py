@@ -48,7 +48,6 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, SlidingWindowSpec, bridge_attention_layout
 from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
@@ -72,17 +71,6 @@ def adapt_kv_cache_layer_configs(
         configs = resolve_ascend_hisparse_specs(
             vllm_config, configs, vllm_config.compilation_config.static_forward_context
         )
-    for name, config in configs.items():
-        spec = config.spec
-        if type(spec) not in (AttentionSpec, FullAttentionSpec, SlidingWindowSpec) and not isinstance(
-            spec, AscendPackedAttentionSpec
-        ):
-            continue
-        full_spec_cls = type(spec) if isinstance(spec, AscendPackedAttentionSpec) else FullAttentionSpec
-        layout = bridge_attention_layout(config, full_spec_cls)
-        if layout is not spec:
-            configs[name] = replace(config, spec=layout)
-
     return configs
 
 
