@@ -8,8 +8,8 @@ _KV_TRANSFER_ADAPTERS = {
 
 
 def configure_kv_transfer(config) -> None:
-    """Select a model-specific producer through the standard connector factory."""
-    if getattr(getattr(config, "kv_transfer_config", None), "kv_role", None) != "kv_producer":
+    """Select model-specific KV transfer views through the standard connector factory."""
+    if getattr(getattr(config, "kv_transfer_config", None), "kv_role", None) not in ("kv_producer", "kv_consumer"):
         return
     model = getattr(config, "model_config", None)
     architectures = getattr(getattr(model, "hf_config", None), "architectures", None)

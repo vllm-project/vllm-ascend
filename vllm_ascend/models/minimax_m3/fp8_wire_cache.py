@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""MiniMax M3 producer-side transfer pages. Keep model and device imports out of the scheduler."""
+"""MiniMax M3 transfer pages and registration policy. Keep model and device imports out of the scheduler."""
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -22,6 +22,31 @@ WIRE_SLOT_BYTES = 2 * PAGE_SIZE * 80 * 52
 WIRE_TARGET_BYTES_PER_STAGE = 4 * 1024**3
 
 
+def fp8_bnbd_views(caches):
+    """Interpret fallback storage as [block, head, token, dim] without moving bytes."""
+    import torch
+
+    key, value = caches[:2]
+    if (
+        key.ndim != 4
+        or key.shape != value.shape
+        or key.shape[1] != PAGE_SIZE
+        or key.shape[2] not in (1, 2, 4)
+        or key.shape[3] != 128
+        or key.device != value.device
+    ):
+        raise ValueError("MiniMax FP8 fallback expects matching [blocks, 128, heads, 128] caches")
+    blocks, tokens, heads, dim = key.shape
+    for t in (key, value):
+        if (
+            t.dtype != torch.float8_e4m3fn
+            or t.stride(0) < tokens * heads * dim
+            or t.stride()[1:] != (heads * dim, dim, 1)
+        ):
+            raise ValueError("MiniMax FP8 fallback needs disjoint pages and contiguous page interiors")
+    return key.view(blocks, heads, tokens, dim), value.view(blocks, heads, tokens, dim)
+
+
 def _auto_wire_pages(config: "VllmConfig") -> int:
     scheduler = config.scheduler_config
     request_pages = cdiv(config.model_config.max_model_len, PAGE_SIZE)
@@ -30,6 +55,20 @@ def _auto_wire_pages(config: "VllmConfig") -> int:
     chunk_pages = min(request_pages, cdiv(scheduler.max_num_batched_tokens, PAGE_SIZE))
     budget = WIRE_TARGET_BYTES_PER_STAGE * config.parallel_config.pipeline_parallel_size // WIRE_SLOT_BYTES
     return max(request_pages + 1, min(budget, scheduler.max_num_seqs * chunk_pages + 1))
+
+
+def needs_head_views(config: "VllmConfig") -> bool:
+    """Split each plane only when D collects multiple single-head P shards."""
+    transfer = config.kv_transfer_config
+    extra = transfer.kv_connector_extra_config
+    heads = config.model_config.hf_text_config.num_key_value_heads
+    tp = config.parallel_config.tensor_parallel_size
+    producer = transfer.kv_role == "kv_producer"
+    peer = extra.get("decode" if producer else "prefill")
+    if not isinstance(peer, dict) or type(peer.get("tp_size")) is not int:
+        return False
+    p_tp, d_tp = (tp, peer["tp_size"]) if producer else (peer["tp_size"], tp)
+    return heads == 4 and p_tp >= heads and p_tp % heads == 0 and d_tp in (1, 2)
 
 
 def _eligible(config: "VllmConfig") -> bool:
@@ -56,8 +95,9 @@ def _eligible(config: "VllmConfig") -> bool:
     parallel = config.parallel_config
     cache = config.cache_config
     kv_heads = getattr(text, "num_key_value_heads", None)
+    consumer = config.kv_transfer_config.kv_role == "kv_consumer"
     return (
-        model.enforce_eager
+        (consumer or model.enforce_eager)
         and model.dtype == torch.bfloat16
         and getattr(text, "head_dim", None) == 128
         and block_size == PAGE_SIZE
@@ -68,18 +108,26 @@ def _eligible(config: "VllmConfig") -> bool:
         and parallel.decode_context_parallel_size == 1
         and isinstance(kv_heads, int)
         and kv_heads > 0
-        and parallel.tensor_parallel_size % kv_heads == 0
+        and (needs_head_views(config) if consumer else parallel.tensor_parallel_size % kv_heads == 0)
         and get_ascend_device_type() == AscendDeviceType.A5
     )
 
 
 def configure(config: "VllmConfig") -> None:
-    """Select the export view for the pull producer only, before MultiConnector splits its children."""
+    """Select matching Pull views before MultiConnector splits its children."""
+    from vllm_ascend.ascend_config import is_draft_config_context
+
     transfer = config.kv_transfer_config
-    if transfer is None or transfer.kv_role != "kv_producer" or transfer.kv_connector_module_path:
+    if transfer is None or transfer.kv_connector_module_path or is_draft_config_context():
         return
     extra = transfer.kv_connector_extra_config
     if not isinstance(extra, dict):
+        return
+    if transfer.kv_role == "kv_consumer":
+        if transfer.kv_connector == "MooncakeConnectorV2" and not extra.get("use_layerwise") and _eligible(config):
+            transfer.kv_connector_module_path = WIRE_MODULE
+        return
+    if transfer.kv_role != "kv_producer":
         return
     target: dict | None
     if transfer.kv_connector == "MooncakeConnectorV2":

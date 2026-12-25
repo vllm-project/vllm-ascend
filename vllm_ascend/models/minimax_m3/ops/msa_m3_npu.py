@@ -124,7 +124,10 @@ def _build_cu_seqlens_q(query_lens: torch.Tensor) -> torch.Tensor:
     return cu_seqlens_q
 
 
-def _gbsa_softmax_precision(kv_cache_dtype: torch.dtype) -> int:
+def _gbsa_softmax_precision(kv_cache_dtype: torch.dtype, fp8_bnbd: bool = False) -> int:
+    if fp8_bnbd:
+        # Regular A5 FP8 with PA_BNBD requires high precision (0) and GQA group <= 16.
+        return _GBSA_SOFTMAX_PRECISION
     if kv_cache_dtype == torch.float8_e4m3fn:
         return _GBSA_FP8_SOFTMAX_PRECISION
     if kv_cache_dtype == torch.bfloat16:
@@ -150,6 +153,7 @@ def _decode_gbsa_metadata_key(
     topk: int,
     query_len: int,
     kv_cache_dtype: torch.dtype = torch.bfloat16,
+    fp8_bnbd: bool = False,
 ) -> tuple[Any, ...]:
     return (
         (num_tokens, num_heads, head_size),
@@ -158,8 +162,12 @@ def _decode_gbsa_metadata_key(
         num_kv_heads,
         query_len,
         kv_cache_dtype,
-        _gbsa_softmax_precision(kv_cache_dtype),
+        _gbsa_softmax_precision(kv_cache_dtype, fp8_bnbd),
     )
+
+
+def _gbsa_kv_layout(quant_mode: int, fp8_bnbd: bool) -> str:
+    return "PA_BNBD" if quant_mode == _GBSA_Q_FP8_KV_FP4 or fp8_bnbd else "PA_BBND"
 
 
 def _build_generic_block_sparse_attention_metadata(
@@ -175,6 +183,7 @@ def _build_generic_block_sparse_attention_metadata(
     max_query_len: int,
     quant_mode: int,
     softmax_precision: int,
+    fp8_bnbd: bool = False,
 ) -> torch.Tensor:
     from cann_ops_transformer.ops import generic_block_sparse_attention_metadata
 
@@ -189,7 +198,7 @@ def _build_generic_block_sparse_attention_metadata(
         seqused_kv=seq_lens,
         max_seqlen_q=max_query_len,
         layout_q="TND",
-        layout_kv="PA_BBND",
+        layout_kv=_gbsa_kv_layout(quant_mode, fp8_bnbd),
         mask_mode=_GBSA_MASK_MODE_CAUSAL,
         quant_mode=quant_mode,
         softmax_precision=softmax_precision,
@@ -225,6 +234,7 @@ def prepare_decode_gbsa_metadata(
     topk: int,
     logical_block_count: int,
     kv_cache_dtype: torch.dtype = torch.bfloat16,
+    fp8_bnbd: bool = False,
 ) -> torch.Tensor:
     """Prepare a supported decode schedule before any layer's IndexScore."""
     counts = _decode_gbsa_block_counts(seq_lens, query_len, num_kv_heads, topk, logical_block_count)
@@ -242,7 +252,8 @@ def prepare_decode_gbsa_metadata(
         block_size=_MSA_INDEX_BLOCK_SIZE,
         max_query_len=query_len,
         quant_mode=_gbsa_quant_mode(kv_cache_dtype),
-        softmax_precision=_gbsa_softmax_precision(kv_cache_dtype),
+        softmax_precision=_gbsa_softmax_precision(kv_cache_dtype, fp8_bnbd),
+        fp8_bnbd=fp8_bnbd,
     )
 
 
@@ -306,7 +317,8 @@ def _run_generic_block_sparse_attention(
     seq_lens = seq_lens.to(dtype=torch.int32).contiguous()
 
     quant_mode = _gbsa_quant_mode(key.dtype)
-    softmax_precision = _gbsa_softmax_precision(key.dtype)
+    fp8_bnbd = quant_mode == _GBSA_FP8_STATIC_CAST_P and key.shape[1:3] == (num_kv_heads, block_size)
+    softmax_precision = _gbsa_softmax_precision(key.dtype, fp8_bnbd)
     quant_kwargs: dict[str, Any] = {}
     if key.dtype == torch.uint8:
         if (
@@ -330,7 +342,7 @@ def _run_generic_block_sparse_attention(
         if value.dtype != torch.float8_e4m3fn:
             raise TypeError("MiniMax-M3 FP8 sparse attention requires both K and V caches in E4M3")
         q = _to_fp8_e4m3(q)
-        # GBSA quant mode 5 requires precision 1. BF16 follows the hardware policy.
+        # Native BBND keeps fast softmax. BNBD uses the high-precision FP8 path.
         quant_kwargs = {"attention_out_dtype": torch.bfloat16}
     elif key.dtype == torch.int8:
         q_int8, q_scale = torch_npu.npu_dynamic_quant(q.flatten(0, 1).contiguous())
@@ -381,6 +393,7 @@ def _run_generic_block_sparse_attention(
             max_query_len=max_query_len,
             quant_mode=quant_mode,
             softmax_precision=softmax_precision,
+            fp8_bnbd=fp8_bnbd,
         )
         if cache is not None:
             cache[cache_key] = gbsa_metadata
@@ -396,7 +409,7 @@ def _run_generic_block_sparse_attention(
         seqused_kv=seq_lens,
         block_table=block_table,
         layout_q="TND",
-        layout_kv="PA_BBND",
+        layout_kv=_gbsa_kv_layout(quant_mode, fp8_bnbd),
         softmax_scale=sm_scale,
         mask_mode=_GBSA_MASK_MODE_CAUSAL,
         quant_mode=quant_mode,
@@ -896,10 +909,12 @@ def minimax_m3_sparse_attn(
             minimax_m3_sparse_attn as _compact_a8c4_sparse_prefill,
         )
 
+        # Triton prefill reads the same head-major pages through token-first views.
+        ks, vs = dequant_scale
         assert output is not None
         _compact_a8c4_sparse_prefill(
             _to_fp8_e4m3(q),
-            (key, value),
+            (key.transpose(1, 2), value.transpose(1, 2)),
             topk_idx,
             block_table,
             cu_seqlens_q,
@@ -909,7 +924,7 @@ def minimax_m3_sparse_attn(
             num_kv_heads,
             sm_scale,
             output,
-            dequant_scale=dequant_scale,
+            dequant_scale=(ks.transpose(1, 2), vs.transpose(1, 2)),
         )
         return output
 
