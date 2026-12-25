@@ -431,7 +431,7 @@ class KVCacheViewMixin:
             dense = getattr(cls, "get_dense_kv_cache_layout", None)
             if (
                 config is not None
-                and len(config.kv_cache_groups) == 1
+                and not _has_cross_group_slot_overlap(config, layer_name)
                 and dense is not None
                 and dense(spec, layout) == "planes"
             ):
@@ -470,12 +470,7 @@ class KVCacheViewMixin:
         cross_group_overlap = _has_cross_group_slot_overlap(config, name)
         planes = not cross_group_overlap and (
             uses_contiguous_cache_components(cls, spec)
-            or (
-                config is not None
-                and len(config.kv_cache_groups) == 1
-                and dense is not None
-                and dense(spec, layout) == "planes"
-            )
+            or (config is not None and dense is not None and dense(spec, layout) == "planes")
         )
         if isinstance(spec, (AscendPackedAttentionSpec, AscendSFAIndexerCacheSpec)):
             shapes, dtypes = spec.get_runtime_shapes_and_dtypes(blocks, size)
