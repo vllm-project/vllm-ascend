@@ -8,23 +8,87 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from vllm.config import VllmConfig
 from vllm.logger import logger
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
 from vllm_ascend.utils import vllm_version_is
-
-if not vllm_version_is("0.34.0"):
-    from vllm.v1.kv_cache_interface import KVCacheGroup
 
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
     return kv_role in ("kv_producer", "kv_both") or save_decode_cache
+
+
+def is_capacity_only(vllm_config: VllmConfig) -> bool:
+    """Whether this Decode node contributes storage without reading or writing pooled KV."""
+    transfer = vllm_config.kv_transfer_config
+    assert transfer is not None
+    extra = transfer.kv_connector_extra_config
+    return (
+        transfer.kv_role == "kv_consumer"
+        and transfer.kv_connector == "AscendStoreConnector"
+        and not extra.get("enable_lookup", False)
+        and not extra.get("save_decode_cache", False)
+        and "store_tp_size" not in extra
+        and not vllm_config.cache_config.enable_prefix_caching
+    )
+
+
+class PoolCachePolicy:
+    """Shared transfer settings and block layout for the pool scheduler and worker."""
+
+    capacity_only = False
+
+    def _init_transfer_policy(self, vllm_config: VllmConfig, use_layerwise: bool) -> None:
+        transfer = vllm_config.kv_transfer_config
+        assert transfer is not None and transfer.kv_role is not None
+        extra = transfer.kv_connector_extra_config
+        self.kv_role = transfer.kv_role
+        self.enable_lookup = extra.get("enable_lookup", self.kv_role != "kv_consumer")
+        self.save_decode_cache = extra.get("save_decode_cache", False)
+        self.can_put = is_kv_save_role(self.kv_role, self.save_decode_cache)
+        self.capacity_only = is_capacity_only(vllm_config)
+        self.load_async = extra.get("load_async", False)
+        self.use_layerwise = use_layerwise
+        self.use_eagle = False
+        self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+
+    def _init_cache_blocks(
+        self,
+        kv_cache_config: KVCacheConfig,
+        block_size: int,
+        dcp_size: int,
+        *,
+        hisparse: bool,
+        prefix_groups: list[int] | None = None,
+    ) -> None:
+        groups = kv_cache_config.kv_cache_groups
+        self.original_block_size = infer_group_block_sizes(block_size, groups)
+        self.grouped_block_size = infer_group_block_sizes(block_size, groups, dcp_size=dcp_size)
+        self.cacheable_group_ids = infer_cacheable_group_ids(groups)
+        if prefix_groups is not None:
+            self.cacheable_group_ids = prefix_groups
+        self.hash_block_size = kv_cache_config.hash_block_size
+        self.lcm_block_size = math.lcm(*(self.grouped_block_size[i] for i in self.cacheable_group_ids))
+        self.cache_transfer_granularity = infer_cache_transfer_granularity(
+            self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
+        )
+
+        # Capacity-only workers register storage but never address a prefix by hash.
+        self.enable_partial_hash_hits = False
+        if self.capacity_only:
+            return
+        for group_id in self.cacheable_group_ids:
+            group_block_size = self.grouped_block_size[group_id]
+            assert group_block_size % self.hash_block_size == 0, "block_size must be divisible by hash_block_size"
+        self.enable_partial_hash_hits = (
+            not self.use_layerwise
+            and prefix_groups is None
+            and not hisparse
+            and kv_cache_config.cache_hit_alignment_tokens < self.lcm_block_size
+        )
 
 
 @dataclass(frozen=True)
@@ -142,21 +206,14 @@ def _get_layer_compress_ratio(
     return compress_ratios[extract_layer_index(layer_name)]
 
 
-def _get_group_spec_ratios(group: object) -> set[int | None]:
-    if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup):
-        # Projected PP groups still need the whole group's physical layouts.
-        return {getattr(spec, "compress_ratio", None) for spec in group.distinct_specs}
-    kv_cache_spec = getattr(group, "kv_cache_spec", None)
-    if kv_cache_spec is None:
-        return set()
-    kv_cache_specs = getattr(kv_cache_spec, "kv_cache_specs", None)
-    if kv_cache_specs is not None:
-        return {getattr(spec, "compress_ratio", None) for spec in kv_cache_specs.values()}
-    return {getattr(kv_cache_spec, "compress_ratio", None)}
+def _get_group_spec_ratios(group: KVCacheGroup) -> set[int | None]:
+    # Projected PP groups still need the whole group's physical layouts.
+    specs = group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values()
+    return {getattr(spec, "compress_ratio", None) for spec in specs}
 
 
 def infer_group_cache_families(
-    kv_cache_groups: Sequence[object] | None,
+    kv_cache_groups: Sequence[KVCacheGroup] | None,
     compress_ratios: Sequence[int] | None,
     hf_config: Any | None = None,
 ) -> list[str]:
@@ -191,18 +248,21 @@ def infer_group_cache_families(
     return families
 
 
-def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[Any] | None) -> bool:
+def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[KVCacheGroup] | None) -> bool:
     return bool(
         kv_cache_groups
         and not getattr(scheduler_config, "disable_hybrid_kv_cache_manager", False)
         and len(kv_cache_groups) > 1
-        and any(not isinstance(get_group_layout(group), FullAttentionSpec) for group in kv_cache_groups)
+        and (
+            any(not issubclass(group.manager_cls, FullAttentionManager) for group in kv_cache_groups)
+            or len({(group.block_size, group.dcp_sharded) for group in kv_cache_groups}) > 1
+        )
     )
 
 
 def infer_group_block_sizes(
     cache_block_size: int,
-    kv_cache_groups: Sequence[Any] | None,
+    kv_cache_groups: Sequence[KVCacheGroup] | None,
     *,
     dcp_size: int = 1,
 ) -> list[int]:
@@ -210,48 +270,27 @@ def infer_group_block_sizes(
     if not kv_cache_groups:
         return [cache_block_size * dcp_size]
 
-    block_sizes: list[int] = []
-    for group in kv_cache_groups:
-        spec = get_group_layout(group)
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            spec = next(iter(spec.kv_cache_specs.values()))
-        # Mamba is head-sharded, not token-sharded. Older vLLM specs do not
-        # declare dcp_sharded; preserve their attention behavior explicitly.
-        token_sharded = not isinstance(spec, MambaSpec) and getattr(spec, "dcp_sharded", True)
-        block_sizes.append(spec.block_size * (dcp_size if token_sharded else 1))
-    return block_sizes
+    return [resolve_dcp_kv_block_size(group, dcp_size) for group in kv_cache_groups]
 
 
 def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig | None) -> set[int]:
     """Return IDs of Mamba cache groups whose states are not TP-replicated."""
     if kv_cache_config is None:
         return set()
-    group_ids: set[int] = set()
-    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-        for name in group.layer_names:
-            spec = get_group_layout(group)
-            if isinstance(spec, UniformTypeKVCacheSpecs):
-                spec = spec.kv_cache_specs[name]
-            if not isinstance(spec, MambaSpec):
-                continue
-            tp_replicated = getattr(spec, "tp_replicated", False)
-            if not tp_replicated:
-                group_ids.add(group_id)
-    return group_ids
+    return {
+        group_id
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        if any(
+            isinstance(spec, MambaSpec) and not spec.tp_replicated
+            for spec in (group.distinct_specs if vllm_version_is("0.35.0") else group.kv_cache_specs.values())
+        )
+    }
 
 
-def infer_cacheable_group_ids(kv_cache_groups: Sequence[Any] | None) -> list[int]:
+def infer_cacheable_group_ids(kv_cache_groups: Sequence[KVCacheGroup] | None) -> list[int]:
     if not kv_cache_groups:
         return [0]
-    group_ids = [
-        i
-        for i, group in enumerate(kv_cache_groups)
-        if (
-            group.prefix_cacheable
-            if not vllm_version_is("0.34.0") and isinstance(group, KVCacheGroup)
-            else is_prefix_cacheable(get_group_layout(group))
-        )
-    ]
+    group_ids = [i for i, group in enumerate(kv_cache_groups) if group.prefix_cacheable]
     assert group_ids, "AscendStore requires at least one prefix-cacheable KV cache group"
     return group_ids
 

@@ -4,6 +4,13 @@ num_nodes: 2
 npu_per_node: 8
 dp_load_balancing: external
 
+recipe:
+  hf_id: deepseek-ai/DeepSeek-V4.1-Flash
+  hardware: ascend_950dt
+  variant: default
+  deploy_type: pd_cluster
+  preset: ascend_a5_pd
+
 routing:
   type: "disaggregated_prefill"
   groups:

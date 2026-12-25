@@ -18,6 +18,7 @@ from vllm.v1.attention.backends.mla.index_group import (
     get_sparse_mla_index_group_max_rows,
 )
 from vllm.v1.attention.ops.metadata import compute_token_to_req_indices
+from vllm.v1.hisparse import runtime as hisparse_runtime
 from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -29,8 +30,15 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.attention.utils import is_dcp_enabled
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
+    AscendHiSparseCacheHandle,
+    get_host_block_table,
+    get_residency_resolver,
+)
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
@@ -56,7 +64,11 @@ def finish_hisparse_kv_update(cache, metadata) -> None:
     if getattr(metadata, "hisparse_num_write_tokens", None) is None:
         cache.finish_kv_update()
     elif (
-        not cache.dummy_batch
+        (
+            not cache.dummy_batch
+            if vllm_version_is("0.35.0")
+            else not cache.forward.dummy_batch and not cache.forward.microbatch
+        )
         and metadata.pcp_has_global_prefill
         and cache.submit_layer_mirror is not None
         and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
@@ -116,7 +128,7 @@ def build_hisparse_prefill_staging_plan(
     staging_block_capacity: int,
     first_request: int = 0,
 ) -> AscendHiSparsePrefillStagingPlan:
-    request_offset = {} if vllm_version_is("0.34.0") else {"first_request": first_request}
+    request_offset = {} if vllm_version_is("0.35.0") else {"first_request": first_request}
     plan = build_core_prefill_plan(block_table, seq_lens, block_size, staging_block_capacity, **request_offset)
     return AscendHiSparsePrefillStagingPlan(
         block_table=plan.block_table,
@@ -140,11 +152,14 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill: AscendHiSparsePrefillMetadata | None = None
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
+    c8_overlap: bool = False
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         metadata = cast(AscendHiSparseMetadata, super().build_for_cudagraph_capture(common_attn_metadata, **kwargs))
+        if metadata.num_prefills:
+            metadata.c8_overlap = False
         metadata.hisparse_for_capture = True
         return metadata
 
@@ -152,7 +167,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
-        if self.use_pcp:
+        if vllm_config.parallel_config.prefill_context_parallel_size > 1:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
             # needs a fixed int32 input. Later draft decode uses Core's global map.
             self._pcp_request_state_indices = torch.empty(
@@ -163,14 +178,10 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
 
-    def _build(
-        self,
-        common_attn_metadata,
-        draft_index=None,
-        pcp_context=None,
-    ):
-        metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index, pcp_context))
+    def _build(self, common_attn_metadata, draft_index=None):
+        metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index))
         metadata.num_reqs = common_attn_metadata.num_reqs
+        metadata.c8_overlap = metadata.num_decode_tokens > 0
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
                 self._row_capacity, device=self.device, dtype=torch.int32
@@ -185,8 +196,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             metadata.num_input_tokens,
             metadata.num_input_tokens,
         )
-        if pcp_context is not None:
-            local_states = pcp_context.local_request_state_indices
+        if metadata.pcp_partitioned:
+            local_states = common_attn_metadata.pcp_context.local_request_state_indices
             assert local_states is not None
             write_world_size = (
                 get_pcp_group().world_size if needs_pcp_kv_gather(metadata, self.is_pcp_decode_sharded) else 1
@@ -232,8 +243,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 or self.sfa_qsfa_tile_size != 128
             ):
                 raise ValueError("HiSparse C8 requires native INT8/E4M3FN NoPE512/RoPE64 with FP32 scales")
-        parallel = self.vllm_config.parallel_config
-        if parallel.decode_context_parallel_size > 1:
+        if is_dcp_enabled(self.vllm_config):
             raise ValueError("Ascend HiSparse does not support DCP")
         builder = kwargs.get("index_group_builder")
         if builder is None:
@@ -259,6 +269,21 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
+        self.ascend_hisparse_cache_handle = None
+        eligible = (
+            self.enable_sparse_sfa_c8
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and self.topk <= 2048
+            and self.num_heads <= 64
+            and get_current_hardware_profile().supports(HardwareCapability.HISPARSE_C8_OVERLAP)
+        )
+        if not eligible:
+            AscendHiSparseCacheHandle.disable_group(self.hisparse_cache)
+        elif (
+            self.index_group_index == 0
+            or getattr(self.hisparse_cache.runtime.index_group.leader, "_ascend_c8_cache", None) is not None
+        ):
+            self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
@@ -381,7 +406,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if attn_metadata is None:
             raise ValueError("HiSparse Prolog requires current row-validity metadata")
         rows = hidden_states.shape[0]
-        if self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
+        if needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
             # Prolog writes local rows before the collective. Its cache indices
             # cannot use the rank-major global Resident write mapping yet.
             scratch, local_slots = self._pcp_prolog_workspace()
@@ -431,7 +456,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
-            if self.pcp_enabled:
+            if self.use_pcp:
                 self._pcp_prolog_workspace()
         else:
             self._workspace(hidden_states.dtype)
@@ -442,10 +467,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
         if self.index_group_index == 0:
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
+            if self.ascend_hisparse_cache_handle is not None:
+                self.ascend_hisparse_cache_handle.refresh_c8_overlap(attn_metadata)
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
-        if not self.pcp_enabled or not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
+        if not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
             return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
 
         # HiSparse PCP retains rank-major rows, including invalid duplicate
@@ -521,12 +548,22 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # which would duplicate the write and can overwrite unrelated slab rows.
         return
 
-    def _c8_physical_attention(self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None):
+    def _c8_physical_attention(
+        self,
+        query,
+        query_rope,
+        cache,
+        indices,
+        *,
+        indices_are_mapped=False,
+        lengths=None,
+        overlap_inputs=None,
+    ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
         Keep compaction stable, including duplicates. Decode lengths describe
-        binding/graph geometry; Prefill retains current device writes. Neither
-        path introduces a Host read or a new stream/event policy.
+        binding/graph geometry. An overlap plan lets decode read Host rows and
+        refill Hot in the attention launch.
         """
         from vllm_ascend.hisparse.c8 import compact_c8_indices, map_c8_physical_indices
 
@@ -557,6 +594,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if lengths is None:
             query_ends.fill_(rows)
             key_length.fill_(view.shape[0])
+        if overlap_inputs is not None:
+            plan, host = overlap_inputs
+            # Residency has advanced. A dispatch failure must not replay the refill.
+            return torch.ops._C_ascend.npu_fused_sparse_attention_overlap.c8(
+                packed_query, view, mapped.unsqueeze(1), host, plan.unsqueeze(1), query_ends, key_length, scale
+            )[0]
         result = torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
             query=packed_query,
             key=view,
@@ -592,6 +635,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         *,
         indices_are_mapped=False,
         lengths=None,
+        overlap_inputs=None,
     ):
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
@@ -601,6 +645,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 physical_topk,
                 indices_are_mapped=indices_are_mapped,
                 lengths=lengths,
+                overlap_inputs=overlap_inputs,
             )
         from vllm_ascend.hisparse.cache_ops import pack_attention_rows
 
@@ -685,9 +730,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         view = cache.view
         state_indices = cache.runtime.request_state_indices
+        all_context_pages_on_device = (
+            cache.all_context_pages_resident if vllm_version_is("0.35.0") else cache.all_context_pages_on_device
+        )
         if (
-            not cache.all_context_pages_resident
-            or cache.dummy_batch
+            not all_context_pages_on_device
+            or (cache.dummy_batch if vllm_version_is("0.35.0") else cache.forward.dummy_batch)
             or cache.draft_layer
             or view is None
             or cache.block_table is None
@@ -749,36 +797,66 @@ class AscendHiSparseImpl(AscendSFAImpl):
             logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
         # Decode's resolver already masks graph padding from this same device
         # scalar. Keep that validation at the producer of physical indices.
-        self.index_group.set_logical_topk_ready(self.index_group_index)
-        outputs = []
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
+        overlap = self.ascend_hisparse_cache_handle
+        if overlap is not None and not overlap.is_active:
+            overlap = None
+        if overlap is None or metadata.num_prefills:
+            self.index_group.set_logical_topk_ready(self.index_group_index)
+        outputs = []
         if num_decode:
-            assert cache.source_block_table is not None
-            # Keep mixed prefill/decode batches on the NPU residency resolver.
-            # The generic index-group resident shortcut uses the CUDA sparse
-            # index converter when a batch also contains prefill tokens.
-            physical = cache.swap_in(
-                metadata.req_id_per_token[:num_decode],
-                block_table=cache.source_block_table,
-                logical_topk_indices=logical[:num_decode],
-                block_size=metadata.block_size,
-                num_valid_rows=metadata.query_start_loc[-1:],
-            )
+            request_ids = metadata.req_id_per_token[:num_decode]
+            valid_rows = metadata.query_start_loc[-1:]
+            decode_query = ql_nope[:num_decode]
+            decode_rope = q_pe[:num_decode] if q_pe is not None else None
+            physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
-            outputs.append(
-                self._attention_physical(
-                    ql_nope[:num_decode],
-                    q_pe[:num_decode] if q_pe is not None else None,
-                    self.index_group.physical_kv_cache(self.index_group_index),
-                    physical,
-                    indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
-                    lengths=lengths,
+            overlap_inputs = None
+            if overlap is not None and cache.runtime.is_group_leader:
+                if metadata.num_prefills:
+                    valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
+                physical, plan, host = overlap.resolve_residency(
+                    request_ids,
+                    logical[:num_decode],
+                    metadata.block_size,
+                    valid_rows,
+                    prefetch_followers=bool(cache.runtime.index_group.followers),
                 )
+                overlap_inputs = plan, host
+            else:
+                if overlap is not None:
+                    staged = (
+                        cache.runtime._swap_staged
+                        if vllm_version_is("0.35.0")
+                        else cache.runtime._swap_staged.get(hisparse_runtime._ubatch_key(), False)
+                    )
+                    if not staged:
+                        raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
+                host_block_table = get_host_block_table(cache)
+                assert host_block_table is not None
+                physical = get_residency_resolver(cache)(
+                    request_ids,
+                    block_table=host_block_table,
+                    logical_topk_indices=logical[:num_decode],
+                    block_size=metadata.block_size,
+                    num_valid_rows=valid_rows,
+                )
+                if overlap is not None:
+                    overlap_inputs = overlap.all_hit_inputs(num_decode)
+            output = self._attention_physical(
+                decode_query,
+                decode_rope,
+                physical_cache,
+                physical,
+                indices_are_mapped=overlap_inputs is not None or cache.runtime.cache_ops.attention_capacity > 0,
+                lengths=lengths,
+                overlap_inputs=overlap_inputs,
             )
+            outputs.append(output)
         if metadata.num_prefills:
             query = ql_nope[num_decode:]
             query_rope = q_pe[num_decode:] if q_pe is not None else None

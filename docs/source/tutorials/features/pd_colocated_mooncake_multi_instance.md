@@ -144,7 +144,7 @@ python -c "import mooncake; print(mooncake.__file__)"
 
 Expected output path:
 
-```text
+```output
 /usr/local/Ascend/ascend-toolkit/latest/python/site-packages/mooncake/__init__.py
 ```
 
@@ -222,7 +222,7 @@ vllm serve <path_to_your_model>/Qwen2.5-72B-Instruct/ \
       "kv_role": "kv_both",
       "kv_connector_extra_config": {
           "use_layerwise": false,
-          "mooncake_rpc_port": "0",
+          "lookup_rpc_port": "0",
           "load_async": true,
           "register_buffer": true
       }
@@ -242,7 +242,7 @@ configuration.
 | kv_connector      | MooncakeConnectorStoreV1 | Use StoreV1 version           |
 | kv_role         | kv_both                | Enable both produce and consume  |
 | use_layerwise     | false                | Transfer entire cache (see note) |
-| mooncake_rpc_port | 0                    | Automatic port assignment        |
+| lookup_rpc_port   | "0"                  | Identifies the local IPC endpoint for KV cache lookups |
 | load_async        | true                 | Enable asynchronous loading      |
 | register_buffer   | true                 | Required for PD-colocated mode   |
 

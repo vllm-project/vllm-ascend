@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 from vllm.config import ParallelConfig
+from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
@@ -14,6 +15,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import Buff
 
 # QoS range supported by the pooled KV store backends. A larger value
 # means a higher transfer priority.
+QOS_DEFAULT = 4
 QOS_VALUE_MIN = 0
 QOS_VALUE_MAX = 7
 QOS_WARNING_THRESHOLD = 4
@@ -50,8 +52,13 @@ def query_block_hits(backend: Backend, keys_by_block: list[list[str]], max_trans
     for start in range(0, len(all_keys), batch_size):
         batch = all_keys[start : start + batch_size]
         batch_readable = backend.batch_is_readable(batch)
-        if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
-            raise RuntimeError("Layerwise readability probe returned invalid results")
+        if (
+            batch_readable is None
+            or len(batch_readable) != len(batch)
+            or any(type(state) is not bool for state in batch_readable)
+        ):
+            logger.error("Invalid layerwise readability results for %d keys, treating as misses", len(batch))
+            return [False] * len(keys_by_block)
         readable.extend(batch_readable)
 
     block_hits = []
@@ -73,12 +80,15 @@ def require_aligned_batch_results(
 ) -> list[int]:
     """Return integer results after validating one result per input key."""
     try:
-        raw_values = list(results) if results is not None else []
+        values = list(results) if results is not None else []
     except (TypeError, ValueError) as exc:
         raise BatchResultShapeError(f"{operation} returned non-integer batch results") from exc
-    if any(isinstance(value, bool) or not isinstance(value, Integral) for value in raw_values):
-        raise BatchResultShapeError(f"{operation} returned non-integer batch results")
-    values = [int(value) for value in raw_values]
+    # Native backends return Python ints for each block on every layer. Keep the
+    # snapshot above, but avoid ABC checks and conversion for these exact ints.
+    if not all(type(value) is int for value in values):
+        if any(isinstance(value, bool) or not isinstance(value, Integral) for value in values):
+            raise BatchResultShapeError(f"{operation} returned non-integer batch results")
+        values = [int(value) for value in values]
     if len(values) != len(keys):
         raise BatchResultShapeError(f"{operation} returned {len(values)} results for {len(keys)} keys")
     return values
@@ -171,6 +181,10 @@ class Backend(ABC):
     def exists(self, keys: list[str]) -> list[int]:
         pass
 
+    def exists_for_save(self, keys: list[str]) -> list[int]:
+        """Check key existence before an optional save, propagating SDK errors."""
+        return self.exists(keys)
+
     def batch_is_exist(self, keys: list[str]) -> list[int]:
         return self.exists(keys)
 
@@ -185,7 +199,15 @@ class Backend(ABC):
     def batch_get_key_info(self, keys: list[str]):
         raise NotImplementedError(f"{type(self).__name__} does not support batch_get_key_info")
 
-    def batch_alloc(self, keys: list[str], sizes: list[int], lease_ttl_ms: int = 0) -> list[int]:
+    def batch_alloc(
+        self,
+        keys: list[str],
+        sizes: list[int],
+        lease_ttl_ms: int = 0,
+        session_ids: list[str] | None = None,
+    ) -> list[int]:
+        # session_ids (per-key session affinity) is a MemCache-only placement
+        # hint; backends without placement control ignore it.
         raise NotImplementedError(f"{type(self).__name__} does not support batch_alloc")
 
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
@@ -210,6 +232,7 @@ class Backend(ABC):
         all_sizes: list[list[int]],
         all_dst_offsets: list[list[int]],
     ) -> list[int]:
+        """Treat size and offset rows as read-only because keys may share them."""
         raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_put")
 
     def batch_commit(self, keys: list[str]) -> list[int]:
@@ -228,6 +251,7 @@ class Backend(ABC):
         all_sizes: list[list[int]],
         all_src_offsets: list[list[int]],
     ) -> list[int]:
+        """Treat size and offset rows as read-only because keys may share them."""
         raise NotImplementedError(f"{type(self).__name__} does not support batch_copy_get")
 
     def batch_get_end(self, keys: list[str]) -> int:
@@ -239,6 +263,7 @@ class Backend(ABC):
         keys: list[str],
         addrs: list[list[int]],
         sizes: list[list[int]],
+        session_ids: list[str] | None = None,
         *,
         memory_location: MemoryLocation | None = None,
     ) -> bool | list[bool] | None:
@@ -246,6 +271,9 @@ class Backend(ABC):
 
         A per-key boolean list preserves partial-success information. ``None``
         remains valid for legacy backends that report failures by raising.
+        ``session_ids`` optionally carries one session id per key so backends
+        can co-locate the KV cache of the same request; backends without
+        placement control ignore it.
         ``memory_location`` identifies the local source buffers for this batch.
         ``None`` uses the original backend path and its result conventions.
         """

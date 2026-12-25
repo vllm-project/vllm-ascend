@@ -153,6 +153,7 @@ class TestNPUWorkerV2(TestBase):
         worker.vllm_config.model_config.enable_sleep_mode = False
         worker.vllm_config.weight_transfer_config = None
         worker.worker_sentinel = None
+        worker.elastic_ep_executor = MagicMock()
         return worker
 
     def test_init_device_selects_mm_encoder_runner_under_cuda_wrapper(self):
@@ -183,8 +184,10 @@ class TestNPUWorkerV2(TestBase):
                     )
                 ),
             ),
-            patch("vllm_ascend.worker.worker.init_workspace_manager"),
-            patch("vllm_ascend.worker.worker.report_usage_stats") as report_usage_stats,
+            patch(
+                "vllm.v1.worker.gpu_worker.Worker._init_workspace_and_model_runner",
+                new=lambda self: setattr(self, "model_runner", self._make_model_runner()),
+            ),
             patch(
                 "vllm_ascend.worker.v2.utils.torch_cuda_wrapper",
                 side_effect=wrapper,
@@ -204,7 +207,6 @@ class TestNPUWorkerV2(TestBase):
         torch_cuda_wrapper.assert_called_once_with()
         mm_encoder_runner.assert_called_once_with(worker.vllm_config, device)
         self.assertIs(worker.model_runner, runner)
-        report_usage_stats.assert_not_called()
 
     @patch("vllm_ascend.worker.worker.get_ec_transfer")
     @patch("vllm_ascend.worker.worker.has_ec_transfer", return_value=True)
@@ -245,8 +247,8 @@ class TestNPUWorkerV2(TestBase):
         mock_has_ec_transfer.assert_called_once_with()
         mock_get_ec_transfer.assert_not_called()
 
-    @patch("vllm_ascend.worker.worker.ensure_ec_transfer_shutdown")
-    @patch("vllm_ascend.worker.worker.ensure_kv_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_ec_transfer_shutdown")
+    @patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_shutdown")
     def test_shutdown_releases_ec_connector(
         self,
         mock_kv_shutdown,
@@ -620,6 +622,7 @@ class TestNPUWorkerV2(TestBase):
 
             mock_warmup_kernels.assert_called_once()
             assert worker.model_runner.max_num_tokens == 8192
+            worker.model_runner.kv_connector.set_disabled.assert_called_once_with(False)
             assert mock_empty_cache.called
             assert seen_suppressed == [True]
             assert manager.observation_suppressed is False
@@ -707,6 +710,7 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         target = torch.nn.Linear(2, 2)
         draft = torch.nn.Linear(2, 2)
         worker.weight_transfer_engine = MagicMock(supports_draft_weight_update=True)
+        worker._staging_future = None
         worker._weight_update_active = False
         worker._weight_update_is_draft = False
         worker._incomplete_weight_updates = set()
@@ -754,12 +758,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         self.assertEqual(engine.start_weight_update.call_count, 2)
         self.assertEqual(engine.finish_weight_update.call_count, 2)
         self.assertEqual(engine.reset_weight_update_target.call_count, 2)
-        if vllm_version_is("0.34.0"):
-            worker.model_runner.reset_lora_state.assert_called_once_with()
-            worker.model_runner.on_target_weights_replaced.assert_not_called()
-        else:
-            worker.model_runner.on_target_weights_replaced.assert_called_once_with()
-            worker.model_runner.reset_lora_state.assert_not_called()
+        worker.model_runner.on_target_weights_replaced.assert_called_once_with()
+        worker.model_runner.reset_lora_state.assert_not_called()
 
     def test_update_weights_selects_dp2_tp2_worker_payload(self):
         dp_size, tp_size = 2, 2
@@ -812,12 +812,8 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
                     worker.finish_weight_update()
                 # The release keeps a failed layerwise FINISH active. Main
                 # ends the session on every failed FINISH so a full retry can start.
-                if operation == "finish_weight_update" and vllm_version_is("0.34.0"):
-                    engine.reset_weight_update_target.assert_not_called()
-                    assert worker._weight_update_active
-                else:
-                    engine.reset_weight_update_target.assert_called_once_with()
-                    assert not worker._weight_update_active
+                engine.reset_weight_update_target.assert_called_once_with()
+                assert not worker._weight_update_active
                 worker.model_runner.reset_lora_state.assert_not_called()
                 worker.model_runner.on_target_weights_replaced.assert_not_called()
                 if not vllm_version_is("0.33.0"):

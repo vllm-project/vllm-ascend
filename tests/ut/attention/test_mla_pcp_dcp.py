@@ -8,7 +8,6 @@ import pytest
 import torch
 from vllm.config import ParallelConfig
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
-from vllm.v1.worker import cp_utils
 
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -19,7 +18,13 @@ from vllm_ascend.attention.context_parallel.mla_cp import (
     DCPChunkedContextMetadata,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl, AscendMLAMetadataBuilder
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
+
+if vllm_version_is("0.35.0"):
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu import cp_utils
 
 
 @pytest.mark.parametrize("is_draft", [False, True])
@@ -252,7 +257,6 @@ def _build_chunks(
     # with the prefill rows it receives and exercise both real chunk planners.
     cls = AscendMlaDCPMetadataBuilder if dcp_size > 1 else AscendMLAMetadataBuilder
     builder = cls.__new__(cls)
-    builder.use_pcp = global_lens is not None
     builder.use_dcp = dcp_size > 1
     builder.chunked_prefill_enabled = True
     builder.chunked_prefill_workspace_size = workspace
@@ -266,6 +270,7 @@ def _build_chunks(
     builder.num_prefills = len(histories)
     builder.query_lens = torch.ones(len(histories), dtype=torch.int32)
     builder.seq_lens = torch.tensor(histories, dtype=torch.int32) + builder.query_lens
+    common = SimpleNamespace(num_reqs=len(histories), pcp_partitioned=global_lens is not None)
     if global_lens is not None:
         batch = SimpleNamespace(
             num_reqs=len(global_lens),
@@ -273,8 +278,8 @@ def _build_chunks(
             seq_lens_np=np.array(global_lens, dtype=np.int32),
         )
         table = torch.arange(7, 7 + 2 * len(global_lens), dtype=torch.int32).view(-1, 2)
-        builder._pcp_cache_group_idx = 0
-        builder._pcp_context = AscendPCPAttentionContext(
+        common.pcp_cache_group_idx = 0
+        common.pcp_context = AscendPCPAttentionContext(
             global_batch=batch,
             global_block_tables=(table,),
             global_slot_mappings=torch.empty((1, 0), dtype=torch.long),
@@ -293,7 +298,7 @@ def _build_chunks(
         patch.object(torch.Tensor, "npu", lambda x: x, create=True),
         patch("torch.zeros", zeros_without_pinning),
     ):
-        return builder.build_chunked_metadata(0, SimpleNamespace(num_reqs=len(histories)), **options)
+        return builder.build_chunked_metadata(0, common, **options)
 
 
 class TestMLAChunkLayout(TestCase):

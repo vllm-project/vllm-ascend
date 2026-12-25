@@ -15,7 +15,7 @@ INFO:     Application startup complete.
 INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
 ```
 
-Congratulations! You have successfully started the vLLM server.
+Congratulations. You have successfully started the vLLM server.
 
 You can query the model list:
 

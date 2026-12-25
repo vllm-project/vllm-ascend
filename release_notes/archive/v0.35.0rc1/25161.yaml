@@ -1,0 +1,10 @@
+pr: 25161
+entries:
+  - category: feature
+    text: >-
+      Qwen4Exp and Qwen4Moe on Ascend 950DT support GDN state recovery with
+      MTP and `--use-replayssm`. With TileLang for Ascend, MTP1 through MTP3
+      use Chunked Verify on compatible BF16 layouts. Other layouts use Triton
+      Recurrent Verify. Without TileLang, MTP1 through MTP3 use Triton
+      for both Verify and Commit.
+      Only persistent state moves between prefill and decode workers.

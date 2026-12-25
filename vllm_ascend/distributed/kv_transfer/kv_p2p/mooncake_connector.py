@@ -25,7 +25,7 @@ import zmq
 from mooncake.engine import TransferEngine  # type: ignore
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -47,6 +47,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
@@ -56,7 +57,6 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
@@ -67,6 +67,7 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     MOONCAKE_RECEIVE_MAX_WORKERS,
+    MooncakeKVCacheMixin,
     global_te,
     invalidate_cached_metadata,
 )
@@ -79,17 +80,12 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     truncate_block_hashes_fallback,
     validate_register_region_count,
 )
-from vllm_ascend.distributed.utils import (
-    get_decode_context_model_parallel_rank,
-    get_decode_context_model_parallel_world_size,
-)
 from vllm_ascend.utils import (
     enable_custom_op,
     enable_sfa_dcp_replicated_indexer,
     get_kv_cache_tensor_layers,
     get_mamba_cache_mode,
     model_uses_sfa_sparse,
-    vllm_version_is,
 )
 
 # isort: off
@@ -1646,7 +1642,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         )
 
 
-class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+class MooncakeConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
@@ -2213,8 +2209,9 @@ class MooncakeConnectorWorker:
         # Assert that pp_size and pcp_size cannot both be greater than 1
         assert not (self.pp_size > 1 and self.pcp_size > 1), "pp and pcp cannot open in same time"
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
-        self.dcp_size = get_decode_context_model_parallel_world_size()
-        self.dcp_rank = get_decode_context_model_parallel_rank() if self.dcp_size > 1 else 0
+        dcp_group = get_dcp_group()
+        self.dcp_size = dcp_group.world_size
+        self.dcp_rank = dcp_group.rank_in_group if self.dcp_size > 1 else 0
 
         self.max_device_id = self.tp_size * self.dp_size * self.pcp_size * self.pp_size
         self.kv_role = vllm_config.kv_transfer_config.kv_role
@@ -2229,16 +2226,9 @@ class MooncakeConnectorWorker:
         self.kv_cache_config = kv_cache_config
         self.num_blocks: int = kv_cache_config.num_blocks
         self.kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] = {}
-        _is_fullattn_group = []
-        for g in self.kv_cache_config.kv_cache_groups:
-            if isinstance(get_group_layout(g), UniformTypeKVCacheSpecs):
-                is_fullattn_spec = []
-                for layer_name in g.layer_names:
-                    layer_spec = get_group_layout(g).kv_cache_specs[layer_name]
-                    is_fullattn_spec.append(isinstance(layer_spec, FullAttentionSpec))
-                _is_fullattn_group.append(all(is_fullattn_spec))
-            else:
-                _is_fullattn_group.append(isinstance(get_group_layout(g), FullAttentionSpec))
+        _is_fullattn_group = [
+            issubclass(g.manager_cls, FullAttentionManager) for g in self.kv_cache_config.kv_cache_groups
+        ]
         self.use_hybrid = (
             not self.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and not all(_is_fullattn_group)
@@ -2744,7 +2734,7 @@ class MooncakeConnectorWorker:
                 self.block_size_scale[layer_idx].append(block_size_scale)
                 self.kv_caches_base_addr[layer_idx].append(single_kv_cache.data_ptr())
 
-        if has_mamba_group or (self.use_hybrid and not vllm_version_is("0.34.0")):
+        if has_mamba_group or self.use_hybrid:
             # Native group descriptors can put a layer view at an offset from
             # the aligned backing buffer, including hybrid groups without Mamba.
             ptrs, lengths = self._get_registered_kv_tensor_buffers(kv_caches)

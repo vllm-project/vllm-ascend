@@ -14,6 +14,7 @@ from vllm_ascend.hisparse.cache_ops import (
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import MappedHostTensor, allocate_mapped_host
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -315,6 +316,7 @@ def test_resolver_strides_padding_graph(device_row_count, compact_attention):
             src, dst = int(expected[2][row, col]), int(expected[3][row, col])
             torch.testing.assert_close(hot[dst // 4, dst % 4].cpu(), host[src])
     if device_row_count:
+        assert valid_rows is not None
         for active_rows in [0, 1, 2, 3]:
             valid_rows.fill_(active_rows)
             dgi_n.copy_(dgi.npu())
@@ -397,6 +399,7 @@ def test_topk_2048_speculative_union_graph(query_rows, hot_size, cross_stream):
         if stream is None:
             resolve_and_gather()
             return
+        assert ready is not None
         current = torch.accelerator.current_stream()
         stream.wait_stream(current)
         with stream:
@@ -611,12 +614,16 @@ def test_direct_target_mirror_survives_legal_draft_writes(
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.hisparse import runtime
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle, PagedCacheView
-    from vllm.v1.hisparse.types import SparseKVRowMirror
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
     from vllm_ascend.hisparse.connector import HiSparseConnector
     from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    if vllm_version_is("0.35.0"):
+        from vllm.v1.hisparse.types import SparseKVRowMirror as HiSparseRowMirror
+    else:
+        from vllm.v1.hisparse.types import HiSparseRowMirror
 
     width, block, gpu_blocks, host_blocks = 656, 128, 5, 3
     page = block * width
@@ -632,7 +639,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(
     assert (set(target_ids).isdisjoint(draft_ids)) is not shared_group
     spans = ((126, 2), (2, 1))
     mirrors = tuple(
-        SparseKVRowMirror(
+        HiSparseRowMirror(
             (target_ids[i] * block + offset,)
             if shared_group
             else (target_ids[i] * block + offset, draft_ids[i] * block + offset),
@@ -685,15 +692,25 @@ def test_direct_target_mirror_survives_legal_draft_writes(
                 num_blocks=gpu_blocks,
                 block_size=block,
             )
+            host_cache = payload[span].view(host_rows, width)
             owner = SimpleNamespace(
                 host_pool=host_pool,
                 device=source.device,
                 max_num_reqs=max_num_reqs,
-                resident_source_index=group,
+                rows_per_unit=1,
+                **(
+                    {"resident_source_index": group}
+                    if vllm_version_is("0.35.0")
+                    else {
+                        "device_group_index": group,
+                        "residency_hot": view,
+                        "residency_host_cache": host_cache,
+                    }
+                ),
                 request_state_indices=states,
                 hot_backing=source,
                 hot=view,
-                host_cache=payload[span].view(host_rows, width),
+                host_cache=host_cache,
                 eager_host_mirror=True,
                 is_group_leader=index != 1,
                 cache_ops=HiSparseNPUOps(mapping),
@@ -757,9 +774,19 @@ def test_direct_target_mirror_survives_legal_draft_writes(
             proxy.pre_forward(scheduler_output, input_batch, attn_metadata={})
             worker._set_row_mirrors(mirrors)
             for handle in handles:
-                handle.num_actual_tokens = handle.num_decode_tokens = written.numel()
-                handle.decode_batch = handle.host_mirror_required = True
-                handle.mirror_slot_mapping, handle.req_id_per_token = written, requests
+                handle.mirror_slot_mapping = written
+                if vllm_version_is("0.35.0"):
+                    handle.num_actual_tokens = handle.num_decode_tokens = written.numel()
+                    handle.decode_batch = handle.host_mirror_required = True
+                    handle.req_id_per_token = requests
+                else:
+                    handle._forwards[None] = runtime.HiSparseForwardState(
+                        num_actual_tokens=written.numel(),
+                        num_decode_tokens=written.numel(),
+                        decode_batch=True,
+                        host_mirror_required=True,
+                        req_id_per_token=requests,
+                    )
             payload.fill_(-1)
             cpu_source.bitwise_xor_(change)
             staging.copy_(cpu_source, non_blocking=True)
@@ -774,7 +801,11 @@ def test_direct_target_mirror_survives_legal_draft_writes(
             proxy.finish_forward()  # Real Target-only descriptor DMA from Resident pages.
             assert proxy._overlap_draft and proxy._pending_event is worker.host_write_event
             draft = handles[2]
-            draft.num_actual_tokens = written.numel()
+            # Target mirror completion clears the forward state before draft writes.
+            if vllm_version_is("0.35.0"):
+                draft.num_actual_tokens = written.numel()
+            else:
+                draft._forwards[None] = runtime.HiSparseForwardState(num_actual_tokens=written.numel())
             destination, slots, count = draft.write_target(written.numel(), written.numel())
             assert count == written.numel()
             # Submit only the actual draft layer's writable rows; do not join

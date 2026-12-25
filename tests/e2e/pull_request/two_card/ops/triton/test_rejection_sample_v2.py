@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+from itertools import product
 
 import numpy as np
 import pytest
@@ -343,10 +344,13 @@ def test_block_verification_preserves_target_distribution(num_speculative_steps,
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",
 )
-@pytest.mark.parametrize("placeholder_step", [0, 1])
-@pytest.mark.parametrize("method", ["standard", "synthetic", "block"])
-@pytest.mark.parametrize("has_draft_logits", [True, False])
-@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize(
+    "temperature,has_draft_logits,method,placeholder_step",
+    [
+        *product((0.0, 1.0), (True, False), ("standard", "synthetic", "block"), (0, 1)),
+        (1.0, True, "block_entropy", 1),
+    ],
+)
 @torch.inference_mode()
 def test_placeholder_recovers_from_target(placeholder_step, method, has_draft_logits, temperature):
     """Every verification mode must recover a placeholder from the target."""
@@ -366,9 +370,9 @@ def test_placeholder_recovers_from_target(placeholder_step, method, has_draft_lo
     sampled, num_sampled = rejection_sample(
         **inputs,
         num_speculative_steps=3,
-        use_block_verification=method == "block",
+        use_block_verification=method in ("block", "block_entropy"),
         synthetic_conditional_rates=torch.ones(3, device="npu") if method == "synthetic" else None,
-        use_entropy_verify=False,
+        use_entropy_verify=method == "block_entropy",
     )
     assert (num_sampled == placeholder_step + 1).all()
     if temperature == 0.0:
@@ -390,12 +394,31 @@ def test_block_verification_extends_accepted_prefix():
     draft = torch.tensor([0.5, 0.2, 0.3], device="npu")
     inputs = _build_rejection_sample_inputs(target.log(), draft.log(), 3, 1.0, num_trials=8192)
     _, standard_counts = rejection_sample(**inputs, num_speculative_steps=3, use_entropy_verify=False)
-    _, block_counts = rejection_sample(
+    block_tokens, block_counts = rejection_sample(
         **inputs, num_speculative_steps=3, use_block_verification=True, use_entropy_verify=False
     )
     # Exact mean accepted lengths for these distributions are approximately
     # 2.439 (standard) and 2.509 (block); leave room for sampling noise.
     assert block_counts.float().mean().item() > standard_counts.float().mean().item() + 0.02
+
+    # A unit threshold must preserve the block RNG stream and recovery tokens.
+    tokens, counts = rejection_sample(
+        **inputs,
+        num_speculative_steps=3,
+        use_block_verification=True,
+        use_entropy_verify=True,
+        posterior_threshold=1.0,
+        posterior_alpha=0.0,
+    )
+    torch.testing.assert_close(counts, block_counts)
+    valid = torch.arange(4, device="npu")[None, :] < counts[:, None]
+    torch.testing.assert_close(tokens[valid], block_tokens[valid])
+
+    _, relaxed_counts = rejection_sample(
+        **inputs, num_speculative_steps=3, use_block_verification=True, use_entropy_verify=True
+    )
+    assert (relaxed_counts >= block_counts).all()
+    assert (relaxed_counts > block_counts).any()
 
 
 @pytest.mark.skipif(
@@ -489,7 +512,7 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(sampled[valid], expected[valid])
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="Independent draft temperature was added after v0.34.0")
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release lacks independent draft temperature")
 @pytest.mark.parametrize("use_block_verification", [False, True])
 @torch.inference_mode()
 def test_independent_draft_temperature(use_block_verification):

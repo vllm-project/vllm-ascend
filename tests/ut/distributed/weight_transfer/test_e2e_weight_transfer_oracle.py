@@ -24,6 +24,7 @@ silently turn the comparison into apples-to-oranges, so the parity and the
 caching contract are pinned here.
 """
 
+from fnmatch import fnmatch
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -32,7 +33,7 @@ import torch
 
 from tests.e2e.common.rlhf.weight_transfer import reference_check as utils
 from tests.e2e.common.rlhf.weight_transfer import weight_source
-from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, MODEL_CASES
+from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_VISION_CASE, MODEL_CASES, STEP5_CASE
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     live_update_serve_args,
     reference_serve_args,
@@ -222,6 +223,31 @@ def test_generation_signature_preserves_case_prompts_and_optional_image(prompts,
         ]
     else:
         client.chat.completions.create.assert_not_called()
+
+
+@pytest.mark.parametrize("config_cached", [False, True])
+def test_step5_downloads_tokenizer_and_backbone(tmp_path, monkeypatch, config_cached):
+    if config_cached:
+        (tmp_path / "config.json").write_text("{}")
+
+    def download(model, *, allow_file_pattern):
+        # ModelScope 1.37 scopes a mixed request to inference/ and omits root files.
+        files = ["config.json", "tokenizer.json", "tokenizer_config.json"]
+        if any(pattern.startswith("inference/") for pattern in allow_file_pattern):
+            files = ["inference/model.py", "inference/kernel.py", "inference/vision_encoder.py"]
+        for name in files:
+            if any(fnmatch(name, pattern) for pattern in allow_file_pattern):
+                (tmp_path / name).parent.mkdir(exist_ok=True)
+                (tmp_path / name).write_text("{}")
+        return str(tmp_path)
+
+    monkeypatch.setattr("modelscope.snapshot_download", download)
+    with patch.object(weight_source, "ProcessPoolExecutor"):
+        source = weight_source.Step5WeightSource(STEP5_CASE, torch.device("cpu"))
+
+    assert (source.asset_dir / "tokenizer.json").is_file()
+    assert (source.asset_dir / "tokenizer_config.json").is_file()
+    assert (source.asset_dir / "inference/model.py").is_file()
 
 
 def test_vision_weight_source_keeps_text_router_buffer_without_duplicate(monkeypatch):

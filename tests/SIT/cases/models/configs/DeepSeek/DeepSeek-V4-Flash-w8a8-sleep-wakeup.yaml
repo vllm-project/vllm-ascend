@@ -48,7 +48,7 @@ test_cases:
       - "--model-loader-extra-config"
       - '{"enable_multithread_load": true, "num_threads": 128}'
       - "--speculative-config"
-      - '{"num_speculative_tokens": 1,"method": "mtp","enforce_eager": true}'
+      - '{"num_speculative_tokens": 1,"method": "mtp"}'
       - "--compilation-config"
       - '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
       - "--additional-config"

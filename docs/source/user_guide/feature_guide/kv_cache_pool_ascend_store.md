@@ -12,11 +12,11 @@ Supported since vLLM-Ascend v0.23.0 (using the latest version is recommended).
 
 KV Cache supports the following three external storage backends, choose the storage backend according to your workload requirements:
 
-| Scenario | Selection Guidance |
+| Backend | Selection Guidance |
 | :--- | :--- |
-| Mooncake backend | Default backend. Mooncake is Moonshot AI's open-source distributed KV Cache system for LLM inference; choose it when SSD Offload for extended KV capacity or multi-tenant quota management is needed. |
-| Memcache backend | Based on MemFabric; choose it when A3 HCCS high-speed interconnect for lower transfer latency, or layer-by-layer KV transfer (`use_layerwise`), is needed. |
-| Yuanrong backend | Based on openyuanrong-datasystem (an openEuler open-source distributed foundation for integrated training and inference); choose it when multi-node deployment, Remote H2D transfer, or openEuler ecosystem integration is needed. |
+| Mooncake | Default backend. Mooncake is Moonshot AI's open-source distributed KV cache system for LLM inference, supporting multiple hardware platforms including GPUs and NPUs. Choose it when flexible deployment or multi-tenant quota management is needed. |
+| Memcache | Memcache is built on MemFabric and deeply integrated with the Ascend ecosystem. Choose it when you need the high-speed HCCS interconnect on Ascend A3 to reduce KV cache transfer latency. |
+| Yuanrong | Yuanrong is based on openYuanrong Datasystem. Choose it when multi-node deployment, Remote H2D transfer, or integration with the openEuler ecosystem is needed. |
 
 ### Constraints and Limitations
 
@@ -27,7 +27,7 @@ KV Cache supports the following three external storage backends, choose the stor
 | Hardware | Supported hardware A2/A3/950PR&950DT Products. |
 | Software Dependencies | For HDK/CANN requirements of each series, see the [HDK and CANN Version Compatibility Reference](#hdk-and-cann-version-compatibility-reference). |
 | Model | `kv_load_failure_policy=recompute` does not yet support hybrid attention models (e.g., DeepSeek-V4, Qwen 3.5). |
-| Feature Mutex | On Mooncake and Memcache, `use_layerwise` on Decode requires `save_decode_cache=true`; otherwise, `use_layerwise` is supported only on Prefill. |
+| Feature Dependencies | On Mooncake and Memcache, `use_layerwise` on Decode requires `save_decode_cache=true`; otherwise, `use_layerwise` is supported only on Prefill. |
 
 **Backend-specific**
 
@@ -35,7 +35,7 @@ KV Cache supports the following three external storage backends, choose the stor
 
     | Category | Constraints |
     | :--- | :--- |
-    | Software Dependencies | • Mooncake >= 0.3.11.post1 (non-default tenant requires >= 0.3.12).<br>• Mooncake wheel requires glibc >= 2.35.<br>• Layerwise support requires Mooncake >= 0.3.14. |
+    | Software Dependencies | • Mooncake >= 0.3.14.post1.<br>• Mooncake wheel requires glibc >= 2.35. |
     | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios, Store/PD traffic separation applies to A3 and 950PR&950DT Products. |
 
 === "Memcache backend"
@@ -43,14 +43,14 @@ KV Cache supports the following three external storage backends, choose the stor
     | Category | Constraints |
     | :--- | :--- |
     | Software Dependencies | • Requires `memfabric-hybrid >= 1.3.0` and `memcache-hybrid >= 1.3.0`.<br>• On A3, using `device_sdma` protocol requires LingQu Computing Network >= 1.5. |
-    | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios. In the default co-located setup, vLLM workers initialize Memcache LocalServices and can contribute pool capacity. On A3, [separated deployment of Memcache and vLLM](#Memcache-and-vLLM-Separated-Deployment) is required when using the Memcache backend. |
+    | Deployment | Supports PD Disaggregation and PD-Mixed deployments. In the default embedded mode, vLLM workers initialize Memcache LocalServices and can contribute pool capacity. **On A3, both scenarios require [standalone mode](#Memcache-and-vLLM-Separated-Deployment).** |
 
 === "Yuanrong backend"
 
     | Category | Constraints |
     | :--- | :--- |
-    | Software Dependencies | Requires `openyuanrong-datasystem` |
-    | Feature Mutex | • Worker cannot configure both Coordinator and etcd discovery backends simultaneously.<br>• Under `P2P_TRANSFER` or FabricMem mode, client-side device memory pre-registration is always skipped regardless of `enable_dev_mem_pregister` value. |
+    | Software Dependencies | Requires `openyuanrong-datasystem`. |
+    | Transport | Configure Ascend transfers on the Datasystem Worker. Use a matching SDK that receives the settings at registration. |
 
 ### Upgrading Pools with Strided MLA Caches
 
@@ -127,6 +127,10 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 > - [Mooncake Store Deployment Guide](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/mooncake-store-deployment-guide.md): in-depth reference on Mooncake Store deployment architecture and operations, useful when customizing the deployment topology or troubleshooting the Store layer
 > - [SSD Offload](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/ssd/ssd-offload.md): advanced configuration reference for SSD Offload capacity planning and eviction policies
 
+For multi-node deployments, we recommend a low-latency host network with a link speed **greater than 50 Gbit/s** for communication with Mooncake Master. Slower links can still work, but high latency during frequent cache lookups can delay scheduling.
+
+Set `master_server_address` to the IP address and port of the master on the high-speed network. If you set `MOONCAKE_MASTER`, it overrides `master_server_address`. Verify that each client reaches the master over the intended interface and compare lookup latency and inference throughput under the same workload.
+
 1. Configure `mooncake.json` and point `MOONCAKE_CONFIG_PATH` to its full path:
 
     ```json
@@ -153,11 +157,11 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     | `protocol` | str | No default | Yes | ascend | Must be set to `ascend` on NPU. |
     | `device_name` | str | "" (empty string) | No | Empty string | The ascend protocol does not use device names; leave empty. |
     | `master_server_address` | str | No default | Yes | <ip>:<port> | Master service IP and port. Can be overridden by the `MOONCAKE_MASTER` environment variable (takes precedence, useful for injecting the master address through Kubernetes). |
-    | `global_segment_size` | str | No default | Yes | `"0"`, or a positive size aligned to 1GB (1024MB / 1048576KB / 1073741824B) | Registered KV Pool DRAM per worker. Use `"0"` when standalone clients provide the pool memory. Can be overridden by `MOONCAKE_GLOBAL_SEGMENT_SIZE` (takes precedence). |
+    | `global_segment_size` | str or int | 1073741824 bytes | No | `"0"`, or a positive size aligned to 1GB (1024MB / 1048576KB / 1073741824B) | Registered KV pool DRAM per worker. Use `"0"` with standalone holders. Check `printenv MOONCAKE_GLOBAL_SEGMENT_SIZE`. Valid values (e.g., `1GB` or `0`) override JSON. Empty or invalid values (e.g., `1GiB`) raise `ValueError` without falling back to JSON. Unset the variable to use JSON. |
     | `preferred_segment` | bool | false | No | true / false | Whether to prefer storing KV on the local segment. |
     | `prefer_alloc_in_same_node` | bool | true | No | true / false | Whether to prefer allocating KV on the same node. |
     | `enable_ssd_offload` | bool | false | No | true / false | Enable local SSD offload in vLLM workers. Keep false when standalone clients own the SSD tier. Environment variables are not supported. |
-    | `ssd_offload_path` | str | No default | Required when SSD offload enabled | Absolute path | Absolute path for SSD offload data storage (for example, /nvme/mooncake_offload). The directory must exist and be writable by the vLLM process; create it before startup (`mkdir -p <path>`). Relative paths, symlinks, and paths containing `..` are rejected. |
+    | `ssd_offload_path` | str | No default | Required when SSD offload enabled | Absolute path | Absolute path for SSD offload data storage (for example, /nvme/mooncake_offload). The directory must exist and be writable by the vLLM process; create it before startup (`mkdir -p <path>`). Relative paths, symlinks, and paths containing `..` are rejected. For same-host P/D, see [Step 5](#step-5-mooncakestore-ssd-offload-embedded-real-client-mode). |
     | `enable_ssd_prefetch` | bool | false | No | true / false | Enable SSD-to-DRAM prefetch on exist queries, including clients with no local SSD or contributed DRAM segment. Requires local Mooncake `ExistOptions` and config-dict `setup()`; if either API is missing, prefetch is disabled with a warning. Ascend standalone deployments also require [Mooncake PR 5598](https://github.com/kvcache-ai/Mooncake/pull/5598) and [PR 5938](https://github.com/kvcache-ai/Mooncake/pull/5938). |
     | `ssd_prefetch_cooldown_sec` | int | omitted | No | Non-negative integer seconds; 0 disables | DRAM-pressure backoff after `NO_AVAILABLE_HANDLE`. Forwarded only when explicitly set for a worker owning local SSD offload. Query-only clients retain the Mooncake default of 5 seconds; configure standalone holders separately. |
     | `ssd_prefetch_dedup_ttl_sec` | int | omitted | No | Non-negative integer seconds; 0 disables | Per-client key deduplication window. Forwarded only when explicitly set for a worker owning local SSD offload. Query-only clients retain the Mooncake default of 30 seconds; configure standalone holders separately. |
@@ -225,6 +229,13 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 
     </details>
 
+    For layerwise pooling, a large `--max-num-batched-tokens` can lengthen a
+    prefill step. If the Mooncake Store read lease expires before all KV block
+    reads finish, those reads can fail. Increase `--default_kv_lease_ttl` (in
+    milliseconds) on `mooncake_master` to cover the time from opening the read
+    session through the last layerwise read. Verify the setting under
+    representative load.
+
 #### Step 3: (Optional) Multi-Tenant Configuration
 
 1. To enable strict multi-tenant isolation, start with:
@@ -265,11 +276,26 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     curl -s "http://<master_host>:9003/api/v1/tenant_quotas?tenant_id=tenant-a"
     ```
 
+#### Optional: Run Mooncake Store with Standalone Capacity
+
+In embedded mode, vLLM workers contribute DRAM. In standalone mode, start a `mooncake_client` (holder) after the master in Step 2 and before vLLM in Step 4. Replace the example addresses and match `master_server_address`, `metadata_server` and `protocol` in `mooncake.json`.
+
+```bash
+mooncake_client --host=192.0.2.11 --port=50052 \
+    --master_server_address=192.0.2.10:50088 --metadata_server=P2PHANDSHAKE \
+    --protocol=ascend --global_segment_size=16GB --enable_offload=false
+```
+
+- For each [standalone client](https://github.com/kvcache-ai/Mooncake/blob/main/docs/source/deployment/mooncake-store-deployment-guide.md), set a positive segment size. Use unique RPC and HIXL ports on a shared host. For SSD offload, set `--enable_offload=true` on the master and holder and point `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` to a dedicated writable directory per holder. See Step 2 for optional SSD prefetch.
+- Keep the holder running. Before launching vLLM, verify the 16 GiB increase in another shell with `curl -fsS http://192.0.2.10:9003/metrics | grep '^master_total_capacity_bytes'`.
+- In all standalone deployments, set `"global_segment_size": "0"` and `"enable_ssd_offload": false` in vLLM's `mooncake.json`. Unset `MOONCAKE_GLOBAL_SEGMENT_SIZE` in each vLLM launcher so it does not override the JSON value.
+- Prefill and Decode can share holders connected to the same master.
+
 #### Step 4: Start vLLM inference service
 
 === "PD Disaggregation Scenario"
 
-    Using `MultiConnector` to simultaneously utilize both `MooncakeConnectorV1` and `AscendStoreConnector`: `MooncakeConnectorV1` performs kv_transfer, while `AscendStoreConnector` serves as the prefix-cache node.
+    Use `MultiConnector` to combine `MooncakeConnectorV1` for P-to-D KV transfer with `AscendStoreConnector` for external prefix caching.
 
     1. For A3 and 950PR&950DT Products Store/PD traffic separation, set `ASCEND_GLOBAL_RESOURCE_CONFIG` on both the prefill and decode nodes. The top-level resource configuration controls `MooncakeConnectorV1` PD traffic, and the `store` section controls `AscendStoreConnector` Mooncake Store traffic, so the two traffic classes do not compete on the same physical link.
 
@@ -328,7 +354,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
             export ACL_OP_INIT_MODE=1
             export ASCEND_ENABLE_USE_FABRIC_MEM=1
         elif [ "$HARDWARE_SERIES" == "A5" ]; then
-            # 950PR&950DT Products UBOE
+            # 950PR&950DT Products UBoE
             export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
             # 950PR&950DT Products UB
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -506,7 +532,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     echo "vLLM started. Log file: log_mix.log"
     ```
 
-    **Note:** For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, it is recommended to perform a warm-up phase before running actual performance benchmarks. Because HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections require a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x the number of devices.
+    **Note:** For Mooncake Store with `ASCEND_BUFFER_POOL` enabled, it is recommended to perform a warm-up phase before running actual performance benchmarks. Because HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections require a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x the number of devices.
 
     ```shell
     # Example warm-up request
@@ -515,9 +541,9 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
-#### Step 5: MooncakeStore SSD Offload (Embedded Real Client Mode)
+#### Step 5: Mooncake Store SSD Offload (Embedded Real Client Mode) {: #step-5-mooncakestore-ssd-offload-embedded-real-client-mode}
 
-In Embedded Real Client mode, Mooncake is embedded in vLLM. When vLLM starts, `AscendStoreConnector`/`MooncakeBackend` automatically calls `MooncakeDistributedStore.setup()` using the settings in `mooncake.json`, with no separate `mooncake_client` process required.
+In Embedded Real Client mode, Mooncake is embedded in vLLM. When vLLM starts, `AscendStoreConnector`/`MooncakeBackend` automatically calls `MooncakeDistributedStore.setup()` using the settings in `mooncake.json`, with no standalone `mooncake_client` process required.
 
 **Low eviction watermark:** With a 100GB DRAM pool, `eviction_high_watermark_ratio=0.5` triggers eviction at 50GB. If the warm-up working set exceeds this threshold, data can be evicted before asynchronous SSD writes finish, leaving the benchmark with a cold cache and a lower initial hit rate.
 
@@ -560,8 +586,8 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | int (bytes) | 1342177280 (1.25GB) | No | Must align to 1GB when A3 + `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Per-rank SSD read/write buffer size (bytes). Not configurable in mooncake.json. Increase when `BUFFER_OVERFLOW` occurs. |
-| `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | int (bytes) | 0 | No | Bytes; 0 means 90% of physical disk capacity | Eviction threshold (bytes). Set an explicit value to control disk usage precisely. |
+| `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | int (Byte) | 1342177280 (1.25GB) | No | Must align to 1GB when A3 + `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Per-rank SSD read/write buffer size (bytes). Not configurable in mooncake.json. Increase when `BUFFER_OVERFLOW` occurs. |
+| `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | int (bytes) | 0 | No | Byte; 0 means 90% of physical disk capacity | Eviction threshold (bytes). Set an explicit value to control disk usage precisely. |
 | `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY` | str | none | No | none / fifo / lru | SSD eviction policy: `none` (writes fail when full), `fifo`, or `lru`. |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | int (bytes) | 2199023255552 (2TB) | Strongly recommended to set explicitly | Must match actual disk capacity | Per-rank maximum disk usage reported to Mooncake master, aggregated by master across clients (roughly 2TB x rank count). Default far exceeds real disk capacity; must be overridden. |
 
@@ -603,41 +629,9 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 ### Tuning
 
-#### Huge Page Cleanup and Setup
+#### Mooncake Host Segment Registration with Huge Pages (MC_STORE_USE_HUGEPAGE)
 
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-#### Mooncake Host Segment Registration with Huge Pages (`MC_STORE_USE_HUGEPAGE`)
-
-> The cleanup guidance above targets residual-page performance issues on 950PR&950DT. On A2 (910B), and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — the requirement is the opposite of cleanup: you must **reserve** 2MB huge pages **and** let Mooncake actually use them via `MC_STORE_USE_HUGEPAGE=1`, otherwise large host segments may fail RDMA registration intermittently. A3 over HCCS takes the fabric-mem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. A5 (950PR&950DT) does not need it — A5 host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance (see the cleanup guidance above) — so it is not recommended on A5.
+> On A2 (910B) and on A3 over RoCE links — the same series/link combinations where the example launch scripts reserve huge pages (`if [ "$HARDWARE_SERIES" == "A2" ] || { [ "$HARDWARE_SERIES" == "A3" ] && [ "$LINK_TYPE" == "ROCE" ]; }`) — **reserve** 2MB huge pages and set `MC_STORE_USE_HUGEPAGE=1` so Mooncake can use them. Otherwise, RDMA registration of large host segments may fail intermittently. A3 over HCCS takes the FabricMem path (`ASCEND_ENABLE_USE_FABRIC_MEM=1`) and does not use this mechanism. 950PR&950DT does not need it — its host segments already take an mmap/THP allocation path, and residual huge pages hurt A5 performance — so it is not recommended on these products.
 
 **Q: What does `MC_STORE_USE_HUGEPAGE` do?**
 
@@ -679,7 +673,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
    - This whole mechanism requires a Mooncake build with hugepage store support (upstream `v0.3.14` or later; `2MB` / `512MB` / `1GB` page sizes are all available there). Earlier upstream releases do not recognize `MC_STORE_USE_HUGEPAGE` at all: the variable is silently ignored, segments stay on 4KB pages, and the reserved pages go unused — the #21406-style registration instability returns.
    - The SSD offload staging buffer does **not** consume reserved huge pages under the `ascend` protocol this guide requires: `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` is ignored for protocol-allocated buffers (the store logs a warning in `CreateStagingBufferAllocator`) and the staging buffer is allocated via `aclrtMallocHost`. Do not size the reservation for the staging buffer; that variable only matters for non-Ascend protocols (Mooncake [PR #5816](https://github.com/kvcache-ai/Mooncake/pull/5816)).
    - `kvpool_envcheck` (A2 `MEM-001`) only verifies free 2MB huge pages, not whether `MC_STORE_USE_HUGEPAGE` is set — a passing envcheck does not guarantee huge pages are actually used.
-   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes; the cleanup guidance above also clears residual 1GB pages).
+   - The store also honors `MC_STORE_HUGEPAGE_SIZE` (2MB / 512MB / 1GB page sizes).
    - THP (`enabled=always`) does not substitute for this switch: the host segment reports `THPeligible: 0` (observed in Mooncake [issue #6257](https://github.com/kvcache-ai/Mooncake/issues/6257)).
 
 3. If registration still fails, reduce `global_segment_size` (e.g. to `1GB`, or via `MOONCAKE_GLOBAL_SEGMENT_SIZE`) as a bisecting step to confirm the failure is segment-size/pressure related.
@@ -704,7 +698,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
   export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1073741824   # 1GB
   ```
 
-- Host memory budget:
+- Use the following host memory estimate for embedded workers. With standalone capacity, count each holder's DRAM and active buffers once.
 
   ```text
   host_memory_for_mooncake ~ TP x (global_segment_size + MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES + local_buffer_size)
@@ -712,13 +706,13 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
 
 - Verify after tuning: each rank prints `AlignedClientBufferAllocator: allocated <N> bytes` at startup; no `BUFFER_OVERFLOW` / `Failed to get ... keys out of ... error_codes=[-10]` under load. If failures persist with a large buffer, check overlapping loads (`load_async`).
 
-#### MooncakeStore Warm-up
+#### Mooncake Store Warm-up
 
 For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
 
-With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In P/D deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
+With whole-block Memcache pooling (`use_layerwise: false`), MTP can reuse HBM blocks whose cache hashes include the draft model's lookahead tokens. The pool can restore the remaining prefix on an HBM miss. In PD deployments, use matching hash and drafter settings on both sides. Existing pool entries written with legacy MTP hashes miss and are repopulated as requests run.
 
 ### Configuration Examples
 
@@ -774,14 +768,17 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     for i in {0..7}; do npu-smi set -t custom-op-secverify-mode -i $i -d 0; done;
     ```
 
-    Docker containers need to mount key paths. Example command (the command needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host and selects the NPUs with `ASCEND_VISIBLE_DEVICES`):
+    `/lib/route.conf` maps host and NPU endpoint IDs for Host UB. If required, prepare it on the host before starting Docker using the [A5 LocalCommRes configuration guide](https://gitcode.com/cann/hixl/wiki/A5%20LocalCommRes%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md) for your CANN and driver versions. Skip this mount if HIXL gets routes from the driver. Mount any required files (`/lib/route.conf`, `/etc/hccl_rootinfo.json`) read-only.
+
+    Docker containers need to mount key paths. For SSD caching on any platform, prepare the devices on the host first (see item 4 below). Add one `--device` option to `docker run` for each SSD, partition or loop device in `ubsio.disk.path` (e.g., `--device=/dev/nvme1n1` or `--device=/dev/loop2`). In standalone mode, only the SSD provider's container needs these devices.
+
+    Example command (the command needs [Ascend Docker Runtime](../../getting_started/installation.md#installation-ascend-docker-runtime) on the host and selects the NPUs with `ASCEND_VISIBLE_DEVICES`):
 
     ```shell
     docker run -u root -it -d --name ${NAME} --net=host \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
         -v /usr/bin/urma_admin:/usr/bin/urma_admin \
-        -v /lib/route.conf:/lib/route.conf \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+        -v /lib/route.conf:/lib/route.conf:ro \
         -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
         -v /usr/local/sbin:/usr/local/sbin \
         -v /usr/local/dcmi:/usr/local/dcmi \
@@ -794,8 +791,6 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
         bash
     ```
 
-    Update `/lib/route.conf` inside the container.
-
 4. **Check disk status before enabling SSD:**
 
     ```shell
@@ -804,7 +799,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
     blkid /dev/nvme1n1                    # No filesystem signature expected
     ```
 
-    If no physical disk is available, simulate using a loop device:
+    For functional tests without a spare SSD, a loop device exposes a host file as a block device. Performance differs from a physical SSD. Check free space and adjust `count` (640 GiB here). Run `dd` only once, using a new file to avoid overwriting existing data. The mapping is temporary. After a reboot, rerun `losetup`. If the device path changes, update `ubsio.disk.path` and recreate the container with the new `--device` path.
 
     ```shell
     dd if=/dev/zero of=/data/boostio_disk.img bs=1G count=640 status=progress
@@ -829,9 +824,27 @@ Find the installation path:
 pip show memcache_hybrid
 ```
 
-Use `{INSTALL_PATH}` to denote the `Location` value in the output.
+Replace `{INSTALL_PATH}` in the launchers with the `Location` from `pip show`. For example, if `Location` is `/opt/venv/lib/python3.12/site-packages`, the launchers look for `mmc-meta.conf` and `mmc-local.conf` in `/opt/venv/lib/python3.12/site-packages/memcache_hybrid/config`.
+
+For standalone deployments or a custom configuration directory, copy and edit the templates, then export the appropriate path before starting each process. If the templates are unavailable, skip `cp` and create the two files from the examples below.
+
+```bash
+cfg=/opt/kvpool/conf
+mkdir -p "$cfg"
+cp -n /opt/venv/lib/python3.12/site-packages/memcache_hybrid/config/mmc-{meta,local}.conf "$cfg/"
+export MMC_META_CONFIG_PATH="$cfg/mmc-meta.conf"    # MetaService
+export MMC_LOCAL_CONFIG_PATH="$cfg/mmc-local.conf"  # vLLM
+```
+
+Use `mmc-local-standalone.conf` for the provider in Step 6. Restart the affected process after changing paths or memory allocations.
 
 ##### mmc-meta.conf
+
+For multi-node deployments, we recommend a low-latency host network with a link speed **greater than 50 Gbit/s** on each node. This is a performance recommendation. Slower links can still work, but delays in frequent metadata lookups can reduce inference throughput.
+
+Run `ip -br addr` in the MetaService container to identify the IP address of the high-speed interface. Set `ock.mmc.meta_service_url` in `mmc-meta.conf` and every node's `mmc-local.conf` to the same TCP endpoint. Verify that all nodes can reach it over the intended network. The `ock.mmc.local_service.protocol` setting controls KV data transfers separately.
+
+On each host, run `ethtool <physical-interface>` (replace `<physical-interface>` with the interface name). For a VLAN, check the parent interface. For example, `Speed: 100000Mb/s` indicates a 100 Gbit/s link. Compare lookup latency and inference throughput under the same workload when changing interfaces.
 
 ```ini
 ock.mmc.meta_service_url = tcp://<meta_service_ip>:5000
@@ -852,8 +865,10 @@ ock.mmc.evict_threshold_low = 60
 | `ock.mmc.meta_service.config_store_url` | str | tcp://127.0.0.1:6000 | Yes | tcp://<host>:<port>, port [1025, 65535] | Config store URL. |
 | `ock.mmc.meta_service.metrics_url` | str | `http://127.0.0.1:8000` | Yes | http(s)://<host>:<port>, port [1025, 65535] | Metrics URL. |
 | `ock.mmc.log_level` | str | info | Yes | debug / info / warn / error | Log level; shared by MetaService and LocalService. |
-| `ock.mmc.evict_threshold_high` | int | 90 | No | [1, 99] (percentage) | High watermark of the secondary (L2) pool; eviction is triggered when this watermark is reached, and only when `usedSize * 100 > totalSize * threshold`. When SSD is enabled, 70 is recommended to improve SSD cache hit rate. |
+| `ock.mmc.evict_threshold_high` | int | 90 | No | [1, 99] (percentage) | Eviction starts only when L2 memory usage exceeds this percentage. With SSD enabled, 70 is recommended to improve the SSD cache hit rate. |
 | `ock.mmc.evict_threshold_low` | int | 80 | No | [1, 98] (percentage) | Low watermark of the secondary (L2) pool; eviction stops at this watermark. When SSD is enabled, 60 is recommended. |
+
+These watermarks apply only to the Memcache DRAM pool (L2). As described in the [Memcache guide](https://gitcode.com/Ascend/memcache/blob/a06ba62f6a43cb0c53f246ed47b7534ecd23e08d/docs/zh/user_guide/feature_guide/DRAM%2BSSD%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96/%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md#L104-L107), UBS IO manages a separate write cache in host DRAM (L2.5) and a local SSD cache (L3). For L2.5 and L3 watermarks, see [Step 7](#step-7-enable-memcache-ssd-cache).
 
 </details>
 
@@ -875,7 +890,7 @@ ubsio.standalone.device_count = 8
 ubsio.standalone.force_new_disk = true
 ```
 
-When using Memcache on A3, apply the [standalone configuration changes in Step 6](#Memcache-and-vLLM-Separated-Deployment) to this template before starting vLLM.
+For standalone mode, adapt this template as shown in [Step 6](#Memcache-and-vLLM-Separated-Deployment).
 
 <details markdown="1">
 <summary>mmc-local.conf Parameters</summary>
@@ -885,22 +900,40 @@ When using Memcache on A3, apply the [standalone configuration changes in Step 6
 | `ock.mmc.meta_service_url` | str | tcp://127.0.0.1:5000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match mmc-meta.conf (host is cluster-ip or domain in HA deployments). |
 | `ock.mmc.local_service.config_store_url` | str | tcp://127.0.0.1:6000 | No | tcp://<host>:<port>, port [1025, 65535] | Must match `ock.mmc.meta_service.config_store_url` in mmc-meta.conf. |
 | `ock.mmc.local_service.world_size` | int | 256 | No | [1, 1024] | Maximum number of LocalServices supported (including future additions). Once ranks are connected, no further modifications are allowed — a meta restart is required. |
-| `ock.mmc.local_service.protocol` | str | host_rdma | Yes | host_rdma / host_urma / host_tcp / host_shm / device_sdma / device_rdma / device_urma / device_uboe | Communication protocol. A2 recommended: `device_rdma` (RoCE); A3 HCCS recommended: `device_sdma` (requires LingQu Computing Network >= 1.5); 950PR&950DT Products UB: `device_urma`; UBOE: `device_uboe`. `host_shm` requires DRAM > 0 and HBM = 0. |
-| `ock.mmc.local_service.dram.size` | int | 1GB | Yes | [0, 1TB], auto-aligned to 2MB (`host_*` protocols) or 1GB (`device_*` protocols) | DRAM contributed by this LocalService. Supported formats include `134217728`, `2048KB`, `200MB`, `2.5GB`, and `1TB`. In Memcache configs for A3 vLLM workers, set this to `0GB`. Set the pool capacity in the standalone provider config. |
-| `ock.mmc.local_service.hbm.size` | int | 0 | No | Non-negative memory size | HBM contributed by this LocalService. In Memcache configs for A3 vLLM workers, set this to `0GB`. |
-| `ock.mmc.local_service.max.dram.size` | int | 1TB | No | [0, 1TB] | Maximum DRAM size. Needed when ranks contribute different sizes of DRAM. The default 1TB is binary 1024^4 bytes. |
-| `ock.mmc.local_service.storage.enabled` | bool | false | No | true / false | Enable SSD caching. On A3, set this to `false` in vLLM workers; configure SSD caching on the standalone provider. |
-| `ubsio.disk.path` | str | No default | Required when SSD enabled | Absolute paths, multiple paths separated by `:` | SSD block device, partition, or loop device paths. Devices must be dedicated with no mount points or filesystem signatures. `/dev/sd*` not recommended. |
-| `ubsio.mem.size_in_gb` | int | 10 | No | Integer [0, 3072]; SSD cache requires >= 5 | DRAM size requested by UBS IO per die (i.e., per LocalService/process), in GB. Data storage flow: HBM → second-level pooled DRAM → third-level pooled DRAM → SSD. The total allocation must not exceed the node memory available after reserving memory for the operating system, vLLM, and the Memcache DRAM pool. Typically 10; 50 recommended for separated deployment. |
-| `ubsio.standalone.device_count` | int | No default | Required when SSD enabled | Positive integer | Number of DRAM-enabled LocalServices on the host. In a co-located deployment, count the vLLM workers that contribute DRAM. For example, use `8` if eight A2 workers contribute DRAM, or `4` if four do. On A3, set this to `1` when one standalone provider contributes DRAM on the host. |
-| `ubsio.standalone.force_new_disk` | bool | true | No | true / false | Clears the mounted disks each time the service is started. The current version does not support fault recovery; keeping true is recommended. |
+| `ock.mmc.local_service.protocol` | str | host_rdma | Yes | host_rdma / host_urma / host_tcp / host_shm / device_sdma / device_rdma / device_urma / device_uboe | Use the same protocol across the pool. |
+| `ock.mmc.local_service.dram.size` | size | 1GB | Yes | 0 to `max.dram.size`, auto-aligned to 2MB (`host_*`) or 1GB (`device_*`) | Per-worker DRAM contribution in embedded mode. Set `0GB` for vLLM workers in standalone mode. |
+| `ock.mmc.local_service.hbm.size` | size | 0 | No | 0 to `max.hbm.size` | Optional per-worker HBM contribution in embedded mode. Keep `0GB` for vLLM workers in standalone mode. |
+| `ock.mmc.local_service.max.dram.size` | size | Local `dram.size` in Memcache 1.3.0 and 1.3.1 | Set for unequal contributions | `dram.size` to 16TB in the configuration parser | Common upper bound per LocalService. |
+| `ock.mmc.local_service.max.hbm.size` | size | Local `hbm.size` | Set for unequal contributions | `hbm.size` to 1TB | Common upper bound per LocalService. |
+| `ock.mmc.local_service.storage.enabled` | bool | false | No | true / false | Enable SSD caching for this LocalService. |
+| `ubsio.disk.path` | str | No default | Required when SSD enabled | Absolute paths, multiple paths separated by `:` | SSD block device, partition, or loop device paths. Devices must be dedicated with no mount points or filesystem signatures. `/dev/sd*` not recommended. In embedded mode, Prefill and Decode workers on the same host can share devices if they use the same cache pool and UBS IO slot table (e.g., in one container). |
+| `ubsio.mem.size_in_gb` | int | 50 | No | Integer [0, 3072]; SSD cache requires >= 5 | DRAM requested by UBS IO per LocalService, in GB. Data flows from HBM through pooled DRAM (L2) and the write cache (L2.5) to SSD (L3). The [total allocation](#step-7-enable-memcache-ssd-cache) must not exceed the node memory available after reserving memory for the operating system, vLLM, and the Memcache DRAM pool. |
+| `ubsio.standalone.device_count` | int | 1 | Set when SSD enabled | [1, 16] | Number of DRAM-enabled LocalServices sharing the devices on this host (e.g., `8` workers or `1` provider). |
+| `ubsio.standalone.force_new_disk` | bool | false | No | true / false | Set this to `true` for SSD caching because the current Memcache release does not support fault recovery. This reinitializes the SSD cache on each startup, invalidating existing cache data. |
+| `ubsio.wcache.evict_water_level` | int | 0 | No | [0, 100] (%) | L2.5 write cache watermark. With SSD enabled, `0` moves data to SSD promptly. |
+| `ubsio.wcache.disk_evict_water_level` | int | 90 | No | [0, 100] (%) | L3 watermark for SSD eviction. |
+
+`dram.size` accepts bytes or a size with a unit (e.g., `134217728`, `2048KB`, `200MB`, `2.5GB`, or `1TB`).
+
+In both deployment modes, all LocalServices in a pool must agree on `max.dram.size` and `max.hbm.size`. Memcache checks each LocalService's DRAM and HBM contributions against the respective limits after alignment.
+
+- **Standalone providers can have different `dram.size` values.** Memcache rejects a provider's configuration if its aligned contribution exceeds `max.dram.size`.
+- **Total DRAM across nodes can exceed `max.dram.size`.** With a `1TB` (`1024GB`) limit, two providers contributing `600GB` and `500GB` both pass the size check even though their total is `1100GB`.
+- **Setting `max.dram.size=0` overrides the default.** Memcache rejects any positive `dram.size`. With `dram.size=0GB`, the DRAM check passes, but MemFabric initialization fails if `max.hbm.size` is also zero. In Memcache 1.3.0 and 1.3.1, omitting `max.dram.size` when `dram.size=0GB` also leaves the limit at zero.
+
+The `ubsio.*` defaults above follow [UBS IO release/1.3](https://gitcode.com/openeuler/ubs-io/blob/4f34d2af4d51d0b3b8b6a95c2434245aa2619c82/ubsio-boostio/src/config/bio_config_instance.h#L63-L75). Check the version bundled with your package.
+
+- `host_rdma` uses host RDMA NICs for low-latency transfers across hosts. `host_urma` uses host UB on URMA-capable systems such as Kunpeng K5. `host_tcp` works over TCP/IP without RDMA hardware. All three require HCOM.
+- `host_shm` uses shared memory on one host without HCOM. It requires DRAM > 0 and HBM = 0.
+- Use `device_rdma` for A2 RoCE or `device_sdma` for A3 HCCS within a SuperPoD (LingQu Computing Network 1.5 or later).
+- On 950PR and 950DT, use `device_urma` for device-side UB or `device_uboe` for servers with a UBoE parameter network. Verify connectivity for the selected link.
 
 </details>
 
 #### Step 4: Run MetaService
 
 ```shell
-export MMC_META_CONFIG_PATH={INSTALL_PATH}/memcache_hybrid/config/mmc-meta.conf
+export MMC_META_CONFIG_PATH=${MMC_META_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc-meta.conf"}
 
 python -c "from memcache_hybrid import MetaService; MetaService.main()"
 ```
@@ -911,7 +944,7 @@ Expected output: MetaService starts successfully with no errors.
 
 Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher for your deployment.
 
-When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-Separated-Deployment) and wait for them to register capacity before running the vLLM launcher.
+In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deployment) and wait for them to register capacity before launching vLLM.
 
 === "PD Disaggregation Scenario"
 
@@ -937,7 +970,7 @@ When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-S
 
     # parameters required for kv pool and memcache
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH={INSTALL_PATH}/memcache_hybrid/config/mmc-local.conf
+    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc-local.conf"}
     export LD_LIBRARY_PATH={INSTALL_PATH}/memcache_hybrid/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH}
 
     if [ "$ROLE" == "prefill" ]; then
@@ -1063,7 +1096,7 @@ When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-S
 
     # parameters required for kv pool and memcache
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH={INSTALL_PATH}/memcache_hybrid/config/mmc-local.conf
+    export MMC_LOCAL_CONFIG_PATH=${MMC_LOCAL_CONFIG_PATH:-"{INSTALL_PATH}/memcache_hybrid/config/mmc-local.conf"}
     export LD_LIBRARY_PATH={INSTALL_PATH}/memcache_hybrid/lib:${PYTHON_LIB_DIR}:${LD_LIBRARY_PATH}
 
     echo "Starting vLLM on Series: $HARDWARE_SERIES"
@@ -1130,14 +1163,25 @@ When using Memcache on A3, [start the standalone providers](#Memcache-and-vLLM-S
 
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
-#### Step 6: Memcache and vLLM Separated Deployment {: #Memcache-and-vLLM-Separated-Deployment }
+#### Step 6: Run Memcache in Standalone Mode {: #Memcache-and-vLLM-Separated-Deployment }
 
-On A3, the Memcache backend requires a standalone LocalService to provide KV pool capacity in both PD Disaggregation and PD-Mixed deployments. Start the provider before vLLM so it can reserve pool memory before model weights are loaded.
+Start the standalone LocalService before vLLM so it can reserve pool memory before model weights are loaded.
 
-On each node, copy the `mmc-local.conf` example from Step 3 to `mmc-local-standalone.conf`. Use the same MetaService and ConfigStore endpoints, protocol, and `world_size` in both files. Size `world_size` for all providers and vLLM LocalServices in the pool, and set `ock.mmc.local_service.max.dram.size` in both files to accommodate the largest DRAM contribution.
+On each node, copy `mmc-local.conf` to `mmc-local-standalone.conf`. The table omits the `ock.mmc.local_service.` prefix for LocalService parameters.
+
+| Parameter | vLLM worker<br>`mmc-local.conf` | Standalone provider<br>`mmc-local-standalone.conf` |
+| :--- | :--- | :--- |
+| Connection settings | Use `ock.mmc.meta_service_url`, `config_store_url`, and `protocol` from [Step 3](#mmc-localconf). | Same as `mmc-local.conf`. |
+| `world_size` | Include all providers and vLLM workers in the pool. | Same as `mmc-local.conf`. |
+| `max.dram.size` | Set the common limit explicitly even when `dram.size=0GB`. | Same as `mmc-local.conf`. |
+| `max.hbm.size` | Omit if no LocalService contributes HBM. Otherwise, set the common limit explicitly. | Same as `mmc-local.conf`. |
+| `dram.size` | Explicitly set `0GB`. | Set the amount of DRAM to contribute. |
+| `hbm.size` | Omit or set `0GB`. | Omit if the provider contributes no HBM. |
+| `storage.enabled` | Omit or set `false`. | Set `true` to enable SSD caching. |
+| `ubsio.*` | Omit. | For SSD caching, follow [Step 7](#step-7-enable-memcache-ssd-cache). Set `ubsio.standalone.device_count=1` for one provider on the host. |
 
 1. Start MetaService as described in Step 4.
-2. Set `dram.size` in `mmc-local-standalone.conf` to the amount of host DRAM the provider contributes. If you enable SSD cache, apply the [Step 7 SSD settings](#step-7-enable-memcache-ssd-cache) in the provider file and set `ubsio.standalone.device_count` to `1` when there is one DRAM-enabled LocalService on the host.
+2. Configure the provider in `mmc-local-standalone.conf`.
 
     ```ini
     ock.mmc.local_service.dram.size = 600GB
@@ -1175,7 +1219,7 @@ On each node, copy the `mmc-local.conf` example from Step 3 to `mmc-local-standa
     ```
 
 3. Wait for `Successfully initialized Memcache` on every node. If the installed SDK exposes the MetaService segment API, check `/get_all_segments` and `/query_segment` for the providers' nonzero registered DRAM capacity.
-4. Apply the settings below to the worker's `mmc-local.conf`. Point `MMC_LOCAL_CONFIG_PATH` at this file and start vLLM. vLLM reports a startup error if `dram.size` is omitted, either `dram.size` or `hbm.size` is nonzero, or `storage.enabled` is `true`.
+4. Apply the settings below to the worker's `mmc-local.conf`. Point `MMC_LOCAL_CONFIG_PATH` at this file and start vLLM. On platforms that require standalone mode, vLLM reports a startup error if `dram.size` is omitted, either `dram.size` or `hbm.size` is nonzero, or `storage.enabled` is `true`.
 
     ```ini
     ock.mmc.local_service.dram.size = 0GB
@@ -1186,11 +1230,14 @@ On each node, copy the `mmc-local.conf` example from Step 3 to `mmc-local-standa
 
 The startup check only validates the worker's capacity and local SSD settings; it does not verify that the standalone provider is running.
 
-Startup script reference: [Memcache + vLLM + A3 Separated Deployment Case](https://gitcode.com/Ascend/memcache/wiki/MemCache+vLLM+A3%E5%88%86%E7%A6%BB%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B.md)
+Startup script reference: [Memcache + vLLM + A3 Standalone Deployment Case](https://gitcode.com/Ascend/memcache/wiki/MemCache+vLLM+A3%E7%8B%AC%E7%AB%8B%E9%83%A8%E7%BD%B2%E6%A1%88%E4%BE%8B.md)
 
 #### Step 7: Enable Memcache SSD Cache
 
-When enabling SSD Cache in the separated deployment scenario, refer to the following configurations:
+- In embedded mode, set `ock.mmc.local_service.storage.enabled=true` and `ubsio.disk.path` in `mmc-local.conf` for each worker that contributes DRAM. For `ubsio.standalone.device_count`, count all such workers sharing the devices on this host, including both Prefill and Decode workers.
+- In standalone mode, set `ubsio.disk.path` only in the SSD provider's `mmc-local-standalone.conf`, whether Prefill and Decode share a provider or use separate ones.
+
+Give each independent pool a separate device, non-overlapping partition or loop backing file.
 
 ##### mmc-local.conf (used by the vLLM process, contributing no DRAM)
 
@@ -1222,6 +1269,10 @@ ubsio.disk.path = /dev/nvmexn1:/dev/nvmexn2p1:/dev/loopX
 ubsio.mem.size_in_gb = 50
 ubsio.standalone.device_count = 1
 ubsio.standalone.force_new_disk = true
+# L2.5 (DRAM) watermark for flushing data from the write cache to SSD (%)
+ubsio.wcache.evict_water_level = 0
+# L3 (SSD) watermark for evicting cached data from disk (%)
+ubsio.wcache.disk_evict_water_level = 90
 ```
 
 When adjusting `ubsio.mem.size_in_gb`, calculate the maximum permitted per-process value by dividing the node memory available to UBS IO by the number of DRAM-enabled local services, rounding down, and capping the result at `3072`:
@@ -1232,7 +1283,7 @@ maximum ubsio.mem.size_in_gb = min(3072, floor(available node memory for UBS IO 
 
 For example, if `200` GB is available to UBS IO and four local services have DRAM enabled, the upper limit is `50` GB per process. If the calculated upper limit is less than `5`, free more node memory or reduce the number of DRAM-enabled local services.
 
-For the scenario of separate deployment of Memcache, it is recommended to configure a single process with `50` GB. In other scenarios, the recommended value is `10` GB. If you want to use the L2.5 memory caching capability, increase `ubsio.mem.size_in_gb` within the limits above and adjust [ubsio.wcache.evict_water_level](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md#ubsiowcacheevict_water_level) accordingly.
+The recommended value per process is `50` GB in standalone mode and `10` GB in embedded mode. If you want to use the L2.5 memory caching capability, increase `ubsio.mem.size_in_gb` within the limits above and adjust [ubsio.wcache.evict_water_level](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md#ubsiowcacheevict_water_level) accordingly.
 
 For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM + SSD Multi-level Pooling Configuration Guide](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md).
 
@@ -1272,38 +1323,6 @@ For disk config, eviction watermarks, and other UBS IO parameters, see the [DRAM
 
 ### Tuning
 
-#### Huge Page Cleanup and Setup
-
-On 950PR&950DT Products, residual huge pages can degrade both Mooncake and Memcache performance. Before starting the service, clean up 1GB and 2MB huge pages:
-
-```shell
-# Clean up 1GB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Clean up 2MB huge pages
-for n in 0 1 2 3; do
-    echo 0 > /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
-Verify after cleanup:
-
-```shell
-# Verify 1GB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-1048576kB/nr_hugepages
-done
-
-# Verify 2MB huge pages are clean
-for n in 0 1 2 3; do
-    echo -n "node$n: "
-    cat /sys/devices/system/node/node${n}/hugepages/hugepages-2048kB/nr_hugepages
-done
-```
-
 #### Memcache UBS IO Memory Pool Tuning
 
 - `ubsio.mem.size_in_gb` upper limit formula:
@@ -1312,7 +1331,7 @@ done
   maximum ubsio.mem.size_in_gb = min(3072, floor(available node memory for UBS IO (GB) / number of DRAM-enabled local services))
   ```
 
-- Separated deployment recommended: 50GB per process; other scenarios: 10GB.
+- For each process, we recommend `50` GB in standalone mode and `10` GB in embedded mode.
 - To use L2.5 memory caching, increase `ubsio.mem.size_in_gb` within the limit and adjust [ubsio.wcache.evict_water_level](https://gitcode.com/Ascend/memcache/wiki/DRAM%20+%20SSD%20%E5%A4%9A%E7%BA%A7%E6%B1%A0%E5%8C%96%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md#ubsiowcacheevict_water_level).
 
 ## Scenario 3: Yuanrong Backend
@@ -1347,70 +1366,16 @@ dscli --version
 
 Expected output:
 
-- `Yuanrong Datasystem is ready`
+- `Yuanrong Datasystem is ready`.
 - Version number displayed by `dscli`.
 
-If the prebuilt package does not match the CANN or driver version, build Yuanrong Datasystem from source: [Yuanrong Datasystem](https://atomgit.com/openeuler/yuanrong-datasystem).
+Use a matching SDK and Worker build that supports Worker-provided Ascend transfer settings, Coordinator, `DataPlacementPolicy` and multi-buffer transfers. If a compatible wheel is unavailable, build [Yuanrong Datasystem](https://atomgit.com/openeuler/yuanrong-datasystem) from source. The import check alone does not verify Worker compatibility.
 
-#### Step 2: Choose a Service Discovery Backend
+#### Step 2: Start Coordinator
 
-=== "Option 1: Start Coordinator"
+Set `--ascend_device_ids` and `--ascend_transfer_type` on each Datasystem Worker, including single-node deployments. If you omit both options, the Worker does not support the `mget_h2d_from_multi_buffers` and `mset_d2h_from_multi_buffers` operations that Yuanrong KV Pool uses for reads and writes. The examples below use `ROCE` and NPU `0`; adjust them for your deployment.
 
-    ```bash
-    COORDINATOR_ADDRESS="<coordinator_ip>:31511"
-
-    dscli start -c \
-      --coordinator_address "${COORDINATOR_ADDRESS}"
-    ```
-
-    Expected output: `Start coordinator service ... success`.
-
-    Single-node quick start (Coordinator + Worker in one step):
-
-    ```bash
-    dscli start -a \
-      --coordinator_address "127.0.0.1:31511" \
-      --worker_address "127.0.0.1:31501" \
-      --shared_memory_size_mb 4096
-    ```
-
-=== "Option 2: Start etcd"
-
-    ```bash
-    ETCD_VERSION="v3.5.12"
-    ETCD_IP="127.0.0.1"
-    if [ "$(uname -m)" = "aarch64" ]; then
-      ETCD_ARCH="linux-arm64"
-    else
-      ETCD_ARCH="linux-amd64"
-    fi
-    wget https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/etcd-${ETCD_VERSION}-${ETCD_ARCH}.tar.gz
-    tar -xvf etcd-${ETCD_VERSION}-${ETCD_ARCH}.tar.gz
-    cd etcd-${ETCD_VERSION}-${ETCD_ARCH}
-    sudo cp etcd etcdctl /usr/local/bin/
-
-    etcd \
-      --name etcd-single \
-      --data-dir /tmp/etcd-data \
-      --listen-client-urls http://0.0.0.0:2379 \
-      --advertise-client-urls http://${ETCD_IP}:2379 \
-      --listen-peer-urls http://0.0.0.0:2380 \
-      --initial-advertise-peer-urls http://${ETCD_IP}:2380 \
-      --initial-cluster etcd-single=http://${ETCD_IP}:2380 &
-
-    etcdctl --endpoints "${ETCD_IP}:2379" put key "value"
-    etcdctl --endpoints "${ETCD_IP}:2379" get key
-    ```
-
-    Expected output: `etcdctl put key "value"` returns `OK`; `etcdctl get key` returns `key`->`value`.
-
-    For production environments, refer to the official etcd clustering documentation: [etcd clustering guide](https://etcd.io/docs/v3.7/op-guide/clustering/).
-
-##### Multi-node deployment
-
-Install Yuanrong Datasystem on every node. Each node runs one Datasystem Worker with a unique, reachable `worker_address`. All Workers must use the same service discovery backend and backend address.
-
-Multi-node deployment with Coordinator (example with Coordinator node address `192.168.1.10`):
+For a multi-node deployment, install Yuanrong Datasystem on each node and point all Workers at the same Coordinator.
 
 ```bash
 # Run once on the Coordinator node.
@@ -1418,40 +1383,41 @@ dscli start -c \
   --coordinator_address "192.168.1.10:31511"
 ```
 
-```bash
-# Run on every Worker node. Set WORKER_IP to that node's own IP;
-# keep COORDINATOR_ADDRESS identical on all nodes.
-WORKER_IP="<this_node_ip>"
-COORDINATOR_ADDRESS="192.168.1.10:31511"
+Expected output (the process ID varies):
 
-dscli start -w \
-  --worker_address "${WORKER_IP}:31501" \
-  --coordinator_address "${COORDINATOR_ADDRESS}" \
-  --shared_memory_size_mb 4096
+```output
+[  OK  ] Start coordinator service @ 192.168.1.10:31511 success, PID: <pid>
 ```
 
-Multi-node deployment with etcd: start an etcd service or cluster that every Worker can reach, then start one Worker on every node. Set `WORKER_IP` to that node's own IP and keep `ETCD_ADDRESS` identical on all nodes:
+For a single-node deployment, start the Coordinator and Worker together instead and skip Step 3. Before running this example, reserve at least 2,048 2 MiB huge pages for the Worker's 4 GiB of shared memory:
 
 ```bash
-# Run on every Worker node.
-WORKER_IP="<this_node_ip>"
-ETCD_ADDRESS="192.168.1.10:2379"
-
-dscli start -w \
-  --worker_address "${WORKER_IP}:31501" \
-  --etcd_address "${ETCD_ADDRESS}" \
-  --shared_memory_size_mb 4096
+dscli start -a \
+  --coordinator_address "127.0.0.1:31511" \
+  --worker_address "127.0.0.1:31501" \
+  --shared_memory_size_mb 4096 \
+  --enable_huge_tlb true \
+  --enable_fallocate false \
+  --ascend_device_ids "0" \
+  --ascend_transfer_type ROCE
 ```
 
-For both backends:
+Expected output:
+
+```output
+[  OK  ] Start coordinator service @ 127.0.0.1:31511 success, PID: <coordinator_pid>
+[  OK  ] Start worker service @ 127.0.0.1:31501 success, PID: <worker_pid>
+```
 
 - Do not use `127.0.0.1` or `0.0.0.0` as a Worker address in a multi-node deployment. Other Workers must be able to connect to the advertised IP.
-- Allow network access to the Coordinator port (`31511`) or etcd client port (`2379`), and to every Worker port (`31501` in these examples).
+- Allow network access to the Coordinator port (`31511`) and every Worker port (`31501` in these examples).
 - On each node, set `worker_addr` in `yuanrong.json` to that node's local `WORKER_IP:31501`. The configuration file therefore differs by node.
 
 For production control-plane high availability, deploy multiple Coordinators with static Raft peers, a unique `coordinator_address` and `coordinator_raft_data_dir` for each Coordinator, and the same `coordinator_raft_initial_peers` list. See the [Yuanrong Datasystem dscli documentation](https://atomgit.com/openeuler/yuanrong-datasystem/blob/master/docs/source_zh_cn/deployment/dscli.md#coordinator-%E5%A4%9A%E8%8A%82%E7%82%B9%E9%83%A8%E7%BD%B2).
 
 #### Step 3: Start Datasystem Worker
+
+This example enables HugeTLB for 40 GiB of shared memory. Before starting each Worker, reserve at least 20,480 2 MiB huge pages on its host.
 
 ```bash
 COORDINATOR_ADDRESS="<coordinator_ip>:31511"
@@ -1468,22 +1434,19 @@ dscli start -w \
   --arena_per_tenant 1 \
   --enable_huge_tlb true \
   --enable_fallocate false \
-  --rpc_thread_num 64 \
+  --ascend_device_ids "0" \
+  --ascend_transfer_type ROCE \
   --oc_thread_num 64 \
-  --enable_worker_worker_batch_get true \
   --sc_regular_socket_num 0 \
   --sc_stream_socket_num 0
 ```
 
 Expected output: Worker starts successfully with no errors. Worker logs, including files whose base name is normally `datasystem_worker`, are written under the `--log_dir` directory. Use an absolute path so the log location does not depend on the worker process's current directory.
 
-The `--worker_address` value is consumed later as `worker_addr` in `yuanrong.json`, so keep the host and port identical on the same node. Configure only one coordination backend for a Worker: when using Coordinator, do not also set `etcd_address` or `metastore_address`.
-
-Stop the Worker when it is no longer needed. Stop the selected service discovery backend only after all Workers have stopped. For an independent etcd cluster, follow its normal cluster maintenance procedure:
+Stop Coordinator only after all Workers have stopped:
 
 ```bash
 dscli stop --worker_address "${WORKER_IP}:31501"
-# Coordinator option only:
 dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 ```
 
@@ -1493,21 +1456,19 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `worker_address` | str | No default | Yes | `<host>:<port>` | Worker address, must match `yuanrong.json` `worker_addr`. |
-| `coordinator_address` | str | No default | Option 1 | `<ip>:31511` | Coordinator address. |
-| `etcd_address` | str | No default | Option 2 | `<ip>:2379` | etcd address. |
+| `coordinator_address` | str | No default | Yes | `<ip>:31511` | Coordinator address. |
 | `log_dir` | str | No default | No | Absolute path | Worker log directory, use absolute path. Create the directory and grant the worker process write permission before startup. |
 | `shared_memory_size_mb` | int | No default | Yes | Positive integer (MB) | Shared memory size (MB). Example: 40960 (40GB). |
 | `arena_per_tenant` | int | No default | No | Positive integer | Shared memory arena count per tenant. Conservative starting point: 1. |
-| `enable_huge_tlb` | bool | No default | No | true / false | Use HugeTLB pages for shared memory. Reserve enough 2 MiB huge pages before starting the worker. |
-| `enable_fallocate` | bool | No default | No | true / false | Execute fallocate for shared memory file. Recommended false with HugeTLB. |
-| `rpc_thread_num` | int | No default | No | Positive integer | RPC/ZMQ service concurrency. |
+| `enable_huge_tlb` | bool | false | No | true / false | Use HugeTLB pages for shared memory. Reserve enough 2 MiB huge pages before starting the Worker. |
+| `enable_fallocate` | bool | false | No | true / false | Preallocate the shared memory file with `fallocate`. |
 | `oc_thread_num` | int | No default | No | Positive integer | Object Cache business thread pool size. |
-| `enable_worker_worker_batch_get` | bool | No default | No | true / false | Enable batched Object Cache reads between Workers. |
 | `sc_regular_socket_num` | int | 0 | No | >= 0 | Stream Cache regular socket count. Keep at 0 when KV Pool does not use Stream Cache. |
 | `sc_stream_socket_num` | int | 0 | No | >= 0 | Stream Cache stream socket count. Keep at 0 when KV Pool does not use Stream Cache. |
-| `remote_h2d_device_ids` | str | empty | No | Comma-separated device IDs, e.g., `"0,1,2,3,4,5,6,7"` | Non-empty enables worker-side Remote H2D. Using multiple available NPU device IDs is recommended. |
-| `remote_h2d_link_type` | str | ROCE | No | ROCE / HCCS (case-sensitive) | Link type. `ROCE` maps to client `P2P_TRANSFER`; `HCCS` maps to client `HIXL` (covers buffer-pool, HIXL RoCE direct, and FabricMem sub-modes). For `HCCS`, the client process must also export `DS_RH2D_LINK_TYPE=HCCS` before starting vLLM (the backend does not export it automatically); `ROCE` is the datasystem default and needs no env var. |
-| `remote_h2d_hccs_buffer_pool` | str | 4:8 | No | `<count>:<size>` | HIXL buffer-pool parameter, only used when `link_type=HCCS`. Ignored under HIXL RoCE direct mode (`HCCL_INTRA_ROCE_ENABLE=1`). |
+| `ascend_device_ids` | str | empty | For KV Pool | Comma-separated NPU IDs | Specify the logical NPU IDs used for KV cache transfers. |
+| `ascend_transfer_type` | str | ROCE | For KV Pool | ROCE / HccsBufferPool / HccsFabricMem | Set the transfer type on the Worker. Values are case-sensitive. |
+| `ascend_hccs_buffer_pool` | str | `0:0` | For HccsBufferPool | Empty, `0:0` or `<count>:<size>` | Empty and `0:0` mean no pool. `HccsBufferPool` requires two positive integers, e.g. `4:8`. Other modes ignore this option. |
+| `hixl_fabric_mem_enable_aicpu_unfold` | bool | true | No | true / false | Worker-provided AI CPU setting for FabricMem. |
 
 </details>
 
@@ -1515,44 +1476,26 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 
 ```bash
 export PYTHONHASHSEED=0
-export DS_WORKER_ADDR="${WORKER_IP}:31501"
 export DATASYSTEM_CLIENT_LOG_DIR="/var/log/yuanrong/client"
 export YR_CONFIG_PATH="<config_dir>/yuanrong.json"
-export DS_ENABLE_EXCLUSIVE_CONNECTION=0
-export DS_ENABLE_REMOTE_H2D=0
 
 sudo mkdir -p "${DATASYSTEM_CLIENT_LOG_DIR}"
 sudo chown "$(id -u):$(id -g)" "${DATASYSTEM_CLIENT_LOG_DIR}"
 ```
 
-<details markdown="1">
-<summary>Yuanrong Environment Variables</summary>
+Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM to keep client SDK logs (normally `ds_client`) separate from Worker logs. The default directory is `~/.datasystem/logs`.
 
-| `Variable` | Type | Default | Required | Value Range | Description |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `PYTHONHASHSEED` | int | 0 | Yes | Integer (consistent across all nodes) | Must be consistent across all nodes to guarantee uniform hash generation. |
-| `DS_WORKER_ADDR` | str | N/A | Yes | `<host>:<port>` | Datasystem Worker address, must match local `dscli start --worker_address` value. |
-| `DATASYSTEM_CLIENT_LOG_DIR` | str | ~/.datasystem/logs | No | Directory path | Directory for Yuanrong client SDK logs (base name normally `ds_client`). Must be set before starting vLLM; use a directory separate from the worker logs. |
-| `DS_ENABLE_EXCLUSIVE_CONNECTION` | int | 0 | No | 0 / 1 | Passed to Yuanrong `HeteroClient.enable_exclusive_connection`. Use `1` to enable the exclusive connection mode when required by your deployment. |
-| `DS_ENABLE_REMOTE_H2D` | int | 0 | No | 0 / 1 | Passed to Yuanrong `HeteroClient.enable_remote_h2d`. Use `1` only after the Remote H2D requirements are met. |
+Point `YR_CONFIG_PATH` to a trusted `yuanrong.json` file. Set `worker_addr` to the local Datasystem Worker address. For HCCS, we recommend setting `data_placement_policy` to `PREFERRED_META_OWNER` so reads and writes are routed by metadata owner.
 
-</details>
-
-Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM because the Yuanrong client reads it during logging initialization. Client SDK logs, whose base name is normally `ds_client`, are written to this directory. Use a directory separate from the worker logs.
-
-Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
+On **A3**, we recommend setting `enable_local_cache` to `false`, as shown below. If you use `ROCE` with Datasystem v0.10.1, omit this field instead: that SDK requires local caching for remote H2D reads. When the field is omitted, the backend uses the SDK default (`true` in v0.10.1).
 
 ```json
 {
     "worker_addr": "<worker_ip>:31501",
     "connect_timeout_ms": 9000,
-    "request_timeout_ms": 0,
-    "get_sub_timeout_ms": 0,
-    "enable_remote_h2d": false,
-    "remote_h2d_transport_backend": "HIXL",
-    "enable_fabric_mem": false,
-    "enable_dev_mem_pregister": false,
-    "use_layerwise": false
+    "req_timeout_ms": 0,
+    "enable_local_cache": false,
+    "data_placement_policy": "PREFERRED_META_OWNER"
 }
 ```
 
@@ -1563,24 +1506,19 @@ Configure `yuanrong.json` and point `YR_CONFIG_PATH` to its full path:
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `worker_addr` | str | No default | Yes | `<host>:<port>` | Datasystem Worker address, must match `dscli start --worker_address`. |
 | `connect_timeout_ms` | int | 9000 | No | Integer >= 500 | Connection establishment timeout (ms). |
-| `request_timeout_ms` | int | 0 | No | 0 or positive integer (ms) | Request timeout (ms). `0` preserves the Yuanrong SDK behavior of using `connect_timeout_ms` as the request timeout; set a positive value to control request timeout independently. |
-| `get_sub_timeout_ms` | int | 0 | No | 0 or positive integer (ms) | Timeout for `mget_h2d_from_multi_buffers` to wait for objects to become ready (ms); `0` means no waiting. It may be greater than `request_timeout_ms`; the Yuanrong Get path expands that call's RPC timeout to accommodate the configured object-ready wait. |
-| `enable_remote_h2d` | bool | false | No | true / false | Passed to Yuanrong `HeteroClient.enable_remote_h2d`. Use `true` only after the Remote H2D requirements are met. |
-| `remote_h2d_transport_backend` | str | HIXL | No | HIXL / P2P_TRANSFER | vLLM-side transport name, corresponds to Worker `--remote_h2d_link_type` (HCCS ↔ HIXL, ROCE ↔ P2P_TRANSFER). Under `HIXL` the backend pre-registers device memory unless `enable_fabric_mem` is `true`; under `P2P_TRANSFER` it skips pre-registration. |
-| `enable_fabric_mem` | bool | false | No | true / false | Selects HIXL FabricMem mode, where HIXL `OPTION_ENABLE_USE_FABRIC_MEM` handles Fabric shareable handle exchange automatically and the backend skips client-side `pre_register_device_memory`. Only meaningful when `remote_h2d_transport_backend="HIXL"`. FabricMem requires datasystem-side support (HIXL FabricMem build and the corresponding datasystem environment variable); check the datasystem documentation before enabling this flag. |
-| `enable_dev_mem_pregister` | bool | false | No | true / false | Master toggle for client-side device memory pre-registration (`pre_register_device_memory`). To actually pre-register, this flag must be `true` and the automatic conditions must hold: `enable_remote_h2d=true`, `remote_h2d_transport_backend="HIXL"`, and `enable_fabric_mem=false`. Under `P2P_TRANSFER` or FabricMem mode pre-registration is always skipped regardless of this toggle. Set this to `true` for HIXL HCCS Remote H2D deployments that require client-side device memory registration. |
-| `use_layerwise` | bool | false | No | true / false | Must match `kv_connector_extra_config.use_layerwise`. When `false`, the scheduler-side Yuanrong store skips initialization because non-layerwise lookup is delegated to the TP0 worker. When `true`, the scheduler initializes a metadata-only Yuanrong client with Remote H2D disabled, so it does not create a HIXL engine. |
+| `req_timeout_ms` | int | 0 | No | 0 or positive integer (ms) | Request timeout (ms). `0` preserves the Yuanrong SDK behavior of using `connect_timeout_ms` as the request timeout; set a positive value to control request timeout independently. |
+| `enable_local_cache` | bool | SDK default (`true` in v0.10.1) | No | true / false | Prefer the bound Worker for ordinary object operations. For A3, see the recommendation and `ROCE` exception above. |
+| `data_placement_policy` | str | PREFERRED_SAME_NODE | No | PREFERRED_META_OWNER / PREFERRED_SAME_NODE / REQUIRED_SAME_NODE | **Recommended: `PREFERRED_META_OWNER`**. For HCCS, it routes reads to each key's metadata owner and prefers that Worker for writes. The other policies send reads to the bound Worker and prefer or require local writes, respectively. |
 
 </details>
 
-`worker_addr` must match the local `dscli start --worker_address` value.
+Put additional `HeteroClient` options, such as `tenant_id`, at the top level of `yuanrong.json` using the SDK's keyword names.
+
+Configure transfers on the Datasystem Worker. The vLLM worker submits KV buffer addresses to the SDK, which decides whether to register them. The scheduler does not create a client.
 
 ##### Remote H2D Requirements and Verification
 
-Set `DS_ENABLE_REMOTE_H2D` to `1` (or `enable_remote_h2d` to `true` in `yuanrong.json`) only when Remote Host-to-Device transfer is enabled and verified in the Yuanrong Datasystem deployment:
-
-- Reserve enough 2 MiB HugeTLB pages before starting the worker. For 40 GiB shared memory, reserve at least 20480 2 MiB huge pages.
-- Start each Datasystem worker with Remote H2D enabled. The worker start command must include `--remote_h2d_device_ids`, `--enable_huge_tlb true`, `--arena_per_tenant 1`, and `--enable_fallocate false`. Using multiple available NPU device IDs is recommended, for example `"0,1,2,3,4,5,6,7"` on an 8-NPU node.
+For remote transfers, set `--ascend_device_ids` and `--ascend_transfer_type` on the Datasystem Worker. Use the following `HccsBufferPool` command instead of the Worker command in Step 3. Before starting the Worker, make sure the host has at least 20,480 available 2 MiB huge pages for this 40 GiB HugeTLB configuration.
 
 ```bash
 dscli start -w \
@@ -1591,42 +1529,19 @@ dscli start -w \
   --arena_per_tenant 1 \
   --enable_huge_tlb true \
   --enable_fallocate false \
-  --rpc_thread_num 64 \
-  --oc_thread_num 64 \
-  --enable_worker_worker_batch_get true \
-  --sc_regular_socket_num 0 \
-  --sc_stream_socket_num 0 \
-  --remote_h2d_device_ids "0,1,2,3,4,5,6,7"
+  --ascend_device_ids "0,1,2,3,4,5,6,7" \
+  --ascend_transfer_type HccsBufferPool \
+  --ascend_hccs_buffer_pool "4:8"
 ```
 
-For HIXL HCCS links (Atlas A3 with HCCS reachability), set `--remote_h2d_link_type "HCCS"` and the HIXL buffer-pool parameter. The IP in `--worker_address` is also used as the HIXL endpoint IP, so use a reachable address rather than `127.0.0.1` or `0.0.0.0`. HIXL RoCE direct mode is a sub-mode of HCCS selected by `HCCL_INTRA_ROCE_ENABLE=1` on both sides and additionally requires a reachable RoCE link:
-
-```bash
-dscli start --interleave 0-7 -w \
-  --worker_address "${WORKER_IP}:31501" \
-  --coordinator_address "${COORDINATOR_ADDRESS}" \
-  --log_dir "/var/log/yuanrong/worker" \
-  --shared_memory_size_mb 40960 \
-  --arena_per_tenant 1 \
-  --enable_huge_tlb true \
-  --enable_fallocate false \
-  --rpc_thread_num 64 \
-  --oc_thread_num 64 \
-  --enable_worker_worker_batch_get true \
-  --sc_regular_socket_num 0 \
-  --sc_stream_socket_num 0 \
-  --remote_h2d_device_ids "0,1,2,3,4,5,6,7" \
-  --remote_h2d_link_type "HCCS" \
-  --remote_h2d_hccs_buffer_pool "4:8"
-```
+The SDK receives the transfer type, buffer pool specification and FabricMem AI CPU setting from the Worker at registration. Do not duplicate them in the client environment. For `ROCE` or `HccsFabricMem`, set `--ascend_transfer_type` on the Worker and omit `--ascend_hccs_buffer_pool`. FabricMem requires `shared_memory_size_mb` to be a positive multiple of the Worker device count times 1024 MiB.
 
 - Make sure the NPU driver, firmware, and CANN toolkit required by Yuanrong Remote H2D are installed and visible to the worker process. In containers, mount the Ascend driver path, `npu-smi`, `hccn_tool`, `/etc/hccn.conf`, `/etc/ascend_install.info`, and the required `/dev/davinci*` devices.
-- When the worker uses `--remote_h2d_link_type "HCCS"`, the client process must also export `DS_RH2D_LINK_TYPE=HCCS` before starting vLLM (the backend does not export it automatically); `ROCE` is the datasystem default and needs no env var.
-- Verify the NPU and RoCE environment before enabling the client flag:
+- Verify the NPU environment and, for RoCE, the network links:
 
 ```bash
-# Check the current 2 MiB HugeTLB page size, total count, and free count.
-grep -E "HugePages_Total|HugePages_Free|Hugepagesize" /proc/meminfo
+# Check that Hugepagesize is 2048 kB and HugePages_Free - HugePages_Rsvd >= 20480.
+grep -E "HugePages_Total|HugePages_Free|HugePages_Rsvd|Hugepagesize" /proc/meminfo
 
 # Optional: check 2 MiB HugeTLB pages on each NUMA node.
 for node in /sys/devices/system/node/node*/hugepages/hugepages-2048kB; do
@@ -1649,8 +1564,6 @@ for i in {0..7}; do hccn_tool -i $i -link -g; done
 hccn_tool -i <local_npu_id> -ip -g
 hccn_tool -i <local_npu_id> -ping -g address <remote_npu_ip>
 ```
-
-If these checks fail, keep `DS_ENABLE_REMOTE_H2D=0` and use the default Datasystem transfer path.
 
 #### Step 5: Run AscendStoreConnector (Yuanrong Backend)
 
@@ -1681,7 +1594,7 @@ python3 -m vllm.entrypoints.openai.api_server \
 
 `lookup_rpc_port` identifies the local IPC endpoint used between the pooling scheduler process and the worker process. DP replicas within one vLLM service use separate IPC endpoints automatically. Independently launched services sharing the same RPC base directory must use different `lookup_rpc_port` values.
 
-**Note:** The Yuanrong backend normalizes KV keys before calling Datasystem. Supported ASCII keys up to 1KB are preserved. Longer keys or keys containing unsupported characters are rewritten to a maximum of 1024 characters with a hash suffix, so do not rely on the raw key string when debugging backend storage. No extra buffer pre-registration step is required.
+**Note:** The backend passes KV keys unchanged to Datasystem. Keys must satisfy the SDK's key restrictions.
 
 The `kv_connector_extra_config` fields used in the script above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
@@ -1695,11 +1608,11 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 
 #### Yuanrong Worker Parameter Tuning
 
-- Thread counts such as `rpc_thread_num` and `oc_thread_num` are tuning starting points. Adjust them according to available CPU cores and measured request throughput.
-- With `shared_memory_size_mb=40960`, reserve at least 20480 2 MiB huge pages:
+- Adjust `oc_thread_num` according to available CPU cores and measured request throughput.
+- With `--enable_huge_tlb true` and `--shared_memory_size_mb 40960`, verify that `Hugepagesize` is `2048 kB` and `HugePages_Free - HugePages_Rsvd` is at least 20,480 before startup:
   
   ```bash
-  grep -E "HugePages_Total|HugePages_Free|Hugepagesize" /proc/meminfo
+  grep -E "HugePages_Total|HugePages_Free|HugePages_Rsvd|Hugepagesize" /proc/meminfo
   ```
 
 - Worker `-w` consumes subsequent command-line arguments. All `dscli start` options (e.g., `--timeout`) must be placed before `-w`.
@@ -1720,7 +1633,9 @@ Refer to the verification operations in Steps 1-5 of Configuration Examples.
 | `use_scheduler_lookup`{: #use-scheduler-lookup } | bool | false | No | true / false | Scheduler-side KV lookup reduces worker preparation before the forward pass. Requires `backend=memcache`, `use_layerwise=true`, the `mp` executor, and synchronized clocks across hosts. |
 | `prefill_pp_size` | int | 1 | Required when Prefill PP + consumer writes | Positive integer | Prefill PP size. |
 | `prefill_pp_layer_partition` | str | No default | No | Comma-separated layer numbers, e.g., "30,31" | Prefill PP layer partition. If not configured, layers are evenly divided by `prefill_pp_size`. |
-| `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
+| `qos_priority` | int | 4 | No | [0, 7] (integer, larger = higher priority) | KV Pool transfer QoS priority. |
+
+`AscendStoreConnector` does not read `bidirectional_kv_xfer`. To look up and store KV blocks in the same pool, set `kv_role` to `"kv_both"` in `--kv-transfer-config`. To save complete Decode blocks on a `kv_consumer`, set `"save_decode_cache": true` in `kv_connector_extra_config`. This writes blocks to the pool, not directly back to the Prefill node.
 
 Existing configurations must replace `consumer_is_to_load` with `enable_lookup` and `consumer_is_to_put` with `save_decode_cache`. The latter saves complete Decode KV blocks and fills missing Prefill ancestors when Decode saving starts; it does not save transferred Prefill KV during Prefill. The old options raise an error at startup.
 
@@ -1741,22 +1656,22 @@ Existing configurations must replace `consumer_is_to_load` with `enable_lookup` 
 
 | Hardware Series | HDK Requirement | CANN Requirement | Other Dependencies |
 | :--- | :--- | :--- | :--- |
-| 950PR&950DT Products | >= 25.6 (with Mooncake >= v0.3.11) | >= 9.1.0 | Requires UBOE/UB device and config mounts |
+| 950PR&950DT Products | >= 25.6 (with Mooncake >= v0.3.11) | >= 9.1.0 | Requires UBoE/UB device and config mounts |
 | 800I/800T A3 | >= 26.0 or >= 25.5 (with Mooncake >= v0.3.11) | >= 9.1.0 | LingQu Computing Network >= 1.5 (required for both Mooncake FabricMem and Memcache `device_sdma`); recommended `ASCEND_ENABLE_USE_FABRIC_MEM=1` |
-| 800 I/T A2 | >= 25.5 recommended | >= 9.1.0 | `HCCL_INTRA_ROCE_ENABLE=1` direct transfer |
+| 800I/800T A2 | >= 25.5 recommended | >= 9.1.0 | `HCCL_INTRA_ROCE_ENABLE=1` direct transfer |
 
 ### QoS Configuration
 
-Both the Mooncake and Memcache backends support configuring the transfer QoS. The valid range is **0-7 (integers only)**. If `qos_priority` is omitted, the connector leaves the backend environment as configured. Values **5-7** emit a warning to verify that the transfer backend and switch are configured for that priority. Invalid values (non-integer or out of range) cause startup to fail with a validation error.
+Both the Mooncake and Memcache backends support configuring the transfer QoS. The valid range is **0-7 (integers only)**. Higher values mean higher priority. If you omit `qos_priority`, the worker uses the backend environment setting if present and defaults to **4** otherwise. Values **5-7** emit a warning to verify that the transfer backend and switch are configured for that priority. Invalid values (non-integer or out of range) cause startup to fail with a validation error.
 
-QoS can be configured through `kv_connector_extra_config`, which is injected into the backend-specific configuration automatically:
+To set the priority explicitly, specify `qos_priority` in `kv_connector_extra_config`. The following example sets the default priority of 4:
 
 ```json
 {
     "kv_connector": "AscendStoreConnector",
     "kv_role": "kv_both",
     "kv_connector_extra_config": {
-        "qos_priority": 1,
+        "qos_priority": 4,
         "lookup_rpc_port": "1",
         "backend": "mooncake",
         "use_layerwise": false
@@ -1766,9 +1681,12 @@ QoS can be configured through `kv_connector_extra_config`, which is injected int
 
 | Parameter | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `qos_priority` | int | Unset | No | [0, 7] (integer, larger = higher priority) | Supported by both Mooncake and Memcache backends. Invalid values (non-integer, out of range) cause fast startup failure. |
+| `qos_priority` | int | 4 | No | [0, 7] (integer, larger = higher priority) | Supported by both Mooncake and Memcache backends. Invalid values (non-integer, out of range) cause fast startup failure. |
 
-Values in `kv_connector_extra_config` take precedence over environment variables; a WARN log is emitted on override. For the Mooncake backend, `qos_priority` is merged into existing `ASCEND_GLOBAL_RESOURCE_CONFIG` (other fields preserved). Configuring `qos_priority` creates `ASCEND_GLOBAL_RESOURCE_CONFIG` if it is absent. For Memcache, an explicit `qos_priority` sets `MF_DEVICE_UB_QOS`.
+An explicit `qos_priority` overrides a different backend value and logs a warning. The worker applies the priority as follows:
+
+- **Mooncake** uses the literal key `comm_resource_config.qos` inside the `store` object of `ASCEND_GLOBAL_RESOURCE_CONFIG`. The worker creates the object if needed and preserves the top-level P/D priority and other settings.
+- **Memcache** uses `MF_DEVICE_UB_QOS`.
 
 ## FAQ
 
@@ -1861,7 +1779,7 @@ All other models — dense models, and sparse-indexer models with other KV cache
 
 **Problem Description:** In the PD-Mixed scenario with a layerwise-enabled KV pool (`use_layerwise`) and `cudagraph_mode=FULL_DECODE_ONLY`, the service fails during startup. The connector first overrides the graph mode — this override is expected, because layerwise async transfers cannot be captured as full graphs — and the subsequent PIECEWISE graph capture aborts on all ranks (observed with DeepSeek-V4.1):
 
-```text
+```output
 WARNING: KV connector AscendStoreConnector requires PIECEWISE CUDA graph mode due to layerwise async operations that cannot be captured in CUDA graphs. Overriding cudagraph_mode from FULL_DECODE_ONLY to PIECEWISE.
 Capturing CUDA graphs (PIECEWISE):   0%|          | 0/44 [00:57<?, ?it/s]
 RuntimeError: No device metadata submission is in flight
@@ -1879,4 +1797,10 @@ RuntimeError: No device metadata submission is in flight
 
     For how this environment variable and the `CompilationConfig.use_breakable_cudagraph` field are resolved at startup, see the upstream [CompilationConfig.use_breakable_cudagraph](https://docs.vllm.ai/en/v0.34.0/api/vllm/config/compilation/#vllm.config.compilation.CompilationConfig.use_breakable_cudagraph) documentation.
 
-2. Verify after restart: the startup log shows `Breakable CUDAGraph on Ascend is opt-in; using VLLM_USE_BREAKABLE_CUDAGRAPH=1`, PIECEWISE graph capture reaches 100%, and the service becomes ready without the `RuntimeError` above.
+2. Verify after restart: PIECEWISE graph capture reaches 100%, and the service becomes ready without the `RuntimeError` above.
+
+### Issue 10: Why does the KV pool miss part of a shared prefix with DCP?
+
+If a shared prefix ends inside a Decode Context Parallelism (DCP) block, the KV pool may reuse only the preceding full blocks. Layerwise transfers do not yet support fine-grained prefix cache hits within the final DCP block, so vLLM may recompute the matching tokens in that block.
+
+For DCP deployments, we recommend setting `"use_layerwise": false` in `kv_connector_extra_config` and enabling local prefix caching with `--enable-prefix-caching`. See [RFC #27253](https://github.com/vllm-project/vllm-ascend/issues/27253) for progress on fine-grained matching.

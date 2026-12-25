@@ -82,9 +82,9 @@ jobs:
     # During rollout, cache preparation is observational and must not block the
     # existing NPU build path. Remove this tolerance once CPU caching is stable.
     continue-on-error: true
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
       keys: ${{ steps.targets.outputs.keys }}
@@ -95,11 +95,6 @@ jobs:
       has_missing: ${{ steps.misses.outputs.has_missing }}
       has_write_credentials: ${{ steps.writer-credentials.outputs.present }}
     steps:
-      - name: Install csrc cache dependencies
-        run: |
-          apt-get update -y
-          apt-get install -y zstd
-
       - name: Checkout source
         uses: actions/checkout@v7
         with:
@@ -116,7 +111,7 @@ jobs:
         with:
           path: .csrc-cache-workflow
           sparse-checkout: |
-            .github/workflows/scripts/csrc_cache_targets.json
+            .github/workflows/configs/csrc_cache_targets.json
             .github/workflows/scripts/resolve_csrc_cache_targets.py
           sparse-checkout-cone-mode: false
 

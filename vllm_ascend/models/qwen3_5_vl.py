@@ -189,6 +189,13 @@ class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessing
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
+    def __init__(self, info, dummy_inputs):
+        super().__init__(info, dummy_inputs)
+        # Pruned frames carry their own markers. Opt into upstream's wrapper-first
+        # matching (with bare-token fallback) on Transformers < 5.25 only.
+        if getattr(self, "_expands_only_video_token", False) and info.ctx.get_mm_config().get_video_pruning_spec():
+            self._expands_only_video_token = False
+
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         config = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
         if "image_hw" not in hf_inputs:

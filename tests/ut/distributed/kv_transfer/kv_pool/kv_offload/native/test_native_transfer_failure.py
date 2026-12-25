@@ -49,6 +49,24 @@ def submit(handler, job_id):
     return handler._transfers[-1]
 
 
+@pytest.mark.parametrize("stream_fence", [False, True])
+def test_compute_wait_uses_latest_requested_fence(handler, stream_fence):
+    submit(handler, 1)
+    target = submit(handler, 2)
+    target.use_stream_fence = stream_fence
+    submit(handler, 3)
+    compute = torch.npu.current_stream()
+    handler.make_compute_wait({1, 2, 99})
+    if stream_fence:
+        compute.wait_stream.assert_called_once_with(target.stream)
+        compute.wait_event.assert_not_called()
+    else:
+        compute.wait_event.assert_called_once_with(target.end_event)
+        compute.wait_stream.assert_not_called()
+    target.stream.synchronize.assert_not_called()
+    target.end_event.synchronize.assert_not_called()
+
+
 def test_partial_submission_keeps_order_and_reports_once(handler, dma):
     dma.side_effect = [RuntimeError("batch submission failed"), None]
     failed = submit(handler, 1)

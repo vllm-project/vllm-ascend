@@ -37,7 +37,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import
     MooncakeConnectorWorker,
     _reconstruct_shared_pages,
 )
-from vllm_ascend.utils import vllm_version_is  # noqa: E402
 
 
 class MockRequest:
@@ -382,30 +381,19 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
         )
         state_shapes = ((2, 2), (2, 2))
         state_dtypes = (torch.float32, torch.float32)
-        if vllm_version_is("0.34.0"):
-            state_spec = (
-                MagicMock(spec=MambaSpec, block_size=128, shapes=state_shapes, dtypes=state_dtypes)
-                if use_mamba
-                else types.SimpleNamespace(block_size=128)
-            )
-            groups = [
-                types.SimpleNamespace(kv_cache_spec=types.SimpleNamespace(block_size=512), layer_names=["layer.0"]),
-                types.SimpleNamespace(kv_cache_spec=state_spec, layer_names=["layer.1"]),
-            ]
-        else:
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-            attention = FullAttentionSpec(block_size=512, num_kv_heads=1, head_size=8, dtype=torch.float32)
-            if use_mamba:
-                state = MambaSpec(block_size=128, shapes=state_shapes, dtypes=state_dtypes)
-                state_layer = MambaManager.layer_config(state)
-            else:
-                state = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float32)
-                state_layer = SlidingWindowManager.layer_config(state, sliding_window=512)
-            groups = [
-                KVCacheGroup.from_layers({"layer.0": FullAttentionManager.layer_config(attention)}),
-                KVCacheGroup.from_layers({"layer.1": state_layer}),
-            ]
+        attention = FullAttentionSpec(block_size=512, num_kv_heads=1, head_size=8, dtype=torch.float32)
+        if use_mamba:
+            state = MambaSpec(block_size=128, shapes=state_shapes, dtypes=state_dtypes)
+            state_layer = MambaManager.layer_config(state)
+        else:
+            state = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.float32)
+            state_layer = SlidingWindowManager.layer_config(state, sliding_window=512)
+        groups = [
+            KVCacheGroup.from_layers({"layer.0": FullAttentionManager.layer_config(attention)}),
+            KVCacheGroup.from_layers({"layer.1": state_layer}),
+        ]
         cache_config = types.SimpleNamespace(kv_cache_groups=groups)
         host = f"192.0.2.{pcp_rank * tp_size + tp_rank + 1}"
         engine_id = f"{role}-{dp_rank}-{pcp_rank}-{tp_rank}"

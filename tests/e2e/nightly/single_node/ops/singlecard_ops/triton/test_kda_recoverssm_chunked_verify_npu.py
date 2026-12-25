@@ -60,7 +60,7 @@ def _records(q, batch, heads, window=WINDOW):
     key_gate = torch.full((batch, heads, window, 2 * DIM + 16), float("nan"), dtype=q.dtype, device=device)[
         ..., : 2 * DIM
     ]
-    decay_cache, normalized_key_cache = recoverssm.allocate_kda_verify_caches(key_gate)
+    decay_cache, normalized_key_cache = recoverssm.allocate_kda_verify_caches(key_gate, dtype=torch.float32)
     decay_cache.fill_(float("nan"))
     normalized_key_cache.fill_(float("nan"))
     return SimpleNamespace(
@@ -170,12 +170,16 @@ def test_kda_chunked_verify_preserves_ragged_records_and_commit(
     torch.testing.assert_close(result.correction, reference.correction, atol=5e-5, rtol=5e-4, equal_nan=True)
     torch.testing.assert_close(result.key_gate, reference.key_gate, atol=0, rtol=0, equal_nan=True)
     assert result.key_gate[..., DIM:].isnan().all()
-    torch.testing.assert_close(result.decay_cache, reference.decay_cache, atol=0, rtol=0, equal_nan=True)
+    for records in (result, reference):
+        for cache in (records.decay_cache, records.normalized_key_cache):
+            assert cache.dtype == torch.float32
+            assert (cache.isfinite() & (cache != cache.bfloat16().float())).any()
+    torch.testing.assert_close(result.decay_cache, reference.decay_cache, atol=1e-6, rtol=1e-5, equal_nan=True)
     torch.testing.assert_close(
         result.normalized_key_cache,
         reference.normalized_key_cache,
-        atol=0,
-        rtol=torch.finfo(torch.bfloat16).eps,
+        atol=1e-7,
+        rtol=1e-5,
         equal_nan=True,
     )
     torch.testing.assert_close(checkpoint, original, atol=0, rtol=0)
@@ -187,7 +191,19 @@ def test_kda_chunked_verify_preserves_ragged_records_and_commit(
         for row, length in enumerate(lengths)
     ]
     golden_out, golden_state, golden_records = fp64_reference(
-        q, k, v, gate, beta, a_log, bias, lower_bound, original, starts.cpu().tolist(), page_ids, counts
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        a_log,
+        bias,
+        lower_bound,
+        original,
+        starts.cpu().tolist(),
+        page_ids,
+        counts,
+        verify_dtype=result.decay_cache.dtype,
     )
     assert_accuracy(result.out, golden_out, record_property, "chunked_verify_output")
     for row, (page, length) in enumerate(zip(page_ids, lengths)):

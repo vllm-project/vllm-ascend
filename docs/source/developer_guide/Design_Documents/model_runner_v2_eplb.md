@@ -148,12 +148,12 @@ asynchronous communicator interface:
 
 Communicator selection is a two-stage consensus. The config stage probes each
 rank locally and records a provisional choice; the EPLB controller then
-reduces the per-rank bindings (official `hixl` package, vllm_ascend ctypes
-binding, or none) across the EPLB group before the policy or state is built.
-The group uses HIXL only when every rank resolves the same binding class; a
-missing or differing binding degrades the whole group to Gloo and clamps the
-STAIR migration limits the user left unset (explicitly configured limits are
-preserved with a warning). An explicit `communicator` setting skips the
+reduces the per-rank bindings (official `hixl` package or none) across the
+EPLB group before the policy or state is built. The group uses HIXL only when
+every rank resolves the official package; a missing package degrades the
+whole group to Gloo and clamps the STAIR migration limits the user left unset
+(explicitly configured limits are preserved with a warning). An explicit
+`communicator` setting skips the
 consensus. HIXL initialization or runtime failures fail fast instead of
 falling back mid-flight: ranks may disagree on transfer progress and live
 slots may already be in transition (see

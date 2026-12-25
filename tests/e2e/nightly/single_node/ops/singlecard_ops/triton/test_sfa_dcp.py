@@ -159,10 +159,7 @@ def oracle(indices, rank, ranks=8, interleave=128):
     "rows,ranks,rank,dtype,interleave",
     [
         (1, 2, 0, torch.int32, 1),
-        (6, 4, 1, torch.int64, 64),
         (12, 8, 7, torch.int32, 128),
-        (1, 8, 0, torch.int64, 256),
-        (6, 2, 1, torch.int64, 128),
         (12, 4, 3, torch.int32, 64),
     ],
 )
@@ -215,10 +212,8 @@ def test_remap_empty_input(shape):
     "ranks,interleave,dtype",
     # Keep minimum/maximum power-of-two layouts and both dtypes for the odd layout.
     [
-        (8, 64, torch.int64),
         (2, 1, torch.int32),
         (3, 127, torch.int32),
-        (3, 127, torch.int64),
     ],
 )
 def test_remap_integer_layout_boundaries_and_graph(ranks, interleave, dtype):

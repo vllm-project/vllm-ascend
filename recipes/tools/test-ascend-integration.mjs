@@ -116,6 +116,36 @@ test("an invalid KV role in an opt-in preset still blocks without external expec
   assert.ok(report.comparison.blocking.some((f) => f.preset === "tuned" && f.code === "ASC014"));
 });
 
+test("pool checks use the server argv and environment of every process on every host", async () => {
+  const options = presetConfig({ pd: true, active: false });
+  const file = path.join(options.recipes, "overlays/test/Fixture.yaml");
+  const patch = yaml.load(fs.readFileSync(file, "utf8"));
+  const preset = patch.presets.tuned;
+  preset.select.kv_offload = "ascend_store_memcache";
+  preset.router_port = 9000;
+  preset.pd_launch = { hosts: ["p0", "p1", "d0"], proxy: { host: "p0" }, setup_url: "https://example.org/pool" };
+  preset.env = { MMC_LOCAL_CONFIG_PATH: "$MMC_LOCAL_CONFIG_PATH" };
+  preset.roles = Object.fromEntries(["prefill", "decode"].map((role) => [role, {
+    tp: 1, parallelism: "dep", rank_arg: "rank",
+    processes: [0, 1].map((rank) => ({
+      id: role[0] + rank, host: role === "prefill" ? "p" + rank : "d0", dp_start: rank, local_dp: 1,
+      devices: [rank], http_port: 8000 + rank, lookup_id: String(rank),
+    })),
+  }]));
+  write(file, patch);
+  const report = await run(options);
+  const checked = report.results.find((r) => r.preset === "tuned");
+  assert.equal(report.summary.blocking, 0, JSON.stringify(report.comparison.blocking));
+  assert.deepEqual(checked.workers.map((w) => w.role), ["prefill/p0", "prefill/p1", "decode/d0", "decode/d1"]);
+  assert.ok(checked.workers.every((w) => w.argv.includes("--kv-transfer-config")));
+
+  preset.roles.decode.processes[1].env = { VLLM_USE_FLASHINFER_MOE_FP8: "1" };
+  write(file, patch);
+  const invalid = await run(options);
+  assert.deepEqual(invalid.comparison.blocking.map((f) => [f.code, f.role, f.evidence.at(-1)]),
+    [["ASC030", "decode/d1", "1"]]);
+});
+
 test("the default multi-node preset keeps its declared node count", async () => {
   const options = presetConfig();
   const corePath = path.join(options.override.find((v) => v.startsWith("vllm=")).slice(5), "models/test/Fixture.yaml");

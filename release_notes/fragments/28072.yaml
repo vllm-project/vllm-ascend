@@ -1,0 +1,8 @@
+pr: 28072
+entries:
+  - category: feature
+    model: Mistral-5
+    hardware: [A5]
+    text: >-
+      Mistral 5 Nano and Flash now accept image and text prompts in eager mode.
+      Use `--language-model-only` to load only the text decoder.

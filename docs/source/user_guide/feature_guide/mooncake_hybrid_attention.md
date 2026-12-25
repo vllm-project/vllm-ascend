@@ -152,7 +152,7 @@ for role behavior and IPC identifier requirements.
 
 Choose model, parallelism, token-budget, and execution-mode options according
 to the model deployment guide. For recurrent or linear-attention state,
-set `--mamba-cache-mode align` unless the model configuration already selects it.
+enable prefix caching with `--enable-prefix-caching`.
 Use the same model weights and cache configuration on all sharing instances.
 
 Inference requests use the normal OpenAI-compatible API. To exercise remote

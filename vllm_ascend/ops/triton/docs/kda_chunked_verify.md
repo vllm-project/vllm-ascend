@@ -36,7 +36,7 @@ number of input tokens across the batch, and $R$ the record capacity ($R \ge B$)
 | `offsets`, `pages` | Token offsets and state page indices | Integer vectors of length `B + 1` and `B` |
 | `out`, `correction` | Verify output and Commit correction | BF16 `[1, T, H, D]` and FP32 `[R, H, W, D]` |
 | `records` | Raw keys written into the shared key/gate buffer. Raw gate slots are preserved | BF16, `[R, H, W, 2 × D]` |
-| `decay_cache`, `normalized_key_cache` | Commit inputs written by Verify | Contiguous BF16, `[R, H, W, D]` |
+| `decay_cache`, `normalized_key_cache` | Commit inputs written by Verify | Contiguous BF16 or FP32 with matching dtype, `[R, H, W, D]` |
 | `workspace` | Shared worker scratch | BF16 probes and FP32 projections, coefficients, and rates |
 | `batch`, `window` | Launch dimensions | Integer scalars $B$ and $W$ |
 
@@ -47,6 +47,8 @@ number of input tokens across the batch, and $R$ the record capacity ($R \ge B$)
   tokens). The batch needs at least 128 request-head pairs, with 8, 16, 32, or 64
   local heads, and must fit the allocated workspace. Other cases use recurrent
   Verify.
+- GLM-5.3-Flash uses FP32 decay and normalized-key records for both
+  Chunked and Recurrent Verify to preserve precision during Commit.
 - A qualifying worker allocates one workspace before graph capture and shares it
   across KDA layers. It reserves 25,120 bytes per configured request slot per
   local head. Workers whose `--max-num-seqs` and head count cannot reach the

@@ -14,15 +14,12 @@ from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManag
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.compilation.acl_graph import set_draft_graph_params
 from vllm_ascend.compilation.updatable_graph import (
     ContextSource,
     UpdatableGraph,
 )
-from vllm_ascend.utils import use_updatable_graph
 from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
-    collect_sorted_captured_token_sizes,
     model_capture_wrapper,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
@@ -47,17 +44,6 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
         # It is set by AscendDFlashSpeculator.init_cudagraph_manager after creation,
         # because upstream's init_cudagraph_manager creates the manager without it.
         self.speculator = speculator
-        # The attention backend keys its per-size graph params by the actual
-        # captured token counts (rounded up to decode_query_len when using
-        # speculative decoding), so derive them from the capture descriptors
-        # instead of the raw config sizes.
-        self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
-        # DFlash's parallel drafting forward has its own dedicated draft graph
-        # path, independent of Eagle's prefill/decode split, so it always uses
-        # the default draft params bucket (is_draft_model_prefill stays False in
-        # both capture and replay to keep them consistent).
-        if super().needs_capture():
-            set_draft_graph_params(self.capture_sizes)
 
     def capture(
         self,
@@ -98,8 +84,7 @@ class DFlashAclGraphManager(AscendGraphManagerMixin, DFlashCudaGraphManager):
             # Length preparation and FlashAttn tiling run inside the graph,
             # reading the draft's persistent device buffers on every replay.
             return super().run_fullgraph(desc)
-        attn_backend = next(iter(self.speculator.attn_backends.values()))
-        if use_updatable_graph(attn_backend):
+        if self.graphs[desc].tasks:
             metadata = self.speculator.draft_graph_replay_metadata
             assert metadata is not None, "FIA graph replay requires attention metadata from the draft builder."
             return self._updatable_graph_replay(desc, metadata)

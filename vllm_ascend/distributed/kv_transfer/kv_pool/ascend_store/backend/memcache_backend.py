@@ -2,6 +2,7 @@
 import os
 import threading
 import time
+from collections.abc import Callable
 from enum import Enum
 from typing import Any
 
@@ -11,6 +12,7 @@ from vllm.config import ParallelConfig
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
+    QOS_DEFAULT,
     QOS_VALUE_MAX,
     QOS_VALUE_MIN,
     QOS_WARNING_THRESHOLD,
@@ -68,6 +70,20 @@ def read_memcache_local_settings(*keys: str, reject_duplicates: bool = True) -> 
             if not reject_duplicates and len(settings) == len(keys):
                 break
     return settings
+
+
+def memcache_meta_prefetch_configured() -> bool:
+    if not (path := os.getenv("MMC_META_CONFIG_PATH")):
+        return False
+    try:
+        with open(path, encoding="utf-8") as config:
+            for line in config:
+                key, _, value = line.partition("=")
+                if key.strip() == "ock.mmc.storage.prefetch.enabled":
+                    return value.split("#", 1)[0].strip().lower() == "true"
+    except OSError:
+        return False
+    return False
 
 
 def validate_standalone_memcache_worker_config() -> None:
@@ -216,16 +232,15 @@ def make_full_key(
 
 
 def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
-    """Inject the QoS from kv_connector_extra_config into MF_DEVICE_UB_QOS.
-
-    The QoS is parsed from the connector's extra_config passed by the pool
-    worker; the call is a no-op when no QoS is configured. An explicit
-    extra-config value overrides a value already present in the environment.
-    """
-    qos = parse_qos_from_extra_config(extra_config)
-    if qos is None:
+    """Use the worker connector priority, then the environment, then the pool default."""
+    if extra_config is None:  # Scheduler client
         return
+    qos = parse_qos_from_extra_config(extra_config)
     current = os.getenv("MF_DEVICE_UB_QOS")
+    if qos is None:
+        if current and current.strip():
+            return
+        qos = QOS_DEFAULT
     if current is not None and current.strip() and current.strip() != str(qos):
         logger.warning(
             "Overriding MF_DEVICE_UB_QOS=%s with qos=%s from kv_connector_extra_config.",
@@ -233,11 +248,76 @@ def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
             qos,
         )
     os.environ["MF_DEVICE_UB_QOS"] = str(qos)
-    logger.info("Injected MF_DEVICE_UB_QOS=%d from kv_connector_extra_config.", qos)
+    logger.info("Injected MF_DEVICE_UB_QOS=%d.", qos)
+
+
+def _make_session_replicate_config(session_ids: list[str]) -> Any:
+    """Build a MemCache ReplicateConfig for request-affinity placement.
+
+    ``sessionIds`` is a per-key list; keys whose session id is non-empty are
+    placed on the node chosen for that session, co-locating the KV cache of
+    one request on the same machine. ``replicaNum`` and
+    ``preferredLocalServiceIDs`` keep their defaults (1 and empty).
+    """
+    from memcache_hybrid import ReplicateConfig  # type: ignore
+
+    config = ReplicateConfig()
+    config.sessionIds = list(session_ids)
+    return config
+
+
+# Capability of the installed memcache_hybrid SDK. ``None`` until probed; ``False`` means the
+# SDK predates per-key session placement, so the backend keeps using the legacy call shapes.
+_session_placement_supported: bool | None = None
+_session_placement_probe_lock = threading.Lock()
+
+
+def _probe_session_placement() -> bool:
+    """Return whether ``ReplicateConfig`` exposes the per-key ``sessionIds`` placement hint."""
+    global _session_placement_supported
+    if _session_placement_supported is None:
+        with _session_placement_probe_lock:
+            if _session_placement_supported is None:
+                try:
+                    from memcache_hybrid import ReplicateConfig  # type: ignore
+
+                    _session_placement_supported = hasattr(ReplicateConfig(), "sessionIds")
+                except (ImportError, AttributeError):
+                    _session_placement_supported = False
+    return _session_placement_supported
+
+
+def _disable_session_placement(reason: BaseException) -> None:
+    global _session_placement_supported
+    _session_placement_supported = False
+    logger.warning(
+        "memcache_hybrid does not support per-key session placement (%s: %s); "
+        "falling back to default KV placement. Upgrade memcache_hybrid to keep session affinity.",
+        type(reason).__name__,
+        reason,
+    )
+
+
+def _call_with_session_placement(session_ids: list[str], func: Callable[..., Any], *args: Any) -> Any:
+    """Call ``func(*args, replicate_config)`` when the SDK supports session placement.
+
+    Every store path passes ``session_ids`` for writes, so an older ``memcache_hybrid``
+    that neither accepts the extra ``ReplicateConfig`` argument nor exposes
+    ``sessionIds`` must not break the backend: the call is retried once without the
+    config and later calls go straight to the legacy shape (without affinity).
+    """
+    if not _probe_session_placement():
+        return func(*args)
+    try:
+        return func(*args, _make_session_replicate_config(session_ids))
+    except (TypeError, ImportError, AttributeError) as exc:
+        _disable_session_placement(exc)
+        return func(*args)
 
 
 class MemcacheBackend(Backend):
     layerwise_data_plane = "gva"
+    resident_only = False
 
     @classmethod
     def bind_layerwise_keys(
@@ -384,6 +464,21 @@ class MemcacheBackend(Backend):
             init_bm=False,
         )
 
+    @classmethod
+    def create_scheduler_data_client(cls, parallel_config: ParallelConfig):
+        """Create the single data-capable Memcache client in a scheduler.
+
+        Memcache initialization is process-global, so a metadata-only client
+        cannot be upgraded later by constructing a second backend object.
+        Callers that need scheduler-side data transfers must select this
+        factory before the process performs its first Memcache initialization.
+        """
+        return cls(
+            parallel_config,
+            device_id=get_scheduler_device_id(parallel_config),
+            init_bm=True,
+        )
+
     def init_store(self, init_bm: bool = True):
         if self.store is not None:
             return
@@ -510,7 +605,9 @@ class MemcacheBackend(Backend):
             )
             return []
         assert self.store is not None
-        # The default layerwise query waits for SSD-to-DRAM rewarm.
+        # Only the prefetch scheduler skips synchronous SSD rewarming.
+        if self.resident_only:
+            return self.store.batch_get_key_info(keys, 0)
         return self.store.batch_get_key_info(keys)
 
     def batch_get_into_buffers(
@@ -581,10 +678,26 @@ class MemcacheBackend(Backend):
                 raise BatchResultShapeError("batch_get_key_info returned invalid key metadata") from exc
         return readable
 
-    def batch_alloc(self, keys: list[str], sizes: list[int], lease_ttl_ms: int = 0) -> list[int]:
-        """Return GVAs, 0 for allocation failures, and UINT64_MAX for SSD hits."""
+    def batch_alloc(
+        self,
+        keys: list[str],
+        sizes: list[int],
+        lease_ttl_ms: int = 0,
+        session_ids: list[str] | None = None,
+    ) -> list[int]:
+        """Return GVAs, 0 for allocation failures, and UINT64_MAX for SSD hits.
+
+        ``session_ids`` carries one session id per key so MemCache places the
+        allocated objects of the same request on the same node; it must match
+        ``keys`` in length when provided. ``replicaNum`` stays 1, which is the
+        only value the session-affinity allocation contract allows.
+        """
+        if session_ids is not None and len(session_ids) != len(keys):
+            raise ValueError(f"session_ids must have the same length as keys: {len(session_ids)} != {len(keys)}")
         self.ensure_initialized()
         assert self.store is not None
+        if session_ids is not None:
+            return _call_with_session_placement(session_ids, self.store.batch_alloc, keys, sizes, 1, lease_ttl_ms)
         return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
 
     def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
@@ -660,9 +773,18 @@ class MemcacheBackend(Backend):
         key: list[str],
         addr: list[list[int]],
         size: list[list[int]],
+        session_ids: list[str] | None = None,
         *,
         memory_location: MemoryLocation | None = None,
     ) -> list[bool] | bool:
+        """Store a batch, optionally co-locating keys of the same request.
+
+        ``session_ids`` carries one session id per key. When provided, MemCache places keys sharing a session id on the
+        same node so a request's KV cache is read back from one machine. It
+        must be ``None`` or match ``key`` in length; reads never need it.
+        """
+        if session_ids is not None and len(session_ids) != len(key):
+            raise ValueError(f"session_ids must have the same length as keys: {len(session_ids)} != {len(key)}")
         if memory_location is not None and not (len(key) == len(addr) == len(size)):
             logger.error("Invalid HiSparse MemCache PUT metadata: expected one address and size per key")
             return False
@@ -670,7 +792,12 @@ class MemcacheBackend(Backend):
         assert self.store is not None
         try:
             direction = MmcDirect.COPY_H2G if memory_location is MemoryLocation.HOST else MmcDirect.COPY_L2G
-            res = self.store.batch_put_from_layers(key, addr, size, direction.value)
+            if session_ids is not None:
+                res = _call_with_session_placement(
+                    session_ids, self.store.batch_put_from_layers, key, addr, size, direction.value
+                )
+            else:
+                res = self.store.batch_put_from_layers(key, addr, size, direction.value)
             if memory_location is not None:
                 res = require_aligned_batch_results("HiSparse Memcache PUT", key, res)
             failed_codes = [int(value) for value in res if value != 0]
@@ -706,11 +833,23 @@ class MemcacheBackend(Backend):
         addr: int,
         size: int,
         direction: int = MmcDirect.COPY_L2G.value,
+        session_id: str | None = None,
     ) -> int | None:
+        """Store one object, optionally with a session-affinity placement.
+
+        ``session_id`` is the single session id for this single-key write
+        per the MemCache API contract; an empty string keeps the original
+        placement. Content-addressed objects shared across requests (e.g.
+        the EC embedding store) keep the default and use the original
+        placement.
+        """
         self.ensure_initialized()
         assert self.store is not None
         try:
-            res = self.store.put_from(key, addr, size, direction)
+            if session_id is not None:
+                res = _call_with_session_placement([session_id], self.store.put_from, key, addr, size, direction)
+            else:
+                res = self.store.put_from(key, addr, size, direction)
             if res != 0:
                 logger.error(
                     "Failed to put key %s. error_code=%s. Check memory and store capacity.",

@@ -14,9 +14,24 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261203200000-910b-ubuntu22.04-py3.12
+FROM swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann:9.3.0_20261222201300-910b-ubuntu22.04-py3.12
 
 WORKDIR /workspace
+
+# Install CANN 910B (A2) ops-transformer package.
+ARG TARGETPLATFORM
+RUN ARCH=${TARGETPLATFORM:-$(uname -m)}; \
+    case "$ARCH" in \
+        "linux/arm64"|"aarch64") \
+            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261214/aarch64/cann-910b-ops-transformer_9.3.0_linux-aarch64.run" ;; \
+        "linux/amd64"|"x86_64") \
+            OPS_TRANSFORMER_URL="https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/package/master/20261214/x86_64/cann-910b-ops-transformer_9.3.0_linux-x86_64.run" ;; \
+        *) echo "Skipping unsupported architecture: $ARCH" && exit 0 ;; \
+    esac && \
+    wget --quiet "$OPS_TRANSFORMER_URL" -O /tmp/cann-910b-ops-transformer.run && \
+    chmod +x /tmp/cann-910b-ops-transformer.run && \
+    /tmp/cann-910b-ops-transformer.run --full --quiet --install-for-all && \
+    rm -f /tmp/cann-910b-ops-transformer.run
 
 # Install clang-15 (for triton-ascend)
 RUN apt-get update -y && \
@@ -32,7 +47,7 @@ RUN python3 -m pip install 'modelscope<1.38' 'ray>=2.47.1,<=2.48.0' 'protobuf>3.
 
 # Install vLLM
 ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
-ARG VLLM_TAG=v0.34.0
+ARG VLLM_TAG=v0.35.0
 ARG VLLM_COMMIT=""
 ARG PYTORCH_INDEX_URL="https://download.pytorch.org/whl/cpu/"
 RUN if [ -n "$VLLM_COMMIT" ]; then \
@@ -79,6 +94,7 @@ RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
 
 # ===== Install FLA and flash_attn_npu =====
 ARG FLA_VERSION="26.11.0.dev20261210"
+ARG FLASHINFER_ASCEND_VERSION="0.1.0b4"
 ARG FLASH_ATTN_NPU_VERSION="0.6.0.post2"
 ARG MOONCAKE_VERSION="0.3.14.post1"
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
@@ -91,6 +107,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     python3 -m pip install "flash-linear-attention-npu-a2==${FLA_VERSION}" --force-reinstall --no-deps && \
     # Keep the CANN env and --no-build-isolation: the isolated build env lacks torch/torch_npu.
     FLASH_ATTN_BUILD_JOBS=$MAX_JOBS FLASH_ATTN_BUILD_NPU=910 python3 -m pip install --no-build-isolation "flash_attn_npu==${FLASH_ATTN_NPU_VERSION}" && \
+    python3 -m pip install "flashinfer-ascend-a2===${FLASHINFER_ASCEND_VERSION}" && \
     # Install mooncake-transfer-engine-npu from the Ascend nightly mirror
     python3 -m pip install "mooncake-transfer-engine-npu===${MOONCAKE_VERSION}" && \
     python3 -m pip cache purge
