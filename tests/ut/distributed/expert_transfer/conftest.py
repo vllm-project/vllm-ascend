@@ -96,14 +96,7 @@ def expert_factory(load_hook_class, monkeypatch):
                 "is_internal_npu_format": lambda _: False,
                 "can_use_gmm_swiglu_oai_mx_quant": lambda *a, **k: False,
             },
-            helpers={
-                "_process_batched_weights",
-                "_prepare_batched_weight_layout",
-                "_get_mlp_weights",
-                "_gmm_weight",
-                "_is_situ",
-                "_w13_cast_spec",
-            },
+            helpers={"_process_batched_weights", "_prepare_batched_weight_layout", "_is_situ", "_w13_cast_spec"},
         )()
         scheme.group_size = 32
         scheme.quant_type = QuantType.W8A8MXFP if is_fp8 else QuantType.W4A8MXFP

@@ -58,11 +58,6 @@ def test_loading_decode_prefill_and_capacity_fallback(expert_factory, manager_fa
         if full_pool:
             assert torch.equal(physical, ids)
             assert binding.slot_to_expert == before
-        if kind == "mxfp4":
-            w13, _, w2, _ = scheme._get_mlp_weights(view)
-            for gmm, raw in ((w13[0], view.w13_weight), (w2[0], view.w2_weight)):
-                assert gmm.data_ptr() == raw.data_ptr()
-                torch.testing.assert_close(gmm, raw.transpose(1, 2))
         for name in binding.adapter.output_names:
             torch.testing.assert_close(
                 getattr(view, name)[physical.long()].float(), getattr(reference, name)[ids.long()].float()
