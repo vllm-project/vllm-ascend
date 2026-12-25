@@ -53,6 +53,7 @@ class TestMistral5Nano(unittest.TestCase):
         self.assertIs(first, second)
         self.assertIsNot(first, other)
         self.assertEqual(build.call_count, 2)
+        self.assertIs(context.additional_kwargs["mistral5_sparse_page_maps"][(id(meta), 128)][0], meta)
 
     def test_lightning_indexer_head_padding(self):
         sparse = self._import_nano("sparse")

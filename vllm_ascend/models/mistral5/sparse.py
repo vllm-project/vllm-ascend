@@ -147,8 +147,8 @@ def _page_maps_for_forward(context, meta, table, slots, block):
     cache = context.additional_kwargs.setdefault("mistral5_sparse_page_maps", {})
     key = (id(meta), block)
     if key not in cache:
-        cache[key] = page_maps(table, slots, block)
-    return cache[key]
+        cache[key] = (meta, page_maps(table, slots, block))
+    return cache[key][1]
 
 
 def native_attention(q, iq, weights, packed, index, kv_table, index_table, cu_q, lens, topk):
