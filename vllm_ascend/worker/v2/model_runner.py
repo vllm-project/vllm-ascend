@@ -109,6 +109,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
+from vllm_ascend.lora.moe_dp import CoordinatedLoRAManager, MoELoRACoordinator
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
@@ -160,6 +161,7 @@ from vllm_ascend.worker.v2.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
     from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -178,6 +180,11 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
 
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
+
+    if TYPE_CHECKING:
+        lora_manager: LRUCacheWorkerLoRAManager | CoordinatedLoRAManager
+
+    _moe_lora_coordinator: MoELoRACoordinator | None = None
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
@@ -342,6 +349,15 @@ class NPUModelRunner(GPUModelRunner):
     @property
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
         return AscendPCPManager
+
+    def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device):
+        model = super().load_lora_model(model, vllm_config, device)
+        self._moe_lora_coordinator = MoELoRACoordinator.from_model(
+            model, self.lora_manager, dp_size=vllm_config.parallel_config.data_parallel_size
+        )
+        if self._moe_lora_coordinator is not None:
+            self.lora_manager = CoordinatedLoRAManager(self._moe_lora_coordinator)
+        return model
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)
@@ -882,6 +898,9 @@ class NPUModelRunner(GPUModelRunner):
             finally:
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
+                coordinator = self._moe_lora_coordinator
+                if coordinator is not None:
+                    coordinator.finish_step()
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
@@ -990,6 +1009,22 @@ class NPUModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        coordinator = self._moe_lora_coordinator
+        if coordinator is not None:
+            # Unlike _set_active_loras, this hook runs once on both real and
+            # idle DP forwards. No collective belongs in cached metadata updates.
+            # LoRARequest equality only uses name and ID. Keep duplicates until
+            # the coordinator has checked paths and merged every reload flag.
+            requests = (
+                []
+                if dummy_run
+                else [
+                    request
+                    for req_id in scheduler_output.num_scheduled_tokens
+                    if (request := self.lora_state.lora_requests.get(req_id)) is not None
+                ]
+            )
+            coordinator.synchronize(requests)
         if self.pcp_manager is not None:
             batch_state = self.pcp_manager.prepare_pcp_batch_req_state(batch_state)
 

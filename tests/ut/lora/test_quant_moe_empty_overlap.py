@@ -44,7 +44,9 @@ class TestQuantMoELoRAEmptyOverlap(unittest.TestCase):
                     expanded_row_idx=object() if comm_type is MoECommType.ALLGATHER else None,
                     topk_ids=object() if comm_type is MoECommType.ALLGATHER else None,
                 )
+                reset_indices = Mock()
                 namespace: dict[str, Any] = {
+                    "reset_lora_indices": reset_indices,
                     "torch": SimpleNamespace(int8=int8, npu=SimpleNamespace(current_stream=current_stream)),
                     "torch_npu": torch_npu,
                     "DeviceOperator": device_operator,
@@ -56,6 +58,7 @@ class TestQuantMoELoRAEmptyOverlap(unittest.TestCase):
 
                 output, output_event = namespace["_apply_dynamic_int8_moe_lora"](mlp_input, quant_method)
 
+                reset_indices.assert_called_once_with(mlp_input.lora_context)
                 self.assertIs(output, hidden_states)
                 self.assertIs(output_event, event)
                 current_stream.assert_called_once_with()

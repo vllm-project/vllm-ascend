@@ -126,6 +126,7 @@ _SKIP_SCOPES_FULL_TUPLES = [
 
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
     runner = _make_runner(need_timing=False)
+    runner._moe_lora_coordinator = Mock(spec=["finish_step"])
     runner.dcp_size = dcp_size
     runner.vllm_config.speculative_config = SimpleNamespace(
         method="dspark", uses_dynamic_speculative_decoding=lambda: False
@@ -180,6 +181,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     else:
         assert runner.execute_model(scheduler_output, dummy_run=dummy, is_profile=profile) == "output"
     assert active == set()
+    runner._moe_lora_coordinator.finish_step.assert_called_once_with()
     runner.model_state.finish_execution.assert_called_once_with(failed=fail)
 
     expected = ["forward", ("finish", fail)]
