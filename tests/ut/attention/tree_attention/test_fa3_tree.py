@@ -3,7 +3,7 @@
 
 import sys
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -45,16 +45,24 @@ def test_tree_draft_fa3_metadata_retains_input_token_count(tree_fa3, input_token
 
 
 @pytest.fixture
-def resolve_backend(selection):
+def fa3_mask_module(monkeypatch):
+    # The upstream package exposes the context manager only in its custom_mask submodule.
+    module = NS(active_mask=None)
+    module.fa3_custom_mask = lambda mask: patch.object(module, "active_mask", mask)
+    monkeypatch.setitem(sys.modules, "flash_attn_npu_3", NS(__path__=[]))
+    monkeypatch.setitem(sys.modules, "flash_attn_npu_3.custom_mask", module)
+    return module
+
+
+@pytest.fixture
+def resolve_backend(selection, fa3_mask_module):
     selection.config.additional_config = {"tree_spec_config": {"budget": 16}}
-    selection.extension = NS(fa3_custom_mask=lambda mask: None)
     namespace = {
         "torch": torch,
         "tree_spec_enabled": tree_spec_enabled,
         "get_current_hardware_profile": lambda: selection.profiles.get_hardware_profile(selection.device),
         "HardwareCapability": selection.profiles.HardwareCapability,
         "util": NS(find_spec=lambda _: object() if selection.installed else None),
-        "import_module": lambda _: selection.extension,
     }
     fa3_helpers.execute_nodes(
         fa3_helpers.ROOT / "vllm_ascend/attention/backend_selector.py",
@@ -80,12 +88,14 @@ def test_tree_decoder_requires_mask_aware_backend(resolve_backend, selection, ba
     assert resolve_backend(backend) == backend
 
 
-@pytest.mark.parametrize("fault", ["package", "mask", "use_pcp", "use_dcp", "dtype", "kv_cache_dtype"])
-def test_tree_decoder_cannot_fall_back(resolve_backend, selection, fault):
+@pytest.mark.parametrize("fault", ["package", "submodule", "mask", "use_pcp", "use_dcp", "dtype", "kv_cache_dtype"])
+def test_tree_decoder_cannot_fall_back(resolve_backend, selection, fa3_mask_module, monkeypatch, fault):
     if fault == "package":
         selection.installed = False
+    elif fault == "submodule":
+        monkeypatch.setitem(sys.modules, "flash_attn_npu_3.custom_mask", None)
     elif fault == "mask":
-        selection.extension.fa3_custom_mask = None
+        fa3_mask_module.fa3_custom_mask = None
     else:
         setattr(selection.selector, fault, {"dtype": torch.float32, "kv_cache_dtype": "int8"}.get(fault, True))
     with pytest.raises(ValueError, match="MegaTree requires"):
@@ -125,6 +135,14 @@ def tree_fa3(fa3):
     )
     fa3.get_scheduler_metadata.side_effect = lambda **kwargs: torch.arange(8, dtype=torch.int32)
     return fa3
+
+
+def test_tree_target_scopes_custom_mask_to_verification(tree_fa3, fa3_mask_module, monkeypatch):
+    monkeypatch.setattr(tree_fa3.AscendFlashAttentionImpl, "forward", lambda *args: fa3_mask_module.active_mask)
+    impl = tree_fa3.AscendTreeVerifyFA3AttentionImpl(4, 128, 0.1, num_kv_heads=1)
+    mask = torch.eye(2, dtype=torch.int8)
+    assert impl.forward(None, None, None, None, None, NS(fa3_tree_mask=mask)) is mask
+    assert fa3_mask_module.active_mask is None
 
 
 def test_tree_draft_replay_refreshes_only_active_tiling(tree_fa3):
