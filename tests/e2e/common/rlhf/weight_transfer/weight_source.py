@@ -74,19 +74,6 @@ def _resolve_checkpoint_asset_dir(model: str) -> Path:
     return Path(snapshot_download(model, allow_patterns=patterns))
 
 
-def _copy_checkpoint_assets(asset_dir: Path, target: Path) -> None:
-    """Copy config.json and available tokenizer/processor assets without reading weights."""
-    config_path = asset_dir / "config.json"
-    if not config_path.is_file():
-        raise FileNotFoundError(f"{config_path} is required to build the reference checkpoint")
-    copied: set[str] = set()
-    for pattern in CHECKPOINT_ASSET_PATTERNS:
-        for asset in sorted(asset_dir.glob(pattern)):
-            if asset.is_file() and asset.name not in copied:
-                shutil.copyfile(asset, target / asset.name)
-                copied.add(asset.name)
-
-
 def _write_sharded_safetensors(
     target: Path,
     tensors: Iterator[tuple[str, torch.Tensor]],
@@ -261,6 +248,23 @@ class _SyntheticWeightSource(WeightSource):
             tensor = tensor.uniform_(-0.02, 0.02, generator=generator)
         return tensor.to(device=device, dtype=dtype)
 
+    def _prepare_checkpoint_dir(self, directory: str | Path, *, asset_dir: Path | None = None) -> Path:
+        """Copy the published config and tokenizer assets before any model-specific overrides."""
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+        if asset_dir is None:
+            asset_dir = _resolve_checkpoint_asset_dir(self._case.model)
+        config_path = asset_dir / "config.json"
+        if not config_path.is_file():
+            raise FileNotFoundError(f"{config_path} is required to build the reference checkpoint")
+        copied: set[str] = set()
+        for pattern in CHECKPOINT_ASSET_PATTERNS:
+            for asset in sorted(asset_dir.glob(pattern)):
+                if asset.is_file() and asset.name not in copied:
+                    shutil.copyfile(asset, target / asset.name)
+                    copied.add(asset.name)
+        return target
+
     def _iter_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
         for meta in self.metadata:
             yield meta.name, self._make_tensor(meta)
@@ -387,34 +391,15 @@ class FixedRandomWeightSource(_SyntheticWeightSource):
         return name
 
     def write_checkpoint(self, directory: str | Path) -> None:
-        """Materialize this source's payload as a normally-loadable checkpoint.
+        """Write the same tensors the trainer sends, preserving the published target config.
 
-        Writes the repository's *own* ``config.json`` (byte for byte) next to a
-        safetensors payload holding exactly what iteration yields: the same
-        checkpoint-facing names — including the language-model prefix, the
-        DeepSeek-V4 rename map and the fused-expert expansion — the same
-        corrected expert shapes, and the same integer tables. Nothing is
-        recomputed from the published checkpoint, so a reference server started
-        on this directory holds the same weights a transfer ships.
-
-        The config is copied rather than re-serialized on purpose. The reference
-        server takes the same ``--hf-overrides`` as the live-update lane, so both
-        get the reduced model through vLLM's own override path, and both parse
-        the very same bytes. A re-serialized config would add the derived fields
-        a runtime config object carries (``layer_types`` / ``mlp_layer_types``
-        for the *original* layer count, for example), which neither matches the
-        published file nor survives vLLM's config validation once
-        ``num_hidden_layers`` is reduced.
-
-        The target keeps the original config and receives its case overrides
-        through server arguments. The independently loaded draft config includes
-        its own case overrides in the draft checkpoint directory.
+        The server applies target overrides at startup. Re-serializing the HF
+        config would also save derived fields for the original layer count.
+        The draft loads independently and needs its overrides on disk.
         """
         from safetensors.torch import save_file
 
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
+        target = self._prepare_checkpoint_dir(directory)
         shard_size = self._case.checkpoint_shard_size_bytes
         if shard_size is None:
             state = {name: tensor.detach().to("cpu").contiguous() for name, tensor in self.iter_full()}
@@ -940,33 +925,10 @@ class DeepseekV41WeightSource(_SyntheticWeightSource):
         return specs
 
     def write_checkpoint(self, directory: str | Path) -> None:
-        """Materialise this source's payload as a normally-loadable checkpoint.
-
-        Unlike ``FixedRandomWeightSource`` this shards the tensors behind a
-        ``model.safetensors.index.json``: the config and tokenizer come from the
-        lane's own model (a directory, or the HuggingFace cache), and a single
-        ``model.safetensors`` is not
-        enough once engram is enabled, because the engram preflight rejects
-        anything that is not an *indexed* checkpoint — "Engram table
-        'layers.N.engram.embed.weight' is not in an indexed safetensors
-        checkpoint ... (found: no index)".
-
-        The config is copied rather than re-serialised on purpose: a
-        re-serialised config would carry the derived fields a runtime config
-        object holds, which matches neither the published file nor survives
-        validation once the layer count is reduced.
-        """
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(_resolve_checkpoint_asset_dir(self._case.model), target)
-        # A few GiB per shard, so the 49 GiB payload never has to sit in host
-        # memory all at once.
-        _write_sharded_safetensors(target, self.iter_full(), _DSV41_SHARD_BYTES, filename_prefix="model")
-        # Every tensor above was materialised on the NPU and then copied to CPU.
-        # The caching allocator keeps those blocks, and at 40 layers the retained
-        # total is enough to starve the server that starts next on the same chip
-        # ("Free memory on device ... is less than desired GPU memory
-        # utilization"), so hand the memory back explicitly.
+        """Write an indexed checkpoint so Engram preflight can locate its table."""
+        target = self._prepare_checkpoint_dir(directory)
+        _write_sharded_safetensors(target, self.iter_full(), _DSV41_SHARD_BYTES)
+        # The reference server needs the trainer's cached allocations back on the same device.
         _release_device_cache(self._materialization_device)
 
 
@@ -1015,9 +977,7 @@ class Step5WeightSource(_SyntheticWeightSource):
         self._metadata = [ParamMeta(name, getattr(torch, dtype), tuple(shape)) for name, shape, dtype in metadata]
 
     def write_checkpoint(self, directory: str | Path) -> None:
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        _copy_checkpoint_assets(self.asset_dir, target)
+        target = self._prepare_checkpoint_dir(directory, asset_dir=self.asset_dir)
         (target / "config.json").write_text(json.dumps(self.config))
         _write_sharded_safetensors(target, self._iter_tensors(), shard_limit=256 << 20)
 
