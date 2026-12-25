@@ -250,13 +250,15 @@ def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided,
     [
         (1024, 2048, 4, "default", "pair"),
         (2046, 2048, 4, "default", "pair"),
+        (2047, 2048, 4, "default", "pair"),
         (2048, 2048, 4, "default", "dense"),
-        (2049, 2048, 4, "default", "pair"),
+        (2049, 2048, 4, "default", "dense"),
         (2050, 2048, 4, "no_injection", "dense"),
         (4094, 2048, 4, "default", "dense"),
         (4096, 2048, 4, "default", "dense"),
-        (4097, 2048, 4, "default", "pair"),
+        (4097, 2048, 4, "default", "dense"),
         (4098, 2048, 4, "no_injection", "dense"),
+        (7555, 2048, 4, "default", "dense"),
         (8192, 2048, 4, "default", "dense"),
         (4096, 2048, 4, "short_block", "masked"),
         (4096, 2048, 4, "other_device", "pair"),
@@ -294,7 +296,7 @@ def test_final_combine_dense_dispatch(monkeypatch, rows, hidden, channels, case,
     if expected != "masked":
         assert kwargs["DENSE_TILE"] is (expected == "dense")
     if expected == "dense":
-        assert grid == (rows // 2,)
+        assert grid == ((rows + 1) // 2,)
         assert args[2] is (residual if injection is None else injection)
         assert kwargs["HAS_INJECTION"] == (injection is not None)
         assert kwargs["enable_fp_fusion"] is False

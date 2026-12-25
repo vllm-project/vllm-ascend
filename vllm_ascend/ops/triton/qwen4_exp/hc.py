@@ -569,7 +569,7 @@ def _hc_combine_final_row_segment(
         tl.store(output_ptr + group_offsets, combined, mask=active)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _hc_combine_final_rowpair_kernel(
     residual_ptr,
     block_output_ptr,
@@ -595,36 +595,37 @@ def _hc_combine_final_rowpair_kernel(
         base_index = streams[:, None] * GROUP_DIM + offsets[None, :]
     for lane in tl.static_range(2):
         row = first + lane
-        if DENSE_TILE:
-            block = tl.load(block_output_ptr + row * GROUP_DIM + offsets).to(tl.float32)
-            index = row * (HC_COUNT * GROUP_DIM) + base_index
-            residual = tl.load(residual_ptr + index).to(tl.float32)
-            if HAS_INJECTION:
-                weight = tl.load(injection_ptr + row * HC_COUNT + streams).to(tl.float32)
-                result = residual + block[None, :] * weight[:, None]
+        if row < rows:
+            if DENSE_TILE:
+                block = tl.load(block_output_ptr + row * GROUP_DIM + offsets).to(tl.float32)
+                index = row * (HC_COUNT * GROUP_DIM) + base_index
+                residual = tl.load(residual_ptr + index).to(tl.float32)
+                if HAS_INJECTION:
+                    weight = tl.load(injection_ptr + row * HC_COUNT + streams).to(tl.float32)
+                    result = residual + block[None, :] * weight[:, None]
+                else:
+                    result = residual + block[None, :]
+                tl.store(output_ptr + index, result)
             else:
-                result = residual + block[None, :]
-            tl.store(output_ptr + index, result)
-        elif row < rows:
-            residual = residual_ptr + row * stride_residual_row
-            block_output = block_output_ptr + row * stride_block_row
-            injection = injection_ptr + row * stride_injection_row
-            output = output_ptr + row * stride_output_row
-            _hc_combine_final_row_segment(
-                residual, block_output, injection, output, 0, FULL_BLOCK, GROUP_DIM, HC_COUNT, HAS_INJECTION
-            )
-            if TAIL_BLOCK:
+                residual = residual_ptr + row * stride_residual_row
+                block_output = block_output_ptr + row * stride_block_row
+                injection = injection_ptr + row * stride_injection_row
+                output = output_ptr + row * stride_output_row
                 _hc_combine_final_row_segment(
-                    residual,
-                    block_output,
-                    injection,
-                    output,
-                    FULL_BLOCK,
-                    TAIL_BLOCK,
-                    GROUP_DIM,
-                    HC_COUNT,
-                    HAS_INJECTION,
+                    residual, block_output, injection, output, 0, FULL_BLOCK, GROUP_DIM, HC_COUNT, HAS_INJECTION
                 )
+                if TAIL_BLOCK:
+                    _hc_combine_final_row_segment(
+                        residual,
+                        block_output,
+                        injection,
+                        output,
+                        FULL_BLOCK,
+                        TAIL_BLOCK,
+                        GROUP_DIM,
+                        HC_COUNT,
+                        HAS_INJECTION,
+                    )
 
 
 _HC_COMBINE_DENSE_MIN_ROWS = 2048
@@ -644,7 +645,6 @@ def _hc_combine_final_rowpair(
     output = residual.new_empty(residual.shape)
     dense_tile = (
         rows >= _HC_COMBINE_DENSE_MIN_ROWS
-        and rows % 2 == 0
         and group_dim == 2048
         and hc_count == 4
         and residual.dtype == torch.bfloat16

@@ -144,10 +144,11 @@ def test_combine_uses_final_weights(tokens, with_injection):
     torch.testing.assert_close(combine_final(x, block, injection, 4), expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("rows", [4096, 4097])
 @pytest.mark.parametrize("with_injection", [False, True])
 @torch.inference_mode()
-def test_dense_final_combine_matches_fp32_reference(with_injection):
-    rows, channels, hidden = 4096, 4, 2048
+def test_dense_final_combine_matches_fp32_reference(rows, with_injection):
+    channels, hidden = 4, 2048
     residual = torch.randn(rows, channels * hidden, device="npu", dtype=torch.bfloat16)
     block = torch.randn(rows, hidden, device="npu", dtype=residual.dtype)
     injection = torch.randn(rows, channels, device="npu", dtype=residual.dtype) if with_injection else None
@@ -169,7 +170,7 @@ def test_dense_final_combine_matches_fp32_reference(with_injection):
         with patch.object(hc, "_hc_combine_final_rowpair_kernel") as observed:
             observed.__getitem__.side_effect = observe
             actual = combine_final(residual, block, injection, channels)
-        assert launches == [((rows // 2,), True, with_injection)]
+        assert launches == [(((rows + 1) // 2,), True, with_injection)]
     else:
         actual = combine_final(residual, block, injection, channels)
     torch.testing.assert_close(actual, expected.flatten(1).to(residual.dtype), atol=0, rtol=0)
