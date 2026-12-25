@@ -16,7 +16,12 @@ from vllm.v1.request import RequestStatus
 from zmq.constants import SocketOption, SocketType
 from zmq.sugar.context import Context
 
-from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import make_sliding_spec
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import (
+    make_attention_spec,
+    make_full_spec,
+    make_group,
+    make_mamba_spec,
+)
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import utils
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import GET_META_MSG

@@ -20,11 +20,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec
 
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
@@ -75,8 +74,8 @@ SUMMARY0 = f"{L0}.sparse_summary_cache"
 SUMMARY2 = f"{L2}.sparse_summary_cache"
 
 
-def _main_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(
+def _main_spec() -> AttentionSpec:
+    return AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=4,
         head_size=48,
@@ -96,8 +95,8 @@ def _sw_spec() -> SlidingWindowSpec:
     )
 
 
-def _summary_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(
+def _summary_spec() -> AttentionSpec:
+    return AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=1,
         head_size=16,
@@ -131,7 +130,7 @@ def _step5_kv_cache_spec() -> dict[str, KVCacheSpec]:
 def _fake_orig_get_kv_cache_groups(vllm_config, kv_cache_spec):
     """Upstream-style grouping: full layers together, one SW group."""
     assert all(not name.endswith((".csa_tail_ring", ".sparse_summary_cache")) for name in kv_cache_spec)
-    full = [name for name, spec in kv_cache_spec.items() if type(spec) is FullAttentionSpec]
+    full = [name for name, spec in kv_cache_spec.items() if type(spec) is AttentionSpec]
     sliding = [name for name, spec in kv_cache_spec.items() if isinstance(spec, SlidingWindowSpec)]
     groups = []
     if full:
@@ -187,7 +186,7 @@ def test_grouping_merges_summary_into_parent_group_and_keeps_ring_separate() -> 
 
     assert [group.layer_names for group in groups] == [
         # Parents lead the merged group so the scheduler representative spec
-        # is the DSA FullAttentionSpec, not the 4 KiB summary.
+        # is the DSA AttentionSpec, not the 4 KiB summary.
         [L0, L2, SUMMARY0, SUMMARY2],
         [L1],
         [RING],
@@ -234,7 +233,7 @@ def test_grouping_isolates_orphan_summary_layers() -> None:
 
 def test_grouping_splits_aux_layers_with_mixed_geometry() -> None:
     """Aux layers the wrapper cannot merge fall back to one group each."""
-    small = FullAttentionSpec(
+    small = AttentionSpec(
         block_size=64,
         num_kv_heads=1,
         head_size=16,
@@ -258,7 +257,7 @@ def test_grouping_splits_aux_layers_with_mixed_geometry() -> None:
 
 
 def test_padded_page_pads_to_block_stride_alignment() -> None:
-    odd = FullAttentionSpec(
+    odd = AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=1,
         head_size=63,

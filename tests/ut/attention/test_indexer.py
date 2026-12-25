@@ -12,7 +12,7 @@ import torch_npu
 from vllm.config import ParallelConfig
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.ops import pcp
-from vllm.v1.kv_cache_interface import SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, SparseCacheRole
 
 from tests.kv_cache_utils import get_kv_cache_spec
 from vllm_ascend.attention import indexer as indexer_module
@@ -24,7 +24,7 @@ from vllm_ascend.attention.indexer import (
     QLIMetadataBuffers,
     QLIMetadataConfig,
 )
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_compat import LegacyMLAAttentionSpec
 from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.device.device_op import A5DeviceAdaptor
@@ -43,7 +43,7 @@ def _make_builder(
     hisparse_stride: int | None = None,
     capture_size: int = 0,
 ) -> AscendSFAIndexerMetadataBuilder:
-    kv_cache_spec = FullAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=physical_block_size,
         num_kv_heads=1,
         head_size=160,

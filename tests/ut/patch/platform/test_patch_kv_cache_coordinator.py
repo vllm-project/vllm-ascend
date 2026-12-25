@@ -11,6 +11,7 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
     MambaSpec,
@@ -20,7 +21,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
-from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
@@ -28,7 +29,7 @@ from vllm_ascend.utils import vllm_version_is
 
 HASH_BLOCK_SIZE = 128
 
-FA_SPEC = FullAttentionSpec(
+FA_SPEC = AttentionSpec(
     block_size=128,
     num_kv_heads=1,
     head_size=8,
@@ -455,7 +456,7 @@ def test_hybrid_coordinator_rejects_partial_compressed_prefix_hit() -> None:
         model_version="deepseek_v4",
         tokens_per_state=4,
     )
-    full_spec = FullAttentionSpec(
+    full_spec = AttentionSpec(
         block_size=physical_block_size,
         num_kv_heads=1,
         head_size=1,
@@ -520,7 +521,7 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     ["full_a"],
-                    FullAttentionSpec(
+                    AttentionSpec(
                         block_size=block_size,
                         num_kv_heads=1,
                         head_size=1,
@@ -529,7 +530,7 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
                 ),
                 KVCacheGroupSpec(
                     ["full_b"],
-                    FullAttentionSpec(
+                    AttentionSpec(
                         block_size=2 * block_size,
                         num_kv_heads=1,
                         head_size=1,

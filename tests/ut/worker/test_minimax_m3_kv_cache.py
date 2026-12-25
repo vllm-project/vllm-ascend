@@ -13,8 +13,8 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils as worker_utils
 
 from tests import kv_cache_utils as cache_storage
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     SlidingWindowSpec,
     get_group_layer_layouts,
 )
@@ -145,7 +145,7 @@ def test_minimax_m3_dspark_shares_bf16_pages(monkeypatch, direct_pull, layout):
             block_size=1024, indexer_cp_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8
         ),
         "c8": AscendMiniMaxM3Int8CacheSpec(**args, dtype=torch.int8),
-        **{f"bf16.{i}": FullAttentionSpec(**args, dtype=torch.bfloat16) for i in range(6)},
+        **{f"bf16.{i}": AttentionSpec(**args, dtype=torch.bfloat16) for i in range(6)},
         **{
             f"draft.{i}": SlidingWindowSpec(**args, dtype=torch.bfloat16, sliding_window=4096, is_draft=True)
             for i in range(5)

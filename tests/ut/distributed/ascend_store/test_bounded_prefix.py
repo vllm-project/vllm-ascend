@@ -9,10 +9,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     SlidingWindowSpec,
@@ -44,7 +43,7 @@ def _scheduler(monkeypatch, state_spec, *, shared=False):
     config.speculative_config = None
     config.num_hash_lookahead_tokens = 0
     config.cache_config.prefix_cache_retention_interval = 0
-    att = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    att = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
     groups = [KVCacheGroupSpec(["attention"], att), KVCacheGroupSpec(["state"], state_spec)]
     cache = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=groups)
     monkeypatch.setattr(get_backend_class(backend), "create_scheduler_client", MagicMock())
@@ -170,7 +169,7 @@ def test_shared_stateful_restore_uses_the_scheduled_checkpoint(monkeypatch):
         # Dense attention is readable at all four boundaries. Store distinct
         # checkpoint bytes at 32 and 64 so loading the wrong one is observable.
         att_name = "model.layers.0.attn"
-        att_spec = FullAttentionSpec(block_size=16, num_kv_heads=8, head_size=3, head_size_v=5, dtype=torch.float32)
+        att_spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=3, head_size_v=5, dtype=torch.float32)
         attention = SharedPoolLayout(
             KeyMetadata("model", 0, 0, 0),
             {att_name: att_spec},

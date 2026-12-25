@@ -15,13 +15,12 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor, MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     SlidingWindowMLASpec,
@@ -97,7 +96,7 @@ def _native_manager(group, dcp, scheduler_block_size, enable_caching=True):
 
 def test_packed_cache_reuses_global_capacity_and_records_recycled_state_pages():
     specs = [
-        FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.bfloat16),
+        AttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.bfloat16),
         AscendSlidingWindowMLASpec(
             block_size=32,
             num_kv_heads=1,
@@ -180,7 +179,7 @@ def test_swa_only_replay_keeps_private_blocks_without_prefix_hits(group_count, w
 
 @pytest.mark.parametrize("with_private_tail", [False, True])
 def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_tail):
-    full = FullAttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    full = AttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     groups = [KVCacheGroupSpec(["full"], full)]
     if with_private_tail:
         tail = AscendIndexerKPoolTailSpec(
@@ -246,7 +245,7 @@ def test_disabled_prefix_cache_preserves_private_tail_allocation(with_private_ta
 def test_real_tail_coordinator_preserves_prefix_hit_and_private_lifecycle(wrapped, scheduler_size, ring_capacity):
     from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
 
-    full = FullAttentionSpec(block_size=scheduler_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    full = AttentionSpec(block_size=scheduler_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=ring_capacity,
@@ -310,7 +309,7 @@ def _make_kv_cache_tensor(size: int, layer_names: list[str]) -> KVCacheTensor:
 
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp):
-    full = FullAttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    full = AttentionSpec(block_size=4480, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     tail = AscendIndexerKPoolTailSpec(
         block_size=4,
         ring_capacity=9,
@@ -347,7 +346,7 @@ def test_glm_speculative_tail_preserves_main_and_mamba_scheduler_boundaries(dcp)
 
 def test_partial_hash_alignment_reaches_real_managers_and_cached_blocks():
     specs = [
-        FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=8, dtype=torch.bfloat16),
+        AttentionSpec(block_size=32, num_kv_heads=1, head_size=8, dtype=torch.bfloat16),
         LegacyMambaSpec(block_size=64, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"),
         SlidingWindowMLASpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, sliding_window=16),
         AscendIndexerKPoolTailSpec(
@@ -419,7 +418,7 @@ def _make_hybrid_kv_cache_config(
     full_block_size: int = 16,
     mamba_block_size: int = 16,
 ) -> KVCacheConfig:
-    full_spec = FullAttentionSpec(
+    full_spec = AttentionSpec(
         block_size=full_block_size,
         num_kv_heads=8,
         head_size=64,
@@ -474,7 +473,7 @@ def _make_kimi_k3_dspark_kv_cache_specs(
             non_causal_multi_token_decode=True,
         )
     else:
-        draft_attention_spec = FullAttentionSpec(
+        draft_attention_spec = AttentionSpec(
             block_size=block_size,
             num_kv_heads=1,
             head_size=64,
@@ -582,7 +581,7 @@ def test_dcp1_hybrid_hash_unit_divides_every_group(prefix_match_unit, expected_h
         kv_cache_groups=[
             KVCacheGroupSpec(
                 ["attention"],
-                FullAttentionSpec(
+                AttentionSpec(
                     block_size=128,
                     num_kv_heads=1,
                     head_size=64,
@@ -920,7 +919,7 @@ def test_kimi_k3_dspark_uses_four_mixed_kv_groups(block_size, page_size, draft_u
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("group_kind", ["empty", "attention", "mamba", "mixed"])
 def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
-    attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
+    attention = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
     mamba = LegacyMambaSpec(block_size=16, shapes=((2, 3),), dtypes=(torch.float32,))
     groups = []
     for kind, spec in (("attention", attention), ("mamba", mamba)):
@@ -971,7 +970,7 @@ def test_native_uniform_width_preserves_mamba_speculative_slots(dcp, num_specula
 @pytest.mark.parametrize("dcp", [1, 4])
 def test_native_uniform_attention_width_uses_dcp(dcp) -> None:
     config = _make_vllm_config(enable_prefix_caching=True, dcp=dcp)
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
     wrapped = UniformTypeKVCacheSpecs.from_specs({"attention.0": spec, "attention.1": spec})
     assert wrapped is not None
     assert wrapped.max_num_blocks_per_req(config, 65) == math.ceil(65 / (16 * dcp))
@@ -1348,7 +1347,7 @@ def test_deepseek_v4_admission_matches_generic_divisor_accounting() -> None:
     ("spec_factory", "dcp", "enable_caching", "expected"),
     [
         pytest.param(
-            lambda: FullAttentionSpec(
+            lambda: AttentionSpec(
                 block_size=16,
                 num_kv_heads=8,
                 head_size=64,
@@ -1372,7 +1371,7 @@ def test_deepseek_v4_admission_matches_generic_divisor_accounting() -> None:
             id="mamba-keeps-physical-block-size-with-prefix-caching",
         ),
         pytest.param(
-            lambda: FullAttentionSpec(
+            lambda: AttentionSpec(
                 block_size=16,
                 num_kv_heads=8,
                 head_size=64,
@@ -1590,7 +1589,7 @@ def test_mamba_cache_lookup_uses_native_manager() -> None:
 def test_native_hybrid_cache_lookup_uses_mamba_group_dcp_size() -> None:
     dcp_world_size = 8
     mamba_block_size = 128
-    full = FullAttentionSpec(
+    full = AttentionSpec(
         block_size=mamba_block_size // dcp_world_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
     )
     mamba = LegacyMambaSpec(
@@ -1690,7 +1689,7 @@ def test_native_replicated_draft_owns_separate_group_and_block_span(dcp):
     assert any(
         not g.dcp_sharded
         and g.manager_cls is FullAttentionManager
-        and all(isinstance(spec, FullAttentionSpec) for spec in g.kv_cache_specs.values())
+        and all(isinstance(spec, AttentionSpec) for spec in g.kv_cache_specs.values())
         for g in groups
     )
     config = _make_vllm_config(enable_prefix_caching=True, dcp=dcp, block_size=384)
@@ -1710,7 +1709,7 @@ def test_native_draft_physical_pool_cannot_overwrite_target_or_state(dcp, layout
     from vllm.config import CacheConfig
 
     target = AscendMLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
-    draft = FullAttentionSpec(
+    draft = AttentionSpec(
         block_size=4,
         num_kv_heads=1,
         head_size=16,

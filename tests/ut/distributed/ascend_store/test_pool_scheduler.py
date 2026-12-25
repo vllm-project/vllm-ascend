@@ -36,7 +36,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackEncoder
@@ -47,7 +47,6 @@ from zmq.sugar.context import Context
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     LegacyMLAAttentionSpec,
@@ -392,7 +391,7 @@ def test_mooncake_layerwise_accepts_aligned_recurrent_state(num_speculative_bloc
     config = make_config(extra_config={"backend": "mooncake"})
     groups = [
         KVCacheGroupSpec(
-            ["layer.0"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+            ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
         )
     ]
     if num_speculative_blocks is not None:
@@ -603,7 +602,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         assert wrapped_mamba_spec is not None
         hybrid_groups = [
             KVCacheGroupSpec(
-                ["layer.0"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+                ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
             ),
             KVCacheGroupSpec(["layer.1"], wrapped_mamba_spec),
             KVCacheGroupSpec(
@@ -687,7 +686,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         mock_cacheable_groups.return_value = [0]
         groups = [
             KVCacheGroupSpec(
-                ["layer.0"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+                ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
             ),
             KVCacheGroupSpec(
                 ["layer.1"],
@@ -1098,7 +1097,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
     @staticmethod
     def _make_offload_scheduler(config):
-        spec = FullAttentionSpec(
+        spec = AttentionSpec(
             block_size=config.cache_config.block_size, num_kv_heads=1, head_size=4, dtype=torch.int8
         )
         group = KVCacheGroupSpec(["model.layers.0.attn"], spec)
@@ -2669,7 +2668,7 @@ class TestKVPoolSchedulerLayerwiseReachableLookup(unittest.TestCase):
             [
                 KVCacheGroupSpec(
                     ["layer.0"],
-                    FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32),
                 ),
                 KVCacheGroupSpec(
                     ["layer.1"],
@@ -3129,7 +3128,7 @@ def test_hash_hit_preserves_subpage_boundary_and_local_apc(local_start, pool_end
     config = make_config(block_size=640, extra_config=extra_config)
     config.cache_config.prefix_match_unit = 16
     group = KVCacheGroupSpec(
-        ["attn"], FullAttentionSpec(block_size=640, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        ["attn"], AttentionSpec(block_size=640, num_kv_heads=1, head_size=1, dtype=torch.float32)
     )
     geometry = SimpleNamespace(
         kv_cache_groups=[group], hash_block_size=32, cache_hit_alignment_tokens=32, prefix_cache_retention_interval=None
@@ -3540,7 +3539,7 @@ def test_review_layer_reuse_rechecks_evicted_early_prefix(contiguous_review_sche
     scheduler.cache_coordinator = AscendStoreCoordinator(
         [
             KVCacheGroupSpec(
-                ["layer.0"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
+                ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
             )
         ],
         scheduler_block_size=16,
@@ -3577,7 +3576,7 @@ def _make_hybrid_lookup_scheduler(mode, family, lookahead):
     )
     groups = [
         KVCacheGroupSpec(
-            ["layer.0"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+            ["layer.0"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
         ),
         KVCacheGroupSpec(["layer.1"], state_spec),
     ]

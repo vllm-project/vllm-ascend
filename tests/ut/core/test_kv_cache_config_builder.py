@@ -29,12 +29,11 @@ from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block_from_builder,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroupRole, MambaSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMLAAttentionSpec,
     UniformTypeKVCacheSpecs,
@@ -116,7 +115,7 @@ def sparse_attention_specs():
 
 
 def generic_specs():
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
     return {"layer.a": spec, "layer.b": spec}
 
 
@@ -680,8 +679,8 @@ def test_core_placement_uses_selected_host_pool(monkeypatch, model_type, shared)
 
 @pytest.mark.parametrize("draft_sharded", [True, False])
 def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
-    target = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
-    draft = FullAttentionSpec(
+    target = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
+    draft = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, dcp_sharded=draft_sharded
     )
     state = MambaSpec(block_size=16, shapes=((32, 16),), dtypes=(torch.bfloat16,))
@@ -738,7 +737,7 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch, backend, s
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     groups = [KVCacheGroup.from_layers(make_layer_cache_configs(layers))]
-    rules = {FullAttentionSpec: True}
+    rules = {AttentionSpec: True}
     kwargs = {} if supported_backends is None else {"supported_backends": supported_backends}
     policy = cache_planner.CacheReusePolicy(spec_reuse_rules=rules, **kwargs)
     monkeypatch.setattr(builder_module, "get_cache_reuse_policy", lambda _: policy)

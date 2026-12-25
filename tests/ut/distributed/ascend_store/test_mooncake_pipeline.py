@@ -17,10 +17,11 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 
 # isort: split
+from vllm.v1.kv_cache_interface import AttentionSpec
+
 from tests.ut.distributed.ascend_store.test_mooncake_hybrid import MemoryRangeStore, cpu_cache
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
@@ -64,7 +65,7 @@ class TestMooncakePipeline(unittest.TestCase):
             list(layers) if layers is not None else (list(range(3)) if stage == 0 else list(range(3, 7 + int(draft))))
         )
         names = [f"model.layers.{layer}.kv" for layer in layers]
-        spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8")
         groups = [KVCacheGroupSpec(names, spec)]
         if hybrid:
             groups = [
@@ -72,7 +73,7 @@ class TestMooncakePipeline(unittest.TestCase):
                 KVCacheGroupSpec(
                     [f"model.layers.{layer}.c4" for layer in layers if layer in (1, 2, 4, 5, 6, 7)]
                     + (["model.layers.6.c4_indexer"] if stage else []),
-                    FullAttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
+                    AttentionSpec(block_size=32, num_kv_heads=1, head_size=1, dtype="uint8"),
                 ),
                 KVCacheGroupSpec(
                     [f"model.layers.{layer}.state" for layer in layers if layer in (0, 2, 3, 6, 7)],

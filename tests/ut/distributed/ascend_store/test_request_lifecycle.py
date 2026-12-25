@@ -23,7 +23,7 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash, resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -36,7 +36,6 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
 )
 from vllm_ascend.attention.kv_cache_compat import (
     CircularBufferSpec,
-    FullAttentionSpec,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -149,7 +148,7 @@ def cache_layout(request, speculative_method):
         plan.kv_cache_groups.pop(1)
     if request.param == "full-attention":
         plan.kv_cache_groups.pop()
-        plan.kv_cache_groups[0].kv_cache_spec = FullAttentionSpec(
+        plan.kv_cache_groups[0].kv_cache_spec = AttentionSpec(
             block_size=128, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
         )
     if speculative_method:
@@ -169,7 +168,7 @@ def cache_layout(request, speculative_method):
                     spec = spec.kv_cache_specs[name]
                 rows = spec.block_size // spec.tokens_per_state
                 shape = (plan.num_blocks, rows, 1, spec.head_size)
-                planes = 2 if type(spec) is FullAttentionSpec else 1
+                planes = 2 if type(spec) is AttentionSpec else 1
                 raw = aligned_buffer(planes * int(np.prod(shape)) * torch.empty((), dtype=spec.dtype).element_size())
                 tensors = raw.view(spec.dtype).view(planes, *shape)
                 caches[name] = tuple(tensors) if planes == 2 else tensors[0]
@@ -218,7 +217,7 @@ class BytePoolingSession:
         rows = self.block_size // self.scale
         padding = 0 if layout == "contiguous" else 7
         names = [f"model.layers.{layer}.self_attn.attn" for layer in range(2)]
-        spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.uint8)
+        spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=8, dtype=torch.uint8)
         self.plan = KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=[],
@@ -730,7 +729,7 @@ def test_bulk_memcache_keeps_mtp_prefix_in_hbm(devices_and_store, monkeypatch, b
     )
     block_size = config.cache_config.block_size
     config.cache_config.num_gpu_blocks = 16
-    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
     plan = make_resolved_cache_config(
         config,
         KVCacheConfig(
