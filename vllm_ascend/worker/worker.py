@@ -892,11 +892,11 @@ class NPUWorker(GPUWorker):
         transfer = getattr(self.vllm_config, "kv_transfer_config", None)
         runner = getattr(self, "model_runner", None)
         shared = getattr(runner, "supports_standardized_shared_kv_backing", False)
-        if shared and transfer is None:
-            return available_memory
         if self.vllm_config.attention_config.hisparse_config is not None:
             if transfer is not None and transfer.has_connector("AscendStoreConnector"):
                 return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
+            return available_memory
+        if shared:
             return available_memory
         configs = self.get_kv_cache_layer_configs()
         if not configs:
@@ -908,22 +908,6 @@ class NPUWorker(GPUWorker):
         groups = [get_group_layer_layouts(group).values() for group in kv_cache_groups]
         specs = [spec for group in groups for spec in group]
         if any(getattr(s, "model_version", None) in {"deepseek_v4", "deepseek_v41", "glm5_next"} for s in specs):
-            return available_memory
-
-        from vllm_ascend.worker.v2.kv_cache import STEP_SHARED_CACHE_MODELS, can_use_unified_kv_cache
-
-        if (
-            shared
-            and not getattr(runner, "use_sparse", False)
-            and not getattr(runner, "use_compress", False)
-            and self.vllm_config.cache_config.get_resolved_kv_cache_layout().is_block_compact
-            and any(isinstance(s, AttentionSpec) for s in specs)
-            and (
-                any(isinstance(s, MambaSpec) for s in specs)
-                or self.model_config.hf_text_config.model_type in STEP_SHARED_CACHE_MODELS
-                or can_use_unified_kv_cache(self.vllm_config, kv_cache_groups)
-            )
-        ):
             return available_memory
 
         group_sizes = [sum(s.page_size_bytes for s in group) for group in groups]

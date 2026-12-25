@@ -135,13 +135,17 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
+from vllm_ascend.worker.kv_cache_placement import get_layer_kv_cache_specs
 from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
-from vllm_ascend.worker.v2.attn_metadata import build_attn_state, initialize_kernel_block_table_buffers
+from vllm_ascend.worker.v2.attn_metadata import (
+    adapt_kv_cache_layer_configs,
+    build_attn_state,
+    initialize_kernel_block_table_buffers,
+)
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
-from vllm_ascend.worker.v2.kv_cache import _get_layer_kv_cache_specs, adapt_kv_cache_layer_configs, kv_cache_runner
-from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
+from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, kv_cache_runner, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -600,7 +604,7 @@ class NPUModelRunner(GPUModelRunner):
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
         shared_layers = get_shared_kv_cache_layers(self.vllm_config)
-        layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
+        layer_specs = get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
         if any(is_circular_kv_cache_spec(spec) for spec in layer_specs.values()):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 

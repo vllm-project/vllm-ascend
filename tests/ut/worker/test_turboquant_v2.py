@@ -4,17 +4,20 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.layers.attention.attention import Attention
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker import utils as worker_utils
 
+from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache, patch_cache_allocator
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.dsa_v1 import AscendDSAC4Backend, AscendDSAImpl
 from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 def _runtime_views(raw, spec, num_blocks, *, block_stride=None):
@@ -241,7 +244,7 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
         ],
     )
     layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendDSAC4Backend) for name in (*names, alias_name)}
-    consumer = Mock(spec=cache_storage.Attention, kv_sharing_target_layer_name=names[1])
+    consumer = Mock(spec=Attention, kv_sharing_target_layer_name=names[1])
     runtime = SimpleNamespace(
         additional_config={},
         kv_transfer_config=object() if kv_transfer else None,
@@ -254,23 +257,19 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
     )
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_args: layers)
-    monkeypatch.setattr(cache_storage, "enable_sfa", lambda *_args: False)
-    legacy_allocate = Mock(side_effect=AssertionError("Unified route must allocate its own backing"))
-    monkeypatch.setattr(cache_storage, "_allocate_kv_cache", legacy_allocate)
-    monkeypatch.setattr(
-        cache_storage,
-        "_reshape_kv_cache_v2",
-        Mock(side_effect=AssertionError("V4 must not use legacy reshape")),
-    )
-    original_allocate = cache_storage._allocate_int8_cache_tensor
+    original_allocate = transfer_utils.allocate_transfer_buffer
     allocated = []
 
     def allocate(size, alignment, device):
-        buf = original_allocate(size, alignment, device)
+        buf = (
+            original_allocate(size, alignment, device)
+            if kv_transfer
+            else worker_utils._allocate_kv_cache_buffer(size, device)
+        )
         allocated.append(buf)
         return buf
 
-    patch_cache_allocator(monkeypatch, allocate)
+    patch_cache_allocator(monkeypatch, allocate, transfer=kv_transfer)
     actual = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 128])
     assert len(allocated) == 1 and allocated[0].numel() == pool_size
     if kv_transfer:

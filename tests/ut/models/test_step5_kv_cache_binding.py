@@ -9,7 +9,7 @@ from vllm.models.step5.common.csa_tail_ring import Step5CSATailRingBackend
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
-import vllm_ascend.worker.v2.kv_cache as cache_storage
+import tests.kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.kv_cache_compat import (
@@ -116,7 +116,6 @@ def _allocate(config, vllm_config, monkeypatch):
     def reject_split(*args, **kwargs):
         raise AssertionError("Step5 must use the planned envelope")
 
-    monkeypatch.setattr(cache_storage, "allocate_split_kv_cache", reject_split)
     backends = {
         L1: AscendAttentionBackend,
         RING: Step5CSATailRingBackend,

@@ -854,7 +854,7 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
-    from vllm_ascend.worker.v2 import kv_cache as cache_storage
+    from tests import kv_cache_utils as cache_storage
 
     geometry = dict(block_size=4, num_kv_heads=1, head_size=8, dtype=dtype, cache_dtype_str=PACKED_CACHE_FORMAT)
     full = MLAAttentionSpec(**geometry)
@@ -899,7 +899,6 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
     def reject_legacy_reshape(*args, **kwargs):
         raise AssertionError("Packed cache allocation must produce final shared runtime views")
 
-    monkeypatch.setattr(cache_storage, "_reshape_kv_cache_v2", reject_legacy_reshape)
     views = allocate_cache(
         config,
         torch.device("cpu"),
@@ -940,7 +939,6 @@ def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtyp
 @pytest.mark.parametrize("model_class", [AscendHYV4FlashForCausalLM, AscendHYV4FlashVLForConditionalGeneration])
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
 def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, monkeypatch):
-    from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
     from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
     from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -1007,7 +1005,7 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         assert descriptor.block_stride == full.page_size_bytes
         assert descriptor.layer_stride == 2 * full.page_size_bytes
 
-    from vllm_ascend.worker.v2 import kv_cache as cache_storage
+    from tests import kv_cache_utils as cache_storage
 
     runtime.compilation_config = SimpleNamespace(static_forward_context=layers)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
@@ -1036,22 +1034,10 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
         ),
     )
     budget = 70 * 6 * full.page_size_bytes
-    for shared_backing, sparse, compressed, layout, declared, expected in (
-        (True, False, False, KVCacheLayout.LBHNC, True, budget),
-        (False, False, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, True, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, True, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.BLHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.LBHNC, False, budget // 7),
-    ):
-        runtime.model_config.hf_text_config.model_type = model_type
-        assert attn_utils._can_use_unified_kv_cache(runtime, config, layout, attn_groups) is expected
-    runtime.model_config.hf_text_config.model_type = original_model_type
-
-    # One cache owner without runtime-view capability must prevent unified routing.
-    with patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend):
-        _, _, mixed_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
-        assert not attn_utils._can_use_unified_kv_cache(runtime, config, KVCacheLayout.LBHNC, mixed_groups)
+    for shared_backing, expected in ((True, budget), (False, budget // 7)):
+        worker.model_runner = SimpleNamespace(supports_standardized_shared_kv_backing=shared_backing)
+        with patch.object(worker_module, "get_kv_cache_groups", return_value=groups):
+            assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == expected
 
 
 @pytest.mark.parametrize(

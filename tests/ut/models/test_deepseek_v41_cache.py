@@ -8,8 +8,11 @@ from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+from vllm.v1.worker import utils as worker_utils
 
+from vllm_ascend.distributed.kv_transfer.utils import utils as transfer_utils
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.kv_cache_placement import get_layer_kv_cache_specs
 
 pytest.importorskip(
     "vllm.transformers_utils.configs.deepseek_v41",
@@ -335,7 +338,7 @@ def test_candidate_source_folded_index_cache_is_in_same_physical_slot(runtime):
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("kv_transfer", [False, True])
 def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_size, packed, kv_transfer):
-    from vllm_ascend.worker.v2 import kv_cache as cache_storage
+    from tests import kv_cache_utils as cache_storage
 
     runtime.cache_config.block_size = block_size
     specs = collect_specs(runtime)
@@ -363,22 +366,22 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     specs[folded] = make_folded_index_cache_spec(block_size=runtime.cache_config.block_size)
     groups = make_cache_groups(group_cache_specs(specs))
     planned = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
-    layer_specs = cache_storage._get_layer_kv_cache_specs(planned)
+    layer_specs = get_layer_kv_cache_specs(planned)
     layers = {name: DeepseekV41CacheLayer(runtime, name, spec) for name, spec in layer_specs.items()}
     runtime.model_config.hf_text_config.model_type = "deepseek_v41_text"
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
     allocations = []
-    allocate = cache_storage._allocate_int8_cache_tensor
+    allocate = transfer_utils.allocate_transfer_buffer
 
     def record_allocation(size, alignment, device):
-        backing = allocate(size, alignment, device)
+        backing = (
+            allocate(size, alignment, device) if kv_transfer else worker_utils._allocate_kv_cache_buffer(size, device)
+        )
         allocations.append(backing)
         return backing
 
-    patch_cache_allocator(monkeypatch, record_allocation)
-    monkeypatch.setattr(cache_storage, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
-    monkeypatch.setattr(cache_storage, "_reshape_kv_cache_v2", Mock(side_effect=AssertionError("legacy reshape")))
+    patch_cache_allocator(monkeypatch, record_allocation, transfer=kv_transfer)
     monkeypatch.setattr(
         dsa_v41.DeepseekV41CacheBackend,
         "get_kv_cache_shape",
@@ -425,7 +428,7 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
 
 
 def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(runtime, monkeypatch):
-    from vllm_ascend.worker.v2 import kv_cache as cache_storage
+    from tests import kv_cache_utils as cache_storage
 
     monkeypatch.setattr("vllm_ascend.models.deepseek_v41.cache_config.uses_a5_packed_cache", lambda: True)
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", None)
@@ -485,8 +488,6 @@ def test_producer_dcp_resolves_layer_major_layout_and_allocates_unified_pool(run
     planned = get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=2)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(cache_storage, "_allocate_kv_cache", Mock(side_effect=AssertionError("legacy allocation")))
-    monkeypatch.setattr(cache_storage, "_reshape_kv_cache_v2", Mock(side_effect=AssertionError("legacy reshape")))
 
     caches = allocate_cache(planned, torch.device("cpu"), layout, [g.kv_cache_spec.block_size for g in groups])
     placements = {d.layers[0]: d for d in planned.kv_cache_tensors}

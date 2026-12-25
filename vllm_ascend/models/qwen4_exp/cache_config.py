@@ -110,16 +110,6 @@ class Qwen4KVCacheLayout:
     private_qsa_regions: dict[str, SlabRegion]
     backing_size: int
 
-    def allocate_backing(self, allocate: Callable[[int], torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Allocate the shared slab and dense private banks using the planner's byte budget."""
-        shared = allocate(self.backing_size)
-        return {
-            owner.layer_name: allocate(self.num_blocks * _private_page_bytes(owner))
-            if owner.role in (PLE, HIDDEN)
-            else shared
-            for owner in self.owners
-        }
-
     def core_config(self, config: KVCacheConfig, context, sizes, layout) -> KVCacheConfig:
         """Append PLE and hidden banks without changing shared slot offsets."""
         for owner in self.owners:

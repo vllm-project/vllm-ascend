@@ -6,11 +6,11 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
+from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import get_kv_cache_layer_configs
 from vllm_ascend.attention.kv_cache_compat import FullAttentionSpec, legacy_manager_config
 from vllm_ascend.attention.kv_cache_compat import LegacyMambaSpec as MambaSpec
 from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec
-from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
 
 @pytest.mark.parametrize("kind", ["attention", "state", "ring"])

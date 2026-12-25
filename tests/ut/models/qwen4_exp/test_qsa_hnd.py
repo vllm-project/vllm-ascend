@@ -198,13 +198,14 @@ def test_qsa_store_cache_rows_passes_1d_grid_and_strides(monkeypatch, is_hnd: bo
     assert launched["kwargs"]["WIDTH"] == 64
 
 
-def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
+def test_qsa_uses_connector_resolved_hnd_without_env_override(monkeypatch) -> None:
     from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
+    from tests import kv_cache_utils as cache_storage
+    from tests.kv_cache_utils import allocate_cache
     from vllm_ascend.attention.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, KVCacheGroupSpec
-    from vllm_ascend.models.qwen4_exp.cache_config import build_qwen4_kv_cache_layout, get_qwen4_exp_kv_cache_config
-    from vllm_ascend.worker.v2 import kv_cache as cache_storage
+    from vllm_ascend.models.qwen4_exp.cache_config import get_qwen4_exp_kv_cache_config
 
     # Ensure no environment override requests HND.
     monkeypatch.setattr("vllm.envs.VLLM_KV_CACHE_LAYOUT", "NHD")
@@ -267,10 +268,7 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
         get_kv_cache_shape=lambda blocks, block, heads, size: (2, blocks, block, heads, size),
     )
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(cache_storage, "get_layerwise_reuse_layout", lambda *_: None)
 
-    layout = build_qwen4_kv_cache_layout(kv_cache_config.kv_cache_groups, kv_cache_config.num_blocks)
-    raw = cache_storage._allocate_kv_cache(kv_cache_config, {}, torch.device("cpu"), qwen4_cache_layout=layout)
     groups = [
         SimpleNamespace(
             kernel_block_size=None,
@@ -281,8 +279,8 @@ def test_unified_allocate_kv_cache_uses_connector_resolved_hnd_without_env_overr
         )
         for i, group in enumerate(kv_cache_config.kv_cache_groups)
     ]
-    caches = cache_storage._reshape_kv_cache_v2(
-        groups, raw, "auto", block_sizes, {}, kv_cache_config, qwen4_cache_layout=layout
+    caches = allocate_cache(
+        kv_cache_config, torch.device("cpu"), KVCacheLayout.BLHNC, block_sizes, attn_groups=groups, shared_layers={}
     )
 
     key_cache, value_cache = caches[qsa_layer]

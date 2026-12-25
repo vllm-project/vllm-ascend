@@ -142,8 +142,6 @@ class AscendStep5SparseSummaryMetadataBuilder(Step5SparseSummaryMetadataBuilder)
 
 
 class AscendStep5SparseSummaryBackend(Step5SparseSummaryBackend):
-    uses_upstream_cache_view = True
-
     @staticmethod
     def get_builder_cls() -> type[AscendStep5SparseSummaryMetadataBuilder]:
         return AscendStep5SparseSummaryMetadataBuilder

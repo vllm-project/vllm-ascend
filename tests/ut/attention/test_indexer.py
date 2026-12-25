@@ -967,8 +967,8 @@ def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, r
 
 @pytest.mark.parametrize("mtp", [False, True])
 def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
+    from tests import kv_cache_utils as cache_storage
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
-    from vllm_ascend.worker.v2 import kv_cache as cache_storage
 
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=None),
