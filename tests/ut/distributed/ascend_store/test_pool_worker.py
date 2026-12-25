@@ -267,6 +267,7 @@ def make_worker(
     mamba_copy_funcs=None,
     enforce_eager=False,
     hybrid_without_prefix=False,
+    kv_load_failure_policy=None,
 ):
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
     # Worker behavior must not depend on the host's mounted driver. Backend
@@ -337,6 +338,8 @@ def make_worker(
         config.model_config.is_hybrid = True
         config.cache_config.enable_prefix_caching = False
     config.kv_transfer_config.kv_role = kv_role
+    if kv_load_failure_policy is not None:
+        config.kv_transfer_config.kv_load_failure_policy = kv_load_failure_policy
     config.kv_transfer_config.kv_connector_extra_config = {
         "backend": "mooncake",
         **(extra_config or {}),

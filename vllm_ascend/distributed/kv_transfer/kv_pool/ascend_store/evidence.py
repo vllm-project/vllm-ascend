@@ -73,19 +73,23 @@ from __future__ import annotations
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
-# The v1 evidence contract classes. Imported defensively: vllm-ascend must
-# stay importable against pinned vLLM cores that predate the PR1-3 contract
-# (there the evidence path is fully disabled and the flat failure channels
-# behave exactly as before).
-try:  # pragma: no cover - trivial import guard
-    from vllm.v1.outputs import KVLoadAttestation, KVLoadFailureReport
+# The v1 evidence contract classes (Core PR1-3). Probed without defining
+# stand-in runtime classes: on a pinned vLLM core that predates the contract
+# the names are absent and the evidence path stays off (the default
+# fail/recompute policies keep the legacy flat failure channels exactly as
+# before). A genuine failure to import vllm.v1.outputs is NOT swallowed.
+from vllm.v1 import outputs as _vllm_outputs
 
-    _CONTRACT_AVAILABLE = True
-except ImportError:  # pragma: no cover
-    KVLoadAttestation = None  # type: ignore[assignment]
-    KVLoadFailureReport = None  # type: ignore[assignment]
-    _CONTRACT_AVAILABLE = False
+KVLoadAttestation: Any = getattr(_vllm_outputs, "KVLoadAttestation", None)
+KVLoadFailureReport: Any = getattr(_vllm_outputs, "KVLoadFailureReport", None)
+# Only real classes count as the contract: a mocked module's auto-created
+# attribute must not make the evidence path look available.
+_CONTRACT_AVAILABLE = isinstance(KVLoadAttestation, type) and isinstance(KVLoadFailureReport, type)
+if not _CONTRACT_AVAILABLE:
+    KVLoadAttestation = None
+    KVLoadFailureReport = None
 
 EVIDENCE_CERTIFICATION_MODES = ("content", "none")
 
@@ -154,10 +158,21 @@ def evidence_enabled(
     * PP=1, CP=1, DCP=1: the scheduler's completeness gate is TP-scoped and
       its report battery rejects everything else at init.
     """
-    if not contract_importable:
-        return False
     if kv_load_failure_policy != "repair":
+        # The evidence channels are repair-only. The default fail/recompute
+        # policies (and a Core that predates the contract) keep the legacy
+        # flat channels byte-identically.
         return False
+    if not contract_importable:
+        # An EXPLICIT repair policy without the v1 evidence contract cannot
+        # be honored: never silently degrade it to flat channels (which
+        # cannot prove content identity). Fail closed at init.
+        raise RuntimeError(
+            "kv_load_failure_policy='repair' requires the vLLM v1 structured "
+            "load-evidence contract (KVLoadAttestation/KVLoadFailureReport), "
+            "which this vLLM build does not provide. Use "
+            "kv_load_failure_policy='fail' or 'recompute' instead."
+        )
     if use_layerwise or tp_mismatch or use_kvpp:
         return False
     if use_hybrid or group_uses_align_state:
