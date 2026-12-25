@@ -67,19 +67,9 @@ class TestRequiredSuites:
     def test_missing_facts_are_conservative_and_require_e2e(self):
         assert cgs.required_suites(set(), None) == ["ci-basic", "ci-e2e"]
 
-    def test_ready_a5_widens_without_replacing_precise(self):
-        # Matches the old gate: ready-a5 alone never satisfies a source PR.
-        assert cgs.required_suites({"ready-a5"}, source_facts()) == ["ci-basic", "ci-e2e", "ci-e2e-a5"]
-        facts = source_facts(non_ut_src="false", src="false")
-        assert cgs.required_suites({"ready-a5"}, facts) == ["ci-basic", "ci-e2e-a5"]
-
     def test_main2main_supersedes_the_precise_suite(self):
         assert cgs.required_suites({"main2main"}, source_facts()) == ["ci-basic", "ci-e2e-main2main"]
-        assert cgs.required_suites({"main2main", "ready-a5"}, None) == [
-            "ci-basic",
-            "ci-e2e-main2main",
-            "ci-e2e-a5",
-        ]
+        assert cgs.required_suites({"main2main"}, None) == ["ci-basic", "ci-e2e-main2main"]
 
 
 class TestVerdicts:
@@ -139,17 +129,6 @@ class TestVerdicts:
         assert verdict.state == "pending"
         assert verdict.reasons == []
         assert verdict.description == "waiting for the required CI suites to finish"
-
-    def test_a5_pending_holds_the_gate_open(self):
-        suites = green({}, ["ci-basic", "ci-e2e"])
-        suites["ci-e2e-a5"] = suite("pending")
-        gate = cgs.GateInput(labels={"ready-precise", "ready-a5"}, suites=suites, context_facts=source_facts())
-        assert cgs.build_verdict(gate).state == "pending"
-
-    def test_incremental_a5_pass_keeps_the_gate_green(self):
-        suites = green({}, ["ci-basic", "ci-e2e", "ci-e2e-a5"])
-        gate = cgs.GateInput(labels={"ready-precise", "ready-a5"}, suites=suites, context_facts=source_facts())
-        assert cgs.build_verdict(gate).state == "success"
 
     def test_nightly_failure_blocks_a_green_run(self):
         gate = cgs.GateInput(
@@ -448,7 +427,7 @@ class TestHasActiveSkipCommand:
 class TestSuiteResultsAttachment:
     """Reasons map by the artifact's status_context; the newest run with a
     context artifact holds the authoritative path facts (one workflow
-    file serves all four modes, runs arrive newest first)."""
+    file serves all three modes, runs arrive newest first)."""
 
     def _fake_reader(self, results: dict[int, dict], facts: dict[int, dict]):
         def fake_read(repo, run_id, name, token, *, exact=False):
@@ -495,9 +474,8 @@ class TestSuiteResultsAttachment:
         suites = {
             "ci-basic": cgs.SuiteInput(state="success", target_url="https://github.com/o/r/actions/runs/100"),
             "ci-e2e": cgs.SuiteInput(state="failure", target_url="https://github.com/o/r/actions/runs/205"),
-            "ci-e2e-a5": cgs.SuiteInput(state="success", target_url="https://github.com/o/r/actions/runs/310"),
         }
-        assert cgs.find_suite_runs("o/r", "deadbeef", "tok", suites=suites) == [310, 205, 100]
+        assert cgs.find_suite_runs("o/r", "deadbeef", "tok", suites=suites) == [205, 100]
 
     def test_combined_status_paginates_past_first_100_entries(self, monkeypatch):
         page1 = [{"context": f"other-{i}", "state": "success", "target_url": ""} for i in range(99)]
@@ -900,18 +878,24 @@ class TestWriteStatusCheckRun:
         ]
         assert all(b["conclusion"] == "failure" for m, _, b in calls if m == "PATCH")
 
-    def test_pending_verdict_creates_or_patches_in_progress_check_run(self, monkeypatch):
+    def test_pending_verdict_creates_or_patches_queued_check_run(self, monkeypatch):
         methods: list[str] = []
+        bodies: list[dict] = []
 
         def fake_gh(url, token, body=None, method="GET"):
             methods.append(method)
             if "/check-runs?" in url:
                 return {"check_runs": []}
+            if method == "POST" and isinstance(body, dict):
+                bodies.append(body)
             return {"id": 801}
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         cgs.write_status("o/r", "abc", self._verdict("pending", "running"), "https://example/run/4", "chk-tok")
         assert methods == ["GET", "POST"]
+        # Pending waits as "queued" (static badge), not "in_progress" (spinner).
+        assert bodies[-1]["status"] == "queued"
+        assert "conclusion" not in bodies[-1]
 
     def test_falls_back_to_post_when_patch_returns_422(self, monkeypatch):
         methods: list[str] = []

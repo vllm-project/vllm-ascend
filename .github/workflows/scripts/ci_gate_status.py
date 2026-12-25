@@ -21,9 +21,9 @@ Checks API with ``GITHUB_TOKEN`` / ``checks: write``, so its source app
 remains ``GitHub Actions`` and branch protection rules do not need to be
 weakened to ``Any source``). Aggregates live state on the PR head SHA:
 
-- the four suite statuses written by the PR CI workflow (one file, four
+- the three suite statuses written by the PR CI workflow (one file, three
   modes): ``ci-basic`` (the basic tier), ``ci-e2e`` (precise),
-  ``ci-e2e-a5`` and ``ci-e2e-main2main``;
+  ``ci-e2e-main2main``;
 - per-suite failure reasons from each run's ``ci-gate-result-*`` artifact
   (the artifact's ``status_context`` field maps it to its suite);
 - PR path categories (``non_ut_src``, ``ci_pipeline_logic``) computed live
@@ -39,8 +39,8 @@ Verdict rules, pinned by ``tests/test_ci_gate_status.py``: the nightly
 label blocks everything including a verified waiver; a verified waiver
 passes immediately (skipping CODEOWNERS, like the old gate); otherwise
 every REQUIRED suite status must be ``success`` - ci-basic always,
-ci-e2e for non-UT source or CI-pipeline paths, ci-e2e-a5 under
-ready-a5, ci-e2e-main2main under main2main (superseding precise); a
+ci-e2e for non-UT source or CI-pipeline paths,
+ci-e2e-main2main under main2main (superseding precise); a
 required pending status yields a pending gate; missing CODEOWNERS
 approval fails the gate once ci-basic is green (PR #22133).
 
@@ -93,10 +93,10 @@ from refresh_ci_gate import resolve_review_pull
 
 API_ROOT = "https://api.github.com"
 GATE_CONTEXT = "ci-gate"
-# ONE workflow serves all four modes (basic/e2e/a5/main2main); which
+# ONE workflow serves all modes (basic/e2e/main2main); which
 # suite a run produced is told by the status it wrote, not by the file.
 SUITE_PATH = ".github/workflows/pr_test.yaml"
-SUITE_ORDER = ("ci-basic", "ci-e2e", "ci-e2e-a5", "ci-e2e-main2main")
+SUITE_ORDER = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
 SUITE_CONTEXTS = frozenset(SUITE_ORDER)
 RESULT_ARTIFACT_PREFIX = "ci-gate-result-"
 RETRY_DELAY_SECONDS = 2
@@ -161,7 +161,7 @@ def required_suites(labels: set[str], context_facts: dict | None) -> list[str]:
     Conservative on missing facts: without a context artifact the verdict
     cannot prove the PR avoids NPU paths, so ci-e2e is treated as
     required. main2main supersedes the precise suite (the dual-vLLM
-    workflow runs the full suite); ready-a5 widens it without replacing.
+    workflow runs the full suite).
     """
     required = ["ci-basic"]
     facts = context_facts or {}
@@ -170,8 +170,6 @@ def required_suites(labels: set[str], context_facts: dict | None) -> list[str]:
         required.append("ci-e2e-main2main")
     elif needs_e2e or not facts:
         required.append("ci-e2e")
-    if "ready-a5" in labels:
-        required.append("ci-e2e-a5")
     return required
 
 
@@ -218,8 +216,6 @@ def suite_reason(context: str, suite: SuiteInput) -> str:
             " merge: a maintainer adds the 'ready-precise' label, then someone"
             " comments `/ci run`."
         )
-    if context == "ci-e2e-a5":
-        return "'ready-a5' is set but the A5 suite has not run on this commit yet. Comment `/ci run` to request it."
     return "'main2main' is set but the dual-vLLM suite has not run on this commit yet. Comment `/ci run` to request it."
 
 
@@ -375,7 +371,7 @@ def find_suite_runs(
 ) -> list[int]:
     """The PR CI workflow runs for this SHA, newest (highest ID) first.
 
-    Dispatched runs (e2e / a5 / main2main) carry the default branch's head_sha
+    Dispatched runs (e2e / main2main) carry the default branch's head_sha
     in GitHub Actions, NOT the PR's head_sha, so ``actions/runs?head_sha=``
     never returns them. Their exact run IDs live in each suite status's
     ``target_url``. We combine those with ``pull_request`` runs matching
@@ -688,8 +684,11 @@ def write_status(
     in_progress_runs = [cr for cr in existing if cr.get("status") in ("queued", "in_progress")]
 
     if verdict.state == "pending":
+        # "queued" reads as a static "Queued" badge: nothing of this gate is
+        # executing while the suites run elsewhere, and it is non-terminal for
+        # branch protection exactly like "in_progress".
         payload: dict = {
-            "status": "in_progress",
+            "status": "queued",
             "details_url": target_url,
             "external_id": GATE_CHECK_EXTERNAL_ID,
             "output": output,
@@ -723,7 +722,7 @@ def write_status(
         "output": output,
     }
     # Complete ALL in-progress ci-gate check runs (parallel prepare runs for
-    # e2e/a5/main2main can each create one) so none stays spinning forever.
+    # e2e/main2main can each create one) so none stays spinning forever.
     if in_progress_runs:
         patched_any = False
         for cr in in_progress_runs:

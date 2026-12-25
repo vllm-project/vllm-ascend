@@ -41,9 +41,9 @@ jobs:
       contents: read
       pull-requests: write
     name: PR create action
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     container:
-      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
+      image: ${{ vars.CI_IMAGE_REGISTRY || 'swr.ap-southeast-1.myhuaweicloud.com' }}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci:lite-tools
     steps:
       - name: Fetch required files
         env:
@@ -132,10 +132,10 @@ jobs:
               '### Common PR Commands *(PR author or triage+)*\n\n' +
               '| Command | Required Label | What it does |\n' +
               '| :--- | :--- | :--- |\n' +
-              '| `/ci run` | `ready-precise` / `ready-a5` / `main2main` *(for E2E tests)* | Run PR CI gate on the latest commit (unlabeled runs `pre-commit` + `unit-test` only) |\n' +
+              '| `/ci run` | `ready-precise` / `main2main` *(for E2E tests)* | Run PR CI gate on the latest commit (unlabeled runs `pre-commit` + `unit-test` only) |\n' +
               '| `/ci rerun` | — | Retry only failed CI jobs on the latest commit |\n' +
               '| `/ci cancel` | — | Cancel in-flight CI runs on this PR |\n' +
-              '| `/ci e2e <paths...>` | `ready-precise` / `ready-a5` / `main2main` | Run selected PR E2E test files |\n' +
+              '| `/ci e2e <paths...>` | `ready-precise` / `main2main` | Run selected PR E2E test files |\n' +
               '| `/image build [target]`<br>`/image nightly [target]` | `image-build` | Build-only release / nightly Docker image verification |\n' +
               '| `/review [focus]` | `ai-review` | Start or continue an AI review |\n' +
               '| `/review waive <ID\\|all> <reason>` | `ai-review` | Waive findings without using a review round |\n' +
@@ -175,7 +175,6 @@ jobs:
               '| Label | Purpose |\n' +
               '| :--- | :--- |\n' +
               '| `ready-precise` | Authorize precision-recommended NPU E2E subset |\n' +
-              '| `ready-a5` | Additionally authorize curated A5 tests |\n' +
               '| `main2main` | Authorize full suite against verified vLLM main + release tag |\n' +
               '| `skip_ci` | Authorize `/ci skip` on eligible `[Revert]` PRs (label and command by write+) |\n' +
               '| `image-build` | Authorize `/image build` and `/image nightly` (passive label) |\n' +

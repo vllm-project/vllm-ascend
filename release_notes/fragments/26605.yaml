@@ -1,0 +1,7 @@
+pr: 26605
+entries:
+  - category: performance
+    text: >-
+      Qwen3.8-Flash-Next W4A8C8 uses fewer steps to prepare sparse attention during decode.
+      With Static Kernel enabled, mean time per output token was 3.28% lower at 64 concurrent requests (25.73 to 24.88 ms).
+      Tests used separate Ascend 950 groups (TP2, DP2, MTP3) with 128K synthetic input tokens, 98.44% prefix reuse and 1K output tokens.
