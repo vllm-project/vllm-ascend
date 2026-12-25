@@ -1038,7 +1038,9 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
     elif [ "$HARDWARE_SERIES" == "A5" ]; then
-        # HIXL auto-discovery. To force UBoE instead, use the commented export.
+        # HIXL controls only Mooncake transfers between Prefill and Decode.
+        # Select the Memcache pool transport separately in mmc-local.conf.
+        # For explicit UBoE, replace the auto-discovery export with the commented line.
         export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
         # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
     else
@@ -1151,9 +1153,13 @@ In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deploymen
         export ACL_OP_INIT_MODE=1
         export ASCEND_ENABLE_USE_FABRIC_MEM=1
     elif [ "$HARDWARE_SERIES" == "A5" ]; then
-        # HIXL auto-discovery. To force UBoE instead, use the commented export.
-        export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
-        # export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
+        # Set ock.mmc.local_service.protocol in mmc-local.conf.
+        # UB: use device_urma.
+        # UBoE on supported systems: use device_uboe for MemFabric 1.3.x
+        # starting at 1.3.1. For 1.5.0 or later, use device_urma and
+        # uncomment the following export before starting vLLM.
+        # export MF_DEVICE_URMA_ENABLE_UBOE=1
+        :
     else
         echo "Error: Invalid HARDWARE_SERIES. Set to 'A2', 'A3', or 'A5'."
         exit 1
