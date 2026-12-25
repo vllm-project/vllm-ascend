@@ -1,0 +1,8 @@
+pr: 26261
+entries:
+  - category: bugfix
+    text: >-
+      The external DP launcher now rejects invalid ports before starting any worker.
+      Set `--dp-rpc-port` and `--vllm-start-port` to values from 1 through 65535 and
+      leave enough consecutive API ports for all local ranks. With multiple DP ranks,
+      keep the RPC port outside the API port range on the node running rank 0.
