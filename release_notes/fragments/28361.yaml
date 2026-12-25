@@ -1,0 +1,12 @@
+pr: 28361
+entries:
+  - category: feature
+    text: >-
+      Users can now opt into extensible KV cache sizing on Ascend NPUs via
+      `--enable-extensible-kv-cache` (off by default), which reserves KV cache
+      virtual addresses via CANN VMM and sizes physical HBM from post-warmup
+      free memory. It supports eager and ACLGraph execution, level-1 sleep/wake,
+      multi-rank TP/DP, dense and MLA models, and built-in Mooncake V2 pull
+      disaggregation (with default `gpu_memory_utilization` resolving to `1.0`
+      when unset).
+    hardware: [A3]
