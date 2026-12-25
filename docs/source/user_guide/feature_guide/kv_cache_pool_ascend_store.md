@@ -49,7 +49,7 @@ KV Cache supports the following three external storage backends, choose the stor
 
     | Category | Constraints |
     | :--- | :--- |
-    | Software Dependencies | Requires `openyuanrong-datasystem` |
+    | Software Dependencies | Requires `openyuanrong-datasystem`. |
     | Transport | Configure Ascend transfers on the Datasystem Worker. Use a matching SDK that receives the settings at registration. |
 
 ### Upgrading Pools with Strided MLA Caches
@@ -354,7 +354,7 @@ mooncake_client --host=192.0.2.11 --port=50052 \
             export ACL_OP_INIT_MODE=1
             export ASCEND_ENABLE_USE_FABRIC_MEM=1
         elif [ "$HARDWARE_SERIES" == "A5" ]; then
-            # 950PR&950DT Products UBOE
+            # 950PR&950DT Products UBoE
             export ASCEND_GLOBAL_RESOURCE_CONFIG='{"comm_resource_config.protocol_desc":["uboe:device"]}'
             # 950PR&950DT Products UB
             export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -541,7 +541,7 @@ mooncake_client --host=192.0.2.11 --port=50052 \
     
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
-#### Step 5: Mooncake Store SSD Offload (Embedded Real Client Mode)
+#### Step 5: Mooncake Store SSD Offload (Embedded Real Client Mode) {: #step-5-mooncakestore-ssd-offload-embedded-real-client-mode}
 
 In Embedded Real Client mode, Mooncake is embedded in vLLM. When vLLM starts, `AscendStoreConnector`/`MooncakeBackend` automatically calls `MooncakeDistributedStore.setup()` using the settings in `mooncake.json`, with no standalone `mooncake_client` process required.
 
@@ -586,7 +586,7 @@ Note: `--max-num-batched-tokens` only chunks prefill compute; it does not reduce
 
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | int (bytes) | 1342177280 (1.25GB) | No | Must align to 1GB when A3 + `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Per-rank SSD read/write buffer size (bytes). Not configurable in mooncake.json. Increase when `BUFFER_OVERFLOW` occurs. |
+| `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` | int (Byte) | 1342177280 (1.25GB) | No | Must align to 1GB when A3 + `ASCEND_ENABLE_USE_FABRIC_MEM=1` | Per-rank SSD read/write buffer size (bytes). Not configurable in mooncake.json. Increase when `BUFFER_OVERFLOW` occurs. |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | int (bytes) | 0 | No | Byte; 0 means 90% of physical disk capacity | Eviction threshold (bytes). Set an explicit value to control disk usage precisely. |
 | `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY` | str | none | No | none / fifo / lru | SSD eviction policy: `none` (writes fail when full), `fifo`, or `lru`. |
 | `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | int (bytes) | 2199023255552 (2TB) | Strongly recommended to set explicitly | Must match actual disk capacity | Per-rank maximum disk usage reported to Mooncake master, aggregated by master across clients (roughly 2TB x rank count). Default far exceeds real disk capacity; must be overridden. |
@@ -1379,7 +1379,7 @@ dscli --version
 
 Expected output:
 
-- `Yuanrong Datasystem is ready`
+- `Yuanrong Datasystem is ready`.
 - Version number displayed by `dscli`.
 
 Use a matching SDK and Worker build that supports Worker-provided Ascend transfer settings, Coordinator, `DataPlacementPolicy` and multi-buffer transfers. If a compatible wheel is unavailable, build [Yuanrong Datasystem](https://atomgit.com/openeuler/yuanrong-datasystem) from source. The import check alone does not verify Worker compatibility.
@@ -1398,7 +1398,7 @@ dscli start -c \
 
 Expected output (the process ID varies):
 
-```text
+```output
 [  OK  ] Start coordinator service @ 192.168.1.10:31511 success, PID: <pid>
 ```
 
@@ -1417,7 +1417,7 @@ dscli start -a \
 
 Expected output:
 
-```text
+```output
 [  OK  ] Start coordinator service @ 127.0.0.1:31511 success, PID: <coordinator_pid>
 [  OK  ] Start worker service @ 127.0.0.1:31501 success, PID: <worker_pid>
 ```
@@ -1481,7 +1481,7 @@ dscli stop --coordinator_address "${COORDINATOR_ADDRESS}"
 | `ascend_device_ids` | str | empty | For KV Pool | Comma-separated NPU IDs | Specify the logical NPU IDs used for KV cache transfers. |
 | `ascend_transfer_type` | str | ROCE | For KV Pool | ROCE / HccsBufferPool / HccsFabricMem | Set the transfer type on the Worker. Values are case-sensitive. |
 | `ascend_hccs_buffer_pool` | str | `0:0` | For HccsBufferPool | Empty, `0:0` or `<count>:<size>` | Empty and `0:0` mean no pool. `HccsBufferPool` requires two positive integers, e.g. `4:8`. Other modes ignore this option. |
-| `hixl_fabric_mem_enable_aicpu_unfold` | bool | true | No | true / false | Worker-provided AICPU setting for FabricMem. |
+| `hixl_fabric_mem_enable_aicpu_unfold` | bool | true | No | true / false | Worker-provided AI CPU setting for FabricMem. |
 
 </details>
 
@@ -1500,7 +1500,7 @@ Set `DATASYSTEM_CLIENT_LOG_DIR` before starting vLLM to keep client SDK logs (no
 
 Point `YR_CONFIG_PATH` to a trusted `yuanrong.json` file. Set `worker_addr` to the local Datasystem Worker address. For HCCS, we recommend setting `data_placement_policy` to `PREFERRED_META_OWNER` so reads and writes are routed by metadata owner.
 
-On **A3**, we recommend setting `enable_local_cache` to `false`, as shown below. If you use `ROCE` with DataSystem v0.10.1, omit this field instead: that SDK requires local caching for remote H2D reads. When the field is omitted, the backend uses the SDK default (`true` in v0.10.1).
+On **A3**, we recommend setting `enable_local_cache` to `false`, as shown below. If you use `ROCE` with Datasystem v0.10.1, omit this field instead: that SDK requires local caching for remote H2D reads. When the field is omitted, the backend uses the SDK default (`true` in v0.10.1).
 
 ```json
 {
@@ -1547,7 +1547,7 @@ dscli start -w \
   --ascend_hccs_buffer_pool "4:8"
 ```
 
-The SDK receives the transfer type, buffer pool specification and FabricMem AICPU setting from the Worker at registration. Do not duplicate them in the client environment. For `ROCE` or `HccsFabricMem`, set `--ascend_transfer_type` on the Worker and omit `--ascend_hccs_buffer_pool`. FabricMem requires `shared_memory_size_mb` to be a positive multiple of the Worker device count times 1024 MiB.
+The SDK receives the transfer type, buffer pool specification and FabricMem AI CPU setting from the Worker at registration. Do not duplicate them in the client environment. For `ROCE` or `HccsFabricMem`, set `--ascend_transfer_type` on the Worker and omit `--ascend_hccs_buffer_pool`. FabricMem requires `shared_memory_size_mb` to be a positive multiple of the Worker device count times 1024 MiB.
 
 - Make sure the NPU driver, firmware, and CANN toolkit required by Yuanrong Remote H2D are installed and visible to the worker process. In containers, mount the Ascend driver path, `npu-smi`, `hccn_tool`, `/etc/hccn.conf`, `/etc/ascend_install.info`, and the required `/dev/davinci*` devices.
 - Verify the NPU environment and, for RoCE, the network links:

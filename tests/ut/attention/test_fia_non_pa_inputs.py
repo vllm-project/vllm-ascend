@@ -177,10 +177,12 @@ def test_non_causal_fia_mask_params(window, expected_mode, expected_tokens):
         builder_cls.assert_called_once()
 
 
+@pytest.mark.parametrize("window", [None, 2048])
 @pytest.mark.parametrize("v2", [False, True])
 @pytest.mark.parametrize("use_pa", [False, True])
-def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa):
+def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa, window):
     impl = _make_impl()
+    impl.sliding_window = window
     metadata = _make_metadata(AscendAttentionState.DecodeOnly if use_pa else AscendAttentionState.PrefillNoCache)
     query = torch.zeros(3, 2, 4)
     key, value = _strided_kv(), _strided_kv()
@@ -211,6 +213,7 @@ def test_graph_workspace_and_task_preserve_fia_layout_contract(v2, use_pa):
     expected_key = impl.key_cache.view(2, 3, 4) if use_pa else key
     expected_value = impl.value_cache.view(2, 3, 4) if use_pa else value
     for kwargs in (workspace_kwargs, task_kwargs):
+        assert kwargs["pre_tokens"] == (2047 if window else attn_module.SWA_INT_MAX)
         assert kwargs["block_table"] is (metadata.block_tables if use_pa else None)
         for name, original in (("key", expected_key), ("value", expected_value)):
             assert kwargs[name].is_contiguous() == (not use_pa)

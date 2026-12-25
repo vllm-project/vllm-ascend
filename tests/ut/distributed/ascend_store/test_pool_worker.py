@@ -1593,7 +1593,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                     if (stage, rank) == (0, 1):
                         with patch.object(worker.layerwise_backend, "create_scheduler_client", return_value=store):
                             scheduler = create_kv_pool_scheduler(worker.vllm_config, True, worker.kv_cache_config)
-                        store.batch_is_readable.side_effect = lambda keys: [key in published for key in keys]
+                        store.exists.side_effect = lambda keys: [int(key in published) for key in keys]
                         hit_request = SimpleNamespace(
                             request_id="hit", prompt_token_ids=[1] * 17, num_tokens=17, block_hashes=[block_hash]
                         )
@@ -1613,7 +1613,7 @@ class TestKVPPPoolWorker(unittest.TestCase):
                         self.assertFalse(events[41].is_set())
                         self.assertEqual(store.store.batch_copy.call_count, 6)
                         self.assertEqual(scheduler.get_num_new_matched_tokens(hit_request, 0), (16, False))
-                        self.assertCountEqual(store.batch_is_readable.call_args.args[0], published)
+                        self.assertCountEqual(store.exists.call_args.args[0], published)
 
                     while worker.current_layer < num_layers:
                         worker.save_kv_layer(metadata)
