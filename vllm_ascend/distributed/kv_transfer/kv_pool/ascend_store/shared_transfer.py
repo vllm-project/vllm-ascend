@@ -18,19 +18,19 @@ from dataclasses import dataclass, replace
 import torch
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    get_group_layer_layouts,
-    get_group_layout,
-)
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, requires_padded_page_layout
+from vllm_ascend.core.kv_cache_interface import requires_padded_page_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     BatchResultShapeError,
     query_block_hits,
@@ -50,7 +50,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemCacheAllocationError,
     MemcacheStoreLayoutIO,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import RequestStateLayout, SharedPoolLayout
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import (
+    RequestStateLayout,
+    SharedPoolLayout,
+    is_plain_attention_spec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
@@ -59,7 +63,7 @@ def target_group_specs(group, draft_names=()):
     """Use runner-provided ownership to keep the target object schema stable."""
     return {
         name: item
-        for name, item in get_group_layer_layouts(group).items()
+        for name, item in group.kv_cache_specs.items()
         if not getattr(item, "is_draft", False) and name not in draft_names
     }
 
@@ -73,24 +77,24 @@ def shared_draft_names(cache_config, modules=None):
     """
     from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
-    all_specs = {
-        name: spec for group in cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
-    }
+    all_specs = {name: spec for group in cache_config.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
     draft = {name for name, spec in all_specs.items() if getattr(spec, "is_draft", False)}
     if modules:
         # Current Core keeps ownership on the layer config, which grouping drops.
         draft.update(name for name in all_specs if getattr(modules.get(name), "is_draft_layer", False))
-    for name, spec in all_specs.items():
-        if isinstance(spec, AscendSFAIndexerCacheSpec):
-            suffix = ".indexer.k_cache"
-        elif isinstance(spec, CircularBufferSpec):
-            suffix = ".indexer.tail_cache"
-        else:
-            continue
-        if name.endswith(suffix):
-            main_name = name.removesuffix(suffix) + ".attn"
-            if main_name in draft:
-                draft.add(name)
+    for group in cache_config.kv_cache_groups:
+        is_circular = issubclass(group.manager_cls, CircularBufferManager)
+        for name, spec in group.kv_cache_specs.items():
+            if isinstance(spec, AscendSFAIndexerCacheSpec):
+                suffix = ".indexer.k_cache"
+            elif is_circular:
+                suffix = ".indexer.tail_cache"
+            else:
+                continue
+            if name.endswith(suffix):
+                main_name = name.removesuffix(suffix) + ".attn"
+                if main_name in draft:
+                    draft.add(name)
     return draft
 
 
@@ -105,9 +109,9 @@ def _head_ownership(specs, config, *, draft=False):
     """Supply per-layer GQA ownership when upstream only describes local HND heads."""
     resolved = {}
     for name, spec in specs.items():
-        if type(spec) is FullAttentionSpec and spec.max_tp_shards is None:
+        if is_plain_attention_spec(spec) and spec.max_tp_shards is None:
             model = config.model_config
-            if (draft or spec.is_draft) and config.speculative_config is not None:
+            if (draft or getattr(spec, "is_draft", False)) and config.speculative_config is not None:
                 model = config.speculative_config.draft_model_config or model
             arch = getattr(model, "model_arch_config", None)
             if arch is not None:
@@ -175,35 +179,41 @@ def validate_shared_pool(config, cache_config, *, worker=True):
                 and not hasattr(modules.get(name), "is_draft_layer")
                 and name not in draft_names
                 for group in cache_config.kv_cache_groups
-                for name, spec in get_group_layer_layouts(group).items()
+                for name, spec in group.kv_cache_specs.items()
             )
         ):
             raise ValueError("Shared pool MTP requires explicit target and draft cache ownership from the runner")
+    attention_config = getattr(config, "attention_config", None)
+    use_non_causal = bool(attention_config is not None and attention_config.use_non_causal)
     for group in cache_config.kv_cache_groups:
         if getattr(group, "host_resident", False):
             raise ValueError("Shared pool does not yet support host-resident cache groups")
-        specs = (
-            get_group_layer_layouts(group) if transfers_mtp_cache(config) else target_group_specs(group, draft_names)
-        )
+        specs = group.kv_cache_specs if transfers_mtp_cache(config) else target_group_specs(group, draft_names)
+        if not specs:
+            continue
+        if issubclass(group.manager_cls, CircularBufferManager):
+            # Only PD restores these request-lifetime pages. Ordinary
+            # pooling leaves them to the model's aligned-prefix replay.
+            continue
+        if issubclass(group.manager_cls, MambaManager):
+            if not is_mamba_prefix_caching_group(group) or any(
+                not isinstance(item, MambaSpec) or len(item.shapes) != 2 for item in specs.values()
+            ):
+                raise ValueError("Shared state requires aligned committed conv/recurrent checkpoints")
+            continue
+        if group.manager_cls is not FullAttentionManager:
+            raise ValueError("Shared pool currently requires causal full-context attention")
         for item in specs.values():
-            if is_circular_kv_cache_spec(item):
-                # Only PD restores these request-lifetime pages. Ordinary
-                # pooling leaves them to the model's aligned-prefix replay.
-                continue
-            if isinstance(item, MambaSpec):
-                if item.mamba_cache_mode != "align" or len(item.shapes) != 2:
-                    raise ValueError("Shared state requires aligned committed conv/recurrent checkpoints")
-                continue
             if isinstance(item, MLAAttentionSpec):
                 ratio = item.tokens_per_state
                 if item.num_kv_heads != 1 or ratio < 1 or int(ratio) != ratio or item.block_size % ratio:
                     raise ValueError("Shared MLA requires one replicated KV head with integral aligned compression")
                 continue
-            # Both MHA and GQA use FullAttentionSpec. GDN byte layouts are
+            # Both MHA and GQA use AttentionSpec. GDN byte layouts are
             # supported by SharedPoolLayout, but need checkpoint handoff first.
-            if type(item) is not FullAttentionSpec:
+            if not is_plain_attention_spec(item):
                 raise ValueError("Shared pool has no component adapter for this cache spec")
-            if item.non_causal or item.sliding_window is not None or item.attention_chunk_size is not None:
+            if use_non_causal or getattr(item, "non_causal", False):
                 raise ValueError("Shared pool currently requires causal full-context attention")
             if item.tokens_per_state != 1 or item.num_heads != item.num_kv_heads:
                 raise ValueError("Compressed/special head-slot content needs an explicit adapter")
@@ -395,20 +405,28 @@ class SharedPoolTransfer:
         draft_names = shared_draft_names(config, modules)
         mtp_cache = transfers_mtp_cache(worker.vllm_config)
         for gid, group in enumerate(config.kv_cache_groups):
+            is_circular = issubclass(group.manager_cls, CircularBufferManager)
             target = target_group_specs(group, draft_names)
             self._register_group(
-                gid, get_group_layout(group).block_size, target, caches, self.layouts, self.request_states
+                gid,
+                group.block_size,
+                target,
+                caches,
+                self.layouts,
+                self.request_states,
+                is_circular=is_circular,
             )
             if mtp_cache:
-                draft = {name: spec for name, spec in get_group_layer_layouts(group).items() if name in draft_names}
+                draft = {name: spec for name, spec in group.kv_cache_specs.items() if name in draft_names}
                 self._register_group(
                     gid,
-                    get_group_layout(group).block_size,
+                    group.block_size,
                     draft,
                     caches,
                     self.draft_layouts,
                     self.draft_request_states,
                     draft=True,
+                    is_circular=is_circular,
                 )
         worker.m_store.register_buffer(
             [BufferDescriptor(address=address, size_bytes=size) for address, size in self.regions.items()]
@@ -429,7 +447,7 @@ class SharedPoolTransfer:
             specs = {name: spec for layout in layouts for name, spec in layout.specs.items()}
             bundles = build_layer_cache_bundles(specs, draft_names & specs.keys())
             if requires_padded_page_layout(
-                spec for group in config.kv_cache_groups for spec in get_group_layer_layouts(group).values()
+                spec for group in config.kv_cache_groups for spec in group.kv_cache_specs.values()
             ):
                 self._prefetch_shared_slots = _certified_shared_slots(config, caches)
             disjoint = _disjoint_buffer_owners(caches, self._prefetch_shared_slots)
@@ -448,7 +466,19 @@ class SharedPoolTransfer:
                 logger.info("Shared pool P prefix prefetch disabled for overlapping cache buffers")
         self._registered = True
 
-    def _register_group(self, gid, chunk_size, specs, caches, layouts, request_states, *, draft=False, store_tp=None):
+    def _register_group(
+        self,
+        gid,
+        chunk_size,
+        specs,
+        caches,
+        layouts,
+        request_states,
+        *,
+        draft=False,
+        store_tp=None,
+        is_circular=False,
+    ):
         if not specs:
             return
         worker = self.worker
@@ -464,7 +494,7 @@ class SharedPoolTransfer:
                 else worker._as_cache_tuple(value)
             )
         identity = KeyMetadata(worker.model_name, worker.tp_rank, 0, 0, gid)
-        if all(is_circular_kv_cache_spec(item) for item in specs.values()):
+        if is_circular:
             request_states[gid] = RequestStateLayout(
                 identity, specs, tensors, config.num_blocks, extra["cache_prefix"], worker.tp_rank
             )

@@ -322,7 +322,7 @@ def test_mla_nz_management_respects_hardware_profile(device_type, enable_mlapo, 
     impl.q_proj = SimpleNamespace()
     mark_fused_preprocess_weights(impl)
     expected_managed = (
-        device_type in (AscendDeviceType.A5, AscendDeviceType.A6)
+        device_type == AscendDeviceType.A5
         and scheme_type is AscendW8A8MXFP8DynamicLinearMethod
         and (enable_mlapo or fa_quant_layer)
     )

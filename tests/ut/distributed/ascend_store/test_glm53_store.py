@@ -442,7 +442,7 @@ class TestGLM53Store(unittest.TestCase):
             True,
             make_resolved_cache_config(workers[0][0].vllm_config, workers[0][0].kv_cache_config),
         )
-        scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [key in readable for key in keys]
+        scheduler.store_scheduler.exists.side_effect = lambda keys: [int(key in readable) for key in keys]
         hit_request = SimpleNamespace(
             request_id="hit", prompt_token_ids=[1] * 513, num_tokens=513, block_hashes=[block_hash]
         )

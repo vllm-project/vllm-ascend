@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
-from vllm_ascend.core.kv_cache_compat import LegacyMLAAttentionSpec as MLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
@@ -157,9 +156,9 @@ def test_full_and_partial_namespaces_cannot_alias():
 def test_target_keys_preserve_cache_group_across_tp(group_id):
     target, caches = mla(8, 0, True, group_id=group_id)
     spec = next(iter(target.specs.values()))
-    draft = SimpleNamespace(layer_names=["draft.layers.0.attn"], kv_cache_spec=replace(spec, is_draft=True))
-    assert target_group_specs(draft) == {}
-    target_group = SimpleNamespace(layer_names=list(caches), kv_cache_spec=spec)
+    draft = KVCacheGroup.from_layers({"draft.layers.0.attn": FullAttentionManager.layer_config(spec)})
+    assert target_group_specs(draft, {"draft.layers.0.attn"}) == {}
+    target_group = KVCacheGroup.from_layers(dict.fromkeys(caches, FullAttentionManager.layer_config(spec)))
     assert target_group_specs(target_group) == target.specs
     receiver, _ = mla(4, 1, False, group_id=group_id)
     other_group, _ = mla(4, 1, False, group_id=group_id + 1)
@@ -174,9 +173,9 @@ def test_target_keys_preserve_cache_group_across_tp(group_id):
 def test_draft_indexer_inherits_exact_main_owner_without_runner_changes():
     from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
-    main = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float32, is_draft=True)
+    main = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float32)
     indexer = AscendSFAIndexerCacheSpec(block_size=4, num_kv_heads=1, head_size=7, dtype=torch.int8)
-    tail = CircularBufferSpec(
+    tail = AttentionSpec(
         block_size=4,
         num_kv_heads=1,
         head_size=14,
@@ -185,17 +184,22 @@ def test_draft_indexer_inherits_exact_main_owner_without_runner_changes():
         dcp_sharded=False,
     )
     groups = [
-        SimpleNamespace(layer_names=["draft.layers.0.self_attn.attn"], kv_cache_spec=main),
-        SimpleNamespace(
-            layer_names=["draft.layers.0.self_attn.indexer.k_cache", "model.layers.0.self_attn.indexer.k_cache"],
-            kv_cache_spec=indexer,
+        KVCacheGroup.from_layers({"draft.layers.0.self_attn.attn": FullAttentionManager.layer_config(main)}),
+        KVCacheGroup.from_layers(
+            dict.fromkeys(
+                ("draft.layers.0.self_attn.indexer.k_cache", "model.layers.0.self_attn.indexer.k_cache"),
+                FullAttentionManager.layer_config(indexer),
+            )
         ),
-        SimpleNamespace(
-            layer_names=["draft.layers.0.self_attn.indexer.tail_cache", "model.layers.0.self_attn.indexer.tail_cache"],
-            kv_cache_spec=tail,
+        KVCacheGroup.from_layers(
+            dict.fromkeys(
+                ("draft.layers.0.self_attn.indexer.tail_cache", "model.layers.0.self_attn.indexer.tail_cache"),
+                CircularBufferManager.layer_config(tail),
+            )
         ),
     ]
-    draft = shared_draft_names(SimpleNamespace(kv_cache_groups=groups))
+    modules = {"draft.layers.0.self_attn.attn": SimpleNamespace(is_draft_layer=True)}
+    draft = shared_draft_names(SimpleNamespace(kv_cache_groups=groups), modules)
     assert draft == {
         "draft.layers.0.self_attn.attn",
         "draft.layers.0.self_attn.indexer.k_cache",
