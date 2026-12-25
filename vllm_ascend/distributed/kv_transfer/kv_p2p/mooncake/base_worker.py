@@ -35,9 +35,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.attention.kv_cache_compat import (
-    FullAttentionSpec,
     SlidingWindowMLASpec,
-    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
@@ -528,8 +526,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         """Resolve each physical component's shape and multi-head NHD flag together."""
         shape = tuple(cache.shape[1:])
         if (
-            is_circular
-            or not isinstance(spec, AttentionSpec)
+            not isinstance(spec, AttentionSpec)
             or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec))
         ):
             return shape, False

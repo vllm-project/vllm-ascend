@@ -23,11 +23,10 @@ from vllm.logger import logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path, make_zmq_socket
-from vllm.v1.core.single_type_kv_cache_manager import (
-    CircularBufferManager,
-    FullAttentionManager,
-    MambaManager,
-    SlidingWindowManager,
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, MLAAttentionSpec
 from zmq.constants import SocketOption, SocketType
@@ -643,8 +642,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             owner = (rank[2] * remote.pcp_size + rank[1]) % replicas
             local_group = (self.tp_rank * self.pcp_size + self.pcp_rank) // local_dcp_size
             return (0, 0, 1) if local_group == owner else None
-        if not isinstance(spec, AttentionSpec) or not issubclass(manager, (FullAttentionManager, SlidingWindowManager)):
-            raise ValueError(f"Unsupported Push cache spec: {type(spec).__name__} with {manager.__name__}")
+        if not isinstance(spec, AttentionSpec):
+            raise ValueError(f"Unsupported Push cache spec: {type(spec).__name__}")
         # Sliding-window suffix alignment does not intersect DCP stripes.
         if issubclass(manager, SlidingWindowManager) and (local_dcp_size > 1 or remote_dcp_size > 1):
             raise ValueError("Push DCP does not support sliding-window attention")
