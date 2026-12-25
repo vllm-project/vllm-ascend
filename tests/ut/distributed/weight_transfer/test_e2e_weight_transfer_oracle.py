@@ -40,7 +40,6 @@ from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     reference_signature,
 )
 
-CASE = QWEN35_CASE
 PORT = 8123
 GPU_MEMORY_UTILIZATION = 0.75
 
@@ -64,7 +63,7 @@ def _flag_map(args: list[str]) -> dict[str, str | bool]:
 def test_reference_and_lane_differ_only_in_the_load_path():
     lane = _flag_map(
         live_update_serve_args(
-            CASE,
+            QWEN35_CASE,
             backend="hccl",
             port=PORT,
             gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
@@ -72,7 +71,7 @@ def test_reference_and_lane_differ_only_in_the_load_path():
     )
     reference = _flag_map(
         reference_serve_args(
-            CASE,
+            QWEN35_CASE,
             port=PORT,
             gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
         )
@@ -82,16 +81,16 @@ def test_reference_and_lane_differ_only_in_the_load_path():
     # under the case's own model name and tokenizer.
     assert lane.pop("--load-format") == "dummy"
     assert lane.pop("--weight-transfer-config") == '{"backend": "hccl"}'
-    assert reference.pop("--tokenizer") == CASE.model
-    assert reference.pop("--served-model-name") == CASE.model
+    assert reference.pop("--tokenizer") == QWEN35_CASE.model
+    assert reference.pop("--served-model-name") == QWEN35_CASE.model
     assert "--load-format" not in reference
 
     assert lane == reference
 
 
 def test_reference_and_lane_share_the_measurement_conditions():
-    reference = _flag_map(reference_serve_args(CASE, port=PORT, gpu_memory_utilization=0.45))
-    lane = _flag_map(live_update_serve_args(CASE, backend="npu_ipc", port=PORT, gpu_memory_utilization=0.45))
+    reference = _flag_map(reference_serve_args(QWEN35_CASE, port=PORT, gpu_memory_utilization=0.45))
+    lane = _flag_map(live_update_serve_args(QWEN35_CASE, backend="npu_ipc", port=PORT, gpu_memory_utilization=0.45))
 
     # Everything that could move a logprob has to match, including the graph
     # mode and the NZ layout, or the comparison proves nothing.
@@ -160,16 +159,16 @@ def test_reference_signature_starts_one_server_per_measurement_conditions(refere
         patch.object(utils, "generation_signature", return_value=signature) as mock_generate,
     ):
         first = reference_signature(
-            MagicMock(case_id=CASE.id),
-            CASE,
+            MagicMock(case_id=QWEN35_CASE.id),
+            QWEN35_CASE,
             port=PORT,
             gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
             tensor_parallel_size=1,
             device_index=0,
         )
         second = reference_signature(
-            MagicMock(case_id=CASE.id),
-            CASE,
+            MagicMock(case_id=QWEN35_CASE.id),
+            QWEN35_CASE,
             port=PORT + 1,
             gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
             tensor_parallel_size=1,
@@ -177,8 +176,8 @@ def test_reference_signature_starts_one_server_per_measurement_conditions(refere
         )
         # A different memory budget is a different measurement condition.
         third = reference_signature(
-            MagicMock(case_id=CASE.id),
-            CASE,
+            MagicMock(case_id=QWEN35_CASE.id),
+            QWEN35_CASE,
             port=PORT + 2,
             gpu_memory_utilization=0.45,
             tensor_parallel_size=1,
@@ -193,7 +192,7 @@ def test_reference_signature_starts_one_server_per_measurement_conditions(refere
     assert mock_wait.call_count == 2
 
 
-@pytest.mark.parametrize("prompts", [CASE.prompts, ((1000, 1001, 1002),)])
+@pytest.mark.parametrize("prompts", [QWEN35_CASE.prompts, ((1000, 1001, 1002),)])
 @pytest.mark.parametrize("image_prompt", [False, True])
 def test_generation_signature_preserves_case_prompts_and_optional_image(prompts, image_prompt):
     client = MagicMock()
@@ -204,7 +203,7 @@ def test_generation_signature_preserves_case_prompts_and_optional_image(prompts,
     image_choice.message.content = "image"
     image_choice.logprobs.content = [MagicMock(logprob=-0.25)]
 
-    signature = utils.generation_signature(client, CASE.model, prompts=prompts, image_prompt=image_prompt)
+    signature = utils.generation_signature(client, QWEN35_CASE.model, prompts=prompts, image_prompt=image_prompt)
 
     expected = [("text", (-0.5,))] * len(prompts)
     if image_prompt:
@@ -216,7 +215,7 @@ def test_generation_signature_preserves_case_prompts_and_optional_image(prompts,
     if image_prompt:
         client.chat.completions.create.assert_called_once()
         request = client.chat.completions.create.call_args.kwargs
-        assert request["model"] == CASE.model
+        assert request["model"] == QWEN35_CASE.model
         assert request["messages"][0]["content"] == [
             {"type": "text", "text": utils.IMAGE_PROMPT},
             {"type": "image_url", "image_url": {"url": utils.IMAGE_DATA_URL}},

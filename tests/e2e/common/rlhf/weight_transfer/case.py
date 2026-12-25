@@ -667,8 +667,6 @@ DEEPSEEK_V4_MTP_CASE = DraftWeightUpdateCase(
     ),
 )
 
-DRAFT_MODEL_CASES = (QWEN3_EAGLE3_CASE, QWEN3_DFLASH_CASE, DEEPSEEK_V4_DSPARK_CASE, DEEPSEEK_V4_MTP_CASE)
-
 
 def pytest_model_cases(
     *,
