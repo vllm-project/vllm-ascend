@@ -1,0 +1,7 @@
+pr: 28115
+entries:
+  - category: feature
+    text: >-
+      Added GLM-5.4 text and multimodal target-model support on Ascend
+      for colocated inference with Loop attention.
+    model: GLM-5.4

@@ -1,4 +1,5 @@
 import math
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
@@ -7,7 +8,12 @@ from typing import Any
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    is_forward_context_available,
+    set_forward_context,
+)
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
@@ -623,6 +629,7 @@ class _ExtraForwardContextProxy:
         "num_accept_tokens",
         "in_profile_run",
         "padded_num_tokens",
+        "loop_pass",
     )
 
     def check_extra_attr(self, name: str):
@@ -655,3 +662,36 @@ class _ExtraForwardContextProxy:
 
 # usage: from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 _EXTRA_CTX = _ExtraForwardContextProxy()
+
+
+# Loop ("recurrent-depth") models replay one block of layers several times per
+# forward. Model implementations publish the replay in progress, so consumers
+# such as EPLB load recording can reason about passes without importing a
+# specific model package. The tag lives on the active forward context, which
+# the runner creates per forward, so it disappears with the forward and never
+# leaks into another one.
+@contextmanager
+def loop_pass(index: int) -> Iterator[None]:
+    """Tag the enclosed forward calls as loop replay ``index`` (0-based).
+
+    Outside a forward context there is no forward to tag and no layer run that
+    could observe it, so the block is a no-op rather than an error.
+    """
+    if index < 0:
+        raise ValueError("loop pass index must be non-negative")
+    if not is_forward_context_available():
+        yield
+        return
+    previous = _EXTRA_CTX.loop_pass
+    _EXTRA_CTX.loop_pass = index
+    try:
+        yield
+    finally:
+        _EXTRA_CTX.loop_pass = previous
+
+
+def current_loop_pass() -> int | None:
+    """Return the loop replay in progress, or ``None`` outside a loop block."""
+    if not is_forward_context_available():
+        return None
+    return _EXTRA_CTX.loop_pass

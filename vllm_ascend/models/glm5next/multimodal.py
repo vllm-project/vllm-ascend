@@ -17,7 +17,7 @@ from vllm.distributed import (
     parallel_state,
 )
 from vllm.distributed import utils as dist_utils
-from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.conv import Conv2dLayer, Conv3dLayer
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
@@ -110,7 +110,7 @@ class Glm5NextVisionMLP(nn.Module):
         self,
         in_features: int,
         hidden_features: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         bias: bool = True,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -136,7 +136,7 @@ class Glm5NextVisionMLP(nn.Module):
         self._gate_up_2d = _requires_2d_nz_input(self.gate_up_proj)
         self._down_2d = _requires_2d_nz_input(self.down_proj)
         # GLM-5.3-Flash clamps the vision SwiGLU gate/up unlike GLM-OCR/GLM-4V.
-        self.act_fn = SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
+        self.act_fn = SiluAndMul() if swiglu_limit is None else SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
 
     def forward(self, x: torch.Tensor):
         x, _ = _vision_projection(self.gate_up_proj, x, True) if self._gate_up_2d else self.gate_up_proj(x)
@@ -151,6 +151,7 @@ class Glm5NextVisionAttention(nn.Module):
         embed_dim: int,
         num_heads: int,
         projection_size: int,
+        attention_bias: bool = True,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
@@ -172,7 +173,7 @@ class Glm5NextVisionAttention(nn.Module):
             head_size=self.hidden_size_per_attention_head,
             total_num_heads=num_heads,
             total_num_kv_heads=num_heads,
-            bias=True,
+            bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj" if quant_config else f"{prefix}.qkv",
             disable_tp=use_data_parallel,
@@ -182,7 +183,7 @@ class Glm5NextVisionAttention(nn.Module):
             output_size=embed_dim,
             quant_config=quant_config,
             prefix=f"{prefix}.proj",
-            bias=True,
+            bias=attention_bias,
             disable_tp=use_data_parallel,
         )
 
@@ -262,8 +263,9 @@ class Glm5NextVisionBlock(nn.Module):
         dim: int,
         num_heads: int,
         mlp_hidden_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         norm_layer: partial[nn.Module] | None = None,
+        attention_bias: bool = True,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
@@ -276,6 +278,7 @@ class Glm5NextVisionBlock(nn.Module):
             embed_dim=dim,
             num_heads=num_heads,
             projection_size=dim,
+            attention_bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
@@ -313,7 +316,7 @@ class Glm5NextPatchMerger(nn.Module):
         self,
         d_model: int,
         context_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         quant_config: QuantizationConfig | None = None,
         bias: bool = False,
         prefix: str = "",
@@ -348,7 +351,7 @@ class Glm5NextPatchMerger(nn.Module):
             disable_tp=use_data_parallel,
         )
         # GLM-5.3-Flash also clamps the merger SwiGLU.
-        self.act_fn = SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
+        self.act_fn = SiluAndMul() if swiglu_limit is None else SiluAndMulWithClamp(swiglu_limit=swiglu_limit)
         self.extra_activation_func = nn.GELU()
 
     def forward(self, x: torch.Tensor):
@@ -380,6 +383,7 @@ class Glm5NextVisionTransformer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         input_norm: nn.Module | None = None,
+        apply_swiglu_limit: bool = True,
     ) -> None:
         super().__init__()
         self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
@@ -397,10 +401,12 @@ class Glm5NextVisionTransformer(nn.Module):
         self.spatial_merge_size = vision_config.spatial_merge_size
         self.out_hidden_size = vision_config.out_hidden_size
 
-        swiglu_limit = vision_config.swiglu_limit
-        if swiglu_limit is None:
-            swiglu_limit = text_config.swiglu_limit
-        assert swiglu_limit is not None, "GLM-5.3-Flash vision requires swiglu_limit (vision_config or text_config)"
+        swiglu_limit = None
+        if apply_swiglu_limit:
+            swiglu_limit = vision_config.swiglu_limit
+            if swiglu_limit is None:
+                swiglu_limit = text_config.swiglu_limit
+            assert swiglu_limit is not None, "GLM-5.3-Flash vision requires swiglu_limit (vision_config or text_config)"
 
         # Single construction pass — no abs-pos embeddings / post-conv norm (OCR delta).
         self.patch_embed = Glm5NextVisionPatchEmbed(
@@ -412,9 +418,10 @@ class Glm5NextVisionTransformer(nn.Module):
 
         norm_layer = partial(RMSNorm, eps=norm_eps)
         head_dim = self.hidden_size // self.num_heads
+        attention_bias = getattr(vision_config, "attention_bias", True)
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
-            max_position=_VISION_ROPE_MAX_POSITION,
+            max_position=_VISION_ROPE_MAX_POSITION if apply_swiglu_limit else 32768,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
         )
@@ -426,6 +433,7 @@ class Glm5NextVisionTransformer(nn.Module):
                     mlp_hidden_dim=vision_config.intermediate_size,
                     swiglu_limit=swiglu_limit,
                     norm_layer=norm_layer,
+                    attention_bias=attention_bias,
                     quant_config=quant_config,
                     prefix=f"{prefix}.blocks.{layer_idx}",
                 )
@@ -493,6 +501,15 @@ class Glm5NextVisionTransformer(nn.Module):
         max_grid_size = max(max(h, w) for _, h, w in grid_thw)
 
         cos, sin = self.rotary_pos_emb.get_cos_sin(max_grid_size)
+        if cos.shape[0] < max_grid_size:
+            # Single-strip encoder graph capture grids ([[1, m, budget * m]])
+            # can exceed the cached table length for very large token budgets;
+            # compute the rotary table directly instead of indexing out of bounds.
+            inv_freq = self.rotary_pos_emb._compute_inv_freq(self.rotary_pos_emb.base)
+            t = torch.arange(max_grid_size, device=inv_freq.device, dtype=torch.float)
+            freqs = torch.einsum("i,j -> ij", t, inv_freq)
+            cos = freqs.cos().to(device=cos.device, dtype=cos.dtype)
+            sin = freqs.sin().to(device=sin.device, dtype=sin.dtype)
 
         pos_ids = pos_ids.to(cos.device, non_blocking=True)
         cos_combined = cos[pos_ids].flatten(1)

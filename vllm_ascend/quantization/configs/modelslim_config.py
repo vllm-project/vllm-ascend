@@ -43,6 +43,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
@@ -185,6 +186,11 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
         "fused_qkvbfg_a_proj": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
+    },
+    "glm_loop": {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
     },
     "glm5_next_mtp": {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -788,6 +794,17 @@ class AscendModelSlimConfig(QuantizationConfig):
 
     def quant_prefix_mapper(self, model_type: str, prefix: str) -> str:
         self.model_type = model_type
+        if model_type in ("glm_loop", "glm_loop_text"):
+            vllm_config = get_current_vllm_config_or_none()
+            config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+            if config is not None and hasattr(config, "loop_physical_num_hidden_layers"):
+                layout = Glm54Layout.from_config(config)
+                prefix = re.sub(
+                    r"(layers\.)(\d+)(?=\.)",
+                    lambda match: f"{match[1]}{layout.physical_layer(int(match[2]))}",
+                    prefix,
+                    count=1,
+                )
         # Some model paths, e.g. qwen3-vl and qwen3_5_moe MTP drafter,
         # initialize lm_head with prefix="lm_head", while the quant description
         # key is mapped to "language_model.lm_head.weight".
@@ -806,25 +823,35 @@ class AscendModelSlimConfig(QuantizationConfig):
             )
             prefix = hf_to_vllm_mapper._map_name(prefix)
 
-        if model_type in ("glm5_next", "glm5_next_text"):
-            candidate = None
+        if model_type in ("glm5_next", "glm5_next_text", "glm_loop", "glm_loop_text"):
+            candidates: tuple[str, ...] = ()
             if prefix.startswith("language_model.model."):
-                candidate = prefix.replace(
-                    "language_model.model.",
-                    "model.language_model.",
-                    1,
+                candidates = (
+                    prefix.replace(
+                        "language_model.model.",
+                        "model.language_model.",
+                        1,
+                    ),
                 )
             elif prefix.startswith("language_model.lm_head"):
-                candidate = prefix.replace("language_model.lm_head", "lm_head", 1)
+                candidates = (prefix.replace("language_model.lm_head", "lm_head", 1),)
             elif prefix.startswith("model.layers."):
-                candidate = prefix.replace(
-                    "model.layers.",
-                    "language_model.model.layers.",
-                    1,
+                candidates = (
+                    prefix.replace(
+                        "model.layers.",
+                        "language_model.model.layers.",
+                        1,
+                    ),
+                    prefix.replace(
+                        "model.layers.",
+                        "model.language_model.layers.",
+                        1,
+                    ),
                 )
-            if candidate and not self._has_quant_weight(prefix):
-                if self._has_quant_weight(candidate):
-                    return candidate
+            if candidates and not self._has_quant_weight(prefix):
+                for candidate in candidates:
+                    if self._has_quant_weight(candidate):
+                        return candidate
 
         if model_type == "glm5_next_mtp" and prefix.startswith("model.layers."):
             candidate = prefix.replace(
@@ -865,7 +892,10 @@ class AscendModelSlimConfig(QuantizationConfig):
         # reads to pick its packing branch. Work on a private copy instead.
         self.packed_modules_mapping = deepcopy(self.packed_modules_mapping)
         # Only update packed_modules_mapping if the upstream model definition not satisfies our scenario.
-        mapping_model_type = "glm5_next" if model_type == "glm5_next_text" else model_type
+        mapping_model_type = {
+            "glm5_next_text": "glm5_next",
+            "glm_loop_text": "glm_loop",
+        }.get(model_type, model_type)
         if mapping_model_type in UPDATED_PACKED_MODULES_MAPPING:
             self.packed_modules_mapping.update(UPDATED_PACKED_MODULES_MAPPING[mapping_model_type])
         if model_type in ("kimi_k3", "kimi_linear"):
