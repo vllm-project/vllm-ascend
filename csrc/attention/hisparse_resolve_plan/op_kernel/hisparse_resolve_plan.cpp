@@ -17,7 +17,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_plan(
     GM_ADDR logical, GM_ADDR starts, GM_ADDR states, GM_ADDR source, GM_ADDR resident, GM_ADDR hot, GM_ADDR valid_rows,
     GM_ADDR lengths, GM_ADDR write_slots, GM_ADDR request_ids, GM_ADDR hostRows, GM_ADDR cachedTokens, GM_ADDR lru,
     GM_ADDR physical, GM_ADDR attention, GM_ADDR swap_host, GM_ADDR swap_device, GM_ADDR swap_counts, GM_ADDR stats,
-    GM_ADDR exchange, GM_ADDR refillPlan, GM_ADDR workspace, GM_ADDR tiling) {
+    GM_ADDR exchange, GM_ADDR refillPlan, GM_ADDR errors, GM_ADDR workspace, GM_ADDR tiling) {
   (void)workspace;
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIV_1_0);
@@ -47,6 +47,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_plan(
   params[SwapCounts] = reinterpret_cast<uintptr_t>(swap_counts);
   params[RefillPlan] = t.overlap ? reinterpret_cast<uintptr_t>(refillPlan) : 0;
   params[Stats] = reinterpret_cast<uintptr_t>(stats);
+  params[Errors] = reinterpret_cast<uintptr_t>(errors);
   params[Rows] = t.rows;
   params[NumStates] = t.numStates;
   params[SourceCols] = t.sourceCols;
@@ -62,10 +63,17 @@ extern "C" __global__ __aicore__ void hisparse_resolve_plan(
   params[Requests] = t.requests;
   params[Slots64] = t.slots64;
   params[HasWrites] = t.hasWrites;
+  params[MaxUnionRows] = t.maxUnionRows;
+  params[ResidentNullBlock] = static_cast<uint64_t>(t.residentNullBlock);
   if (TILING_KEY_IS(1)) {
     params[plan_team::CoresPerRequest] = t.coresPerRequest;
     params[plan_team::Capacity] = t.capacity;
     params[plan_team::Exchange] = reinterpret_cast<uintptr_t>(exchange);
+    const uint64_t summaryWords =
+        t.requests * t.coresPerRequest * (plan_team::SummaryWords + 2ULL * (t.capacity / 32ULL));
+    const uint64_t tokenOffset = summaryWords + static_cast<uint64_t>(AscendC::GetBlockIdx()) * plan_team::MaxHotSlots;
+    params[plan_team::ExchangeTokens] =
+        reinterpret_cast<uintptr_t>(reinterpret_cast<__gm__ int32_t*>(exchange) + tokenOffset);
     // Launch at most one hardware wave. Every AIV enters the same number
     // of barriers, including unused teams in the last round.
     const int blocks = AscendC::GetBlockNum();

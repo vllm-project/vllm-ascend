@@ -37,6 +37,7 @@ enum Field {
   SwapDevice,
   SwapCounts,
   Stats,
+  Errors,
   Rows,
   NumStates,
   SourceCols,
@@ -55,6 +56,8 @@ enum Field {
   FirstRow,
   RowLimit,
   RefillPlan,
+  MaxUnionRows,
+  ResidentNullBlock,
   StateIndex
 };
 
@@ -82,11 +85,31 @@ __simt_callee__ inline int physical_row(LocalWords pages, GlobalRows backing, in
   return global_physical_row(backing, columns, token);
 }
 
+__simt_callee__ inline int resident_physical_row(LocalWords pages, GlobalRows backing, int columns, int token,
+                                                 int capacity, int64_t nullBlock, bool& outOfBounds, int nHot) {
+  if (token < 0 || unsigned(token) >> 7 >= unsigned(columns)) return -1;
+  const int block = columns <= capacity ? pages[token >> 7] : backing[token >> 7];
+  if (block < 0 || int64_t(block) == nullBlock) return -1;
+  if (block > 0xffffff) {
+    outOfBounds = true;
+    return -1;
+  }
+  const int row = (block << 7) + (token & 127);
+  if (unsigned(row) >= unsigned(nHot)) {
+    outOfBounds = true;
+    return -1;
+  }
+  return row;
+}
+
 __simt_callee__ inline int count_prior_bits(unsigned mask, int i) { return __popc(mask & ((1U << (i & 31)) - 1)); }
 
 __simt_callee__ inline void clear_rows(Params params, int first, int end) {
+  const bool hasSwaps = params[SwapHost] != 0;
+  const bool hasCounts = params[SwapCounts] != 0;
+  const bool hasAttention = params[AttentionIndices] != 0;
   for (int row = first; row < end; ++row) {
-    if (threadIdx.x == 0) ((GlobalRows)params[SwapCounts])[row] = 0;
+    if (hasCounts && threadIdx.x == 0) ((GlobalRows)params[SwapCounts])[row] = 0;
     if (params[RefillPlan]) {
       GlobalRows plan = (GlobalRows)params[RefillPlan] + row * kRefillStride;
       if (threadIdx.x < kRefillTailWords) asc_stcg(plan + kTopK + threadIdx.x, int32_t{0});
@@ -94,10 +117,12 @@ __simt_callee__ inline void clear_rows(Params params, int first, int end) {
     }
     for (int col = threadIdx.x; col < kTopK; col += kThreads) {
       const int offset = row * kTopK + col;
-      ((GlobalRows)params[SwapHost])[offset] = -1;
-      ((GlobalRows)params[SwapDevice])[offset] = -1;
+      if (hasSwaps) {
+        ((GlobalRows)params[SwapHost])[offset] = -1;
+        ((GlobalRows)params[SwapDevice])[offset] = -1;
+      }
       ((GlobalRows)params[PhysicalIndices])[offset] = -1;
-      ((GlobalRows)params[AttentionIndices])[row * params[AttentionStride] + col] = -1;
+      if (hasAttention) ((GlobalRows)params[AttentionIndices])[row * params[AttentionStride] + col] = -1;
     }
   }
 }

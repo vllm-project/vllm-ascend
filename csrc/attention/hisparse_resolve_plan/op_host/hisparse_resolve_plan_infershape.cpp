@@ -8,16 +8,14 @@ namespace ops {
 static ge::graphStatus InferShape4HisparseResolvePlan(gert::InferShapeContext* context) {
   if (context == nullptr || context->GetInputShape(0) == nullptr) return ge::GRAPH_FAILED;
   const auto& logical = *context->GetInputShape(0);
-  for (size_t i = 3; i <= 6; ++i) {
-    auto* shape = context->GetOutputShape(i);
-    if (shape != nullptr) *shape = logical;
-  }
+  auto* physical = context->GetOutputShape(3);
+  if (physical != nullptr) *physical = logical;
   return ge::GRAPH_SUCCESS;
 }
 
 static ge::graphStatus InferDataType4HisparseResolvePlan(gert::InferDataTypeContext* context) {
   if (context == nullptr) return ge::GRAPH_FAILED;
-  for (size_t i = 0; i < 11; ++i) {
+  for (size_t i = 0; i < 12; ++i) {
     context->SetOutputDataType(i, i == 2 ? ge::DT_INT16 : i == 8 ? ge::DT_INT64 : ge::DT_INT32);
   }
   return ge::GRAPH_SUCCESS;

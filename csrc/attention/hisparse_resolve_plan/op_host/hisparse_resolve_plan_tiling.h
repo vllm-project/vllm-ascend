@@ -25,6 +25,8 @@ TILING_DATA_FIELD_DEF(uint64_t, ubBytes);
 TILING_DATA_FIELD_DEF(uint64_t, capacity);
 TILING_DATA_FIELD_DEF(uint64_t, coresPerRequest);
 TILING_DATA_FIELD_DEF(uint64_t, overlap);
+TILING_DATA_FIELD_DEF(uint64_t, maxUnionRows);
+TILING_DATA_FIELD_DEF(int64_t, residentNullBlock);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(HisparseResolvePlan, HisparseResolvePlanTilingData)

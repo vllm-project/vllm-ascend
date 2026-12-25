@@ -9,11 +9,25 @@ namespace optiling {
 namespace {
 constexpr int64_t kTopK = 2048;
 constexpr int64_t kPage = 128;
+constexpr int64_t kMaxFallbackTokensPerBlock = 16384;
 constexpr uint32_t kTeamUbBytes = 216 * 1024;
 constexpr uint64_t kDcacheBytes = 32 * 1024;
 
 enum Input : size_t { Logical, Starts, States, Source, Resident, Hot, ValidRows, Lengths, WriteSlots, RequestIds };
-enum Output : size_t { Tags, Shadow, Lru, Physical, Attention, SwapHost, SwapDevice, SwapCounts, Stats, Exchange, RefillPlan };
+enum Output : size_t {
+  Tags,
+  Shadow,
+  Lru,
+  Physical,
+  Attention,
+  SwapHost,
+  SwapDevice,
+  SwapCounts,
+  Stats,
+  Exchange,
+  RefillPlan,
+  Errors
+};
 enum Attribute : size_t {
   HostRows,
   HotRows,
@@ -25,8 +39,14 @@ enum Attribute : size_t {
   HotStride,
   AttentionStride,
   TeamSize,
+  MaxUnionRows,
+  ResidentNullBlock,
   AttributeCount
 };
+
+bool hasTensor(const gert::StorageShape* tensor) {
+  return tensor != nullptr && tensor->GetOriginShape().GetDimNum() != 0;
+}
 
 bool matrix(const gert::StorageShape* tensor, int64_t rows, int64_t cols) {
   if (tensor == nullptr) return false;
@@ -51,7 +71,8 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
   int64_t attrs[AttributeCount];
   for (size_t index = 0; index < AttributeCount; ++index) {
     const auto* value = context->GetAttrs()->GetInt(index);
-    OP_CHECK_IF(!value || (index < TeamSize && (*value <= 0 || *value > INT32_MAX)),
+    const bool allowSigned = (index == ResidentNullBlock);
+    OP_CHECK_IF(!value || (!allowSigned && index != TeamSize && (*value <= 0 || *value > INT32_MAX)),
                 OP_LOGE(name, "Missing or invalid attribute %zu.", index), return ge::GRAPH_FAILED);
     attrs[index] = *value;
   }
@@ -68,6 +89,8 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
   const int64_t capacity = tags->GetOriginShape().GetDim(1);
   OP_CHECK_IF(capacity < 4096 || capacity > 16384 || capacity % kTopK != 0,
               OP_LOGE(name, "Invalid Hot state capacity for HiSparse resolve plan."), return ge::GRAPH_FAILED);
+  OP_CHECK_IF(attrs[MaxUnionRows] < kTopK || attrs[MaxUnionRows] > capacity,
+              OP_LOGE(name, "Invalid maxUnionRows for HiSparse resolve plan."), return ge::GRAPH_FAILED);
   const int64_t requests = attrs[Requests];
   OP_CHECK_IF(rows < requests || rows > INT32_MAX / kTopK || states < requests || states > INT32_MAX / capacity ||
                   !matrix(logical, rows, kTopK) || attrs[LogicalStride] < kTopK || attrs[AttentionStride] < kTopK ||
@@ -96,17 +119,41 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
     OP_CHECK_IF(!matrix(context->GetOutputShape(index), states, capacity),
                 OP_LOGE(name, "Mismatched Hot state shapes."), return ge::GRAPH_FAILED);
   }
-  for (size_t index : {Physical, Attention, SwapHost, SwapDevice}) {
-    OP_CHECK_IF(!matrix(context->GetOutputShape(index), rows, kTopK),
-                OP_LOGE(name, "Index and refill tensors must match TopK."), return ge::GRAPH_FAILED);
+  OP_CHECK_IF(!matrix(context->GetOutputShape(Physical), rows, kTopK),
+              OP_LOGE(name, "Physical output must match TopK."), return ge::GRAPH_FAILED);
+
+  const auto* attention = context->GetOutputShape(Attention);
+  const bool hasAttention = hasTensor(attention);
+  OP_CHECK_IF(hasAttention && !matrix(attention, rows, kTopK),
+              OP_LOGE(name, "Attention output must match TopK."), return ge::GRAPH_FAILED);
+
+  const auto* swapHost = context->GetOutputShape(SwapHost);
+  const auto* swapDevice = context->GetOutputShape(SwapDevice);
+  const auto* swapCounts = context->GetOutputShape(SwapCounts);
+  const bool hasSwapHost = hasTensor(swapHost);
+  const bool hasSwapDevice = hasTensor(swapDevice);
+  const bool hasSwapCounts = hasTensor(swapCounts);
+  OP_CHECK_IF(hasSwapHost != hasSwapDevice || hasSwapHost != hasSwapCounts,
+              OP_LOGE(name, "All three compact HiSparse swap outputs must be provided together."),
+              return ge::GRAPH_FAILED);
+  if (hasSwapHost) {
+    OP_CHECK_IF(!matrix(swapHost, rows, kTopK) || !matrix(swapDevice, rows, kTopK) || !vectorAtLeast(swapCounts, rows),
+                OP_LOGE(name, "Invalid HiSparse swap output geometry."), return ge::GRAPH_FAILED);
   }
-  // Each participating AIV publishes a 16-word header and two bitsets.
-  const int64_t exchangeWords = requests * team * (16 + 2 * (capacity / 32));
-  OP_CHECK_IF(!vectorAtLeast(context->GetOutputShape(Exchange), exchangeWords),
-              OP_LOGE(name, "Insufficient space for HiSparse resolve plan peer summaries."), return ge::GRAPH_FAILED);
-  OP_CHECK_IF(
-      !vectorAtLeast(context->GetOutputShape(SwapCounts), rows) || !vectorAtLeast(context->GetOutputShape(Stats), 2),
-      OP_LOGE(name, "Invalid HiSparse resolve plan count buffers."), return ge::GRAPH_FAILED);
+
+  const auto* stats = context->GetOutputShape(Stats);
+  OP_CHECK_IF(hasTensor(stats) && !vectorAtLeast(stats, 2),
+              OP_LOGE(name, "Stats buffer must have at least two int64 elements."), return ge::GRAPH_FAILED);
+
+  const auto* errors = context->GetOutputShape(Errors);
+  OP_CHECK_IF(hasTensor(errors) && !matrix(errors, rows, 8),
+              OP_LOGE(name, "Errors buffer must have shape [rows, 8]."), return ge::GRAPH_FAILED);
+
+  const auto* plan = context->GetOutputShape(RefillPlan);
+  const bool overlap = hasTensor(plan);
+  OP_CHECK_IF(overlap && (!matrix(plan, rows, kTopK + 8) || !hasAttention),
+              OP_LOGE(name, "C8 overlap requires an attention view and a [rows, TopK + 8] refill plan."),
+              return ge::GRAPH_FAILED);
 
   platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
   const uint32_t cores = platform.GetCoreNumAiv();
@@ -118,13 +165,17 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
   // SyncAll requires simultaneous residency. Never split a team across rounds.
   OP_CHECK_IF(cores < team || context->SetScheduleMode(1) != ge::GRAPH_SUCCESS,
               OP_LOGE(name, "Cannot schedule a full HiSparse team."), return ge::GRAPH_FAILED);
-  const uint32_t blocks = std::min(requests, cores / team) * team;
+  const uint32_t blocks = std::min<int64_t>(requests, cores / team) * team;
+
+  // Each participating AIV publishes a 16-word header and two bitsets, plus
+  // per-hardware-block fallback token storage for >256K spans or >4096 unique tokens.
+  const int64_t exchangeWords =
+      requests * team * (16 + 2 * (capacity / 32)) + static_cast<int64_t>(blocks) * kMaxFallbackTokensPerBlock;
+  OP_CHECK_IF(!vectorAtLeast(context->GetOutputShape(Exchange), exchangeWords),
+              OP_LOGE(name, "Insufficient space for HiSparse resolve plan peer summaries and fallback tokens."),
+              return ge::GRAPH_FAILED);
 
   HisparseResolvePlanTilingData data;
-  const auto* plan = context->GetOutputShape(RefillPlan);
-  const bool overlap = matrix(plan, rows, kTopK + 8);
-  OP_CHECK_IF(!overlap && (!plan || plan->GetOriginShape().GetShapeSize() != 1),
-              OP_LOGE(name, "Expected a packed C8 plan or one unused word."), return ge::GRAPH_FAILED);
   data.set_overlap(overlap);
   data.set_rows(rows);
   data.set_numStates(states);
@@ -144,6 +195,8 @@ ge::graphStatus TileHisparseResolvePlan(gert::TilingContext* context) {
   data.set_ubBytes(ubBytes);
   data.set_capacity(capacity);
   data.set_coresPerRequest(team);
+  data.set_maxUnionRows(attrs[MaxUnionRows]);
+  data.set_residentNullBlock(attrs[ResidentNullBlock]);
   auto* raw = context->GetRawTilingData();
   auto* workspace = context->GetWorkspaceSizes(1);
   if (!raw || !workspace || raw->GetCapacity() < data.GetDataSize()) return ge::GRAPH_FAILED;

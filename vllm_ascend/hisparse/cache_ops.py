@@ -282,10 +282,11 @@ class HiSparseNPUOps:
         During replay, external tensors remain owned by the runtime/workspace.
         Callers must destroy graphs before releasing or rebinding those owners.
         """
-        if self.plan_inputs is not None:
-            assert workspace.resolve_plan is not None
-            workspace.resolve_plan.resolve(arguments, self.attention_block_stride, *self.plan_inputs)
-            return
+        if self.plan_inputs is not None and workspace.resolve_plan is not None:
+            if workspace.resolve_plan.try_resolve(
+                arguments, self.attention_block_stride, workspace.errors, *self.plan_inputs
+            ):
+                return
         rows, topk = arguments["global_indices"].shape
         plan = arguments["overlap_plan"]
         resolved = workspace.first_refs[: rows * topk].view(rows, topk) if plan is None else plan
@@ -321,6 +322,8 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.attention_capacity,
         )
+        if workspace.resolve_plan is not None:
+            workspace.resolve_plan.sync_after_fallback(arguments)
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts

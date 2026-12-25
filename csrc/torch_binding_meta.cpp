@@ -1609,9 +1609,10 @@ void hisparse_resolve_plan_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, int64_t,
-    const at::Tensor&, int64_t, const std::optional<at::Tensor>&) {}
+    const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    int64_t, int64_t, int64_t, int64_t, const at::Tensor&, int64_t,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, int64_t, int64_t) {}
 
 // hisparse_resolve_residency: fully in-place (all outputs are caller-owned
 // buffers annotated (a!) in the schema and the op returns nothing), so there

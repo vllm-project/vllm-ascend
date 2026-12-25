@@ -1,0 +1,11 @@
+pr: 27000
+entries:
+  - category: performance
+    text: >-
+      HiSparse decode on Ascend 950 (A5) now uses fused multi-core residency
+      planning automatically for 128-token paged KV caches with Top-K 2048 and
+      4K–16K Hot slots. On 8 × Ascend 950 GLM-5.2 125K decode with MTP3,
+      steady-state per-NPU throughput increased by 3.6%–9.3% and time per
+      output token decreased by 3.5%–8.5% across batch sizes 1–8 per NPU with
+      no configuration changes.
+    hardware: [A5]

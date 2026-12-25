@@ -18,7 +18,8 @@ enum Extra : int {
   UseSortedMerge,
   ActiveRows,
   UniqueCount,
-  TokenOwnerOff
+  TokenOwnerOff,
+  ExchangeTokens
 };
 static_assert(TokenOwnerOff < kDescriptorWords);
 // UB offsets are in 32-bit words relative to storage, after Params.
@@ -170,6 +171,86 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void scan_prefix_fallback(P
   }
 }
 
+// Guard against external Indexer outputs that violate the two-ascending-segment
+// or trailing -1 contract BEFORE calling hardware MrgSort (which raises vector
+// core exception 343 on unsorted segments). Valid two-segment rows finish in
+// one coalesced UB pass; non-conforming rows are bitonic-sorted in UB in place.
+__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void verify_or_sort_batch(LocalWords scratch, int batchStart,
+                                                                               int batchRows) {
+  constexpr int kMaxMrgSortToken = 1 << 22;
+  const int tid = threadIdx.x;
+  if (tid < 8) scratch[ScanTmp + 24 + tid] = 0;
+  asc_syncthreads();
+  for (int r = 0; r < batchRows; ++r) {
+    const int sp = scratch[ScanTmp + 4 * r + 1];
+    const int vl = scratch[ScanTmp + 4 * r + 2];
+    LocalWords rowPtr = scratch + (batchStart + r) * kTopK;
+    bool bad = false;
+    for (int c = tid; c < kTopK; c += kThreads) {
+      const int v = rowPtr[c];
+      if (c < vl) {
+        if (v < 0 || v >= kMaxMrgSortToken) {
+          bad = true;
+        } else if (c > 0 && c != sp) {
+          const int prev = rowPtr[c - 1];
+          if (prev < 0 || prev >= kMaxMrgSortToken || v < prev) bad = true;
+        }
+      } else if (v >= 0) {
+        bad = true;
+      }
+    }
+    if (asc_ballot(bad) && !(tid & 31)) scratch[ScanTmp + 24 + r] = 1;
+  }
+  asc_syncthreads();
+  int anyBad = 0;
+  for (int r = 0; r < batchRows; ++r) anyBad |= scratch[ScanTmp + 24 + r];
+  if (!anyBad) return;
+
+  LocalU32 buf = (LocalU32)(scratch + MergedPairs);
+  for (int r = 0; r < batchRows; ++r) {
+    if (!scratch[ScanTmp + 24 + r]) continue;
+    LocalWords rowPtr = scratch + (batchStart + r) * kTopK;
+    for (int c = tid; c < kTopK; c += kThreads) {
+      const int raw = rowPtr[c];
+      buf[c] = raw < 0 ? 0xffffffffU
+                       : ((uint32_t(raw & (kCutoffBit - 1)) << 1) | uint32_t((raw & kCutoffBit) != 0));
+    }
+    asc_syncthreads();
+    for (int k = 2; k <= kTopK; k <<= 1) {
+      for (int j = k >> 1; j > 0; j >>= 1) {
+        for (int idx = tid; idx < kTopK / 2; idx += kThreads) {
+          const int l = ((idx / j) * (2 * j)) + (idx % j);
+          const int rr = l + j;
+          const bool asc = ((l & k) == 0);
+          const uint32_t a = buf[l], b = buf[rr];
+          if ((a > b) == asc) {
+            buf[l] = b;
+            buf[rr] = a;
+          }
+        }
+        asc_syncthreads();
+      }
+    }
+    if (tid == 0) {
+      scratch[ValidColumns + batchStart + r] = 0;
+      scratch[ScanTmp + 4 * r + 1] = 0;
+      scratch[ScanTmp + 4 * r + 2] = 0;
+    }
+    asc_syncthreads();
+    for (int c = tid; c < kTopK; c += kThreads) {
+      const uint32_t key = buf[c];
+      if (key != 0xffffffffU && (c + 1 == kTopK || buf[c + 1] == 0xffffffffU)) {
+        const int newVl = c + 1;
+        scratch[ValidColumns + batchStart + r] = newVl;
+        scratch[ScanTmp + 4 * r + 1] = newVl;
+        scratch[ScanTmp + 4 * r + 2] = newVl;
+      }
+      rowPtr[c] = key == 0xffffffffU ? -1 : int((key >> 1) | ((key & 1U) << 30));
+    }
+    asc_syncthreads();
+  }
+}
+
 __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params params,
                                          AscendC::LocalTensor<float> storage, LocalWords scratch, int rows) {
   auto memI32 = storage.ReinterpretCast<int32_t>();
@@ -272,6 +353,23 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
       }
     }
 
+    // Wait for speculative Add + Adds + Cast<i64, i32> before verify_or_sort_batch
+    // inspects the segments (and reuses MergedPairs only if a row violates contract).
+    AscendC::PipeBarrier<PIPE_V>();
+    for (int r = 0; r < batchRows; ++r) {
+      scratch[ScanTmp + 4 * r + 1] = spArr[r];
+      scratch[ScanTmp + 4 * r + 2] = vlArr[r];
+    }
+    fence<AscendC::HardEvent::S_V>(pipe);
+    asc_vf_call<verify_or_sort_batch>(dim3(kThreads), scratch, batchStart, batchRows);
+    fence<AscendC::HardEvent::V_S>(pipe);
+    anyMerge = false;
+    for (int r = 0; r < batchRows; ++r) {
+      spArr[r] = scratch[ScanTmp + 4 * r + 1];
+      vlArr[r] = scratch[ScanTmp + 4 * r + 2];
+      if (spArr[r] < vlArr[r]) anyMerge = true;
+    }
+
     // For any unaligned split point ((sp & 3) != 0), stage ONLY the 1..3 leading
     // elements of segment 2 (with is_eq=1 in LSB) into 32B-aligned kTailStageBase + r * 8.
     // The 32B-aligned tail [spAlign..vl) gets +1 on even int32 words via masked Vector Adds
@@ -293,10 +391,7 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
       }
     }
     fence<AscendC::HardEvent::S_V>(pipe);
-    if (!anyMerge) { AscendC::PipeBarrier<PIPE_V>(); continue; }
-
-    // Wait for speculative Add + Adds + Cast<i64, i32> to complete.
-    AscendC::PipeBarrier<PIPE_V>();
+    if (!anyMerge) continue;
 
     // Tag even int32 keys of aligned segment-2 tails [spAlign..vl) with +1 (is_eq=1)
     // using masked Vector Adds (bitmask 0x5555... hits ONLY even int32 lanes, leaving
@@ -548,6 +643,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
   const int resCap = retainBoth ? 2048 : 8192;
   const bool ubTablesOnly = (devCols <= resCap && srcCols <= 8192);
   const int rowValidFlag = scratch[RowValid + row];
+  const int64_t nullBlock = int64_t(params[ResidentNullBlock]);
+  const bool hasOverlap = params[RefillPlan] != 0;
   const int mergeDstBase = (rows == 1 || rows > 4 ? MergedPairs : MergeScratch) + 2 * (offset - begin);
   if (ubTablesOnly) {
     LocalWords resTbl = scratch + resOff;
@@ -569,13 +666,17 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
           const unsigned pg = unsigned(token) >> 7;
           if (pg < unsigned(devCols)) {
             const int blk = resTbl[pg];
-            if (blk >= 1 && blk <= 0xffffff) physical = (blk << 7) + (token & 127);
+            if (blk >= 0 && int64_t(blk) != nullBlock) {
+              if (blk <= 0xffffff) physical = (blk << 7) + (token & 127);
+              if (hasOverlap && (blk > 0xffffff || unsigned(physical) >= unsigned(nHot))) __trap();
+            }
           }
           if (physical < 0 && pg < unsigned(srcCols)) {
             const int blk = hstTbl[pg];
-            if (blk >= 1 && blk <= 0xffffff) {
-              const int host = (blk << 7) + (token & 127);
-              needsHost = unsigned(host) < unsigned(nHost);
+            if (blk >= 1) {
+              const int host = blk <= 0xffffff ? (blk << 7) + (token & 127) : -1;
+              if (hasOverlap && (blk > 0xffffff || unsigned(host) >= unsigned(nHost))) __trap();
+              needsHost = host >= 0 && unsigned(host) < unsigned(nHost);
             }
           }
         }
@@ -601,14 +702,26 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
       const bool live = c >= begin && c < end && rowValidFlag;
       int raw = live ? scratch[pos] : -1;
       int token = raw < 0 ? -1 : raw & (kCutoffBit - 1);
-      int physical = physical_row(scratch + resOff, resident, devCols, token, resCap);
       bool current = writes && token >= base && token >= 0;
+      bool badResident = false;
+      int physical = current ? -1
+                             : resident_physical_row(scratch + resOff, resident, devCols, token, resCap, nullBlock,
+                                                     badResident, nHot);
       if (current) {
         int delta = token - base;
         physical = delta <= row ? scratch[Written + delta] : -1;
+      } else if (hasOverlap && badResident) {
+        __trap();
       }
-      int host = (!current && physical < 0) ? physical_row(scratch + hostPages, source, srcCols, token, 8192) : -1;
-      bool needsHost = !current && physical < 0 && unsigned(host) < unsigned(nHost);
+      int host = -1;
+      if (!current && physical < 0 && token >= 0 && unsigned(token) >> 7 < unsigned(srcCols)) {
+        const int blk = srcCols <= 8192 ? (scratch + hostPages)[token >> 7] : source[token >> 7];
+        if (blk >= 1) {
+          host = blk <= 0xffffff ? (blk << 7) + (token & 127) : -1;
+          if (hasOverlap && (blk > 0xffffff || unsigned(host) >= unsigned(nHost))) __trap();
+        }
+      }
+      bool needsHost = !current && physical < 0 && host >= 0 && unsigned(host) < unsigned(nHost);
       bool present = needsHost || unsigned(physical) < unsigned(nHot);
       unsigned strong = asc_ballot(present && raw < kCutoffBit), tie = asc_ballot(present && raw >= kCutoffBit);
       if (!lane) {
@@ -767,7 +880,11 @@ __simt_callee__ inline int index_sorted_tokens(Params params, LocalWords scratch
     bool head = (mask >> (i & 31)) & 1;
     int id = scratch[HeadRank + (i >> 5)] + count_prior_bits(mask, i) + head - 1;
     if (head) {
-      if (compact && total <= MaxCachedTokens) scratch[UniqueTokens + id] = key + low;
+      if (compact && total <= MaxCachedTokens) {
+        scratch[UniqueTokens + id] = key + low;
+      } else {
+        asc_stcg((GlobalRows)params[ExchangeTokens] + id, key + low);
+      }
       // The large index holds one base per 256-token group. A group
       // covers at most two pages and any live writes form a suffix.
       if (!i || q[2 * i - 1] < 0 || ((kDescendingKeyBase - q[2 * i - 2] - low) >> group) != (key >> group)) {
@@ -776,6 +893,7 @@ __simt_callee__ inline int index_sorted_tokens(Params params, LocalWords scratch
     }
     scratch[pos] = -2 - (id | (head ? SlotFlag : 0));
   }
+  if (!(compact && total <= MaxCachedTokens)) asc_threadfence();
   asc_syncthreads();
   return total;
 }
@@ -817,9 +935,16 @@ __simt_callee__ inline int index_token_bitmap(Params params, LocalWords scratch,
     int key = (token & ((1 << 21) - 1)) - low;
     int id = base[key >> 5] + count_prior_bits(bits[key >> 5], key);
     const bool isHead = token >= (1 << 21);
-    if (compactBitmap && total <= MaxCachedTokens && isHead) scratch[UniqueTokens + id] = key + low;
+    if (isHead) {
+      if (compactBitmap && total <= MaxCachedTokens) {
+        scratch[UniqueTokens + id] = key + low;
+      } else {
+        asc_stcg((GlobalRows)params[ExchangeTokens] + id, key + low);
+      }
+    }
     scratch[pos] = -2 - (id | (isHead ? SlotFlag : 0));
   }
+  if (!(compactBitmap && total <= MaxCachedTokens)) asc_threadfence();
   asc_syncthreads();
   return total;
 }
@@ -1120,9 +1245,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
       duplicates |= unsigned(s[SummaryWords + words + tid]);
     }
   }
+  if (!rank && tid < rows * 8 && params[Errors]) {
+    ((GlobalRows)params[Errors])[first * 8 + tid] = 0;
+  }
   // Fail closed for an invalid LRU slot. All peers have joined by
   // this point and the previous Hot state has not yet been modified.
   if (invalid) {
+    if (params[RefillPlan]) __trap();
+    if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = -1;
     if (!tid) params[StateIndex] = uint64_t(-1);
     return;
   }
@@ -1130,8 +1260,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
   GlobalRows hostRows = (GlobalRows)params[HostRowTags] + state * capacity;
   GlobalRows cachedTokens = (GlobalRows)params[CachedTokens] + state * capacity;
   auto order = (__gm__ int16_t*)params[Lru] + state * capacity;
-  GlobalRows src = (GlobalRows)params[SwapHost] + first * kTopK;
-  GlobalRows dst = (GlobalRows)params[SwapDevice] + first * kTopK;
+  const bool hasSwaps = params[SwapHost] != 0;
+  GlobalRows src = hasSwaps ? (GlobalRows)params[SwapHost] + first * kTopK : nullptr;
+  GlobalRows dst = hasSwaps ? (GlobalRows)params[SwapDevice] + first * kTopK : nullptr;
   int total;
   int prefix = exclusive_scan(scratch + ScanTmp, (__popc(hits) << 16) | __popc(duplicates), tid, total);
   scratch[PeerHit + tid] = hits;
@@ -1146,6 +1277,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
   const int unmatched = capacity - (total >> 16);
   const int reclaims = totalMisses > unmatched ? totalMisses - unmatched : 0;
   const int available = unmatched + reclaims;
+  const int usedSlots = ((total >> 16) - reclaims) + totalMisses;
+  if (usedSlots > int(params[MaxUnionRows])) {
+    if (params[RefillPlan]) __trap();
+    if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = usedSlots;
+    if (!tid) params[StateIndex] = uint64_t(-1);
+    return;
+  }
   // A short request may have unbacked trailing Hot pages. Require
   // backing only for selected hits and the actual victim prefix.
   if (scratch[Summary + MissingPage]) {
@@ -1160,6 +1298,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
     if (bad) asc_atomic_max(scratch + Summary + InvalidSlot, 1);
     asc_syncthreads();
     if (scratch[Summary + InvalidSlot]) {
+      if (params[RefillPlan]) __trap();
+      if (!rank && !tid && params[Errors]) ((GlobalRows)params[Errors])[first * 8] = -1;
       if (!tid) params[StateIndex] = uint64_t(-1);
       return;
     }
@@ -1209,34 +1349,36 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
       asc_stcg(order + out, int16_t(slot));
     }
   }
-  if (!rank && !tid) {
+  if (!rank && !tid && params[Stats]) {
     auto stats = (GlobalI64)params[Stats];
     asc_atomic_add(stats, int64_t(hostReferences) - totalMisses);
     asc_atomic_add(stats + 1, int64_t(totalMisses));
   }
-  if (rank == 0 && tid < rows) {
-    int left = totalMisses - tid * kTopK;
-    int n = left > 0 ? min_int(kTopK, left) : 0;
-    ((GlobalRows)params[SwapCounts])[first + tid] = n;
-  }
   // The scan is complete. Reuse its scratch for each query's local refill mask.
   unsigned lowMask = 0, highMask = 0;
   auto refillMask = (LocalU32)(scratch + ScanTmp);
-  const int totalSlots = rows * kTopK;
-  const int alignStart = (totalMisses + 3) & ~3;
-  if (rank == 0 && totalMisses + tid < alignStart && totalMisses + tid < totalSlots) {
-    asc_stcg(src + totalMisses + tid, int32_t{-1});
-    asc_stcg(dst + totalMisses + tid, int32_t{-1});
-  }
-  if (alignStart < totalSlots) {
-    auto src4 = (__gm__ int4*)src;
-    auto dst4 = (__gm__ int4*)dst;
-    const int4 neg1{-1, -1, -1, -1};
-    const int i4Start = alignStart >> 2;
-    const int i4End = totalSlots >> 2;
-    for (int i4 = i4Start + rank * kThreads + tid; i4 < i4End; i4 += teamSize * kThreads) {
-      asc_stcg(src4 + i4, neg1);
-      asc_stcg(dst4 + i4, neg1);
+  if (hasSwaps) {
+    if (rank == 0 && tid < rows && params[SwapCounts]) {
+      int left = totalMisses - tid * kTopK;
+      int n = left > 0 ? min_int(kTopK, left) : 0;
+      ((GlobalRows)params[SwapCounts])[first + tid] = n;
+    }
+    const int totalSlots = rows * kTopK;
+    const int alignStart = (totalMisses + 3) & ~3;
+    if (rank == 0 && totalMisses + tid < alignStart && totalMisses + tid < totalSlots) {
+      asc_stcg(src + totalMisses + tid, int32_t{-1});
+      asc_stcg(dst + totalMisses + tid, int32_t{-1});
+    }
+    if (alignStart < totalSlots) {
+      auto src4 = (__gm__ int4*)src;
+      auto dst4 = (__gm__ int4*)dst;
+      const int4 neg1{-1, -1, -1, -1};
+      const int i4Start = alignStart >> 2;
+      const int i4End = totalSlots >> 2;
+      for (int i4 = i4Start + rank * kThreads + tid; i4 < i4End; i4 += teamSize * kThreads) {
+        asc_stcg(src4 + i4, neg1);
+        asc_stcg(dst4 + i4, neg1);
+      }
     }
   }
   asc_syncthreads();
@@ -1261,8 +1403,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
         scratch[UniqueTokens + i] = host;
         asc_stcg(cachedTokens + slot, token);
         asc_stcg(hostRows + slot, host);
-        asc_stcg(src + j, host);
-        asc_stcg(dst + j, value);
+        if (hasSwaps) {
+          asc_stcg(src + j, host);
+          asc_stcg(dst + j, value);
+        }
       }
     }
     asc_syncthreads();
@@ -1271,7 +1415,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
   if (row < rows) {
     const int begin = scratch[BeginCol + row], end = rank == teamSize - 1 ? kTopK : scratch[EndCol + row];
     GlobalRows physical = (GlobalRows)params[PhysicalIndices] + (first + row) * kTopK;
-    GlobalRows attention = (GlobalRows)params[AttentionIndices] + (first + row) * params[AttentionStride];
+    GlobalRows attention = params[AttentionIndices]
+                               ? (GlobalRows)params[AttentionIndices] + (first + row) * params[AttentionStride]
+                               : nullptr;
     const bool hasPlan = params[RefillPlan] != 0;
     GlobalRows plan = hasPlan ? (GlobalRows)params[RefillPlan] + (first + row) * kRefillStride : nullptr;
     const int blockStride = params[AttentionBlockStride];
@@ -1301,8 +1447,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
         const int dest = value < 0 ? kTopK - 1 - col + aboveRank + tieRank
                                    : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
         const int packed = value < 0 ? -1 : (value >> 7) * blockStride + (value & 127);
-        asc_stcg(physical + col, value);
-        asc_stcg(attention + dest, packed);
+        asc_stcg(physical + dest, value);
+        if (attention) asc_stcg(attention + dest, packed);
         if (hasPlan) {
           asc_stcg(plan + dest, value < 0 ? -1 : route);
           if (value >= 0 && route != -1) {
@@ -1314,26 +1460,29 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
         }
       }
     } else {
-      GlobalRows logical = (GlobalRows)params[LogicalIndices] + (first + row) * params[LogicalStride];
+      GlobalRows exchangeTokens = (GlobalRows)params[ExchangeTokens];
       for (int col = colInit; col < end; col += colStep) {
         const int i = row * kTopK + col;
         int value = scratch[i];
         int route = -1;
         if (value < -1) {
           const int taggedId = -2 - value;
-          const int assignment = tokenOwner[taggedId & SlotMask];
+          const int id = taggedId & SlotMask;
+          const int assignment = tokenOwner[id];
           const int j = missOffset - 1 - assignment;
           const int slot = assignment < 0 ? victims[j] : snapshot[assignment] & SlotMask;
           value = local_physical_row(scratch + HotPages, slot, 0);
           if (assignment < 0 && (hasPlan || (taggedId & SlotFlag))) {
-            const int token = logical[col] & (kCutoffBit - 1);
+            const int token = asc_ldcg(exchangeTokens + id);
             const int host = global_physical_row(source, params[SourceCols], token);
             route = (taggedId & SlotFlag) ? host : -2 - host;
             if (taggedId & SlotFlag) {
               asc_stcg(cachedTokens + slot, token);
               asc_stcg(hostRows + slot, host);
-              asc_stcg(src + j, host);
-              asc_stcg(dst + j, value);
+              if (hasSwaps) {
+                asc_stcg(src + j, host);
+                asc_stcg(dst + j, value);
+              }
             }
           }
           if (unsigned(value) >= params[HotRows]) value = -1;
@@ -1346,8 +1495,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
         const int dest = value < 0 ? kTopK - 1 - col + aboveRank + tieRank
                                    : ((tie >> (col & 31)) & 1U ? aboveCount + tieRank : aboveRank);
         const int packed = value < 0 ? -1 : (value >> 7) * blockStride + (value & 127);
-        asc_stcg(physical + col, value);
-        asc_stcg(attention + dest, packed);
+        asc_stcg(physical + dest, value);
+        if (attention) asc_stcg(attention + dest, packed);
         if (hasPlan) {
           asc_stcg(plan + dest, value < 0 ? -1 : route);
           if (value >= 0 && route != -1) {

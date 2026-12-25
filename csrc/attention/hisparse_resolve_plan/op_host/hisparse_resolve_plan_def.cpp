@@ -10,6 +10,9 @@ class HisparseResolvePlan : public OpDef {
     auto required = [&ndFormat](auto& param, ge::DataType dtype = ge::DT_INT32) -> auto& {
       return param.ParamType(REQUIRED).DataType({dtype, dtype}).Format(ndFormat).UnknownShapeFormat(ndFormat);
     };
+    auto optional = [&ndFormat](auto& param, ge::DataType dtype = ge::DT_INT32) -> auto& {
+      return param.ParamType(OPTIONAL).DataType({dtype, dtype}).Format(ndFormat).UnknownShapeFormat(ndFormat);
+    };
     required(Input("logical")).IgnoreContiguous();
     required(Input("starts"));
     required(Input("states"));
@@ -17,11 +20,7 @@ class HisparseResolvePlan : public OpDef {
       required(Input(table)).IgnoreContiguous();
     }
     required(Input("valid_rows"));
-    Input("lengths")
-        .ParamType(OPTIONAL)
-        .DataType({ge::DT_INT32, ge::DT_INT32})
-        .Format(ndFormat)
-        .UnknownShapeFormat(ndFormat);
+    optional(Input("lengths"));
     Input("write_slots")
         .ParamType(OPTIONAL)
         .DataType({ge::DT_INT32, ge::DT_INT64})
@@ -29,8 +28,9 @@ class HisparseResolvePlan : public OpDef {
         .UnknownShapeFormat(ndFormat);
     required(Input("request_ids"));
 
-    for (const char* attr : {"hostRows", "hotRows", "attentionBlockStride", "requests", "logicalStride", "sourceStride",
-                             "residentStride", "hotStride", "attentionStride", "teamSize"}) {
+    for (const char* attr :
+         {"hostRows", "hotRows", "attentionBlockStride", "requests", "logicalStride", "sourceStride", "residentStride",
+          "hotStride", "attentionStride", "teamSize", "maxUnionRows", "residentNullBlock"}) {
       Attr(attr).AttrType(REQUIRED).Int();
     }
 
@@ -38,13 +38,14 @@ class HisparseResolvePlan : public OpDef {
     required(Output("shadow"));
     required(Output("lru"), ge::DT_INT16);
     required(Output("physical"));
-    required(Output("attention")).IgnoreContiguous();
-    required(Output("swap_host"));
-    required(Output("swap_device"));
-    required(Output("swap_counts"));
-    required(Output("stats"), ge::DT_INT64);
+    optional(Output("attention")).IgnoreContiguous();
+    optional(Output("swap_host"));
+    optional(Output("swap_device"));
+    optional(Output("swap_counts"));
+    optional(Output("stats"), ge::DT_INT64);
     required(Output("exchange"));
-    required(Output("refill_plan"));
+    optional(Output("refill_plan"));
+    optional(Output("errors"));
 
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true)
