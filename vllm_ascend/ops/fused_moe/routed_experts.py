@@ -611,8 +611,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         # Eligibility must agree across ranks, including padded or empty local batches.
         cfg = self.moe_config
         scheme = getattr(self.quant_method, "quant_method", None)
+        fp4 = getattr(torch_npu, "float4_e2m1fn_x2", None)
         return (
             self.quant_type == QuantType.W4A4MXFP
+            and fp4 is not None
             and isinstance(comm, AllGatherCommImpl)
             and isinstance(comm.prepare_finalize, PrepareAndFinalizeWithAllGather)
             and not cfg.is_sequence_parallel
@@ -643,7 +645,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and hidden_states.shape[1] % 64 == 0
             and self.router.is_fused_supported(router_logits)
             and callable(getattr(scheme, "_quant_hidden_states", None))
-            and getattr(scheme, "act_quant_type", None) == torch_npu.float4_e2m1fn_x2
+            and getattr(scheme, "act_quant_type", None) == fp4
         )
 
     def _can_route_on_owner(self, moe_comm_method, enable_force_load_balance: bool) -> bool:

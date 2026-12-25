@@ -422,6 +422,7 @@ def _make_mxfp4_owner_layer(monkeypatch, pcp_size):
     scheme = layer.quant_method.quant_method
     scheme._quant_hidden_states = Mock()
     scheme.quant_type = QuantType.W4A4MXFP
+    monkeypatch.setattr(routed_experts_module.torch_npu, "float4_e2m1fn_x2", object(), raising=False)
     scheme.act_quant_type = routed_experts_module.torch_npu.float4_e2m1fn_x2
     monkeypatch.setattr(routed_experts_module, "get_forward_context", lambda: SimpleNamespace())
     monkeypatch.setattr(routed_experts_module, "get_moe_comm_method", lambda *args: method)
@@ -440,7 +441,9 @@ def _make_mxfp4_owner_layer(monkeypatch, pcp_size):
     return layer, method
 
 
-@pytest.mark.parametrize("case", ["pcp_padding", "wrong_ep", "sequence_parallel", "hash", "grouped", "lora", "draft"])
+@pytest.mark.parametrize(
+    "case", ["pcp_padding", "wrong_ep", "sequence_parallel", "hash", "grouped", "lora", "draft", "no_fp4"]
+)
 def test_mxfp4_prefill_falls_back(monkeypatch, case):
     layer, method = _make_mxfp4_owner_layer(monkeypatch, pcp_size=2)
     if case == "pcp_padding":
@@ -455,6 +458,9 @@ def test_mxfp4_prefill_falls_back(monkeypatch, case):
         layer.router.num_expert_group = 2
     elif case == "draft":
         pf._EXTRA_CTX.is_draft_model = True
+    elif case == "no_fp4":
+        monkeypatch.delattr(routed_experts_module.torch_npu, "float4_e2m1fn_x2")
+        layer.quant_method.quant_method.act_quant_type = None
     hidden = torch.ones(1, 64, dtype=torch.bfloat16)
     assert not layer._can_gather_mxfp4_prefill(method, hidden, torch.ones(1, 8), object() if case == "lora" else None)
 
@@ -468,6 +474,8 @@ def test_mxfp4_owner_prefill_gathers_one_packed_row_per_padded_token(monkeypatch
     padded = torch.nn.functional.pad(hidden, (0, 0, 0, 2 - local_tokens))
     packed = padded[:, ::2].byte()
     scales = torch.tensor([[[1, 2]], [[3, 4]]], dtype=torch.uint8)
+    if local_tokens == 2:
+        scales = torch.tensor([1, 3], dtype=torch.uint8)
     weights = torch.tensor([[0.25, 0.75], [0.125, 0.875]])
     ids = torch.tensor([[7, 1], [2, 3]], dtype=torch.int32)
 

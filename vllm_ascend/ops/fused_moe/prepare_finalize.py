@@ -474,7 +474,7 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         group = get_ep_group() if self.flat_ep else self.moe_config.dp_group
         fields = (packed, scales, weights, ids)
         # Byte views preserve FP4 pairs, E8M0 scales and integer IDs without a common numeric cast.
-        rows = [x.flatten(1).contiguous().view(torch.uint8) for x in fields]
+        rows = [x.reshape(x.shape[0], -1).contiguous().view(torch.uint8) for x in fields]
         gathered = group.all_gather(torch.cat(rows, dim=1), dim=0)
         chunks = gathered.split([x.shape[1] for x in rows], dim=1)
         packed, scales, weights, ids = (
