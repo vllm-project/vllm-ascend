@@ -437,12 +437,13 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
         super().__init__(vllm_config, *args, **kwargs)
         spec = vllm_config.speculative_config
         self._draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+        self._original_token_budget: int | None = None
         if self.need_mamba_block_aligned_split and self._draft_slots:
-            # The inherited splitter allows sub-block progress only when a full
-            # block cannot fit, even with just one request in the batch.
-            self.max_num_scheduled_tokens = min(
-                self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens - self._draft_slots
-            )
+            capacity = self.scheduler_config.max_num_batched_tokens - self._draft_slots
+            if capacity < self.cache_config.block_size <= self.max_num_scheduled_tokens:
+                # Allow sub-block progress without cutting off KV-only loads.
+                self._original_token_budget = self.max_num_scheduled_tokens
+                self.max_num_scheduled_tokens = capacity
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
@@ -473,7 +474,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
-        token_budget = self.max_num_scheduled_tokens
+        token_budget = self._original_token_budget or self.max_num_scheduled_tokens
         draft_slots = self._draft_slots
         input_budget = self.scheduler_config.max_num_batched_tokens
         max_request_tokens = min(token_budget, input_budget - draft_slots)
@@ -822,8 +823,6 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     step_skipped_waiting.appendleft(request_to_skip)
 
             while (self.waiting or self.kv_holding_waiting) and token_budget > 0:
-                if input_budget <= draft_slots:
-                    break
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
@@ -1023,6 +1022,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     # compute to a cadence-aligned step.
                     break
                 else:
+                    if input_budget <= draft_slots:
+                        break
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
