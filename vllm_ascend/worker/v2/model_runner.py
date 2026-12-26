@@ -392,6 +392,25 @@ class NPUModelRunner(GPUModelRunner):
                     # Ascend's verified GEMM input rank and the new 2D logits.
                     classifier.__class__ = type("ClassifierWithReshape", (ClassifierWithReshape, type(classifier)), {})
 
+        if (
+            self.is_pooling_model
+            and not self.model_config.enforce_eager
+            and self.parallel_config.world_size == 1
+            and self.vllm_config.lora_config is None
+            and self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        ):
+            from vllm_ascend.device.device_config import get_ascend_device_type
+            from vllm_ascend.device.hardware import AscendDeviceType
+
+            if get_ascend_device_type() == AscendDeviceType.A5:
+                from vllm.model_executor.models.clef_joint_schema import JointSchemaHead
+
+                from vllm_ascend.worker.v2.decision_graph import HeadReplay
+
+                for module in self.model.modules():
+                    if isinstance(module, JointSchemaHead):
+                        module.forward = HeadReplay(module.forward)
+
         expert_offload.initialize(self)
 
         # In cudagraph modes the dumper must be started before graph capture so
