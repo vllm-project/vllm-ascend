@@ -1,0 +1,11 @@
+pr: 28581
+entries:
+  - category: bugfix
+    text: >-
+      Fixed EPLB discarding idle-DP expert load counts on Ascend A5
+      operator-counted MoE paths (FusedMC2, MC2, and All2All) without adding
+      per-step device-to-host synchronization: previously the pre-allocated
+      AllGather sentinel tensor bypassed idle-DP load preservation, skewing
+      balancedness metrics toward 1/EP and triggering repeated false
+      rearrangements under sparse DP traffic. No configuration change is
+      required.

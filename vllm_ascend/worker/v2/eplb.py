@@ -256,6 +256,7 @@ class AscendEPLBController(EPLBController):
                 return
         if supports_allgather:
             state._uses_phase_filter = self.mode != "static" and self.load_collection_phase != "all"
+            state.reset_step_allgather()
             if state.allgather_record_tensor is not None:
                 state.allgather_record_tensor.fill_(-1)
         # AllGather needs source validity; other paths use operator counts.
@@ -321,12 +322,15 @@ class AscendEPLBController(EPLBController):
                 self.suppressed = was_suppressed
             return
         was_recording = state._should_record_value
+        was_allgather = state._step_used_allgather
         state._should_record_value = False
+        state._step_used_allgather = False
         try:
             with super().suppress():
                 yield
         finally:
             state._should_record_value = was_recording
+            state._step_used_allgather = was_allgather
 
     # The two supported upstream revisions intentionally expose different signatures.
     def setup_from_mapping(
