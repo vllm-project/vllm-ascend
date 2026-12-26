@@ -26,8 +26,8 @@ so callers fall back to the standard request path with identical semantics.
 
 from __future__ import annotations
 
-from functools import lru_cache
 import logging
+from functools import lru_cache
 from typing import Any, NamedTuple
 
 import vllm_ascend.envs as envs_ascend
