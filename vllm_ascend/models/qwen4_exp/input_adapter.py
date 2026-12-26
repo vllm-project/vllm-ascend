@@ -239,13 +239,22 @@ class Qwen4ExpPreparedInputAdapter:
         metadata: dict[str, Any],
         *,
         full_graph: bool,
+        allow_grouped_prefill: bool = True,
     ) -> None:
-        """Attach QSA schedules to model metadata before graph replay."""
+        """Prepare QSA schedules for the current eager step or graph replay."""
         prepared_this_step: dict[tuple[object, ...], Any] = {}
+        grouped_owners: dict[int, tuple[Any, list[torch.Tensor | None]]] = {}
         for layer in self._layers:
             main = metadata.get(layer.layer_name)
             raw = metadata.get(layer.indexer.raw_key_cache.prefix)
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
+            grouped = getattr(main, "c8_prefill_kv_length", None) is not None
+            owners = None
+            if grouped and not getattr(layer, "is_mtp_qsa", False) and not getattr(layer.indexer, "skip_topk", False):
+                # MRV2 can bind several layer names to the same metadata object.
+                # Keep a missing or ineligible member visible to the final check.
+                owners = grouped_owners.setdefault(id(main), (main, []))[1]
+                owners.append(None)
             if main is None or raw is None or compressed is None:
                 continue
             if getattr(main, "qsa_dcp_batches", None) is not None:
@@ -261,15 +270,35 @@ class Qwen4ExpPreparedInputAdapter:
                 full_graph=full_graph,
                 prepared_this_step=prepared_this_step,
             )
-            # Mixed Prefill/Decode dispatch slices GBSA rows dynamically.  Keep
-            # its existing per-span fallback; the hot decode-only path has no
-            # host request plan and can safely reuse one prepared schedule.
-            # HiSparse prepares GBSA against the pages produced by the connector.
-            if (
-                getattr(main, "qsa_request_plan", None) is None
-                and getattr(main, "c8_prefill_kv_length", None) is None
-                and getattr(layer, "hisparse_cache", None) is None
-            ):
+            # Mixed batches keep their per-span fallback. HiSparse needs the
+            # connector's pages. Decode and eligible grouped prefill can reuse
+            # a schedule within this call, without sharing any layer's indices.
+            if getattr(main, "qsa_request_plan", None) is None and getattr(layer, "hisparse_cache", None) is None:
+                if grouped:
+                    # A grouped INT8 prefill has one complete query segment, even
+                    # when the request already has a cached prefix. Its KV length
+                    # is not its query width. Keep the native per-layer fallback
+                    # for draft, graph and sharded layouts.
+                    rows = int(main.num_actual_tokens)
+                    if (
+                        full_graph
+                        or not allow_grouped_prefill
+                        or owners is None
+                        or layer_kv_format(layer) is not QSAKVCacheFormat.INT8_C8
+                        or getattr(raw, "pcp_context", None) is not None
+                        or getattr(main, "qsa_graph_query_offsets", None) is not None
+                        or getattr(main, "qsa_idle_eager", False)
+                        or rows <= 0
+                        or rows != getattr(main, "max_query_len", None)
+                        or raw.seq_lens.shape[0] != 1
+                        or main.block_table.shape[0] != 1
+                    ):
+                        continue
+                    device = raw.logical_positions.device
+                    key = ("c8_grouped_offsets", device, rows)
+                    if key not in prepared_this_step:
+                        prepared_this_step[key] = torch.arange(0, rows + 1, rows, dtype=torch.int64, device=device)
+                    main.qsa_request_cu_q = prepared_this_step[key]
                 self._prepare_gbsa(
                     layer,
                     main,
@@ -278,6 +307,14 @@ class Qwen4ExpPreparedInputAdapter:
                     kv_format=layer_kv_format(layer),
                     prepared_this_step=prepared_this_step,
                 )
+                if owners is not None:
+                    owners[-1] = main.qsa_c8_gbsa_metadata
+
+        for main, schedules in grouped_owners.values():
+            # _prepare_gbsa returns the same object only on a matching step-local
+            # signature. A shared consumer slot cannot hold conflicting schedules.
+            if schedules[0] is None or any(s is not schedules[0] for s in schedules):
+                main.qsa_c8_gbsa_metadata = None
 
     def _prepare_qli_read_table(
         self, layer: Any, main: Any, compressed: Any, prepared_this_step: dict[tuple[object, ...], Any]

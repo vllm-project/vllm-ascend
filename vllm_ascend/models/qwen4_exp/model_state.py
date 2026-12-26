@@ -186,7 +186,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 ubatch_idx=ubatch_idx,
                 model_specific_attn_metadata=model_specific_attn_metadata,
             )
-        self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
+        self.qsa_prepared_input_adapter.prepare_attention_metadata(
+            metadata,
+            full_graph=full_graph,
+            allow_grouped_prefill=cudagraph_mode == CUDAGraphMode.NONE,
+        )
         return metadata
 
     def _uses_global_mamba_pcp(self) -> bool:
