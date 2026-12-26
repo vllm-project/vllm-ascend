@@ -173,7 +173,9 @@ class AscendFlashAttentionBackend(AscendAttentionBackend):
     def supports_pcp(cls) -> bool:
         return True
 
-    get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
+    @classmethod
+    def get_dense_kv_cache_layout(cls, spec, layout):
+        return AscendAttentionBackend.get_dense_kv_cache_layout(spec, layout)
 
     @staticmethod
     def get_supported_head_sizes():

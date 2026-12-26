@@ -22,7 +22,9 @@ from .weights import layer_weights, shared_weights
 
 
 class AscendInkling2AttentionBackend(AscendAttentionBackend):
-    get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
+    @classmethod
+    def get_dense_kv_cache_layout(cls, spec, layout):
+        return AscendAttentionBackend.get_dense_kv_cache_layout(spec, layout)
 
 
 class AscendInkling2DecoderLayer(nn.Module):
