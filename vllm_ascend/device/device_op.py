@@ -270,6 +270,14 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
+    def rms_norm_dynamic_quant(
+        x: torch.Tensor, weight: torch.Tensor, *, epsilon: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from cann_ops_nn import rms_norm_dynamic_quant
+
+        return rms_norm_dynamic_quant(x, weight, epsilon=epsilon)
+
+    @staticmethod
     def apply_partial_rotary_inplace(x, cos, sin, *, start, end, inverse=False):
         """Adapt rank and inverse-RoPE arguments without copying the destination."""
         work = x.unsqueeze(-2) if x.ndim == 2 else x

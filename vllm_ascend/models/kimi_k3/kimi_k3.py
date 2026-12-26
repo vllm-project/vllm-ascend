@@ -94,6 +94,7 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
@@ -216,7 +217,7 @@ def _use_attn_res_prefill_cache() -> bool:
 
 
 class AscendKimiRoutedOutputTransform(KimiRoutedOutputTransform):
-    """Fuse latent RMSNorm with A5 MXFP8 or A3 per-token INT8 quantization."""
+    """Fuse latent RMSNorm with A5 MXFP8 or A2/A3 per-token INT8 quantization."""
 
     def __init__(self, norm: RMSNorm | None, up_proj: ReplicatedLinear) -> None:
         super().__init__(norm, up_proj)
@@ -225,7 +226,6 @@ class AscendKimiRoutedOutputTransform(KimiRoutedOutputTransform):
         ) and hasattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant")
         self._supports_int8_norm_fusion = (
             get_current_hardware_profile().supports(HardwareCapability.RMS_NORM_DYNAMIC_QUANT)
-            and hasattr(torch.ops._C_ascend, "npu_rms_norm_dynamic_quant")
             and get_current_vllm_config().lora_config is None
         )
 
@@ -265,7 +265,7 @@ class AscendKimiRoutedOutputTransform(KimiRoutedOutputTransform):
         ):
             # The existing INT8 kernel quantizes the FP32 norm result without
             # the split path's intermediate BF16/FP16 rounding.
-            quantized, scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
+            quantized, scale = DeviceOperator.rms_norm_dynamic_quant(
                 hidden_states, self.norm.weight, epsilon=self.norm.variance_epsilon
             )
             hidden_states, _ = self.up_proj(PreparedLinearInput(quantized, scale, hidden_states.dtype))

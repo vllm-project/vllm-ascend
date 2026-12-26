@@ -2547,10 +2547,10 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             q_a = self.wq_a(hidden_states)
 
         # q
-        if _is_w8a8_dynamic(self.wq_b):
-            qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
-                q_a, self.q_norm.weight, epsilon=self.eps
-            )
+        if _is_w8a8_dynamic(self.wq_b) and get_current_hardware_profile().supports(
+            HardwareCapability.RMS_NORM_DYNAMIC_QUANT
+        ):
+            qr, qr_pertoken_scale = DeviceOperator.rms_norm_dynamic_quant(q_a, self.q_norm.weight, epsilon=self.eps)
             q = torch_npu.npu_quant_matmul(
                 qr,
                 self.wq_b.weight,
@@ -2632,7 +2632,9 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         main_stream = torch.npu.current_stream()
         aux_stream = dsv4_dsa_overlap_stream()
 
-        is_w8a8 = _is_w8a8_dynamic(self.wq_b)
+        fuse_w8a8_query = _is_w8a8_dynamic(self.wq_b) and get_current_hardware_profile().supports(
+            HardwareCapability.RMS_NORM_DYNAMIC_QUANT
+        )
 
         # Part1: q_quant[V] -> q_a_down[C]  ||  kv_quant[V]
         # When wq_a and wkv have the same quant_method and the same
@@ -2678,8 +2680,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             qr = self.q_norm(wq_a_result)
             q_b_quant, q_b_scale = self.cv_wq_b.quantize(qr)
             qr_pertoken_scale = None
-        elif is_w8a8:
-            qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
+        elif fuse_w8a8_query:
+            qr, qr_pertoken_scale = DeviceOperator.rms_norm_dynamic_quant(
                 wq_a_result, self.q_norm.weight, epsilon=self.eps
             )
             q_b_quant, q_b_scale = qr, qr_pertoken_scale
@@ -2715,7 +2717,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         if is_prefill:
             q = self.cv_wq_b.matmul(q_b_quant, q_b_scale).unflatten(-1, (self.n_local_heads, self.head_dim))
-        elif is_w8a8:
+        elif fuse_w8a8_query:
             q = torch_npu.npu_quant_matmul(
                 q_b_quant,
                 self.wq_b.weight,
