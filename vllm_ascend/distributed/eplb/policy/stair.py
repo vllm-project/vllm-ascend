@@ -256,6 +256,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None
 
+    def close(self) -> None:
+        """Release the persistent CPU planner and its control socket."""
+        self._stop_planner_process()
+
     def _start_planner_process(self) -> None:
         process = self._planner_process
         if process is not None and process.poll() is None:

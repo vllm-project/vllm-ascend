@@ -572,6 +572,10 @@ class AscendEplbState(_eplb_state.EplbState):
         try:
             self._suspended = True
             self.stop_async_loop()
+            policy = getattr(self, "policy", None)
+            close_policy = getattr(policy, "close", None)
+            if callable(close_policy):
+                close_policy()
             exporter = getattr(self, "_exporter", None)
             if exporter is not None:
                 exporter.close()
