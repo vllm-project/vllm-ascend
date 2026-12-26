@@ -1380,6 +1380,48 @@ def test_sparse_sfa_c8_save_skips_legacy_quantization_and_preserves_reuse_gate()
     assert worker.current_layer == 1
 
 
+class TestMooncakeLayerwiseRemoteDimensionValidation(unittest.TestCase):
+    def _run_step(self, remote_meta):
+        worker, _ = _make_worker_for_cache_write_event_test()
+        worker.num_kv_cache_groups = 1
+        worker.block_size = [16]
+        worker.pcp_size = 1
+        worker.dcp_size = 1
+        worker._align_remote_block_ids = MagicMock()
+        worker._get_kv_split_metadata = MagicMock()
+        metadata = MooncakeLayerwiseConnectorMetadata()
+        metadata.requests["req"] = remote_meta
+        with self.assertRaises(ValueError) as ctx:
+            worker.prepare_layerwise_step(metadata)
+        worker._align_remote_block_ids.assert_not_called()
+        worker._get_kv_split_metadata.assert_not_called()
+        return str(ctx.exception)
+
+    def test_missing_remote_dcp_size_rejected_before_alignment(self):
+        message = self._run_step(
+            SimpleNamespace(
+                local_block_ids=[[3]],
+                remote_block_ids=[[5]],
+                remote_tp_size=8,
+                remote_pcp_size=1,
+                remote_dcp_size=None,
+            )
+        )
+        self.assertIn("remote_dcp_size", message)
+
+    def test_zero_remote_pcp_size_rejected_before_alignment(self):
+        message = self._run_step(
+            SimpleNamespace(
+                local_block_ids=[[3]],
+                remote_block_ids=[[5]],
+                remote_tp_size=8,
+                remote_pcp_size=0,
+                remote_dcp_size=1,
+            )
+        )
+        self.assertIn("remote_pcp_size=0", message)
+
+
 class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
     def setUp(self):
         self.worker, _ = _make_worker_for_cache_write_event_test()
@@ -1429,7 +1471,13 @@ class TestMooncakeLayerwiseStepLifecycle(unittest.TestCase):
                 runner = ActiveKVConnector(self.worker.vllm_config, MagicMock(), {}, MagicMock())
             for step in range(2):
                 metadata = MooncakeLayerwiseConnectorMetadata()
-                metadata.requests["req"] = SimpleNamespace(local_block_ids=[[3]], remote_block_ids=[[5]])
+                metadata.requests["req"] = SimpleNamespace(
+                    local_block_ids=[[3]],
+                    remote_block_ids=[[5]],
+                    remote_tp_size=4,
+                    remote_pcp_size=1,
+                    remote_dcp_size=1,
+                )
                 scheduler_output = SimpleNamespace(
                     kv_connector_metadata=metadata,
                     has_sync_kv_loads=has_sync_kv_loads,

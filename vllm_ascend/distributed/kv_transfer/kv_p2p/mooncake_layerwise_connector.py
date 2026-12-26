@@ -1620,8 +1620,30 @@ class MooncakeLayerwiseConnectorWorker:
         self._invalid_block_ids = set()
         return result
 
+    @staticmethod
+    def _validate_remote_dimensions(req_id: str, req_meta: ReqMeta) -> None:
+        """Reject missing or non-positive remote parallel dimensions up front."""
+        remote_dims = (
+            ("remote_tp_size", req_meta.remote_tp_size),
+            ("remote_pcp_size", req_meta.remote_pcp_size),
+            ("remote_dcp_size", req_meta.remote_dcp_size),
+        )
+        missing_remote_fields = [name for name, value in remote_dims if value is None]
+        if missing_remote_fields:
+            raise ValueError(
+                f"KV transfer metadata for req_id={req_id!r} is missing required "
+                f"remote dimension(s): {', '.join(missing_remote_fields)}"
+            )
+        non_positive_remote_fields = [f"{name}={value}" for name, value in remote_dims if value <= 0]
+        if non_positive_remote_fields:
+            raise ValueError(
+                f"KV transfer metadata for req_id={req_id!r} has non-positive "
+                f"remote dimension(s): {', '.join(non_positive_remote_fields)}"
+            )
+
     # {(ip, port)]: {local_block_ids: [], remote_block_ids: {}}}
     def _get_kv_split_metadata(self, req_meta: ReqMeta, req_idx: int, req_id: str, group_idx: int):
+        self._validate_remote_dimensions(req_id, req_meta)
         remote_pcp_size = req_meta.remote_pcp_size
         remote_dcp_size = req_meta.remote_dcp_size
         remote_tp_size = req_meta.remote_tp_size
@@ -1666,6 +1688,12 @@ class MooncakeLayerwiseConnectorWorker:
         p_cp_group = get_cp_group(self.tp_size, self.total_num_kv_heads, self.dcp_size)
         d_cp_group = get_cp_group(remote_tp_size, self.total_num_kv_heads, remote_dcp_size)
         logger.debug("Compute cp group for P&D req_id=%r p_cp_group=%r d_cp_group=%r", req_id, p_cp_group, d_cp_group)
+        if len(p_cp_group) % len(d_cp_group) != 0:
+            raise ValueError(
+                f"Unsupported CP group pairing for req_id={req_id!r}: P layout "
+                f"(tp={self.tp_size}, dcp={self.dcp_size}) yields {len(p_cp_group)} CP group(s), "
+                f"D layout (tp={remote_tp_size}, dcp={remote_dcp_size}) yields {len(d_cp_group)} CP group(s)"
+            )
 
         cp_ratio = len(p_cp_group) // len(d_cp_group)
         if cp_ratio == 0:
@@ -1804,6 +1832,9 @@ class MooncakeLayerwiseConnectorWorker:
             update_metadata = {}
             for req_idx, (req_id, req_meta) in enumerate(metadata.requests.items()):
                 transfer_mappings: dict[tuple[str, int], dict[str, Any]] = {}
+                # Validate before alignment: _align_remote_block_ids() multiplies
+                # the remote dimensions, so a missing or zero value must fail first.
+                self._validate_remote_dimensions(req_id, req_meta)
                 self._align_remote_block_ids(req_meta)
                 for i, kv_cache_spec in enumerate(self.kv_cache_specs):
                     if isinstance(kv_cache_spec, MambaSpec):
