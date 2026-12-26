@@ -36,7 +36,13 @@ _ensure_package(PD_PACKAGE, PD_HETEROGENEOUS)
 LAYOUT_MODULE = _load_module(f"{PD_PACKAGE}.layout_compatibility", PD_HETEROGENEOUS / "layout_compatibility.py")
 _load_module(f"{PD_PACKAGE}.cache_schema", PD_HETEROGENEOUS / "cache_schema.py")
 PROVIDERS = _load_module(f"{PD_PACKAGE}.cache_schemas", PD_HETEROGENEOUS / "cache_schemas/__init__.py", package=True)
-DEEPSEEK = sys.modules[f"{PD_PACKAGE}.cache_schemas.deepseek_v4"]
+# `cache_schemas/__init__.py` uses absolute imports, so the real module may have
+# been registered instead of the synthetic package name. Load it explicitly to
+# keep the provider constants available regardless of import style.
+DEEPSEEK = sys.modules.get(f"{PD_PACKAGE}.cache_schemas.deepseek_v4") or _load_module(
+    f"{PD_PACKAGE}.cache_schemas.deepseek_v4",
+    PD_HETEROGENEOUS / "cache_schemas/deepseek_v4.py",
+)
 
 DSV4_FP8_PACKED = DEEPSEEK.DEEPSEEK_V4_FLASH_FP8_PACKED
 DSV4_INT8_BF16 = DEEPSEEK.DEEPSEEK_V4_FLASH_INT8_BF16

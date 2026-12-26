@@ -15,7 +15,7 @@ import msgspec
 import pytest
 import torch
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.heterogeneous_adapter import (
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
     MooncakeHeterogeneousAdapter,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadata
@@ -349,7 +349,7 @@ def _sending_thread(metadata, tp_size: int = 1) -> MooncakeSchedulerSendingThrea
 def test_handshake_without_heterogeneous_layout_returns_plain_metadata():
     thread = _sending_thread({0: _worker_metadata("engine", None)})
 
-    assert thread.layout_offer is None
+    assert thread._metadata_snapshot[0] is None
     assert thread._metadata_reply((GET_META_MSG,)) == thread.encoded_metadata
 
 

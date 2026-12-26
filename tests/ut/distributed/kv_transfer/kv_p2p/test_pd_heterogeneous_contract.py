@@ -431,7 +431,7 @@ def test_planner_rejects_direct_transfer_with_mismatched_page_geometry():
         )
 
 
-def test_planner_builds_and_caches_heterogeneous_plan():
+def test_planner_rebuilds_and_revalidates_heterogeneous_plan():
     tensor = torch.empty(2, 4, 128, dtype=torch.int8)
     target = _one_view_layout(DEEPSEEK_V4_FLASH_FP8_PACKED, tensor)
     source = _one_view_layout(DEEPSEEK_V4_FLASH_INT8_BF16, tensor)
@@ -452,7 +452,8 @@ def test_planner_builds_and_caches_heterogeneous_plan():
     assert plan is strategy.plan
     assert strategy.calls == 1
 
-    cached = planner.resolve_peer_plan(
+    # The planner keeps no snapshot cache: every request re-validates and rebuilds.
+    rebuilt = planner.resolve_peer_plan(
         target,
         LayoutOffer(LAYOUT_METADATA_VERSION, target.kind),
         strategy,
@@ -462,8 +463,8 @@ def test_planner_builds_and_caches_heterogeneous_plan():
         {0: [(0, 0)]},
         {0: {(0, 0): [[0]]}},
     )
-    assert cached is strategy.plan
-    assert strategy.calls == 1
+    assert rebuilt is strategy.plan
+    assert strategy.calls == 2
 
 
 def test_planner_rejects_missing_layout_mismatched_offer_and_missing_materializer():

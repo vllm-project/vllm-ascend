@@ -4,7 +4,7 @@
 
 以 `MooncakeConnectorV2` 为唯一调度、握手、rank 拓扑、传输引擎和请求完成生命周期的所有者。PD 异构能力是 V2 pull path 的可选 transfer policy，而不是平行 connector。同 layout 且物理布局校验通过时继续使用原 V2 DMA；精确支持的 source/target layout pair 才使用 staging + conversion；未协商、schema 不兼容或没有 converter 时，在提交 READ 前拒绝。
 
-将 backend-neutral route、cache schema、transfer plan 和 model strategy 放在 `vllm_ascend/distributed/kv_transfer/pd_heterogeneous/`；Mooncake staging 注册及 transport adapter 留在 `kv_p2p/mooncake/heterogeneous_adapter.py`。不把 model-specific logic 搬进 V2 scheduler、rank mapper 或 transport。移除独立 connector 文件及其重复的 scheduler/worker/lifecycle；V2 接管这些通用责任。
+将 backend-neutral route、cache schema、transfer plan 和 model strategy 放在 `vllm_ascend/distributed/kv_transfer/pd_heterogeneous/`；Mooncake staging 注册及 transport adapter 放在 `pd_heterogeneous/heterogeneous_adapter.py`。不把 model-specific logic 搬进 V2 scheduler、rank mapper 或 transport。移除独立 connector 文件及其重复的 scheduler/worker/lifecycle；V2 接管这些通用责任。
 
 首阶段仅支持 V2 pull。Push、MemFabric 或其他 backend 未完成验证时显式拒绝异构开关，不静默降级。相同 KV schema 和 layer/group 语义必须先得到验证；“物理 layout 可转换”不代表不同模型权重或不同逻辑 cache 可直接复用。
 
@@ -41,7 +41,7 @@ unsupported or mismatched metadata ───────────> fail befor
 | `pd_heterogeneous/cache_schema.py`、`cache_schemas/` | 提供 cache-layout descriptor 和 provider contract、component/geometry validation，以及各 cache schema。 |
 | `pd_heterogeneous/transfer_contract.py`、`planning.py` | 定义 wire descriptors、strategy/plan contracts，并协商 peer layout、选择 route 和构建 transfer plan。 |
 | `pd_heterogeneous/strategies/` | 声明受支持模型的 source-target capability、payload 映射及 format strategy；`deepseek_v4_executor.py` 保存 DSA span、staging reuse/event 和设备转换实现。 |
-| `kv_p2p/mooncake/heterogeneous_adapter.py` | 做 V2 transfer-policy bridge：注册 staging、创建 converter，并委托 backend-neutral planner；不创建第二套 connector worker、scheduler、socket 或 request queue。 |
+| `pd_heterogeneous/heterogeneous_adapter.py` | 做 V2 transfer-policy bridge：注册 staging、创建 converter，并委托 backend-neutral planner；不创建第二套 connector worker、scheduler、socket 或 request queue。 |
 | `pd_heterogeneous/execution.py` | 为现有 V2 rank bucket 提供 transfer-plan execution 边界。 |
 | `mooncake_pd_heterogeneous_connector.py` | 删除；不把原独立 connector 实现迁入 `connector.py`。如果旧名称已进入 release，短期在 connector registry 将旧 config name 指向 V2 facade 并发 deprecation；若尚未发布，则不保留兼容 alias。需在实施 PR 核实 release 状态。 |
 
