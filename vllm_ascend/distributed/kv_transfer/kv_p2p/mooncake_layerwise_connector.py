@@ -245,11 +245,6 @@ class KVCacheSendingLayerThread(threading.Thread):
         self.kv_cache_specs = kv_cache_specs
         self.attn_resharding_group_idx = attn_resharding_group_idx
         self.mamba_cache_mode = get_mamba_cache_mode(self.vllm_config.cache_config)
-        self.num_speculative_tokens = (
-            self.vllm_config.speculative_config.num_speculative_tokens
-            if self.vllm_config.speculative_config is not None
-            else 0
-        )
         self.tp_size = tp_size
         self.tp_rank = tp_rank
         self.pd_head_ratio = pd_head_ratio
@@ -343,12 +338,18 @@ class KVCacheSendingLayerThread(threading.Thread):
         local_block_ids = req_meta.local_block_ids[layer_group_idx]
 
         if isinstance(layer_kv_cache_spec, MambaSpec):
-            # only support one block transfer for mamba
+            # Only support one block transfer for mamba.
+            # D already clipped its speculative scratch slots to keep only its
+            # running state slot; drop only P's own speculative scratch blocks.
+            local_spec_blocks = min(
+                getattr(layer_kv_cache_spec, "num_speculative_blocks", 0),
+                max(len(local_block_ids) - 1, 0),
+            )
             if self.mamba_cache_mode == "align":
-                local_transfer_idx = len(local_block_ids) - self.num_speculative_tokens - 1
+                local_transfer_idx = len(local_block_ids) - local_spec_blocks - 1
             else:
                 local_transfer_idx = 0
-            remote_transfer_idx = len(remote_block_ids) - self.num_speculative_tokens - 1
+            remote_transfer_idx = len(remote_block_ids) - 1
             local_conv_addr, local_ssm_addr = local_layer_metadata.kv_caches_base_addr
             remote_conv_addr, remote_ssm_addr = remote_layer_metadata.kv_caches_base_addr
             local_conv_len, local_ssm_len = local_layer_metadata.block_len
@@ -962,12 +963,32 @@ class MooncakeLayerwiseConnectorScheduler:
         params["_p_side_truncated"] = True
 
     def _trim_hybrid_remote_block_ids(self, block_ids: tuple[list[int], ...], prompt_len: int) -> tuple[list[int], ...]:
-        if not self.need_truncate or prompt_len <= 1:
+        if not block_ids:
             return block_ids
 
         trimmed_block_ids: list[list[int]] = []
-        for group_block_ids, block_size in zip(block_ids, self.block_size):
-            if prompt_len % block_size == 1:
+        for group_block_ids, block_size, kv_cache_group in zip(
+            block_ids, self.block_size, self.kv_cache_config.kv_cache_groups
+        ):
+            group_spec = get_group_layout(kv_cache_group)
+            group_specs = (
+                tuple(group_spec.kv_cache_specs.values())
+                if isinstance(group_spec, UniformTypeKVCacheSpecs)
+                else (group_spec,)
+            )
+            if any(isinstance(spec, MambaSpec) for spec in group_specs):
+                # Drop D's speculative scratch slots and keep only its running state slot.
+                num_spec_blocks = max(
+                    getattr(spec, "num_speculative_blocks", 0) for spec in group_specs if isinstance(spec, MambaSpec)
+                )
+                blocks = list(group_block_ids)
+                if blocks:
+                    num_scratch = min(num_spec_blocks, len(blocks) - 1)
+                    if num_scratch:
+                        blocks = blocks[:-num_scratch]
+                    blocks = blocks[-1:]
+                trimmed_block_ids.append(blocks)
+            elif self.need_truncate and prompt_len > 1 and prompt_len % block_size == 1:
                 trimmed_block_ids.append(list(group_block_ids[:-1]))
             else:
                 trimmed_block_ids.append(list(group_block_ids))

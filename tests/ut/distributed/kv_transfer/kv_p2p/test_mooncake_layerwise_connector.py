@@ -50,6 +50,7 @@ for _m in _to_remove:
     _saved_modules[_m] = sys.modules.pop(_m)
 
 
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec  # noqa: E402
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec  # noqa: E402
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector import (  # noqa: E402
     KVCacheRecvingLayerThread,
@@ -222,6 +223,72 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         callback.assert_called_once_with(2, "write failed")
         self.thread.callback_func.assert_called_once_with("req", req_meta, 0, trans_flag=False)
         self.assertEqual(self.thread.send_queue.unfinished_tasks, 0)
+
+    def test_get_transfer_meta_mamba_unequal_speculative_blocks(self):
+        cases = [
+            # (mamba_cache_mode, p_spec_blocks, p_spec_tokens, local_blocks,
+            #  remote_blocks, expected_local, expected_remote)
+            ("align", 0, 0, [10, 11], [20], 11, 20),
+            ("align", 3, 3, [10, 11, 12, 13, 14], [20], 11, 20),
+            ("align", 0, 3, [10, 11], [20], 11, 20),  # RecoverSSM: spec tokens > 0, spec blocks == 0
+            ("none", 3, 3, [10, 12, 13, 14], [20], 10, 20),
+        ]
+        for (
+            mamba_cache_mode,
+            p_spec_blocks,
+            p_spec_tokens,
+            local_blocks,
+            remote_blocks,
+            expected_local,
+            expected_remote,
+        ) in cases:
+            with self.subTest(
+                mamba_cache_mode=mamba_cache_mode,
+                p_spec_blocks=p_spec_blocks,
+                p_spec_tokens=p_spec_tokens,
+            ):
+                mamba_spec = LegacyMambaSpec(
+                    shapes=((4, 8), (4, 8)),
+                    dtypes=(torch.float16, torch.float16),
+                    block_size=16,
+                    num_speculative_blocks=p_spec_blocks,
+                )
+                self.thread.mamba_cache_mode = mamba_cache_mode
+                self.thread.kv_cache_specs = [mamba_spec]
+                self.thread.vllm_config.speculative_config = (
+                    SimpleNamespace(num_speculative_tokens=p_spec_tokens) if p_spec_tokens else None
+                )
+                req_meta = ReqMeta(
+                    local_block_ids=[local_blocks],
+                    token_ids=[1, 2, 3],
+                    remote_block_ids=[remote_blocks],
+                    remote_block_size=[[16]],
+                    remote_engine_id="remote_engine",
+                    remote_host="127.0.0.1",
+                    remote_port=7777,
+                    remote_te_rpc_port=6000,
+                    remote_layer_metadata={
+                        "layer0": _make_layer_metadata(
+                            kv_caches_base_addr=[4000, 8000],
+                            block_len=[1024, 2048],
+                            block_size_scale=[1, 1],
+                        ),
+                    },
+                    metaserver="http://dummy",
+                    remote_tp_size=1,
+                    remote_pcp_size=1,
+                    remote_dcp_size=1,
+                    chunk_finish=False,
+                )
+                send_task = SendTask(send_request={"req1": req_meta}, layer_idx=0, layer_name="layer0")
+
+                src_list, dst_list, length_list = self.thread.get_transfer_meta(
+                    send_task, "req1", req_meta, "layer0", 0
+                )
+
+                self.assertEqual(src_list, [1000 + expected_local * 1024, 2000 + expected_local * 2048])
+                self.assertEqual(dst_list, [4000 + expected_remote * 1024, 8000 + expected_remote * 2048])
+                self.assertEqual(length_list, [1024, 2048])
 
     @patch(
         "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_layerwise_connector.npu_stream_switch",
@@ -969,6 +1036,76 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
 
         _, kwargs = self.scheduler.executor.submit.call_args
         self.assertEqual(kwargs["message"]["remote_block_ids"], ([4],))
+
+    def test_update_state_after_alloc_clips_mamba_speculative_scratch_blocks(self):
+        attn_group = MagicMock()
+        attn_group.kv_cache_spec = MagicMock(block_size=16)
+        mamba_group = MagicMock()
+        mamba_group.kv_cache_spec = LegacyMambaSpec(
+            shapes=((4, 8), (4, 8)),
+            dtypes=(torch.float16, torch.float16),
+            block_size=16,
+            num_speculative_blocks=3,
+        )
+        self.scheduler.kv_cache_config.kv_cache_groups = [attn_group, mamba_group]
+        self.scheduler.block_size = [16, 16]
+        self.scheduler.need_truncate = True
+
+        # Hybrid prompt_len % block_size == 1: attention trims trailing token block,
+        # while Mamba drops D's 3 speculative scratch slots and keeps only its running state slot.
+        request = MockRequest(
+            "req_mamba_spec",
+            prompt_token_ids=list(range(17)),
+            kv_transfer_params={"do_remote_prefill": True, "metaserver": "http://meta"},
+        )
+        blocks = _MockBlocks(unhashed=[], block_ids_tuple=([4, 5], [10, 11, 12, 13, 14]))
+        self.scheduler.executor.submit = MagicMock()
+
+        self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens=16)
+
+        _, kwargs = self.scheduler.executor.submit.call_args
+        self.assertEqual(kwargs["message"]["remote_block_ids"], ([4], [11]))
+
+        # RecoverSSM (num_speculative_blocks=0) with prompt_len % block_size == 1:
+        # Mamba must keep its single running state slot rather than trimming it to empty.
+        mamba_group.kv_cache_spec = LegacyMambaSpec(
+            shapes=((4, 8), (4, 8)),
+            dtypes=(torch.float16, torch.float16),
+            block_size=16,
+            num_speculative_blocks=0,
+        )
+        request_recover = MockRequest(
+            "req_recoverssm",
+            prompt_token_ids=list(range(17)),
+            kv_transfer_params={"do_remote_prefill": True, "metaserver": "http://meta"},
+        )
+        blocks_recover = _MockBlocks(unhashed=[], block_ids_tuple=([4, 5], [20]))
+        self.scheduler.executor.submit.reset_mock()
+
+        self.scheduler.update_state_after_alloc(request_recover, blocks_recover, num_external_tokens=16)
+
+        _, kwargs = self.scheduler.executor.submit.call_args
+        self.assertEqual(kwargs["message"]["remote_block_ids"], ([4], [20]))
+
+        # prompt_len == 1 still clips D's Mamba speculative scratch slots.
+        mamba_group.kv_cache_spec = LegacyMambaSpec(
+            shapes=((4, 8), (4, 8)),
+            dtypes=(torch.float16, torch.float16),
+            block_size=16,
+            num_speculative_blocks=2,
+        )
+        request_single = MockRequest(
+            "req_single_tok",
+            prompt_token_ids=[1],
+            kv_transfer_params={"do_remote_prefill": True, "metaserver": "http://meta"},
+        )
+        blocks_single = _MockBlocks(unhashed=[], block_ids_tuple=([4], [30, 31, 32]))
+        self.scheduler.executor.submit.reset_mock()
+
+        self.scheduler.update_state_after_alloc(request_single, blocks_single, num_external_tokens=1)
+
+        _, kwargs = self.scheduler.executor.submit.call_args
+        self.assertEqual(kwargs["message"]["remote_block_ids"], ([4], [30]))
 
 
 class _MockBlocks:
