@@ -6,7 +6,7 @@ import json
 import sys
 import weakref
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import numpy as np
 import pytest
@@ -123,6 +123,7 @@ def _fake_hixl(engine):
 def test_hixl_reads_registered_remote_expert(monkeypatch):
     engine = _Engine()
     monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
+    monkeypatch.setattr(torch, "Event", MagicMock())
     monkeypatch.setitem(sys.modules, "hixl", _fake_hixl(engine))
     context = object()
     set_context = MagicMock(return_value=0)
@@ -280,6 +281,7 @@ def test_hixl_close_retains_resources_on_disconnect_failure(monkeypatch):
 
 def _bare_session(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
+    monkeypatch.setattr(torch, "Event", MagicMock())
     group = MagicMock()
     group.rank.return_value = 0
     group.size.return_value = 2
@@ -303,20 +305,23 @@ def test_hixl_waits_for_buffer_consumption_before_private_stream_read(monkeypatc
         communicator.set_stream(stream)
     else:
         torch.accelerator.current_stream.return_value = stream
-    buffer = {"consumed": False}
-    stream.synchronize.side_effect = lambda: buffer.update(consumed=True)
+    marker = MagicMock()
+    create_event = MagicMock(return_value=marker)
+    monkeypatch.setattr(torch, "Event", create_event)
     original_transfer = engine.transfer_async
 
     def transfer(*args):
-        assert buffer["consumed"], "HIXL reused the buffer before the EPLB stream finished consuming it"
+        assert marker.method_calls == [call.record(stream), call.synchronize()] * (len(engine.transfers) + 1)
         return original_transfer(*args)
 
     engine.transfer_async = transfer
-    communicator.set_transfer_context(np.arange(4), layer_idx=1)
-    communicator.add_recv([_Tensor(2000, session._device, (4,), 16)], 1, 3)
-    communicator.execute()
-    stream.synchronize.assert_called_once_with()
-    assert len(engine.transfers) == 1
+    for _ in range(2):
+        communicator.set_transfer_context(np.arange(4), layer_idx=1)
+        communicator.add_recv([_Tensor(2000, session._device, (4,), 16)], 1, 3)
+        communicator.execute()
+    create_event.assert_called_once_with()
+    stream.synchronize.assert_not_called()
+    assert len(engine.transfers) == 2
     session.close()
 
 
@@ -329,6 +334,8 @@ def test_hixl_waits_only_for_consumed_event_across_layer_batches(monkeypatch, ha
     stream.synchronize.side_effect = AssertionError("must not wait for later EPLB stream work")
     communicator.set_stream(stream)
     event = MagicMock()
+    new_event = MagicMock()
+    monkeypatch.setattr(torch, "Event", new_event)
     communicator.set_consumed_event(event)
     session._confirm_all_ranks = MagicMock(wraps=session._confirm_all_ranks)
     original_transfer = engine.transfer_async
@@ -345,6 +352,7 @@ def test_hixl_waits_only_for_consumed_event_across_layer_batches(monkeypatch, ha
         communicator.execute()
 
     assert event.synchronize.call_count == 2
+    new_event.assert_not_called()
     assert len(engine.transfers) == 2 * int(has_reads)
     assert session._confirm_all_ranks.call_count == 2
     stream.synchronize.assert_not_called()
@@ -352,14 +360,20 @@ def test_hixl_waits_only_for_consumed_event_across_layer_batches(monkeypatch, ha
     session.close()
 
 
-def test_hixl_consumed_event_failure_prevents_reads_and_retains_storage(monkeypatch):
+@pytest.mark.parametrize("dependency", ["consumed", "record", "synchronize"])
+def test_hixl_event_failure_prevents_reads_and_retains_storage(monkeypatch, dependency):
     session, models, engine = _shared_models(monkeypatch)
     session.initialize(models)
     communicator = models["main"]
     storage_refs = list(session._storage_refs)
     handles = list(session._registered_handles)
     failure = RuntimeError("buffer consumption failed")
-    communicator.set_consumed_event(MagicMock(synchronize=MagicMock(side_effect=failure)))
+    if dependency == "consumed":
+        communicator.set_consumed_event(MagicMock(synchronize=MagicMock(side_effect=failure)))
+    else:
+        marker = MagicMock()
+        monkeypatch.setattr(torch, "Event", lambda: marker)
+        getattr(marker, dependency).side_effect = failure
     communicator.set_transfer_context(np.arange(4), layer_idx=1)
     communicator.add_recv([_Tensor(2000, session._device, (4,), 16)], 1, 3)
     session._confirm_all_ranks = MagicMock(wraps=session._confirm_all_ranks)

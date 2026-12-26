@@ -1,0 +1,8 @@
+pr: 28105
+entries:
+  - category: performance
+    text: >-
+      For MoE models using asynchronous EPLB with STAIR and fixed expert
+      parallelism, each rank now copies only the load statistics for its
+      assigned layers to the host. HIXL expert migration also avoids waiting
+      for unrelated work on the NPU queue. No configuration changes are needed.

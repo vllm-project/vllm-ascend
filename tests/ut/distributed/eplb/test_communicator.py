@@ -423,3 +423,23 @@ def test_layers_whose_views_only_differ_in_npu_storage_format_get_their_own_buff
 
     assert communicator.expert_buffer_for_layer(0) is nz
     assert communicator.expert_buffer_for_layer(1) is own
+
+
+def test_pinned_staging_buffers_allocated_in_inference_mode_can_be_reused_outside(communicator, monkeypatch):
+    orig_empty_like = torch.empty_like
+    monkeypatch.setattr(
+        torch,
+        "empty_like",
+        lambda t, *, device=None, pin_memory=False: orig_empty_like(t, device="cpu", pin_memory=False),
+    )
+    tensor = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+
+    with torch.inference_mode():
+        buf_in_inference = communicator._acquire_staging_buffer(tensor, {})
+
+    assert not buf_in_inference.is_inference()
+    with torch.inference_mode(False):
+        buf_outside = communicator._acquire_staging_buffer(tensor, {})
+        assert buf_outside is buf_in_inference
+        buf_outside.copy_(tensor)
+    torch.testing.assert_close(buf_outside, tensor)

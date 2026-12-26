@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+
+"""Sparse layer transfers inside the upstream EPLB worker lifecycle."""
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from vllm.distributed.eplb import async_worker as _async_worker
+from vllm.distributed.eplb import eplb_state as _eplb_state
+from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
+from vllm.logger import logger
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.torch_utils import PIN_MEMORY
+
+from vllm_ascend.distributed.eplb.eplb_state import (
+    ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+    _AscendAsyncLayerResult,
+    _receive_buffer_for_layer,
+)
+from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
+from vllm_ascend.distributed.eplb.policy import AscendEplbStats
+from vllm_ascend.distributed.eplb.policy.stair import StairPlan
+
+
+@dataclass(frozen=True)
+class _MigrationPlan:
+    mapping: torch.Tensor
+    layers: list[int]
+    sources: StairPlan | None
+    node_ids: np.ndarray | None
+
+
+def _pin_host_map(src: torch.Tensor) -> torch.Tensor:
+    if PIN_MEMORY and src.is_cpu and not src.is_pinned():
+        return src.pin_memory()
+    return src
+
+
+def _prepare_commit_maps(
+    model_state,
+    physical_map: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    logical_map, replica_count = _eplb_state.compute_logical_maps(
+        physical_map,
+        model_state.logical_to_physical_map.shape[1],
+    )
+    padding = model_state.logical_to_physical_map.shape[-1] - logical_map.shape[-1]
+    if padding < 0:
+        raise ValueError("Async EPLB produced more replicas than the configured capacity")
+    if padding:
+        logical_map = torch.nn.functional.pad(logical_map, (0, padding), value=-1)
+    return (
+        _pin_host_map(physical_map),
+        _pin_host_map(logical_map),
+        _pin_host_map(replica_count),
+    )
+
+
+def _publish_layer_result(state, model_state, result: _AscendAsyncLayerResult, epoch: int, stream) -> bool:
+    # Core discards pending results on reset. Check both sides of the store
+    # so a reset between the checks cannot leave us waiting for a stale ACK.
+    if state.ft_reset_epoch != epoch:
+        return False
+    model_state.pending_result = result
+    if result.layer_idx is not None:
+        model_state.worker_progress = 2 * result.layer_idx + 1
+    if state.ft_reset_epoch != epoch:
+        model_state.pending_result = None
+        return False
+    result.consumed_event.wait(stream=stream)
+    assert model_state.pending_result is None
+    return state.ft_reset_epoch == epoch
+
+
+def _publish_noop(state, model_state, epoch: int, stream) -> bool:
+    """Retire skipped shards through the same foreground ACK as an unchanged plan."""
+    # TODO: retire this sentinel when upstream can acknowledge an empty
+    # plan on every rank before releasing the shared receive buffer.
+    result = _AscendAsyncLayerResult(
+        layer_idx=None,
+        new_physical_to_logical_map=None,
+        new_logical_to_physical_map=None,
+        new_logical_replica_count=None,
+        transfer_metadata=None,
+        consumed_event=_async_worker.CpuGpuEvent(),
+        is_last_result=True,
+    )
+    return _publish_layer_result(state, model_state, result, epoch, stream)
+
+
+def _vote(state, epoch, group, active: bool, policy_error: EplbPolicyProcessError | None = None) -> bool:
+    """A stale rank still joins its peers until the publication group is replaced."""
+    if epoch != state.ft_reset_epoch and group is not _async_worker.get_eplb_group().cpu_group:
+        return False
+    # Match core's first layer vote even when a full-window policy process
+    # failed on just one rank. Peers must not start a transfer in that case.
+    flag = torch.tensor(
+        [int(active and epoch == state.ft_reset_epoch), int(policy_error is not None)], dtype=torch.int32, device="cpu"
+    )
+    torch.distributed.all_reduce(flag, group=group)
+    if flag[1].item():
+        raise EplbPolicyProcessError("EPLB policy process failed on at least one rank") from policy_error
+    return flag[0].item() == group.size()
+
+
+def _plan(state, model, stream, epoch, group):
+    # TODO: use upstream staging when it can copy counts and mapping together.
+    snapshot = getattr(model, "eplb_stats", None)
+    prepared = snapshot if isinstance(snapshot, AscendEplbStats) else None
+    bins = getattr(getattr(getattr(state, "policy", None), "config", None), "load_window_bins", 0)
+    old, cpu_stats = model.staging.stage(model.physical_to_logical_map, prepared, stream, bins)
+    # Enter the distributed planner together even if reset overlapped D2H.
+    if getattr(getattr(state, "parallel_config", None), "enable_fault_tolerance", False):
+        if not _vote(state, epoch, group, model.rebalanced):
+            return None
+    if cpu_stats is not None:
+        # STAIR coordinates rank-local subprocesses on the worker's CPU group.
+        # The upstream isolated policy process has no process group.
+        cpu_stats.cpu_group = group
+        target = state.policy.rebalance_experts(cpu_stats, old)
+    else:
+        try:
+            target = _async_worker.run_rebalance_experts(model, state, old, stream)
+        except EplbPolicyProcessError as error:
+            _vote(state, epoch, group, False, error)
+            return None
+    if target.device.type != "cpu" or target.shape != old.shape:
+        raise ValueError("EPLB planner must return a CPU mapping with unchanged shape")
+    layers = torch.nonzero((old != target).any(dim=1)).flatten().tolist()
+    return old, _MigrationPlan(
+        target, layers, getattr(target, "stair_plan", None), prepared.rank_node_ids if prepared is not None else None
+    )
+
+
+def _transfer_layer(model, old, new, plan, layer, device_group, stream, previous):
+    comm = model.communicator
+    buffer = _receive_buffer_for_layer(model, layer)
+    weights = model.model.expert_weights[layer]
+    dependency = getattr(comm, "set_consumed_event", None)
+    if dependency is not None:
+        dependency(previous)
+    try:
+        if plan.sources is None:
+            metadata = _async_worker.transfer_layer(
+                old_layer_indices=old[layer],
+                new_layer_indices=new[layer],
+                expert_weights=weights,
+                expert_weights_buffer=buffer,
+                communicator=comm,
+                ep_group=device_group,
+                is_profile=False,
+                layer_idx=layer,
+                stream=stream,
+            )
+        else:
+            # TODO: use transfer_layer directly when it accepts per-slot source ranks and slots.
+            metadata = stage_explicit_layer_transfer(
+                old_layer_indices=old[layer],
+                new_layer_indices=new[layer],
+                source_rank_ids=plan.sources.source_rank_ids[layer],
+                source_slot_ids=plan.sources.source_slot_ids[layer],
+                expert_weights=weights,
+                expert_weight_buffers=buffer,
+                ep_group=device_group,
+                communicator=comm,
+                stream=stream,
+                layer_idx=layer,
+            )
+    finally:
+        if dependency is not None:
+            dependency(None)
+    # TODO: remove this wait when upstream delegates pre-publication completion to the communicator.
+    with gpu_sync_allowed():
+        wait = getattr(comm, "wait_for_completion", None)
+        if wait is None:
+            stream.synchronize()
+        else:
+            wait(stream, metadata)
+    return metadata
+
+
+def _log_cycle(model_state, plan):
+    if plan.sources is None:
+        logger.info("%s: model=%s", ASYNC_EPLB_CYCLE_COMMITTED_LOG, model_state.model_name)
+        return
+    source_ranks = np.asarray(plan.sources.source_rank_ids)
+    destination_ranks = np.arange(source_ranks.shape[-2])[None, :, None]
+    rank_transfers = np.count_nonzero(source_ranks != destination_ranks)
+    imbalance = plan.sources.imbalance_ratios
+    rank_node_ids = plan.node_ids
+    if imbalance is None or rank_node_ids is None:
+        logger.info(
+            "%s: model=%s rank_transfers=%d", ASYNC_EPLB_CYCLE_COMMITTED_LOG, model_state.model_name, rank_transfers
+        )
+        return
+    cross_node_transfers = np.count_nonzero(rank_node_ids[source_ranks] != rank_node_ids[destination_ranks])
+    mean_before, p95_before, mean_after, p95_after = np.mean(imbalance, axis=0)
+    logger.info(
+        "%s: model=%s mean=%.4f->%.4f p95=%.4f->%.4f changed_layers=%d rank_transfers=%d cross_node_transfers=%d",
+        ASYNC_EPLB_CYCLE_COMMITTED_LOG,
+        model_state.model_name,
+        mean_before,
+        mean_after,
+        p95_before,
+        p95_after,
+        len(plan.layers),
+        rank_transfers,
+        cross_node_transfers,
+    )
+
+
+def transfer_cycle(state, stream, epoch: int, cpu_group) -> None:
+    """Execute one published cycle, retaining the group across all cancellation points."""
+    device_group = _async_worker.get_eplb_group().device_group
+    ready = state.owner_stats_ready(epoch, cpu_group)
+    if ready is None:
+        state.cancel_publication(epoch)
+        return
+    for model in state.model_states.values():
+        if not ready:
+            if model.rebalanced:
+                _publish_noop(state, model, epoch, stream)
+            continue
+        model.communicator.set_stream(stream)
+        planned = _plan(state, model, stream, epoch, cpu_group)
+        if planned is None:
+            state.cancel_publication(epoch)
+            return
+        old, plan = planned
+        if not plan.layers:
+            if not _vote(state, epoch, cpu_group, model.rebalanced):
+                state.cancel_publication(epoch)
+                return
+            _publish_noop(state, model, epoch, stream)
+            continue
+
+        new, logical, replicas = _prepare_commit_maps(model, plan.mapping)
+        previous = None
+        # TODO: delegate sparse scheduling when upstream accepts changed
+        # layer IDs and an explicit last-result marker for each model.
+        for index, layer in enumerate(plan.layers):
+            if not _vote(state, epoch, cpu_group, model.rebalanced):
+                state.cancel_publication(epoch)
+                return
+            if epoch == state.ft_reset_epoch:
+                model.worker_progress = 2 * layer
+            metadata = _transfer_layer(model, old, new, plan, layer, device_group, stream, previous)
+            event = _async_worker.CpuGpuEvent()
+            result = _AscendAsyncLayerResult(
+                layer_idx=layer,
+                new_physical_to_logical_map=new[layer],
+                new_logical_to_physical_map=logical[layer],
+                new_logical_replica_count=replicas[layer],
+                transfer_metadata=metadata,
+                consumed_event=event,
+                is_last_result=index == len(plan.layers) - 1,
+                predicted_ratio=None if plan.sources is None else plan.sources.predicted_mean_ratios[layer],
+            )
+            if _publish_layer_result(state, model, result, epoch, stream):
+                # record() replaces the underlying device event on the foreground.
+                previous = getattr(event, "_event", None)
+                if result.is_last_result and device_group.rank() == 0:
+                    _log_cycle(model, plan)
+            # After reset, still participate in the next cancellation vote
+            # if another layer or model is pending on the same group.
