@@ -323,6 +323,16 @@ class AscendCacheComponents(ABC):
         page_stride: int | None = None,
         min_blocks: int = 1,
     ) -> tuple[int, int]:
+        if isinstance(raw, torch.Tensor) and raw.ndim == 2:
+            if raw.shape[1] * raw.element_size() != self.page_size_bytes:
+                raise ValueError("2D cache page view width must match page_size_bytes.")
+            pitch = raw.stride(0) * raw.element_size() if page_stride is None else page_stride
+            if pitch < self.page_size_bytes:
+                raise ValueError("Cache slice is smaller than a page.")
+            blocks = raw.shape[0]
+            if blocks < min_blocks:
+                raise ValueError("Cache allocation has fewer blocks than KVCacheManager.")
+            return blocks, pitch
         pitch = self.page_size_bytes if page_stride is None else page_stride
         size = raw.nbytes if isinstance(raw, torch.Tensor) else sum(part.nbytes for part in raw)
         if pitch < self.page_size_bytes or size < self.page_size_bytes:
@@ -351,7 +361,12 @@ class AscendCacheComponents(ABC):
             contiguous = getattr(self, "contiguous_cache_components", False) and len(shapes) > 1
         if contiguous:
             return create_contiguous_cache_component_views(raw, shapes, dtypes, blocks * pitch)
-        pages = raw.view(torch.int8).view(-1).unfold(0, self.page_size_bytes, pitch)
+        if raw.ndim == 2:
+            if raw.stride(1) != 1:
+                raise ValueError("2D cache page view must be contiguous within each page.")
+            pages = raw.view(torch.int8)
+        else:
+            pages = raw.view(torch.int8).view(-1).unfold(0, self.page_size_bytes, pitch)
         return create_cache_component_views(pages, shapes, dtypes)
 
     @abstractmethod
@@ -526,7 +541,9 @@ class KVCacheViewMixin:
             else:
                 parts = spec.split(page.view(torch.uint8))
                 layer.kv_cache = tuple(
-                    (part if layout == KVCacheLayout.LBHNC else part.transpose(1, 2)).view(page.dtype)
+                    (part if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC) else part.transpose(1, 2)).view(
+                        page.dtype
+                    )
                     for part in parts.values()
                 )
         elif type(spec) in (kvi.AttentionSpec, SlidingWindowSpec) or isinstance(
