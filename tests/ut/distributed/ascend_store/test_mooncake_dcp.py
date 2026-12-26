@@ -5,6 +5,7 @@
 
 import unittest
 from itertools import product
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -12,8 +13,13 @@ import numpy as np
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+import torch
+
 from tests.ut.distributed.ascend_store import test_mooncake_hybrid as hybrid_tests
 from tests.ut.distributed.ascend_store import test_mooncake_pipeline as pipeline_tests
+from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, KVCacheGroupSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec, ReqMeta
 
 
@@ -101,6 +107,53 @@ class TestMooncakeDCP(unittest.TestCase):
             for name, array in arrays.items():
                 np.testing.assert_array_equal(array[[3, 4]], saved[name][[1, 2]])
         self.assertFalse(store.open_reads)
+
+    def test_stacked_dcp_v41_swa_has_one_writer(self):
+        def make_rank(dcp, pcp_rank, tp_rank, version="deepseek_v41"):
+            fields = dict(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
+            kv = AscendMLAAttentionSpec(**fields, model_version=version)
+            swa = AscendSlidingWindowMLASpec(**fields, model_version=version, sliding_window=16, dcp_sharded=False)
+            groups = [
+                KVCacheGroupSpec(["model.layers.0.long_kv_cache", "model.layers.0.indexer.k_cache"], kv),
+                KVCacheGroupSpec(["model.layers.0.state_cache"], CircularBufferSpec(**fields)),
+                KVCacheGroupSpec(["model.layers.0.swa_cache"], swa),
+            ]
+            return make_worker(
+                self,
+                kv_cache_config=SimpleNamespace(num_blocks=8, kv_cache_groups=groups),
+                use_layerwise=True,
+                use_mla=True,
+                num_layers=1,
+                pp_partition=(1,),
+                tp_size=2,
+                tp_rank=tp_rank,
+                pcp_size=2,
+                pcp_rank=pcp_rank,
+                dcp_size=dcp,
+                dcp_rank=pcp_rank if dcp == 2 else pcp_rank * 2 + tp_rank,
+            )
+
+        with self.assertRaisesRegex(ValueError, "DCP-sharded"):
+            make_rank(2, 0, 0, version="deepseek_v4")
+
+        for dcp in (2, 4):
+            with self.subTest(dcp=dcp):
+                workers = [make_rank(dcp, pcp, tp) for pcp, tp in product(range(2), repeat=2)]
+                scheduler = pipeline_tests.TestMooncakePipeline.make_scheduler(
+                    self, workers[0], hybrid_tests.MemoryRangeStore()
+                )
+                self.assertEqual(workers[0].cacheable_group_ids, [0, 2])
+                kv_keys = scheduler._make_layerwise_hit_check_keys(0, "ab")
+                self.assertEqual(len(set(kv_keys)), dcp)
+                self.assertCountEqual(
+                    [w._make_layerwise_full_key(0, "ab") for w in workers if w._is_layerwise_save_owner(0)],
+                    kv_keys,
+                )
+                swa_keys = scheduler._make_layerwise_hit_check_keys(2, "ab")
+                self.assertEqual(len(swa_keys), 1)
+                self.assertEqual({w._make_layerwise_full_key(2, "ab") for w in workers}, set(swa_keys))
+                self.assertEqual([w.dcp_rank for w in workers if w._is_layerwise_save_owner(2)], [0])
+                self.doCleanups()
 
     def test_inconsistent_dcp_rank_is_rejected(self):
         store = hybrid_tests.MemoryRangeStore()

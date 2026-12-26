@@ -39,6 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ge
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
 from vllm_ascend.distributed.parallel_state import get_global_rank
+from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
@@ -328,10 +329,13 @@ class MooncakeBackend(Backend):
         pcp_size = parallel_size("prefill_context_parallel_size")
         dcp_size = parallel_size("decode_context_parallel_size")
         stacked_cp = pcp_size > 1 and dcp_size > 1
+        groups = kv_cache_config.kv_cache_groups
+        # TODO: Replace the model check when cache groups declare support for shared SWA transfers under DCP.
+        v41_stacked_cp = stacked_cp and is_deepseek_v41_cache(groups)
         if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
             raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
-            mooncake_layerwise.validate_dcp_groups(kv_cache_config)
+            mooncake_layerwise.validate_dcp_groups(kv_cache_config, v41_stacked_cp=v41_stacked_cp)
             model_config = getattr(vllm_config, "model_config", None)
             tp_size = parallel.tensor_parallel_size
             if stacked_cp:
@@ -379,6 +383,11 @@ class MooncakeBackend(Backend):
                 kv_cache_config, parallel.tensor_parallel_size, namespace=namespace
             )
             block_sizes = tuple(grouped_block_size)
+            dcp_sharded_group_ids = None
+            if v41_stacked_cp:
+                dcp_sharded_group_ids = {
+                    group_id for group_id, group in enumerate(groups) if group.prefix_cacheable and group.dcp_sharded
+                }
 
             def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
                 return mooncake_layerwise.hybrid_block_key(
@@ -392,7 +401,13 @@ class MooncakeBackend(Backend):
                 )
 
             return LayerwiseKeyBuilder(
-                make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size, owner_stages=owner_stages
+                make_key,
+                pp_size,
+                pcp_size,
+                pcp_sharded_group_ids,
+                dcp_size,
+                dcp_sharded_group_ids=dcp_sharded_group_ids,
+                owner_stages=owner_stages,
             )
 
         def make_single_group_key(group: int, block_hash: str, head: int, stage: int) -> str:

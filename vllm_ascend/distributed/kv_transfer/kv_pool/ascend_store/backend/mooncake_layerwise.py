@@ -17,6 +17,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
 from vllm_ascend.utils import vllm_version_is
 
@@ -144,18 +145,30 @@ def validate_pp_groups(
         )
 
 
-def validate_dcp_groups(kv_cache_config: KVCacheConfig) -> None:
-    """Reject cache groups that cannot be sharded across DCP ranks."""
+def validate_dcp_groups(kv_cache_config: KVCacheConfig, *, v41_stacked_cp: bool = False) -> None:
+    """Validate sharded cache groups and the replicated V4.1 sliding window."""
     groups: Sequence[KVCacheGroup] = kv_cache_config.kv_cache_groups
     if not groups:
         return None
     group_block_sizes: list[int] = []
     for group in groups:
+        if v41_stacked_cp and not group.prefix_cacheable:
+            continue
         if issubclass(group.manager_cls, SlidingWindowManager):
-            raise ValueError("Mooncake layerwise DCP does not support sliding-window cache groups.")
-        if is_mamba_prefix_caching_group(group):
+            # A draft may have a different window layout from its V4.1 target.
+            shared_swa = (
+                v41_stacked_cp
+                and not group.dcp_sharded
+                and all(
+                    isinstance(spec, AscendSlidingWindowMLASpec) and spec.model_version == "deepseek_v41"
+                    for spec in group.kv_cache_specs.values()
+                )
+            )
+            if not shared_swa:
+                raise ValueError("Mooncake layerwise DCP does not support sliding-window cache groups.")
+        elif is_mamba_prefix_caching_group(group):
             raise ValueError("Mooncake layerwise DCP does not support recurrent/align-state cache groups.")
-        if not group.dcp_sharded:
+        elif not group.dcp_sharded:
             raise ValueError(
                 "Mooncake layerwise DCP requires every cache group to be DCP-sharded; "
                 f"found {group.manager_cls.__name__}."
