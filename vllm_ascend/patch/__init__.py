@@ -449,15 +449,20 @@
 #      `vllm.model_executor.models.deepseek_v2.DeepseekV2ForCausalLM.set_aux_hidden_state_layers`
 #    Why:
 #       Ascend needs residual-aware aux capture, TP/SP gathering, and shared
-#       TopK buffers across PP boundaries with Model Runner V2.
+#       TopK buffers across PP boundaries with Model Runner V2; shape-based SP
+#       inference (`shape[0] != positions.shape[0]`) also fails at `T == 1`.
 #    How:
+#       Track each layer's SP output. For vLLM 0.35.0, gather single-token
+#       shards before the decoder and send replicated tensors across PP.
+#       Newer decoders accept an explicit SP flag and TP-local PP inputs.
 #       Reuse EagleModelMixin's aux-slot layout, packing, and collection. Keep
 #       the Ascend TopK transport separate from the upstream aux-slot relay.
 #       Shared AUX_HIDDEN_STATES transport remains available to other models.
 #    Related PR (if no, explain why):
-#       No upstream PR yet; capture and gathering use Ascend-specific layouts.
+#       https://github.com/vllm-project/vllm/pull/50691
 #    Future Plan:
-#       Remove the forward patch when upstream extension points cover Ascend
+#       Drop the replicated PP and pre-gather paths when support for vLLM
+#       0.35.0 ends. Remove the patch when upstream hooks cover Ascend
 #       capture, gathering, and TopK transport without copying the forward.
 #
 #   4. `vllm.model_executor.models.deepseek_v2.DeepseekV2Model`

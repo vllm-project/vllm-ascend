@@ -1,0 +1,8 @@
+pr: 24704
+entries:
+  - category: bugfix
+    text: >-
+      Fixed corrupted outputs (such as repeated gibberish tokens) during
+      single-token decode with vLLM 0.35.0 on GLM-5.x and DeepSeek-V2/V3 when
+      `additional_config.enable_flashcomm1` is enabled with `TP > 1`.
+    hardware: [A2, A3]
