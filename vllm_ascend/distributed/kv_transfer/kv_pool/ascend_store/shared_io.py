@@ -18,6 +18,10 @@ class MemCacheAllocationError(RuntimeError):
     """The native batch allocator returned a null GVA for an object."""
 
 
+class UnpublishedWriteError(RuntimeError):
+    """A local save owns at least one object in the requested batch."""
+
+
 class MemCacheReadLeaseError(RuntimeError):
     """The SDK returned failures for individual read leases."""
 
@@ -150,7 +154,7 @@ class MemcacheStoreLayoutIO:
         # Only readers can share a lease. A local allocation can expose an
         # address before its KV has been copied and published.
         if not self._writers.isdisjoint(keys):
-            raise RuntimeError("An unpublished object already has an active local writer")
+            raise UnpublishedWriteError("An unpublished object already has an active local writer")
         if writing:
             if any(key in self._references for key in keys):
                 raise RuntimeError("Cannot write a shared object with active readers")

@@ -34,7 +34,7 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 from vllm_ascend.utils import vllm_version_is
 
 from .test_shared_io import MemoryBackend
-from .test_shared_transfer import step, transfer
+from .test_shared_transfer import saved_request, step, transfer
 
 
 def test_background_pd_receive_retains_destination_through_cancel(monkeypatch):
@@ -110,6 +110,33 @@ def test_background_pd_receive_never_reads_from_unpublished_local_write(monkeypa
     finally:
         worker.shutdown()
         common.io.abort(local_write)
+
+
+def test_failed_prefix_restore_cannot_publish_pd_tail(monkeypatch):
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(Event=MagicMock), raising=False)
+    backend = MemoryBackend()
+    common, _ = transfer(backend, 2, 0, False, True)
+    worker = PoolPDWorker(SimpleNamespace(shared_pool=common, tp_rank=0, tp_size=2))
+    reader = saved_request()
+    reader.load_spec = LoadSpec(0, 3, True)
+    reader.event_id = 11
+    tail = PoolPDRequest(reader.req_id, 5, "prompt", [[1, 2]], reader.block_hashes, handoff_ttl_s=5)
+    metadata = PoolPDMetadata(step(reader), tails=[tail])
+    try:
+        worker.prepare(metadata)
+        assert worker.tails[0].plans and common.saves
+        worker.start_load(metadata)
+        worker.finish()
+        result = worker.take_results()
+        assert not result.failed_recving
+        if hasattr(result, "failed_sync_recving"):
+            assert result.failed_sync_recving == {reader.req_id}
+        else:
+            assert common.take_invalid_block_ids() == {1}
+        assert common.completed_events == {11: 1}
+        assert not backend.readable and not backend.soft_pins
+    finally:
+        common.close()
 
 
 def test_pd_forwards_pool_checkpoint_completion_and_releases_pins():

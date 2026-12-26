@@ -191,10 +191,9 @@ class LayerwisePoolConnector(KVConnectorBase_V1, SupportsHMA):
         return result.finished_sending, result.finished_recving
 
     def get_block_ids_with_load_errors(self):
-        # Block IDs alone do not identify a hybrid cache group. Report the
-        # entire failed request through failed_recving instead; the scheduler
-        # applies its configured fail/recompute policy across all groups.
-        return set()
+        # Background PD receives still use failed_recving. Only synchronous
+        # single-group prefix restores on older Core versions report block IDs.
+        return self._get_worker().transfer.take_invalid_block_ids()
 
     def shutdown(self):
         try:
