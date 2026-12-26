@@ -68,7 +68,6 @@ def run_hccl_weight_transfer_transaction(
     env_dict = {
         "VLLM_SERVER_DEV_MODE": "1",
         "VLLM_RELOAD_MODE": reload_mode,
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
 

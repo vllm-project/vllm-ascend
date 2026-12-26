@@ -5,7 +5,11 @@
 
 import pytest
 
-from tests.e2e.common.rlhf.weight_transfer.case import DEEPSEEK_V4_DSPARK_CASE, DEEPSEEK_V4_MTP_CASE
+from tests.e2e.common.rlhf.weight_transfer.case import (
+    DEEPSEEK_V4_DSPARK_CASE,
+    DEEPSEEK_V4_MTP_CASE,
+    pytest_draft_model_cases,
+)
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import run_draft_npu_ipc_weight_transfer
 
 # Keep the same temporary DeepSeek draft gate as the HCCL suite.
@@ -16,10 +20,10 @@ pytestmark = pytest.mark.skip(
 
 @pytest.mark.parametrize(
     "speculative_case",
-    [
-        pytest.param(case, id=case.id, marks=pytest.mark.e2e_model(case.target.model))
-        for case in (DEEPSEEK_V4_MTP_CASE, DEEPSEEK_V4_DSPARK_CASE)
-    ],
+    pytest_draft_model_cases(
+        backend="npu_ipc",
+        model_cases=(DEEPSEEK_V4_MTP_CASE, DEEPSEEK_V4_DSPARK_CASE),
+    ),
 )
 def test_npu_ipc_draft_weight_updates(tmp_path, monkeypatch, speculative_case):
     run_draft_npu_ipc_weight_transfer(tmp_path, monkeypatch, speculative_case)

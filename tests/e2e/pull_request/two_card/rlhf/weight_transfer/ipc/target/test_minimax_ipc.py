@@ -8,17 +8,22 @@ import pytest
 from tests.e2e.common.rlhf.weight_transfer.case import (
     MINIMAX_M3_CASE,
     MINIMAX_M31_FLASH_CASE,
+    WeightUpdateModelCase,
+    pytest_model_cases,
 )
 from tests.e2e.common.rlhf.weight_transfer.npu_ipc import (
     run_npu_ipc_weight_transfer_transaction,
 )
 
 
-@pytest.mark.e2e_model(MINIMAX_M3_CASE.model)
-def test_minimax_m3_ipc_unpacked():
-    run_npu_ipc_weight_transfer_transaction(MINIMAX_M3_CASE, packed=False)
-
-
-@pytest.mark.e2e_model(MINIMAX_M31_FLASH_CASE.model)
-def test_minimax_m31_flash_ipc_unpacked():
-    run_npu_ipc_weight_transfer_transaction(MINIMAX_M31_FLASH_CASE, packed=False)
+@pytest.mark.parametrize(
+    ("case", "packed", "reload_mode"),
+    pytest_model_cases(
+        backend="npu_ipc",
+        model_cases=(MINIMAX_M3_CASE, MINIMAX_M31_FLASH_CASE),
+        packed_modes=(False,),
+        reload_modes=("auto",),
+    ),
+)
+def test_npu_ipc_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, reload_mode: str):
+    run_npu_ipc_weight_transfer_transaction(case, packed, reload_mode=reload_mode)
