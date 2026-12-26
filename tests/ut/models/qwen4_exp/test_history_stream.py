@@ -153,3 +153,55 @@ def test_stream_history_matches_synchronous_steps(monkeypatch):
         assert result.data_ptr() == pointer
         assert current is main and state._pending_history is None
     torch.testing.assert_close(result, torch.tensor([[20, 21, 22], [1, 2, 3], [-1, -1, -1]]))
+
+
+@pytest.mark.parametrize(
+    "capacity,history,width,dtype,graph_mode",
+    [
+        (1, 1, 16, torch.int32, False),
+        (4, 3, 32, torch.int32, False),
+        (4, 3, 139264, torch.int32, False),
+        (5, 7, 64, torch.int64, False),
+        (17, 7, 129, torch.int32, False),
+        (4, 3, 32, torch.int32, True),
+    ],
+)
+def test_fused_history_on_npu(capacity, history, width, dtype, graph_mode):
+    if not hasattr(torch, "npu") or isinstance(torch.npu, Mock) or not torch.npu.is_available():
+        pytest.skip("Real Ascend NPU required")
+    state = object.__new__(AscendQwen4ExpModelState)
+    state.ngram_eos_token_id = -1
+    state.ngram_context_offsets = torch.arange(-history, 0, dtype=torch.int64, device="npu")
+    state.ngram_context = torch.empty((capacity, history), dtype=dtype, device="npu")
+    pointer = state.ngram_context.data_ptr()
+    tokens = torch.arange(capacity * width, dtype=dtype).view(capacity, width)
+    lengths = torch.arange(capacity, dtype=torch.int32).remainder(width)
+    requests = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(gpu=lengths.npu()),
+        all_token_ids=SimpleNamespace(gpu=tokens.npu()),
+    )
+    for step, active in enumerate([capacity, max(1, capacity // 2), 0, capacity]):
+        if step == 3:
+            lengths.copy_(torch.arange(capacity, dtype=torch.int32).add_(1))
+        elif step:
+            lengths.add_(3).clamp_max_(width)
+        requests.num_computed_tokens.gpu.copy_(lengths)
+        slots = torch.arange(active - 1, -1, -1, dtype=torch.int64)
+        stride = 2 if capacity == 5 else 1
+        mapping = slots.repeat_interleave(stride).npu()[::stride]
+        batch = SimpleNamespace(pcp=None, is_dummy=False, num_reqs=active, idx_mapping=mapping)
+        expected = torch.full((capacity, history), -1, dtype=dtype)
+        for row, slot in enumerate(slots.tolist()):
+            for col in range(history):
+                index = int(lengths[slot]) + col - history
+                if index >= 0:
+                    expected[row, col] = tokens[slot, index]
+        actual = state._build_history(batch, requests)
+        if graph_mode:
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                actual = state._build_history(batch, requests)
+            graph.replay()
+        torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+        assert actual.data_ptr() == pointer

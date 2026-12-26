@@ -23,6 +23,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
+from vllm.triton_utils import tl, triton
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -34,6 +35,37 @@ from vllm_ascend.models.qwen4_exp.input_adapter import (
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
     AscendMambaHybridModelState,
 )
+
+_HISTORY_BLOCK_SIZE = 64
+
+
+@triton.jit(do_not_specialize=["num_reqs", "rows", "token_stride", "request_stride", "eos"])
+def _ngram_history_kernel(
+    token_ids,
+    committed,
+    requests,
+    context,
+    num_reqs,
+    rows,
+    token_stride,
+    request_stride,
+    eos,
+    HISTORY: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = offset // HISTORY
+    active = row < num_reqs
+    safe_row = tl.where(active, row, 0)
+    slot = tl.load(requests + safe_row * request_stride, active, other=0).to(tl.int64)
+    start = tl.load(committed + slot, active, other=0).to(tl.int64)
+    position = start + offset % HISTORY - HISTORY
+    token = tl.load(
+        token_ids + slot * token_stride + tl.maximum(position, 0),
+        active & (position >= 0),
+        other=eos,
+    )
+    tl.store(context + offset, token, row < rows)
 
 
 class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
@@ -205,9 +237,28 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         context = self.ngram_context
         if use_pcp:
             context = context[: input_batch.num_reqs_after_padding]
-        context.fill_(self.ngram_eos_token_id)
         if num_reqs == 0:
+            context.fill_(self.ngram_eos_token_id)
             return context
+
+        if not use_pcp and context.device.type == "npu":
+            token_ids = req_states.all_token_ids.gpu
+            _ngram_history_kernel[(triton.cdiv(context.numel(), _HISTORY_BLOCK_SIZE),)](
+                token_ids,
+                req_states.num_computed_tokens.gpu,
+                input_batch.idx_mapping,
+                context,
+                num_reqs,
+                context.shape[0],
+                token_ids.stride(0),
+                input_batch.idx_mapping.stride(0),
+                self.ngram_eos_token_id,
+                context.shape[1],
+                _HISTORY_BLOCK_SIZE,
+            )
+            return context
+
+        context.fill_(self.ngram_eos_token_id)
 
         requests = input_batch.idx_mapping[:num_reqs].long()
         if use_pcp:
