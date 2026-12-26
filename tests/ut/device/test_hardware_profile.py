@@ -399,7 +399,10 @@ def test_unknown_device_type_is_rejected() -> None:
 
 def test_every_device_type_has_a_profile() -> None:
     for device_type in AscendDeviceType:
-        assert get_hardware_profile(device_type)._device_type is device_type
+        profile = get_hardware_profile(device_type)
+        assert profile._device_type is device_type
+        assert profile.smla_quant_mode == 1
+        assert not profile.supports(HardwareCapability.MHC_V41_DELIVERED)
 
 
 @pytest.mark.parametrize(

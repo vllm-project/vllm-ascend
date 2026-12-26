@@ -453,3 +453,34 @@ def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
         call.synchronize_device(),
     ]
     calls.connector.restore_kv_caches.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("action", "tags", "resets"),
+    [
+        ("refresh", None, True),
+        ("wake", None, True),
+        ("wake", ["weights"], True),
+        ("wake", ["kv_cache"], False),
+    ],
+)
+def test_model_weight_caches_reset_on_weight_refresh(monkeypatch, worker, action, tags, resets):
+    model = Mock()
+    if action == "refresh":
+        worker.model_runner = SimpleNamespace(
+            model=model,
+            get_model=Mock(return_value=model),
+            compilation_config=SimpleNamespace(static_forward_context={}),
+        )
+        worker._kv_cache_suspended = False
+        monkeypatch.setattr(NPUWorker, "_refresh_recurrent_gate_biases", lambda self: None)
+        worker._refresh_after_weight_update()
+    else:
+        worker.model_runner.model = model
+        worker.model_runner.get_model = Mock(return_value=model)
+        worker.wake_up(tags)
+
+    if resets:
+        model.reset_weight_dependent_caches.assert_called_once_with()
+    else:
+        model.reset_weight_dependent_caches.assert_not_called()

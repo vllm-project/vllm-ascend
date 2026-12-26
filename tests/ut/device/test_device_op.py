@@ -1,5 +1,6 @@
 import math
 import sys
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -9,10 +10,11 @@ import torch
 import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
+from vllm_ascend.device import device_op
 from vllm_ascend.device import device_op as dop
 from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
@@ -168,6 +170,7 @@ def test_a5_mx_input_quantization_reuses_existing_scale():
 
 def test_deepseek_v41_backend_is_device_routed():
     assert BaseDeviceAdaptor.get_dsv41_packed_cache_ops() is None
+    assert BaseDeviceAdaptor.supports_dsa_candidate_filter() is True
     with mock.patch.dict("sys.modules", {"vllm_ascend.vllm_ascend_C": mock.Mock()}):
         assert A5DeviceAdaptor.get_dsv41_packed_cache_ops().__name__ == "MixedQuantPackedCacheOps"
 
@@ -836,3 +839,36 @@ def test_dsa_lightning_indexer_metadata_buffer_size_follows_device_cores():
         return_value=SimpleNamespace(cube_core_num=48, vector_core_num=96),
     ):
         assert A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == 2048
+
+
+def test_v41_delivered_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    x = torch.randn(3, 4, 8)
+    fn, scale, base = torch.randn(24, 32), torch.randn(3), torch.randn(24)
+    post, pre = torch.ones(3, 4), torch.ones(3, 4)
+    delivered_pre = mock.MagicMock(return_value=(torch.zeros(3, 8), post, torch.zeros(3, 16), pre, None))
+    delivered_post = mock.MagicMock(return_value=x + 1)
+    delivered_ops = {"mhc_pre_sinkhorn": delivered_pre, "mhc_post": delivered_post}
+    monkeypatch.setattr(
+        BaseDeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda name, **_kw: delivered_ops[name])
+    )
+    default = get_hardware_profile(AscendDeviceType.A5)
+    profile = replace(default, capabilities=default.capabilities | {HardwareCapability.MHC_V41_DELIVERED})
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: profile)
+
+    y, actual_post, actual_comb, actual_pre = BaseDeviceAdaptor.mhc_pre_v41(x, fn, scale, base, 4, 20, 1e-6, 1e-5)
+    assert delivered_pre.call_args.args[4:] == (4, 20, 1e-5, 1e-6, True)
+    assert y.shape == (3, 8)
+    assert actual_post is post and actual_pre is pre
+    assert actual_comb.shape == (3, 4, 4)
+
+    residual = x
+    layer_out = torch.randn(3, 8)
+    result = BaseDeviceAdaptor.mhc_post_v41(layer_out, residual, post, actual_comb)
+    assert result is delivered_post.return_value
+    delivered_post.assert_called_once_with(residual, actual_comb, layer_out, post)
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: default)
+    with pytest.raises(RuntimeError, match="MHC_V41_DELIVERED"):
+        BaseDeviceAdaptor.mhc_pre_v41(x, fn, scale, base, 4, 20, 1e-6, 1e-5)
+    with pytest.raises(RuntimeError, match="MHC_V41_DELIVERED"):
+        BaseDeviceAdaptor.mhc_post_v41(layer_out, residual, post, actual_comb)

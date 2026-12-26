@@ -12,6 +12,7 @@ pytest.importorskip(
 import torch
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
+from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_model
 from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41SharedAttentionState,
     build_layer_plan,
@@ -48,7 +49,7 @@ def test_builds_expected_source_groups(text_config: DeepseekV41Config):
     assert topology.index_consumers(36) == tuple(range(36, 40))
 
 
-def test_layer_26_resolves_layer_20_kv_and_layer_24_index(text_config: DeepseekV41Config):
+def test_layer_26_resolves_layer_20_kv_and_layer_24_index(text_config: DeepseekV41Config, monkeypatch):
     topology = build_layer_plan(text_config)
     role = topology.layer(26)
     assert role.kv_source_layer == 20
@@ -56,6 +57,15 @@ def test_layer_26_resolves_layer_20_kv_and_layer_24_index(text_config: DeepseekV
     assert topology.candidate_source_layer_id == 20
     assert role.compress_ratio == 1
     assert role.uses_candidate_filter
+
+    monkeypatch.setattr(
+        deepseek_v41_model.DeviceOperator,
+        "supports_dsa_candidate_filter",
+        staticmethod(lambda: False),
+    )
+    disabled = build_layer_plan(text_config)
+    assert disabled.candidate_source_layer_id == -1
+    assert not any(role.is_candidate_source or role.uses_candidate_filter for role in disabled.layers)
 
 
 def test_source_roles_and_engram_slots(text_config: DeepseekV41Config):

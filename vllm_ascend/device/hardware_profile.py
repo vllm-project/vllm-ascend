@@ -259,6 +259,9 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Route DeepSeek-V4.1 mHC pre/post through the delivered mhc_pre_sinkhorn
+    # (outFlag=True) and mhc_post operators.
+    MHC_V41_DELIVERED = auto()
 
 
 class WeightFormat(Enum):
@@ -408,6 +411,10 @@ class HardwareProfile:
     # Empirical row threshold for passing tuning_config=[0, 0, -1] to W4A8 MoE
     # GMM2, lifting CANN's extra-workspace cap at the cost of higher activation memory.
     w4a8_gmm2_tuning_min_rows: int | None = None
+    # Quant mode of the packaged mixed-quant SparseFlashMla reader over the
+    # shared DeepSeek-V4.1 packed cache. The row layout is shared; each
+    # generation's operators interpret the same rows with their own mode.
+    smla_quant_mode: int = 1
     # Minimum per-rank token stride where eager AllGather W4A8 MoE uses
     # microbatch SDMA pipelining. None disables the pipeline.
     moe_allgather_microbatch_min_tokens: int | None = None

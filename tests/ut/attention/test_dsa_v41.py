@@ -321,7 +321,8 @@ def test_qli_metadata_is_only_skipped_for_deepselect_decode_graph(monkeypatch, o
 
 @pytest.mark.parametrize("in_graph", [False, True])
 @pytest.mark.parametrize("num_actual_tokens", [0, 2])
-def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, num_actual_tokens):
+@pytest.mark.parametrize("delivered", [False, True], ids=["a5", "mode4"])
+def test_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, num_actual_tokens, delivered):
     builder_cls = dsa_v41.AscendDSAV41IndexerMetadataBuilder
     builder = builder_cls.__new__(builder_cls)
     builder._device_metadata_enabled = False
@@ -330,16 +331,21 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
     builder._supports_device_ops = True
     builder._uses_a5_packed_cache = True
     builder.common_v41_batch_metadata = {}
-    buffer = torch.full((8,), -1, dtype=torch.int32)
-    builder._qli_metadata = buffer
-    output = torch.ones_like(buffer)
+    builder._qli_metadata = buffer = torch.full((8,), -1, dtype=torch.int32)
+    output = torch.arange(16, dtype=torch.int32) if delivered else torch.ones_like(buffer)
     metadata_op = Mock(return_value=output)
     builder._device_backend = SimpleNamespace(quant_lightning_indexer_metadata=metadata_op)
-    builder.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(index_topk=512, index_n_heads=64, index_head_dim=128)
+    text_config = dict(index_topk=512, index_n_heads=64, index_head_dim=128)
+    if delivered:
+        text_config.update(
+            compress_ratios=(2,),
+            candidate_source_layer_id=0,
+            candidate_topk_blocks=2048,
+            candidate_block_size=8,
         )
-    )
+        monkeypatch.setattr(dsa_v41, "get_current_hardware_profile", lambda: SimpleNamespace(smla_quant_mode=4))
+        monkeypatch.setattr(dsa_v41, "DeviceOperator", SimpleNamespace(supports_dsa_candidate_filter=lambda: False))
+    builder.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=SimpleNamespace(**text_config)))
     monkeypatch.setattr(builder, "prepare_source_rope", lambda: None)
     req = dsa_v41.AscendDSAV41Metadata(
         block_table=torch.zeros((1, 1), dtype=torch.int32),
@@ -371,9 +377,13 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
     if in_graph or num_actual_tokens:
         metadata_op.assert_called_once()
         torch.testing.assert_close(req.qli_metadata, output)
+        if delivered:
+            assert metadata_op.call_args.kwargs["candidate_topk_blocks"] == -1
+            assert metadata_op.call_args.kwargs["candidate_block_size"] == -1
+            assert builder._qli_metadata.numel() == 16
     else:
         metadata_op.assert_not_called()
-        torch.testing.assert_close(req.qli_metadata, torch.zeros_like(output))
+        assert not req.qli_metadata.any()
     assert builder._qli_metadata is buffer
 
 

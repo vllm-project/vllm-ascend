@@ -858,6 +858,80 @@ def test_v41_hc_post_dispatches_fused_operator_with_batch_dimension():
         torch.testing.assert_close(actual_arg, expected_arg)
 
 
+def test_v41_delivered_hc_pre_pads_weight_refills_cache_and_uses_delayed_mix():
+    torch.manual_seed(13)
+    layer = _layer()
+    layer.mhc_delivered = True
+    x = torch.randn(2, 4, 5120, dtype=torch.bfloat16)
+    hc_fn = torch.randn(24, 4 * 5120, dtype=torch.float32) / 5120
+    hc_scale = torch.randn(3, dtype=torch.float32)
+    hc_base = torch.randn(24, dtype=torch.float32)
+    pre_mix = torch.randn(2, 4, dtype=torch.float32)
+    delivered_y = torch.randn(2, 7168, dtype=torch.bfloat16)
+    delivered = (delivered_y, torch.ones(2, 4), torch.zeros(2, 16), torch.ones(2, 4))
+
+    with patch.object(deepseek_v41_module.DeviceOperator, "mhc_pre_v41", return_value=delivered) as op:
+        y, post, comb, pre = layer.hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
+        padded_fn = op.call_args.args[1]
+        assert op.call_args.args[0].shape == (2, 4, 7168)
+        assert padded_fn.shape == (24, 4 * 7168)
+        blocks = padded_fn.view(24, 4, 7168)
+        torch.testing.assert_close(blocks[:, :, :5120], hc_fn.view(24, 4, 5120) * (5120 / 7168) ** 0.5)
+        assert torch.count_nonzero(blocks[:, :, 5120:]) == 0
+        assert op.call_args.args[2] is hc_scale and op.call_args.args[3] is hc_base
+        assert op.call_args.args[4:] == (4, 20, 1e-6, 1e-6)
+        torch.testing.assert_close(y, DeepseekV41DecoderLayer.hc_collapse(x, pre_mix))
+        assert post is delivered[1] and comb is delivered[2] and pre is delivered[3]
+
+        # Without pre_mix the operator's collapsed output is sliced to native width.
+        collapsed, *_ = layer.hc_pre(x, hc_fn, hc_scale, hc_base)
+        torch.testing.assert_close(collapsed, delivered_y[:, :5120])
+
+        # Weight refills refresh the padded snapshot in place for graph replay.
+        hc_fn.add_(0.5)
+        layer.reset_hc_pre_cache()
+        layer.hc_pre(x, hc_fn, hc_scale, hc_base)
+        assert op.call_args.args[1] is padded_fn
+        torch.testing.assert_close(
+            padded_fn.view(24, 4, 7168)[:, :, :5120], hc_fn.view(24, 4, 5120) * (5120 / 7168) ** 0.5
+        )
+
+
+def test_v41_delivered_hc_post_and_pre_errors():
+    layer = _layer()
+    layer.mhc_delivered = True
+    x = torch.randn(3, 5, dtype=torch.bfloat16)
+    residual = torch.randn(3, 4, 5, dtype=torch.bfloat16)
+    post = torch.randn(3, 4, dtype=torch.float32)
+    comb = torch.randn(3, 4, 4, dtype=torch.float32)
+    with patch.object(deepseek_v41_module.DeviceOperator, "mhc_post_v41", return_value=residual) as op:
+        actual = layer.hc_post(x, residual, post, comb)
+    assert actual is residual
+    op.assert_called_once_with(x, residual, post, comb)
+
+    torch.manual_seed(19)
+    x = torch.randn(2, 4, 8, dtype=torch.bfloat16)
+    hc_fn = torch.randn(24, 32, dtype=torch.float32) / 8
+    hc_scale = torch.randn(3, dtype=torch.float32)
+    hc_base = torch.randn(24, dtype=torch.float32)
+    with (
+        patch.object(
+            deepseek_v41_module.DeviceOperator, "mhc_pre_v41", side_effect=RuntimeError("mhc_pre_sinkhorn unavailable")
+        ),
+        pytest.raises(RuntimeError, match="mhc_pre_sinkhorn unavailable"),
+    ):
+        layer.hc_pre(x, hc_fn, hc_scale, hc_base)
+
+    too_wide = torch.randn(2, 4, 7169, dtype=torch.bfloat16)
+    wide_fn = torch.randn(24, 4 * 7169, dtype=torch.float32)
+    with (
+        patch.object(deepseek_v41_module.DeviceOperator, "mhc_pre_v41") as op,
+        pytest.raises(RuntimeError, match="hidden size 7169"),
+    ):
+        layer.hc_pre(too_wide, wide_fn, hc_scale, hc_base)
+    op.assert_not_called()
+
+
 @pytest.mark.parametrize("cross_layer", [False, True])
 @pytest.mark.parametrize("num_layers", [1, 3])
 def test_v41_dspark_propagates_delayed_mix_and_collapses_final_stream(cross_layer, num_layers):
