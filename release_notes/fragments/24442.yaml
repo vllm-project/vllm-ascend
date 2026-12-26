@@ -1,0 +1,7 @@
+pr: 24442
+entries:
+  - category: documentation
+    text: >-
+      Documented the optional read-only hrn5 RoCE provider mounts for multi-node
+      DeepSeek-V4.1-Flash on 950DT, including host-side checks for
+      hrn5.driver and libhrn5-rdmav34.so.
