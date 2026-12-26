@@ -1,0 +1,10 @@
+pr: 28778
+entries:
+  - category: performance
+    hardware: [A2, A3]
+    text: >-
+      Fused QSA sparse-attention query/key preparation, indexer key compression,
+      and INT8 C8 KV-cache updates for Qwen4-35B-A3B and Qwen3.8-Flash-Next INT8
+      C8 deployments on Atlas A2 and Atlas A3. On single-card Atlas A3 8K-token
+      prefill chunks, per-layer QSA preparation and KV-cache store latency drops
+      by 489-776 us (1.77x-2.03x speedup) without configuration changes.
