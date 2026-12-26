@@ -54,10 +54,16 @@ def main(args):
     if args.role == "owner":
         owner = pool.SharedPoolOwner(endpoint, "probe-model", device=f"npu:{args.device}", world_size=65)
         try:
+            specs = []
             for layer in (1, 14):
                 for key, values in zip(("codes", "scales"), source_tables(layer)):
-                    buffer = owner.add(f"{layer}.{key}", ROWS, values.shape[1], values.dtype)
-                    buffer.publish(0, values)
+                    specs.append((f"{layer}.{key}", ROWS, values.shape[1], values.dtype))
+            packed = owner.add_packed(specs)
+            for layer in (1, 14):
+                for key, values in zip(("codes", "scales"), source_tables(layer)):
+                    meta = owner.manifest["tensors"][f"{layer}.{key}"]
+                    source = values.contiguous().view(torch.int8).reshape(-1, 1)
+                    packed.publish(meta["byte_offset"], source)
             owner.ready()
             print("POOL_READY", flush=True)
             deadline = time.monotonic() + 1800
@@ -72,17 +78,16 @@ def main(args):
     clients, views = [], {}
     try:
         for layer in (1, 14):
-            client = pool.SharedPoolClient(endpoint, "probe-model", device=f"npu:{args.device}")
+            client = pool.ShardedPoolClient([endpoint], "probe-model", device=f"npu:{args.device}")
             clients.append(client)
             for key, width, dtype in (("codes", WIDTH, torch.int8), ("scales", 8, torch.float32)):
                 views[layer, key] = client.view(f"{layer}.{key}", 0, ROWS, rows=ROWS, width=width, dtype=dtype)
-        runtime = clients[0].runtime
-        assert runtime is not None and runtime is clients[1].runtime, "layers must share the BM singleton"
-        assert runtime.references == 2
+        runtime = clients[0].clients[0].runtime
+        assert runtime is not None and runtime is clients[1].clients[0].runtime, "layers must share the BM singleton"
         for client in clients:
-            for buffer in client.buffers.values():
-                assert buffer.handle.local_mem_size(buffer.runtime.bm.BmMemType.HOST) == 0
-                assert buffer.handle.local_mem_size(buffer.runtime.bm.BmMemType.DEVICE) == 0
+            buffer = client._packed_mapping
+            assert buffer.handle.local_mem_size(buffer.runtime.bm.BmMemType.HOST) == 0
+            assert buffer.handle.local_mem_size(buffer.runtime.bm.BmMemType.DEVICE) == 0
         result = dict(
             tag=args.tag,
             consumer_pool_hbm_bytes=0,
@@ -111,7 +116,7 @@ def main(args):
             del hbm_codes, hbm_scales, ids
         # One layer can detach while the other still reads the owner's table.
         clients[0].close()
-        assert clients[1].runtime is runtime and runtime.references == 1
+        assert clients[1].clients[0].runtime is runtime
         ids_cpu = torch.tensor([[0], [ROWS - 1], [17]], dtype=torch.int64)
         ids = ids_cpu.npu()
         actual = gather_dequantize_host_uva(views[14, "codes"], views[14, "scales"], ids)

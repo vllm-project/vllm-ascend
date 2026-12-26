@@ -1,0 +1,11 @@
+pr: 27568
+entries:
+  - category: bugfix
+    text: >-
+      Shared host Engram on A3 now starts with a single owner process (the
+      default `--shard-count 1`), which previously stalled before `POOL_READY`.
+      When upgrading an existing single-owner deployment, drain all consumers,
+      restart the owner with the upgraded build and wait for `POOL_READY`, then
+      start the upgraded consumers. Old and new single-owner processes cannot
+      attach to each other because the owner now publishes one packed MemFabric
+      object.
