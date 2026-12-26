@@ -418,6 +418,7 @@ class Glm5NextDecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
         post: torch.Tensor | None = None,
         comb: torch.Tensor | None = None,
+        mtp_rows: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | None,
@@ -441,6 +442,12 @@ class Glm5NextDecoderLayer(nn.Module):
             )
             if mtp_sequence_parallel:
                 attn_output = sp_reduce_scatter(pad_sequence_parallel_tokens(attn_output))
+            if mtp_rows is not None:
+                # Attention must populate KV for every query. Only the selected
+                # rows feed the last MTP block's token-local norm and experts.
+                assert self.is_mtp_layer and not mtp_sequence_parallel
+                attn_output = attn_output.index_select(0, mtp_rows)
+                residual = residual.index_select(0, mtp_rows)
             hidden_states, residual = self.post_attention_layernorm(attn_output, residual=residual)
             if self._mlp_is_moe:
                 hidden_states = self.mlp(hidden_states, already_sequence_parallel=mtp_sequence_parallel)

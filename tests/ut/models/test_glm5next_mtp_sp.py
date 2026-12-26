@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import override_forward_context
 
 from vllm_ascend.models.glm5next import model as model_module
 from vllm_ascend.models.glm5next import mtp as mtp_module
@@ -46,13 +48,11 @@ class _MoE(nn.Module):
 
     def forward(self, x, already_sequence_parallel=False):
         self.already_sequence_parallel = already_sequence_parallel
+        self.num_rows = x.shape[0]
         return x * 0.5
 
 
-@pytest.mark.parametrize("use_sp", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 3, 4])
-@pytest.mark.parametrize("rank", range(TP_SIZE))
-def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, rank):
+def _make_predictor_layer(monkeypatch, use_sp):
     monkeypatch.setattr(model_module, "Glm5NextMLAAttention", _Attention)
     monkeypatch.setattr(model_module, "Glm5NextMoE", _MoE)
     monkeypatch.setattr(model_module, "RMSNorm", _Norm)
@@ -90,6 +90,89 @@ def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, 
     predictor.shared_head.norm = _Norm()
     # Isolate the unrelated fused input normalization kernel.
     monkeypatch.setattr(mtp_module, "fused_eh_norm", lambda p, e, h, *args: e + h)
+    return predictor
+
+
+def test_mtp_pruning_requires_plain_tp():
+    parallel = SimpleNamespace(
+        data_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_expert_parallel=False,
+        use_sequence_parallel_moe=False,
+        enable_eplb=False,
+    )
+    config = SimpleNamespace(parallel_config=parallel, lora_config=None)
+    assert mtp_module._supports_mtp_row_pruning(config)
+    for name, default in vars(parallel).items():
+        setattr(parallel, name, 2 if name.endswith("_size") else True)
+        assert not mtp_module._supports_mtp_row_pruning(config), name
+        setattr(parallel, name, default)
+    config.lora_config = object()
+    assert not mtp_module._supports_mtp_row_pruning(config)
+
+
+def test_mtp_post_attention_rows_match_full_forward(monkeypatch):
+    layer = _make_predictor_layer(monkeypatch, use_sp=False)
+    predictor = mtp_module.Glm5NextMultiTokenPredictor.__new__(mtp_module.Glm5NextMultiTokenPredictor)
+    nn.Module.__init__(predictor)
+    predictor._mtp_layers = [layer]
+    predictor._mtp_mla_attns = [SimpleNamespace(mla_attn=SimpleNamespace(layer_name="draft"))]
+    predictor.num_mtp_layers = 1
+    predictor._prune_prefill_rows = True
+    predictor.prefill_rows = None
+    positions = torch.arange(24)
+    hidden = torch.randn(24, HIDDEN_SIZE)
+    embeds = torch.randn_like(hidden)
+    inputs = (positions, positions, hidden, embeds)
+    full, _ = predictor(*inputs)
+    assert layer.mtp_block.mlp.num_rows == 24
+
+    # The bound buffer has more space than this graph. Unused entries must
+    # never be read. Test both a real row zero and duplicate padding indices.
+    rows = torch.full((8,), 999, dtype=torch.long)
+    ctx = SimpleNamespace(
+        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+        additional_kwargs={"is_draft_model_prefill": True},
+        attn_metadata={"draft": SimpleNamespace(query_start_loc=torch.arange(5) * 6)},
+    )
+    with override_forward_context(ctx):
+        torch.testing.assert_close(predictor(*inputs)[0], full)
+        predictor.set_prefill_rows(rows)
+        for indices in ([0, 0, 0, 0], [5, 11, 17, 23], [0, 9, 13, 20], [3, 7, 0, 0]):
+            rows[:4].copy_(torch.tensor(indices))
+            logits_hidden, feedback = predictor(*inputs)
+            assert layer.mtp_block.self_attn.hidden_states.shape[0] == 24
+            assert layer.mtp_block.mlp.num_rows == 4
+            assert logits_hidden.shape == full.shape
+            assert feedback is logits_hidden
+            # Match the unchanged upstream _prefill gather after scatter-back.
+            torch.testing.assert_close(logits_hidden[rows[:4]], full[rows[:4]])
+
+        for mode, prefill, slots in (
+            (CUDAGraphMode.NONE, True, 4),
+            (CUDAGraphMode.PIECEWISE, True, 4),
+            (CUDAGraphMode.FULL, False, 4),
+            (CUDAGraphMode.FULL, True, 0),
+            (CUDAGraphMode.FULL, True, 9),
+            (CUDAGraphMode.FULL, True, 24),
+        ):
+            ctx.cudagraph_runtime_mode = mode
+            ctx.additional_kwargs["is_draft_model_prefill"] = prefill
+            ctx.attn_metadata["draft"].query_start_loc = torch.arange(slots + 1)
+            torch.testing.assert_close(predictor(*inputs)[0], full)
+            assert layer.mtp_block.mlp.num_rows == 24
+        ctx.attn_metadata.clear()
+        torch.testing.assert_close(predictor(*inputs)[0], full)
+
+
+@pytest.mark.parametrize("use_sp", [False, True])
+@pytest.mark.parametrize("num_tokens", [1, 3, 4])
+@pytest.mark.parametrize("rank", range(TP_SIZE))
+def test_mtp_sp_preserves_full_recycled_states(monkeypatch, use_sp, num_tokens, rank):
+    predictor = _make_predictor_layer(monkeypatch, use_sp)
+    decoder = predictor.mtp_block
 
     collectives: list[str] = []
 
