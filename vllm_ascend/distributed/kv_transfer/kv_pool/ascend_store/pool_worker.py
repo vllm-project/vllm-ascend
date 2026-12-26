@@ -61,6 +61,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
     has_hisparse_cache_layout,
     plan_hisparse_store_views,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_fp import (
+    enabled as kv_fp_enabled,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_fp import (
+    on_load as kv_fp_on_load,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KeyHeadMode,
     KVCacheStoreBatch,
@@ -71,6 +77,17 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
     group_lookup_key_coordinates,
     key_head_or_tp_rank,
     record_failed_blocks,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_verify import (
+    HbmReader,
+    _flat_ints,
+    hash_sampled,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_verify import (
+    enabled as kv_verify_enabled,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_verify import (
+    log as kv_verify_log,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
     KVCacheStoreLayerSendingThread,
@@ -802,6 +819,51 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 name: caches for name, caches in kv_caches.items() if owners.get(name) in (None, self.kvpp_rank)
             }
             self.kv_caches = kv_caches
+        # KV content-verify instrumentation (VLLM_ASCEND_KV_VERIFY=1, fail-open)
+        if kv_verify_enabled():
+            self._kv_verify_reader = HbmReader()
+            for _caches in (kv_caches, auxiliary_caches):
+                if not _caches:
+                    continue
+                for _t in _caches.values():
+                    for _leaf in self._as_cache_tuple(_t):
+                        self._kv_verify_reader.add_tensor(_leaf)
+            if self.kv_send_thread is not None:
+                self.kv_send_thread.kv_verify_reader = self._kv_verify_reader  # type: ignore[attr-defined]
+            _r = self._kv_verify_reader._ranges
+            kv_verify_log(
+                "init",
+                getattr(self, "tp_rank", 0),
+                {
+                    "ranges": len(_r),
+                    "bytes": sum(r[1] for r in _r),
+                    "thread_attached": self.kv_send_thread is not None,
+                },
+            )
+            kv_verify_log(
+                "init_ranges",
+                getattr(self, "tp_rank", 0),
+                {"ranges": [[hex(b), n, es, str(dev)] for b, n, _f, es, dev in _r]},
+            )
+        # KV in-path micro-fingerprint (VLLM_ASCEND_KV_FP=1, shadow/enforce)
+        if kv_fp_enabled():
+            _fp_reader = HbmReader()
+            for _caches in (kv_caches, auxiliary_caches):
+                if not _caches:
+                    continue
+                for _t in _caches.values():
+                    for _leaf in self._as_cache_tuple(_t):
+                        _fp_reader.add_tensor(_leaf)
+            self._kv_fp_reader: HbmReader | None = _fp_reader
+            if self.kv_send_thread is not None:
+                self.kv_send_thread.kv_fp_reader = _fp_reader  # type: ignore[attr-defined]
+            logger.info(
+                "KV fp verify ready: ranges=%d bytes=%d",
+                len(_fp_reader._ranges),
+                sum(r[1] for r in _fp_reader._ranges),
+            )
+        else:
+            self._kv_fp_reader = None
         self.group_kv_cache_families: dict[int, str] = {
             group_id: get_group_cache_family(self.kv_cache_group_families, group_id)
             for group_id in range(self.num_kv_cache_groups)
@@ -894,6 +956,118 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
     def _record_kv_connector_operation(self, operation: str, duration_seconds: float, num_keys: int) -> None:
         with self._kv_stats_lock:
             self._kv_stats.record_operation(operation, duration_seconds, num_keys)
+
+    def _kv_verify_on_load(self, req_id, keys, addrs, sizes, ret) -> None:
+        if not kv_verify_enabled():
+            return
+        try:
+            reader = getattr(self, "_kv_verify_reader", None)
+
+            def _diag(reason, **extra):
+                if not getattr(self, "_kv_verify_diag_logged", False):
+                    self._kv_verify_diag_logged = True
+                    kv_verify_log(
+                        "load_diag",
+                        self.tp_rank,
+                        {"req": req_id, "reason": reason, **extra},
+                    )
+
+            if reader is None:
+                _diag("no_reader")
+                return
+            if not keys:
+                _diag("no_keys")
+                return
+            if ret is None:
+                _diag("ret_none")
+                return
+            ret_flat = _flat_ints(ret)
+            if ret_flat and any(r != 0 for r in ret_flat):
+                _diag("ret_nonzero", ret0=repr(ret)[:120])
+                return
+            if not getattr(self, "_kv_verify_shape_logged", False):
+                self._kv_verify_shape_logged = True
+                kv_verify_log(
+                    "load_shape",
+                    self.tp_rank,
+                    {
+                        "req": req_id,
+                        "n": len(keys),
+                        "a0": repr(addrs[0])[:200],
+                        "s0": repr(sizes[0])[:200],
+                        "ret0": repr(ret[0])[:120] if ret else None,
+                    },
+                )
+            n = len(keys)
+            h1 = {}
+            for i in sorted({0, n // 2}):
+                h = hash_sampled(reader, addrs[i], sizes[i])
+                if h is not None:
+                    h1[str(i)] = h
+            if "0" not in h1:
+                if not getattr(self, "_kv_verify_nocover_logged", False):
+                    self._kv_verify_nocover_logged = True
+                    kv_verify_log(
+                        "load_nocover",
+                        self.tp_rank,
+                        {
+                            "req": req_id,
+                            "addr0": repr(addrs[0])[:120] if addrs else None,
+                            "ranges": len(reader._ranges),
+                            "range0": hex(reader._ranges[0][0]) if reader._ranges else None,
+                        },
+                    )
+                return
+            # Re-get the head key, then re-hash the same HBM region: any
+            # difference proves the blob content changed within the window
+            # (meta/GVA flapping). Diagnostic only, gated by KV_VERIFY.
+            self.m_store.get([keys[0]], [addrs[0]], [sizes[0]])
+            h2 = {}
+            h = hash_sampled(reader, addrs[0], sizes[0])
+            if h is not None:
+                h2["0"] = h
+            kv_verify_log(
+                "load",
+                self.tp_rank,
+                {
+                    "req": req_id,
+                    "head_key": keys[0],
+                    "mid_key": keys[n // 2] if n // 2 != 0 else None,
+                    "n": n,
+                    "h1": h1,
+                    "h2": h2,
+                    "stable": h1.get("0") == h2.get("0"),
+                },
+            )
+        except Exception as e:
+            import traceback as _tb
+
+            kv_verify_log("load_exc", self.tp_rank, {"req": req_id, "err": repr(e), "tb": _tb.format_exc()[-1200:]})
+
+    def _kv_fp_on_load(self, request, keys: list[str], addrs, sizes, ret) -> bool:
+        """In-path fingerprint check after a sync bulk load.
+
+        Returns True when the request was failed (enforce mode). If the base
+        stack holds a read lease for this get, call this before releasing it
+        so the retry get sees a pinned blob.
+        """
+        if getattr(self, "_kv_fp_reader", None) is None:
+            return False
+        try:
+            return kv_fp_on_load(
+                self.m_store,
+                self._kv_fp_reader,
+                getattr(self, "tp_rank", 0),
+                request.req_id,
+                keys,
+                addrs,
+                sizes,
+                ret,
+                on_fail=lambda: self._record_failed_request(request),
+            )
+        except Exception as e:
+            logger.warning("KV fp on_load error request=%s: %r", request.req_id, e)
+            return False
 
     def get_stats(self) -> AscendStoreKVConnectorStats | None:
         with self._kv_stats_lock:
@@ -1604,6 +1778,11 @@ class KVPoolWorker(BaseKVPoolWorker):
                 record_operation=self._record_kv_connector_operation,
                 host_memory_group_ids=host_memory_group_ids,
             )
+        if self.kv_send_thread is not None:
+            _verify_reader = getattr(self, "_kv_verify_reader", None)
+            _fp_reader = getattr(self, "_kv_fp_reader", None)
+            self.kv_send_thread.kv_verify_reader = _verify_reader  # type: ignore[attr-defined]
+            self.kv_send_thread.kv_fp_reader = _fp_reader  # type: ignore[attr-defined]
         try:
             for thread in (self.kv_send_thread, self.kv_recv_thread):
                 if thread is not None:
@@ -1732,6 +1911,9 @@ class KVPoolWorker(BaseKVPoolWorker):
             load_get_start = time.perf_counter()
             self._wait_for_block_zeroing_before_get()
             ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+            self._kv_verify_on_load(request.req_id, key_list_c, addr_list_c, size_list_c, ret)
+            if self._kv_fp_on_load(request, key_list_c, addr_list_c, size_list_c, ret):
+                continue
             self._record_kv_connector_operation(
                 "load_get",
                 time.perf_counter() - load_get_start,
