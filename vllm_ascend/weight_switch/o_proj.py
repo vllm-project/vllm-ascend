@@ -266,8 +266,12 @@ class ParallelOProjection:
             raise ValueError("Parallel O-proj rows exceed the configured token/graph capacity.")
         if self.all_gather_input is None or self.all_gather_output is None:
             raise RuntimeError("Parallel O-proj exchange buffers must be prepared before forward.")
-        local_rows = self.all_gather_input[:num_tokens]
-        local_rows.copy_(inputs)
+        # Reuse contiguous producer storage, including graph-internal tensors.
+        # Strided and offset views retain the preallocated staging path.
+        local_rows = inputs
+        if not inputs.is_contiguous() or inputs.storage_offset() != 0:
+            local_rows = self.all_gather_input[:num_tokens]
+            local_rows.copy_(inputs)
         global_rows = self.all_gather_output[: config.world_size * num_tokens]
         # Rank-major padded rows preserve the matching ReduceScatter owners.
         dist.all_gather_into_tensor(global_rows, local_rows, group=config.group.device_group)
@@ -277,8 +281,10 @@ class ParallelOProjection:
         config = self.config
         if self.reduce_scatter_input is None or self.reduce_scatter_output is None:
             raise RuntimeError("Parallel O-proj exchange buffers must be prepared before forward.")
-        scatter_input = self.reduce_scatter_input[: config.world_size * num_tokens]
-        scatter_input.copy_(partial_output)
+        scatter_input = partial_output
+        if not partial_output.is_contiguous() or partial_output.storage_offset() != 0:
+            scatter_input = self.reduce_scatter_input[: config.world_size * num_tokens]
+            scatter_input.copy_(partial_output)
         local_output = self.reduce_scatter_output[:num_tokens]
         dist.reduce_scatter_tensor(local_output, scatter_input, group=config.group.device_group)
         return local_output
