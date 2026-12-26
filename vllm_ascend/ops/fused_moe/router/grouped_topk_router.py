@@ -67,7 +67,7 @@ class AscendGroupedTopKRouter(BaseRouter):
         if self.e_score_correction_bias is not None and grouped.size(-1) >= 2:
             # Rank by the two highest corrected scores. GE requires FP32 for BF16 top-k.
             top_two = grouped.float().topk(2, dim=-1, sorted=False).values
-            grouped_weights = top_two.sum(dim=-1, dtype=topk_weights.dtype)
+            grouped_weights = top_two.sum(dim=-1).to(topk_weights.dtype)
         else:
             grouped_weights = grouped.max(dim=-1).values
         topk_group_indices = torch.topk(grouped_weights.to(torch.float32), k=topk_group, dim=-1, sorted=False)[1]
