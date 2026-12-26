@@ -1,0 +1,9 @@
+pr: 26634
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp uses Triton for eligible BF16 HyperConnection residual updates
+      from 2048 local rows and prefill mixing from 2816 local rows on Atlas A3
+      and 3072 on Atlas A2 and Ascend 950. The decoder and MTP final mixers
+      consume gate tiles on chip. Ascend 950 also reconstructs normalized tiles
+      on chip. Batch-invariant mode retains the existing paths.

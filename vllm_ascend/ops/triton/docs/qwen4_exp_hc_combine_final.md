@@ -8,14 +8,34 @@
   When `injection` is `None`, its scale is one. `injection` contains final weights; this operator does not apply sigmoid or divide by the HC count.
 - **Algorithm flow** (processed row by row, independently):
   1. On NPU, the wrapper checks the residual width, block-output and injection shapes, inner strides, and common device; it allocates an output matching the residual.
-  2. The wrapper selects the bounded row-pair/channel-reuse path described below, or the general path whose grid assigns programs to token rows, HC streams, and hidden-dimension tiles of 1024 elements.
+  2. Eligible A2/A3/A5 prefill rows use one Triton program per row. Other inputs use the row-pair path or a general grid over token rows, HC streams and 1024-element tiles.
   3. Each program loads residual and block values, promotes them to FP32, optionally multiplies the block by its final stream weight, adds the residual, and stores in the residual dtype.
   4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path uses the registered `PrivateUse1` custom op.
-- **Device dispatch and validation**: The row-pair selector enables A2/A3/A5. The current main-based operator and integrated-model evidence reported in this PR is from A3; this does not establish current A2/A5 device coverage.
+
+### A2/A3/A5 prefill
+
+`combine_final` converts internally blocked activations to ND before
+dispatch. The [hardware profile](../../../device/hardware_profile.py)
+selects a single-row Triton kernel on Atlas A2, A3 and A5 from 2048 rows
+upward (within 32-bit pointer range), including odd counts. The kernel
+requires dense BF16 inputs, 1 to 8 streams with a
+power-of-two stream width up to 4096, a block output for every row, and final
+injection weights per row. Block and injection storage offsets must be zero.
+An ND residual view can start at a whole-row offset after SP sharding.
+Batch-invariant mode retains the previous dispatch.
+
+Each program reuses the block row across all streams in UB. It multiplies
+and adds in FP32, rounds the result to BF16 and returns the updated
+residual without normalization. The grid contains one program per input row,
+so the last row needs no padding.
+
+For batches in the hardware profile's mix window, the model's
+`combine_and_mix` uses the [three-stage Triton path](qwen4_exp_hc_mix.md)
+on A2, A3 and A5, including grouped RMSNorm.
 
 ### Row-pair and fused-norm variants
 
-- `_hc_combine_final_rowpair`: Selected on the supported A2/A3/A5 path for full block-output rows with at least 16 rows, at most 8 channels and group width at most 4096. These named limits bound the tuning regime, not the valid interface. The kernel handles odd final rows and independent row strides; neither even row counts nor fully contiguous tensors are required. Small-row calibration favors the stream-tiled path, while unrolling 9 channels is slower in the measured A3 case. Widths outside the bounded regime retain the general path. Device evidence applies only to the explicitly tested hardware/revision.
+- `_hc_combine_final_rowpair` handles full block-output batches on A2/A3/A5 with at least 16 rows, at most 8 channels and group width at most 4096. It supports odd row counts and independent row strides. The general kernel covers inputs outside this range.
 - `_hc_combine_final_norm` / `_hc_combine_final_norm_segmented`: Fuses final-weight residual combine with grouped Gemma RMSNorm (`rows >= 80` selects the 2-segment reduction variant) for ACLGraph-captured `AscendTextGatedResidual.combine_and_mix` (`rows <= 256`), paired with `_hc_down_silu_inject` for merged down/injection activation.
 
 ## Parameters
@@ -35,16 +55,14 @@
 - `hc_count` must be positive and divide the residual width. `residual`, `block_output`, and optional `injection` must have unit inner stride.
 - The result is out-of-place and has the residual dtype. Arithmetic is performed in FP32 before the final store.
 - The model path is inference-only. The registered fake implementation supplies output metadata for graph tracing. No Triton warmup registration is used.
-- `GROUP_DIM`, `HC_COUNT`, `HAS_INJECTION`, and `BLOCK_SIZE` are compile-time parameters. Qwen4Exp fixes `C=4` and `H=2560`, so these do not vary with token count. `M` controls the launch grid and does not enter a `constexpr`; `injection=None` versus a tensor creates a separate specialization. Input pointer dtypes and compiler/device settings can also affect Triton cache reuse. The operator does not use autotuning.
+- `GROUP_DIM`, `HC_COUNT`, `HAS_INJECTION`, and `BLOCK_SIZE` are compile-time parameters of the general path. The tested Qwen4Exp configurations use four streams of width 2048 or 2560. The grid depends on the row count. Input pointer dtypes, optional weights and compiler or device settings can affect Triton cache reuse. The operator does not use autotuning.
 
 ## Origin and Differences
 
-The wrapper selects the row-pair/channel-reuse implementation when the device
+After checking for the single-row prefill specialization, the wrapper uses row-pair/channel reuse when the device
 is A2/A3/A5, `rows >= 16`, `block_rows == rows`, `hc_count <= 8` and
 `group_dim <= 4096`, after validating the common input contract. There is no
-dtype condition in this selector, and no requirement for `hc_count == 4` or
-`group_dim == 2560`; those are Qwen4Exp's production dimensions, not dispatch
-restrictions. BF16, FP16 and FP32 inputs can all take the row-pair path.
+dtype condition in the row-pair selector. BF16, FP16 and FP32 inputs can all take the row-pair path.
 Each program reuses block-output values across the HC channels. Inputs outside
 the selector's bounded regime retain the general stream-tiled implementation.
 Both paths honor input row strides, optional final injection weights,
@@ -52,8 +70,6 @@ FP32 arithmetic and out-of-place output.
 
 `test_qwen4_exp_hc_moe_tiling.py` covers this specialization and fallback with empty,
 decode-sized and prefill-sized batches, strided rows and multiple dtypes.
-This added coverage does not turn the historical A3 measurements below into
-validation results for the current main-based revision.
 
 - **Origin**: Developed for the Qwen4Exp AscendC `TextGatedResidual` integration. It is not copied from the upstream logits-based combine kernel.
 - **Differences**:
@@ -62,12 +78,18 @@ validation results for the current main-based revision.
 
 ## Test Cases
 
+`test_hc_prefill_combine_final` compares BF16 bit patterns against both the
+row-pair kernel and a Torch FP32 reference at 2048, 2049 and 4096 rows.
+`test_final_combine_prefill_dispatch` checks the bounds, missing rows and
+weights, storage layout, dtype and backend availability on CPU.
+
 The integration test uses Qwen4Exp's production dimensions (`C=4`, `H=2560`, BF16) and representative token counts. It compares the integration and final-weight combine against Torch references, and covers empty rows, absent/present injection, invalid shapes and strides, and the CPU reference fallback. Deterministic final-weight cases retain exact comparisons. The fused HC mix comparisons use the repository's dtype-specific `assert_dcp_close` criterion: at least 99% of elements must meet its absolute/relative tolerance, and the maximum absolute error must satisfy its dtype-specific cap.
 
-`test_qwen4_exp_hc_moe_tiling.py` separately covers BF16, FP16 and FP32 with empty, small and large batches, strided rows, and absent/present injection. On A3, rows 31 and above in that table satisfy the row-pair selector; rows 0 and 1 exercise the general/empty path. These tiling comparisons use `atol=rtol=1e-5`.
-
-Historical validation: the relocated module and model adapter passed all 18 cases on A3 with the pinned vLLM `0.33.0+empty` runtime (`4ba787ec`). The executed source files were checked against PR revision `25b9290a224711c2cf2eae49056b567aa747a02c` by SHA256. This historical run is distinct from the later main-based validation reported in the PR.
+`test_hc_channels_and_fallback` covers strided BF16, FP16 and FP32 inputs
+with and without injection. On A3 the row-pair path starts at 16 rows.
+The cases at 15, 16 and 17 rows check this boundary with `atol=rtol=1e-5`.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_fused.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc_moe_tiling.py
 ```
