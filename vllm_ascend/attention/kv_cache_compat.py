@@ -237,7 +237,9 @@ def legacy_manager_config(spec: kvi.KVCacheSpec) -> kvi.ManagerConfig:
         return AscendCircularBufferManager.config()
     if isinstance(spec, CircularBufferSpec):
         return CircularBufferManager.config()
-    if isinstance(spec, SlidingWindowSpec):
+    if isinstance(spec, SlidingWindowSpec) or (
+        isinstance(spec, kvi.MLAAttentionSpec) and getattr(spec, "sliding_window", None) is not None
+    ):
         return SlidingWindowManager.config(
             sliding_window=spec.sliding_window,
             extra_retained_tokens=spec.extra_retained_tokens,
