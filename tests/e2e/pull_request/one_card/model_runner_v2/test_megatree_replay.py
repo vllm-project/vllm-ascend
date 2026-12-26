@@ -64,7 +64,6 @@ def _greedy_tree_outputs(eager: bool) -> list[list[int]]:
         max_num_batched_tokens=512,
         enable_prefix_caching=False,
         async_scheduling=False,
-        use_replayssm=True,
         enforce_eager=eager,
         speculative_config={
             "method": "dflash",

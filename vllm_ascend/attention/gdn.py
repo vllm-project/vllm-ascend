@@ -815,7 +815,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         # owns its Q/K preparation and recurrent state transitions.
         spec = attn_metadata.spec_decode_metadata if has_spec_decode else None
         tree = spec if isinstance(spec, GdnTreeSpecDecodeMetadata) else None
-        use_recoverssm = has_spec_decode and tree is None and getattr(self, "use_gdn_recoverssm", False)
+        use_recoverssm = has_spec_decode and getattr(self, "use_gdn_recoverssm", False)
         use_tilelang = use_recoverssm and uses_tilelang_gdn_recovery(getattr(self, "vllm_config", None))
         # The native recurrent op requires BF16 Q/K/V even with its fused preprocessing disabled.
         use_upstream_recurrent = has_spec_decode and (

@@ -28,11 +28,6 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.ops.triton.spec_decode.tree.recover_ssm import (
-    TreeCommitAddressCache,
-    TreeRecoverPool,
-    tree_recoverssm_commit,
-)
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
@@ -43,7 +38,6 @@ if TYPE_CHECKING:
 
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
     from vllm_ascend.ops.triton.spec_decode.tree.tree_conv import GDNTreePagePointers
-    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance
     from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import SharedGDNTreeMetadata
 
 
@@ -186,9 +180,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         self._tree_slots = slots
         self._gdn_tree_graph_groups = None
         self._gdn_tree_graph_pools: dict = {}
-        self._tree_recover_pool = TreeRecoverPool()
-        self._tree_commit_addresses = TreeCommitAddressCache()
-        self._tree_recover_groups: list[list[AttentionGroup]] | None = None
 
     def custom_sampler(self, sampler):
         from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
@@ -238,15 +229,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         assert ubatch_idx == 0, "DBO is not supported on Ascend"
-
-        # Bind before the first capture, which bypasses get_extra_attn_kwargs.
-        if self._tree_recover_groups is not attn_groups:
-            for groups in attn_groups:
-                for group in groups:
-                    builder = group.get_metadata_builder(0)
-                    if getattr(builder, "tree_recoverssm", False):
-                        builder.bind_tree_recover_workspace(self._tree_recover_pool, group.layer_names)
-            self._tree_recover_groups = attn_groups
 
         def build_metadata(**kwargs):
             return self._build_tree_attention_metadata(
@@ -425,58 +407,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if self._tree_prev_path is not None:
             self._tree_prev_path[req_index] = 0
 
-    def commit_tree_recoverssm(self, acceptance: "TreeAcceptance") -> None:
-        """Fold the active GDN layers' records into their accepted pages in one launch."""
-        metadata = getattr(self, "attn_metadata", None)
-        if not metadata:
-            return
-        layers = self.vllm_config.compilation_config.static_forward_context
-        names = []
-        checkpoints = []
-        replay_caches = []
-        group_ids: dict[int, int] = {}
-        group_indices = []
-        group_tables = []
-        for name, attn in metadata.items():
-            spec = getattr(attn, "spec_decode_metadata", None)
-            if not getattr(spec, "tree_recoverssm", False):
-                continue
-            names.append(name)
-            checkpoints.append(layers[name].kv_cache[1])
-            replay_caches.append(spec.tree_recover_workspace.replays[name])
-            # One metadata object per cache group, potentially many layers.
-            group_id = group_ids.setdefault(id(spec), len(group_tables))
-            if group_id == len(group_tables):
-                group_tables.append((spec.tree_state_pages, spec.tree_root_state_indices, spec.tree_row_mask))
-            group_indices.append(group_id)
-        if not names:
-            return
-
-        # All GDN groups share the same speculative row order. The sampler
-        # includes prefills, while the replay records and page tables omit them.
-        # With only decodes the row map is the identity, even with graph padding.
-        spec_rows = metadata[names[0]].spec_sequence_indices
-        path_node_ids = acceptance.path_node_ids
-        accepted_records = acceptance.num_sampled
-        if spec_rows.numel() < path_node_ids.shape[0]:
-            path_node_ids = path_node_ids.index_select(0, spec_rows)
-            accepted_records = accepted_records.index_select(0, spec_rows)
-
-        pages, roots, mask = group_tables[0]
-        tree_recoverssm_commit(
-            checkpoint_state=checkpoints[0],
-            replay_cache=replay_caches[0],
-            state_pages=pages,
-            root_state_indices=roots,
-            path_node_ids=path_node_ids,
-            # num_sampled = matched children + the final bonus/replacement
-            # token, and the recurrent records are root + matched children:
-            # the bonus token becomes next step's root, so the counts coincide.
-            accepted_records=accepted_records.to(torch.int32),
-            tree_rows=mask,
-            **self._tree_commit_addresses.get(names, checkpoints, replay_caches, group_indices, group_tables),
-        )
-
     def _tree_buffers(self, device) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-request storage of the previous step's accepted draft path.
 
@@ -564,14 +494,6 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             if self._gdn_page_pointers is None:
                 self._gdn_page_pointers = GDNTreePagePointers()
             page_batch = GDNTreePageBatch(self._gdn_page_pointers)
-        # Only the RecoverSSM record path consumes the row mask, so it is
-        # computed lazily once per step.
-
-        with_row_mask = getattr(self, "_tree_recoverssm_row_mask", None)
-        if with_row_mask is None:
-            from vllm_ascend.attention.tree_attention.common_tree import gdn_tree_recoverssm_enabled
-
-            with_row_mask = self._tree_recoverssm_row_mask = gdn_tree_recoverssm_enabled(self.vllm_config)
         metadata.shared_gdn_tree = SharedGDNTreeMetadata.create(
             metadata.tree_parents,
             metadata.tree_num_nodes,
@@ -583,5 +505,4 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             request_id=request_id,
             use_fused_topology=not self.vllm_config.scheduler_config.async_scheduling,
             page_batch=page_batch,
-            with_row_mask=with_row_mask,
         )

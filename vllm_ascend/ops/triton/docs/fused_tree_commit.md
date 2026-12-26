@@ -26,7 +26,7 @@ The coordinator accepts the following arguments. `R` counts requests, `D` is the
 
 - Use valid request slots, one-based children and `-1` for unused path entries. Requests must own disjoint writable pages and query intervals on one device.
 - The kernel block size must divide the logical block size. The kernel skips null blocks, invalid mappings and out-of-bounds moves.
-- Use stable replay tensors and a FULL descriptor to fold query moves into the launch. [RecoverSSM commit](tree_recoverssm_commit.md) finishes before advancing its cursor.
+- Use stable replay tensors and a FULL descriptor to fold query moves into the launch.
 
 ## Origin and Differences
 

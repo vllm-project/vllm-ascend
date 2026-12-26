@@ -7,6 +7,4 @@ entries:
       Disable prefix caching with `--no-enable-prefix-caching`, set
       `method="dflash"` and `num_speculative_tokens=15`, and choose a
       `tree_spec_config.budget` of 1 to 128 in `additional_config`.
-      To enable RecoverSSM, use `--use-replayssm --no-async-scheduling`
-      on the CLI or `use_replayssm=True, async_scheduling=False` offline.
     hardware: [A3, A5]
