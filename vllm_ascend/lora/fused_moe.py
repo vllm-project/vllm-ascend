@@ -394,7 +394,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
         self.tp_size = moe_parallel_config.tp_size
         self.tp_rank = moe_parallel_config.tp_rank
         self.device = _get_lora_device(base_layer)
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             self._enable_aux_cuda_stream = envs.VLLM_LORA_ENABLE_DUAL_STREAM
         # _build_lora_context is inherited from vLLM, whose GPU constructor
         # normally initializes these fields. Ascend deliberately skips it.

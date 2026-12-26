@@ -174,7 +174,7 @@ def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
 
 def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
-    if spec is None or vllm_version_is("0.35.0"):
+    if spec is None or vllm_version_is("0.36.0"):
         return
 
     if spec.draft_early_exit:
