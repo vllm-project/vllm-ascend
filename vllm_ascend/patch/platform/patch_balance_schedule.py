@@ -736,7 +736,9 @@ class BalanceScheduler(Scheduler):
                     # only if it fits in (free - other in-flight reservations), to
                     # avoid deadlock and predictable preemptions.
                     reserved_blocks = self._inflight_prefill_reserved_blocks()
-                    if not vllm_version_is("0.36.0"):
+                    if vllm_version_is("0.36.0"):
+                        reserved_blocks += self._spec_decode_step_blocks  # type: ignore[attr-defined]
+                    else:
                         reserved_blocks += num_recyclable_hit_blocks
 
                 skip_zeroing_group_ids = (
