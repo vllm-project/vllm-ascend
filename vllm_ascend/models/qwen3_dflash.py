@@ -10,6 +10,16 @@ from vllm_ascend.utils import get_rotation_path
 
 
 class AscendDFlashQwen3ForCausalLM(DFlashQwen3ForCausalLM):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        self._bind_draft_layer_causality()
+
+    def _bind_draft_layer_causality(self) -> None:
+        """Expose each layer's resolved mask on the inner Attention before FA3 builds group metadata."""
+        for layer in self.model.layers:
+            self_attn = layer.self_attn
+            self_attn.attn.layer_causal = self_attn.causal
+
     def post_process(self, vllm_config: VllmConfig) -> None:
         """Align the auxiliary projection and rebuild any shared vocabulary layers."""
         if get_rotation_path(vllm_config) is None:

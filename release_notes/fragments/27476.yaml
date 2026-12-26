@@ -1,0 +1,9 @@
+pr: 27476
+entries:
+  - category: performance
+    text: >-
+      On Ascend A3, compatible target and draft layers in DFlash deployments
+      automatically use FlashAttention 3 when `flash_attn_npu_3` is installed.
+      Each layer must have an unquantized KV cache. When all draft
+      layers support graph replay, attention scheduling updates run on the
+      device during full-graph decoding.

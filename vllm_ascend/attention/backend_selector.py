@@ -207,6 +207,11 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
+
+    draft_architectures = getattr(spec.draft_model_config, "architectures", None) or ()
+    if FlashAttentionNpu3Model.DFLASH in profile.flash_attn_npu_3_models and "DFlashDraftModel" in draft_architectures:
+        return _validate_fa3_common_constraints(config, selector)
+
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)

@@ -911,10 +911,14 @@
 #       TP1/PCP16/DP1 with EP+EPLB). Meanwhile upstream `selector.py` still
 #       derives `use_pcp` from `prefill_context_parallel_size > 1` without
 #       checking `model_tag in ("dflash_head", "dspark_head")`.
+#       An all-causal DFlash draft can also share its target's selector
+#       cache key because the key omits the loader tag.
 #    How:
 #       Preserve physical `prefill_context_parallel_size` during
 #       `DFlashSpeculator.__init__`, and clear `use_pcp=False` before backend
 #       cache lookup when `model_tag in ("dflash_head", "dspark_head")`.
+#       Include the live model tag in the backend cache key so each role
+#       reuses its own selection even when the selector inputs match.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/65643
 #    Future Plan:
@@ -922,6 +926,8 @@
 #       vLLM merges #65643 and all supported vLLM versions preserve physical
 #       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
 #       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
+#       Remove the extra key once the upstream backend cache key
+#       distinguishes the draft role from the target.
 #
 # ** 25. File: worker/patch_eagle_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
