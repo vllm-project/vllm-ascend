@@ -2,5 +2,6 @@ pr: 26461
 entries:
   - category: bugfix
     text: >-
-      Fixed a startup failure when Qwen GDN RecoverSSM used MemCache pooling
-      and Mooncake prefill/decode transfer together through `MultiConnector`.
+      Fixed a startup failure on Qwen3.8-Flash-Next and Qwen4 when RecoverSSM
+      (`--use-replayssm`) combined MemCache pooling with Mooncake prefill/decode
+      transfer through `MultiConnector`.

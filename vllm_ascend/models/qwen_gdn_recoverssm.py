@@ -87,6 +87,8 @@ def _validate_gdn_multi_connector(transfer: "KVTransferConfig") -> None:
         if child.get("kv_connector_module_path"):
             raise ValueError(f"connectors[{index}].kv_connector_module_path must be unset for built-in connectors")
         name = child.get("kv_connector")
+        if not isinstance(name, str):
+            raise ValueError(f"connectors[{index}].kv_connector must be a string")
         if name in _GDN_PD_CONNECTORS and not seen_pd:
             seen_pd = True
         elif name in _GDN_POOL_CONNECTORS and not seen_pool:

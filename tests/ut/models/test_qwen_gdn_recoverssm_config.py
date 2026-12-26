@@ -156,60 +156,55 @@ def test_pd_configuration_preserves_the_same_state_layout(connector, role, metho
 
 
 @pytest.mark.parametrize(
-    "role,architecture,model_type",
+    "role,architecture,model_type,pd_connector",
     [
-        ("kv_producer", "Qwen4ExpForCausalLM", "qwen4_exp_text"),
-        ("kv_consumer", "Qwen4MoeForConditionalGeneration", "qwen4_moe_text"),
+        ("kv_producer", "Qwen4ExpForCausalLM", "qwen4_exp_text", "MooncakeConnectorV2"),
+        ("kv_consumer", "Qwen4MoeForConditionalGeneration", "qwen4_moe_text", "MooncakePullConnector"),
     ],
 )
-def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type):
-    def validate(
-        *,
-        pd_connector="MooncakeConnectorV2",
-        pool_connector="AscendStoreConnector",
-        child_role=role,
-        children=None,
-        arch=architecture,
-        mtype=model_type,
-        **store,
-    ):
-        config = make_config()
-        config.cache_config.enable_prefix_caching = True
-        config.model_config.hf_config = NS(architectures=[arch])
-        config.model_config.hf_text_config.model_type = mtype
-        if children is None:
-            children = [
-                {"kv_connector": pd_connector, "kv_role": role},
-                {"kv_connector": pool_connector, "kv_role": child_role, "kv_connector_extra_config": store},
-            ]
+def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type, pd_connector):
+    config = make_config()
+    config.model_config.hf_config = NS(architectures=[architecture])
+    config.model_config.hf_text_config.model_type = model_type
+    pd = {"kv_connector": pd_connector, "kv_role": role}
+    store = {"kv_connector": "AscendStoreConnector", "kv_role": role}
+
+    def validate(*children):
         config.kv_transfer_config = KVTransferConfig(
-            kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": children}
+            kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": list(children)}
         )
         helpers["validate_qwen_gdn_recoverssm"](config)
 
     if role == "kv_producer":
-        validate(backend="MemCache", enable_lookup=False)
-        validate(backend="mooncake", enable_lookup=False)
+        # A model-level MemCache allowlist would incorrectly reject this backend.
+        validate(pd, {**store, "kv_connector_extra_config": {"backend": "mooncake"}})
         with pytest.raises(ValueError, match=r"connectors\[1\]\.kv_role"):
-            validate(child_role="kv_consumer", backend="memcache")
+            validate(pd, {**store, "kv_role": "kv_consumer"})
         with pytest.raises(ValueError, match="Mooncake P/D child connector"):
-            validate(children=[{"kv_connector": "AscendStoreConnector", "kv_role": role}])
-        with pytest.raises(ValueError, match="requires MooncakeConnectorV2 or MooncakePullConnector"):
-            validate(arch="Qwen3_5MoeForCausalLM", mtype="qwen3_5_moe_text", backend="memcache")
+            validate(store)
+        with pytest.raises(ValueError, match=r"connectors\[1\]\.kv_connector must be a string"):
+            validate(pd, {**store, "kv_connector": ["AscendStoreConnector"]})
     else:
-        options = {"backend": "memcache", "use_layerwise": True, "enable_lookup": True, "save_decode_cache": True}
-        validate(**options)
-        validate(pd_connector="MooncakePullConnector", **options)
-        with pytest.raises(ValueError, match="Unexpected or duplicate"):
-            validate(pool_connector="MooncakeConnectorV2", **options)
-        with pytest.raises(ValueError, match="Unexpected or duplicate"):
-            validate(pool_connector="MooncakeLayerwiseConnector", **options)
+        validate(pd, {**store, "kv_connector_extra_config": {"backend": "memcache"}})
+        with pytest.raises(ValueError, match="non-empty connectors list"):
+            validate()
+        for extra in (pd, store, {**store, "kv_connector": "MooncakeLayerwiseConnector"}):
+            with pytest.raises(ValueError, match="Unexpected or duplicate"):
+                validate(pd, store, extra)
 
 
 @pytest.mark.parametrize("connector", ["AscendStoreConnector", "MooncakeLayerwiseConnector", "MultiConnector", None])
 def test_pd_rejects_connectors_without_the_supported_state_transfer_contract(connector):
     config = make_config()
     config.kv_transfer_config = NS(kv_connector=connector, kv_role="kv_consumer")
+    if connector == "MultiConnector":
+        # Even a valid P/D pair is outside the supported scope for Qwen3.5.
+        config.kv_transfer_config.kv_connector_extra_config = {
+            "connectors": [
+                {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
+                {"kv_connector": "AscendStoreConnector", "kv_role": "kv_consumer"},
+            ]
+        }
     with pytest.raises(ValueError, match="requires MooncakeConnectorV2 or MooncakePullConnector"):
         helpers["validate_qwen_gdn_recoverssm"](config)
 
