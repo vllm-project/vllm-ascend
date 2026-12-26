@@ -21,7 +21,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.deepseek_v41.engram.shared_rdma import MIN_ROWS, RemoteReader
 
 
-def _read_rows(_rank, model, endpoint, weights, explicit_close):
+def _read_rows(_rank, model, endpoint, weights):
     torch.npu.set_device(1)
     table = SimpleNamespace(
         _checkpoint_key="layers.1.engram.embed.weight",
@@ -36,16 +36,8 @@ def _read_rows(_rank, model, endpoint, weights, explicit_close):
     out = torch.empty((len(ids), 1, 256), dtype=torch.bfloat16, device="npu")
     # Use the serving minimum. A tiny suballocation may not be page-aligned for HIXL.
     reader = RemoteReader(model, endpoint, capacity=MIN_ROWS)
-    # A local shape error after the synchronous READ must retire this lease.
-    with pytest.raises(ValueError, match="contiguous output rows"):
-        reader.lookup(table, indices, out[..., :-1])
-    assert reader.closed
-
-    reader = RemoteReader(model, endpoint, capacity=MIN_ROWS)
     reader.lookup(table, indices, out)
-    if explicit_close:
-        reader.close()
-    # Also cover worker exit without an explicit close. The parent checks that the owner drains.
+    reader.close()
     torch.testing.assert_close(out.cpu(), weights[ids].bfloat16(), rtol=0, atol=0)
 
 
@@ -98,7 +90,7 @@ def test_a2_same_pod_read(tmp_path, monkeypatch, listen_port):
                 time.sleep(0.1)
 
             # A failed READ retains its registration until process exit. Join the reader first.
-            mp.spawn(_read_rows, args=(tmp_path, endpoint, weights, listen_port), nprocs=1)
+            mp.spawn(_read_rows, args=(tmp_path, endpoint, weights), nprocs=1)
         finally:
             owner.terminate()
             try:

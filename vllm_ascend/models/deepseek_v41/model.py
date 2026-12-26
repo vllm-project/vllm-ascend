@@ -1577,8 +1577,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 "safetensors",
             ) or vllm_config.load_config.safetensors_load_strategy not in (None, "lazy"):
                 raise ValueError("shared_engram requires lazy safetensors loading")
-            from vllm_ascend.models.host_offload import register_host_offload_owner
-
             from .engram.shared_rdma import RemoteReader, ShardedRemoteReader, capacity_for_batch
 
             max_tokens = max(
@@ -1601,8 +1599,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 remote_reader = ShardedRemoteReader(self.engram_weight_root, remote_engram.endpoints, **reader_kwargs)
             else:
                 remote_reader = RemoteReader(self.engram_weight_root, remote_engram.endpoints[0], **reader_kwargs)
-            # Weight loading can fail after construction, before the runner owns the model.
-            register_host_offload_owner(remote_reader)
+                if remote_reader.shard != {"index": 0, "count": 1}:
+                    remote_reader.close()
+                    raise ValueError("single-owner Engram endpoint points to a sharded owner")
         self._engram_remote_reader = remote_reader
         self._engram_edp_buffer: EngramEpdBuffer | None = None
         self._engram_use_packed_wkv = False
