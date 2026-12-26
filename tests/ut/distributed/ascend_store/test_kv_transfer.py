@@ -1452,8 +1452,8 @@ class TestKVCacheStoreSendingThread(unittest.TestCase):
     def test_unexpected_dispatch_error_releases_pinned_job(self):
         t, _ = self._make_thread([0])
         first = ReqMeta("r1", event_id=uuid4().int, store_job_id=7)
-        second = ReqMeta("r2", event_id=uuid4().int, store_job_id=8)
-        save_batch = t.add_save_batch([first, second])
+        second = ReqMeta("r2", event_id=uuid4().int, store_job_id=8, is_last_chunk=True)
+        save_batch = t.add_save_batch([first, second], track_final=True)
 
         t._handle_request = MagicMock(side_effect=RuntimeError("dispatch failed"))
         t.run()

@@ -36,7 +36,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
 
-from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.ascend_config import KVPPConfig, kv_pool_wait_for_final_save
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
@@ -240,6 +240,9 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
     ) -> None:
         self._extra_config = extra_config
         self._init_transfer_policy(vllm_config, use_layerwise)
+        self.wait_for_final_save = kv_pool_wait_for_final_save(vllm_config)
+        if self.wait_for_final_save and (self.kv_role != "kv_producer" or use_layerwise):
+            raise ValueError("kv_pool_wait_for_final_save requires a non-layerwise kv_producer")
         self._save_disabled = threading.Event()
         self._closed = False
         self._invalid_block_ids: set[int] = set()
@@ -1793,11 +1796,31 @@ class KVPoolWorker(BaseKVPoolWorker):
             current_event.record()
             for request in requests:
                 request.current_event = current_event
-            self._previous_save_batch = send_thread.add_save_batch(requests)
+            wait_final = self.wait_for_final_save and any(request.is_last_chunk for request in requests)
+            self._previous_save_batch = send_thread.add_save_batch(requests, track_final=wait_final)
             if send_thread.host_memory_group_ids:
                 # Device block references do not reserve HiSparse's host mirror pages.
                 send_thread.request_queue.join()
+            if wait_final:
+                self._wait_for_final_save(send_thread, requests)
+                return
         send_thread.raise_if_failed()
+
+    def _wait_for_final_save(self, send_thread: KVCacheStoreSendingThread, requests: list[ReqMeta]) -> None:
+        batch = self._previous_save_batch
+        assert batch is not None
+        self.wait_for_previous_save()
+        send_thread.raise_if_failed()
+        for request in requests:
+            if request.is_last_chunk:
+                # Boundary-only puts can fail without changing the expected offset of zero.
+                if request.store_job_id not in batch.successful_jobs:
+                    raise RuntimeError(f"Final KV save failed for {request.req_id}")
+                saved = send_thread.get_saved_offset(request.req_id)
+                if saved < request.token_len_chunk:
+                    raise RuntimeError(
+                        f"Final KV save failed for {request.req_id}: saved {saved} of {request.token_len_chunk} tokens"
+                    )
 
     def drain_queued_saves(self, timeout: float = DRAIN_QUEUED_SAVES_TIMEOUT_S) -> None:
         """Wait until queued puts on this rank have left execute().

@@ -571,6 +571,8 @@ class KVCacheStoreBatch:
 
     def __init__(self) -> None:
         self.done = threading.Event()
+        # Only the sender writes this set. The producer reads it after done.
+        self.successful_jobs: set[int] = set()
 
 
 class _WholeBlockKVTransferThread(KVTransferThread):
@@ -700,7 +702,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             self.finished_requests.discard(req_meta.req_id)
             self.stored_requests.setdefault(req_meta.req_id, set()).add(req_meta.store_job_id)
 
-    def add_save_batch(self, requests: list[ReqMeta]) -> KVCacheStoreBatch:
+    def add_save_batch(self, requests: list[ReqMeta], *, track_final: bool = False) -> KVCacheStoreBatch:
         """Queue requests followed by a fence that completes after the batch."""
         save_batch = KVCacheStoreBatch()
         # The lock makes registration, queue publication, and the transition
@@ -723,7 +725,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             for request in requests:
                 self.add_stored_request(request)
             for request in requests:
-                self.request_queue.put(request)
+                if track_final and request.is_last_chunk:
+                    self.request_queue.put((request, save_batch))
+                else:
+                    self.request_queue.put(request)
             self.request_queue.put(save_batch)
         return save_batch
 
@@ -763,9 +768,12 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         with self.done_task_lock:
             return self._saved_offsets.get(req_id, 0)
 
-    def record_saved_offset(self, req_meta: ReqMeta, token_len: int) -> None:
+    def record_saved_offset(self, req_meta: ReqMeta, token_len: int, batch: KVCacheStoreBatch | None = None) -> None:
         with self.done_task_lock:
-            if req_meta.store_job_id in self.stored_requests.get(req_meta.req_id, ()):
+            job_id = req_meta.store_job_id
+            if job_id is not None and job_id in self.stored_requests.get(req_meta.req_id, ()):
+                if batch is not None:
+                    batch.successful_jobs.add(job_id)
                 self._saved_offsets[req_meta.req_id] = max(self._saved_offsets.get(req_meta.req_id, 0), token_len)
 
     def reset_saved_request(self, req_id: str) -> None:
@@ -825,6 +833,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
 
     def _handle_request_exception(self, request_data: Any):
         def finish_failed_request(failed_request: Any) -> None:
+            if isinstance(failed_request, tuple):
+                failed_request, _ = failed_request
             if isinstance(failed_request, ReqMeta):
                 remaining = self.finish_store_job(failed_request)
                 if remaining == 0:
@@ -857,7 +867,10 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             finish_failed_request(queued_request)
             self.request_queue.task_done()
 
-    def _handle_request(self, req_meta: ReqMeta | KVCacheStoreBatch):
+    def _handle_request(self, req_meta: ReqMeta | KVCacheStoreBatch | tuple[ReqMeta, KVCacheStoreBatch]):
+        batch = None
+        if isinstance(req_meta, tuple):
+            req_meta, batch = req_meta
         if isinstance(req_meta, KVCacheStoreBatch):
             req_meta.done.set()
             self.request_queue.task_done()
@@ -870,7 +883,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                 succeeded = self.worker._store_kv_tp_mismatch(req_meta)
                 if tracked_request:
                     if succeeded is True:
-                        self.record_saved_offset(req_meta, req_meta.token_len_chunk)
+                        self.record_saved_offset(req_meta, req_meta.token_len_chunk, batch)
                         self._clear_retry_token_ids(req_meta)
                     else:
                         self._remember_retry_token_ids(req_meta)
@@ -896,7 +909,7 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             # Only explicit success may advance the saved offset; failures return False.
             succeeded = self._handle_stored_request(req_meta)
             if succeeded is True:
-                self.record_saved_offset(req_meta, req_meta.token_len_chunk)
+                self.record_saved_offset(req_meta, req_meta.token_len_chunk, batch)
                 self._clear_retry_token_ids(req_meta)
             else:
                 self._remember_retry_token_ids(req_meta)

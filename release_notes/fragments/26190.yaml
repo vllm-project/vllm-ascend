@@ -1,0 +1,8 @@
+pr: 26190
+entries:
+  - category: bugfix
+    text: >
+      Users can now set `--additional-config '{"kv_pool_wait_for_final_save": true}'` on a
+      non-layerwise AscendStoreConnector prefill producer to wait for final KV writes
+      before Decode looks up the prompt. This can increase prefill latency and reports
+      incomplete final saves as errors. Saving remains asynchronous by default.

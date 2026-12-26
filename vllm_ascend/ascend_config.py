@@ -173,6 +173,14 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
 
 
+def kv_pool_wait_for_final_save(vllm_config: VllmConfig) -> bool:
+    """Resolve the producer policy from the connector's own configuration."""
+    return validate_additional_config_bool(
+        (vllm_config.additional_config or {}).get("kv_pool_wait_for_final_save", False),
+        "additional_config.kv_pool_wait_for_final_save",
+    )
+
+
 @config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
@@ -912,6 +920,7 @@ class AscendConfig:
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
     kv_pool_range_debug: bool = False
+    kv_pool_wait_for_final_save: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
