@@ -335,6 +335,20 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
 The checkpoint's architecture selects the DFlash variant.
 
+For prompts with repeated passages, you can try
+`--additional-config '{"enable_dflash_prompt_lookup": true}'` with standard
+DFlash. The default is off. After DFlash runs, the worker searches the last
+1,024 committed tokens of each request for an earlier occurrence of its
+last eight tokens. The most recent match with a full continuation supplies
+the entire draft block. On a miss the model draft stays intact. The target
+verifies every proposed token as usual. The lookup adds work and can slow
+down requests with little repetition.
+
+Use greedy drafts, standard verification, and colocated serving without
+pipeline or context parallelism. DFlash2, adaptive verification, watermarking
+and entropy verification are unsupported. Batches with any nonzero target
+temperature or more than 32 requests use the original model drafts.
+
 ##### DFlash2
 
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,

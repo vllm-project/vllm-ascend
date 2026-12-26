@@ -1,0 +1,7 @@
+pr: 28693
+entries:
+  - category: feature
+    text: >-
+      Standard DFlash can now propose repeated text from the same request
+      during greedy decoding. Set `enable_dflash_prompt_lookup` to `true`
+      in `--additional-config` to opt in.
