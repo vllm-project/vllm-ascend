@@ -124,16 +124,15 @@ def test_hybrid_config_preserves_noncontiguous_page_sizes():
     assert config.cache_config.mamba_block_size == 4096
 
 
-def test_hybrid_config_preserves_nonzero_retention_interval_on_ascend():
+def test_hybrid_config_rejects_nonzero_retention_interval():
     # vLLM #72081 rejects a non-zero prefix_cache_retention_interval for
-    # hybrid Mamba models; Ascend's hybrid KV cache planning honors it, so
-    # the patched MambaModelConfig must neither raise nor drop the value.
+    # hybrid Mamba models; neither lane special-cases it, so the upstream
+    # validation must surface here too.
     config = _config(prefix_caching=True)
     config.cache_config.prefix_cache_retention_interval = 6144
 
-    _run(config)
-
-    assert config.cache_config.prefix_cache_retention_interval == 6144
+    with pytest.raises(ValueError, match="must be 0 or None"):
+        _run(config)
 
 
 @pytest.mark.parametrize("cache_dtype", ["fp8", "int8", "auto"])
@@ -404,58 +403,3 @@ def test_kv_store_without_prefix_caching_keeps_native_mamba_policy(disable_hybri
 def test_cache_config_rejects_removed_mamba_cache_mode(legacy_mode):
     with pytest.raises(ValidationError, match="mamba_cache_mode"):
         CacheConfig(**{"mamba_cache_mode": legacy_mode})
-
-
-def test_mamba_verify_neutralizes_retention_interval_for_upstream_validation():
-    from vllm_ascend.patch.platform import patch_mamba_config
-
-    cache_config = SimpleNamespace(prefix_cache_retention_interval=128)
-    vllm_config = SimpleNamespace(cache_config=cache_config)
-    seen = []
-
-    def upstream(config):
-        seen.append(config.cache_config.prefix_cache_retention_interval)
-
-    with patch.object(patch_mamba_config, "_orig_mamba_verify_and_update_config", upstream):
-        patch_mamba_config._ascend_mamba_verify_and_update_config(vllm_config)
-
-    # vLLM #72081 rejects a non-zero interval for Mamba/hybrid models, so the
-    # patch hides it from the upstream validation and restores the Ascend value.
-    assert seen == [None]
-    assert cache_config.prefix_cache_retention_interval == 128
-
-
-def test_mamba_verify_restores_retention_interval_after_upstream_error():
-    from vllm_ascend.patch.platform import patch_mamba_config
-
-    cache_config = SimpleNamespace(prefix_cache_retention_interval=64)
-    vllm_config = SimpleNamespace(cache_config=cache_config)
-
-    def upstream(config):
-        raise ValueError("upstream rejects the retention interval")
-
-    with (
-        patch.object(patch_mamba_config, "_orig_mamba_verify_and_update_config", upstream),
-        pytest.raises(ValueError, match="upstream rejects"),
-    ):
-        patch_mamba_config._ascend_mamba_verify_and_update_config(vllm_config)
-
-    assert cache_config.prefix_cache_retention_interval == 64
-
-
-@pytest.mark.parametrize("interval", [0, None])
-def test_mamba_verify_passes_resolved_interval_through(interval):
-    from vllm_ascend.patch.platform import patch_mamba_config
-
-    cache_config = SimpleNamespace(prefix_cache_retention_interval=interval)
-    vllm_config = SimpleNamespace(cache_config=cache_config)
-    seen = []
-
-    def upstream(config):
-        seen.append(config.cache_config.prefix_cache_retention_interval)
-
-    with patch.object(patch_mamba_config, "_orig_mamba_verify_and_update_config", upstream):
-        patch_mamba_config._ascend_mamba_verify_and_update_config(vllm_config)
-
-    assert seen == [interval]
-    assert cache_config.prefix_cache_retention_interval == interval
