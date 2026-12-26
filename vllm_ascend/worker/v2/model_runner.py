@@ -814,9 +814,9 @@ class NPUModelRunner(GPUModelRunner):
                 size = super().capture_model(profile_only=profile_only)
         if not profile_only:
             if (
-                getattr(self, "adaptive_verification", None) is not None
+                getattr(getattr(self, "speculative_config", None), "enable_adaptive_verification", False)
+                and self.speculative_config.method == "dflash"
                 and not vllm_version_is("0.35.0")
-                and getattr(getattr(self, "speculative_config", None), "method", None) == "dflash"
             ):
                 validate = getattr(self.model_state, "validate_adaptive_calibration", None)
                 if validate is not None:

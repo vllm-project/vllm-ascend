@@ -531,32 +531,6 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
         assert manager._batch_budget[2] == 3
 
 
-def test_av_startup_reports_actual_target_and_draft_builders(monkeypatch):
-    log = Mock()
-    monkeypatch.setattr(patch_model_runner, "logger", log)
-    builder = Mock()
-    builder.get_cudagraph_support.return_value = AttentionCGSupport.UNIFORM_BATCH
-    builder.get_varlen_cudagraph_max_query_len.return_value = 8
-    target = _attn_group(AscendDSABackend, builder)
-    draft = _attn_group(AscendSFABackend, builder)
-    runner = SimpleNamespace(
-        attn_groups=[[target, draft, SimpleNamespace(metadata_builders=[])]],
-        req_states=SimpleNamespace(num_speculative_steps=7),
-        model_state=SimpleNamespace(num_new_sampled_tokens_per_step=1),
-        vllm_config=object(),
-    )
-    additional = (AttentionCGSupport.ALWAYS, None)
-    log.isEnabledFor.return_value = False
-    patch_model_runner._log_av_capabilities(runner, set(target.layer_names), additional)
-    builder.get_cudagraph_support.assert_not_called()
-    log.isEnabledFor.return_value = True
-    patch_model_runner._log_av_capabilities(runner, set(target.layer_names), additional)
-    summary, first, second = log.debug.call_args_list
-    assert summary.args[1:] == (8, additional)
-    assert first.args[1:] == ("target", "AscendDSABackend", "Mock", AttentionCGSupport.UNIFORM_BATCH, True, 8, 8)
-    assert second.args[1:3] == ("draft", "AscendSFABackend")
-
-
 @pytest.mark.parametrize("support,bound", [(AttentionCGSupport.NEVER, 8), (AttentionCGSupport.UNIFORM_BATCH, 4)])
 def test_av_rejects_insufficient_target_graph_even_with_capable_draft(support, bound):
     target = _attn_group(AscendDSABackend, Mock())
@@ -668,11 +642,20 @@ def test_qwen4_av_calibration_uses_graph_draft_times_and_eager_verify_tail(cpu_m
     manager.set_initial_cost_curves(samples)
     runner = SimpleNamespace(
         adaptive_verification=manager,
+        use_fia=False,
         max_num_reqs=4,
         speculator=SimpleNamespace(acceptance_estimator=SimpleNamespace(num_speculative_steps=7)),
         cudagraph_manager=SimpleNamespace(captured_token_counts=lambda: sizes),
     )
     AscendQwen4ExpModelState.validate_adaptive_calibration(runner)
+    runner.adaptive_verification = None
+    with pytest.raises(RuntimeError, match="manager was not initialized"):
+        AscendQwen4ExpModelState.validate_adaptive_calibration(runner)
+    runner.adaptive_verification = manager
+    runner.use_fia = True
+    with pytest.raises(RuntimeError, match="device query offsets"):
+        AscendQwen4ExpModelState.validate_adaptive_calibration(runner)
+    runner.use_fia = False
     draft, verify = manager.cost_tables
     assert manager.kv_cost_ms_per_token == 1 / 128
     assert draft[4] == 4 and verify[5] == verify[8] == 4 and verify[28] == 14

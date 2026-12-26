@@ -409,8 +409,8 @@ class AscendPLELayer(Qwen4ExpPLELayer):
         return AscendPLEBackend
 
 
-class AscendAVExperimentPLEBackend(AscendPLEBackend):
-    """Only the experiment worker opts in until the state and replay checks pass."""
+class AscendAdaptivePLEBackend(AscendPLEBackend):
+    """PLE for variable-length DFlash2 verification on the supported A3 layout."""
 
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
@@ -419,9 +419,9 @@ class AscendAVExperimentPLEBackend(AscendPLEBackend):
         return True
 
 
-class AscendAVExperimentPLELayer(AscendPLELayer):
-    def get_attn_backend(self) -> type[AscendAVExperimentPLEBackend]:
-        return AscendAVExperimentPLEBackend
+class AscendAdaptivePLELayer(AscendPLELayer):
+    def get_attn_backend(self) -> type[AscendAdaptivePLEBackend]:
+        return AscendAdaptivePLEBackend
 
 
 class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):

@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import logger
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -113,7 +114,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     @staticmethod
     def validate_adaptive_calibration(runner):
         """Check the upstream cost profile once after target and draft capture."""
+        if runner.use_fia:
+            raise RuntimeError("Qwen4 DFlash2 adaptive verification requires device query offsets")
         manager = runner.adaptive_verification
+        if manager is None:
+            raise RuntimeError("Qwen4 DFlash2 requested adaptive verification but the manager was not initialized")
         estimator = getattr(runner.speculator, "acceptance_estimator", None)
         if estimator is None or estimator.num_speculative_steps != manager.num_speculative_steps:
             raise RuntimeError("Qwen4 DFlash2 requires an online estimator matching the verification window")
@@ -132,6 +137,11 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             or np.any(verify[1:] <= 0)
         ):
             raise RuntimeError("Qwen4 adaptive verification received invalid draft or target timings")
+        logger.info(
+            "Qwen4 DFlash2 adaptive verification ready: K=%d, captured_token_counts=%s",
+            manager.num_speculative_steps,
+            sizes,
+        )
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)

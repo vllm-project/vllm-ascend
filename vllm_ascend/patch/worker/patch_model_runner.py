@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vllm-ascend project
 
-import logging
 from contextlib import AbstractContextManager
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.logger import logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
@@ -36,33 +34,6 @@ def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_tok
             get_ascend_config().enable_shared_expert_dp,
         )
     return _dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
-
-
-def _log_av_capabilities(runner, targets, additional):
-    """Describe the actual builder instances before upstream validates the target."""
-    if not logger.isEnabledFor(logging.DEBUG):
-        return
-    required = runner.req_states.num_speculative_steps + runner.model_state.num_new_sampled_tokens_per_step
-    logger.debug("AV required_width=%s additional_cg_support=%s", required, additional)
-    for groups in runner.attn_groups:
-        for group in groups:
-            if not group.metadata_builders:
-                continue
-            target = targets is None or not targets.isdisjoint(group.layer_names)
-            builder = group.get_metadata_builder(0)
-            args = (runner.vllm_config, group.kv_cache_spec)
-            get_bound = getattr(builder, "get_varlen_cudagraph_max_query_len", None)
-            mismatch = getattr(group.backend, "supports_device_cpu_query_lens_mismatch", None)
-            logger.debug(
-                "AV role=%s backend=%s builder=%s cg=%s mismatch=%s varlen_bound=%s required_width=%s",
-                "target" if target else "draft",
-                group.backend.__name__,
-                type(builder).__name__,
-                builder.get_cudagraph_support(*args),
-                mismatch() if mismatch else False,
-                get_bound(*args) if get_bound else None,
-                required,
-            )
 
 
 # Adapted from vLLM ced6857afa GPUModelRunner.initialize_kv_cache.
@@ -132,8 +103,6 @@ def initialize_kv_cache(
     attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
     # Read the effective value from the loaded speculator. Without a confidence
     # head, upstream can provide confidence through its online estimator.
-    if getattr(self.speculator, "enable_adaptive_verification", False):
-        _log_av_capabilities(self, target_attn_layer_names, additional_attn_cg_support)
     self.adaptive_verification = upstream.maybe_create_adaptive_verification_manager(
         enable_adaptive_verification=getattr(self.speculator, "enable_adaptive_verification", False),
         attn_groups=self.attn_groups,

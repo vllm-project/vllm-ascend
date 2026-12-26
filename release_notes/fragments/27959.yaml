@@ -1,0 +1,9 @@
+pr: 27959
+entries:
+  - category: feature
+    model: Qwen4-35B-A3B
+    text: >-
+      Enable adaptive verification for Qwen4 DFlash2 on A3 with the V2 model
+      runner, TP2, DP1, PP1, no context parallelism, and FULL_DECODE_ONLY graphs.
+      Set `enable_adaptive_verification` in the speculative config with 3 or 7
+      draft tokens and use the draft checkpoint's `hc_mix` hidden states.

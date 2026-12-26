@@ -5,8 +5,10 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
+from vllm.config import CUDAGraphMode
 from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadataBuilder
 
+from vllm_ascend.models.qwen4_exp import model
 from vllm_ascend.models.qwen4_exp.ple import AscendPLEBackend, AscendPLEMetadataBuilder
 
 
@@ -101,3 +103,41 @@ def test_ple_capture_bound_respects_verification_width_and_parallelism():
     config.parallel_config.pipeline_parallel_size = 1
     config.attention_config.hisparse_config = NS()
     assert builder.get_varlen_cudagraph_max_query_len(config, NS()) is None
+
+
+@pytest.mark.parametrize(
+    ("enabled", "architecture", "tp", "k", "adaptive"),
+    [
+        (True, "DFlash2DraftModel", 2, 3, True),
+        (True, "DFlash2DraftModel", 2, 7, True),
+        (False, "DFlash2DraftModel", 2, 7, False),
+        (True, "DFlashDraftModel", 2, 7, False),
+        (True, "DFlash2DraftModel", 1, 7, False),
+        (True, "DFlash2DraftModel", 2, 5, False),
+    ],
+)
+def test_default_ple_factory_scopes_adaptive_backend(monkeypatch, enabled, architecture, tp, k, adaptive):
+    config = NS(
+        speculative_config=NS(
+            enable_adaptive_verification=enabled,
+            method="dflash",
+            num_speculative_tokens=k,
+            draft_model_config=NS(architectures=[architecture]),
+        ),
+        parallel_config=NS(
+            tensor_parallel_size=tp,
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        attention_config=NS(hisparse_config=None),
+        compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+    )
+    monkeypatch.setattr(model, "get_ascend_device_type", lambda: model.AscendDeviceType.A3)
+    monkeypatch.setattr(model, "vllm_version_is", lambda version: False)
+    monkeypatch.setattr(model.Qwen4ExpPLELayer, "__init__", lambda self, *args, **kwargs: None)
+    layer = model._build_ascend_ple(NS(), vllm_config=config)
+    assert isinstance(layer, model.AscendAdaptivePLELayer) == adaptive
+    if adaptive:
+        assert layer.get_attn_backend().supports_device_cpu_query_lens_mismatch()
