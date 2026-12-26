@@ -161,8 +161,7 @@
 /vllm_ascend/ops/kimi_pixel_norm.py @Dawn952 @hust17yixuan
 /vllm_ascend/ops/layernorm.py @zzzzwwjj
 /vllm_ascend/ops/linear.py @yangwei-7252 @xuchi-0808
-/vllm_ascend/ops/mega_gdn_prefill_aot.py @Wangbei25
-/vllm_ascend/ops/mega_gdn_prefill_custom_op.py @Wangbei25
+/vllm_ascend/ops/mega_gdn_prefill.py @Wangbei25
 /vllm_ascend/ops/mla.py @Dawn952 @hust17yixuan
 /vllm_ascend/ops/mm_encoder_attention.py @zzzzwwjj
 /vllm_ascend/ops/mmrs.py @z00995494

@@ -42,7 +42,6 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -408,6 +407,18 @@ def _rearrange_decode_qkv(
     )
 
 
+def _supports_mega_gdn_prefill(layer: GatedDeltaNetAttention) -> bool:
+    return (
+        getattr(layer, "use_gdn_recoverssm", False)
+        and (layer.hidden_size, layer.num_k_heads, layer.num_v_heads, layer.tp_size) == (2048, 16, 32, 1)
+        and (layer.head_k_dim, layer.head_v_dim, layer.conv_kernel_size) == (128, 128, 4)
+        and not layer.gqa_interleaved_layout
+        and not hasattr(layer, "in_proj_qkv")
+        and getattr(layer.out_proj, "pcp_group", None) is None
+        and layer.vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
+    )
+
+
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
@@ -568,6 +579,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         if getattr(self, "use_gdn_recoverssm", False):
+            if _supports_mega_gdn_prefill(self) and get_current_hardware_profile().supports(
+                HardwareCapability.FLASHINFER_MEGA_GDN
+            ):
+                from vllm_ascend.ops.mega_gdn_prefill import register_mega_gdn_prefill
+
+                register_mega_gdn_prefill()
             return AscendGDNRecoverSSMAttentionBackend
         if hasattr(getattr(self, "out_proj", None), "pcp_group"):
             return AscendGDNPCPBackend
@@ -578,15 +595,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
     ):
-        if (
-            getattr(self, "use_gdn_recoverssm", False)
-            and (self.hidden_size, self.num_k_heads, self.num_v_heads, self.tp_size) == (2048, 16, 32, 1)
-            and (self.head_k_dim, self.head_v_dim, self.conv_kernel_size) == (128, 128, 4)
-            and not self.gqa_interleaved_layout
-            and not hasattr(self, "in_proj_qkv")
-            and getattr(self.out_proj, "pcp_group", None) is None
-            and hasattr(torch.ops.vllm, "ascend_mega_gdn_prefill_with_output")
-        ):
+        if _supports_mega_gdn_prefill(self) and hasattr(torch.ops.vllm, "ascend_mega_gdn_prefill_with_output"):
             target = torch.empty_like(hidden_states) if output is None else output[: hidden_states.shape[0]]
             torch.ops.vllm.ascend_mega_gdn_prefill_with_output(hidden_states, target, self.prefix)
             return target
