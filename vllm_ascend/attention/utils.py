@@ -87,6 +87,18 @@ RuntimeComponentShape = tuple[int, ...]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
 
 
+def get_blnhc_kv_cache_shapes(
+    spec: AttentionSpec, num_blocks: int, kernel_block_size: int | None
+) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    """DSA and FA3 store separate NHD key and value views inside each interleaved page."""
+    if kernel_block_size not in (None, spec.block_size):
+        raise ValueError("BLNHC requires matching kernel and manager block sizes.")
+    if spec.tokens_per_state != 1 or spec.num_head_slots is not None or spec.state_content_bytes is not None:
+        raise ValueError("BLNHC dense views require one unpacked K/V row per token.")
+    prefix = (num_blocks, spec.block_size, spec.num_kv_heads)
+    return ((*prefix, spec.head_size), (*prefix, spec.head_size_v)), (spec.dtype, spec.dtype)
+
+
 def combine_cache_components(data: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """Recover a packed-page alias from adjacent data and scale components.
 

@@ -51,7 +51,6 @@ from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
-    compute_layer_kv_cache_shape_bytes,
     create_kv_cache_views,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -956,9 +955,6 @@ def _allocate_kv_cache(
     is_step_model = getattr(text_config, "model_type", None) in (
         "step3p5",
         "step3p7",
-        "step5",
-        "step5_vl",
-        "step5_mtp",
     )
 
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
@@ -1005,10 +1001,7 @@ def _allocate_kv_cache(
 
         if is_step_model:
             # Step-3.5/3.7 describe interleaved full/sliding groups with
-            # descriptors that all start at offset zero. Step5 additionally
-            # splits the pool by page size (main 96 KiB pages alias one
-            # backing exactly as before; the 32 KiB CSA tail ring and 4 KiB
-            # sparse summary get their own).
+            # descriptors that all start at offset zero.
             backing_key = kv_cache_tensor.size
             step_backing = step_backings.get(backing_key)
             if step_backing is None:
@@ -1527,6 +1520,9 @@ def unified_allocate_kv_cache(
         if vllm_version_is("0.35.0"):
             return {}
         return KVCacheViews({}, KVCacheMemory((), (), (), {}), group_sizes)
+    has_zero_stride = any(t.layer_stride == 0 for t in kv_cache_config.kv_cache_tensors)
+    if layout.is_block_outermost and has_zero_stride:
+        raise ValueError("Block-outermost KV cache descriptors require a positive layer_stride.")
     sizes = {descriptor.size for descriptor in kv_cache_config.kv_cache_tensors}
     if len(sizes) != 1:
         raise ValueError("Unified KV cache descriptors must share one backing allocation.")
@@ -1556,13 +1552,12 @@ def unified_allocate_kv_cache(
     # Core requires a positive stride. Give each alias a singleton descriptor
     # at the same offset without mutating the planner's sharing information.
     placement = kv_cache_config
-    if any(t.layer_stride == 0 for t in kv_cache_config.kv_cache_tensors):
+    if has_zero_stride:
         tensors = []
         for tensor in kv_cache_config.kv_cache_tensors:
             if tensor.layer_stride:
                 tensors.append(tensor)
                 continue
-            # Unified allocation only admits layer-outermost layouts.
             stride = tensor.block_stride * kv_cache_config.num_blocks_of(tensor)
             for name in tensor.layers:
                 tensors.append(replace(tensor, layers=[name], layer_stride=stride))
@@ -1591,6 +1586,9 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "qwen4_exp",
     "qwen4_exp_text",
     "qwen4_exp_mtp",
+    "step5",
+    "step5_vl",
+    "step5_mtp",
 )
 
 
@@ -1602,23 +1600,25 @@ def _can_use_unified_kv_cache(
 ) -> bool:
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
-    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
+    kvpp_plan = get_kvpp_allocation_plan(kv_cache_config)
+    if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and kvpp_plan is None:
         return False
-    return (
-        layout.is_layer_compact
-        and layout.is_block_compact
-        and not any(
-            getattr(spec, "store_on_host", False)
-            for group in kv_cache_config.kv_cache_groups
-            for spec in get_group_layer_layouts(group).values()
-        )
-        and all(
-            _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
-            for group in attn_groups
-            for name in group.layer_names
-        )
-        and not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout)
-    )
+    if not layout.is_block_compact or (layout.is_block_outermost and kvpp_plan is not None):
+        return False
+    for group in kv_cache_config.kv_cache_groups:
+        if getattr(group, "host_resident", False) or any(
+            getattr(spec, "store_on_host", False) for spec in get_group_layer_layouts(group).values()
+        ):
+            return False
+    for attn_group in attn_groups:
+        for name in attn_group.layer_names:
+            spec = _get_layer_kv_cache_spec(attn_group.kv_cache_spec, name)
+            if not _supports_kv_cache_runtime_views(attn_group.backend, spec):
+                return False
+            # Interleaved layers cannot provide contiguous component planes across blocks.
+            if layout.is_block_outermost and _uses_contiguous_cache_components(attn_group.backend, spec):
+                return False
+    return not _has_contiguous_cache_in_cross_group_slot(kv_cache_config, attn_groups, layout)
 
 
 def allocate_kv_cache_main(
@@ -1921,25 +1921,6 @@ def _reshape_kv_cache_v2(
                 )
                 continue
 
-            # In Step5, the per-request CSA tail ring (CircularBufferSpec) and the
-            # per-block FP8 sparse summary page (FullAttentionSpec) carry
-            # their geometry in the upstream spec fields; the typed page
-            # view is the generic compute_layer_kv_cache_shape_bytes +
-            # as_strided reshape, and the layers unpack it themselves in
-            # bind_kv_cache.
-            if layer_name.endswith((".csa_tail_ring", ".sparse_summary_cache")):
-                if not isinstance(raw_cache, torch.Tensor):
-                    raise ValueError(f"Step5 auxiliary cache for {layer_name} must use one raw tensor.")
-                page_bytes = kv_cache_spec.page_size_bytes
-                shape = compute_layer_kv_cache_shape_bytes(kv_cache_spec, kv_cache_config.num_blocks)
-                if math.prod(shape[1:]) > page_bytes:
-                    raise ValueError(
-                        f"Step5 auxiliary cache view for {layer_name} must "
-                        f"fit inside one {page_bytes}-byte physical page."
-                    )
-                strides = [page_bytes, *torch.empty(shape[1:]).stride()]
-                kv_caches[layer_name] = torch.as_strided(raw_cache, shape, tuple(strides)).view(kv_cache_spec.dtype)
-                continue
             if not isinstance(kv_cache_spec, AttentionSpec):
                 raise TypeError(f"Unsupported KV cache spec: {type(kv_cache_spec).__name__}.")
 

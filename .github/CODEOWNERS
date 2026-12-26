@@ -313,6 +313,8 @@
 /vllm_ascend/models/mistral_large4/ @tgrhn @dwoai22 @zhangwenTao140 @HaoxinZong
 /vllm_ascend/models/qwen_gdn_recoverssm.py @ShyRa1n @Biuapha @drslark @chenxi-hh
 /vllm_ascend/models/step5/ @realliujiaxu @earthmanylf
+/tests/ut/models/test_step5_cache_config.py @realliujiaxu @earthmanylf
+/tests/ut/models/test_step5_kv_cache_binding.py @realliujiaxu @earthmanylf
 /vllm_ascend/models/step5/mtp.py @realliujiaxu @earthmanylf @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/clef_flash.py @do420
 /vllm_ascend/models/d3.py @do420

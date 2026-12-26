@@ -1,0 +1,5 @@
+pr: 23841
+entries:
+  - category: config
+    text: Step 5 Preview now uses the BLNHC KV cache layout.
+    model: Step-5-Preview
