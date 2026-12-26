@@ -65,7 +65,7 @@
 | logits_indices | 输入 | 一维 `[num_masks]` 映射表。`logits_indices[i]` 指定第 `i` 行 bitmask 对应的 logits 行。 | INT32 | ND |
 | bitmask | 输入 | 二维 `[num_masks, ceil(vocab_size / 32)]` packed grammar bitmask，每个 INT32 保存连续 32 个 token 的允许/禁止状态。 | INT32 | ND |
 | vocab_size | 属性 | 实际词表大小，用于限制最后一个 vocab block 的有效范围。 | INT | - |
-| BLOCK_SIZE | 属性 | 每个 logical task 负责的 vocab block 大小。当前 A2/A3 验证配置为 `8192`。 | INT | - |
+| BLOCK_SIZE | 属性 | 每个 logical task 负责的 vocab block 大小。当前 A2/A3 验证配置为 `8192`，调用方省略时默认取 `8192`。 | INT | - |
 
 ## 约束说明
 
@@ -105,9 +105,18 @@
   num_programs = min(get_vectorcore_num(), total_tasks)
   ```
 
-  logical task 会按 `num_programs` 均分，每个 program 的任务数最多相差 1。
+  核内通过 `tl.num_programs(0)` 读取实际 launch grid 大小并结合
+  `do_not_specialize=["total_tasks"]` 将不同 `num_masks` 收口到同一份 Triton 编译产物，
+  避免小并发下因 `total_tasks` 或 `num_programs` 变化触发重复 JIT 编译；logical task
+  按 `num_programs` 均分，每个 program 的任务数最多相差 1。当调用方省略 `BLOCK_SIZE`
+  时默认取 `8192`。
 
-- 当前实现使用 `multibuffer=False`。
+- 当前实现使用 `multibuffer=False`，并由 `ApplyGrammarBitmaskKernel`（继承自
+  `AscendTritonJitKernel`）在 `kernel_warmup()` 阶段随 `kernel_config.enable_jit_warmup`
+  开关完成启动期预编译（自动按 `head_dtype` 回退 `model_config.dtype`、LM head padded
+  `logits_stride`、`vocab_size`、`bitmask_stride` 与
+  `structured_outputs_worker.mask_stride` 推导唯一编译键，跳过 310P 及未构造
+  `structured_outputs_worker` 的 runner）。
 
 - 当前 PR 的功能与性能验证范围为 Ascend A2 / A3；Ascend 950PR&950DT 系列产品的进一步 grid / tile 优化不在
   当前 PR 范围内。
