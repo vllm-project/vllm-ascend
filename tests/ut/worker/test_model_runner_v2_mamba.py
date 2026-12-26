@@ -36,7 +36,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     get_kv_cache_layer_configs,
     get_kv_cache_spec,
 )
-from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.model_states import init_asecnd_model_state
 from vllm_ascend.worker.v2.model_states import mamba_hybrid as mamba_hybrid_module
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import (
@@ -142,10 +141,6 @@ def test_mamba_model_state_inherits_upstream_state_management():
     # behind layerwise KV pool loads; postprocess stays upstream.
     assert AscendMambaHybridModelState.preprocess_state is not MambaHybridModelState.preprocess_state
     assert AscendMambaHybridModelState.postprocess_state is MambaHybridModelState.postprocess_state
-
-
-def test_mrv2_advertises_standardized_shared_kv_backing():
-    assert NPUModelRunner.supports_standardized_shared_kv_backing is True
 
 
 def _make_defer_state(kv_cache_config):

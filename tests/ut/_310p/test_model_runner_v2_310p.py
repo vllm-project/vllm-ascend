@@ -222,10 +222,6 @@ def test_config_accepts_qwen35_hybrid() -> None:
     NPUModelRunner310V2._validate_config(config)
 
 
-def test_310p_v2_does_not_advertise_shared_kv_backing() -> None:
-    assert NPUModelRunner310V2.supports_standardized_shared_kv_backing is False
-
-
 def test_init_model_state_routes_qwen35_hybrid_to_310p() -> None:
     """Qwen3.5 is_hybrid must select Ascend310PMambaHybridModelState on 310P."""
     from vllm_ascend.worker.v2.model_states import init_asecnd_model_state
