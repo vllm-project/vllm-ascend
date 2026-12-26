@@ -389,7 +389,7 @@ def test_qsa_bf16_binding_preserves_dense_mtp_views_and_hisparse_cache(monkeypat
 @pytest.mark.parametrize("hnd", [False, True])
 @pytest.mark.parametrize("cache_dtype", ["mxfp4", "mxfp8"])
 def test_mx_v_scale_bind_reload_and_wake(monkeypatch, hnd, cache_dtype):
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+    from vllm_ascend.worker.v2.attn_utils import bind_kv_cache_to_layers
 
     monkeypatch.setattr(qsa.upstream_qsa.Qwen4ExpQSAAttention, "process_weights_after_loading", lambda self: None)
     owner, _ = _make_qsa(monkeypatch, heads=2, cache_dtype=cache_dtype)

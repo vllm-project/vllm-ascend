@@ -10,9 +10,8 @@ import pytest
 import torch
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2 import utils as v2_utils
-from vllm_ascend.worker.v2.attn_utils import _reshape_combined_mla_kv_cache
+from vllm_ascend.worker.v2.attn_utils import _reshape_combined_mla_kv_cache, bind_kv_cache_to_layers
 
 
 @pytest.fixture

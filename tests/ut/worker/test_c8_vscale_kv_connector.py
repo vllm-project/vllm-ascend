@@ -11,7 +11,7 @@ import torch
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
 from vllm_ascend.attention.mxfp_v_scale import fill_mxfp_v_scale_cache
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+from vllm_ascend.worker.v2.attn_utils import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2.kv_connector import C8VScaleKVConnector
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 

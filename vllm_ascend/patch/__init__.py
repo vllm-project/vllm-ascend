@@ -734,16 +734,6 @@
 #    Future Plan:
 #       Remove the override when the shared MTP implementation supports 310P.
 #
-# ** 18. File: worker/patch_bind_kv_cache.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
-#   `worker/patch_attn_utils.py` installs it onto
-#   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
-#   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
-#   directly. Known unpackers and opted-in layers use their own hooks.
-#   Other layers use a registered `kv_cache_adapter` or receive the views
-#   by direct assignment.
-#
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_vl.Qwen3VLForConditionalGeneration._get_deepstack_input_embeds`
@@ -845,23 +835,19 @@
 #    Future Plan:
 #       Remove this patch once upstream stops treating alias layouts as packed.
 #
-#   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`
+#   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`
 #    Why:
 #       Ascend allocates materialized per-layer (k, v) tuples and Mamba state
 #       lists/tuples rather than upstream's standardized single-tensor layout
-#       (vLLM #51718), so it needs its own allocation and layer-binding hooks.
+#       (vLLM #51718), so it needs its own allocation hook.
 #    How:
 #       Rebind `allocate_kv_cache` to
-#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_main` and
-#       `bind_kv_cache_to_layers` to
-#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`.
+#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_main`.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/51718
-#       https://github.com/vllm-project/vllm/pull/53781
 #    Future Plan:
-#       Remove once upstream exposes a backend hook for KV cache
-#       allocation/binding or Ascend aligns with the single-tensor layout.
+#       Remove once upstream exposes a hook for KV cache allocation or Ascend
+#       aligns with the single-tensor layout.
 #
 #   5. `vllm.v1.worker.utils.AttentionGroup._with_kernel_block_table`
 #    Why:

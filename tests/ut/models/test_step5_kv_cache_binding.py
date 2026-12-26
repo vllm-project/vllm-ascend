@@ -3,7 +3,7 @@
 """End-to-end CPU tests for the Step5 KV cache materialization path:
 
 plan (step5 cache_config) -> allocate (attn_utils._allocate_kv_cache) ->
-reshape (attn_utils._reshape_kv_cache_v2) -> bind (patch_bind_kv_cache).
+reshape (attn_utils._reshape_kv_cache_v2) -> bind (attn_utils.bind_kv_cache_to_layers).
 """
 
 from types import SimpleNamespace

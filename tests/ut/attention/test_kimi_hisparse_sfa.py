@@ -12,8 +12,8 @@ pytest.importorskip("vllm.v1.hisparse.backend")
 
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl  # noqa: E402
 from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState  # noqa: E402
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers  # noqa: E402
 from vllm_ascend.utils import vllm_version_is  # noqa: E402
+from vllm_ascend.worker.v2.attn_utils import bind_kv_cache_to_layers  # noqa: E402
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState  # noqa: E402
 
 
