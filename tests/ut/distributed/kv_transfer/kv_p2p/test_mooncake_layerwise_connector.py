@@ -517,6 +517,24 @@ class TestKVCacheSendingLayerThread(unittest.TestCase):
         self.assertEqual(dst, [6000 + 10 * 32])
         self.assertEqual(length, [2 * 32])
 
+    def test_c8_staging_respects_interleaved_decode_pages(self):
+        self.thread.enable_kv_quant = False
+        self.thread.enable_c8_quant = True
+        self.thread.k_buffer.data_ptr.return_value = 1000
+        self.thread.v_buffer.data_ptr.return_value = 2000
+        self.thread.layer_metadata = {"main": _make_layer_metadata(block_len=[64, 64], block_stride=[128, 128])}
+        req = self.req_meta_base
+        req.local_block_ids = [[5, 6]]
+        req.remote_block_ids = [[2, 3]]
+        req.remote_layer_metadata = {
+            "main": _make_layer_metadata(kv_caches_base_addr=[3000, 3032], block_len=[32, 32], block_stride=[64, 64])
+        }
+        task = SendTask(layer_name="main", k_quant_cache=MagicMock(), group_rearrange_block_ids=[[5, 6]])
+        src, dst, lengths = self.thread.get_transfer_meta(task, "req", req, "main", 0)
+        self.assertEqual(src, [1000, 1032, 2000, 2032])
+        self.assertEqual(dst, [3128, 3192, 3160, 3224])
+        self.assertEqual(lengths, [32] * 4)
+
     def test_transfer_negative_return_reports_reuse_error(self):
         self.engine.batch_transfer_sync_write.return_value = -1
         send_task = SendTask(
@@ -1891,23 +1909,12 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         kv_cache_config.kv_cache_tensors = []
         kv_cache_config.num_blocks = 10
 
-        indexer_cache = MagicMock()
-        indexer_cache.shape = (10, 16, 1, 16)
-        indexer_cache.data_ptr.return_value = 0x10000
-        indexer_cache.element_size.return_value = 4
-        main_k_cache = MagicMock()
-        main_k_cache.shape = (10, 16, 1, 16)
-        main_k_cache.data_ptr.return_value = 0x20000
-        main_k_cache.element_size.return_value = 4
-        main_v_cache = MagicMock()
-        main_v_cache.shape = (10, 16, 1, 16)
-        main_v_cache.data_ptr.return_value = 0x30000
-        main_v_cache.element_size.return_value = 4
-        main_cache = (main_k_cache, main_v_cache)
-        kv_caches = {
-            indexer_name: (indexer_cache,),
-            main_name: main_cache,
-        }
+        page = torch.empty(10, 1, 16, 32, dtype=torch.bfloat16)
+        main_cache = page.view(10, 2, 16, 1, 16).unbind(1)
+        self.vllm_config.compilation_config = SimpleNamespace(
+            static_forward_context={main_name: SimpleNamespace(kv_cache=main_cache)}
+        )
+        kv_caches = {indexer_name: (torch.empty(10, 16, 1, 16),), main_name: page}
         worker = MooncakeLayerwiseConnectorWorker(self.vllm_config, kv_cache_config, self.engine_id)
         worker.enable_kv_quant = True
         worker.create_kv_buffer = MagicMock()
@@ -1915,3 +1922,5 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         worker.register_kv_caches(kv_caches)
 
         worker.create_kv_buffer.assert_called_once_with(main_cache)
+        self.assertIs(kv_caches[main_name], page)
+        self.assertEqual(worker.layer_metadata[main_name].block_stride, [page[0].nbytes] * 2)

@@ -2263,6 +2263,21 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
         self.assertEqual(len(worker.group_kv_caches_base_addr[0]), 2)
         worker.m_store.register_buffer.assert_called_once()
 
+    def test_register_raw_page_uses_bound_kv_planes(self):
+        for layerwise in (False, True):
+            with self.subTest(layerwise=layerwise):
+                worker = make_worker(self, use_layerwise=layerwise)
+                worker._transfer_threads_started = True
+                page = torch.empty(4, 1, 16, 32, dtype=torch.bfloat16)
+                key, value = page.view(2, 4, 16, 1, 16)
+                worker.vllm_config.compilation_config.static_forward_context = {
+                    "layer.0": SimpleNamespace(kv_cache=(key, value))
+                }
+                worker.register_kv_caches({"layer.0": page})
+                self.assertEqual(worker.group_kv_caches_base_addr[0], [key.data_ptr(), value.data_ptr()])
+                self.assertEqual(worker.group_block_len[0], [key[0].nbytes, value[0].nbytes])
+                self.assertEqual(worker.group_block_stride[0], [key[0].nbytes, value[0].nbytes])
+
     def test_registration_failure_does_not_start_transfers(self):
         worker = make_worker(self, kv_role="kv_both")
         worker.kv_cache_config.num_blocks = 100

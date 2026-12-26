@@ -751,7 +751,16 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
         layout = self._transfer_layout
         return layout.get_host_num_blocks(name) if layout is not None else None
 
+    def _resolve_store_caches(self, kv_caches):
+        from vllm_ascend.attention.kv_cache_interface import resolve_connector_kv_caches
+
+        # A Core page can span separate K and V planes. Derive transfer
+        # addresses and strides from the same views that attention writes.
+        context = getattr(getattr(self.vllm_config, "compilation_config", None), "static_forward_context", None)
+        return resolve_connector_kv_caches(kv_caches, context)
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        kv_caches = self._resolve_store_caches(kv_caches)
         if self.shared_pool is not None:
             self.shared_pool.register(kv_caches)
             return
