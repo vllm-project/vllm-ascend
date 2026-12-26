@@ -2096,8 +2096,8 @@ class DyntraLBConfig:
                 "dyntra_lb_config.end_step must be greater than start_step when it is set, "
                 f"got start_step={self.start_step}, end_step={self.end_step}."
             )
-        if self.bubble_threshold <= 0:
-            raise ValueError(f"dyntra_lb_config.bubble_threshold must be > 0, got {self.bubble_threshold}.")
+        if not math.isfinite(self.bubble_threshold) or self.bubble_threshold <= 0:
+            raise ValueError(f"dyntra_lb_config.bubble_threshold must be finite and > 0, got {self.bubble_threshold}.")
         if self.long_req_block_threshold <= 0:
             raise ValueError(
                 f"dyntra_lb_config.long_req_block_threshold must be > 0, got {self.long_req_block_threshold}."

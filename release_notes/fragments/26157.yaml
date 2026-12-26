@@ -1,0 +1,7 @@
+pr: 26157
+entries:
+  - category: bugfix
+    text: >-
+      Fixed dyntra_lb_config.bubble_threshold accepting non-finite values:
+      setting it to "NaN" or "inf" now fails validation at startup instead of
+      silently disabling the rebalance threshold.

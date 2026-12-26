@@ -400,7 +400,7 @@ For deployment requirements, tuning, and diagnostics, see the
 | `mode` | str | `"dynamic"` | Use `"static"` or `"dynamic"` activation. |
 | `start_step` | int | `250` | First completed engine-step snapshot allowed to generate a plan. |
 | `end_step` | int | `-1` | Exclusive final snapshot step; `-1` means no upper bound. |
-| `bubble_threshold` | float | `5.0` | Minimum maximum-to-average rank-load difference required to modify scheduling. Values greater than or equal to `1` are KV-cache blocks; values below `1` are normalized ratios. |
+| `bubble_threshold` | float | `5.0` | Minimum maximum-to-average rank-load difference required to modify scheduling. Values greater than or equal to `1` are KV-cache blocks; values below `1` are normalized ratios. Must be finite and > 0. |
 | `long_req_block_threshold` | int | `700` | In dynamic mode, a newly added request above this block count activates balancing. The default threshold corresponds to approximately 89,600 tokens when `block_size=128`. |
 | `dynamic_max_step` | int | `256` | Stop dynamic balancing after this many active steps without another newly added long request. |
 | `enable_diagnostics` | bool | `False` | Enable verbose logs for feature validation and debugging only. It is disabled by default and should remain disabled in production. |
