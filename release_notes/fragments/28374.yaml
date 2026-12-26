@@ -1,0 +1,6 @@
+# Release note fragment for the Qwen3.5-9B A3 examples PR
+pr: 28374
+entries:
+  - category: documentation
+    text: Added Atlas A3 Series deployment examples for Qwen3.5-9B to the Qwen3.5-Dense tutorial, covering single-die TP=1 and two-die DP=2 serving with MTP speculative decoding.
+    model: Qwen3.5-Dense
