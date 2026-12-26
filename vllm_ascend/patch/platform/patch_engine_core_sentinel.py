@@ -27,9 +27,9 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
             try:
                 results = engine.model_executor.collective_rpc("handle_ft_command", args=(ft_request,))
             except Exception:
-                # An abort retry may have repaired UCE before a peer's result was lost.
+                # A retry may have repaired UCE before a peer's result was lost.
                 # Without the complete results, cache invalidation cannot be ruled out.
-                self._prefix_reset_failed = is_retry and bool(ft_request.params.get("abort", False))
+                self._prefix_reset_failed = is_retry
                 raise
             if is_retry:
                 if not results or any(
@@ -74,7 +74,11 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
     def _finalize_retry_kv_state(self, ft_request, transfers_recovered):
         abort = bool(ft_request.params.get("abort", False))
         if self._prefix_reset_failed and not abort:
-            raise RuntimeError("Worker-requested prefix reset requires abort=True")
+            scheduler = self.engine.scheduler
+            if scheduler.running:
+                raise RuntimeError("Cannot reset the prefix cache while requests are running")
+            if scheduler.connector is not None and not transfers_recovered:
+                raise RuntimeError("Cannot reset the prefix cache before KV transfers recover")
         # Transfer ownership is retired on every retry, independently of UCE.
         if transfers_recovered:
             self._release_cancelled_transfer_requests(abort)
@@ -161,6 +165,9 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
                 request.num_computed_tokens = 0
                 scheduler.failed_recving_kv_req_ids.add(request.request_id)
                 scheduler.finished_recving_kv_req_ids.add(request.request_id)
+                if self._prefix_reset_failed:
+                    # Release the cancelled load's blocks before reset, not on the next schedule.
+                    scheduler._handle_blocked_waiting_request(request)
         scheduler._aborted_kv_loads.clear()
         # Newer schedulers also track outstanding producer/consumer transfers.
         if hasattr(scheduler, "_kv_transfer_req_ids"):

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import json
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -78,14 +77,10 @@ def _agree_fault_classification(
         reports = store.multi_get(members)
         if b"non_kv" in reports:
             result = "non_kv"
+        elif all(report in (b"normal", b"kv") for report in reports):
+            result = "kv" if b"kv" in reports else "normal"
         else:
-            statuses = [json.loads(value) for value in reports]
-            if not any(hit for hit, _ in statuses):
-                result = "normal"
-            elif all(abort for _, abort in statuses):
-                result = "kv"
-            else:
-                result = "HBM prefix recovery requires retry with abort=True on every worker"
+            result = "Invalid HBM fault report"
         return store.compare_set("decision", "", result)
     return _wait_recovery_decision(store, timeout, "HBM retry classification timed out")
 
@@ -245,7 +240,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             if torch_npu.npu.stop_device(self.device.index) != 0:
                 raise RuntimeError("Failed to stop device tasks before UCE classification")
             local_kv_uce = classify_uce_after_stop(self.worker.model_runner.kv_caches, self.device)
-            report = json.dumps((local_kv_uce, bool(params.get("abort"))))
+            report = "kv" if local_kv_uce else "normal"
         except HbmUceNonKvFault:
             report = "non_kv"
         except Exception as exc:
@@ -284,7 +279,7 @@ class WorkerSentinel(GPUWorkerSentinel):
             raise SystemExit(1)
         self._requires_restart = False
         return WorkerRecoveryResult(
-            reset_prefix_cache=any(json.loads(report)[0] for report in reports),
+            reset_prefix_cache=b"kv" in reports,
             kv_transfer_recovered=False,
             error="Peer DP has non-KV UCE; this worker remains quarantined",
         )
