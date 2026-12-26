@@ -152,14 +152,15 @@ def _uses_dflash2_hc_mix(vllm_config: VllmConfig) -> bool:
     draft = getattr(spec, "draft_model_config", None)
     if "DFlash2DraftModel" not in (getattr(draft, "architectures", None) or ()):
         return False
-    source = getattr(draft.hf_config, "aux_hidden_state", None)
+    hf_config = getattr(draft, "hf_config", None)
+    source = getattr(hf_config, "aux_hidden_state", None)
     if source == "block_input":
         raise ValueError("Invalid DFlash2 aux_hidden_state: block_input. Use hc_mix or hc_mean.")
     if vllm_config.parallel_config.pipeline_parallel_size != 1:
         return False
     if source == "hc_mix":
         return True
-    artifact = getattr(draft.hf_config, "specforge_artifact", None)
+    artifact = getattr(hf_config, "specforge_artifact", None)
     return source in (None, "") and isinstance(artifact, dict) and artifact.get("format") == "sglang"
 
 

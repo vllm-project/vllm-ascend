@@ -261,10 +261,16 @@ if vllm_version_is("0.35.0"):
         net._set_aux_hidden_state_layers(())
         torch.testing.assert_close(net.forward(x, torch.arange(1)), sample)
 
-    def test_qwen4_exp_without_speculative_config():
+    def test_qwen4_exp_incomplete_draft_config():
         from vllm_ascend.models.qwen4_exp import model
 
         assert not model._uses_dflash2_hc_mix(SimpleNamespace())
+        draft = SimpleNamespace(architectures=["DFlash2DraftModel"])
+        config = SimpleNamespace(
+            speculative_config=SimpleNamespace(method="dflash", draft_model_config=draft),
+            parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        )
+        assert not model._uses_dflash2_hc_mix(config)
 
 
 if not vllm_version_is("0.35.0"):
