@@ -282,9 +282,10 @@ class HiSparseNPUOps:
         During replay, external tensors remain owned by the runtime/workspace.
         Callers must destroy graphs before releasing or rebinding those owners.
         """
-        if self.plan_inputs is not None and workspace.resolve_plan is not None:
+        plan_inputs, self.plan_inputs = self.plan_inputs, None
+        if plan_inputs is not None and workspace.resolve_plan is not None:
             if workspace.resolve_plan.try_resolve(
-                arguments, self.attention_block_stride, workspace.errors, *self.plan_inputs
+                arguments, self.attention_block_stride, workspace.errors, *plan_inputs
             ):
                 return
         rows, topk = arguments["global_indices"].shape

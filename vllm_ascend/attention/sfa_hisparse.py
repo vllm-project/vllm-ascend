@@ -42,7 +42,7 @@ from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
-from vllm_ascend.hisparse.resolve_plan import supports_resolve_plan
+from vllm_ascend.hisparse.resolve_plan import build_plan_inputs, supports_resolve_plan
 from vllm_ascend.hisparse.urma_group import (
     register_urma_index_layer,
     resolve_direct,
@@ -843,62 +843,51 @@ class AscendHiSparseImpl(AscendSFAImpl):
             decode_query = ql_nope[:num_decode]
             decode_rope = q_pe[:num_decode] if q_pe is not None else None
             physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
-            if self._use_resolve_plan:
-                cache.runtime.cache_ops.plan_inputs = None
-                if not metadata.num_prefills:
-                    first_req = 0 if vllm_version_is("0.35.0") else cache.forward.request_offset
-                    tok_off = 0 if vllm_version_is("0.35.0") else cache.forward.token_offset
-                    if first_req == 0 and tok_off == 0:
-                        sl = metadata.seq_lens
-                        sm = cache.slot_mapping
-                        if sl is None or sm is None:
-                            sl, sm = None, None
-                        cache.runtime.cache_ops.plan_inputs = (metadata.query_start_loc, sl, sm)
+            if self._use_resolve_plan and cache.runtime.is_group_leader:
+                cache.runtime.cache_ops.plan_inputs = build_plan_inputs(cache, metadata)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             overlap_inputs = None
             resolve_and_wait = getattr(self.index_group, "_ascend_resolve_and_wait", resolve_direct)
-            try:
-                if overlap is not None and cache.runtime.is_group_leader:
-                    if metadata.num_prefills:
-                        valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
-                    physical, plan, host = resolve_and_wait(
-                        cache,
-                        overlap.resolve_residency,
-                        request_ids,
-                        logical[:num_decode],
-                        metadata.block_size,
-                        valid_rows,
-                        prefetch_followers=bool(cache.runtime.index_group.followers),
+            if overlap is not None and cache.runtime.is_group_leader:
+                if metadata.num_prefills:
+                    valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
+                physical, plan, host = resolve_and_wait(
+                    cache,
+                    overlap.resolve_residency,
+                    request_ids,
+                    logical[:num_decode],
+                    metadata.block_size,
+                    valid_rows,
+                    prefetch_followers=bool(cache.runtime.index_group.followers),
+                )
+                overlap_inputs = plan, host
+            else:
+                if overlap is not None:
+                    staged = (
+                        cache.runtime._swap_staged
+                        if vllm_version_is("0.35.0")
+                        else cache.runtime._swap_staged.get(hisparse_runtime._ubatch_key(), False)
                     )
-                    overlap_inputs = plan, host
-                else:
-                    if overlap is not None:
-                        staged = (
-                            cache.runtime._swap_staged
-                            if vllm_version_is("0.35.0")
-                            else cache.runtime._swap_staged.get(hisparse_runtime._ubatch_key(), False)
-                        )
-                        if not staged:
-                            raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
-                    host_block_table = get_host_block_table(cache)
-                    assert host_block_table is not None
-                    physical = resolve_and_wait(
-                        cache,
-                        get_residency_resolver(cache),
-                        request_ids,
-                        block_table=host_block_table,
-                        logical_topk_indices=logical[:num_decode],
-                        block_size=metadata.block_size,
-                        num_valid_rows=valid_rows,
-                    )
-                    if overlap is not None:
-                        overlap_inputs = overlap.all_hit_inputs(num_decode)
-            finally:
-                if self._use_resolve_plan:
-                    cache.runtime.cache_ops.plan_inputs = None
+                    if not staged:
+                        raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
+                host_block_table = get_host_block_table(cache)
+                assert host_block_table is not None
+                physical = resolve_and_wait(
+                    cache,
+                    get_residency_resolver(cache),
+                    request_ids,
+                    block_table=host_block_table,
+                    logical_topk_indices=logical[:num_decode],
+                    block_size=metadata.block_size,
+                    num_valid_rows=valid_rows,
+                )
+                if overlap is not None:
+                    overlap_inputs = overlap.all_hit_inputs(num_decode)
+            if self._use_resolve_plan and cache.runtime.is_group_leader:
+                cache.runtime.cache_ops.plan_inputs = None
             output = self._attention_physical(
                 decode_query,
                 decode_rope,

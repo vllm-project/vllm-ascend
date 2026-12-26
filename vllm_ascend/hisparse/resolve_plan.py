@@ -84,59 +84,37 @@ def _sync_cached_tokens_kernel(
             tl.store(cached_ptr + row_off, reconstructed, mask=in_slot)
 
 
-def _is_contig_tensor(
-    tensor,
-    device: torch.device,
-    dtypes: tuple[torch.dtype, ...],
-    *,
-    ndim: int | None = None,
-    shape: tuple[int, ...] | None = None,
-    min_len: int = 0,
-) -> bool:
+def _is_contig(t, device, dtypes=(torch.int32,), *, ndim=None, shape=None, min_len=0) -> bool:
     return (
-        isinstance(tensor, torch.Tensor)
-        and tensor.device == device
-        and tensor.dtype in dtypes
-        and tensor.is_contiguous()
-        and (ndim is None or tensor.ndim == ndim)
-        and (shape is None or tuple(tensor.shape) == shape)
-        and tensor.numel() >= min_len
+        isinstance(t, torch.Tensor)
+        and t.device == device
+        and t.dtype in dtypes
+        and t.is_contiguous()
+        and (ndim is None or t.ndim == ndim)
+        and (shape is None or tuple(t.shape) == shape)
+        and t.numel() >= min_len
     )
 
 
-def _is_row_contig_matrix(
-    tensor,
-    device: torch.device,
-    *,
-    rows: int | None = None,
-    cols: int | None = None,
-    min_rows: int = 1,
-    min_cols: int = 1,
-) -> bool:
+def _is_row_matrix(t, device, *, rows=None, cols=None, min_rows=1, min_cols=1) -> bool:
     return (
-        isinstance(tensor, torch.Tensor)
-        and tensor.device == device
-        and tensor.dtype == torch.int32
-        and tensor.ndim == 2
-        and (rows is None or tensor.size(0) == rows)
-        and (cols is None or tensor.size(1) == cols)
-        and tensor.size(0) >= min_rows
-        and tensor.size(1) >= min_cols
-        and tensor.stride(1) == 1
-        and tensor.stride(0) >= tensor.size(1)
+        isinstance(t, torch.Tensor)
+        and t.device == device
+        and t.dtype == torch.int32
+        and t.ndim == 2
+        and (rows is None or t.size(0) == rows)
+        and (cols is None or t.size(1) == cols)
+        and t.size(0) >= min_rows
+        and t.size(1) >= min_cols
+        and t.stride(1) == 1
+        and t.stride(0) >= t.size(1)
     )
 
 
 def _get_shared_exchange(device: torch.device, requests: int, vector_cores: int) -> torch.Tensor:
-    """Share one stateless peer-summary and fallback scratch buffer across index groups on a device.
-
-    All HiSparse index-group leaders resolve sequentially on the main compute
-    stream. Sizing up front for `_MAX_HOT_SLOTS` keeps the buffer address stable
-    across groups and ACLGraph captures while avoiding per-group HBM duplication.
-    """
+    """Share one stateless peer-summary and fallback scratch buffer across index groups on a device."""
     max_blocks = max(requests * 2, min(requests * 4, vector_cores))
-    max_words_per_block = 16 + 2 * (_MAX_HOT_SLOTS // 32)
-    needed = max_blocks * max_words_per_block + vector_cores * _FALLBACK_WORDS_PER_BLOCK
+    needed = max_blocks * (16 + 2 * (_MAX_HOT_SLOTS // 32)) + vector_cores * _FALLBACK_WORDS_PER_BLOCK
     buf = _SHARED_EXCHANGE_BUFFERS.get(device)
     if buf is None or buf.numel() < needed:
         with torch.inference_mode(False):
@@ -165,43 +143,18 @@ def supports_resolve_plan(runtime, config, topk: int) -> bool:
     )
 
 
-def _sync_cached_tokens_cpu(
-    cached_tokens: torch.Tensor,
-    dgi: torch.Tensor,
-    states: torch.Tensor,
-    source: torch.Tensor,
-    requests: int,
-) -> None:
-    """Deterministic single-writer CPU reference matching `_sync_cached_tokens_kernel`."""
-    num_states = cached_tokens.size(0)
-    src_cols = source.size(1)
-    req_states = states[:requests].tolist()
-    last_req_for_state: dict[int, int] = {}
-    for req, st in enumerate(req_states):
-        if 0 <= st < num_states:
-            last_req_for_state[st] = req
-    for st, req in last_req_for_state.items():
-        src_row = source[req].tolist()
-        page_to_logical: dict[int, int] = {}
-        for p, blk in enumerate(src_row):
-            if blk >= 1 and blk not in page_to_logical:
-                page_to_logical[blk] = p
-        tags = dgi[st]
-        cur_row = cached_tokens[st].tolist()
-        out = torch.full_like(tags, -1)
-        for slot, tag in enumerate(tags.tolist()):
-            if tag >= _PAGE_SIZE:
-                want_blk, off = divmod(tag, _PAGE_SIZE)
-                cur_tok = cur_row[slot]
-                if cur_tok >= 0:
-                    cur_pg, cur_off = divmod(cur_tok, _PAGE_SIZE)
-                    if cur_pg < src_cols and cur_off == off and src_row[cur_pg] == want_blk:
-                        out[slot] = cur_tok
-                        continue
-                lp = page_to_logical.get(want_blk)
-                if lp is not None:
-                    out[slot] = lp * _PAGE_SIZE + off
-        cached_tokens[st].copy_(out)
+def build_plan_inputs(cache, metadata):
+    """Return decode-only resolve-plan inputs when microbatch offsets are zero."""
+    from vllm_ascend.utils import vllm_version_is
+
+    if metadata.num_prefills:
+        return None
+    if not vllm_version_is("0.35.0") and (cache.forward.request_offset != 0 or cache.forward.token_offset != 0):
+        return None
+    seq_lens, slot_mapping = metadata.seq_lens, cache.slot_mapping
+    if seq_lens is None or slot_mapping is None:
+        seq_lens = slot_mapping = None
+    return (metadata.query_start_loc, seq_lens, slot_mapping)
 
 
 class ResolvePlan:
@@ -234,104 +187,87 @@ class ResolvePlan:
 
     def _validate_optional_outputs(self, args, device: torch.device, rows: int, host_rows: int, errors) -> bool:
         attn = args.get("attention_indices")
-        if attn is not None and not _is_row_contig_matrix(attn, device, rows=rows, cols=_TOPK):
+        if attn is not None and not _is_row_matrix(attn, device, rows=rows, cols=_TOPK):
             return False
-        sw_h = args.get("swap_host_physical_rows")
-        sw_d = args.get("swap_device_physical_rows")
-        sw_c = args.get("swap_counts")
+        sw_h, sw_d, sw_c = (
+            args.get("swap_host_physical_rows"),
+            args.get("swap_device_physical_rows"),
+            args.get("swap_counts"),
+        )
         has_sw = sw_h is not None
-        if (has_sw != (sw_d is not None)) or (has_sw != (sw_c is not None)):
+        if has_sw != (sw_d is not None) or has_sw != (sw_c is not None):
             return False
         if has_sw and not (
-            _is_contig_tensor(sw_h, device, (torch.int32,), shape=(rows, _TOPK))
-            and _is_contig_tensor(sw_d, device, (torch.int32,), shape=(rows, _TOPK))
-            and _is_contig_tensor(sw_c, device, (torch.int32,), shape=(rows,))
+            _is_contig(sw_h, device, shape=(rows, _TOPK))
+            and _is_contig(sw_d, device, shape=(rows, _TOPK))
+            and _is_contig(sw_c, device, shape=(rows,))
         ):
             return False
         stats = args.get("stats")
-        if stats is not None and not _is_contig_tensor(stats, device, (torch.int64,), shape=(2,)):
+        if stats is not None and not _is_contig(stats, device, (torch.int64,), shape=(2,)):
             return False
         if errors is not None and not (
-            _is_contig_tensor(errors, device, (torch.int32,), ndim=2) and errors.size(0) >= rows and errors.size(1) == 8
+            _is_contig(errors, device, ndim=2) and errors.size(0) >= rows and errors.size(1) == 8
         ):
             return False
         plan = args.get("overlap_plan")
         return plan is None or (
-            attn is not None
-            and host_rows <= _INT32_MAX - 1
-            and _is_contig_tensor(plan, device, (torch.int32,), shape=(rows, _TOPK + 8))
+            attn is not None and host_rows <= _INT32_MAX - 1 and _is_contig(plan, device, shape=(rows, _TOPK + 8))
         )
 
-    def can_resolve(
-        self,
-        args,
-        query_start_loc,
-        seq_lens,
-        slot_mapping,
-        attention_stride: int | None = None,
-        errors=None,
-    ) -> bool:
+    def can_resolve(self, args, query_start_loc, seq_lens, slot_mapping, attention_stride=None, errors=None) -> bool:
         """Return False so callers fall back cleanly whenever runtime inputs violate kernel constraints."""
         if self.resolve_op is None:
             self.resolve_op = getattr(torch.ops._C_ascend, "hisparse_resolve_plan", None)
             if self.resolve_op is None:
                 return False
-        device = self.cached_tokens.device
+        dev = self.cached_tokens.device
         num_states, cap = self.cached_tokens.shape
-        logical = args.get("global_indices")
-        hot_cache = args.get("hot_cache")
-        host_cache = args.get("host_cache")
+        logical, hot_cache, host_cache = args.get("global_indices"), args.get("hot_cache"), args.get("host_cache")
         if (
-            not _is_row_contig_matrix(logical, device, cols=_TOPK)
-            or not _is_contig_tensor(query_start_loc, device, (torch.int32,), ndim=1, min_len=2)
+            not _is_row_matrix(logical, dev, cols=_TOPK)
+            or not _is_contig(query_start_loc, dev, ndim=1, min_len=2)
             or args.get("valid_counts") is not None
             or args.get("source_block_size") != _PAGE_SIZE
             or args.get("resident_block_size") != _PAGE_SIZE
-            or not isinstance(hot_cache, torch.Tensor)
-            or hot_cache.device != device
-            or hot_cache.ndim < 2
-            or hot_cache.size(0) < 1
-            or hot_cache.size(1) != _PAGE_SIZE
-            or not isinstance(host_cache, torch.Tensor)
-            or host_cache.ndim < 1
-            or host_cache.size(0) < 1
+            or not (
+                isinstance(hot_cache, torch.Tensor)
+                and hot_cache.device == dev
+                and hot_cache.ndim >= 2
+                and hot_cache.size(0) >= 1
+                and hot_cache.size(1) == _PAGE_SIZE
+            )
+            or not (isinstance(host_cache, torch.Tensor) and host_cache.ndim >= 1 and host_cache.size(0) >= 1)
             or not (4096 <= cap <= _MAX_HOT_SLOTS and cap % _TOPK == 0)
             or not (_TOPK <= args.get("max_union_rows", 0) <= cap)
         ):
             return False
         rows = logical.size(0)
-        requests = min(query_start_loc.numel() - 1, num_states, rows)
+        reqs = min(query_start_loc.numel() - 1, num_states, rows)
         hot_rows = hot_cache.size(0) * _PAGE_SIZE
-        eff_attn_stride = (args.get("attention_block_stride") if attention_stride is None else attention_stride) or (
-            _PAGE_SIZE
-        )
+        stride = (args.get("attention_block_stride") if attention_stride is None else attention_stride) or _PAGE_SIZE
         if (
-            requests <= 0
-            or rows < requests
+            reqs <= 0
+            or rows < reqs
             or rows > _INT32_MAX // _TOPK
-            or not (_PAGE_SIZE <= hot_rows <= _INT32_MAX)
-            or not (_PAGE_SIZE <= eff_attn_stride <= _INT32_MAX)
-            or (hot_rows // _PAGE_SIZE - 1) * eff_attn_stride + (_PAGE_SIZE - 1) > _INT32_MAX
-            or not _is_row_contig_matrix(args.get("source_block_table"), device, min_rows=requests, min_cols=1)
-            or not _is_row_contig_matrix(args.get("resident_block_table"), device, min_rows=num_states, min_cols=1)
-            or not _is_row_contig_matrix(args.get("hot_block_table"), device, min_rows=requests, min_cols=cap // 128)
-            or not _is_contig_tensor(
-                args.get("request_state_indices"), device, (torch.int32,), ndim=1, min_len=requests
-            )
-            or not _is_contig_tensor(args.get("request_ids"), device, (torch.int32,), ndim=1, min_len=rows)
-            or not _is_contig_tensor(args.get("num_valid_rows"), device, (torch.int32,), min_len=1)
-            or args["num_valid_rows"].numel() != 1
-            or not _is_contig_tensor(args.get("device_global_indices"), device, (torch.int32,), shape=(num_states, cap))
-            or not _is_contig_tensor(args.get("lru_slots"), device, (torch.int16,), shape=(num_states, cap))
-            or not _is_contig_tensor(args.get("hot_indices"), device, (torch.int32,), shape=(rows, _TOPK))
-            or not self._validate_optional_outputs(args, device, rows, host_cache.size(0), errors)
+            or not (_PAGE_SIZE <= hot_rows <= _INT32_MAX and _PAGE_SIZE <= stride <= _INT32_MAX)
+            or (hot_rows // _PAGE_SIZE - 1) * stride + (_PAGE_SIZE - 1) > _INT32_MAX
+            or not _is_row_matrix(args.get("source_block_table"), dev, min_rows=reqs)
+            or not _is_row_matrix(args.get("resident_block_table"), dev, min_rows=num_states)
+            or not _is_row_matrix(args.get("hot_block_table"), dev, min_rows=reqs, min_cols=cap // _PAGE_SIZE)
+            or not _is_contig(args.get("request_state_indices"), dev, ndim=1, min_len=reqs)
+            or not _is_contig(args.get("request_ids"), dev, ndim=1, min_len=rows)
+            or not (_is_contig(args.get("num_valid_rows"), dev, min_len=1) and args["num_valid_rows"].numel() == 1)
+            or not _is_contig(args.get("device_global_indices"), dev, shape=(num_states, cap))
+            or not _is_contig(args.get("lru_slots"), dev, (torch.int16,), shape=(num_states, cap))
+            or not _is_contig(args.get("hot_indices"), dev, shape=(rows, _TOPK))
+            or not self._validate_optional_outputs(args, dev, rows, host_cache.size(0), errors)
+            or (seq_lens is None) != (slot_mapping is None)
         ):
             return False
-        if (seq_lens is None) != (slot_mapping is None):
-            return False
         return slot_mapping is None or (
-            _is_contig_tensor(seq_lens, device, (torch.int32,), ndim=1, min_len=requests)
-            and _is_contig_tensor(slot_mapping, device, (torch.int32, torch.int64), ndim=1, min_len=rows)
+            _is_contig(seq_lens, dev, ndim=1, min_len=reqs)
+            and _is_contig(slot_mapping, dev, (torch.int32, torch.int64), ndim=1, min_len=rows)
         )
 
     def try_resolve(self, args, attention_stride, errors, query_start_loc, seq_lens, slot_mapping) -> bool:
@@ -387,46 +323,25 @@ class ResolvePlan:
     def sync_after_fallback(self, args) -> None:
         """Deterministically synchronize `cached_tokens` in place after a fallback step."""
         dgi = args.get("device_global_indices")
+        dev = self.cached_tokens.device
+        cached = (
+            self.bind_shared_dgi(dgi)
+            if isinstance(dgi, torch.Tensor) and dgi.shape == self.cached_tokens.shape and dgi.device == dev
+            else self.cached_tokens
+        )
+        states, source = args.get("request_state_indices"), args.get("source_block_table")
         if (
-            isinstance(dgi, torch.Tensor)
-            and dgi.shape == self.cached_tokens.shape
-            and dgi.device == self.cached_tokens.device
-        ):
-            cached = self.bind_shared_dgi(dgi)
-        else:
-            cached = self.cached_tokens
-        states = args.get("request_state_indices")
-        source = args.get("source_block_table")
-        if (
-            not isinstance(dgi, torch.Tensor)
-            or not isinstance(states, torch.Tensor)
-            or not isinstance(source, torch.Tensor)
-            or dgi.device != cached.device
-            or states.device != dgi.device
-            or source.device != dgi.device
-            or dgi.dtype != torch.int32
-            or states.dtype != torch.int32
-            or source.dtype != torch.int32
-            or args.get("source_block_size") != _PAGE_SIZE
-            or source.ndim != 2
-            or source.stride(1) != 1
-            or source.size(1) == 0
-            or states.ndim != 1
-            or not states.is_contiguous()
-            or not dgi.is_contiguous()
-            or dgi.shape != cached.shape
+            args.get("source_block_size") != _PAGE_SIZE
+            or not _is_contig(dgi, dev, shape=cached.shape)
+            or not _is_contig(states, dev, ndim=1, min_len=1)
+            or not _is_row_matrix(source, dev)
         ):
             return
-        if dgi.device.type == "npu" and self.resolve_op is None:
+        if self.resolve_op is None:
             self.resolve_op = getattr(torch.ops._C_ascend, "hisparse_resolve_plan", None)
             if self.resolve_op is None:
                 return
         requests = min(states.numel(), source.size(0))
-        if requests <= 0:
-            return
-        if dgi.device.type == "cpu":
-            _sync_cached_tokens_cpu(cached, dgi, states, source, requests)
-            return
         num_states, hot_size = cached.shape
         grid = (requests, triton.cdiv(hot_size, _SYNC_SLOT_TILE))
         _sync_cached_tokens_kernel[grid](
