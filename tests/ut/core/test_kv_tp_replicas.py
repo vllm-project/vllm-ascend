@@ -7,8 +7,8 @@ from dataclasses import replace
 import pytest
 import torch
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
-
 from vllm.v1.kv_cache_interface import AttentionSpec
+
 from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,

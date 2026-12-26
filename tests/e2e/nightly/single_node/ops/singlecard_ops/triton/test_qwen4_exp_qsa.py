@@ -630,6 +630,7 @@ def test_qsa_mrope_replay_reads_updated_rows_after_a_larger_batch():
 @torch.inference_mode()
 def test_qsa_request_page_table_graph_replay(query_width):
     from vllm.v1.kv_cache_interface import AttentionSpec
+
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSAImpl, AscendQSAMetadataBuilder, qsa_metadata_build_scope

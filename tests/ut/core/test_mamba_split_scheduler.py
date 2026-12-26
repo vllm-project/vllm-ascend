@@ -80,9 +80,7 @@ def _make_scheduler(
     monkeypatch.setattr(scheduler_module.KVConnectorFactory, "create_connector", lambda **kwargs: connector)
 
     groups = [
-        KVCacheGroupSpec(
-            ["attention"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-        )
+        KVCacheGroupSpec(["attention"], AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32))
     ]
     if has_mamba:
         groups.append(

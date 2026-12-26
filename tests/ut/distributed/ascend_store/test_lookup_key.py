@@ -4,9 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.attention.kv_cache_compat import KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (

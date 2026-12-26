@@ -16,8 +16,8 @@ from vllm.config import (
 from vllm.config.model import ModelDType
 from vllm.distributed.parallel_state import all_gather_fake
 from vllm.utils.math_utils import cdiv
-
 from vllm.v1.kv_cache_interface import AttentionSpec
+
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
 
