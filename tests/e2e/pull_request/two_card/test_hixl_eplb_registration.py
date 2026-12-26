@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -27,7 +28,13 @@ from vllm.v1.executor.multiproc_executor import WorkerProc
 from vllm_ascend.distributed.eplb import eplb_communicator
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, AscendUnquantizedFusedMoEMethod
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, vllm_version_is
+from vllm_ascend.utils import (
+    ACL_FORMAT_FRACTAL_ND,
+    ACL_FORMAT_FRACTAL_NZ,
+    AscendDeviceType,
+    get_ascend_device_type,
+    vllm_version_is,
+)
 
 _MIB = 1024 * 1024
 
@@ -511,3 +518,51 @@ def test_main_and_draft_share_aligned_registration_after_empty_cache(monkeypatch
         pytest.skip("requires two NPU devices")
     monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
     mp.spawn(_shared_registration_worker, args=(get_open_port(),), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("src_rows", "dst_rows", "expected_batches"),
+    [
+        ([0], [0], 1),
+        ([1, 8], [1, 8], 0),
+        *[([0], [j], 0) for j in range(1, 9)],
+        *[([i], [0], 0) for i in range(1, 9)],
+        ([0, 0], [2, 8], 0),
+        # Zero appears on both sides but never in the same pair.
+        ([0, 8, 8], [7, 0, 2], 0),
+        # One bounded batch must also write both duplicates.
+        ([0, 0, 0], [0, 2, 8], 1),
+    ],
+)
+def test_stacked_nz_copy_rows(dtype, src_rows, dst_rows, expected_batches):
+    """Check local writeback independently of the cross-rank HIXL reads."""
+    if not torch.npu.is_available() or get_ascend_device_type() != AscendDeviceType.A3:
+        pytest.skip("requires an A3 NPU")
+    if not hasattr(rebalance_execute, "copy_rows"):
+        pytest.skip("requires vLLM EPLB copy_rows")
+
+    from vllm_ascend.patch.platform import patch_eplb
+
+    # Each slot and each stack have disjoint values, exact in both dtypes.
+    old = (torch.arange(32 * 64).reshape(1, 32, 64) % 12 + 12 * torch.arange(9)[:, None, None]).to(dtype)
+    new = old + 128
+    expected = old.clone()
+    expected[dst_rows] = new[src_rows]
+
+    previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT")
+    torch.npu.config.allow_internal_format = True
+    try:
+        dst = torch_npu.npu_format_cast(old.npu(), ACL_FORMAT_FRACTAL_NZ)
+        src = torch.empty_like(dst)
+        src.copy_(torch_npu.npu_format_cast(new.npu(), ACL_FORMAT_FRACTAL_NZ))
+        assert all(torch_npu.get_npu_format(t) == ACL_FORMAT_FRACTAL_NZ for t in (src, dst))
+        with patch.object(patch_eplb, "copy_nz_expert_rows", wraps=patch_eplb.copy_nz_expert_rows) as copy:
+            rebalance_execute.copy_rows([dst], dst_rows, [src], src_rows)
+        assert copy.call_count == expected_batches
+        # Read back complete stacks so a slice copy cannot mask collateral writes.
+        for tensor, reference in ((dst, expected), (src, new)):
+            actual = torch_npu.npu_format_cast(tensor, ACL_FORMAT_FRACTAL_ND).cpu()
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    finally:
+        torch.npu.config.allow_internal_format = previous == b"enable"
