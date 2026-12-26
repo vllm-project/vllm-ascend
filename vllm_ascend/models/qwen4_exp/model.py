@@ -423,6 +423,10 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
             parent_hook()
         prepare_model_textgr_weights(self)
 
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Greedy target tokens without gathering full-vocab logits."""
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
     @classmethod
     def get_gdn_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
         from vllm_ascend.models.qwen_gdn_recoverssm import (
@@ -492,6 +496,11 @@ class AscendQwen4ExpForConditionalGeneration(
         if parent_hook is not None:
             parent_hook()
         prepare_model_textgr_weights(self)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Greedy target tokens via the language model's local-argmax head."""
+        language_model = self.language_model
+        return language_model.logits_processor.get_top_tokens(language_model.lm_head, hidden_states)
 
     @classmethod
     def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):

@@ -64,6 +64,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -151,6 +152,10 @@ from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
+from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import (
+    register_greedy_verify_warmup,
+    verify_greedy_from_target_tokens,
+)
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -174,6 +179,95 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
     if not should_skip_allreduce_across_dp_group(config, require_fused_mc2_for_decode=collective_draft):
         return False
     return not requires_lmhead_dp_sync(config)
+
+
+def _sampling_states_all_greedy(sampling_states: Any, idx_mapping_np: np.ndarray) -> bool:
+    if sampling_states is None:
+        return False
+    all_greedy = getattr(sampling_states, "all_greedy", None)
+    if callable(all_greedy):
+        return bool(all_greedy(idx_mapping_np))
+    temperature = getattr(sampling_states, "temperature", None)
+    temperature_np = getattr(temperature, "np", None)
+    if temperature_np is None:
+        return False
+    return bool(np.all(temperature_np[idx_mapping_np] == 0.0))
+
+
+def _can_use_greedy_target_argmax_verify(
+    input_batch: Any,
+    grammar_output: Any,
+    *,
+    sampler: Any,
+    speculator: Any,
+    rejection_sampler: Any,
+    model: Any,
+    adaptive_verification: Any = None,
+    batch_sharder: Any = None,
+    pcp_manager: Any = None,
+    masked_token_ids: Any = None,
+) -> bool:
+    """Strict gate for the local-argmax greedy target verification fast path.
+
+    Returns False whenever full target logits are still required (logprobs,
+    grammar, masked token IDs, logits processing, NaNs/masks, adaptive
+    verification, ...) or an attribute needed by the fast path is unavailable,
+    leaving the original sample path untouched.
+    """
+    if envs.VLLM_ASCEND_DISABLE_TARGET_ARGMAX_VERIFY or grammar_output is not None or masked_token_ids is not None:
+        return False
+    try:
+        if getattr(input_batch, "num_draft_tokens", 0) <= 0:
+            return False
+        if rejection_sampler is None or speculator is None or sampler is None:
+            return False
+        if getattr(rejection_sampler, "sampler", sampler) is not sampler:
+            return False
+        if adaptive_verification is not None or batch_sharder is not None or pcp_manager is not None:
+            return False
+        if getattr(speculator, "draft_logits", None) is not None:
+            return False
+        if getattr(speculator, "enable_adaptive_verification", False):
+            return False
+        if getattr(rejection_sampler, "enable_adaptive_verification", False):
+            return False
+        if getattr(rejection_sampler, "use_block_verification", False):
+            return False
+        if getattr(rejection_sampler, "synthetic_conditional_rates", None) is not None:
+            return False
+        if getattr(rejection_sampler, "watermark_key", None) is not None:
+            return False
+        if getattr(rejection_sampler, "fly_window_size", 0):
+            return False
+        if getattr(sampler, "use_fp64_gumbel", False):
+            return False
+        if getattr(sampler, "trace_replay_state", None) is not None:
+            return False
+        if not callable(getattr(model, "get_top_tokens", None)):
+            return False
+        idx_mapping_np = getattr(input_batch, "idx_mapping_np", None)
+        logits_indices = getattr(input_batch, "logits_indices", None)
+        if idx_mapping_np is None or logits_indices is None or idx_mapping_np.size <= 0:
+            return False
+        if getattr(input_batch, "num_reqs", 0) <= 0 or logits_indices.shape[0] <= 0:
+            return False
+        sampling_states = getattr(sampler, "sampling_states", None)
+        if not _sampling_states_all_greedy(sampling_states, idx_mapping_np):
+            return False
+        needs_processing = getattr(sampler, "needs_logits_processing", None)
+        if needs_processing is None or bool(np.any(needs_processing[idx_mapping_np])):
+            return False
+        get_logprobs_dims = getattr(sampler, "get_logprobs_dims", None)
+        if not callable(get_logprobs_dims) or get_logprobs_dims(idx_mapping_np) is not None:
+            return False
+        if getattr(sampler, "compute_nans", True):
+            return False
+        if getattr(sampler, "return_sampling_mask", True):
+            return False
+        may_mask_logits = getattr(sampler, "may_mask_logits", None)
+        return may_mask_logits is None or not bool(np.any(may_mask_logits[idx_mapping_np]))
+    except Exception:
+        return False
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -378,6 +472,18 @@ class NPUModelRunner(GPUModelRunner):
             # device and must not outlive this call. Joining here is also before
             # memory profiling.
             join_nz_warm_thread()
+
+        # Register the hot-path Triton kernels once the sampler/rejection
+        # sampler configuration is final; kernel_warmup compiles them before
+        # dummy runs and graph capture.
+        registry = getattr(self, "jit_warmup_registry", None)
+        if registry is not None:
+            rejection_sampler = getattr(self, "rejection_sampler", None)
+            num_speculative_steps = int(
+                getattr(rejection_sampler, "num_speculative_steps", getattr(self, "num_speculative_steps", 0)) or 0
+            )
+            with registry.activate():
+                register_greedy_verify_warmup(num_speculative_steps)
 
         if self.is_pooling_model:
             from vllm.model_executor.models.transformers.pooling import (
@@ -1388,6 +1494,31 @@ class NPUModelRunner(GPUModelRunner):
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
         if not lmhead_tp_enable():
+            if _can_use_greedy_target_argmax_verify(
+                input_batch,
+                grammar_output,
+                sampler=getattr(self, "sampler", None),
+                speculator=getattr(self, "speculator", None),
+                rejection_sampler=getattr(self, "rejection_sampler", None),
+                model=getattr(self, "model", None),
+                adaptive_verification=getattr(self, "adaptive_verification", None),
+                batch_sharder=getattr(self, "batch_sharder", None),
+                pcp_manager=getattr(self, "pcp_manager", None),
+                masked_token_ids=getattr(self, "masked_token_ids", None),
+            ):
+                target_top = self.model.get_top_tokens(hidden_states[input_batch.logits_indices])
+                num_speculative_steps = getattr(
+                    self.rejection_sampler,
+                    "num_speculative_steps",
+                    getattr(self, "num_speculative_steps", 0),
+                )
+                sampler_output = verify_greedy_from_target_tokens(
+                    target_top,
+                    input_batch,
+                    self.req_states,
+                    num_speculative_steps,
+                )
+                return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
             return super().sample(hidden_states, input_batch, grammar_output)
 
         num_logits = input_batch.logits_indices.shape[0]
