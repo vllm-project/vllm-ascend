@@ -313,7 +313,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if vllm_version_is("0.36.0"):
             # v0.36.0 has no aux tap API; resolve the DFlash2/DSpark source so
             # the local forward can capture the requested HC state.
-            self._aux_hidden_state_source = _resolve_aux_hidden_state_source(vllm_config.speculative_config)
+            self._aux_hidden_state_source = _resolve_aux_hidden_state_source(
+                getattr(vllm_config, "speculative_config", None)
+            )
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
