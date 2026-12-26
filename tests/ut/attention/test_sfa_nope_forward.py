@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 import vllm_ascend.attention.sfa_v1 as sparse_mla
 from tests.ut.models.test_glm5next_kda_input_projection_tp import CollectiveReference
@@ -17,9 +18,144 @@ from vllm_ascend import ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, AscendSFADCPMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, PreprocessType
+from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
+from vllm_ascend.models.glm5next.attention import Glm5NextMLAAttention
 from vllm_ascend.models.kimi_k3.kimi_k3 import _make_dsa_gate_projection
 from vllm_ascend.ops import linear_op
-from vllm_ascend.ops.linear import AscendRowParallelLinear, AscendUnquantizedLinearMethod
+from vllm_ascend.ops.linear import AscendColumnParallelLinear, AscendRowParallelLinear, AscendUnquantizedLinearMethod
+from vllm_ascend.ops.tilelang.mla_preprocess import nope_decode_preprocess as nope_decode_norm
+from vllm_ascend.quantization.methods import AscendFp8BlockLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+
+
+@pytest.fixture
+def decode_norm_layer(monkeypatch):
+    def executor(*_):
+        pytest.fail("dispatch must defer execution")
+
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    norm = nope_decode_norm.NoPEDecodeNorm.__new__(nope_decode_norm.NoPEDecodeNorm)
+    norm.quantize_q = False
+    norm._get_executor = lambda *_: executor
+    impl._decode_norm = norm
+    impl.sfa_qsfa_packed_kv_head_dim = get_sfa_qsfa_packed_head_dim(512, 0)
+    context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL, additional_kwargs={})
+    monkeypatch.setattr(sparse_mla, "get_forward_context", lambda: context)
+    return impl, context
+
+
+def test_decode_norm_accepts_padded_graph_with_fewer_live_slots(decode_norm_layer):
+    impl, _ = decode_norm_layer
+    qkv = torch.empty(6, 2048, dtype=torch.bfloat16)
+    slots = torch.tensor([127], dtype=torch.int32)
+    cache = torch.empty(2, 128, 1, 528, dtype=torch.float8_e4m3fn)
+    assert callable(impl._select_decode_norm(qkv, slots, cache))
+
+
+@pytest.mark.parametrize(
+    "mode,rows,extra,enabled",
+    [
+        (CUDAGraphMode.FULL, 6, {}, True),
+        (CUDAGraphMode.PIECEWISE, 6, {}, False),
+        (CUDAGraphMode.NONE, 6, {}, False),
+        (CUDAGraphMode.NONE, 2, {"capturing": True, "is_draft_model": True}, True),
+        (CUDAGraphMode.NONE, 2, {"is_draft_model": True}, False),
+        (CUDAGraphMode.NONE, 2, {"capturing": True}, False),
+        (CUDAGraphMode.NONE, 2, dict(capturing=True, is_draft_model=True, is_draft_model_prefill=True), False),
+    ],
+)
+def test_decode_norm_graph_dispatch(decode_norm_layer, mode, rows, extra, enabled):
+    impl, context = decode_norm_layer
+    context.cudagraph_runtime_mode = mode
+    context.additional_kwargs = extra
+    qkv = torch.empty(rows, 2048, dtype=torch.bfloat16)
+    slots = torch.full((max(1, rows),), -1, dtype=torch.int64)
+    slots[0] = 127
+    cache = torch.empty(2, 128, 1, 528, dtype=torch.float8_e4m3fn)
+    assert (impl._select_decode_norm(qkv, slots, cache) is not None) == enabled
+
+
+def test_decode_norm_forward_waits_for_connector_before_writing(monkeypatch, decode_norm_layer):
+    impl, _ = decode_norm_layer
+    impl._parallel_o_proj = impl.g_proj = impl.o_proj = None
+    impl.enable_sparse_sfa_c8 = True
+    impl.enable_sparse_sfa_turboquant = impl.has_indexer = False
+    impl.skip_topk = True
+    impl.layer_name = "layer"
+    impl.qk_rope_head_dim = 0
+    impl.q_lora_rank, impl.kv_lora_rank = 1536, 512
+    impl.preprocess_type = PreprocessType.NATIVE
+    native_preprocess = MagicMock()
+    impl.q_a_layernorm = MagicMock(weight=torch.ones(1536, dtype=torch.bfloat16), side_effect=native_preprocess)
+    impl.kv_a_layernorm = SimpleNamespace(weight=torch.ones(512, dtype=torch.bfloat16))
+    impl.exec_kv = impl._store_packed_kv_cache = native_preprocess
+
+    hidden = torch.empty(2, 1, dtype=torch.bfloat16)
+    qkv = torch.empty(2, 2048, dtype=torch.bfloat16)
+    slots = torch.tensor([127, -1], dtype=torch.int32)
+    cache_bytes = torch.full((1, 128, 1, 528), 0x5A, dtype=torch.uint8)
+    cache = cache_bytes.view(torch.float8_e4m3fn)
+    expected = cache_bytes.clone()
+    expected.view(torch.int32)[0, 127, 0, 0] = 1
+    lengths = torch.tensor([2], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        cos=None,
+        sin=None,
+        pcp_partitioned=False,
+        slot_mapping=slots,
+        cum_query_lens=lengths,
+        seq_lens=lengths,
+        num_actual_tokens=2,
+    )
+    impl.fused_qkv_a_proj = lambda _: (qkv,)
+    impl._get_indexcache_topk_indices = lambda _: torch.zeros(2, 1, 1, dtype=torch.int32)
+    impl._execute_sparse_flash_attention_process = lambda *_: hidden
+    impl._v_up_proj = lambda value: value
+    impl._finalize_o_proj = lambda value, output: output.copy_(value)
+
+    trace = []
+
+    def wait_for_connector(layer_name):
+        assert layer_name == impl.layer_name
+        assert cache_bytes.eq(0x5A).all()
+        trace.append("wait_for_connector")
+
+    def write_cache(_qkv, _gamma_q, _gamma_kv, write_slots, _norm, cache_rows, codes, _scales, *_dims):
+        trace.append("write_cache")
+        cache_rows[write_slots[write_slots >= 0], 0] = 1
+        codes.view(torch.uint8)[0, 0] = 42
+
+    def project(_, activation, *, bias):
+        assert isinstance(activation, PreparedLinearInput)
+        assert activation.quantized.view(torch.uint8)[0, 0] == 42
+        assert bias is None
+        trace.append("project")
+        return hidden
+
+    projection = SimpleNamespace(
+        custom_op=None,
+        bias=None,
+        skip_bias_add=False,
+        gather_output=False,
+        return_bias=True,
+        quant_method=SimpleNamespace(apply=project),
+    )
+    impl._q_proj_and_k_up_proj = lambda prepared: AscendColumnParallelLinear.forward(projection, prepared)
+    impl.layerwise_kv_cache_hook = SimpleNamespace(wait_for_layer=lambda _: trace.append("wait_for_layer"))
+    impl._decode_norm.quantize_q = True
+    impl._decode_norm._get_executor = lambda *_: write_cache
+
+    monkeypatch.setattr(sparse_mla, "wait_for_kv_layer_from_connector", wait_for_connector)
+    monkeypatch.setattr(sparse_mla, "attention_transfer_window", nullcontext)
+    monkeypatch.setattr(sparse_mla, "notify_kv_cache_written", lambda _: trace.append("notify"))
+    monkeypatch.setattr(sparse_mla, "maybe_save_kv_layer_to_connector", lambda *_: trace.append("save"))
+
+    output = torch.empty_like(hidden)
+    assert impl.forward(impl.layer_name, hidden, (cache,), metadata, output) is output
+    assert trace == ["wait_for_connector", "wait_for_layer", "write_cache", "project", "notify", "save"]
+    native_preprocess.assert_not_called()
+    torch.testing.assert_close(cache_bytes, expected, rtol=0, atol=0)
 
 
 @pytest.fixture(autouse=True)
@@ -848,3 +984,68 @@ def test_sfa_oproj_tp_aligns_uneven_and_idle_owners(monkeypatch, graph_mode, gat
 
     with ThreadPoolExecutor(max_workers=group_size) as executor:
         list(executor.map(worker, range(group_size)))
+
+
+@pytest.mark.parametrize(
+    "scenario,quantized",
+    [
+        ("mxfp8", True),
+        ("block_mxfp8", True),
+        ("block_dense", False),
+        ("other_scale", False),
+        ("eager", None),
+        ("no_extension", None),
+        ("no_warmup", True),
+    ],
+)
+def test_decode_norm_prepares_input_only_for_compatible_projection(monkeypatch, scenario, quantized):
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl.is_kv_consumer = impl.enable_sparse_sfa_c8 = True
+    impl.is_kv_producer = False
+    impl.preprocess_type = PreprocessType.NATIVE
+    impl.use_pcp = False
+    mode = CUDAGraphMode.NONE if scenario == "eager" else CUDAGraphMode.FULL_DECODE_ONLY
+    impl.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        lora_config=None,
+        kernel_config=SimpleNamespace(enable_jit_warmup=scenario != "no_warmup"),
+    )
+    impl.c8_cache_dtype = torch.float8_e4m3fn
+    impl.q_lora_rank, impl.kv_lora_rank = 1536, 512
+    impl.qk_rope_head_dim = 0
+    impl.q_a_layernorm = SimpleNamespace(weight=torch.ones(1536, dtype=torch.bfloat16), variance_epsilon=1e-5)
+    kv_weight = torch.ones(512, dtype=torch.bfloat16)
+    impl.kv_a_layernorm = SimpleNamespace(weight=kv_weight, variance_epsilon=1e-6)
+    scheme = object.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+    scheme.group_size = 32
+    scheme.dynamic_mx_quant_scale_alg = (
+        DynamicMXQuantScaleAlg.CEIL if scenario == "other_scale" else DynamicMXQuantScaleAlg.MAX_EXPONENT
+    )
+    if scenario.startswith("block_"):
+        block = object.__new__(AscendFp8BlockLinearMethod)
+        block.use_mxfp8 = scenario == "block_mxfp8"
+        block.mxfp8_method = scheme
+        scheme = block
+    layer = Glm5NextMLAAttention.__new__(Glm5NextMLAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.q_lora_rank, layer.qk_rope_head_dim = impl.q_lora_rank, impl.qk_rope_head_dim
+    layer.vllm_config = impl.vllm_config
+    layer.q_b_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=scheme))
+    layer.mla_attn = SimpleNamespace(mla_attn=SimpleNamespace(impl=impl, act_dtype=torch.bfloat16))
+    hardware = SimpleNamespace(supports=lambda _: True)
+    monkeypatch.setattr(sparse_mla, "get_current_hardware_profile", lambda: hardware)
+    monkeypatch.setattr(sparse_mla, "is_ascend_tilelang_available", lambda: scenario != "no_extension")
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    factory = MagicMock()
+    monkeypatch.setattr(nope_decode_norm, "get_nope_decode_norm", factory)
+
+    finalize_model_weights(layer)
+    kernel = impl._decode_norm
+    if quantized is None:
+        assert kernel is None
+        factory.assert_not_called()
+    else:
+        assert kernel is factory.return_value
+        factory.assert_called_once_with(0, 1e-5, 1e-6, quantized)
+        assert kernel.register_warmup.call_count == int(scenario != "no_warmup")
