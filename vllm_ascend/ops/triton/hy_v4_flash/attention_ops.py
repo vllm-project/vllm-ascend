@@ -812,7 +812,17 @@ def build_mla_logits(scores, candidates, sink, scale):
     return logits
 
 
-def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, block_size, projection_weights=None):
+def _assemble_window_query(q_nope, q_rope, window_query):
+    """Only overwrite the private projection after expanded-window dispatch succeeds."""
+    if window_query is None:
+        return torch.cat((q_nope, q_rope), dim=-1)
+    window_query[..., q_nope.shape[-1] :].copy_(q_rope)
+    return window_query
+
+
+def attend_expanded_window(
+    q_nope, q_rope, cache, meta, weight, sink, scale, *, block_size, projection_weights=None, window_query=None
+):
     """Prefill-only MLA using the checkpoint's 256-wide per-head projections."""
     if (
         block_size <= 0
@@ -896,7 +906,7 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
         key = torch.nn.functional.linear(latent, key_weight).view(-1, 64, 256)
         value = torch.nn.functional.linear(latent, value_weight).view(-1, 64, 256)
         key[..., 192:].copy_(k_rope.unsqueeze(1))
-    query = torch.cat((q_nope, q_rope), dim=-1)
+    query = _assemble_window_query(q_nope, q_rope, window_query)
     output, _ = flash_attn(
         query,
         key,

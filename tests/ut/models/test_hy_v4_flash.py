@@ -137,6 +137,75 @@ class TestHYV4Flash(unittest.TestCase):
         torch.testing.assert_close(result, expected)
         self.assertEqual(attend.call_args.kwargs["block_size"], 256)
 
+    def test_window_query_overwrites_only_the_rotary_tail(self):
+        q = torch.randn(4, 2, 256, dtype=torch.bfloat16)
+        original = q.clone()
+        rotated = torch.randn(4, 2, 64, dtype=q.dtype)
+        prefix = q[..., :192]
+        expected = torch.cat((prefix, rotated), dim=-1)
+        for buffer in (None, q):
+            with self.subTest(reuse=buffer is not None):
+                result = attention_ops._assemble_window_query(prefix, rotated, buffer)
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+                if buffer is None:
+                    torch.testing.assert_close(q, original, rtol=0, atol=0)
+                else:
+                    self.assertIs(result, q)
+
+    def test_window_query_requires_private_storage(self):
+        scheme = object.__new__(attention.AscendW8A8MXFP8DynamicLinearMethod)
+        scheme.group_size = 32
+        projection = SimpleNamespace(quant_method=attention.AscendLinearMethod(scheme))
+        layer = SimpleNamespace(
+            overlap_attn_output_gate=True, sequence_parallel_output=False, q_b_proj=projection, topk_snapshot=None
+        )
+        eligible = attention.AscendHYV4FlashAttention._can_reuse_window_query
+        q = torch.empty(2048, 2, 256, dtype=torch.bfloat16)
+        capture = Mock(return_value=False)
+        with (
+            torch.no_grad(),
+            patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=capture), create=True),
+            patch.object(attention.torch_npu, "get_npu_format", return_value=attention.ACL_FORMAT_ND, create=True),
+        ):
+            self.assertTrue(eligible(layer, q, None, torch.empty(1)))
+            self.assertFalse(eligible(layer, q[:2047].clone()))
+            self.assertFalse(eligible(layer, q, q[..., 1:]))
+            self.assertFalse(eligible(layer, torch.empty(2049, 2, 256)[:2048]))
+            with torch.enable_grad():
+                self.assertFalse(eligible(layer, q))
+            capture.return_value = True
+            self.assertFalse(eligible(layer, q))
+            capture.return_value = False
+            projection._forward_hooks = {0: Mock()}
+            self.assertFalse(eligible(layer, q))
+
+    def test_window_query_fallback_restores_contiguous_prefix(self):
+        q = torch.randn(4, 2, 256)
+        rotated = torch.randn(4, 2, 64)
+        layer = Mock(
+            kv_cache=torch.empty(1, 1, 4, C8_ROW_BYTES, dtype=torch.uint8),
+            cache_width=C8_ROW_BYTES,
+            use_expanded_window_prefill=True,
+            topk_snapshot=None,
+            flashmla_cache=None,
+            decode_index_pages=None,
+        )
+        layer._write_cache_rows.return_value = None
+        layer._absorb_query.return_value = (q, None)
+        meta = SimpleNamespace(query_start_loc=(0, 4), decode_seq_lens=None)
+        with (
+            patch.object(attention_ops, "attend_expanded_window", return_value=None) as attend,
+            patch.object(attention_backend, "_attend_eager"),
+        ):
+            attention_backend.FlashAttentionImpl.forward_paged(
+                layer, meta, None, None, q[..., :192], rotated, None, None, None, torch.empty_like(q), window_query=q
+            )
+        self.assertIs(attend.call_args.kwargs["window_query"], q)
+        prefix, tail = layer._absorb_query.call_args.args
+        self.assertTrue(prefix.is_contiguous())
+        torch.testing.assert_close(prefix, q[..., :192])
+        torch.testing.assert_close(tail, rotated)
+
     def test_attention_rejects_unimplemented_geometry_before_allocation(self):
         for changed in ({"kv_lora_rank": 128}, {"gated_mla": False}, {"full_nope": True}):
             fields = dict(

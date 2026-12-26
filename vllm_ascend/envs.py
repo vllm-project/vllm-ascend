@@ -49,6 +49,9 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Set to 1 to reuse the private Q projection buffer for HY4 Flash expanded-window
+    # prefill on A5. Disabled by default. Unsupported layouts use the usual packing path.
+    "VLLM_ASCEND_HY4_REUSE_WINDOW_QUERY": lambda: _bool_env("VLLM_ASCEND_HY4_REUSE_WINDOW_QUERY", False),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

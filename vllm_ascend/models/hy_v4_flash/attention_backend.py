@@ -201,7 +201,19 @@ class FlashAttentionBackend(CacheOnlyAttentionBackend):
 class FlashAttentionImpl(CacheOnlyAttentionImpl):
     @staticmethod
     def forward_paged(
-        layer, meta, hidden, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, *, reuse_prefill_output=False
+        layer,
+        meta,
+        hidden,
+        q_c,
+        q_nope,
+        q_pe,
+        kv_c,
+        k_pe,
+        positions,
+        out,
+        *,
+        reuse_prefill_output=False,
+        window_query=None,
     ):
         cache = layer.kv_cache.view(-1, layer.cache_width)
         block_size = layer.kv_cache.shape[2]
@@ -261,14 +273,20 @@ class FlashAttentionImpl(CacheOnlyAttentionImpl):
                 layer.scale,
                 block_size=block_size,
                 projection_weights=layer._expanded_window_kv_projection,
+                window_query=window_query,
             )
             if value is not None:
                 logger.info_once("HYV4 Prefill uses native FlashAttn with expanded 256-wide K/V and sinks.")
+                if window_query is not None:
+                    logger.info_once("HYV4 Prefill reuses the window query projection.")
                 value = value.reshape_as(out[:num_tokens])
                 if reuse_prefill_output:
                     return value
                 out[:num_tokens].copy_(value)
                 return out
+        if window_query is not None:
+            # The absorbed fallback expects the original packed layout.
+            q_nope = q_nope.contiguous()
         query, wv = layer._absorb_query(q_nope[:num_tokens], q_pe[:num_tokens])
         if full_graph:
             _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions, query, wv, out)

@@ -28,6 +28,7 @@ from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -77,6 +78,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import supports_paged
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.base import PreparedLinearInput as _PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
@@ -894,6 +896,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and (self.local_heads, self.nope_dim, self.rope_dim, self.v_dim) == (64, 192, 64, 256)
             and has_cann_prefill_operators("flash_attn", "flash_attn_metadata")
         )
+        self.reuse_window_query = self.use_expanded_window_prefill and ascend_envs.VLLM_ASCEND_HY4_REUSE_WINDOW_QUERY
         self.fuse_indexpool_select = use_a5_c8 and not reuse_target
         self.share_swa_c8_reads = use_a5_c8
         self.fuse_swa_q_norm = (
@@ -1247,7 +1250,51 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 return q.reshape_as(q_pe), k.reshape_as(k_pe)
         return rope(positions, q_pe, k_pe)
 
+    def _can_reuse_window_query(self, q, *inputs):
+        """Only reuse the fresh, unshared output of the inference-only Q projection."""
+        # Keep the same large-batch regime as output-gate overlap.
+        if not self.overlap_attn_output_gate or self.sequence_parallel_output or q.shape[0] < 2048:
+            return False
+        # Only these exact MXFP8 implementations produce a fresh, unpadded Q.
+        projection = self.q_b_proj
+        method = getattr(projection, "quant_method", None)
+        if type(method) is not AscendLinearMethod:
+            return False
+        scheme = method.quant_method
+        if type(scheme) is AscendFp8BlockLinearMethod:
+            if not scheme.use_mxfp8:
+                return False
+            scheme = scheme.mxfp8_method
+        if (
+            type(scheme) is not AscendW8A8MXFP8DynamicLinearMethod
+            or scheme.group_size != 32
+            or any(getattr(projection, "mxfp8_tp_padding", (0, 0)))
+            or getattr(projection, "custom_op", None) is not None
+            or getattr(projection, "tp_size", 1) != 1
+        ):
+            return False
+        # Hooks can retain the original projection. Never mutate it during capture or training.
+        if (
+            getattr(projection, "_forward_hooks", None)
+            or getattr(nn.modules.module, "_global_forward_hooks", None)
+            or self.topk_snapshot is not None
+            or torch.is_grad_enabled()
+            or q.requires_grad
+            or torch.npu.is_current_stream_capturing()
+            or not q.is_contiguous()
+            or q.storage_offset() != 0
+            or torch_npu.get_npu_format(q) != ACL_FORMAT_ND
+        ):
+            return False
+        # A contiguous slice can still share a larger backing allocation.
+        storage = q.untyped_storage()
+        if storage.nbytes() != q.numel() * q.element_size():
+            return False
+        address = storage.data_ptr()
+        return all(t is None or t.untyped_storage().data_ptr() != address for t in inputs)
+
     def forward(self, positions, hidden_states):
+        """Project and rotate Q/K, then run paged attention and the output gate."""
         needs_meta = self.use_cann_prefill or self.fuse_attn_output_gate or self.overlap_attn_output_gate
         meta = get_flash_attention_metadata(self.layer_name) if needs_meta else None
         graph_decode = meta is not None and meta.decode_seq_lens is not None
@@ -1258,6 +1305,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             and is_prefill_batch(meta)
             and meta.query_start_loc[0] == 0
         )
+        window_query = None
         quant_prolog = getattr(self, "_hy4_quant_prolog", None)
         if (
             quant_prolog is not None
@@ -1295,7 +1343,15 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 and 512 <= q.shape[0] <= MAX_NATIVE_PREFILL_ROTARY_ROWS
                 and (self.nope_dim, self.latent_dim, self.rope_dim) == (192, 512, 64)
             ):
-                q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
+                if self.reuse_window_query and self._can_reuse_window_query(q, hidden_states, q_a, q_c, kv):
+                    # Leave the non-rotary columns in place. RoPE still needs contiguous inputs.
+                    window_query = q
+                    q_nope = q[..., : self.nope_dim]
+                    q_pe = q[..., self.nope_dim :].contiguous()
+                    kv_c = kv[:, : self.latent_dim].contiguous()
+                    k_pe = kv[:, self.latent_dim :].contiguous()
+                else:
+                    q_nope, q_pe, kv_c, k_pe = triton_ops.pack_attention_projections(q, kv, self.rope_dim)
             else:
                 kv_c, k_pe = kv.split((self.latent_dim, self.rope_dim), -1)
                 q_nope, q_pe = q.split((self.nope_dim, self.rope_dim), dim=-1)
@@ -1333,7 +1389,16 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 gate = self._project_output_gate(hidden_states, fuse_gate)
 
         out = self._forward_paged(
-            hidden_states, q_c, q_nope, q_pe, kv_c, k_pe, positions, out, reuse_prefill_output=full_prefill
+            hidden_states,
+            q_c,
+            q_nope,
+            q_pe,
+            kv_c,
+            k_pe,
+            positions,
+            out,
+            reuse_prefill_output=full_prefill,
+            window_query=window_query,
         )
         if overlap_gate:
             main_stream.wait_stream(gate_stream)
@@ -1380,6 +1445,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         out,
         *,
         reuse_prefill_output=False,
+        window_query=None,
     ):
         metadata = get_forward_context().attn_metadata
         if not isinstance(metadata, dict) or self.layer_name not in metadata:
@@ -1397,6 +1463,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             positions,
             out,
             reuse_prefill_output=reuse_prefill_output,
+            window_query=window_query,
         )
         # The single packed tensor includes IndexPool and position state.
         maybe_save_kv_layer_to_connector(self.layer_name, [self.kv_cache])
