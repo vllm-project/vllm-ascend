@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from typing import Any
 
 backend_map: dict[str, dict[str, str]] = {
+    "threefs": {"name": "ThreeFSBackend", "path": __name__ + ".threefs_backend"},
     "mooncake": {
         "name": "MooncakeBackend",
         "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend",
