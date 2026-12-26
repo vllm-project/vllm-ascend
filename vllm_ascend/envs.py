@@ -42,6 +42,13 @@ def _bool_env(name: str, default: bool) -> bool:
     raise ValueError(f"Invalid value for environment variable {name}: {raw!r}. Expected '0' or '1'.")
 
 
+def _gmm1_backend() -> str:
+    backend = os.getenv("VLLM_ASCEND_GMM1_BACKEND", "auto")
+    if backend not in ("auto", "cann17", "custom18"):
+        raise ValueError(f"Invalid VLLM_ASCEND_GMM1_BACKEND={backend!r}. Expected auto, cann17 or custom18.")
+    return backend
+
+
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
@@ -90,6 +97,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Routed W4A8 GMM1 selection at weight load (non-sensitive). Default "auto"
+    # prefers CANN for eligible Qwen layers. "cann17" requires it and
+    # "custom18" preserves the existing dispatch for comparison.
+    "VLLM_ASCEND_GMM1_BACKEND": _gmm1_backend,
+    # Optional shared library path for the C++ CANN 17-argument resolver
+    # (non-sensitive). Unset by default to use the installed CANN library.
+    "VLLM_ASCEND_WEIGHT_NZ_V2_LIB": lambda: os.getenv("VLLM_ASCEND_WEIGHT_NZ_V2_LIB"),
 }
 
 # end-env-vars-definition

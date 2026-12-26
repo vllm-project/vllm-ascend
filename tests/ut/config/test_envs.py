@@ -14,6 +14,7 @@
 
 import inspect
 import os
+from unittest.mock import patch
 
 import vllm_ascend.envs as envs_ascend
 from tests.ut.base import TestBase
@@ -50,6 +51,8 @@ class TestEnvVariables(TestBase):
                         test_vals = ["1", "0"]
                     elif "int(" in handler_source or "_positive_int_env(" in handler_source:
                         test_vals = ["123", "456"]
+                    elif var_name == "VLLM_ASCEND_GMM1_BACKEND":
+                        test_vals = ["auto", "cann17", "custom18"]
                     else:
                         test_vals = [f"test_{var_name}", f"custom_{var_name}"]
 
@@ -62,6 +65,15 @@ class TestEnvVariables(TestBase):
                         os.environ.pop(var_name, None)
                     else:
                         os.environ[var_name] = original_val
+
+    @patch.dict(os.environ)
+    def test_gmm1_backend(self):
+        os.environ.pop("VLLM_ASCEND_GMM1_BACKEND", None)
+        self.assertEqual(envs_ascend.VLLM_ASCEND_GMM1_BACKEND, "auto")
+        for invalid in ("", "CANN17", "custom", "17"):
+            with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, "VLLM_ASCEND_GMM1_BACKEND"):
+                os.environ["VLLM_ASCEND_GMM1_BACKEND"] = invalid
+                _ = envs_ascend.VLLM_ASCEND_GMM1_BACKEND
 
     def test_dir_and_getattr(self):
         self.assertEqual(sorted(envs_ascend.__dir__()), sorted(self.env_vars))
