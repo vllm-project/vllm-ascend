@@ -5,6 +5,7 @@
 from collections.abc import Callable
 
 import torch
+import vllm.envs as envs
 from vllm.triton_utils import tl, triton
 
 # The default Triton-Ascend launch limits the flattened grid (coreDim)
@@ -180,10 +181,14 @@ def _segment_starts(lengths, starts):
 
 @triton.jit
 def _segment(ids_ptr, lengths_ptr, starts_ptr, seq, rows):
-    first = tl.load(starts_ptr + seq, mask=seq > 0, other=0)
-    size = tl.minimum(tl.load(lengths_ptr + seq), rows - first)
-    slot = tl.load(ids_ptr + seq, mask=(first >= 0) & (size > 0), other=-1)
-    return first, size.to(tl.int32), slot
+    if lengths_ptr is None:
+        # BGMV has one segment per token and needs no segment metadata.
+        return seq.to(tl.int64), tl.full((), 1, tl.int32), tl.load(ids_ptr + seq)
+    else:
+        first = tl.load(starts_ptr + seq, mask=seq > 0, other=0)
+        size = tl.minimum(tl.load(lengths_ptr + seq), rows - first)
+        slot = tl.load(ids_ptr + seq, mask=(first >= 0) & (size > 0), other=-1)
+        return first, size.to(tl.int32), slot
 
 
 @triton.jit(do_not_specialize=["rows", "tiles"])
@@ -274,12 +279,23 @@ def _launch_bgmv(x, a, ids, out, scale):
     slots, rank = a.size(0), out.size(1)
     block_m = 16 if rows <= 32 else 32 if rows <= 128 or rank == 64 else 64
     blocks = triton.cdiv(rows, block_m)
-    # Computing both slots pays off only when many rows can share their weights.
-    use_dot = (rows >= 256 and rank == 8) or (rows >= 32 and rank >= 16)
-    if use_dot and slots <= 2 and blocks <= _MAX_GRID:
+    # Use a 256-wide K reduction for both BGMV and SGMV in invariant mode.
+    # With few tokens, assign one dot product per token instead of evaluating both slots.
+    invariant = envs.VLLM_BATCH_INVARIANT
+    if invariant:
+        project_all_slots = rows >= 32
+    else:
+        project_all_slots = (rows >= 256 and rank == 8) or (rows >= 32 and rank >= 16)
+    if project_all_slots and slots <= 2 and blocks <= _MAX_GRID:
         _bgmv_dot_kernel[(blocks,)](
             x, a, ids, out, scale, rows, x.stride(0), slots, hidden, rank, block_m, max(16, rank), 256
         )
+    elif invariant:
+        if rows <= _MAX_GRID:
+            return _launch_sgmv(x, a, ids, None, out, scale, 1)
+        for start in range(0, rows, _MAX_GRID):
+            end = min(rows, start + _MAX_GRID)
+            _launch_sgmv(x[start:end], a, ids[start:end], None, out[start:end], scale, 1)
     elif rows >= 4 and rank >= 8:
         block_r = 8 if rows >= 16 else 4
         block_k = min(8192 // block_r, triton.next_power_of_2(hidden))
@@ -314,10 +330,10 @@ def _launch_bgmv(x, a, ids, out, scale):
 
 
 def _launch_sgmv(x, a, ids, lengths, out, scale, max_len, starts=None):
-    starts = _segment_starts(lengths, starts)
+    starts = _segment_starts(lengths, starts) if lengths is not None else None
     rows, hidden = x.shape
     rank = out.size(1)
-    if rows <= 4:
+    if rows <= 4 and not envs.VLLM_BATCH_INVARIANT:
         tiles = rows * rank
         _sgmv_vector_kernel[(ids.numel() * tiles,)](
             x,
@@ -410,7 +426,7 @@ def try_lora_shrink(
             or lengths.shape != ids.shape
             or not lengths.is_contiguous()
             or not 0 < ids.numel() <= _MAX_GRID
-            or (rows <= 4 and ids.numel() * rows * rank > _MAX_GRID)
+            or (rows <= 4 and ids.numel() * rows * rank > _MAX_GRID and not envs.VLLM_BATCH_INVARIANT)
         ):
             return False
         _launch_sgmv(x, a, ids, lengths, out, scale, max_len, starts)

@@ -5,6 +5,7 @@
 - **Function**. Project each token through its selected LoRA A matrix into the existing FP32 buffer. The Punica caller uses [Triton Expand](lora_expand.md) for the B projection.
 - **Formula**. For an active row `t` with slot `s`, compute `out[t, j] = scale * sum_h(x[t, h] * a[s, j, h])`. Inactive rows retain their previous contents.
 - **Algorithm flow**. BGMV uses one reduction per output or a block of rank rows sharing one activation. For sufficiently large batches with one or two slots, it projects a tile through each matrix with FP32 accumulation and selects by device ID. SGMV reuses the segment starts computed by Punica. It uses vector reductions through four tokens and tiled dot products otherwise. Each program owns disjoint output elements.
+- **Batch invariance**. With `VLLM_BATCH_INVARIANT=1`, BGMV and SGMV use FP32 dot accumulation in steps of 256 hidden elements. Decode can treat each token as a one-row segment. The row tile size can still vary because it does not change the reduction over hidden elements.
 - **Supported modes**. A3 and A5 Eager and graph execution. The existing A3 single-slot packed optimization remains available for eligible same-dtype linear projections.
 
 ## Parameters

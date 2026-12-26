@@ -3,6 +3,7 @@
 """BGMV and SGMV LoRA B projections on Ascend."""
 
 import torch
+import vllm.envs as envs
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
@@ -251,6 +252,9 @@ def try_bgmv_linear(x, weights_a, weights_b, y, ids, scale, widths):
     The fused kernel recomputes Shrink for each output tile.
     """
     rows, hidden = x.shape
+    # Fused rank-eight decode uses a vector Shrink, unlike invariant prefill.
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
     if not 0 < rows <= 4 or ids.shape != (rows,) or not _can_run_linear(x, weights_a, weights_b, y, ids, widths):
         return False
     offset = 0
@@ -344,12 +348,22 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, st
     cols = triton.cdiv(width, block_n)
     if rows * cols > 2**31 - 1:
         return False
-    if lengths is None:
+    # Use the same rank reduction for decode and prefill even when the segment
+    # lengths or the grid change. Narrow slices favor the vector kernel.
+    invariant = envs.VLLM_BATCH_INVARIANT
+    invariant_dot = invariant and rank >= 16 and width >= 512
+    if invariant_dot and lengths is None and rows > _MAX_GRID:
+        # One implicit segment per token. Split only the launch, never the reduction.
+        for start in range(0, rows, _MAX_GRID):
+            chunk = slice(start, start + _MAX_GRID)
+            _launch_expand(z[chunk], b, y[chunk], ids[chunk], offset, width, add_inputs, None, 1)
+        return True
+    if lengths is None and not invariant_dot:
         # Keep the FP32 accumulator and masked read-modify-write within
         # A5's unified buffer, including partial tiles of a narrow slice.
         block_m = 32
         blocks = triton.cdiv(rows, block_m) * triton.cdiv(width, 128)
-        if rows >= 64 and slots <= 2 and rank >= 16 and width >= 256 and blocks <= _MAX_GRID:
+        if not invariant and rows >= 64 and slots <= 2 and rank >= 16 and width >= 256 and blocks <= _MAX_GRID:
             _expand_bgmv_dot_kernel[(blocks,)](
                 z, b, ids, y, rows, stride, offset, b_stride, slots, width, rank, block_m, 128, add_inputs
             )
@@ -358,8 +372,12 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, st
         grid = tiles
     else:
         count = ids.numel()
-        vector = hint < 16 or (rank == 8 and rows <= 256) or (width < 64 and hint < 256)
-        if not vector or count * hint * cols > _MAX_GRID:
+        if invariant:
+            use_dot = invariant_dot
+        else:
+            vector = hint < 16 or (rank == 8 and rows <= 256) or (width < 64 and hint < 256)
+            use_dot = not vector or count * hint * cols > _MAX_GRID
+        if use_dot:
             block_m = 32 if hint <= 32 else 64
             block_n = 128 if rank == 64 else 256
             tiles = min(triton.cdiv(hint, block_m) * triton.cdiv(width, block_n), _MAX_GRID // count)
@@ -384,7 +402,7 @@ def _launch_expand(z, b, y, ids, offset, width, add_inputs, lengths, max_len, st
                 **options,
             )
             return True
-        tiles = hint * cols
+        tiles = min(hint * cols, _MAX_GRID // count)
         grid = count * tiles
 
     _launch(

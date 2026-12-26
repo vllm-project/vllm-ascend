@@ -5,6 +5,7 @@
 - **Function**. Apply an adapter's B matrix to a Shrink result or embedding and write the requested output slice.
 - **Formula**. For each active row `t` with slot `s`, compute `d[t,j] = sum_r(z[t,r] * b[s,j,r])`. Store `d` or `y[t,offset+j] + d` according to `add_inputs`. Compute in FP32 and round only on store.
 - **Algorithm flow**. Narrow projections and short segments use vector reductions. Large BGMV batches with one or two slots project tiles for each slot and select by device ID. SGMV reuses one B matrix across a segment. A device loop covers segments that grow after capture. Dot products keep the FP32 input precision.
+- **Batch invariance**. With `VLLM_BATCH_INVARIANT=1`, BGMV and SGMV use dot products for rank 16 or higher and slices at least 512 columns wide. Other shapes use vector reductions. This choice stays fixed when requests are split or reordered. Rank-eight decode skips the fused kernel so that its Shrink reduction matches prefill.
 - **Supported modes**. A3 and A5 eager execution and graph replay. Punica uses the per-token BGMV schedule at capture even when the batch is marked as prefill. The single-card tests also exercise direct SGMV replay. No native LoRA kernels are required.
 
 ## Parameters
