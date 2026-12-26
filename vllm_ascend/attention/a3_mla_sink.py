@@ -110,7 +110,7 @@ def supports_a3_mla(
         return False
     if impl.num_kv_heads != 1 or impl.kv_lora_rank != LATENT_DIM or impl.qk_rope_head_dim != ROPE_DIM:
         return False
-    if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16) or impl.enable_kv_nz:
+    if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16):
         return False
     # Split DCP must understand the provider's separate Q/KV components and
     # normalize empty local rows before merging their LSE contributions.
