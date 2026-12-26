@@ -171,6 +171,7 @@ class AisbenchRunner:
         self.reasoning_effort = aisbench_config.get("reasoning_effort")
         self.input_throughput_threshold = aisbench_config.get("input_throughput_threshold")
         self.tpot_threshold = aisbench_config.get("tpot_threshold")
+        self.ttft_p90_ms_max = aisbench_config.get("ttft_p90_ms_max")
         self.spec_decode_baseline = aisbench_config.get("baseline", [])
         self.exp_folder = None
         self.result_line = None
@@ -488,6 +489,16 @@ class AisbenchRunner:
 
     def _performance_verify(self):
         self._get_result_performance()
+        if self.ttft_p90_ms_max is not None:
+            assert "TTFT" in self.result_csv.index and "P90" in self.result_csv.columns, (
+                f"{self.benchmark_name}: missing TTFT P90 in AISBench results"
+            )
+            value = str(self.result_csv.loc["TTFT", "P90"]).strip()
+            assert value.endswith("ms"), f"{self.benchmark_name}: expected TTFT P90 in ms, got {value!r}"
+            ttft_p90_ms = float(value.removesuffix("ms"))
+            assert 0 < ttft_p90_ms <= float(self.ttft_p90_ms_max), (
+                f"{self.benchmark_name}: TTFT P90 {value} outside (0, {self.ttft_p90_ms_max}] ms"
+            )
         if self.threshold is not None:
             output_throughput = self.result_json["Output Token Throughput"]["total"].replace("token/s", "")
             assert float(output_throughput) >= self.threshold * self.baseline, (
