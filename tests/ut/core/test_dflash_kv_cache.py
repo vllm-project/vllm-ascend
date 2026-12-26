@@ -8,13 +8,16 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _pool_bytes_per_block_from_builder
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
+from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.models.qwen_gdn_recoverssm import gdn_mamba_state_dtype_from_config, gdn_mamba_state_shape_from_config
@@ -41,6 +44,8 @@ def _hybrid(monkeypatch, tp=2, *, replay=True):
             ),
         ),
         cache_config=SimpleNamespace(
+            prefix_match_unit=64,
+            enable_prefix_caching=True,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBHNC,
             kv_cache_layout="LBHNC",
             prefix_cache_retention_interval=None,
@@ -106,12 +111,20 @@ def test_lbhnc_hybrid_pool(monkeypatch, tp):
     groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
     assert [g.layer_names for g in groups] == [g.layer_names for g in native]
     assert [g.manager_config for g in groups] == [g.manager_config for g in native]
-    assert [g.block_size for g in groups] == [BLOCK] * 5
+    assert all(g.block_size == BLOCK for g in native)
+    window = BLOCK // 2 if tp == 2 else BLOCK
+    assert [g.block_size for g in groups] == [BLOCK] * 4 + [window]
     # BF16 draft width per TP rank versus the target's GDN padding
     # and INT8 K/V packet including one FP32 descale per token.
     wide = 18 * MIB // tp
     narrow = max(9 * MIB // tp, BLOCK * 516)
-    expected = 5 * wide + 11 * narrow
+    if tp == 2:
+        # The window owns dense half-sized pages. A GDN tuple takes
+        # 2,392,832 bytes, rounded up to 520 bytes per QFA token.
+        strides = [BLOCK * 520] * 10 + [narrow] * 5 + [wide]
+    else:
+        strides = [narrow] * 11 + [wide] * 5
+    expected = sum(strides)
     assert _pool_bytes_per_block_from_builder(DefaultKVCacheConfigBuilder(), config, native) == 16 * wide
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == expected
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=2)
@@ -119,7 +132,7 @@ def test_lbhnc_hybrid_pool(monkeypatch, tp):
     slots = {
         (d.offset + i * d.layer_stride, d.block_stride) for d in plan.kv_cache_tensors for i in range(len(d.layers))
     }
-    assert sorted(stride for _, stride in slots) == [narrow] * 11 + [wide] * 5
+    assert sorted(stride for _, stride in slots) == strides
     end = 0
     for offset, stride in sorted(slots):
         assert offset == end
@@ -127,16 +140,92 @@ def test_lbhnc_hybrid_pool(monkeypatch, tp):
     assert end == 2 * expected
 
 
+def test_full_draft_inside_shared_slots_keeps_native_block_sizes(monkeypatch):
+    config, layers = _hybrid(monkeypatch)
+    groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
+    # A full draft before the target layers cannot occupy an independent trailing slot.
+    full = next(g for g in groups if "draft" in g.kv_cache_specs)
+    specs = {"draft": full.kv_cache_specs["draft"], **full.kv_cache_specs}
+    reordered = [replace(g, kv_cache_specs=specs) if g is full else g for g in groups]
+    result = compact_dflash_pages(config, layers, reordered)
+    assert [g.layer_names for g in result] == [g.layer_names for g in reordered]
+    assert all(g.block_size == BLOCK for g in result)
+
+
+def test_independent_window_decode_boundary(monkeypatch):
+    config, layers = _hybrid(monkeypatch)
+    config.cache_config.prefix_cache_retention_interval = 0
+    config.cache_config.prefix_match_unit = None
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=12)
+    scheduler, hashing = resolve_kv_cache_block_sizes(plan, config)
+    assert (scheduler, hashing) == (BLOCK, BLOCK // 2)
+    manager = KVCacheManager(plan, max_model_len=8192, scheduler_block_size=scheduler, hash_block_size=hashing)
+    coordinator = manager.coordinator
+    pool = manager.block_pool
+    request_id = "boundary"
+    prompt = 4096
+    lookahead = config.speculative_config.num_speculative_tokens
+    assert pool.get_num_free_blocks() == 11
+    coordinator.allocate_new_blocks(request_id, prompt + lookahead, prompt)
+    assert [len(group) for group in coordinator.get_blocks(request_id)] == [1, 1, 1, 1, 2]
+    assert pool.get_num_free_blocks() == 5
+    # Lookahead crosses the boundary first. The GDN states follow committed tokens.
+    coordinator.allocate_new_blocks(request_id, BLOCK + lookahead, BLOCK)
+    assert [len(group) for group in coordinator.get_blocks(request_id)] == [2, 1, 1, 1, 3]
+    coordinator.allocate_new_blocks(request_id, BLOCK + 1 + lookahead, BLOCK + 1)
+    final_tokens = prompt + 2048
+    coordinator.allocate_new_blocks(request_id, final_tokens, final_tokens)
+    coordinator.remove_skipped_blocks(request_id, final_tokens, num_prompt_tokens=prompt)
+    blocks = coordinator.get_blocks(request_id)
+    assert [len(group) for group in blocks] == [2, 2, 2, 2, 3]
+    assert all(not block.is_null for group in blocks for block in group)
+    assert pool.get_num_free_blocks() == 0
+    for single in coordinator.single_type_managers:
+        single.free(request_id)
+    assert pool.get_num_free_blocks() == 11
+
+
+@pytest.mark.parametrize(
+    "reason", ["no_replay", "no_prefix", "different_peer_tp", "missing_peer_tp", "unaligned_prefix"]
+)
+def test_independent_window_falls_back_to_slot_padding(monkeypatch, reason):
+    config, layers = _hybrid(monkeypatch, replay=reason != "no_replay")
+    if reason == "no_prefix":
+        config.cache_config.enable_prefix_caching = False
+        config.cache_config.prefix_match_unit = None
+    elif reason == "unaligned_prefix":
+        config.cache_config.prefix_match_unit = BLOCK
+    elif reason in ("different_peer_tp", "missing_peer_tp"):
+        peers = {"prefill": {"tp_size": 4}, "decode": {"tp_size": 2}}
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MooncakeConnectorV2",
+            kv_role="kv_consumer",
+            kv_connector_extra_config=peers if reason == "different_peer_tp" else {},
+        )
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+    assert [g.block_size for g in groups] == [BLOCK] * 5
+    assert _pool_bytes_per_block_from_builder(builder, config, groups) == 5 * 9 * MIB + 11 * (9 * MIB // 2)
+
+
 @pytest.mark.parametrize("tp", [2, 4])
 @pytest.mark.parametrize("replay", [False, True])
-def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp, replay):
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp, replay, role):
     config, layers = _hybrid(monkeypatch, tp, replay=replay)
-    config.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnectorV2",
+        kv_role=role,
+        kv_connector_extra_config={"prefill": {"tp_size": tp}, "decode": {"tp_size": tp}},
+    )
     config.parallel_config.cp_kv_cache_interleave_size = 16
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=2)
-    assert len({d.block_stride for d in plan.kv_cache_tensors}) == 2
+    compact = tp == 2 and replay
+    assert len({d.block_stride for d in plan.kv_cache_tensors}) == (3 if compact else 2)
     kernels = [BLOCK if issubclass(g.manager_cls, MambaManager) else 128 for g in groups]
     caches = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBHNC, kernels)
     # The metadata builder groups by backend, spec and Q-head count. Physical
@@ -168,6 +257,8 @@ def test_dflash_mooncake_strides_and_aliasing(monkeypatch, tp, replay):
             assert meta.kv_caches_base_addr[i][j] + scale * stride == view[scale].data_ptr()
             assert meta.block_lens[i][j] == view[0].nbytes
             assert scale == view.shape[0] // plan.num_blocks
+            if name.startswith("swa"):
+                assert scale == (BLOCK // 2 if compact else BLOCK) // 128
         if name.startswith("state"):
             assert len(caches[name]) == 2 + int(replay)
             assert len(meta.block_strides[i]) == 2  # Replay is decoder-local.
