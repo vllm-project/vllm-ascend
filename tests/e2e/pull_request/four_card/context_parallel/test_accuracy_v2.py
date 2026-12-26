@@ -21,7 +21,7 @@ Run `pytest tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.p
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -54,6 +54,16 @@ ACCURACY_PROMPTS = [
     "Hello, my name is Tom, I am",
     "The president of United States is",
 ]
+# With PCP=2 and three decode requests, round-robin assigns the long request
+# and one short request to the same rank (peak ~3L). Load balancing assigns
+# the long request alone and both short requests to the other rank (peak 2L),
+# which beats round-robin and passes the default 10% flatten guard.
+PCP_DECODE_BALANCE_BASE_PROMPT = "Context parallel attention distributes decode work across ranks. "
+PCP_DECODE_BALANCE_PROMPTS = [
+    PCP_DECODE_BALANCE_BASE_PROMPT * 16,
+    PCP_DECODE_BALANCE_BASE_PROMPT * 8 + "First variant.",
+    PCP_DECODE_BALANCE_BASE_PROMPT * 8 + "Second variant.",
+]
 DSV3_2_SFA_DCP_GOLDENS = (
     [
         "The capital of France isoint054 Rund compasses",
@@ -81,10 +91,14 @@ EAGLE3_PCP_TARGET_MODEL = "Qwen/Qwen3-8B"
 EAGLE3_PCP_DRAFT_MODEL = "RedHatAI/Qwen3-8B-speculator.eagle3"
 
 # The random MTP model provides an output-consistency baseline, not semantic accuracy.
+# Repeat the 9-token prompt to create four requests within max_num_seqs=4 while
+# retaining a golden that is already covered by the reference run.
+MTP_PCP_PROMPTS = [*ACCURACY_PROMPTS, ACCURACY_PROMPTS[1]]
 MTP_PCP_GOLDENS = [
     "The capital of France is Salmonella团团 elsewhereッγκ",
     "Hello, my name is Tom, I amEiSlowukt Analysis sprouts",
     "The president of United States is Salmonella团团 elsewhereッγκ",
+    "Hello, my name is Tom, I amEiSlowukt Analysis sprouts",
 ]
 # Five generated tokens from the reference runs; match each three-prompt set as a whole.
 EAGLE3_PCP_GOLDENS = (
@@ -298,8 +312,39 @@ DSV3_2_SFA_PCP_PP_MTP_CASE = InferenceCase(
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dsv3_2_sfa_pcp_model_runner_v2_graph() -> None:
-    """Guard MRV2 SFA PCP full-decode-only graph execution."""
-    _run_inference_case(DSV3_2_SFA_PCP_CASE)
+    """Verify load-balanced decode preserves round-robin output on skewed contexts."""
+    outputs_by_policy: dict[str, list[list[int]]] = {}
+    for balance_policy in ("round_robin", "load_balance"):
+        kwargs = dict(DSV3_2_SFA_PCP_CASE.runner_kwargs)
+        kwargs["additional_config"] = {
+            **kwargs.get("additional_config", {}),
+            "pcp_decode_balance_policy": balance_policy,
+        }
+        with VllmRunner(DSV3_2_MODEL, **kwargs) as runner:
+            if balance_policy == "round_robin":
+                tokenizer = runner.model.get_tokenizer()
+                prompt_lens = [len(tokenizer.encode(prompt)) for prompt in PCP_DECODE_BALANCE_PROMPTS]
+                longest = max(prompt_lens)
+                other_total = sum(prompt_lens) - longest
+                # For three decodes on PCP=2, the load-balanced peak is
+                # max(longest, other_total). With tau=0.10, the flatten guard
+                # accepts it when 9/11 <= longest / other_total <= 11/9.
+                assert 11 * longest >= 9 * other_total and 9 * longest <= 11 * other_total, (
+                    f"Skewed PCP decode prompts do not enable load balancing: token lengths {prompt_lens}"
+                )
+            outputs = runner.generate_greedy_logprobs(
+                PCP_DECODE_BALANCE_PROMPTS,
+                DSV3_2_SFA_PCP_CASE.max_tokens,
+                num_logprobs=None,
+            )
+        assert len(outputs) == len(PCP_DECODE_BALANCE_PROMPTS)
+        token_outputs = []
+        for token_ids, output_text, _ in outputs:
+            assert len(token_ids) >= 2, "Each request should decode at least two generated tokens"
+            assert output_text, "Each request should return non-empty text"
+            token_outputs.append(token_ids)
+        outputs_by_policy[balance_policy] = token_outputs
+    assert outputs_by_policy["load_balance"] == outputs_by_policy["round_robin"]
 
 
 @pytest.mark.e2e_model(DSV3_2_MODEL)
@@ -392,7 +437,7 @@ def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
 MTP_PCP_CASE = AccuracyCase(
     name="mtp_mla_pcp",
     model=MTP_PCP_MODEL,
-    prompts=ACCURACY_PROMPTS,
+    prompts=MTP_PCP_PROMPTS,
     expected_outputs=MTP_PCP_GOLDENS,
     # The random MTP head accepts no drafts; a zero golden cannot guard acceptance regressions.
     max_tokens=32,
@@ -461,9 +506,15 @@ EAGLE3_PCP_CASE = AccuracyCase(
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_mtp_mla_spec_decode_with_pcp() -> None:
+@pytest.mark.parametrize("balance_policy", ["round_robin", "load_balance"])
+def test_mtp_mla_spec_decode_with_pcp(balance_policy: str) -> None:
     """Verify MRV2 MTP MLA PCP output consistency against its reference golden."""
-    _run_accuracy_case(MTP_PCP_CASE)
+    kwargs = dict(MTP_PCP_CASE.runner_kwargs)
+    kwargs["additional_config"] = {
+        **kwargs.get("additional_config", {}),
+        "pcp_decode_balance_policy": balance_policy,
+    }
+    _run_accuracy_case(replace(MTP_PCP_CASE, runner_kwargs=kwargs))
 
 
 @pytest.mark.e2e_model(EAGLE3_PCP_TARGET_MODEL, EAGLE3_PCP_DRAFT_MODEL)
