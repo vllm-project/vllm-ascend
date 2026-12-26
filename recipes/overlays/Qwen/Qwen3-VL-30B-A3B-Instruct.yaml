@@ -4,11 +4,11 @@ variants:
   ascend_bf16:
     model_id: Qwen/Qwen3-VL-30B-A3B-Instruct
     hub: modelscope
-    label: BF16 (Ascend A3)
+    label: BF16 (Ascend)
     precision: bf16
     vram_minimum_gb: 72
-    description: Full precision BF16 checkpoint for one Atlas 800 A3 node (16x Ascend 910C, 64 GB each), using TP2 + expert
-      parallelism.
+    description: >-
+      Native BF16 checkpoint for 910C. https://www.modelscope.cn/models/Qwen/Qwen3-VL-30B-A3B-Instruct
     supported_hardware:
       - ascend_910c
     tp: 2
