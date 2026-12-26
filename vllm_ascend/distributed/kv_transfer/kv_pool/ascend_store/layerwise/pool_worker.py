@@ -68,6 +68,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerBlockRange,
     LayerLoadTask,
     LayerTransferTask,
+    LayerwiseLoadFailures,
     SharedBlockData,
     get_partial_block_index,
     masked_block_runs,
@@ -77,7 +78,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes i
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import BlockKeyDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
-    AscendStoreKVConnectorWorkerMetadata,
     ReqMeta,
     SchedulerGvaReadLease,
 )
@@ -621,11 +621,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # A deferred call must not reset state between target and MTP.
         return
 
+    def _discard_snapshots(self, req_ids: set[str]) -> None:
+        if not self.layerwise_offload:
+            return
+        for req_id in req_ids:
+            self._snapshot_keys.pop(req_id, None)
+            self._block_key_snapshots.pop(req_id, None)
+
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
-        if self._snapshot_keys or self._block_key_snapshots:
-            for req_id in finished_req_ids | meta.preempted_req_ids:
-                self._snapshot_keys.pop(req_id, None)
-                self._block_key_snapshots.pop(req_id, None)
+        self._discard_snapshots(finished_req_ids)
         if (self._step_load_keys or self._uses_scheduler_lease) and self.kv_recv_thread is not None:
             self._drain_attention_transfers(full=True)
         if self._step_load_keys:
@@ -641,12 +645,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             meta.scheduler_gva_read_lease = None
         return super().get_finished(finished_req_ids, meta)
 
-    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+    def _take_completed_events(self) -> dict[int, int] | None:
         if self._completed_scheduler_read_leases:
-            completed_events = self._completed_scheduler_read_leases
-            self._completed_scheduler_read_leases = {}
-            return AscendStoreKVConnectorWorkerMetadata(completed_events)
-        return super().build_connector_worker_meta()
+            events, self._completed_scheduler_read_leases = self._completed_scheduler_read_leases, {}
+            return events
+        return super()._take_completed_events()
 
     def _build_lookup_keys(
         self,
@@ -677,6 +680,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.wait_for_previous_save()
         try:
             # A preempted ID can resume in this step with a new block table.
+            self._discard_snapshots(metadata.preempted_req_ids)
             if self.use_block_key_layerwise and metadata.preempted_req_ids:
                 self._release_layerwise_requests_terminal(metadata.preempted_req_ids)
             store_masks = [self._compute_reachable_store_masks(request) for request in metadata.requests]
@@ -1027,49 +1031,44 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             keys = self._layerwise_session_tracker.release_failed_get_attempts(request_ids_by_key)
             self._end_layerwise_load_keys(keys)
 
-    def _open_layerwise_get_sessions(self, request_key_slots: list[tuple[ReqMeta, str, int, int | None]]) -> None:
+    def _open_layerwise_get_sessions(self, request_key_slots: list[tuple[ReqMeta, str, int, int]]) -> None:
+        """Open each key once and apply its result to every request view that uses it."""
         if not request_key_slots:
             return
-        keys = list(dict.fromkeys(key for _, key, _, _ in request_key_slots))
         request_ids_by_key: dict[str, set[str]] = {}
         for request, key, _, _ in request_key_slots:
             request_ids_by_key.setdefault(key, set()).add(request.req_id)
+        keys = list(request_ids_by_key)
         try:
             results = self._start_layerwise_get_keys(keys)
         except Exception as exc:
             logger.error("Layerwise batch_get_start failed keys=%s error=%s", keys, exc)
             self._release_failed_layerwise_get_attempts(request_ids_by_key)
-            self._record_invalid_blocks_ids([block_id for _, _, block_id, _ in request_key_slots])
-            for request, _, _, slot in request_key_slots:
-                if slot is None:
-                    request.transfer.load_last_block_key = None
-                else:
-                    request.transfer.load_block_keys[slot] = None
-            return
+            succeeded: set[str] = set()
+        else:
+            succeeded = {key for key, result in zip(keys, results, strict=True) if result == 0}
+            for key, owners in request_ids_by_key.items():
+                self._layerwise_session_tracker.record_get_result(key, owners, succeeded=key in succeeded)
 
-        results_by_key = dict(zip(keys, results, strict=True))
-        for key, result in results_by_key.items():
-            self._layerwise_session_tracker.record_get_result(key, request_ids_by_key[key], succeeded=result == 0)
-        request_load_keys: dict[int, list[str]] = {}
-        request_seen_keys: dict[int, set[str]] = {}
-        requests_by_id: dict[int, ReqMeta] = {}
+        seen: set[tuple[int, str]] = set()
+        failed: dict[int, set[int]] = {}
         for request, key, block_id, slot in request_key_slots:
-            request_identity = id(request)
-            requests_by_id[request_identity] = request
-            request_load_keys.setdefault(request_identity, [])
-            request_seen_keys.setdefault(request_identity, set())
-            if results_by_key[key] == 0:
-                if key not in request_seen_keys[request_identity]:
-                    request_load_keys[request_identity].append(key)
-                    request_seen_keys[request_identity].add(key)
+            if key in succeeded:
+                # Hybrid views share a request ID but have separate load lists.
+                entry = (id(request), key)
+                if entry not in seen:
+                    request.transfer.load_keys.append(key)
+                    seen.add(entry)
                 continue
-            self._record_invalid_blocks_ids([block_id])
-            if slot is None:
-                request.transfer.load_last_block_key = None
+            request.transfer.load_block_keys[slot] = None
+            group = request.kv_cache_group_ids[0] if request.kv_cache_group_ids else 0
+            failed.setdefault(group, set()).add(block_id)
+
+        for group, block_ids in failed.items():
+            if self.load_failures is not None:
+                self.load_failures.record(group, block_ids)
             else:
-                request.transfer.load_block_keys[slot] = None
-        for request_identity, request in requests_by_id.items():
-            request.transfer.load_keys = request_load_keys[request_identity]
+                self._record_invalid_blocks_ids(block_ids)
 
     def _process_save_for_layer_batch(
         self,
@@ -1646,6 +1645,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None,
         prefetch_first_layer: bool = False,
     ) -> None:
+        self.load_failures = LayerwiseLoadFailures(requests, self.num_kv_cache_groups)
+        if isinstance(self.kv_recv_thread, KVCacheStoreLayerRecvingThread):
+            self.kv_recv_thread.load_failures = self.load_failures
+        if isinstance(self.kv_send_thread, KVCacheStoreLayerSendingThread):
+            self.kv_send_thread.load_failures = self.load_failures
         self._masked_runs_cache.clear()
         # Keep this method safe for direct callers as well as metadata binding.
         # Worker threads may still own the lists from the preceding step.

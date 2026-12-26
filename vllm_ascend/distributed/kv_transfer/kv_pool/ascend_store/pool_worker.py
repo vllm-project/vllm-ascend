@@ -79,6 +79,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_physical_layer_index,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import LayerwiseLoadFailures
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -122,6 +123,7 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
 
     shared_pool = None
+    load_failures: LayerwiseLoadFailures | None = None
 
     def __init__(
         self,
@@ -1515,15 +1517,20 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
             return events
         return []
 
-    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+    def _take_completed_events(self) -> dict[int, int] | None:
         if self.shared_pool is not None:
-            events = self.shared_pool.completed_events
-            self.shared_pool.completed_events = {}
-            return AscendStoreKVConnectorWorkerMetadata(events) if events else None
+            events, self.shared_pool.completed_events = self.shared_pool.completed_events, {}
+            return events
         if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
-            if ce := self.kv_send_thread.get_completed_events():
-                return AscendStoreKVConnectorWorkerMetadata(ce)
+            return self.kv_send_thread.get_completed_events()
         return None
+
+    def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        events = self._take_completed_events()
+        invalid = self.load_failures.take_invalid_blocks() if self.load_failures is not None else ()
+        if not events and not invalid:
+            return None
+        return AscendStoreKVConnectorWorkerMetadata(completed_events=events or {}, invalid_block_ids_by_group=invalid)
 
 
 class KVPoolWorker(BaseKVPoolWorker):

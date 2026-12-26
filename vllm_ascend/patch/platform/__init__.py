@@ -18,6 +18,7 @@
 import vllm_ascend.patch.platform.patch_deepseek_v41_encoding  # noqa
 import vllm_ascend.patch.platform.patch_distributed  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
+import vllm_ascend.patch.platform.patch_layerwise_load  # noqa: F401
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
 import vllm_ascend.patch.platform.patch_qwen4_config  # noqa

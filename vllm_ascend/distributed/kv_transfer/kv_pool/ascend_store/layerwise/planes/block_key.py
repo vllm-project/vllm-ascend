@@ -44,6 +44,19 @@ def selected(mask, index: int) -> bool:
     return mask is None or (0 <= index < len(mask) and bool(mask[index]))
 
 
+def make_group_view(request: ReqMeta, group: int) -> ReqMeta:
+    """Keep the full block table for the builder, but isolate this group's key slots."""
+    view = copy(request)
+    view.kv_cache_group_ids = [group]
+    view.transfer.save_block_keys = []
+    view.transfer.load_block_keys = []
+    view.transfer.load_keys = []
+    view.transfer.save_last_block_key = view.transfer.load_last_block_key = None
+    view.transfer.load_key_block_offset = 0
+    view.partial_block_index = None
+    return view
+
+
 class BlockKeyDataPlane(LayerwiseDataPlane):
     """Session bookkeeping for backends addressing one object per block."""
 
@@ -97,6 +110,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         if self._pending_ends:
             with worker._invalid_block_ids_lock:
                 failed = bool(worker._invalid_block_ids or worker._failed_requests)
+            if worker.load_failures is not None and worker.load_failures.affected:
+                failed = True
             receiver = worker.kv_recv_thread
             if not aborted and not failed and receiver is not None and not receiver.load_disabled.is_set():
                 self._completed_ends = self._pending_ends
@@ -121,7 +136,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
         self._pending_ends.clear()
-        get_key_slots: list[tuple[ReqMeta, str, int, int | None]] = []
+        get_key_slots: list[tuple[ReqMeta, str, int, int]] = []
         for request in requests:
             get_key_slots.extend(
                 (request, key, block_id, slot) for key, block_id, slot in self._prepare_single_get_session(request)
@@ -202,7 +217,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             ((key, block_index) for key, _, block_index in key_slots if key in started),
         )
 
-    def _prepare_single_get_session(self, request: ReqMeta) -> list[tuple[str, int, int | None]]:
+    def _prepare_single_get_session(self, request: ReqMeta) -> list[tuple[str, int, int]]:
         worker = self._worker
         request.transfer.load_block_keys = []
         request.transfer.load_last_block_key = None
@@ -258,7 +273,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
             return []
         request.transfer.load_key_block_offset = 0
         request.transfer.load_block_keys = [None] * (max(block_index for _, block_index in valid_entries) + 1)
-        key_slots: list[tuple[str, int, int | None]] = []
+        key_slots: list[tuple[str, int, int]] = []
         for key, block_index in valid_entries:
             request.transfer.load_block_keys[block_index] = key
             key_slots.append((key, request.block_ids[block_index], block_index))
@@ -292,7 +307,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         """
         worker = self._worker
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
-        get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
+        get_slots: list[tuple[ReqMeta, str, int, int]] = []
         tracker = worker._layerwise_session_tracker
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
@@ -318,16 +333,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 # Skip private rings before deriving token hashes: their physical
                 # capacity need not even be divisible by the hash block size.
                 block_size = worker.grouped_block_size[group]
-                view = copy(request)
-                # Keep the complete group block table: LayerBatchBuilder indexes it
-                # using task.group_id. Only key/session metadata is group-local.
-                view.transfer.save_block_keys = []
-                view.transfer.load_block_keys = []
-                view.transfer.load_keys = []
-                view.transfer.save_last_block_key = view.transfer.load_last_block_key = None
-                view.partial_block_index = None
+                view = make_group_view(request, group)
                 result[group].append(view)
-                view.transfer.load_key_block_offset = 0
                 ids = request.block_ids_by_group[group]
                 hashes = get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
                 load_mask = load_masks[group] if load_masks is not None else None

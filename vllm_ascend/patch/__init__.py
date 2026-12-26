@@ -26,6 +26,14 @@
 # Once a new patch is added in vllm-ascend, please add the patch description into this file as well.
 # ----------------------------------------------------------------------------------
 
+# ** File: platform/patch_layerwise_load.py **
+# Target: Scheduler.update_from_output and _handle_invalid_blocks (EngineCore).
+# Why: running layerwise reads may have no synchronous load record.
+# How: consume grouped worker reports directly, evict dependent suffixes
+#      and reuse the grouped recovery helpers in vLLM main.
+# Related PR: https://github.com/vllm-project/vllm/issues/76149 (RFC)
+# Future plan: remove when vLLM accepts grouped load failures directly.
+#
 # What's Patched and how it works:
 # --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
