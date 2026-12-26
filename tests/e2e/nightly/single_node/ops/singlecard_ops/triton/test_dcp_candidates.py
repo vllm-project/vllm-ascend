@@ -284,6 +284,16 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
         graph.replay()
         check(0)
 
+        # Move each peer's last winner across the first 64-entry segment
+        # boundary without changing the captured inputs' shapes.
+        for count in (63, 64, 65):
+            for peer in peers:
+                scores[peer, 0, 0, :count] = 2.0
+                scores[peer, 0, 0, count:candidates_per_peer] = 0.0
+            device_scores.copy_(scores)
+            graph.replay()
+            check(topk - count * len(peers))
+
         for peer in peers:
             ids[peer].fill_(-1)
             scores[peer].fill_(-torch.inf)
