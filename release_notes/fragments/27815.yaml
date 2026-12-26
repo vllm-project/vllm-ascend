@@ -1,0 +1,6 @@
+pr: 27815
+entries:
+  - category: performance
+    text: Reduced native DeepSeek V4.1 C2 request-length metadata preparation latency on Atlas A2 by combining three length buffers into one NPU launch.
+    model: DeepSeek-V4.1
+    hardware: [A2]

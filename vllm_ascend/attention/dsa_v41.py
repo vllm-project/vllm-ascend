@@ -62,6 +62,7 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
 )
+from vllm_ascend.ops.triton.c2_batch_lengths import try_build_c2_batch_lengths
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
 from vllm_ascend.utils import (
     get_config_value,
@@ -1235,9 +1236,19 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
     def _build_batch_metadata(self, common, num_reqs, num_actual_reqs, num_input_tokens):
         (seq_lens,) = self._batch_seq_len_replay_views.get((self._seq_lens,), num_reqs)
         source_lens = common.seq_lens
-        seq_lens.copy_(source_lens if source_lens.shape[0] == num_reqs else source_lens[:num_reqs])
-        if num_actual_reqs < num_reqs:
-            self._seq_lens[num_actual_reqs:num_reqs].zero_()
+        prepared_c2 = False
+        if self.common_v41_batch_metadata.get("prepare_c2_lengths", False):
+            lengths, residual = self._compressed_len_replay_views.get(
+                (self._cache_seq_lens, self._cmp_residual), num_reqs
+            )
+            prepared_c2 = try_build_c2_batch_lengths(source_lens, seq_lens, lengths, residual, num_actual_reqs)
+            if prepared_c2:
+                # The batch owner also owns the C2 vectors for all cache groups.
+                self.common_v41_batch_metadata["lengths:c2"] = (lengths, residual)
+        if not prepared_c2:
+            seq_lens.copy_(source_lens if source_lens.shape[0] == num_reqs else source_lens[:num_reqs])
+            if num_actual_reqs < num_reqs:
+                self._seq_lens[num_actual_reqs:num_reqs].zero_()
         seq_lens_cpu = getattr(common, "seq_lens_cpu", None)
         if seq_lens_cpu is None:
             seq_lens_cpu = getattr(common, "_seq_lens_cpu", None)
