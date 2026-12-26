@@ -17,11 +17,14 @@
 from __future__ import annotations
 
 import errno
+import hmac
 import math
 import queue
 import socket
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -29,15 +32,241 @@ from typing import Any
 
 import requests
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from vllm.logger import logger
 
-from vllm_ascend.model_loader.rfork.types import RFORK_PROTOCOL_VERSION, SeedTransferInfo
+from vllm_ascend.model_loader.rfork.types import (
+    RFORK_PROTOCOL_VERSION,
+    SeedTransferInfo,
+    generate_seed_token,
+    validate_seed_token,
+)
 
 SERVER_STARTUP_QUEUE_TIMEOUT_SEC = 15.0
 SERVER_STOP_TIMEOUT_SEC = 5.0
 HEALTH_POLL_INTERVAL_SEC = 0.05
+
+DEFAULT_AUTH_FAILURE_WINDOW_SEC = 60.0
+DEFAULT_AUTH_MAX_FAILURES_PER_CLIENT = 5
+DEFAULT_AUTH_BASE_LOCKOUT_SEC = 30.0
+DEFAULT_AUTH_MAX_LOCKOUT_SEC = 300.0
+DEFAULT_AUTH_GLOBAL_MAX_FAILURES = 50
+DEFAULT_AUTH_MAX_TRACKED_CLIENTS = 1024
+
+
+@dataclass(slots=True)
+class _ClientFailureState:
+    failures: deque[float] = field(default_factory=deque)
+    locked_until: float = 0.0
+    lockout_count: int = 0
+    last_seen: float = 0.0
+
+
+class _AuthFailureThrottle:
+    """Non-blocking per-client and global auth failure throttle shared across seed routes."""
+
+    def __init__(
+        self,
+        *,
+        window_sec: float = DEFAULT_AUTH_FAILURE_WINDOW_SEC,
+        max_failures_per_client: int = DEFAULT_AUTH_MAX_FAILURES_PER_CLIENT,
+        base_lockout_sec: float = DEFAULT_AUTH_BASE_LOCKOUT_SEC,
+        max_lockout_sec: float = DEFAULT_AUTH_MAX_LOCKOUT_SEC,
+        global_max_failures: int = DEFAULT_AUTH_GLOBAL_MAX_FAILURES,
+        max_tracked_clients: int = DEFAULT_AUTH_MAX_TRACKED_CLIENTS,
+        time_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self._window_sec = float(window_sec)
+        self._max_failures_per_client = int(max_failures_per_client)
+        self._base_lockout_sec = float(base_lockout_sec)
+        self._max_lockout_sec = float(max_lockout_sec)
+        self._global_max_failures = int(global_max_failures)
+        self._max_tracked_clients = int(max_tracked_clients)
+        self._time = time_fn or time.monotonic
+        self._lock = threading.Lock()
+        self._clients: dict[str, _ClientFailureState] = {}
+        self._global_failures: deque[float] = deque()
+        self._global_locked_until: float = 0.0
+
+    def _prune_deque(self, timestamps: deque[float], cutoff: float) -> None:
+        while timestamps and timestamps[0] <= cutoff:
+            timestamps.popleft()
+
+    def _evict_if_needed_locked(self, now: float) -> None:
+        if len(self._clients) < self._max_tracked_clients:
+            return
+        cutoff = now - self._window_sec
+        stale_keys = [
+            key
+            for key, state in self._clients.items()
+            if state.locked_until <= now
+            and (not state.failures or state.failures[-1] <= cutoff)
+            and (now - state.last_seen) >= self._max_lockout_sec
+        ]
+        for key in stale_keys:
+            del self._clients[key]
+        if len(self._clients) >= self._max_tracked_clients:
+            # Never evict entries with an active lockout; doing so would reset
+            # both the lockout window and the exponential backoff level.
+            unlocked = [(key, state) for key, state in self._clients.items() if state.locked_until <= now]
+            if not unlocked:
+                return
+            oldest_key = min(unlocked, key=lambda item: item[1].last_seen)[0]
+            del self._clients[oldest_key]
+
+    def check_allowed(self, client_key: str) -> float | None:
+        """Return remaining retry-after seconds when throttled, or None if allowed."""
+        now = self._time()
+        with self._lock:
+            retry_after = 0.0
+            if self._global_locked_until > now:
+                retry_after = max(retry_after, self._global_locked_until - now)
+            state = self._clients.get(client_key)
+            if state is not None and state.locked_until > now:
+                retry_after = max(retry_after, state.locked_until - now)
+            return retry_after if retry_after > 0.0 else None
+
+    def record_success(self, client_key: str) -> None:
+        with self._lock:
+            self._clients.pop(client_key, None)
+
+    def record_failure(self, client_key: str) -> None:
+        now = self._time()
+        cutoff = now - self._window_sec
+        client_lockout: float | None = None
+        global_lockout: float | None = None
+
+        with self._lock:
+            self._prune_deque(self._global_failures, cutoff)
+            self._global_failures.append(now)
+            if len(self._global_failures) >= self._global_max_failures:
+                self._global_locked_until = max(self._global_locked_until, now + self._base_lockout_sec)
+                self._global_failures.clear()
+                global_lockout = self._global_locked_until - now
+
+            state = self._clients.get(client_key)
+            if state is None:
+                self._evict_if_needed_locked(now)
+                if len(self._clients) >= self._max_tracked_clients:
+                    # Table saturated by active locks; global failure accounting above
+                    # still bounds invalid attempts without evicting locked clients.
+                    return
+                state = _ClientFailureState()
+                self._clients[client_key] = state
+            elif state.locked_until <= now and (now - state.last_seen) >= self._max_lockout_sec:
+                # Reset exponential backoff after a full quiet period.
+                state.lockout_count = 0
+
+            state.last_seen = now
+            self._prune_deque(state.failures, cutoff)
+            state.failures.append(now)
+            if len(state.failures) >= self._max_failures_per_client:
+                state.lockout_count += 1
+                lockout_sec = min(
+                    self._base_lockout_sec * (2 ** (state.lockout_count - 1)),
+                    self._max_lockout_sec,
+                )
+                state.locked_until = now + lockout_sec
+                state.failures.clear()
+                client_lockout = lockout_sec
+
+        if client_lockout is not None:
+            logger.warning(
+                "[RFork Seed] throttling authentication failures from %s for %.1fs",
+                client_key,
+                client_lockout,
+            )
+        if global_lockout is not None:
+            logger.warning(
+                "[RFork Seed] throttling seed authentication globally for %.1fs after repeated failures",
+                global_lockout,
+            )
+
+
+def _extract_bearer_token(authorization: str | None) -> str | None:
+    """Extract a non-empty Bearer token from an Authorization header."""
+    if not authorization:
+        return None
+    scheme, sep, token = authorization.strip().partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return None
+    token = token.strip()
+    return token or None
+
+
+def _client_key_from_request(request: Request) -> str:
+    # uvicorn runs with proxy_headers=False, so request.client reflects the TCP
+    # socket peer rather than spoofable X-Forwarded-For headers.
+    client = request.client
+    if client is not None and client.host:
+        return str(client.host)
+    return "unknown"
+
+
+def create_seed_app(
+    expected_seed_key: str,
+    info: SeedTransferInfo,
+    *,
+    expected_seed_token: str,
+    auth_throttle: _AuthFailureThrottle | None = None,
+) -> FastAPI:
+    """Build the FastAPI application serving authenticated RFork seed metadata."""
+    if not isinstance(expected_seed_key, str) or not expected_seed_key:
+        raise ValueError("RFork seed key must be a non-empty string")
+    validated_token = validate_seed_token(expected_seed_token)
+    expected_key_bytes = expected_seed_key.encode("utf-8")
+    validated_token_bytes = validated_token.encode("utf-8")
+    throttle = auth_throttle or _AuthFailureThrottle()
+
+    # Disable interactive OpenAPI UI on the internal weight-metadata listener.
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    rfork_transfer_engine_info = (info.session_id, info.weights)
+    rfork_seed_format_info = dict(info.formats or {})
+
+    def _authorize(request: Request, seed_key: str | None, failure_status: HTTPStatus) -> Response | None:
+        client_key = _client_key_from_request(request)
+        provided_key = seed_key if isinstance(seed_key, str) else ""
+        provided_token = _extract_bearer_token(request.headers.get("authorization")) or ""
+        # Compare UTF-8 bytes unconditionally in constant time: hmac.compare_digest on
+        # str raises TypeError for non-ASCII inputs, and evaluating both digests before
+        # combining ensures wrong-token probes cannot distinguish valid vs invalid keys.
+        # Valid credentials always succeed even during a lockout so unauthenticated
+        # failure floods from shared-NAT or multi-IP peers cannot DoS legitimate receivers.
+        key_ok = hmac.compare_digest(provided_key.encode("utf-8"), expected_key_bytes)
+        token_ok = hmac.compare_digest(provided_token.encode("utf-8"), validated_token_bytes)
+        if bool(key_ok & token_ok):
+            throttle.record_success(client_key)
+            return None
+
+        retry_after = throttle.check_allowed(client_key)
+        if retry_after is not None:
+            return Response(
+                status_code=HTTPStatus.TOO_MANY_REQUESTS,
+                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            )
+        throttle.record_failure(client_key)
+        return Response(status_code=failure_status)
+
+    @app.get("/get_rfork_transfer_engine_info")
+    def get_rfork_transfer_engine_info(request: Request, seed_key: str | None = None):
+        rejected = _authorize(request, seed_key, HTTPStatus.NOT_FOUND)
+        if rejected is not None:
+            return rejected
+        return {
+            "rfork_protocol_version": RFORK_PROTOCOL_VERSION,
+            "rfork_transfer_engine_info": rfork_transfer_engine_info,
+            "rfork_transfer_engine_format_info": rfork_seed_format_info,
+        }
+
+    @app.get("/health_check_with_key")
+    def health_check_with_key(request: Request, seed_key: str | None = None):
+        rejected = _authorize(request, seed_key, HTTPStatus.BAD_REQUEST)
+        if rejected is not None:
+            return rejected
+        return Response(status_code=HTTPStatus.OK)
+
+    return app
 
 
 @dataclass(slots=True)
@@ -45,6 +274,7 @@ class _ServerStartup:
     server: uvicorn.Server
     sock: socket.socket
     port: int
+    seed_token: str = field(repr=False)
 
 
 @dataclass(slots=True)
@@ -65,11 +295,13 @@ class RForkSeedServerHandle:
         sock: socket.socket,
         thread: threading.Thread,
         port: int,
+        seed_token: str = "",
     ) -> None:
         self.server = server
         self.sock = sock
         self.thread = thread
         self.port = port
+        self.seed_token = seed_token
         self._stop_lock = threading.Lock()
         self._stopped = False
 
@@ -150,16 +382,25 @@ def start_fastapi_server(
     expected_seed_key,
     info: SeedTransferInfo,
     *,
+    expected_seed_token: str,
     stop_event: threading.Event,
     startup_state: _ServerStartupState,
     bind_host: str = "0.0.0.0",
     port: int = 0,
     fallback_to_dynamic_port: bool = False,
+    auth_throttle: _AuthFailureThrottle | None = None,
 ):
     logger.debug("[RFork Seed] Preparing socket with port %s on %s...", port if port > 0 else "dynamic", bind_host)
 
     sock: socket.socket | None = None
     try:
+        validated_token = validate_seed_token(expected_seed_token)
+        app = create_seed_app(
+            expected_seed_key,
+            info,
+            expected_seed_token=validated_token,
+            auth_throttle=auth_throttle,
+        )
         try:
             sock = _create_bound_socket(bind_host, port)
         except OSError as exc:
@@ -175,30 +416,11 @@ def start_fastapi_server(
         _, actual_port = sock.getsockname()[:2]
         logger.debug("[RFork Seed] Bound to port: %s", actual_port)
 
-        app = FastAPI()
-        rfork_transfer_engine_info = (info.session_id, info.weights)
-        rfork_seed_format_info = dict(info.formats or {})
-
-        @app.get("/get_rfork_transfer_engine_info")
-        def get_rfork_transfer_engine_info(seed_key: str):
-            if seed_key == expected_seed_key:
-                return {
-                    "rfork_protocol_version": RFORK_PROTOCOL_VERSION,
-                    "rfork_transfer_engine_info": rfork_transfer_engine_info,
-                    "rfork_transfer_engine_format_info": rfork_seed_format_info,
-                }
-            # A wrong key is a probe, not a valid request; answer with the honest status code.
-            return Response(status_code=HTTPStatus.NOT_FOUND)
-
-        @app.get("/health_check_with_key")
-        def health_check_with_key(seed_key: str):
-            if seed_key == expected_seed_key:
-                return Response(status_code=HTTPStatus.OK)
-            return Response(status_code=HTTPStatus.BAD_REQUEST)
-
-        config = uvicorn.Config(app, host=None, port=None, log_level="warning")
+        # Disable ProxyHeadersMiddleware so X-Forwarded-For from loopback or
+        # FORWARDED_ALLOW_IPS environments cannot spoof the per-client throttle key.
+        config = uvicorn.Config(app, host=None, port=None, log_level="warning", proxy_headers=False)
         server = uvicorn.Server(config)
-        startup = _ServerStartup(server=server, sock=sock, port=actual_port)
+        startup = _ServerStartup(server=server, sock=sock, port=actual_port, seed_token=validated_token)
         # Publish before queue handoff so timeout cleanup always owns the socket.
         with startup_state.lock:
             startup_state.startup = startup
@@ -262,11 +484,16 @@ def start_rfork_server(
     bind_host: str = "0.0.0.0",
     port: int = 0,
     fallback_to_dynamic_port: bool = False,
+    seed_token: str | None = None,
+    auth_throttle: _AuthFailureThrottle | None = None,
 ) -> RForkSeedServerHandle:
     if isinstance(health_timeout_sec, bool) or not isinstance(health_timeout_sec, (int, float)):
         raise ValueError("health_timeout_sec must be a finite positive number")
     if not math.isfinite(float(health_timeout_sec)) or float(health_timeout_sec) <= 0:
         raise ValueError("health_timeout_sec must be a finite positive number")
+    if not isinstance(seed_key, str) or not seed_key:
+        raise ValueError("RFork seed key must be a non-empty string")
+    effective_seed_token = generate_seed_token() if seed_token is None else validate_seed_token(seed_token)
 
     port_queue: queue.Queue[Any] = queue.Queue(maxsize=1)
     startup_stop_event = threading.Event()
@@ -277,11 +504,13 @@ def start_rfork_server(
             port_queue,
             seed_key,
             rfork_transfer_engine_info,
+            expected_seed_token=effective_seed_token,
             bind_host=bind_host,
             port=port,
             fallback_to_dynamic_port=fallback_to_dynamic_port,
             stop_event=startup_stop_event,
             startup_state=startup_state,
+            auth_throttle=auth_throttle,
         )
 
     thread = threading.Thread(target=run_server, daemon=True, name="RForkSeedServer")
@@ -309,6 +538,7 @@ def start_rfork_server(
                 sock=startup.sock,
                 thread=thread,
                 port=startup.port,
+                seed_token=startup.seed_token,
             )
             if startup is not None
             else None
@@ -322,6 +552,7 @@ def start_rfork_server(
         sock=startup.sock,
         thread=thread,
         port=startup.port,
+        seed_token=startup.seed_token,
     )
     url = _health_url(bind_host, startup.sock, startup.port)
     healthy = False
@@ -335,7 +566,9 @@ def start_rfork_server(
             response = requests.get(
                 url,
                 params={"seed_key": seed_key},
+                headers={"Authorization": f"Bearer {effective_seed_token}"},
                 timeout=min(10.0, remaining),
+                allow_redirects=False,
             )
             if response.status_code == HTTPStatus.OK:
                 healthy = True

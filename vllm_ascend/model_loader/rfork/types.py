@@ -3,12 +3,31 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 
+import secrets
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any
 
-RFORK_PROTOCOL_VERSION = 1
+# Protocol v2 separates the deterministic compatibility lookup key (seed_key)
+# from the per-seed-session CSPRNG access credential (seed_token).
+RFORK_PROTOCOL_VERSION = 2
+SEED_TOKEN_HEADER = "SEED_TOKEN"
+SEED_TOKEN_NUM_BYTES = 32
+
+
+def generate_seed_token() -> str:
+    """Generate a high-entropy per-session credential for the seed HTTP service."""
+    return secrets.token_urlsafe(SEED_TOKEN_NUM_BYTES)
+
+
+def validate_seed_token(token: object) -> str:
+    """Validate that a seed token is a non-empty printable ASCII header token."""
+    if not isinstance(token, str) or not token:
+        raise ValueError("RFork seed token must be a non-empty string")
+    if not token.isascii() or any(ch.isspace() or ord(ch) < 0x21 or ord(ch) == 0x7F for ch in token):
+        raise ValueError("RFork seed token must contain only printable non-whitespace ASCII characters")
+    return token
 
 
 class RForkLifecycleState(Enum):
@@ -103,6 +122,8 @@ class SeedLease:
     seed_key: str
     # Legacy planners hold the allocation until put_seed, without expiry or renewal.
     lease_ttl_sec: float | None = None
+    # Per-seed-session CSPRNG credential returned by the planner for seed HTTP auth.
+    seed_token: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +131,7 @@ class SeedAdvertisement:
     seed_ip: str
     seed_port: int
     seed_rank: int
+    seed_token: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)

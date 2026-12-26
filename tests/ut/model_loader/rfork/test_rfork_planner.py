@@ -36,7 +36,7 @@ def planner():
     clock = SimpleNamespace(now=0.0)
     store = Store(heartbeat_ttl_sec=60, default_resource_points=1, scheduler=Scheduler(), time_fn=lambda: clock.now)
     seed_args = dict(seed_key="model-key", seed_ip="127.0.0.1", seed_port=1234, seed_rank=0)
-    seed = store.add_seed(**seed_args)
+    seed = store.add_seed(**seed_args, seed_token="session-token")
     _, lease = store.get_seed(seed_key="model-key")
     return SimpleNamespace(clock=clock, store=store, seed_args=seed_args, seed=seed, lease=lease)
 
@@ -51,7 +51,7 @@ def test_lease_expiry_boundary_and_capacity_reclaimed_once():
         scheduler=Scheduler(),
         time_fn=lambda: clock.now,
     )
-    seed = store.add_seed(seed_key="k", seed_ip="127.0.0.1", seed_port=1234, seed_rank=0)
+    seed = store.add_seed(seed_key="k", seed_ip="127.0.0.1", seed_port=1234, seed_rank=0, seed_token="session-token")
     _, lease = store.get_seed(seed_key="k")
     clock.now = ttl - 0.001
     assert store.gc_expired_leases() == 0
@@ -70,7 +70,7 @@ def test_lease_expiry_boundary_and_capacity_reclaimed_once():
 
 def test_seed_heartbeat_does_not_renew_lease(planner):
     planner.clock.now = 59
-    planner.store.add_seed(**planner.seed_args)
+    planner.store.add_seed(**planner.seed_args, seed_token="session-token")
     planner.clock.now = 60
     assert planner.store.gc() == (0, 1)
     assert planner.seed.resource_used == 0
@@ -86,7 +86,7 @@ def test_stale_seed_drains_until_its_lease_is_released():
         scheduler=Scheduler(),
         time_fn=lambda: clock.now,
     )
-    store.add_seed(seed_key="k", seed_ip="127.0.0.1", seed_port=1234, seed_rank=0)
+    store.add_seed(seed_key="k", seed_ip="127.0.0.1", seed_port=1234, seed_rank=0, seed_token="session-token")
     assert store.get_seed(seed_key="k") is not None
     clock.now = 60
     assert store.gc() == (1, 0)
@@ -200,8 +200,8 @@ def planner_http(runtime, monkeypatch):
     return _make_planner_http(runtime, monkeypatch)
 
 
-def _advertise(planner_http, port=1234):
-    result = planner_http.client.report_seed_once(port, seed_ip="127.0.0.1")
+def _advertise(planner_http, port=1234, seed_token="session-token"):
+    result = planner_http.client.report_seed_once(port, seed_ip="127.0.0.1", seed_token=seed_token)
     assert result.status.name == "ACCEPTED"
 
 
@@ -223,8 +223,12 @@ def test_full_seed_lifecycle_over_the_real_planner_routes(
     assert lease is not None
     assert (lease.seed_ip, lease.seed_port, lease.seed_rank) == ("127.0.0.1", 1234, 0)
     assert lease.seed_key == client.seed_key
+    assert lease.seed_token == "session-token"
     assert lease.lease_ttl_sec == LEASE_TTL_SEC
     assert lease.user_id
+
+    snapshot = planner_http.store.debug_snapshot()
+    assert "session-token" not in str(snapshot)
 
     assert client.renew_seed_once(lease)
     assert client.release_seed_once(lease).name == "RELEASED"
@@ -249,6 +253,7 @@ def test_full_seed_lifecycle_over_the_real_planner_routes(
             "SEED_PORT": "1234",
             "SEED_RANK": "0",
             "SEED_REFCNT": "0",
+            "SEED_TOKEN": "session-token",
         },
         "/get_seed": {"SEED_KEY": client.seed_key},
         "/renew_seed_lease": {
@@ -300,3 +305,47 @@ def test_removing_a_seed_with_an_active_lease_is_reported_as_failure(planner_htt
     assert client.last_advertisement is not None
     removal_calls = [path for _, path in planner_http.transport.calls].count("/remove_seed")
     assert removal_calls == planner_http.removal_max_attempts
+
+
+def test_planner_rotates_seed_token_and_rejects_malformed_token(planner_http):
+    _advertise(planner_http, seed_token="token-v1")
+    first = planner_http.client.acquire_seed()
+    assert first is not None and first.seed_token == "token-v1"
+    assert planner_http.client.release_seed_once(first).name == "RELEASED"
+
+    # Re-advertising the same seed endpoint updates the active session token.
+    _advertise(planner_http, seed_token="token-v2")
+    # Missing or malformed SEED_TOKEN is rejected and must not overwrite the stored token.
+    missing_resp = planner_http.transport.post(
+        "http://planner/add_seed",
+        headers={
+            "SEED_KEY": planner_http.client.seed_key,
+            "SEED_IP": "127.0.0.1",
+            "SEED_PORT": "1234",
+            "SEED_RANK": "0",
+            "SEED_REFCNT": "0",
+        },
+        timeout=1.0,
+    )
+    assert missing_resp.status_code == 400
+
+    for bad_token in ("", "token with space", "bad\r\ntoken"):
+        resp = planner_http.transport.post(
+            "http://planner/add_seed",
+            headers={
+                "SEED_KEY": planner_http.client.seed_key,
+                "SEED_IP": "127.0.0.1",
+                "SEED_PORT": "1234",
+                "SEED_RANK": "0",
+                "SEED_REFCNT": "0",
+                "SEED_TOKEN": bad_token,
+            },
+            timeout=1.0,
+        )
+        assert resp.status_code == 400
+        if bad_token:
+            assert bad_token not in resp.text
+
+    second = planner_http.client.acquire_seed()
+    assert second is not None and second.seed_token == "token-v2"
+    assert "token-v2" not in str(planner_http.store.debug_snapshot())

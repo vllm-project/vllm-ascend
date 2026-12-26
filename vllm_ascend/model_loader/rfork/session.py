@@ -246,10 +246,14 @@ class RForkSession:
             # Metadata/read failures require cleanup because destination registration already succeeded.
             self.state = RForkLifecycleState.CLEANUP_REQUIRED
             metadata_started = time.monotonic()
+            if not self.seed_lease.seed_token:
+                logger.error("RFork seed lease is missing its seed service token.")
+                return False
             seed_info = fetch_seed_transfer_info(
                 build_seed_url(self.seed_lease.seed_ip, self.seed_lease.seed_port),
                 self.planner.seed_key,
                 self.config.request_timeout_sec,
+                seed_token=self.seed_lease.seed_token,
             )
             if seed_info is None:
                 return False
@@ -612,7 +616,11 @@ class RForkSession:
                     raise RuntimeError("shutdown requested during seed server startup")
             if not handle.is_alive:
                 raise RuntimeError("seed HTTP server exited before advertisement")
-            initial_report = self.planner.report_seed_once(handle.port, seed_ip=self.config.seed_advertise_host)
+            initial_report = self.planner.report_seed_once(
+                handle.port,
+                seed_ip=self.config.seed_advertise_host,
+                seed_token=handle.seed_token,
+            )
             pending_report = not initial_report
             if pending_report and getattr(initial_report, "status", None) is not SeedReportStatus.RETRYABLE:
                 raise RuntimeError(
@@ -668,7 +676,11 @@ class RForkSession:
                 break
             heartbeat_index += 1
             try:
-                reported = self.planner.report_seed_once(handle.port, seed_ip=self.config.seed_advertise_host)
+                reported = self.planner.report_seed_once(
+                    handle.port,
+                    seed_ip=self.config.seed_advertise_host,
+                    seed_token=handle.seed_token,
+                )
             except Exception:
                 logger.exception("RFork heartbeat raised; withdrawing the seed.")
                 break

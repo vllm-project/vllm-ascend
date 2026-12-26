@@ -14,7 +14,12 @@
 # limitations under the License.
 #
 
-"""Build stable model compatibility fingerprints and shard seed keys."""
+"""Build deterministic compatibility fingerprints and shard lookup keys.
+
+The deterministic ``seed_key`` matches compatible shards in the planner and is
+not an access credential; per-session seed service tokens are generated via a
+CSPRNG in ``types.generate_seed_token()``.
+"""
 
 import hashlib
 import json

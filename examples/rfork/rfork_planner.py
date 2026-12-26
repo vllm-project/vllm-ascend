@@ -32,7 +32,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 
 from fastapi import APIRouter, FastAPI, Request, Response, status
@@ -85,6 +85,8 @@ class SeedRecord:
     seed_rank: int
     last_heartbeat_ts: float
     resource_total: int
+    # Per-seed-session CSPRNG credential; excluded from repr and debug_snapshot.
+    seed_token: str = field(repr=False)
     resource_used: int = 0
     # Track allocation recency separately so heartbeats do not affect LRU order.
     last_used_ts: float = 0.0
@@ -168,6 +170,7 @@ class Store:
         seed_port: int,
         seed_rank: int,
         resource_total: int | None = None,
+        seed_token: str,
     ) -> SeedRecord:
         identity = self._seed_identity(seed_ip, seed_port, seed_rank)
         now = self._time()
@@ -185,6 +188,7 @@ class Store:
                     resource_total=total,
                     resource_used=0,
                     last_used_ts=now,
+                    seed_token=seed_token,
                 )
                 self._seeds[identity] = current
                 self._seeds_by_key[seed_key].add(identity)
@@ -197,6 +201,7 @@ class Store:
                 self._seeds_by_key[current.seed_key].discard(identity)
                 self._seeds_by_key[seed_key].add(identity)
                 current.seed_key = seed_key
+            current.seed_token = seed_token
             current.last_heartbeat_ts = now
             if resource_total is not None:
                 current.resource_total = max(resource_total, 1)
@@ -338,6 +343,8 @@ class Store:
             return stale_count, lease_count
 
     def debug_snapshot(self) -> dict[str, object]:
+        # Intentionally omit seed_token so the diagnostic route never discloses
+        # per-session seed service credentials.
         with self._lock:
             return {
                 "seed_count": len(self._seeds),
@@ -400,6 +407,7 @@ class AddSeedHeaders:
     seed_port: int
     seed_rank: int
     seed_refcnt: int
+    seed_token: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -442,6 +450,14 @@ def _parse_int(value: str, key: str, *, minimum: int = 0) -> int:
     return parsed
 
 
+def _required_seed_token(headers: Mapping[str, str]) -> str:
+    value = _required(headers, "SEED_TOKEN")
+    if not value.isascii() or any(ch.isspace() or ord(ch) < 0x21 or ord(ch) == 0x7F for ch in value):
+        # Do not echo the raw header value back to the caller.
+        raise HeaderError("invalid header SEED_TOKEN")
+    return value
+
+
 def parse_add_seed_headers(headers: Mapping[str, str]) -> AddSeedHeaders:
     return AddSeedHeaders(
         seed_key=_required(headers, "SEED_KEY"),
@@ -449,6 +465,7 @@ def parse_add_seed_headers(headers: Mapping[str, str]) -> AddSeedHeaders:
         seed_port=_parse_int(_required(headers, "SEED_PORT"), "SEED_PORT", minimum=1),
         seed_rank=_parse_int(_required(headers, "SEED_RANK"), "SEED_RANK", minimum=0),
         seed_refcnt=_parse_int(_required(headers, "SEED_REFCNT"), "SEED_REFCNT", minimum=0),
+        seed_token=_required_seed_token(headers),
     )
 
 
@@ -495,6 +512,7 @@ def build_router(store: Store):
             # vLLM currently sends SEED_REFCNT=0 as heartbeat metadata.
             # Capacity is controlled by planner config, not by this field.
             resource_total=None,
+            seed_token=parsed.seed_token,
         )
         return Response(status_code=status.HTTP_200_OK)
 
@@ -519,6 +537,7 @@ def build_router(store: Store):
         response.headers["SEED_RANK"] = str(seed.seed_rank)
         response.headers["USER_ID"] = lease.user_id
         response.headers["LEASE_TTL_SEC"] = str(store.lease_ttl_sec)
+        response.headers["SEED_TOKEN"] = seed.seed_token
         return response
 
     @router.post("/renew_seed_lease")

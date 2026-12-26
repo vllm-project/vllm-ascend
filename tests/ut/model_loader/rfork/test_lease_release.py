@@ -62,7 +62,7 @@ def test_seed_report_classifies_response_without_changing_wire_protocol(runtime,
     client = runtime.client.RForkPlannerClient(runtime.config, runtime.identity)
     client.bind_structural_digest("digest")
 
-    assert client.report_seed_once(1234, seed_ip="127.0.0.1").status.name == expected
+    assert client.report_seed_once(1234, seed_ip="127.0.0.1", seed_token="session-token").status.name == expected
     post.assert_called_once_with(
         "http://planner/add_seed",
         headers={
@@ -71,6 +71,7 @@ def test_seed_report_classifies_response_without_changing_wire_protocol(runtime,
             "SEED_PORT": "1234",
             "SEED_RANK": "0",
             "SEED_REFCNT": "0",
+            "SEED_TOKEN": "session-token",
         },
         timeout=0.1,
         allow_redirects=False,
@@ -119,7 +120,7 @@ def test_blocked_release_does_not_block_inference_or_shutdown(runtime, monkeypat
     monkeypatch.setattr(
         runtime.session,
         "fetch_seed_transfer_info",
-        lambda *args: SimpleNamespace(session_id="seed-session"),
+        lambda *args, **kwargs: SimpleNamespace(session_id="seed-session"),
     )
     results = []
 
@@ -205,7 +206,7 @@ def test_transfer_failure_requires_cleanup_before_publication(runtime, monkeypat
     monkeypatch.setattr(
         runtime.session,
         "fetch_seed_transfer_info",
-        lambda *args: None if failure == "metadata" else object(),
+        lambda *args, **kwargs: None if failure == "metadata" else object(),
     )
     session.transfer_backend.read_weights_from_seed.return_value = failure != "read"
     session.planner.release_seed_once.return_value = runtime.types.LeaseReleaseResult.RELEASED
@@ -362,7 +363,7 @@ def _configure_real_session(runtime, monkeypatch, model, processed_layout):
     monkeypatch.setattr(session, "_run_seed_heartbeat", lambda *args: None)
     monkeypatch.setattr(session.planner, "report_seed_once", lambda *args, **kwargs: True)
     monkeypatch.setattr(session.planner, "remove_seed", lambda *args, **kwargs: True)
-    server = Mock(is_alive=True, port=1234, stop=Mock(return_value=True))
+    server = Mock(is_alive=True, port=1234, seed_token="session-token", stop=Mock(return_value=True))
     start_server = Mock(return_value=server)
     monkeypatch.setattr(runtime.session, "start_rfork_server", start_server)
     return session, backend, layout, start_server
@@ -372,7 +373,7 @@ def _transfer_model(runtime, monkeypatch, session, backend, model, processed_lay
     seed_info = runtime.types.SeedTransferInfo(
         "seed-session", dict(backend.weight_manifest), formats=dict(backend.weight_formats)
     )
-    monkeypatch.setattr(runtime.session, "fetch_seed_transfer_info", lambda *args: seed_info)
+    monkeypatch.setattr(runtime.session, "fetch_seed_transfer_info", lambda *args, **kwargs: seed_info)
     session.state = runtime.types.RForkLifecycleState.LEASED
     session.seed_lease = runtime.lease
     assert session.transfer_from_seed(model, processed_layout)
@@ -537,7 +538,7 @@ def test_seed_service_uses_dynamic_port_when_resolved_port_overflows(runtime, mo
     session.transfer_backend.transfer_session_id = "native-session"
     session.transfer_backend.weight_manifest = {"weight": [1, 1, 4, [1], "float32"]}
     session.transfer_backend.weight_formats = {"weight": 0}
-    start_server = Mock(return_value=Mock(is_alive=True, port=1234))
+    start_server = Mock(return_value=Mock(is_alive=True, port=1234, seed_token="session-token"))
     monkeypatch.setattr(runtime.session, "start_rfork_server", start_server)
     monkeypatch.setattr(session, "_run_seed_heartbeat", lambda *args: None)
     session.planner.report_seed_once.return_value = True

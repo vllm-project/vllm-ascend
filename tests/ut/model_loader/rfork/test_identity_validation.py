@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,7 +15,7 @@ from .rfork_test_support import _load_module, _stub
 @pytest.fixture
 def identity_module(monkeypatch):
     _stub(monkeypatch, "vllm.config", ModelConfig=object, VllmConfig=object)
-    _stub(monkeypatch, "vllm_ascend.model_loader.rfork.types", RFORK_PROTOCOL_VERSION=1)
+    _load_module(monkeypatch, "vllm_ascend.model_loader.rfork.types", "types.py")
     _stub(monkeypatch, "vllm_ascend.ascend_config", get_ascend_config=lambda: SimpleNamespace(weight_nz_mode=None))
     return _load_module(monkeypatch, "rfork_test_identity", "identity.py")
 
@@ -30,19 +30,7 @@ def manifest_module(monkeypatch):
 @pytest.fixture
 def seed_module(monkeypatch):
     _stub(monkeypatch, "vllm.logger", logger=logging.getLogger("rfork-seed-validation-test"))
-
-    @dataclass(frozen=True)
-    class SeedTransferInfo:
-        session_id: str
-        weights: dict
-        formats: dict | None = None
-
-    _stub(
-        monkeypatch,
-        "vllm_ascend.model_loader.rfork.types",
-        RFORK_PROTOCOL_VERSION=1,
-        SeedTransferInfo=SeedTransferInfo,
-    )
+    _load_module(monkeypatch, "vllm_ascend.model_loader.rfork.types", "types.py")
     _load_module(monkeypatch, "vllm_ascend.model_loader.rfork.manifest", "manifest.py")
     return _load_module(monkeypatch, "rfork_test_seed_client", "seed_client.py")
 
@@ -268,6 +256,23 @@ def test_canonicalization_rejects_distinct_keys_with_one_label(identity_module):
 
 def test_fingerprint_changes_when_seed_compatibility_changes(identity_module):
     assert _fingerprint(identity_module, revision="rev-b") != _fingerprint(identity_module)
+
+
+def test_protocol_version_partitions_compatibility_fingerprint_and_seed_key(identity_module, monkeypatch):
+    kwargs = dict(
+        tp_rank=0,
+        model_url="model",
+        model_deploy_strategy_name="strategy",
+        structural_digest="d" * 64,
+    )
+    monkeypatch.setattr(identity_module, "RFORK_PROTOCOL_VERSION", 1)
+    fp_v1 = _fingerprint(identity_module)
+    key_v1 = identity_module.build_seed_key(compatibility_fingerprint=fp_v1, **kwargs)
+    monkeypatch.setattr(identity_module, "RFORK_PROTOCOL_VERSION", 2)
+    fp_v2 = _fingerprint(identity_module)
+    key_v2 = identity_module.build_seed_key(compatibility_fingerprint=fp_v2, **kwargs)
+    assert fp_v1 != fp_v2
+    assert key_v1 != key_v2
 
 
 def test_structural_only_config_fields_do_not_partition_weight_seeds(identity_module):
@@ -1075,7 +1080,7 @@ def test_seed_url_appends_independent_port_and_rejects_conflicts(seed_module):
         seed_module.build_seed_url("[::1]:4321", 1234)
 
 
-@pytest.mark.parametrize("protocol_version", [None, 0, True, 1.0, 2])
+@pytest.mark.parametrize("protocol_version", [None, 0, 1, True, 2.0, 3])
 def test_seed_metadata_rejects_other_protocol_versions(seed_module, monkeypatch, protocol_version):
     response = SimpleNamespace(
         status_code=200,
@@ -1086,20 +1091,30 @@ def test_seed_metadata_rejects_other_protocol_versions(seed_module, monkeypatch,
         },
     )
     monkeypatch.setattr(seed_module.requests, "get", Mock(return_value=response))
-    assert seed_module.fetch_seed_transfer_info("http://seed", "key", 1.0) is None
+    assert seed_module.fetch_seed_transfer_info("http://seed", "key", 1.0, seed_token="session-token") is None
 
 
-def test_seed_metadata_request_disables_redirects(seed_module, monkeypatch):
+def test_seed_metadata_request_sends_bearer_token_and_disables_redirects(seed_module, monkeypatch):
     get = Mock(return_value=SimpleNamespace(status_code=404))
     monkeypatch.setattr(seed_module.requests, "get", get)
 
-    assert seed_module.fetch_seed_transfer_info("http://seed", "key", 1.5) is None
+    assert seed_module.fetch_seed_transfer_info("http://seed", "key", 1.5, seed_token="session-token") is None
 
     assert get.call_args.args[0].endswith("/get_rfork_transfer_engine_info")
     assert get.call_args.kwargs["params"] == {"seed_key": "key"}
+    assert get.call_args.kwargs["headers"] == {"Authorization": "Bearer session-token"}
     assert get.call_args.kwargs["timeout"] == 1.5
     # Match the planner client: never follow a redirected metadata endpoint.
     assert get.call_args.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize("bad_token", ["", "has space", "bad\r\ntoken", "non-ascii-\u00e9"])
+def test_seed_metadata_request_rejects_invalid_seed_token_without_io(seed_module, monkeypatch, bad_token):
+    get = Mock()
+    monkeypatch.setattr(seed_module.requests, "get", get)
+
+    assert seed_module.fetch_seed_transfer_info("http://seed", "key", 1.5, seed_token=bad_token) is None
+    get.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1187,6 +1202,7 @@ def test_planner_acquires_and_renews_a_ttl_lease(planner_module, monkeypatch):
             "SEED_PORT": "1234",
             "USER_ID": "lease",
             "SEED_RANK": "0",
+            "SEED_TOKEN": "session-secret-token",
             "LEASE_TTL_SEC": "90",
         },
     )
@@ -1197,6 +1213,43 @@ def test_planner_acquires_and_renews_a_ttl_lease(planner_module, monkeypatch):
     client = planner_module.RForkPlannerClient(config, identity)
     client.bind_structural_digest("digest")
     lease = client.acquire_seed()
+    assert lease is not None
     assert lease.lease_ttl_sec == 90
+    assert lease.seed_token == "session-secret-token"
+    assert "session-secret-token" not in repr(lease)
     assert client.renew_seed_once(lease)
     assert post.call_args.args[0].endswith("/renew_seed_lease")
+
+
+@pytest.mark.parametrize("bad_token", [None, "", "has space", "bad\r\ntoken"])
+def test_planner_rejects_missing_or_malformed_seed_token_and_releases_lease(
+    planner_module, monkeypatch, caplog, bad_token
+):
+    config = _planner_config()
+    identity = _planner_identity()
+    headers = {
+        "SEED_IP": "127.0.0.1",
+        "SEED_PORT": "1234",
+        "USER_ID": "lease-to-return",
+        "SEED_RANK": "0",
+        "LEASE_TTL_SEC": "60",
+    }
+    if bad_token is not None:
+        headers["SEED_TOKEN"] = bad_token
+    monkeypatch.setattr(
+        planner_module.requests, "get", Mock(return_value=SimpleNamespace(status_code=200, headers=headers))
+    )
+    post = Mock(return_value=SimpleNamespace(status_code=200))
+    monkeypatch.setattr(planner_module.requests, "post", post)
+
+    client = planner_module.RForkPlannerClient(config, identity)
+    client.bind_structural_digest("digest")
+
+    with caplog.at_level(logging.WARNING):
+        assert client.acquire_seed() is None
+    assert "SEED_TOKEN" in caplog.text
+    if bad_token:
+        assert bad_token not in caplog.text
+    post.assert_called_once()
+    assert post.call_args.args[0].endswith("/put_seed")
+    assert post.call_args.kwargs["headers"]["USER_ID"] == "lease-to-return"

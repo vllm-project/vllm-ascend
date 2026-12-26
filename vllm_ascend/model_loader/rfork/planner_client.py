@@ -16,6 +16,7 @@ from vllm.utils.network_utils import get_ip
 from vllm_ascend.model_loader.rfork.config import RForkConfig, RForkConfigurationError
 from vllm_ascend.model_loader.rfork.identity import build_seed_key
 from vllm_ascend.model_loader.rfork.types import (
+    SEED_TOKEN_HEADER,
     LeaseReleaseResult,
     RForkIdentity,
     SeedAdvertisement,
@@ -23,6 +24,7 @@ from vllm_ascend.model_loader.rfork.types import (
     SeedRemovalResult,
     SeedReportResult,
     SeedReportStatus,
+    validate_seed_token,
 )
 
 SEED_REMOVAL_MAX_ATTEMPTS = 3
@@ -158,6 +160,7 @@ class RForkPlannerClient:
             seed_port = response.headers.get("SEED_PORT")
             user_id = response.headers.get("USER_ID")
             seed_rank = response.headers.get("SEED_RANK")
+            seed_token = response.headers.get(SEED_TOKEN_HEADER)
             lease_ttl_sec = response.headers.get("LEASE_TTL_SEC")
             if not seed_ip or not seed_port or not user_id or seed_rank is None:
                 raise RuntimeError("planner returned incomplete seed lease headers")
@@ -172,7 +175,7 @@ class RForkPlannerClient:
                 raise ValueError(
                     f"planner returned invalid seed lease values: seed_port={parsed_port}, seed_rank={parsed_rank}"
                 )
-            # Keep a valid allocation identity for cleanup even if its optional TTL is malformed.
+            # Keep a valid allocation identity for cleanup even if its credential or TTL is missing/malformed.
             lease_for_release = SeedLease(
                 seed_ip=seed_ip,
                 seed_port=parsed_port,
@@ -180,6 +183,13 @@ class RForkPlannerClient:
                 seed_rank=parsed_rank,
                 seed_key=self.seed_key,
             )
+            try:
+                validated_seed_token = validate_seed_token(seed_token)
+            except ValueError as exc:
+                raise ValueError(
+                    "planner did not return a valid SEED_TOKEN; upgrade the planner to store and forward "
+                    "per-session seed credentials"
+                ) from exc
             parsed_lease_ttl_sec = None
             if lease_ttl_sec is not None:
                 try:
@@ -188,7 +198,11 @@ class RForkPlannerClient:
                     raise ValueError(f"planner returned malformed LEASE_TTL_SEC={lease_ttl_sec!r}") from exc
                 if not math.isfinite(parsed_lease_ttl_sec) or parsed_lease_ttl_sec <= 0:
                     raise ValueError(f"planner returned invalid LEASE_TTL_SEC={lease_ttl_sec!r}")
-            return replace(lease_for_release, lease_ttl_sec=parsed_lease_ttl_sec)
+            return replace(
+                lease_for_release,
+                lease_ttl_sec=parsed_lease_ttl_sec,
+                seed_token=validated_seed_token,
+            )
         except (requests.RequestException, RuntimeError, ValueError) as exc:
             logger.warning("RFork planner seed acquisition failed: %s", exc)
             if lease_for_release is not None:
@@ -359,10 +373,22 @@ class RForkPlannerClient:
                 time.sleep(SEED_REMOVAL_RETRY_BACKOFF_SEC * (attempt + 1))
         return result
 
-    def report_seed_once(self, port: int, seed_ip: str | None = None) -> SeedReportResult:
+    def report_seed_once(
+        self,
+        port: int,
+        seed_ip: str | None = None,
+        *,
+        seed_token: str,
+    ) -> SeedReportResult:
         try:
             self._require_planner()
-            advertisement = SeedAdvertisement(seed_ip or get_ip(), port, self.tp_rank)
+            validated_seed_token = validate_seed_token(seed_token)
+            advertisement = SeedAdvertisement(
+                seed_ip or get_ip(),
+                port,
+                self.tp_rank,
+                seed_token=validated_seed_token,
+            )
             # Reserve identity before I/O so cleanup can remove a seed even when the response is lost.
             with self._advertisement_lock:
                 self.last_advertisement = advertisement
@@ -375,6 +401,7 @@ class RForkPlannerClient:
                         "SEED_PORT": str(advertisement.seed_port),
                         "SEED_RANK": str(advertisement.seed_rank),
                         "SEED_REFCNT": "0",
+                        SEED_TOKEN_HEADER: validated_seed_token,
                     }
                 ),
                 timeout=self.request_timeout_sec,
