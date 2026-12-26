@@ -1053,6 +1053,22 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if self.scheduler_config.enable_pp_boundary_overlap and vc.parallel_config.pipeline_parallel_size > 1:
+            from vllm.config.compilation import CUDAGraphMode
+
+            pc = vc.parallel_config
+            if (
+                pc.data_parallel_size != 1
+                or pc.distributed_executor_backend != "mp"
+                or pc.enable_fault_tolerance
+                or vc.model_config.enable_sleep_mode
+                or vc.speculative_config is not None
+                or vc.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            ):
+                raise ValueError(
+                    "enable_pp_boundary_overlap requires DP1, mp, cudagraph_mode=NONE, "
+                    "and no speculation, sleep mode or fault tolerance"
+                )
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None
@@ -2120,6 +2136,7 @@ class SchedulerConfig:
     """
 
     enable_balance_scheduling: bool = False
+    enable_pp_boundary_overlap: bool = Field(default=False, strict=True)
     recompute_scheduler_enable: bool = False
     decoder_append_prefill_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)

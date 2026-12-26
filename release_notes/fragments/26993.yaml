@@ -1,0 +1,4 @@
+pr: 26993
+entries:
+  - category: performance
+    text: Users running compatible models with pipeline parallelism on Ascend can opt in to persistent activation slots and communication overlap by setting scheduler_config.enable_pp_boundary_overlap to true in additional_config.

@@ -75,3 +75,30 @@ def test_qwen3_5_35b_dp2_tp2_ep_sp_full_decode_only_mtp3():
         assert all(output_ids and output_str.strip() for output_ids, output_str in outputs)
         assert "4" in outputs[0][1], f"unexpected arithmetic output: {outputs[0][1]!r}"
         del vllm_model
+
+
+def test_qwen3_5_35b_persistent_pp_with_chunked_prefill():
+    prompts = ["A long context about token scheduling. " * 150 + "Answer: ", "The capital of France is"]
+    with VllmRunner(
+        QWEN35_MOE_MODEL,
+        tensor_parallel_size=2,
+        pipeline_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        async_scheduling=False,
+        enable_chunked_prefill=True,
+        max_model_len=4096,
+        max_num_batched_tokens=256,
+        additional_config={
+            "enable_flashcomm1": False,
+            "scheduler_config": {"enable_pp_boundary_overlap": True},
+        },
+    ) as vllm_model:
+        outputs = vllm_model.generate_greedy(prompts, 4)
+    assert len(outputs) == len(prompts)
+    # VllmRunner prepends the input prompt to each completion.
+    for prompt, (_, text) in zip(prompts, outputs):
+        assert text.startswith(prompt)
+        assert text[len(prompt) :].strip(), f"No completion for prompt ending in {prompt[-32:]!r}"

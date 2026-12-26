@@ -111,6 +111,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.distributed.pp_boundary import PPBoundaryTransport
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -501,6 +502,15 @@ class NPUWorker(GPUWorker):
     def shutdown(self) -> None:
         from vllm_ascend.hisparse.urma_prefetch import has_active_resources
 
+        shutdown_error = None
+        if (transport := getattr(self, "_pp_boundary", None)) is not None:
+            try:
+                transport.close()
+                self._pp_boundary = None
+            except Exception as exc:
+                # A failed PP send must not prevent KV and model cleanup.
+                shutdown_error = exc
+
         if has_active_resources():
             from vllm_ascend.hisparse.urma_prefetch import shutdown
 
@@ -508,12 +518,14 @@ class NPUWorker(GPUWorker):
             shutdown()
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
-        engram_error = None
         if callable(close_engram):
             try:
                 close_engram()
             except Exception as exc:
-                engram_error = exc
+                if shutdown_error is None:
+                    shutdown_error = exc
+                else:
+                    logger.exception("Failed to close shared Engram during shutdown")
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
@@ -521,8 +533,8 @@ class NPUWorker(GPUWorker):
         # All runners must release their graphs before the static kernel barrier.
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
-        if engram_error is not None:
-            raise engram_error
+        if shutdown_error is not None:
+            raise shutdown_error
 
     def _release_static_kernel_runtime(self) -> None:
         world_group = get_world_group()
@@ -683,6 +695,10 @@ class NPUWorker(GPUWorker):
         # in ray scenario. see https://github.com/vllm-project/vllm/pull/26845
         # for more details
         self.device = self._init_device()
+        self._pp_boundary: PPBoundaryTransport | None = None
+        if get_ascend_config().scheduler_config.enable_pp_boundary_overlap is True and get_pp_group().world_size > 1:
+            with set_current_vllm_config(self.vllm_config):
+                self._pp_boundary = PPBoundaryTransport(get_pp_group())
         compilation = get_ascend_config().ascend_compilation_config
         static_kernel_compilation = "disabled"
         if compilation.enable_static_kernel:
@@ -813,11 +829,15 @@ class NPUWorker(GPUWorker):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
+        transport = getattr(self, "_pp_boundary", None)
+        slot_memory = transport.slot_memory_bytes if transport is not None else 0
         release_peak = None
         with (
             memory_profiling(
                 self.init_snapshot,
-                weights_memory=int(self.model_runner.model_memory_usage),
+                # The PP slot is already live when profiling snapshots the
+                # activation baseline, and was allocated after model loading.
+                weights_memory=int(self.model_runner.model_memory_usage) + slot_memory,
             ) as profile_result,
             set_current_vllm_config(self.vllm_config),
         ):
@@ -840,6 +860,7 @@ class NPUWorker(GPUWorker):
                 )
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
+        self._profiled_pp_slot_memory = slot_memory
         self.peak_activation_memory = profile_result.torch_peak_increase
         self.non_torch_memory = profile_result.non_torch_increase
 
@@ -905,6 +926,7 @@ class NPUWorker(GPUWorker):
                 handle.wait()
             self._pp_send_work = []
 
+        transport = getattr(self, "_pp_boundary", None)
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
@@ -912,9 +934,12 @@ class NPUWorker(GPUWorker):
                 all_gather_group = None
             else:
                 all_gather_group = get_tp_group()
-            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
-                all_gather_group=all_gather_group
-            )
+            if transport is not None:
+                tensor_dict, comm_handles, comm_postprocess = transport.recv(all_gather_group)
+            else:
+                tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
+                    all_gather_group=all_gather_group
+                )
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
@@ -938,10 +963,14 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
-        self._pp_send_work = get_pp_group().isend_tensor_dict(
-            output.tensors,
-            all_gather_group=all_gather_group,
-        )
+        if transport is not None:
+            if forward_pass:
+                transport.send(output.tensors, all_gather_group)
+        else:
+            self._pp_send_work = get_pp_group().isend_tensor_dict(
+                output.tensors,
+                all_gather_group=all_gather_group,
+            )
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.
@@ -985,6 +1014,9 @@ class NPUWorker(GPUWorker):
             else:
                 with context:
                     self.model_runner.load_model()
+
+        if (transport := getattr(self, "_pp_boundary", None)) is not None:
+            transport.reserve(self.model_runner.get_model(), self.vllm_config, self.device)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1195,11 +1227,15 @@ class NPUWorker(GPUWorker):
         # allocations (ACL context, HCCL buffers, driver layer, etc.).
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
+            pp_slot_memory = getattr(self, "_profiled_pp_slot_memory", 0)
             non_kv_before_capture = getattr(self, "_profiled_non_kv_memory", None)
             if non_kv_before_capture is None:
                 # Workers that override profiling may only expose the category totals.
                 non_kv_before_capture = (
-                    self.model_runner.model_memory_usage + self.peak_activation_memory + self.non_torch_memory
+                    self.model_runner.model_memory_usage
+                    + pp_slot_memory
+                    + self.peak_activation_memory
+                    + self.non_torch_memory
                 )
             non_kv_memory = non_kv_before_capture + npugraph_memory_bytes
             self.npugraph_memory_bytes = npugraph_memory_bytes
@@ -1213,7 +1249,8 @@ class NPUWorker(GPUWorker):
                 f"({self._get_gpu_memory_utilization()}, "
                 f"{format_gib(self.requested_memory)} GiB). "
                 f"Actual usage: {format_gib(self.model_runner.model_memory_usage)} GiB "
-                f"for weights, {format_gib(self.peak_activation_memory)} GiB for peak "
+                f"for weights, {format_gib(pp_slot_memory)} GiB for persistent PP sends, "
+                f"{format_gib(self.peak_activation_memory)} GiB for peak "
                 f"activation, {format_gib(self.non_torch_memory)} GiB for non-torch "
                 f"memory, {format_gib(npugraph_memory_bytes)} GiB for NPU graph memory. "
                 f"Non-KV memory used for sizing: {format_gib(non_kv_before_capture)} GiB before graph capture, "
