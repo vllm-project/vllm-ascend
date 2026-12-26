@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import re
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -104,6 +105,13 @@ DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
 DRAIN_QUEUED_SAVES_POLL_INTERVAL_S = 1.0
 
 
+# HDK driver builds report MAJOR.MINOR.PATCH.b<build> (e.g. 26.1.0.b083).
+# PEP 440 parses the trailing ".bNNN" as a beta pre-release, which sorts
+# BEFORE the final release and wrongly fails the >= 26.1.0 gate. The build
+# number is not a pre-release marker, so strip it before parsing.
+_HDK_BUILD_SUFFIX_RE = re.compile(r"\.b\d+$")
+
+
 def _get_hdk_version() -> Version | None:
     # The torch_npu DRIVER query can return an empty string on older drivers.
     try:
@@ -111,7 +119,7 @@ def _get_hdk_version() -> Version | None:
             for line in driver:
                 key, _, value = line.partition("=")
                 if key.strip() == "Version":
-                    return Version(value.strip())
+                    return Version(_HDK_BUILD_SUFFIX_RE.sub("", value.strip()))
     except (OSError, InvalidVersion):
         pass
     logger.warning("Cannot determine HDK version from driver/version.info. Keeping existing KV pool behavior.")

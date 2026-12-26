@@ -5827,7 +5827,7 @@ class TestLazyInitGate(unittest.TestCase):
         self.assertEqual(mixed.call_args.kwargs, plain.call_args.kwargs)
 
     def test_old_hdk_rejects_decode_pool_even_for_dense_models(self):
-        for version in ("26.0.rc2", "26.0.9", "26.1.rc1"):
+        for version in ("26.0.rc2", "26.0.9", "26.1.rc1", "26.0.9.b100"):
             with self.subTest(version=version), self.assertRaisesRegex(AssertionError, "Decode KV pooling"):
                 self._run_init_backend(False, False, "auto", role="kv_consumer", version=version)
 
@@ -5836,6 +5836,37 @@ class TestLazyInitGate(unittest.TestCase):
             with self.subTest(a5=a5, version=version):
                 backend = self._run_init_backend(True, False, "auto", role="kv_consumer", a5=a5, version=version)
                 self.assertFalse(backend.call_args.kwargs["lazy_init"])
+
+    def test_hdk_build_suffix_is_not_a_pre_release(self):
+        """Issue #26740: driver builds report MAJOR.MINOR.PATCH.b<build>.
+
+        PEP 440 parses ".b083" as beta 83 (a pre-release sorting BEFORE the
+        final release), which wrongly rejected decode KV pooling on a valid
+        HDK 26.1.0 build. The build suffix must not downgrade the version.
+        """
+        for version in ("26.1.0.b083", "26.1.0.b001", "26.2.0.b100", "26.10.0.b007"):
+            with self.subTest(version=version):
+                backend = self._run_init_backend(True, False, "auto", role="kv_consumer", version=version)
+                self.assertFalse(backend.call_args.kwargs["lazy_init"])
+
+    def test_get_hdk_version_parses_build_suffix(self):
+        from packaging.version import Version
+
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import _get_hdk_version
+
+        cases = {
+            "26.1.0.b083": Version("26.1.0"),
+            "26.1.0": Version("26.1.0"),
+            "26.0.rc2": Version("26.0rc2"),
+            "26.1.rc1": Version("26.1rc1"),
+            "25.5.1": Version("25.5.1"),
+        }
+        for raw, expected in cases.items():
+            driver = mock_open(read_data=f"Innerversion=99.0.0\nVersion={raw}\n")
+            with self.subTest(raw=raw), patch(self.PW + ".open", driver, create=True):
+                parsed = _get_hdk_version()
+                self.assertEqual(parsed, expected)
+                self.assertEqual(parsed >= Version("26.1.0"), expected >= Version("26.1.0"))
 
     def test_unknown_driver_keeps_model_gate(self):
         for version in ("", OSError("driver unavailable")):
