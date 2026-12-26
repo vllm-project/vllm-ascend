@@ -284,17 +284,26 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )
-    result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
+    result, original_groups, global_groups = _plan_native_dspark_groups(
+        config, layer_specs, target, draft, empty_pp_layers
+    )
     assert result.dspark_draft_only_group_ids == (0, 3)
+    assert result.kv_cache_groups[0].layer_names == []
+    assert result.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
     from vllm.v1.engine.core import plan_kv_cache
 
-    # Core constructs a fresh scheduler config without worker-specific attributes.
-    scheduler_plan = replace(result, kv_cache_tensors=[])
+    # Core keeps the global groups on the scheduler and projects only the workers.
+    scheduler_plan = replace(result, kv_cache_groups=global_groups, kv_cache_tensors=[])
     with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [result])):
-        scheduler_config, _ = plan_kv_cache(config, [{}], [0], scheduler_plan.kv_cache_groups)
+        scheduler_config, _ = plan_kv_cache(config, [{}], [0], global_groups)
     assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
-    assert scheduler_config.kv_cache_groups[0].layer_names == []
-    assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
+    assert scheduler_config.kv_cache_tensors == []
+    assert [group.kv_cache_specs for group in scheduler_config.kv_cache_groups] == [
+        {"draft-only": draft},
+        layer_specs,
+        {"target-only": target},
+        {"draft-hidden": draft},
+    ]
     assert result.kv_cache_groups == original_groups
 
     # A mixed group must retain target keys even when this PP stage has no
@@ -319,34 +328,6 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
             *draft_keys,
         ]
     assert scheduler.layerwise_keys.make_hit_check_keys.call_count == 2
-
-
-def _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_pp_layers):
-    from vllm_ascend.core import kv_cache_config_builder
-
-    kv_config = SimpleNamespace(
-        num_blocks=4,
-        hisparse_host_num_blocks=0,
-        kv_cache_groups=[
-            KVCacheGroupSpec([], draft, is_eagle_group=True),
-            KVCacheGroupSpec([] if empty_pp_layers else list(layer_specs), mixed, is_eagle_group=True),
-            KVCacheGroupSpec(["target-only"], target),
-            KVCacheGroupSpec([], UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={"draft": draft})),
-        ],
-    )
-    original_groups = copy.deepcopy(kv_config.kv_cache_groups)
-    with (
-        patch.object(kv_cache_config_builder, "is_deepseek_v41_cache", return_value=False),
-        patch.object(kv_cache_config_builder, "_get_glm5_next_cache_layout", return_value=None),
-        patch.object(kv_cache_config_builder, "_is_deepseek_v4_groups", return_value=False),
-        patch.object(
-            kv_cache_config_builder.DefaultKVCacheConfigBuilder,
-            "get_kv_cache_config_from_groups",
-            return_value=kv_config,
-        ),
-    ):
-        result = kv_cache_config_builder.get_ascend_kv_cache_config_from_groups(config, kv_config.kv_cache_groups, 0)
-    return result, original_groups
 
 
 def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers):
@@ -374,7 +355,7 @@ def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_laye
     planned = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=projected)
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=planned):
         result = builder.get_kv_cache_config_from_groups(config, projected, 4)
-    return result, before
+    return result, before, annotated
 
 
 def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
