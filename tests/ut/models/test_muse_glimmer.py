@@ -68,46 +68,82 @@ def test_can_pack_output_gate_ascend(tp_size, dtype, lora, quant, expected):
         assert ascend_mg._can_pack_output_gate_ascend(cfg) is expected
 
 
-def test_ascend_fused_sandwich_norm_delegates_to_npu_ops():
-    x = torch.randn(2, 8, dtype=torch.bfloat16)
-    residual = torch.randn(2, 8, dtype=torch.bfloat16)
-    post_w = torch.ones(8, dtype=torch.bfloat16)
-    pre_w = torch.ones(8, dtype=torch.bfloat16)
-    post_out = torch.randn(2, 8, dtype=torch.bfloat16)
-    y_out = torch.randn(2, 8, dtype=torch.bfloat16)
-    res_out = torch.randn(2, 8, dtype=torch.bfloat16)
-
-    mock_rms = MagicMock(return_value=(post_out, None))
-    mock_add_rms = MagicMock(return_value=(y_out, None, res_out))
-    with (
-        patch.object(ascend_mg.torch_npu, "npu_rms_norm", mock_rms, create=True),
-        patch.object(ascend_mg.torch_npu, "npu_add_rms_norm", mock_add_rms, create=True),
-    ):
-        y, r = ascend_mg._ascend_fused_sandwich_norm(x, residual, post_w, pre_w, 1e-8, 1e-5)
-
-    assert y is y_out
-    assert r is res_out
-    mock_rms.assert_called_once_with(x, post_w, 1e-8)
-    mock_add_rms.assert_called_once_with(post_out, residual, pre_w, 1e-5)
-
-
-def test_prebaked_rms_norm_forward_with_and_without_residual():
-    norm = SimpleNamespace(weight=torch.ones(8, dtype=torch.bfloat16), variance_epsilon=1e-5)
+def test_ascend_rms_norm_forward_uses_fp32_effective_weight():
+    raw_weight = torch.full((8,), 0.002, dtype=torch.bfloat16)
+    effective_weight = raw_weight.float() + 1.0
+    norm = SimpleNamespace(
+        weight=raw_weight,
+        _ascend_effective_weight=effective_weight,
+        variance_epsilon=1e-5,
+    )
     x = torch.randn(2, 8, dtype=torch.bfloat16)
     res = torch.randn(2, 8, dtype=torch.bfloat16)
     y1 = torch.randn(2, 8, dtype=torch.bfloat16)
     y2 = torch.randn(2, 8, dtype=torch.bfloat16)
-    r2 = torch.randn(2, 8, dtype=torch.bfloat16)
 
-    mock_rms = MagicMock(return_value=(y1, None))
-    mock_add_rms = MagicMock(return_value=(y2, None, r2))
-    with (
-        patch.object(ascend_mg.torch_npu, "npu_rms_norm", mock_rms, create=True),
-        patch.object(ascend_mg.torch_npu, "npu_add_rms_norm", mock_add_rms, create=True),
-    ):
-        assert ascend_mg._prebaked_rms_norm_forward(norm, x) is y1
-        out_y, out_r = ascend_mg._prebaked_rms_norm_forward(norm, x, res)
-        assert out_y is y2 and out_r is r2
+    mock_rms = MagicMock(side_effect=[(y1, None), (y2, None)])
+    with patch.object(ascend_mg.torch_npu, "npu_rms_norm", mock_rms, create=True):
+        assert ascend_mg._ascend_rms_norm_forward(norm, x) is y1
+        out_y, out_r = ascend_mg._ascend_rms_norm_forward(norm, x, res)
+        assert out_y is y2
+        assert torch.equal(out_r, x + res)
+
+    assert mock_rms.call_count == 2
+    first_call, second_call = mock_rms.call_args_list
+    assert first_call.args[1] is effective_weight
+    assert first_call.args[1].dtype == torch.float32
+    assert second_call.args[1] is effective_weight
+    assert torch.equal(second_call.args[0], x + res)
+
+
+def test_process_weights_after_loading_preserves_raw_weight_and_refreshes_on_reload():
+    class _DummyNorm(torch.nn.Module):
+        def __init__(self, value: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((8,), value, dtype=torch.bfloat16))
+            self.register_buffer(
+                "_ascend_effective_weight",
+                torch.ones(8, dtype=torch.float32),
+                persistent=False,
+            )
+
+    layer = torch.nn.Module()
+    for idx, norm_name in enumerate(ascend_mg._SANDWICH_NORM_NAMES):
+        setattr(layer, norm_name, _DummyNorm(0.002 * (idx + 1)))
+
+    model = ascend_mg.AscendMuseGlimmerForCausalLM.__new__(ascend_mg.AscendMuseGlimmerForCausalLM)
+    torch.nn.Module.__init__(model)
+    model._ascend_use_precomputed_norms = True
+    model.model = SimpleNamespace(layers=torch.nn.ModuleList([layer]))
+
+    # Initial post-load refresh: preserves raw BF16 parameter, builds FP32 (1 + w) buffer.
+    initial_ptrs = {
+        name: getattr(layer, name)._ascend_effective_weight.data_ptr() for name in ascend_mg._SANDWICH_NORM_NAMES
+    }
+    model.process_weights_after_loading()
+    for idx, norm_name in enumerate(ascend_mg._SANDWICH_NORM_NAMES):
+        norm = getattr(layer, norm_name)
+        expected_raw = torch.full((8,), 0.002 * (idx + 1), dtype=torch.bfloat16)
+        assert torch.equal(norm.weight, expected_raw)
+        assert norm._ascend_effective_weight.dtype == torch.float32
+        assert torch.equal(norm._ascend_effective_weight, expected_raw.float() + 1.0)
+        # In-place copy preserves buffer storage address for ACLGraph stability.
+        assert norm._ascend_effective_weight.data_ptr() == initial_ptrs[norm_name]
+        assert "_ascend_effective_weight" not in norm.state_dict()
+
+    # Simulated checkpoint-format reload with updated raw Gemma offsets.
+    with torch.no_grad():
+        for idx, norm_name in enumerate(ascend_mg._SANDWICH_NORM_NAMES):
+            getattr(layer, norm_name).weight.fill_(-0.25 * (idx + 1))
+
+    model.process_weights_after_loading()
+    for idx, norm_name in enumerate(ascend_mg._SANDWICH_NORM_NAMES):
+        norm = getattr(layer, norm_name)
+        expected_raw = torch.full((8,), -0.25 * (idx + 1), dtype=torch.bfloat16)
+        assert torch.equal(norm.weight, expected_raw)
+        assert norm._ascend_effective_weight.dtype == torch.float32
+        assert torch.equal(norm._ascend_effective_weight, expected_raw.float() + 1.0)
+        assert norm._ascend_effective_weight.data_ptr() == initial_ptrs[norm_name]
 
 
 def test_ascend_muse_attn_forward_merges_qk_norm():
@@ -137,11 +173,3 @@ def test_ascend_muse_attn_forward_merges_qk_norm():
     # Single merged npu_rms_norm call across (q_heads + kv_heads) = (2 + 1) * 2 tokens = 6 rows.
     mock_rms.assert_called_once()
     assert mock_rms.call_args.args[0].shape == (6, head_dim)
-
-
-def test_ascend_apply_packed_gate():
-    x = torch.tensor([[2.0, -4.0]], dtype=torch.bfloat16)
-    gate = torch.tensor([[0.0, 0.0]], dtype=torch.bfloat16)
-    out = ascend_mg._ascend_apply_packed_gate(x, gate)
-    expected = torch.sigmoid(gate) * x
-    assert torch.equal(out, expected)

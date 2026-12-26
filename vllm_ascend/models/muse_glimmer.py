@@ -17,15 +17,15 @@
 1. TP-aware packed QKVG projection (`qkv_proj` + `output_gate_proj` -> 1 GEMM
    whenever `num_key_value_heads % tp_size == 0`, e.g., Ascend A3 TP2),
    supporting both unquantized BF16 and uniform online quantization.
-2. Pre-baked `+1.0` GemmaRMSNorm weights + native AscendC `npu_add_rms_norm`
-   cross-layer sandwich norm fusion (eliminates 208 `weight.float() + 1.0` ops
-   and fuses 104 residual-add + RMSNorm pairs per decode step).
+2. Precomputed FP32 `(1.0 + weight)` derived scale buffers for the four
+   per-layer GemmaRMSNorm sandwich norms, refreshed in place on every load and
+   reload via `process_weights_after_loading` while keeping raw checkpoint
+   `weight` parameters untouched and retaining FP32 scaling semantics via
+   native `torch_npu.npu_rms_norm`.
 3. Merged Q+K weightless RMSNorm (`npu_rms_norm` on contiguous `[q, k]` slice)
    and absorption of `qk_scale_factor` into `Attention.impl.scale` (eliminates
    52 separate K-norm ops, 52 `q * scale` Muls ops, and 104 dtype casts per step).
 """
-
-from collections.abc import Iterable
 
 import torch
 import torch_npu
@@ -33,7 +33,6 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-from vllm.models.muse_glimmer.common import model as upstream_muse
 from vllm.models.muse_glimmer.common.model import MuseGlimmerForCausalLM, _text_config
 
 _SANDWICH_NORM_NAMES = (
@@ -44,37 +43,16 @@ _SANDWICH_NORM_NAMES = (
 )
 
 
-def _ascend_fused_sandwich_norm(
-    x: torch.Tensor,
-    residual: torch.Tensor,
-    post_weight: torch.Tensor,
-    pre_weight: torch.Tensor,
-    post_eps: float,
-    pre_eps: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fuse post-RMSNorm, residual add, and pre-RMSNorm using native AscendC kernels.
-
-    Expects `post_weight` and `pre_weight` to already have the Gemma `+1.0`
-    offset baked in at weight-loading time.
-    """
-    post_out, _ = torch_npu.npu_rms_norm(x, post_weight, post_eps)
-    y, _, residual_out = torch_npu.npu_add_rms_norm(post_out, residual, pre_weight, pre_eps)
-    return y, residual_out
-
-
-def _ascend_apply_packed_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    return torch.sigmoid(gate) * x
-
-
-def _prebaked_rms_norm_forward(
+def _ascend_rms_norm_forward(
     self,
     x: torch.Tensor,
     residual: torch.Tensor | None = None,
 ):
     if residual is not None:
-        y, _, residual_out = torch_npu.npu_add_rms_norm(x, residual, self.weight, self.variance_epsilon)
-        return y, residual_out
-    y, _ = torch_npu.npu_rms_norm(x, self.weight, self.variance_epsilon)
+        residual = x + residual
+        y, _ = torch_npu.npu_rms_norm(residual, self._ascend_effective_weight, self.variance_epsilon)
+        return y, residual
+    y, _ = torch_npu.npu_rms_norm(x, self._ascend_effective_weight, self.variance_epsilon)
     return y
 
 
@@ -135,23 +113,30 @@ class AscendMuseGlimmerForCausalLM(MuseGlimmerForCausalLM):
     """Muse Glimmer text & multimodal model with Ascend NPU native fusions."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-        upstream_muse.fused_sandwich_norm = _ascend_fused_sandwich_norm
-        upstream_muse.apply_packed_gate = _ascend_apply_packed_gate
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
-        self._ascend_norms_baked = False
         self.model.fuse_across_layers = False
         self.model.pack_output_gate = False
         is_bf16 = vllm_config.model_config.dtype == torch.bfloat16
+        self._ascend_use_precomputed_norms = is_bf16
 
-        # 1. Enable cross-layer sandwich norm fusion via native AscendC npu_add_rms_norm.
+        # 1. Precompute FP32 (1.0 + weight) buffers for sandwich GemmaRMSNorms
+        #    while preserving raw checkpoint `weight` parameters for reload.
         if is_bf16:
-            self.model.fuse_across_layers = True
             for layer in self.model.layers:
                 for norm_name in _SANDWICH_NORM_NAMES:
                     norm = getattr(layer, norm_name, None)
-                    if norm is not None:
-                        norm.forward = _prebaked_rms_norm_forward.__get__(norm, type(norm))
+                    if norm is not None and hasattr(norm, "weight"):
+                        norm.register_buffer(
+                            "_ascend_effective_weight",
+                            torch.ones(
+                                norm.weight.shape,
+                                dtype=torch.float32,
+                                device=norm.weight.device,
+                            ),
+                            persistent=False,
+                        )
+                        norm.forward = _ascend_rms_norm_forward.__get__(norm, type(norm))
 
         # 2. Enable TP-aware packed QKVG projection (qkv_proj + output_gate_proj -> 1 GEMM).
         pack_gate = _can_pack_output_gate_ascend(vllm_config)
@@ -190,14 +175,46 @@ class AscendMuseGlimmerForCausalLM(MuseGlimmerForCausalLM):
                 )
                 attn.forward = _ascend_muse_attn_forward.__get__(attn, type(attn))
 
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loaded = super().load_weights(weights)
-        if self.model.fuse_across_layers and not self._ascend_norms_baked:
-            with torch.no_grad():
-                for layer in self.model.layers:
-                    for norm_name in _SANDWICH_NORM_NAMES:
-                        norm = getattr(layer, norm_name, None)
-                        if norm is not None and hasattr(norm, "weight"):
-                            norm.weight.copy_((norm.weight.float() + 1.0).to(norm.weight.dtype))
-            self._ascend_norms_baked = True
-        return loaded
+    def process_weights_after_loading(self) -> None:
+        parent_hook = getattr(super(), "process_weights_after_loading", None)
+        if parent_hook is not None:
+            parent_hook()
+        if not self._ascend_use_precomputed_norms:
+            return
+        with torch.no_grad():
+            for layer in self.model.layers:
+                for norm_name in _SANDWICH_NORM_NAMES:
+                    norm = getattr(layer, norm_name, None)
+                    if norm is None or not hasattr(norm, "weight"):
+                        continue
+                    effective = norm.weight.float() + 1.0
+                    buf = getattr(norm, "_ascend_effective_weight", None)
+                    if (
+                        isinstance(buf, torch.Tensor)
+                        and not buf.is_meta
+                        and buf.shape == effective.shape
+                        and buf.dtype == effective.dtype
+                        and buf.device == effective.device
+                    ):
+                        buf.copy_(effective)
+                    else:
+                        norm.register_buffer(
+                            "_ascend_effective_weight",
+                            effective,
+                            persistent=False,
+                        )
+                attn = getattr(layer, "self_attn", None)
+                if attn is not None:
+                    qk_ones = getattr(attn, "_ascend_qk_ones", None)
+                    target_device = getattr(getattr(attn, "qkv_proj", None), "weight", None)
+                    if (
+                        isinstance(qk_ones, torch.Tensor)
+                        and target_device is not None
+                        and not target_device.is_meta
+                        and (qk_ones.is_meta or qk_ones.device != target_device.device)
+                    ):
+                        attn.register_buffer(
+                            "_ascend_qk_ones",
+                            torch.ones(attn.head_dim, dtype=torch.bfloat16, device=target_device.device),
+                            persistent=False,
+                        )
