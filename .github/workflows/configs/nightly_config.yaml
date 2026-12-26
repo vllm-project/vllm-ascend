@@ -35,10 +35,15 @@ a2:
         os: linux-aarch64-a2b3-2
         config_file_path: Qwen3.8-27B-w8a8-A2.yaml
         config_base_path: tests/SIT/cases/models/configs/Qwen
-        # nightly_recipe.py renders single-node, single-node PD and dual-node PD cases.
         run-on-recipe: true
   multi_node:
     test_config:
+      # Explicit pilot: /nightly GLM-5.3-Flash-W8A8-A2-2N
+      - name: GLM-5.3-Flash-W8A8-A2-2N
+        config_file_path: GLM-5.3-Flash-W8A8-A2-2N.yaml
+        config_base_path: tests/SIT/cases/models/configs/GLM
+        size: 2
+        run-on-recipe: true
   accuracy:
     nightly:
       - name: accuracy-group-1
