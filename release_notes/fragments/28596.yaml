@@ -1,0 +1,4 @@
+pr: 28596
+entries:
+  - category: dependency
+    text: Ascend images now use vLLM v0.36.0 by default.
