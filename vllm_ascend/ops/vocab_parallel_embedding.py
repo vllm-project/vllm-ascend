@@ -119,6 +119,11 @@ def mark_embedding_tp_serving_started() -> None:
     _EMBEDDING_TP_SERVING_STARTED = True
 
 
+def reset_embedding_tp_serving_started() -> None:
+    global _EMBEDDING_TP_SERVING_STARTED
+    _EMBEDDING_TP_SERVING_STARTED = False
+
+
 def _embedding_tp_serving_started() -> bool:
     return _EMBEDDING_TP_SERVING_STARTED
 

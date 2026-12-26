@@ -568,6 +568,14 @@ class NPUWorker(GPUWorker):
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.shutdown()
 
+        # A new engine built in this process must boot under the startup
+        # ceiling again; NPUWorker.shutdown() is this engine's end of life.
+        from vllm_ascend.ops.vocab_parallel_embedding import (
+            reset_embedding_tp_serving_started,
+        )
+
+        reset_embedding_tp_serving_started()
+
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
