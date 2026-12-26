@@ -12,7 +12,7 @@
   2. Load `req_state = req_state_idx[row * NUM_STEPS]`; return immediately without reading per-request state or writing outputs if `req_state < 0` (graph-padded slot).
   3. Load `temperature[req_state]`, `seeds[req_state]`, and strided `anchor_token_ids[row]`.
   4. For each step `0 .. NUM_STEPS - 1`, clamp codebook indices into `[0, vocab_size - 1]`, initialize `scores` from `unary_logits[row, step]`, and accumulate `sum_r (P[prev_token, r] * h[row, step, r]) * S[cand_ids, r]` in FP32 across tiles of `BLOCK_R <= 128`.
-  5. Apply greedy or Gumbel-max selection matching `_selector_walk_kernel_ascend`, store `scores` into `realized_scores[row, step]` and the selected token into `draft_tokens[row, step]`, and advance `prev_token`.
+  5. Apply greedy or Gumbel-max selection matching `_selector_walk_kernel_ascend` (clamping the selected candidate offset to `TOP_K - 1` so all-`-inf` rows never read beyond the step's candidates), store `scores` into `realized_scores[row, step]` and the selected token into `draft_tokens[row, step]`, and advance `prev_token`.
 - **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT Products. Validated on Atlas A3 (`Ascend910_9362`).
 
 ## Parameters
@@ -37,7 +37,7 @@
 ## Constraints
 
 - `vocab_size > 0`, `rank > 0`, `num_steps > 0`, and `top_k > 0`; `num_reqs == 0` is a no-op.
-- `realized_scores` must have unit inner stride (`stride(-1) == 1`); other tensor inputs are made inner-contiguous only if `stride(-1) != 1`, while `anchor_token_ids` and `draft_tokens` preserve arbitrary strides without copying.
+- `realized_scores` must have unit inner stride (`stride(-1) == 1`); 2D/3D tensor inputs are made inner-contiguous only if `stride(-1) != 1`, 1D vectors (`sample_pos`, `req_state_idx`, `temperature`, `seeds`) are made contiguous if needed, and `anchor_token_ids` and `draft_tokens` preserve arbitrary strides without copying.
 - Token IDs used to index the codebooks are clamped to `[0, vocab_size - 1]` so dummy warmup / graph-capture buffers cannot read out of bounds.
 - Compatible with eager execution and `CUDAGraphMode.FULL` ACLGraph capture/replay (`do_not_specialize` suppresses batch/stride/rank recompilation).
 

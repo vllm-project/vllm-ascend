@@ -4,9 +4,17 @@
 import pytest
 import torch
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.qwen3_dflash2 import _score_edges
 from vllm_ascend.ops.triton.spec_decode.dflash2_selector_walk import dflash2_fused_score_walk
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import _selector_walk_kernel_ascend
+
+
+@pytest.fixture(autouse=True)
+def _init_triton_props():
+    init_device_properties_triton()
 
 
 def _run_pytorch_greedy_reference(
@@ -85,6 +93,10 @@ def _run_triton_walk_reference(
     )
 
 
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
 @pytest.mark.parametrize(
     ("num_reqs", "rank", "top_k", "sample_probabilistic"),
     [
@@ -97,6 +109,7 @@ def _run_triton_walk_reference(
         (4, 256, 12, False),
     ],
 )
+@torch.inference_mode()
 def test_dflash2_fused_score_walk_matches_reference(
     num_reqs: int,
     rank: int,
@@ -189,3 +202,50 @@ def test_dflash2_fused_score_walk_matches_reference(
         assert torch.all(scores_fused[num_reqs - 1] == -99.0)
     valid_reqs = num_reqs - 1 if num_reqs >= 4 else num_reqs
     torch.testing.assert_close(scores_fused[:valid_reqs], scores_ref[:valid_reqs], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("sample_probabilistic", [False, True])
+@torch.inference_mode()
+def test_dflash2_fused_score_walk_all_neginf_and_nan_clamps_within_topk(sample_probabilistic: bool):
+    """All-(-inf) and all-NaN rows with non-power-of-two top_k=12 (< BLOCK_K=16) stay in bounds."""
+    device = torch.device("npu:0")
+    num_reqs, num_steps, top_k, rank, vocab_size = 2, 3, 12, 64, 256
+    pred_table = torch.zeros((vocab_size, rank), dtype=torch.bfloat16, device=device)
+    succ_table = torch.zeros((vocab_size, rank), dtype=torch.bfloat16, device=device)
+    # Place distinct sentinel IDs in each step so any index >= top_k reading the next step is caught.
+    candidate_ids = torch.arange(num_reqs * num_steps * top_k, dtype=torch.int64, device=device).reshape(
+        num_reqs, num_steps, top_k
+    )
+    unary_logits = torch.full((num_reqs, num_steps, top_k), -float("inf"), dtype=torch.float32, device=device)
+    unary_logits[1].fill_(float("nan"))
+    projected_hidden = torch.zeros((num_reqs, num_steps, rank), dtype=torch.bfloat16, device=device)
+    anchor_ids = torch.tensor([3, 7], dtype=torch.int64, device=device)
+    sample_pos = torch.arange(num_reqs * num_steps, dtype=torch.int64, device=device)
+    req_state_idx = torch.arange(num_reqs, dtype=torch.int32, device=device).repeat_interleave(num_steps)
+    temperature = torch.full((num_reqs,), 0.7, dtype=torch.float32, device=device)
+    seeds = torch.tensor([11, 29], dtype=torch.int64, device=device)
+    draft_tokens = torch.full((num_reqs, num_steps), -1, dtype=torch.int64, device=device)
+    realized_scores = torch.zeros((num_reqs, num_steps, top_k), dtype=torch.float32, device=device)
+
+    dflash2_fused_score_walk(
+        predecessor_codebook=pred_table,
+        successor_codebook=succ_table,
+        candidate_ids=candidate_ids,
+        unary_logits=unary_logits,
+        projected_hidden=projected_hidden,
+        anchor_token_ids=anchor_ids,
+        sample_pos=sample_pos,
+        req_state_idx=req_state_idx,
+        temperature=temperature,
+        seeds=seeds,
+        draft_tokens=draft_tokens,
+        realized_scores=realized_scores,
+        sample_probabilistic=sample_probabilistic,
+    )
+    torch.npu.synchronize()
+
+    assert torch.equal(draft_tokens, candidate_ids[:, :, 0])

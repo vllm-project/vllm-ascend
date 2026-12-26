@@ -906,14 +906,7 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     assert speculator._windowed_flashmla_builders == ()
 
 
-@pytest.mark.parametrize(
-    ("probabilistic", "watermarked", "adaptive"),
-    [(False, False, False), (True, False, True), (True, True, False)],
-)
-def test_dflash2_generate_draft_routes_fused_score_walk_and_watermarker_fallback(
-    monkeypatch, probabilistic, watermarked, adaptive
-):
-    # Shape guard and empty-batch short-circuit on CPU.
+def test_dflash2_fused_score_walk_empty_and_shape_validation():
     empty = torch.empty((0, 2, 4), dtype=torch.int64)
     assert (
         dflash2_fused_score_walk(
@@ -950,6 +943,14 @@ def test_dflash2_generate_draft_routes_fused_score_walk_and_watermarker_fallback
             sample_probabilistic=False,
         )
 
+
+@pytest.mark.parametrize(
+    ("probabilistic", "watermarked", "adaptive"),
+    [(False, False, False), (True, False, True), (True, True, False)],
+)
+def test_dflash2_generate_draft_routes_fused_score_walk_and_watermarker_fallback(
+    monkeypatch, probabilistic, watermarked, adaptive
+):
     speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
     speculator.device = SimpleNamespace(type="npu")
     speculator.num_speculative_steps = 2
