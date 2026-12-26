@@ -63,6 +63,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
     declared_kwarg,
 )
+from vllm_ascend.device.hardware_profile import AscendDeviceType, get_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     get_deepseek_v41_kv_cache_config,
@@ -884,6 +885,7 @@ def test_scatter_cache_sk_consumes_prepared_coordinates_and_preserves_stride(
         scatter,
         raising=False,
     )
+    monkeypatch.setattr(dsa_v41, "_sk_cache_store_supported", lambda: True)
     scatter_cache_sk(cache, indices, values)
 
     var, actual_indices, updates = calls[0]
@@ -894,10 +896,103 @@ def test_scatter_cache_sk_consumes_prepared_coordinates_and_preserves_stride(
     assert updates.tolist() == [[9.0, 9.0], [7.0, 8.0]]
 
 
+def test_scatter_cache_sk_reinterprets_byte_planes(monkeypatch):
+    cache = torch.zeros((1, 4, 1, 2), dtype=torch.float8_e4m3fn)
+    values = torch.zeros((2, 2), dtype=torch.float8_e4m3fn)
+    values.view(torch.uint8).copy_(torch.tensor([[5, 6], [7, 8]], dtype=torch.uint8))
+    indices = torch.tensor([[-1, -1], [0, 3]], dtype=torch.int32)
+    calls = []
+
+    def scatter(var, indices, updates):
+        calls.append((var, indices, updates))
+
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "npu_scatter_nd_update_sk",
+        scatter,
+        raising=False,
+    )
+    monkeypatch.setattr(dsa_v41, "_sk_cache_store_supported", lambda: True)
+    scatter_cache_sk(cache, indices, values)
+
+    var, actual_indices, updates = calls[0]
+    assert var.dtype == updates.dtype == torch.int8
+    torch.testing.assert_close(updates.view(torch.uint8), values.view(torch.uint8))
+    assert actual_indices.data_ptr() == indices.data_ptr()
+
+
+def test_scatter_cache_sk_falls_back_when_kernel_is_unavailable(monkeypatch):
+    cache = torch.zeros((1, 4, 1, 2), dtype=torch.float8_e4m3fn)
+    values = torch.zeros((2, 2), dtype=torch.float8_e4m3fn)
+    values.view(torch.uint8).copy_(torch.tensor([[5, 6], [7, 8]], dtype=torch.uint8))
+    indices = torch.tensor([[-1, -1], [0, 3]], dtype=torch.int32)
+    calls = []
+
+    def fallback(store, updates, slots):
+        calls.append((store, updates, slots))
+
+    monkeypatch.setattr(dsa_v41, "_sk_cache_store_supported", lambda: False)
+    monkeypatch.setattr(dsa_v41, "write_dsa_cache", fallback)
+    scatter_cache_sk(cache, indices, values)
+
+    store, updates, slots = calls[0]
+    assert store.dtype == updates.dtype == torch.int8
+    torch.testing.assert_close(store.view(torch.uint8), cache.view(torch.uint8))
+    torch.testing.assert_close(updates.view(torch.uint8), values.view(torch.uint8))
+    assert slots.data_ptr() == indices.data_ptr()
+
+
 def test_compression_slot_mapping():
     slots = torch.tensor([-1, 0, 1, 62, 63, 320, 321, 383])
     assert compressed_slot_mapping(slots, 2).tolist() == [-1, -1, 0, -1, 31, -1, 160, 191]
     assert torch.equal(compressed_slot_mapping(slots, 1), slots)
+
+
+def test_reserved_null_page_slots_are_skipped():
+    slots = torch.tensor([-1, 0, 31, 32, 100], dtype=torch.int64)
+
+    assert dsa_v41._skip_null_page_slots(slots, 32).tolist() == [-1, -1, -1, 32, 100]
+
+
+def test_compressed_slot_coordinates_skip_the_reserved_page():
+    class _ReplayViews:
+        def __init__(self):
+            self.slots = torch.full((2, 2), -1, dtype=torch.int32)
+            self.flat = torch.full((2,), -1, dtype=torch.int64)
+
+        def get(self, key, num_tokens):
+            return self.slots[:num_tokens], self.flat[:num_tokens]
+
+    views = _ReplayViews()
+    builder = SimpleNamespace(
+        _uses_a5_packed_cache=False,
+        _device_backend=None,
+        _slot_mapping_2d=views.slots,
+        _flat_slot_mapping=views.flat,
+        _packed_slot_replay_views=views,
+        common_v41_metadata={},
+    )
+    request = SimpleNamespace(
+        cache_kind="long_kv",
+        compress_ratio=2,
+        storage_block_size=4,
+        is_compressor_state=False,
+        num_input_tokens=2,
+        num_actual_reqs=1,
+        num_actual_tokens=2,
+        positions=torch.tensor([1, 1]),
+    )
+    common = SimpleNamespace(
+        slot_mapping=torch.tensor([7, 9]),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+    )
+    profile = replace(get_hardware_profile(AscendDeviceType.A5), smla_quant_mode=4)
+
+    with patch("vllm_ascend.attention.dsa_v41.get_current_hardware_profile", return_value=profile):
+        AscendDSAV41MetadataBuilder._build_cache_slots(builder, common, request)
+
+    assert request.slot_mapping.tolist() == [[-1, -1], [1, 0]]
+    assert request.flat_slot_mapping.tolist() == [-1, 4]
 
 
 def test_candidate_blocks_pin_partial_tail_and_drop_unreachable_blocks():
@@ -919,6 +1014,13 @@ def test_sparse_indices_are_padded_for_native_mla():
     padded = pad_sparse_indices(selected, 4)
     assert padded.shape == (2, 1, 4)
     assert padded.tolist() == [[[2, 7, -1, -1]], [[1, -1, -1, -1]]]
+
+
+def test_sparse_indices_pin_invalid_entries_for_explicit_contract():
+    selected = torch.tensor([[2, 7], [1, -1]], dtype=torch.int32)
+    padded = pad_sparse_indices(selected, 4, zero_sentinel=True)
+    assert padded.shape == (2, 1, 4)
+    assert padded.tolist() == [[[2, 7, 0, 0]], [[1, 0, 0, 0]]]
 
 
 def test_state_metadata_disables_ordinary_token_slots(config, runtime):

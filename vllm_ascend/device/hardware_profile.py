@@ -256,6 +256,9 @@ class HardwareCapability(Enum):
     # Route DeepSeek-V4.1 mHC pre/post through the delivered mhc_pre_sinkhorn
     # (outFlag=True) and mhc_post operators.
     MHC_V41_DELIVERED = auto()
+    # Keep padded query_start_loc tails strictly increasing so full graphs
+    # preserve TND's ``q_rows == query_start_loc[-1]`` invariant.
+    INCREASING_QUERY_START_LOC_PAD = auto()
     # Route text-only DeepSeek-V4 hash gating through PyTorch Adapter (PTA)
     # torch_npu.npu_moe_gating_top_k while keeping VL/EPLB on the custom op.
     MOE_GATING_TOP_K_HASH_PTA = auto()

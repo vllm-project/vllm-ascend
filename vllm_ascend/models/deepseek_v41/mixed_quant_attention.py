@@ -80,7 +80,7 @@ def _qli(
         query_scale,
     )
     common["layout_k"] = "PA_BBND"
-    indices, _, candidate_out, candidate_length = ops.quant_lightning_indexer(
+    result = ops.quant_lightning_indexer(
         q,
         k,
         w,
@@ -92,6 +92,13 @@ def _qli(
         candidate_block_size=(candidate_block_size if is_candidate_source else -1),
         **common,
     )
+    if len(result) == 4:
+        indices, _, candidate_out, candidate_length = result
+    else:
+        # Older delivered packages return only (indices, values).
+        indices, _ = result
+        candidate_out = candidates
+        candidate_length = candidate_lengths
     if is_candidate_source:
         candidate_lengths.copy_(candidate_length)
     selected = prepare_indexer_indices(

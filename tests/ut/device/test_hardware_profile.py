@@ -374,6 +374,7 @@ def test_dsv41_mode4_contracts_are_opt_in() -> None:
         profile = get_hardware_profile(device_type)
         assert profile.smla_quant_mode == 1
         assert not profile.supports(HardwareCapability.MHC_V41_DELIVERED)
+        assert not profile.supports(HardwareCapability.INCREASING_QUERY_START_LOC_PAD)
 
 
 @pytest.mark.parametrize(
