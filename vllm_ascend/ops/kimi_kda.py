@@ -10,7 +10,7 @@ from einops import rearrange
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.distributed import divide
+from vllm.distributed import divide, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -485,6 +485,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
+            head_parallel_group=get_pcp_group() if self.tp_size == self.pcp_size else None,
         )
 
     def _head_weight_loader(self, param, loaded_weight) -> None:
@@ -521,6 +522,23 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             return self._forward_local_tp(hidden_states)
         if self.pcp_size > 1:
             hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, self.pcp_size, self.prefix)
+            # With TP=1 the combined head group is exactly the PCP group.
+            # Return rank-local rows directly, without a second local scatter.
+            if self.uses_mixed_projection and self.tp_size == self.pcp_size:
+                layers = get_forward_context().attn_metadata
+                metadata = layers.get(self.prefix) if isinstance(layers, dict) else None
+                idx = getattr(metadata, "pcp_scatter_idx", None)
+                mask = getattr(metadata, "pcp_scatter_mask", None)
+                if (
+                    idx is not None
+                    and mask is not None
+                    and metadata.num_prefills > 0
+                    and metadata.num_decodes == 0
+                    and metadata.num_spec_decodes == 0
+                    and idx.numel() == hidden_states.size(0)
+                    and self.o_proj.can_reduce_scatter_rows(idx.numel())
+                ):
+                    return self._forward_projections(hidden_states, positions, scatter_idx=idx, scatter_mask=mask)
         output = self._forward_projections(hidden_states, positions)
         if self.pcp_size > 1:
             output = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_size, self.prefix)
@@ -665,7 +683,14 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         projected = self.o_proj(core_out.reshape(capacity, -1))[0]
         return projected[: hidden.shape[0]]
 
-    def _forward_projections(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def _forward_projections(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        scatter_idx: torch.Tensor | None = None,
+        scatter_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if self.uses_mixed_projection:
             num_tokens = hidden_states.size(0)
             mixed_qkv, beta, g1, g2 = self._run_overlapped_qkv_bfg(hidden_states)
@@ -683,6 +708,8 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
                 beta_is_preprocessed=not self.use_recoverssm,
             )
             core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
+            if scatter_idx is not None:
+                return self.o_proj(core_attn_out, scatter_idx=scatter_idx, scatter_mask=scatter_mask)[0]
             return self.o_proj(core_attn_out)[0]
         return super().forward(hidden_states, positions)
 
