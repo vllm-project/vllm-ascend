@@ -1,0 +1,8 @@
+pr: 28357
+entries:
+  - category: bugfix
+    text: >-
+      Fixed garbled or repeated output on the first request that triggers
+      static-kernel capture when fused MC2 is enabled, by isolating the
+      capture-time padding mask cache from the eager forward. No configuration
+      change is required.

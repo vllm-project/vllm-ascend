@@ -211,6 +211,29 @@ class TestPrepareAndFinalize(unittest.TestCase):
         # The reserved buffer is shared across steps and must stay untouched.
         self.assertEqual(reserved.tolist(), [True] * 6 + [False] * 2)
 
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=1)
+    @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank", return_value=0)
+    def test_mc2_runner_padding_mask_separates_capture_from_eager(self, mock_tp_rank, mock_tp_size):
+        # During graph capture the AND result is recorded but not executed, so
+        # it must not be reused by the eager forward that follows a host-only
+        # capture (static-kernel dump). Layers within one capture still share it.
+        is_padding = torch.tensor([False, False, True])
+        context = self._runner_padding_context(torch.tensor([True, True, True, False]), 4, is_padding)
+        with patch.object(torch.npu, "is_current_stream_capturing", return_value=True):
+            captured = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
+            captured_again = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
+        self.assertEqual(captured.mc2_mask.tolist(), [True, True, False, False])
+        self.assertIs(captured_again.mc2_mask, captured.mc2_mask)
+        # Outside capture the per-forward cache is still populated and reused,
+        # and does not hand back the tensor cached during capture.
+        with patch.object(torch.npu, "is_current_stream_capturing", return_value=False):
+            eager = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
+            again = PrepareAndFinalizeWithMC2(self.moe_config).prepare(torch.randn(3, 8), torch.randn(3, 2))
+        self.assertEqual(eager.mc2_mask.tolist(), [True, True, False, False])
+        self.assertIsNot(eager.mc2_mask, captured.mc2_mask)
+        self.assertIs(eager.mc2_mask, again.mc2_mask)
+        self.assertIn(_MC2_RUNNER_PADDING_MASK_KEY, context.additional_kwargs)
+
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_world_size", return_value=4)
     @patch("vllm_ascend.ops.fused_moe.prepare_finalize.get_tensor_model_parallel_rank")
     def test_mc2_sp_masks_runner_padding(self, mock_tp_rank, mock_tp_size):
