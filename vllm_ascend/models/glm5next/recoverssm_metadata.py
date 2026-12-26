@@ -203,14 +203,20 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
 
+    def invalidate_recoverssm_context(self) -> None:
+        # KV initialization can reuse this builder with new page and record addresses.
+        self.recoverssm_context = None
+
     def _get_recoverssm_context(self) -> KDARecoverSSMCommitContext:
         if self.recoverssm_context is not None:
             return self.recoverssm_context
 
         forward_context = self.vllm_config.compilation_config.static_forward_context
         layers = [forward_context[name] for name in self.layer_names]
+        binding = getattr(layers[0], "kda_verify", None)
         self.recoverssm_context = KDARecoverSSMCommitContext.create(
             layers,
+            tilelang_commit=binding.commit if binding is not None else None,
             spec_query_len=1 + self.vllm_config.num_speculative_tokens,
             max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
         )
