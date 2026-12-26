@@ -33,6 +33,7 @@ from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_recurrent_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
@@ -42,6 +43,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+import vllm_ascend.envs as envs
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -407,6 +409,128 @@ def _rearrange_decode_qkv(
     )
 
 
+def _gdn_fused_inproj_eligible(attn: nn.Module, qkvz: nn.Module, ba: nn.Module, quant_method_cls) -> bool:
+    if getattr(attn, "gqa_interleaved_layout", True) or hasattr(attn, "in_proj_qkv"):
+        return False
+    if getattr(attn, "disable_tp_for_ba_proj", False):
+        return False
+    if not getattr(attn, "use_packed_gdn", False):
+        return False
+    vllm_config = getattr(attn, "vllm_config", None)
+    if getattr(vllm_config, "lora_config", None) is not None:
+        return False
+    if hasattr(qkvz, "base_layer") or hasattr(ba, "base_layer"):
+        return False
+    if getattr(qkvz, "bias", None) is not None or getattr(ba, "bias", None) is not None:
+        return False
+    if not isinstance(getattr(qkvz, "quant_method", None), quant_method_cls):
+        return False
+    return isinstance(getattr(ba, "quant_method", None), quant_method_cls)
+
+
+def _gdn_weight_is_nd_contiguous_bf16(weight: torch.Tensor) -> bool:
+    if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or weight.is_meta:
+        return False
+    if weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+        return False
+    if weight.device.type == "npu":
+        from vllm_ascend.utils import is_internal_npu_format
+
+        if is_internal_npu_format(weight):
+            return False
+    return True
+
+
+def _gdn_weight_views_share_fused_storage(
+    fused: torch.Tensor,
+    qkvz_weight: torch.Tensor,
+    ba_weight: torch.Tensor,
+    split: int,
+) -> bool:
+    row_bytes = fused.shape[1] * fused.element_size()
+    return (
+        fused.is_contiguous()
+        and qkvz_weight.is_contiguous()
+        and ba_weight.is_contiguous()
+        and qkvz_weight.stride() == fused.stride()
+        and ba_weight.stride() == fused.stride()
+        and qkvz_weight.data_ptr() == fused.data_ptr()
+        and ba_weight.data_ptr() == fused.data_ptr() + split * row_bytes
+    )
+
+
+def fuse_gdn_input_projections(model: nn.Module) -> int:
+    """Fuse GDN packed qkvz/ba input projections into one shared weight buffer.
+
+    The linear modules keep their original parameter names and metadata for
+    checkpoint loading and reload, while both parameters become row views into
+    a single buffer so the forward path can issue one GEMM. Returns the number
+    of layers whose projections are fused or refreshed.
+    """
+    # The prefetch offloader rebinds registered parameters to NPU staging
+    # buffers, but cannot manage the fused shared weight attribute.
+    if not isinstance(get_offloader(), NoopOffloader):
+        return 0
+    if envs.VLLM_ASCEND_DISABLE_GDN_FUSED_INPROJ:
+        return 0
+    if get_pcp_group().world_size > 1:
+        return 0
+    from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+    fused_count = 0
+    for layer in getattr(model, "layers", ()):
+        attn = getattr(layer, "linear_attn", None)
+        if attn is None:
+            continue
+        qkvz = getattr(attn, "in_proj_qkvz", None)
+        ba = getattr(attn, "in_proj_ba", None)
+        if qkvz is None or ba is None:
+            continue
+        if not _gdn_fused_inproj_eligible(attn, qkvz, ba, AscendUnquantizedLinearMethod):
+            continue
+        qkvz_weight = getattr(qkvz, "weight", None)
+        ba_weight = getattr(ba, "weight", None)
+        if qkvz_weight is None or ba_weight is None:
+            continue
+        if not (_gdn_weight_is_nd_contiguous_bf16(qkvz_weight) and _gdn_weight_is_nd_contiguous_bf16(ba_weight)):
+            continue
+        if qkvz_weight.shape[1] != ba_weight.shape[1] or qkvz_weight.device != ba_weight.device:
+            continue
+        split = int(qkvz_weight.shape[0])
+        fused = getattr(attn, "_gdn_fused_in_proj_weight", None)
+        if fused is None:
+            merged = torch.cat([qkvz_weight.detach(), ba_weight.detach()], dim=0).contiguous()
+            qkvz_view = merged[:split]
+            ba_view = merged[split:]
+            qkvz.weight.data = qkvz_view
+            ba.weight.data = ba_view
+            qkvz.skip_weight_nz_conversion = True
+            ba.skip_weight_nz_conversion = True
+            attn._gdn_fused_in_proj_weight = merged
+            attn._gdn_fused_in_proj_split = split
+            fused_count += 1
+            continue
+        if (
+            fused.shape != (split + int(ba_weight.shape[0]), qkvz_weight.shape[1])
+            or fused.dtype != qkvz_weight.dtype
+            or not fused.is_contiguous()
+            or split != getattr(attn, "_gdn_fused_in_proj_split", split)
+        ):
+            continue
+        if _gdn_weight_views_share_fused_storage(fused, qkvz_weight, ba_weight, split):
+            fused_count += 1
+            continue
+        with torch.no_grad():
+            fused[:split].copy_(qkvz_weight)
+            fused[split:].copy_(ba_weight)
+        qkvz.weight.data = fused[:split]
+        ba.weight.data = fused[split:]
+        qkvz.skip_weight_nz_conversion = True
+        ba.skip_weight_nz_conversion = True
+        fused_count += 1
+    return fused_count
+
+
 class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
     @torch.no_grad()
     def _pack_conv_weights(self) -> None:
@@ -609,7 +733,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             b = b.contiguous()
             a = a.contiguous()
         else:
-            if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
+            fused_weight = getattr(self, "_gdn_fused_in_proj_weight", None)
+            if fused_weight is not None:
+                projected = torch.ops.vllm.unquantized_gemm(hidden_states, fused_weight, None)
+                split = self._gdn_fused_in_proj_split
+                packed_qkvz = projected[:, :split]
+                packed_ba = projected[:, split:]
+                num_tokens = packed_qkvz.size(0)
+            elif not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
                 if torch.compiler.is_compiling():
                     # Stream/event lifetime operations are eager-only and cannot
                     # be represented in the FX graph used for ACLGraph capture.

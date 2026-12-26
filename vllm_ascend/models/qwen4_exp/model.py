@@ -216,6 +216,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
             parent_hook()
+        from vllm_ascend.attention.gdn import fuse_gdn_input_projections
+
+        fuse_gdn_input_projections(self)
         prepare_model_textgr_weights(self)
 
     def _apply(self, fn: "Callable[[Tensor], Tensor]", recurse: bool = True) -> Self:

@@ -25,12 +25,18 @@ from vllm.model_executor.model_loader.reload import (
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
+from vllm.model_executor.model_loader.reload.direct import (
+    begin_direct_reload,
+    record_checkpoint_layout,
+)
+from vllm.model_executor.offloader.base import NoopOffloader
 
 from vllm_ascend.attention.gdn import (
     _PACKED_CONV_WEIGHT_NAME,
     _get_base_conv1d,
     _get_packed_conv_weights,
     _split_head_first_conv_output,
+    fuse_gdn_input_projections,
     initialize_packed_conv_weight,
 )
 
@@ -163,3 +169,176 @@ def test_head_first_conv_split_preserves_values_and_token_axis():
             assert result.untyped_storage().data_ptr() == head_first.untyped_storage().data_ptr()
             # The public view keeps tokens on the sequence axis.
             torch.testing.assert_close(result[:, 2:], reference[:, 2:])
+
+
+class _FakeUnquantizedLinearMethod:
+    pass
+
+
+def _make_fused_gdn_projection(weight: torch.Tensor) -> nn.Module:
+    projection = nn.Module()
+    projection.weight = nn.Parameter(weight.clone())
+    projection.bias = None
+    projection.quant_method = _FakeUnquantizedLinearMethod()
+    projection.skip_weight_nz_conversion = False
+    return projection
+
+
+def _make_fused_gdn_model(qkvz_rows: int = 6, ba_rows: int = 2, hidden: int = 4):
+    attn = nn.Module()
+    attn.gqa_interleaved_layout = False
+    attn.disable_tp_for_ba_proj = False
+    attn.use_packed_gdn = True
+    attn.in_proj_qkvz = _make_fused_gdn_projection(
+        torch.arange(qkvz_rows * hidden, dtype=torch.bfloat16).reshape(qkvz_rows, hidden)
+    )
+    attn.in_proj_ba = _make_fused_gdn_projection(
+        torch.arange(ba_rows * hidden, dtype=torch.bfloat16).reshape(ba_rows, hidden) + 100
+    )
+    layer = nn.Module()
+    layer.linear_attn = attn
+    model = nn.Module()
+    model.layers = nn.ModuleList([layer])
+    return model, attn
+
+
+def _patch_fused_gdn_test(monkeypatch) -> None:
+    monkeypatch.setattr("vllm_ascend.ops.linear.AscendUnquantizedLinearMethod", _FakeUnquantizedLinearMethod)
+    monkeypatch.setattr("vllm_ascend.attention.gdn.get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr("vllm_ascend.attention.gdn.get_offloader", lambda: NoopOffloader())
+    monkeypatch.delenv("VLLM_ASCEND_DISABLE_GDN_FUSED_INPROJ", raising=False)
+
+
+def test_fuse_gdn_input_projections_shares_one_weight_storage(monkeypatch):
+    _patch_fused_gdn_test(monkeypatch)
+    model, attn = _make_fused_gdn_model()
+    expected_qkvz = attn.in_proj_qkvz.weight.detach().clone()
+    expected_ba = attn.in_proj_ba.weight.detach().clone()
+
+    assert fuse_gdn_input_projections(model) == 1
+
+    fused = attn._gdn_fused_in_proj_weight
+    assert fused.shape == (8, 4)
+    assert attn._gdn_fused_in_proj_split == 6
+    assert attn.in_proj_qkvz.weight.untyped_storage().data_ptr() == fused.untyped_storage().data_ptr()
+    assert attn.in_proj_ba.weight.untyped_storage().data_ptr() == fused.untyped_storage().data_ptr()
+    assert attn.in_proj_qkvz.weight.data_ptr() == fused.data_ptr()
+    assert attn.in_proj_ba.weight.data_ptr() == fused.data_ptr() + 6 * 4 * fused.element_size()
+    torch.testing.assert_close(attn.in_proj_qkvz.weight, expected_qkvz)
+    torch.testing.assert_close(attn.in_proj_ba.weight, expected_ba)
+    assert attn.in_proj_qkvz.skip_weight_nz_conversion
+    assert attn.in_proj_ba.skip_weight_nz_conversion
+    assert set(model.state_dict()) == {
+        "layers.0.linear_attn.in_proj_qkvz.weight",
+        "layers.0.linear_attn.in_proj_ba.weight",
+    }
+
+
+def test_fuse_gdn_input_projections_respects_guards(monkeypatch):
+    _patch_fused_gdn_test(monkeypatch)
+
+    def assert_skipped(mutate, *, env: str | None = None, pcp_world: int = 1):
+        model, attn = _make_fused_gdn_model()
+        mutate(attn)
+        monkeypatch.setattr("vllm_ascend.attention.gdn.get_pcp_group", lambda: SimpleNamespace(world_size=pcp_world))
+        if env is None:
+            monkeypatch.delenv("VLLM_ASCEND_DISABLE_GDN_FUSED_INPROJ", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_ASCEND_DISABLE_GDN_FUSED_INPROJ", env)
+        assert fuse_gdn_input_projections(model) == 0
+        assert not hasattr(attn, "_gdn_fused_in_proj_weight")
+
+    assert_skipped(lambda attn: setattr(attn, "disable_tp_for_ba_proj", True))
+    assert_skipped(lambda attn: setattr(attn, "gqa_interleaved_layout", True))
+    assert_skipped(lambda attn: setattr(attn, "use_packed_gdn", False))
+    assert_skipped(lambda attn: setattr(attn, "vllm_config", SimpleNamespace(lora_config=object())))
+    assert_skipped(lambda attn: setattr(attn.in_proj_qkvz, "base_layer", nn.Module()))
+    assert_skipped(lambda attn: setattr(attn.in_proj_ba, "bias", nn.Parameter(torch.zeros(2, dtype=torch.bfloat16))))
+    assert_skipped(lambda attn: setattr(attn.in_proj_qkvz, "quant_method", object()))
+    assert_skipped(
+        lambda attn: setattr(
+            attn.in_proj_qkvz, "weight", nn.Parameter(attn.in_proj_qkvz.weight.detach().to(torch.float16))
+        )
+    )
+    assert_skipped(lambda attn: None, env="1")
+    assert_skipped(lambda attn: None, pcp_world=2)
+
+
+def test_fuse_gdn_input_projections_skips_with_active_offloader(monkeypatch):
+    _patch_fused_gdn_test(monkeypatch)
+    monkeypatch.setattr("vllm_ascend.attention.gdn.get_offloader", lambda: object())
+    model, attn = _make_fused_gdn_model()
+
+    assert fuse_gdn_input_projections(model) == 0
+    assert not hasattr(attn, "_gdn_fused_in_proj_weight")
+
+
+def test_fuse_gdn_input_projections_refreshes_replaced_weights(monkeypatch):
+    _patch_fused_gdn_test(monkeypatch)
+    model, attn = _make_fused_gdn_model()
+    assert fuse_gdn_input_projections(model) == 1
+    fused = attn._gdn_fused_in_proj_weight
+    fused_ptr = fused.data_ptr()
+    replacement_qkvz = torch.full((6, 4), 7.0, dtype=torch.bfloat16)
+    replacement_ba = torch.full((2, 4), 9.0, dtype=torch.bfloat16)
+    attn.in_proj_qkvz.weight = nn.Parameter(replacement_qkvz)
+    attn.in_proj_ba.weight = nn.Parameter(replacement_ba)
+
+    assert fuse_gdn_input_projections(model) == 1
+
+    assert attn._gdn_fused_in_proj_weight is fused
+    assert fused.data_ptr() == fused_ptr
+    assert attn.in_proj_qkvz.weight.data_ptr() == fused_ptr
+    torch.testing.assert_close(fused[:6], replacement_qkvz)
+    torch.testing.assert_close(fused[6:], replacement_ba)
+
+
+def test_fuse_gdn_input_projections_survives_layerwise_reload(monkeypatch):
+    _patch_fused_gdn_test(monkeypatch)
+    model, attn = _make_fused_gdn_model()
+    record_metadata_for_reloading(model)
+    assert fuse_gdn_input_projections(model) == 1
+    fused = attn._gdn_fused_in_proj_weight
+    fused_ptr = fused.data_ptr()
+    qkvz_ptr = attn.in_proj_qkvz.weight.data_ptr()
+    ba_ptr = attn.in_proj_ba.weight.data_ptr()
+    loaded_qkvz = torch.full((6, 4), -3.0, dtype=torch.bfloat16)
+    loaded_ba = torch.full((2, 4), 5.0, dtype=torch.bfloat16)
+
+    initialize_layerwise_reload(model)
+    attn.in_proj_qkvz.weight.weight_loader(attn.in_proj_qkvz.weight, loaded_qkvz)
+    attn.in_proj_ba.weight.weight_loader(attn.in_proj_ba.weight, loaded_ba)
+    model.process_weights_after_loading = lambda: fuse_gdn_input_projections(model)
+    finalize_layerwise_reload(model, model_config=None)
+
+    assert attn._gdn_fused_in_proj_weight is fused
+    assert fused.data_ptr() == fused_ptr
+    assert attn.in_proj_qkvz.weight.data_ptr() == qkvz_ptr
+    assert attn.in_proj_ba.weight.data_ptr() == ba_ptr
+    torch.testing.assert_close(attn.in_proj_qkvz.weight, loaded_qkvz)
+    torch.testing.assert_close(attn.in_proj_ba.weight, loaded_ba)
+    torch.testing.assert_close(fused[:6], loaded_qkvz)
+    torch.testing.assert_close(fused[6:], loaded_ba)
+
+
+def test_fuse_gdn_input_projections_survives_direct_reload(monkeypatch):
+    _patch_fused_gdn_test(monkeypatch)
+    model, attn = _make_fused_gdn_model()
+    record_checkpoint_layout(model)
+    assert fuse_gdn_input_projections(model) == 1
+    fused = attn._gdn_fused_in_proj_weight
+    fused_ptr = fused.data_ptr()
+    loaded_qkvz = torch.full((6, 4), -2.0, dtype=torch.bfloat16)
+    loaded_ba = torch.full((2, 4), 4.0, dtype=torch.bfloat16)
+
+    begin_direct_reload(model)
+    with torch.no_grad():
+        attn.in_proj_qkvz.weight.copy_(loaded_qkvz)
+        attn.in_proj_ba.weight.copy_(loaded_ba)
+    assert fuse_gdn_input_projections(model) == 1
+
+    assert attn._gdn_fused_in_proj_weight is fused
+    assert fused.data_ptr() == fused_ptr
+    assert attn.in_proj_qkvz.weight.data_ptr() == fused_ptr
+    torch.testing.assert_close(fused[:6], loaded_qkvz)
+    torch.testing.assert_close(fused[6:], loaded_ba)
