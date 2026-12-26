@@ -407,12 +407,9 @@ def _prepare_rfork_model_state(model: Module, model_config: ModelConfig, load_co
 
         for name in _get_checkpoint_weight_names(model, model_config, load_config):
             # Keep in sync with load_weights in models/deepseek_v4/dspark.py and models/deepseek_v41/dspark.py.
-            if name == "embed.weight" and not model.rotation_path:
-                mapped_name = "model.embed_tokens.weight"
-            elif name == "head.weight" and not model.rotation_path:
-                mapped_name = "lm_head.weight"
-            else:
-                mapped_name = model._remap_dspark_name(name)
+            mapped_name = model._remap_dspark_name(name)
+            if mapped_name in ("model.embed_tokens.weight", "lm_head.weight"):
+                model._ensure_own_vocab_module(mapped_name)
             if mapped_name is not None:
                 process_eagle_weight(model, mapped_name)
         return

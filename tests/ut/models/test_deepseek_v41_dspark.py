@@ -537,7 +537,6 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
         return result
 
     monkeypatch.setattr(module, "DeepseekV41DSparkDecoderLayer", layer)
-    monkeypatch.setattr(module, "VocabParallelEmbedding", lambda *a, **kw: torch.nn.Identity())
     linear = MagicMock(return_value=torch.nn.Identity())
     monkeypatch.setattr(module, "ColumnParallelLinear", linear)
     monkeypatch.setattr(
@@ -558,6 +557,7 @@ def test_draft_constructor_uses_upstream_head_contracts(monkeypatch, draft_vocab
         model = DeepseekV41DSparkModel(vllm_config=vllm_config, prefix="model")
     markov.assert_called_once_with(32, draft_vocab_size or 32, 4, prefix="model.layers.42.markov_head")
     confidence.assert_called_once_with(input_dim=12, prefix="model.confidence_head", bias=False, with_markov=True)
+    assert model.embed_tokens is None
     assert linear.call_args.kwargs["quant_config"] is quant_config
     assert linear.call_args.kwargs["prefix"] == "mtp.0.main_proj"
     assert model.layers["42"].markov_head is model.markov_head
@@ -608,7 +608,6 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
         return result
 
     monkeypatch.setattr(module, "DeepseekV41DSparkDecoderLayer", layer)
-    monkeypatch.setattr(module, "VocabParallelEmbedding", lambda *a, **kw: torch.nn.Identity())
     linear = MagicMock(return_value=torch.nn.Identity())
     monkeypatch.setattr(module, "ColumnParallelLinear", linear)
     monkeypatch.setattr(module, "MergedColumnParallelLinear", MagicMock(return_value=torch.nn.Identity()))
