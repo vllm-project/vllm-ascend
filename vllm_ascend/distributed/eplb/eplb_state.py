@@ -822,11 +822,14 @@ class AscendEplbState(_eplb_state.EplbState):
             physical_stats = prepare_load_stats(physical_samples)
             local_stats[model_key] = self._map_physical_stats_to_logical(model_state, physical_stats)
 
+        # Keep strided rows as views until cat. Only different expert counts require flattening.
         flat_values = [stats.values.reshape(-1, stats.values.shape[-1]) for stats in local_stats.values()]
-        row_counts = [values.shape[0] for values in flat_values]
+        if len({values.shape[-1] for values in flat_values}) > 1:
+            flat_values = [values.flatten() for values in flat_values]
+        split_sizes = [values.shape[0] for values in flat_values]
         reduced = torch.cat(flat_values)
         all_reduce(reduced, group=group.device_group)
-        split_values = reduced.split(row_counts)
+        split_values = reduced.split(split_sizes)
         return {
             model_key: PreparedLoadStats(
                 split_values[index].reshape(stats.values.shape),

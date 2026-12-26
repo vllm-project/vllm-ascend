@@ -82,6 +82,17 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
     assert layer.n_physical_experts == 384 + replicas
     assert make_experts.call_args.kwargs["enable_eplb"] is bool(replicas)
     assert make_experts.call_args.kwargs["num_redundant_experts"] == replicas
+    if is_draft:
+        from vllm.model_executor.models.interfaces import get_mixture_of_experts_model
+
+        draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+        torch.nn.Module.__init__(draft)
+        draft.config = config
+        draft.model = SimpleNamespace(layers={"40": SimpleNamespace(mlp=layer)})
+        draft.set_moe_parameters()
+        assert draft.num_moe_layers == 1
+        assert get_mixture_of_experts_model(draft) is draft
+        assert draft.num_redundant_experts == replicas
     if mode == "static":
         row = list(range(384)) + list(range(16))
         snapshot = {
@@ -624,6 +635,35 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
     assert linear.call_args.kwargs["prefix"] == "mtp.0.main_proj"
 
 
+def test_draft_loads_local_redundant_down_proj(monkeypatch):
+    """The primary is remote, so only the local replica can load the checkpoint weight."""
+    draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(draft)
+    draft.model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
+    torch.nn.Module.__init__(draft.model)
+    draft.model.config = draft.config = SimpleNamespace(n_routed_experts=1, num_hidden_layers=3, num_attention_heads=1)
+    draft.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
+    draft.model.num_dspark_layers = 1
+    draft.num_redundant_experts = 1
+
+    def load_on_replica_rank(param, value, name, *, expert_id, **kwargs):
+        if expert_id != 1:
+            return False
+        param.copy_(value)
+        return True
+
+    name = "model.layers.3.mlp.experts.routed_experts.w2_weight"
+    weight = torch.nn.Parameter(torch.tensor(-1.0), requires_grad=False)
+    weight.weight_loader = load_on_replica_rank
+    monkeypatch.setattr(draft, "named_parameters", lambda: [(name, weight)])
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_rank", lambda: 0)
+
+    loaded = draft.load_weights([("mtp.0.ffn.experts.0.w2.weight", torch.tensor(5.0))])
+    assert loaded == {name}
+    assert weight.item() == 5.0
+
+
 @pytest.mark.parametrize("native_flashmla", [True, False])
 def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch, native_flashmla):
     """The shard loader also owns the packed Q-A/WKV hand-off on the FlashMLA lane."""
@@ -649,10 +689,11 @@ def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch, na
     model = SimpleNamespace(
         model=SimpleNamespace(
             num_dspark_layers=1,
-            get_expert_mapping=lambda: [],
+            get_expert_mapping=lambda *, num_redundant_experts: [],
             layers=layers,
             vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=backend)),
         ),
+        num_redundant_experts=0,
         config=SimpleNamespace(num_attention_heads=1),
         rotation_path=None,
         named_parameters=lambda: params.items(),
