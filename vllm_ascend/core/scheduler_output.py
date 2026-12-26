@@ -13,6 +13,36 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
 
 
+def clamp_spec_tokens_to_schedule(
+    num_spec_tokens_to_schedule: int,
+    max_model_len: int,
+    scheduled_reqs: list,
+    num_scheduled_tokens: dict[str, int],
+    num_sampled_tokens_per_step: int,
+) -> int:
+    """Keep drafted tokens inside ``max_model_len`` for every scheduled req.
+
+    ``num_spec_tokens_to_schedule`` is a single per-step value, so it must
+    fit the scheduled request closest to the limit: its computed tokens,
+    the tokens scheduled this step and the sampled token all come before
+    the drafted ones. Without this clamp a request at the boundary drafts
+    past the end of its KV cache (see vllm-ascend issue #25958).
+    """
+    if num_spec_tokens_to_schedule <= 0:
+        return 0
+    for req in scheduled_reqs:
+        remaining = (
+            max_model_len
+            - req.num_computed_tokens
+            - num_scheduled_tokens.get(req.request_id, 0)
+            - num_sampled_tokens_per_step
+        )
+        num_spec_tokens_to_schedule = min(num_spec_tokens_to_schedule, max(0, remaining))
+        if num_spec_tokens_to_schedule == 0:
+            break
+    return num_spec_tokens_to_schedule
+
+
 def make_cached_request_data(
     scheduler: Any,
     running_reqs: list,

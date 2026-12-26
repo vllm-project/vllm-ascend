@@ -27,10 +27,11 @@ import torch
 from vllm.config import VllmConfig, replace, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import hash_config_cached
-from vllm.distributed import get_dcp_group
+from vllm.distributed import get_dcp_group, get_dp_group
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -67,6 +68,49 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 logger = logging.getLogger(__name__)
+
+
+def agree_num_speculative_tokens_across_dp(
+    local_num_speculative_tokens: int,
+    dp_size: int,
+    dp_rank: int,
+    cpu_all_reduce: Any,
+) -> int:
+    """Agree one draft step count across DP ranks: the minimum local count.
+
+    The scheduler clamps the per-step count to the headroom left before
+    ``max_model_len`` on its own rank, so ranks can disagree (one clamped
+    to 0 at the boundary, another still drafting 3). The multi-step draft
+    decode runs DP collectives per step, so every rank must run the same
+    number of steps or the collectives diverge. Encoding each rank's count
+    in its own slot of a SUM all-reduce (the ``dispatch_cg_and_sync_dp``
+    pattern) gives every rank all counts; the agreed count is their min,
+    which also keeps every rank inside its own headroom.
+    """
+    counts = torch.zeros(dp_size, dtype=torch.int32, device="cpu")
+    counts[dp_rank] = local_num_speculative_tokens
+    cpu_all_reduce(counts)
+    return int(counts.min().item())
+
+
+def full_graph_would_overrun_spec_tokens(
+    cg_mode: CUDAGraphMode,
+    num_speculative_steps: int | None,
+    captured_num_speculative_steps: int,
+) -> bool:
+    """Whether replaying the FULL draft graph would draft too many tokens.
+
+    The FULL graph is captured with all speculative steps merged in, so
+    replaying it ignores a per-step count clamped below the captured
+    count (e.g. 3 -> 2 near ``max_model_len``) and the extra step still
+    accesses KV past the limit. Such steps must fall back to the eager
+    per-step path, which honors the clamped count.
+    """
+    return (
+        cg_mode == CUDAGraphMode.FULL
+        and num_speculative_steps is not None
+        and num_speculative_steps < captured_num_speculative_steps
+    )
 
 
 class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDependentARSpeculator):
@@ -299,6 +343,23 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         we need to cache input_batch, so we can use it later in
         generate_draft.
         """
+        if (
+            num_speculative_tokens is not None
+            and not dummy_run
+            and self.dp_size > 1
+            and not should_skip_dp_coordination()
+        ):
+            # The scheduler's max_model_len clamp is rank-local; agree the
+            # minimum across DP ranks so no rank exits the multi-step
+            # draft decode (and its DP collectives) before the others.
+            # Dummy/profile runs pass no count and already draft in
+            # lockstep at the full step count.
+            num_speculative_tokens = agree_num_speculative_tokens_across_dp(
+                num_speculative_tokens,
+                self.dp_size,
+                self.dp_rank,
+                get_dp_group().cpu_all_reduce_,
+            )
         self.input_batch = input_batch
         self._eplb_dummy_run = dummy_run
         # PCP can change the draft prefill token layout and uniform decode
@@ -540,15 +601,50 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         ``_multi_step_decode`` which iterates over steps and calls
         ``_generate_draft`` per step.
         """
-        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and not full_graph_would_overrun_spec_tokens(
+            batch_desc.cg_mode, num_speculative_steps, self.num_speculative_steps
+        ):
             assert self.decode_cudagraph_manager is not None
             # An idle-DP dummy batch carries more target rows than the draft
             # decode prepared; publish the prepared count for the replay.
             with draft_metadata_request_count(self, num_reqs, reset_fia_lengths=False):
                 self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
+        if full_graph_would_overrun_spec_tokens(batch_desc.cg_mode, num_speculative_steps, self.num_speculative_steps):
+            # The captured graph contains every speculative step; replaying
+            # it would draft past a count clamped for max_model_len. Run
+            # the remaining steps eagerly, honoring the clamped count.
+            # The count is agreed across DP ranks in propose(), so every
+            # rank takes this branch together.
+            batch_desc = replace(batch_desc, cg_mode=CUDAGraphMode.NONE)
         # vLLM #60335 added `num_speculative_steps` on main.
         super()._multi_step_decode(
+            num_reqs,
+            skip_attn,
+            batch_desc,
+            num_tokens_across_dp,
+            seq_lens_cpu_upper_bound,
+            num_speculative_steps,
+        )
+
+    def _run_fused_multi_step_decode(
+        self,
+        num_reqs: int,
+        skip_attn: bool,
+        batch_desc: BatchExecutionDescriptor,
+        num_tokens_across_dp: torch.Tensor | None,
+        seq_lens_cpu_upper_bound: torch.Tensor | None = None,
+        num_speculative_steps: int | None = None,
+    ) -> None:
+        """Same FULL-graph guard for the fused metadata-update path.
+
+        Upstream replays the merged FULL graph here too, ignoring a
+        clamped step count; downgrade to eager so its per-step loop
+        honors the clamp.
+        """
+        if full_graph_would_overrun_spec_tokens(batch_desc.cg_mode, num_speculative_steps, self.num_speculative_steps):
+            batch_desc = replace(batch_desc, cg_mode=CUDAGraphMode.NONE)
+        super()._run_fused_multi_step_decode(
             num_reqs,
             skip_attn,
             batch_desc,

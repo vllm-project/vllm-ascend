@@ -76,7 +76,11 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.utils import record_function_or_nullcontext
 
 from vllm_ascend.ascend_config import init_ascend_config
-from vllm_ascend.core.scheduler_output import make_cached_request_data, take_step_cache_operations
+from vllm_ascend.core.scheduler_output import (
+    clamp_spec_tokens_to_schedule,
+    make_cached_request_data,
+    take_step_cache_operations,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -1033,6 +1037,13 @@ class BalanceScheduler(Scheduler):
         num_spec_tokens_to_schedule = self.num_spec_tokens
         if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[len(num_scheduled_tokens)]
+        num_spec_tokens_to_schedule = clamp_spec_tokens_to_schedule(
+            num_spec_tokens_to_schedule,
+            self.max_model_len,
+            scheduled_running_reqs + scheduled_new_reqs,
+            num_scheduled_tokens,
+            self.num_sampled_tokens_per_step,
+        )
 
         scheduler_output_kwargs = dict(
             scheduled_new_reqs=new_reqs_data,
