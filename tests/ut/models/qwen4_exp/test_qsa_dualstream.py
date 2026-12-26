@@ -86,19 +86,22 @@ def test_incomplete_precomputed_pair_uses_single_normal_projection(missing):
 
 
 @pytest.mark.parametrize(
-    "fused,separate,mtp,capture",
+    "fused,separate,layer_name,capture,cache_ready",
     [
-        (True, False, False, False),
-        (True, True, True, True),
-        (False, False, False, False),
-        (False, True, False, True),
-        (False, True, True, False),
-        (False, True, True, True),
+        (True, False, "layers.0", False, False),
+        (True, True, "mtp.layers.0", True, True),
+        (False, False, "layers.0", False, False),
+        (False, True, "layers.0", True, False),
+        (False, True, "mtp.layers.0", False, False),
+        (False, True, "mtp.layers.0", True, False),
+        (False, True, "model.mtp.layers.0", True, False),
+        (False, True, "model.mtp.layers.0", True, True),
     ],
 )
 def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(
-    monkeypatch, fused, separate, mtp, capture
+    monkeypatch, fused, separate, layer_name, capture, cache_ready
 ):
+    mtp = "mtp" in layer_name.split(".")
     hidden, positions = torch.zeros(2, 8), torch.arange(2)
     output, gate = torch.zeros(2, 2, 4), torch.ones(2, 2, 4)
     prepared = object()
@@ -107,7 +110,9 @@ def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(
     layer = SimpleNamespace(
         fuse_indexer_projection=fused,
         use_fused_qsa_prepare=True,
-        layer_name="mtp.layers.0" if mtp else "layers.0",
+        layer_name=layer_name,
+        is_mtp_qsa=mtp,
+        rotary_emb=SimpleNamespace(cos_sin_cache=projection if cache_ready else None),
         qkv_proj=Mock(return_value=(projection, None)),
         indexer=SimpleNamespace(index_qk_proj=Mock(return_value=(index_projection, None))),
         _run_qsa=Mock(),
@@ -137,7 +142,7 @@ def test_shared_transaction_projects_once_and_preserves_mtp_capture_fallback(
     else:
         prepare.assert_called_once_with(layer.qkv_proj, hidden)
         layer.qkv_proj.assert_called_once_with(prepared)
-        if separate and not (mtp and capture):
+        if separate and not (mtp and capture and not cache_ready):
             layer.indexer.index_qk_proj.assert_called_once_with(prepared)
             assert kwargs["index_projection"] is index_projection
             assert kwargs["fused_projection"] is projection

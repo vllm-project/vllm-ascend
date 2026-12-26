@@ -19,6 +19,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, is_internal_npu_format
 
 _HC_COMBINE_FINAL_BLOCK_SIZE = 1024
 
@@ -1321,4 +1322,154 @@ __all__ = [
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
+    "gather_mtp_step0_rows",
 ]
+
+
+@triton.jit
+def _gather_mtp_step0_rows_kernel(
+    hidden_ptr,
+    attn_ptr,
+    inj_ptr,
+    indices_ptr,
+    out_hidden_ptr,
+    out_attn_ptr,
+    out_inj_ptr,
+    stride_h_row,
+    stride_a_row,
+    stride_i_row,
+    stride_oh_row,
+    stride_oa_row,
+    stride_oi_row,
+    HIDDEN_DIM: tl.constexpr,
+    ATTN_DIM: tl.constexpr,
+    INJ_DIM: tl.constexpr,
+    INJ_BLOCK: tl.constexpr,
+    HAS_INJ: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    """Gather (hidden_states, attn_out, injection) rows for MTP Step 0 post-attention early slice."""
+    out_row = tl.program_id(0)
+    src_row = tl.load(indices_ptr + out_row).to(tl.int64)
+    for start in tl.static_range(0, HIDDEN_DIM, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < HIDDEN_DIM
+        val = tl.load(hidden_ptr + src_row * stride_h_row + offs, mask=mask)
+        tl.store(out_hidden_ptr + out_row * stride_oh_row + offs, val, mask=mask)
+    for start in tl.static_range(0, ATTN_DIM, BLOCK):
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < ATTN_DIM
+        val = tl.load(attn_ptr + src_row * stride_a_row + offs, mask=mask)
+        tl.store(out_attn_ptr + out_row * stride_oa_row + offs, val, mask=mask)
+    if HAS_INJ:
+        inj_offs = tl.arange(0, INJ_BLOCK)
+        inj_mask = inj_offs < INJ_DIM
+        ival = tl.load(inj_ptr + src_row * stride_i_row + inj_offs, mask=inj_mask)
+        tl.store(out_inj_ptr + out_row * stride_oi_row + inj_offs, ival, mask=inj_mask)
+
+
+def _mtp_dense_input(tensor: torch.Tensor) -> torch.Tensor:
+    # An NZ tensor can report contiguous logical strides. Triton reads physical rows.
+    if not is_internal_npu_format(tensor):
+        return tensor
+    import torch_npu
+
+    return torch_npu.npu_format_cast(tensor, ACL_FORMAT_FRACTAL_ND)
+
+
+@lru_cache(maxsize=1)
+def _get_step0_tla_kernel():
+    if get_ascend_device_type() != AscendDeviceType.A3 or not hasattr(tl.extra, "tla"):
+        return None
+    from vllm_ascend.ops.triton.qwen4_exp.mtp_step0_tla import _gather_step0_kernel
+
+    return _gather_step0_kernel
+
+
+def gather_mtp_step0_rows(
+    hidden_states: torch.Tensor,
+    attn_out: torch.Tensor,
+    injection: torch.Tensor | None,
+    indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Fused single-kernel gather of Step 0 post-attention tensors to num_reqs rows."""
+    if indices.ndim != 1 or indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("MTP row indices must be a 1D int32 or int64 tensor")
+    tensors = (hidden_states, attn_out) if injection is None else (hidden_states, attn_out, injection)
+    if any(t.ndim != 2 or t.shape[0] != hidden_states.shape[0] or t.device != indices.device for t in tensors):
+        raise ValueError("MTP row inputs must be matrices on the indices device with equal row counts")
+    if hidden_states.device.type == "npu":
+        hidden_states = _mtp_dense_input(hidden_states)
+        attn_out = _mtp_dense_input(attn_out)
+        if injection is not None:
+            injection = _mtp_dense_input(injection)
+    if (
+        hidden_states.device.type != "npu"
+        or hidden_states.stride(-1) != 1
+        or attn_out.stride(-1) != 1
+        or (injection is not None and injection.stride(-1) != 1)
+        or indices.stride(0) != 1
+    ):
+        idx = indices.to(torch.int64)
+        out_hidden = hidden_states.index_select(0, idx)
+        out_attn = attn_out.index_select(0, idx)
+        out_inj = injection.index_select(0, idx) if injection is not None else None
+        return out_hidden, out_attn, out_inj
+    out_rows = int(indices.shape[0])
+    out_hidden = hidden_states.new_empty((out_rows, hidden_states.shape[1]))
+    out_attn = attn_out.new_empty((out_rows, attn_out.shape[1]))
+    has_inj = injection is not None
+    if has_inj:
+        assert injection is not None
+        out_inj = injection.new_empty((out_rows, injection.shape[1]))
+        inj_tensor = injection
+        inj_dim = int(injection.shape[1])
+        inj_block = max(16, triton.next_power_of_2(inj_dim))
+        stride_i = injection.stride(0)
+        stride_oi = out_inj.stride(0)
+    else:
+        out_inj = out_attn
+        inj_tensor = attn_out
+        inj_dim = 1
+        inj_block = 16
+        stride_i = 0
+        stride_oi = 0
+    if (
+        0 < out_rows <= 64
+        and injection is not None
+        and 0 < hidden_states.shape[0] <= 4096
+        and hidden_states.shape[1] == 8192
+        and attn_out.shape[1] == 2048
+        and injection.shape[1] == 4
+        and hidden_states.dtype == attn_out.dtype == injection.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and attn_out.is_contiguous()
+        and injection.is_contiguous()
+    ):
+        tla_kernel = _get_step0_tla_kernel()
+        if tla_kernel is not None:
+            tla_kernel[(out_rows,)](hidden_states, attn_out, injection, indices, out_hidden, out_attn, out_inj)
+            return out_hidden, out_attn, out_inj
+    if out_rows > 0:
+        _gather_mtp_step0_rows_kernel[(out_rows,)](
+            hidden_states,
+            attn_out,
+            inj_tensor,
+            indices,
+            out_hidden,
+            out_attn,
+            out_inj,
+            hidden_states.stride(0),
+            attn_out.stride(0),
+            stride_i,
+            out_hidden.stride(0),
+            out_attn.stride(0),
+            stride_oi,
+            HIDDEN_DIM=int(hidden_states.shape[1]),
+            ATTN_DIM=int(attn_out.shape[1]),
+            INJ_DIM=inj_dim,
+            INJ_BLOCK=inj_block,
+            HAS_INJ=has_inj,
+            BLOCK=2048,
+        )
+    return out_hidden, out_attn, (out_inj if has_inj else None)
