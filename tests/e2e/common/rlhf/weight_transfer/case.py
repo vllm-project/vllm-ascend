@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -231,10 +232,48 @@ QWEN38_CASE = WeightUpdateModelCase(
 )
 
 
-def _mxfp8_weight_source(case: WeightUpdateModelCase, device: torch.device) -> WeightSource:
-    from tests.e2e.common.rlhf.weight_transfer.weight_source import MXFPWeightSource
+def _mxfp8_weight_source(
+    case: WeightUpdateModelCase,
+    device: torch.device,
+    *,
+    base_case: WeightUpdateModelCase | None = None,
+    check_weights: tuple[str, ...] = (),
+) -> WeightSource:
+    import torch
 
-    return MXFPWeightSource(case, device)
+    from tests.e2e.common.rlhf.weight_transfer.weight_source import MX_GROUP_SIZE, MXFPWeightSource, make_weight_source
+
+    # Keep the base model's fixed buffers, including Qwen3.8's PLE hash tables.
+    bf16_source = make_weight_source(base_case, device) if base_case is not None else None
+    source = MXFPWeightSource(case, device, bf16_source=bf16_source)
+    if check_weights:
+        # Cold load and live transfer could otherwise silently skip the same projection.
+        assert MX_GROUP_SIZE == 32
+        metadata = {param.name: param for param in source.metadata}
+        for name in check_weights:
+            weight = metadata[name]
+            assert weight.dtype == torch.float8_e4m3fn, f"{name}: expected FP8 E4M3, got {weight.dtype}"
+            scale = metadata[name + "_scale"]
+            assert scale.dtype == torch.uint8, f"{scale.name}: expected uint8, got {scale.dtype}"
+            rows, inputs = weight.shape
+            expected = (rows, math.ceil(inputs / MX_GROUP_SIZE))
+            assert tuple(scale.shape) == expected, f"{scale.name}: expected {expected}, got {scale.shape}"
+    return source
+
+
+def mxfp8_case(
+    base: WeightUpdateModelCase, *, case_id: str, quantized_modules: tuple[str, ...], check_weights: tuple[str, ...]
+) -> WeightUpdateModelCase:
+    """Apply the shared MXFP8 exporter to an existing reduced model."""
+    return replace(
+        base,
+        id=case_id,
+        # Keep the exporter's inline quantization config even when the BF16 case disables it.
+        hf_overrides={key: value for key, value in base.hf_overrides.items() if key != "quantization_config"},
+        weight_source_factory=partial(_mxfp8_weight_source, base_case=base, check_weights=check_weights),
+        extra_server_args=(*base.extra_server_args, "--quantization", "ascend"),
+        quantized_modules=quantized_modules,
+    )
 
 
 QWEN35_W8A8_MXFP_CASE = replace(
