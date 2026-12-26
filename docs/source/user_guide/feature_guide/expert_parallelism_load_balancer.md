@@ -357,6 +357,55 @@ graph mode. Compare throughput, TTFT, and TPOT against the `1.0` baseline.
     Synthetic routes invalidate model outputs for accuracy evaluation.
     Use this mode only for performance testing.
 
+## Routing-Time Load Balancing (LPLB)
+
+EPLB balances placement: it decides *where* expert replicas live. LPLB balances
+*routing*: when an expert has replicas on several ranks, the default router
+binds each token to one replica statically, so one hot replica can saturate its
+rank while its duplicates sit idle. LPLB replaces that static binding with a
+per-step split computed from the live token distribution, and each MoE layer
+redirects its token flow accordingly. The two mechanisms compose: EPLB keeps
+rearranging placements, LPLB keeps the flow between the current replicas
+balanced.
+
+- Enable it under `eplb_config`:
+  `--additional-config '{"eplb_config":{"enable_lplb":true}}'` together with
+  `--enable-eplb` (or a static redundant placement via `expert_placement_path`).
+- LPLB is not compatible with `enable_force_eplb`: when both are set, LPLB is
+  disabled automatically and a warning is logged, so only the synthetic
+  routing of `enable_force_eplb` remains in effect.
+- The solve runs in the in-tree LPLB operators (histogram count, relief
+  solve, and route-map kernels); no additional extension is required. On
+  builds without the operators every layer keeps the static binding.
+- The solver shifts token assignments between an expert's replicas in small
+  increments until their loads even out; an expert with more than 4 replicas
+  balances across a load-aware subset of up to 4 replicas.
+- Batches smaller than `lplb_min_tokens` tokens keep the static binding; the
+  solve does not pay off on tiny batches. The threshold is checked against the
+  globally synchronized token count across DP/SP ranks whenever `dp_metadata`
+  is present (so an SP-sharded local batch counts at full size), and falls
+  back to the local `topk_ids.shape[0]` only when `data_parallel_size=1` and
+  sequence parallelism is off.
+- Supports pure TP/EP, DP attention (`data_parallel_size > 1`), and sequence
+  parallelism: with synchronized metadata all ranks make the same collective
+  decision, and ranks with an empty local batch still join the per-layer
+  histogram all-reduce with zeros.
+- LPLB runs in eager mode; during ACL Graph capture every layer falls back to
+  the static replica placement.
+- Hardware and geometry support matrix — all rows are required:
+
+| Requirement | Value |
+| ----------- | ----- |
+| Hardware | Atlas A2 (`ascend910b`) and Atlas A3 (`ascend910_93`) with the in-tree LPLB custom operators built |
+| Expert parallel size | `ep_size >= 2` |
+| Logical experts | `1 <= num_logical_experts <= 512` and a multiple of 8 |
+| Redundant experts | present (up to 4 replicas per expert; more than 4 replicas use a load-aware subset of 4) |
+
+  Unsupported setups log a warning at startup and keep the static EPLB
+  replica mapping.
+- See the [`eplb_config` table](../configuration/additional_config.md) for the
+  full parameter reference.
+
 ## Tuning Suggestions
 
 The default STAIR policy already covers general workloads; change the

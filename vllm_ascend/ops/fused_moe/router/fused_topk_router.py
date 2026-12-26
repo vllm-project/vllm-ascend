@@ -181,6 +181,8 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
     def _can_fuse_gating_map(self) -> bool:
         if self.eplb_state is None or self.capture_fn is not None:
             return False
+        if getattr(self, "_lplb_enabled", False):
+            return False
         if not enable_custom_op() or not hasattr(torch.ops._C_ascend, "moe_gating_top_k_hash"):
             return False
         if self.scoring_func == "sqrtsoftplus":

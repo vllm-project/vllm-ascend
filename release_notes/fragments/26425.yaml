@@ -1,0 +1,13 @@
+pr: 26425
+entries:
+  - category: feature
+    text: >-
+      Added LPLB routing-time load balancing for MoE experts that have
+      replicas on several ranks: instead of binding every token to one
+      replica statically, each MoE layer splits its token flow across the
+      current replicas per step, so a hot replica no longer saturates its
+      rank while its duplicates sit idle. The solve runs in three in-tree
+      AscendC operators on Atlas A2 (`ascend910b`) and Atlas A3
+      (`ascend910_93`). Off by default; enable
+      with `enable_lplb` under `eplb_config` (requires a redundant expert
+      placement) and gate small batches with `lplb_min_tokens`.
