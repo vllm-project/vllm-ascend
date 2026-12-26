@@ -8,6 +8,7 @@ from types import ModuleType
 import torch
 from vllm.utils.math_utils import round_up
 
+from vllm_ascend.ascend_config import is_optimized_deepgemm_mega_moe_requested
 from vllm_ascend.third_party.deepgemm import load_deepgemm
 
 
@@ -55,6 +56,7 @@ def mega_mhc_into(
     out_gemm_scale: torch.Tensor | None = None,
     out_fp4: torch.Tensor | None = None,
     out_fp4_scale: torch.Tensor | None = None,
+    fp8_scale_alg: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Write optional MXFP8 and MXFP4 activations into the caller's buffers.
 
@@ -68,8 +70,10 @@ def mega_mhc_into(
         raise ValueError("MegaMHC FP8 output accepts only one scale destination")
     if (out_fp8 is None) != (out_scale is None and out_gemm_scale is None):
         raise ValueError("MegaMHC FP8 output requires both activation and scale destinations")
+    if (out_fp4 is None) != (out_fp4_scale is None):
+        raise ValueError("MegaMHC FP4 output requires both activation and scale destinations")
     new_residual, y, new_post, new_comb, new_pre = _new_outputs(residual, x, post, comb, pre)
-    if out_fp4 is not None:
+    if is_optimized_deepgemm_mega_moe_requested() and out_fp4 is not None:
         runtime = _load_deepgemm_pod()
         quant = dict(
             y_fp8=out_fp8,
@@ -81,6 +85,10 @@ def mega_mhc_into(
     else:
         runtime = load_deepgemm()
         quant = dict(y_fp8=out_fp8, y_routed_sf=out_scale, y_gemm_sf=out_gemm_scale)
+        if out_fp4 is not None:
+            quant.update(y_fp4=out_fp4, y_fp4_routed_sf=out_fp4_scale)
+        if out_fp8 is not None and fp8_scale_alg is not None:
+            quant["fp8_scale_alg"] = fp8_scale_alg
     runtime.mega_mhc(
         x.contiguous(),
         residual.contiguous(),

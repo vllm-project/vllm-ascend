@@ -99,6 +99,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
 from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
     DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID,
     deepseek_v4_image_token_mask,
@@ -107,6 +108,7 @@ from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
+from vllm_ascend.quantization.quant_type import DEEPGEMM_MEGA_MOE_MMA_TYPES, QuantType
 from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
     get_rotation_path,
@@ -250,6 +252,12 @@ class DeepseekV41MLP(nn.Module):
         return x
 
 
+def _is_w4a4_mxfp4_checkpoint(quant_config: QuantizationConfig | None) -> bool:
+    """ModelSlim native W4A4 descriptions use the DeepGEMM MXFP4 packed layout."""
+    description = getattr(quant_config, "quant_description", None)
+    return isinstance(description, dict) and description.get("model_quant_type") == "W4A4_MXFP4"
+
+
 class DeepseekV41MoE(nn.Module):
     def __init__(
         self,
@@ -366,6 +374,18 @@ class DeepseekV41MoE(nn.Module):
             is_sequence_parallel=self.is_sequence_parallel,
             n_shared_experts=config.n_shared_experts if self.is_fusion_moe_shared_experts_enabled else 0,
             hash_indices_table=self.gate.tid2eid,
+            **(
+                {
+                    "routed_experts_args": {
+                        "deepgemm_packed_weights": DeepGemmPackedWeights(
+                            num_shared_experts=0 if self.shared_experts is None else (config.n_shared_experts or 0),
+                            mma_type=DEEPGEMM_MEGA_MOE_MMA_TYPES[QuantType.W4A4MXFP],
+                        )
+                    }
+                }
+                if _is_w4a4_mxfp4_checkpoint(quant_config)
+                else {}
+            ),
         )
 
     def forward_after_mega_mhc(

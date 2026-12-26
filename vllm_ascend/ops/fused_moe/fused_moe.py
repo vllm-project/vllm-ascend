@@ -134,6 +134,15 @@ def _plain_tail_add_enabled() -> bool:
     return not compilation_config.enable_super_kernel
 
 
+def _resolve_deepgemm_packed_weights(routed_experts):
+    """Prefer the model adapter's checkpoint-layout declaration."""
+    declared_weights = getattr(routed_experts, "deepgemm_packed_weights", None)
+    if declared_weights is not None:
+        return declared_weights
+    scheme = getattr(getattr(routed_experts, "quant_method", None), "quant_method", None)
+    return getattr(scheme, "deepgemm_packed_weights", None)
+
+
 class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # Keeps the graph-safe path for instances built without ``__init__`` (tests
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
@@ -204,14 +213,22 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             self.moe_config.ep_group = get_ep_group()
             self.moe_config.mc2_group = get_mc2_group()
 
-        scheme = getattr(getattr(routed_experts, "quant_method", None), "quant_method", None)
         setup_moe_comm_method(
-            self.moe_config, self.quant_type, packed_weights=getattr(scheme, "deepgemm_packed_weights", None)
+            self.moe_config,
+            self.quant_type,
+            packed_weights=_resolve_deepgemm_packed_weights(routed_experts),
         )
-        if self.moe_config.deepgemm_mega_moe and (
-            shared_expert_gate is not None or routed_input_transform is not None or routed_output_transform is not None
-        ):
-            raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
+        if self.moe_config.deepgemm_mega_moe:
+            scheme = getattr(getattr(routed_experts, "quant_method", None), "quant_method", None)
+            group_size = getattr(scheme, "group_size", 32)
+            if group_size != 32:
+                raise ValueError(f"DeepGEMM MegaMoE requires MXFP4 group_size=32, got group_size={group_size}.")
+            if (
+                shared_expert_gate is not None
+                or routed_input_transform is not None
+                or routed_output_transform is not None
+            ):
+                raise ValueError("DeepGEMM shared and routed experts must use the same input without a gate")
         self.ascend_shared_experts = None
         if shared_experts is not None:
             routed_experts.return_with_event = True
