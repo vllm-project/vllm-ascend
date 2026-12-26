@@ -385,7 +385,8 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
-    # Minimum row thresholds and projection tile (M, N, K) for HC prefill.
+    # HC dispatch counts local rows after SP. These are tuning points, not limits.
+    # A2 defaults to smaller M/N/K tiles. A3 and A5 override them below.
     qwen4exp_hc_prefill_combine_min_rows: int = 2048
     qwen4exp_hc_prefill_mix_min_rows: int = 3072
     qwen4exp_hc_prefill_tile: tuple[int, int, int] = (32, 64, 128)
@@ -510,6 +511,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            # A3 replay regressed at 2048 rows. Keep the measured 2816 crossover.
             qwen4exp_hc_prefill_mix_min_rows=2816,
             qwen4exp_hc_prefill_tile=(64, 128, 256),
             flash_attn_npu_3_models=frozenset(
@@ -574,6 +576,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.STEP5}),
             qwen4exp_hc_gate_mix_row_block_min_rows=1024,
             qwen4exp_hc_prefill_tile=(64, 128, 256),
+            # Reconstruct BF16 tiles from FP32 inverse RMS on 950. This slowed down A3.
             qwen4exp_hc_recompute_norm=True,
             dcp_head_scatter_mode=DCP_HEAD_SCATTER_MULTI_ROW,
             requires_2d_nz_linear_input=True,

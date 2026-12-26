@@ -7,8 +7,6 @@ Triton paths exchange final injection weights. If TextGatedResidual is
 unavailable, delegate the whole operation to upstream, which uses logits.
 """
 
-from functools import lru_cache
-
 import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
@@ -18,8 +16,6 @@ from vllm.model_executor.utils import refill_derived
 from vllm.models.qwen4_exp.amd.hyperconnection import GatedResidual
 
 from vllm_ascend.compilation.updatable_graph import _ACTIVE_GRAPH
-from vllm_ascend.device.device_config import get_ascend_device_type
-from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _grouped_gemma_rmsnorm,
     _hc_combine_final_norm,
@@ -27,6 +23,7 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _hc_down_silu_inject,
     _hc_gate_mix,
     _hc_silu,
+    _textgr_decomposed_nz_supported,
     _textgr_mix,
     combine_final,
     grouped_gemma_rmsnorm,
@@ -59,11 +56,6 @@ _HC_DECOMPOSED_MAX_ROWS = 256
 # Retain the conservative cross-device dispatch point; A3-only calibration is
 # not sufficient to lower this threshold for every supported device.
 _HC_SEGMENTED_NORM_MIN_ROWS = 80
-
-
-@lru_cache(maxsize=1)
-def _textgr_decomposed_nz_supported() -> bool:
-    return get_ascend_device_type() in {AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5}
 
 
 def _hc_decomposed_scope_active() -> bool:
@@ -164,7 +156,7 @@ class AscendTextGatedResidual(GatedResidual):
         return self.input_mix_weight_down.weight.detach()
 
     def prepare_textgr_nz_weights(self) -> bool:
-        """Build an immutable BF16 NZ pair for the A3 decomposed backend."""
+        """Build the BF16 NZ weight pair used by small decode graphs."""
         if not self._textgr_enabled or self._textgr_up is None:
             self._textgr_nz_down = self._textgr_nz_up = None
             return False
@@ -270,11 +262,10 @@ class AscendTextGatedResidual(GatedResidual):
             raise RuntimeError("Prepare HC weights after checkpoint loading, before requests")
         if self._can_mix_textgr_nz(hidden_states):
             return self.mix_textgr_decomposed(hidden_states, use_nz=True, fuse_down_activation=True)
-        down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
         return _textgr_mix(
             hidden_states,
             self._textgr_gamma,
-            down.weight,
+            self._merged_textgr_down(),
             self.input_mix_weight_up.weight,
             hc_count=self.hc_count,
             rank=self.config.hc_lowrank,
@@ -309,18 +300,18 @@ class AscendTextGatedResidual(GatedResidual):
             else:
                 combined, normalized = _hc_combine_final_norm(*combine_args)
             return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
-        if self.use_combine:
-            outputs = try_hc_combine_mix(
-                hidden_states,
-                prev_block_output,
-                prev_injection,
-                self._textgr_gamma,
-                self.input_mix_weight_down_block_inject.weight,
-                self.input_mix_weight_up.weight,
-                self.config.rms_norm_eps,
-            )
-            if outputs is not None:
-                return outputs
+        outputs = try_hc_combine_mix(
+            hidden_states,
+            prev_block_output,
+            prev_injection,
+            self._textgr_gamma,
+            self._merged_textgr_down(),
+            self.input_mix_weight_up.weight,
+            self.config.rms_norm_eps,
+            use_combine=self.use_combine,
+        )
+        if outputs is not None:
+            return outputs
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
         return self.mix(hidden_states)
 

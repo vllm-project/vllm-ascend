@@ -52,7 +52,8 @@ def test_missing_textgr_uses_upstream_hc(monkeypatch):
     [
         (79, True, True, "plain"),
         (80, True, True, "segmented"),
-        (112, False, False, "no_combine"),
+        (112, False, False, "fallback"),
+        (_MIXED_ROWS, False, False, "prefill"),
         (_MIXED_ROWS, False, True, "prefill"),
         (_MIXED_ROWS, False, True, "fallback"),
     ],
@@ -74,7 +75,8 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, nz_enabled, 
         "_hc_combine_final_norm_segmented": Mock(return_value=(combined, normalized)),
     }
     cls = _load_textgr_class(try_hc_combine_mix=prefill, **selectors)
-    module = SimpleNamespace(
+    module = object.__new__(cls)
+    module.__dict__.update(
         _textgr_enabled=True,
         _textgr_gamma=torch.empty(width, device="meta"),
         _can_mix_textgr_nz=Mock(return_value=nz_enabled),
@@ -82,22 +84,27 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, nz_enabled, 
         hc_count=config.hc_count,
         hidden_size=config.hidden_size,
         use_combine=use_combine,
-        input_mix_weight_down_block_inject=SimpleNamespace(weight=object()),
         input_mix_weight_up=SimpleNamespace(weight=object()),
         combine=Mock(return_value=combined),
         mix=Mock(return_value=stock),
         mix_textgr_decomposed=Mock(return_value=projected),
     )
-    result = cls.combine_and_mix(module, residual, block, weights)
+    down = Mock()
+    if use_combine:
+        module.input_mix_weight_down_block_inject = down
+    else:
+        module.input_mix_weight_down = down
+    result = module.combine_and_mix(residual, block, weights)
     if expected in ("prefill", "fallback"):
         prefill.assert_called_once_with(
             residual,
             block,
             weights,
             module._textgr_gamma,
-            module.input_mix_weight_down_block_inject.weight,
+            down.weight.detach.return_value,
             module.input_mix_weight_up.weight,
             config.rms_norm_eps,
+            use_combine=use_combine,
         )
     else:
         prefill.assert_not_called()
@@ -105,7 +112,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, nz_enabled, 
         assert result is projected
         module.combine.assert_not_called()
         module.mix.assert_not_called()
-    elif expected in ("no_combine", "fallback"):
+    elif expected == "fallback":
         module.combine.assert_called_once_with(residual, block, weights)
         module.mix.assert_called_once_with(combined)
         module.mix_textgr_decomposed.assert_not_called()

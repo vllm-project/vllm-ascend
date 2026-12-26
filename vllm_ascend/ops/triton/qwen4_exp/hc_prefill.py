@@ -97,36 +97,40 @@ def _hc_down_project_kernel(
 ) -> None:
     # Reuse each on-chip input tile for both parts of the packed projection.
     tl.static_assert(WIDTH % (STREAMS * BLOCK_K) == 0)
-    tl.static_assert(GATE_COLS >= STREAMS)
     m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     n = tl.arange(0, RANK)
-    gates = tl.arange(0, GATE_COLS)
     features = tl.zeros((BLOCK_M, RANK), tl.float32)
-    logits = tl.zeros((BLOCK_M, GATE_COLS), tl.float32)
+    # A final mixer consumes the previous injection, but has no injection projection.
+    if GATE_COLS:
+        tl.static_assert(GATE_COLS >= STREAMS)
+        gates = tl.arange(0, GATE_COLS)
+        logits = tl.zeros((BLOCK_M, GATE_COLS), tl.float32)
     hidden: tl.constexpr = WIDTH // STREAMS
     for start in range(0, WIDTH, BLOCK_K):
         k = start + tl.arange(0, BLOCK_K)
         offsets = m[:, None] * WIDTH + k[None, :]
         x = _load_norm(values_ptr, inv_ptr, gamma_ptr, offsets, m, k, start // hidden, rows)
         w = tl.load(down_ptr + n[:, None] * WIDTH + k[None, :])
-        gate_weights = tl.load(
-            down_ptr + (RANK + gates[:, None]) * WIDTH + k[None, :],
-            mask=gates[:, None] < STREAMS,
-            other=0.0,
-        )
         features = tl.dot(x, tl.trans(w), features)
-        logits = tl.dot(x, tl.trans(gate_weights), logits)
+        if GATE_COLS:
+            gate_weights = tl.load(
+                down_ptr + (RANK + gates[:, None]) * WIDTH + k[None, :],
+                mask=gates[:, None] < STREAMS,
+                other=0.0,
+            )
+            logits = tl.dot(x, tl.trans(gate_weights), logits)
 
     f = features.to(tl.bfloat16).to(tl.float32) / STREAMS
     activated = f * tl.sigmoid(f)
     tl.store(activated_ptr + m[:, None] * RANK + n[None, :], activated.to(tl.bfloat16), mask=m[:, None] < rows)
-    g = logits.to(tl.bfloat16).to(tl.float32) / STREAMS
-    injection = INJECTION_SCALE * tl.sigmoid(g)
-    tl.store(
-        next_injection_ptr + m[:, None] * STREAMS + gates[None, :],
-        injection.to(tl.bfloat16),
-        mask=(m[:, None] < rows) & (gates[None, :] < STREAMS),
-    )
+    if GATE_COLS:
+        g = logits.to(tl.bfloat16).to(tl.float32) / STREAMS
+        injection = INJECTION_SCALE * tl.sigmoid(g)
+        tl.store(
+            next_injection_ptr + m[:, None] * STREAMS + gates[None, :],
+            injection.to(tl.bfloat16),
+            mask=(m[:, None] < rows) & (gates[None, :] < STREAMS),
+        )
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -197,9 +201,7 @@ def supports_mix_columns(
         and width == streams * hidden == gamma_width == down_width == up_width
         and _is_power_of_two(rank)
         and _CUBE_ALIGN <= rank <= _MAX_RANK
-        and gate_cols >= streams
-        and _is_power_of_two(gate_cols)
-        and _CUBE_ALIGN <= gate_cols <= _MAX_GATE_COLS
+        and (gate_cols == 0 or (_is_power_of_two(gate_cols) and _CUBE_ALIGN <= gate_cols <= _MAX_GATE_COLS))
         and eff_n > 0
         and eff_k > 0
         and hidden % eff_n == 0
@@ -207,14 +209,15 @@ def supports_mix_columns(
     )
 
 
-def supports_mix_rows(rows: int, width: int) -> bool:
+def supports_mix_rows(rows: int, width: int, rank: int) -> bool:
     """Check runtime row threshold and int32 pointer range including tile padding."""
     profile = get_current_hardware_profile()
     if rows < profile.qwen4exp_hc_prefill_mix_min_rows:
         return False
     block_m = profile.qwen4exp_hc_prefill_tile[0]
     padded_rows = triton.cdiv(rows, block_m) * block_m
-    return _fits_int32_rows(padded_rows, width)
+    # Both projections index activated[m, :] with stride rank, which can exceed width.
+    return _fits_int32_rows(padded_rows, max(width, rank))
 
 
 def _launch_combine(
@@ -279,7 +282,8 @@ def _launch_mix(
     affine = gamma if recompute else None
 
     activated = residual.new_empty((rows, rank))
-    next_injection = injection.new_empty(injection.shape)
+    # The graph op returns three tensors. A zero-column result has no backing data.
+    next_injection = injection.new_empty((rows, streams if gate_cols else 0))
     mixed = block_output.new_empty(block_output.shape)
 
     block_m, block_n, block_k = profile.qwen4exp_hc_prefill_tile
@@ -293,12 +297,13 @@ def _launch_mix(
         affine,
         down,
         activated,
-        next_injection,
+        next_injection if gate_cols else None,
         rows,
         WIDTH=width,
         STREAMS=streams,
         RANK=rank,
-        GATE_COLS=gate_cols,
+        # At most eight live streams fit in one Cube tile irrespective of weight padding.
+        GATE_COLS=_CUBE_ALIGN if gate_cols else 0,
         INJECTION_SCALE=INJECTION_SIGMOID_SCALE,
         BLOCK_M=block_m,
         BLOCK_K=block_k,

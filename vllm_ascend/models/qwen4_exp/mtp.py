@@ -28,10 +28,13 @@ from vllm.transformers_utils.config import iter_rope_parameters
 
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 
-# Import the target wrapper first so the upstream decoder resolves Ascend QSA
-# and HyperConnection components before the MTP module is initialized.
+from .hc_fused import AscendTextGatedResidual, prepare_model_textgr_weights
 from .model import filter_skipped_qsa_scales
 from .recoverssm_config import QWEN4_MTP_ARCHITECTURES
+
+# Upstream MTP imports GatedResidual by value. Bind it even if MTP was imported
+# before the target wrapper so both ends exchange final injection weights.
+upstream_mtp.GatedResidual = AscendTextGatedResidual
 
 _MTP_LAYER_PREFIX = re.compile(r"^(?:model\.(?:language_model\.)?)?mtp\.layers\.(\d+)(?=\.)")
 
@@ -269,8 +272,6 @@ class AscendQwen4ExpMTP(upstream_mtp.Qwen4ExpMTP):
         return super().load_weights(weights)
 
     def process_weights_after_loading(self) -> None:
-        from .hc_fused import prepare_model_textgr_weights
-
         parent_hook = getattr(super(), "process_weights_after_loading", None)
         if parent_hook is not None:
             parent_hook()

@@ -18,9 +18,11 @@
 dispatch. The [hardware profile](../../../device/hardware_profile.py)
 selects a single-row Triton kernel on Atlas A2, A3 and A5 from 2048 rows
 upward (within 32-bit pointer range), including odd counts. The kernel
-requires dense BF16 inputs with zero storage offsets, 1 to 8 streams with a
+requires dense BF16 inputs, 1 to 8 streams with a
 power-of-two stream width up to 4096, a block output for every row, and final
-injection weights per row.
+injection weights per row. Block and injection storage offsets must be zero.
+An ND residual view can start at a whole-row offset after SP sharding.
+Batch-invariant mode retains the previous dispatch.
 
 Each program reuses the block row across all streams in UB. It multiplies
 and adds in FP32, rounds the result to BF16 and returns the updated

@@ -14,7 +14,7 @@ from vllm.utils.math_utils import round_up
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.device.device_config import check_ascend_device_type
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.ops.triton.qwen4_exp import hc, hc_prefill
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
@@ -30,9 +30,7 @@ _EPS = 1e-6
 @pytest.fixture(scope="module")
 def hc_prefill_enabled():
     check_ascend_device_type()
-    supported = get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_PREFILL)
-    assert hc._hc_prefill_supported() is supported
-    return supported
+    return hc._hc_prefill_supported()
 
 
 @pytest.mark.parametrize(
@@ -105,9 +103,13 @@ def test_hc_combine_blocked_input(rows, blocked):
     assert torch.equal(expected.view(torch.int16), result.view(torch.int16))
 
 
-@pytest.mark.parametrize("rows", [None, 3072, 3073, 3076, 3105, 3456, 3457, 3584, 3585, 3840, 3841, 4095, 4096, 6144])
+@pytest.mark.parametrize(
+    "rows,use_combine",
+    [(n, True) for n in (None, 3072, 3073, 3076, 3105, 3456, 3457, 3584, 3585, 3840, 3841, 4095, 4096, 6144)]
+    + [(None, False), (3073, False)],
+)
 @torch.inference_mode()
-def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, hc_prefill_enabled):
+def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill_enabled):
     if not hc_prefill_enabled:
         pytest.skip("Requires HC prefill support")
     if rows is None:
@@ -115,11 +117,12 @@ def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, hc_prefill_enabled):
 
     torch.manual_seed(rows)
     opts = dict(device="npu", dtype=torch.bfloat16)
-    x = torch.randn(rows, _WIDTH, **opts)
+    # A padded SP shard on the second TP rank is a contiguous view with a nonzero offset.
+    x = torch.randn(rows, _WIDTH, **opts) if use_combine else torch.randn(2 * rows, _WIDTH, **opts)[rows:]
     block = torch.randn(rows, _HIDDEN_SIZE, **opts)
     weights = torch.rand(rows, _STREAMS, **opts) * 2
     gamma = torch.randn(_WIDTH, device="npu") * 0.1
-    down = torch.randn(_DOWN_COLS, _WIDTH, **opts) * 0.01
+    down = torch.randn(_DOWN_COLS if use_combine else _RANK, _WIDTH, **opts) * 0.01
     up = torch.randn(_WIDTH, _RANK, **opts) * 0.04
     profile = get_current_hardware_profile()
     tile_rows = profile.qwen4exp_hc_prefill_tile[0]
@@ -137,20 +140,29 @@ def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, hc_prefill_enabled):
         hc_per_branch_norm=True,
     )
     module.hc_count, module.hidden_size = module.config.hc_count, module.config.hidden_size
-    module.use_combine = module._textgr_enabled = True
+    module.use_combine = use_combine
+    module._textgr_enabled = True
     module._textgr_nz_down = module._textgr_nz_up = None
     module.hc_norm = SimpleNamespace(weight=gamma)
-    module.input_mix_weight_down_block_inject = SimpleNamespace(weight=down)
+    if use_combine:
+        module.input_mix_weight_down_block_inject = SimpleNamespace(weight=down)
+    else:
+        module.input_mix_weight_down = SimpleNamespace(weight=down)
     module.input_mix_weight_up = SimpleNamespace(weight=up)
     module.prepare_textgr_weights()
     if not module._textgr_enabled:
         pytest.skip("CANN TextGatedResidual is unavailable for the mixed-output reference")
 
-    names = ("combined", "mixed", "next_injection")
+    names = ("combined", "mixed", "next_injection") if use_combine else ("combined", "mixed")
+
+    def live_outputs(result):
+        if not use_combine:
+            assert result[2] is None
+        return result[: len(names)]
 
     def check(result, phase):
         combined = hc._hc_combine_final_rowpair(x, block, weights, _STREAMS, rows, _HIDDEN_SIZE)
-        for name, actual, expected in zip(names, result, module.mix(combined), strict=True):
+        for name, actual, expected in zip(names, live_outputs(result), live_outputs(module.mix(combined)), strict=True):
             context = f"{phase} {name} at {rows} rows"
             assert actual.shape == expected.shape and actual.dtype == expected.dtype, context
             if name == "combined":
@@ -185,17 +197,18 @@ def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, hc_prefill_enabled):
         with patch.object(hc_prefill, "get_current_hardware_profile", return_value=materialized):
             reference = module.combine_and_mix(x, block, weights)
         graph.replay()
-        for name, actual, expected in zip(names, result, reference, strict=True):
+        for name, actual, expected in zip(names, live_outputs(result), live_outputs(reference), strict=True):
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), (name, rows)
     # Exercise the first, middle and last tiles with NaNs in the unused gate rows.
-    down[module.config.hc_lowrank + module.hc_count :].fill_(float("nan"))
+    if use_combine:
+        down[module.config.hc_lowrank + module.hc_count :].fill_(float("nan"))
     last_tile = (rows - 1) // tile_rows
     for tile in sorted({0, last_tile // 2, last_tile}):
         block[tile * tile_rows : (tile + 1) * tile_rows].add_(0.25)
         graph.replay()
         check(result, f"replay after updating tile {tile}")
         eager = module.combine_and_mix(x, block, weights)
-        for name, actual, expected in zip(names, result, eager, strict=True):
+        for name, actual, expected in zip(names, live_outputs(result), live_outputs(eager), strict=True):
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16)), (
                 f"replay differs from eager for {name} after updating tile {tile} at {rows} rows"
             )
