@@ -108,7 +108,7 @@ With FCFS, any single threshold leaves at least two of these prompts in the same
 
 A steady stream of smaller prompts can delay larger prompts in the short queue indefinitely. The `long_max_wait_ms` setting only promotes requests in the long queue.
 
-If `cache_aware_admission_window` is active, enabling SJF disables cache-aware admission and logs a warning. Repeatedly reordering requests by cached prefix length can reset the `long_max_wait_ms` timer and prevent long requests from being promoted. Prefix caching stays enabled. FCFS leaves the window unchanged.
+FCFS keeps `cache_aware_admission_window` active when configured. Reordering waiting requests by cached prefix length preserves the time each long request has already waited toward `long_max_wait_ms`. SJF disables an active cache-aware admission window and logs a warning. Both policies preserve the prefix caching setting.
 
 ## Degradation warning
 

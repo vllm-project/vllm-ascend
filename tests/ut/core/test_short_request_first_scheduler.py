@@ -15,8 +15,8 @@
 # limitations under the License.
 """Unit tests for the ShortRequestFirst waiting queue."""
 
-from types import SimpleNamespace
-from unittest.mock import patch
+from collections import deque
+from unittest.mock import Mock, patch
 
 import pytest
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
@@ -26,8 +26,8 @@ from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstRequ
 THRESHOLD = 256
 
 
-def make_request(request_id: str, prompt_len: int, **extra) -> SimpleNamespace:
-    return SimpleNamespace(request_id=request_id, num_prompt_tokens=prompt_len, **extra)
+def make_request(request_id: str, prompt_len: int, **extra) -> Mock:
+    return Mock(request_id=request_id, num_prompt_tokens=prompt_len, **extra)
 
 
 def make_queue(
@@ -93,7 +93,7 @@ def test_short_runs_before_long_without_aging():
     q = make_queue()
     q.add_request(long_req("l"))
     q.add_request(short_req("s"))
-    assert q._select_schedulable_queue() is q._short_queue
+    assert q.peek_request().request_id == "s"
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["heap", "srf"])
@@ -151,7 +151,103 @@ def test_aged_long_promotes_over_short_after_wait():
         q.add_request(short_req("s"))
 
         clock.advance(0.15)
-        assert q._select_schedulable_queue() is q._long_queue
+        assert q.peek_request().request_id == "l"
+
+
+def test_long_wait_does_not_transfer_to_reused_id_or_survive_dispatch():
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = make_queue(long_max_wait_ms=100)
+        cancelled = long_req()
+        q.add_request(cancelled)
+        clock.advance(0.2)
+        q.remove_requests([cancelled])
+        fresh = long_req()
+        q.prepend_request(fresh)
+        q.remove_requests([cancelled])
+        assert fresh in q
+        q.add_request(short_req())
+        assert q.pop_request().request_id == "short"
+        clock.advance(0.2)
+        assert q.pop_request() is fresh
+        q.prepend_request(fresh)
+        q.add_request(short_req())
+        assert q.pop_request().request_id == "short"
+
+
+def test_cancel_pinned_long_and_readd_starts_a_new_wait():
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = make_queue(long_max_wait_ms=100)
+        old = long_req("old")
+        q.add_request(old)
+        clock.advance(0.2)
+        q.prepend_request(long_req("new"))
+        q.add_request(short_req())
+        assert q.peek_request() is old
+        q.remove_requests([old])
+        q.add_request(old)
+        assert q.pop_request().request_id == "short"
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "sjf"])
+def test_skipped_long_requests_age_in_restored_order(policy):
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = ShortRequestFirstRequestQueue(SchedulingPolicy.FCFS, THRESHOLD, 100, short_queue_policy=policy)
+        first, second = long_req("B0"), long_req("B1")
+        short = make_request("short", 8, num_tokens=8, arrival_time=1.0)
+        q.add_request(first)
+        q.add_request(second)
+        clock.advance(0.2)
+
+        # V1 collects blocked requests with appendleft before restoring the batch.
+        skipped: deque[Mock] = deque()
+        skipped.appendleft(q.pop_request())
+        skipped.appendleft(q.pop_request())
+        q.prepend_requests(skipped)
+        assert list(q) == [first, second]
+        q.add_request(short)
+        assert q.pop_request() is short
+
+        clock.advance(0.2)
+        q.add_request(short)
+        assert q.peek_request() is q.pop_request() is first
+        assert q.pop_request() is second
+        assert q.pop_request() is short
+
+
+def test_skipping_an_aged_batch_does_not_rescan_the_long_queue():
+    clock = FakeClock()
+    with patch("vllm_ascend.core.short_request_first_scheduler.time", clock):
+        q = make_queue(long_max_wait_ms=100)
+        batch = [long_req(str(i)) for i in range(64)]
+        q.prepend_requests(reversed(batch))
+        q.add_request(short_req())
+        clock.advance(0.2)
+
+        # Count visits during a single blocked step, independent of CPU speed.
+        visits = 0
+        lane_type = type(q._long_queue)
+        iterate = lane_type.__iter__
+
+        def count_visits(lane):
+            nonlocal visits
+            for request in iterate(lane):
+                if lane is q._long_queue:
+                    visits += 1
+                yield request
+
+        skipped: deque[Mock] = deque()
+        with patch.object(lane_type, "__iter__", count_visits):
+            for _ in batch:
+                request = q.peek_request()
+                assert q.pop_request() is request
+                skipped.appendleft(request)
+        assert visits <= len(batch)
+        assert list(reversed(skipped)) == batch
+        q.prepend_requests(skipped)
+        assert q.pop_request().request_id == "short"
 
 
 def test_no_aging_when_long_max_wait_is_zero():
@@ -162,7 +258,7 @@ def test_no_aging_when_long_max_wait_is_zero():
         q.add_request(short_req("s"))
 
         clock.advance(10.0)
-        assert q._select_schedulable_queue() is q._short_queue
+        assert q.peek_request().request_id == "s"
 
 
 def test_peek_pins_the_selected_lane_until_pop():
@@ -192,14 +288,14 @@ def test_repeated_aged_long_promotions_trigger_warning_and_reset_after_short_dis
         q.add_request(short_req("s0"))
 
         clock.advance(0.2)
-        for _ in range(3):
-            assert q._select_schedulable_queue() is q._long_queue
+        for i in range(3):
+            assert q.peek_request().request_id == f"l{i}"
             q.pop_request()
 
         mock_warning_once.assert_called_once()
         assert q._consecutive_aged_long_promotions == 3
 
-        assert q._select_schedulable_queue() is q._short_queue
+        assert q.peek_request().request_id == "s0"
         q.pop_request()
         assert q._consecutive_aged_long_promotions == 0
 
