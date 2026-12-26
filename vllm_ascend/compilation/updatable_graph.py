@@ -71,8 +71,10 @@ class GraphUpdateTask:
 
     def apply(self, update_stream) -> None:
         torch.npu.graph_task_update_begin(update_stream, self.handle)
-        self.operation(**self.kwargs)
-        torch.npu.graph_task_update_end(update_stream)
+        try:
+            self.operation(**self.kwargs)
+        finally:
+            torch.npu.graph_task_update_end(update_stream)
         self.event.record(update_stream)
 
 
@@ -106,7 +108,7 @@ class UpdatableGraph(torch.npu.NPUGraph):
     ) -> Any:
         if key not in self.capture_resources:
             self.capture_resources[key] = factory()
-        if use_max_workspace:
+        elif use_max_workspace:
             # Some models mix attention layer shapes under the same graph size.
             # During capture, keep the largest required workspace for that size.
             candidate_workspace = factory()
@@ -167,7 +169,7 @@ class UpdatableGraph(torch.npu.NPUGraph):
                     ws_key = _get_ws_key(task.kwargs)
                     if ws_buffer.get(ws_key) is None:
                         ws_kwargs = task.kwargs.copy()
-                        ws_kwargs.pop("workspace")
+                        ws_kwargs.pop("workspace", None)
                         workspace = torch_npu._npu_paged_attention_get_workspace(**ws_kwargs)
                         ws_buffer[ws_key] = workspace
                     task.kwargs["workspace"] = ws_buffer[ws_key]
