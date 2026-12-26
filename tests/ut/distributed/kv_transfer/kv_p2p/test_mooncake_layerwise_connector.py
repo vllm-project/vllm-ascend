@@ -819,6 +819,7 @@ class MockVllmConfig:
         self.parallel_config.data_parallel_size_local = 1
         self.parallel_config.data_parallel_size = 1
         self.parallel_config.data_parallel_rank = 0
+        self.parallel_config.data_parallel_index = 0
         self.parallel_config.prefill_context_parallel_size = 1
         self.parallel_config.decode_context_parallel_size = 1
         self.cache_config.block_size = 16
@@ -893,6 +894,17 @@ class TestMooncakeLayerwiseConnectorMetadata(unittest.TestCase):
         self.assertEqual(req_meta.remote_engine_id, "remote_engine")
         self.assertEqual(req_meta.remote_host, "localhost")
         self.assertEqual(req_meta.remote_port, 5000)
+
+
+class TestMooncakeLayerwiseConnectorPort(unittest.TestCase):
+    def test_scheduler_port_uses_serving_index_after_dense_reset(self):
+        config = MockVllmConfig()
+        config.parallel_config.data_parallel_rank = 0
+        config.parallel_config.data_parallel_index = 3
+        config.parallel_config.tensor_parallel_size = 2
+        config.kv_transfer_config.kv_port = 5000
+        scheduler = MooncakeLayerwiseConnectorScheduler(config, MockKVCacheConfig(), "test_engine")
+        self.assertEqual(scheduler.side_channel_port, 5000 + 3 * 2)
 
 
 class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
@@ -1602,6 +1614,12 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
     def tearDown(self):
         for p in self.patches:
             p.stop()  # type: ignore
+
+    def test_port_uses_serving_index_after_dense_reset(self):
+        self.vllm_config.parallel_config.data_parallel_rank = 0
+        self.vllm_config.parallel_config.data_parallel_index = 3
+        worker = MooncakeLayerwiseConnectorWorker(self.vllm_config, self.kv_cache_config, self.engine_id)
+        self.assertEqual(worker.side_channel_port, 1234 + 3 * 1)
 
     def test_dcp_routes_uneven_blocks_to_the_matching_decode_rank(self):
         module = MooncakeLayerwiseConnectorWorker.__module__
