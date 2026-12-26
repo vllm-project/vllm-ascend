@@ -138,6 +138,7 @@ def allocate_cache(
             if isinstance(spec, MambaSpec) and len(spec.shapes) > 1:
                 from vllm.model_executor.layers.mamba.abstract import MambaBase
 
+                layer.state_alignment = getattr(spec, "state_alignment", 1)
                 layer.get_state_shape = lambda spec=spec: spec.shapes
                 layer.get_state_dtype = lambda spec=spec: spec.dtypes
                 layer.bind_kv_cache = MambaBase.bind_kv_cache.__get__(layer)

@@ -411,7 +411,19 @@ def test_mrv2_unified_pool_preserves_slot_layout(runtime, monkeypatch, block_siz
     expected[index_start + data_bytes : index_start + data_bytes + scale_bytes].view(scales.dtype).fill_(5)
     torch.testing.assert_close(backing, expected)
 
-    pages = [caches.memory.span_view(span, planned.num_blocks) for span in caches.memory.segments]
+    if hasattr(caches, "memory"):
+        pages = [caches.memory.span_view(span, planned.num_blocks) for span in caches.memory.segments]
+    else:
+        # v0.35 returns a plain dict. Each physical slot starts at the end
+        # of the preceding slot, with aliases inside that range.
+        pages = []
+        end = 0
+        for tensor in planned.kv_cache_tensors:
+            if tensor.offset < end:
+                continue
+            assert tensor.offset == end
+            end += planned.num_blocks * tensor.block_stride
+            pages.append(backing[tensor.offset : end].view(planned.num_blocks, tensor.block_stride))
     assert sum(page.numel() for page in pages) == backing.numel()
     copy_kv_cache_blocks_inplace(pages, planned.num_blocks, [KVCacheBlockCopy(src_block_id=0, dst_block_id=1)])
     assert torch.equal(data[1], data[0]) and torch.equal(scales[1], scales[0])

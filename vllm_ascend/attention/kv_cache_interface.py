@@ -49,6 +49,8 @@ class AscendGQASpec(kvi.AttentionSpec, _MultiComponentBase):  # type: ignore[mis
                 offset += heads * tokens * width
             return views
 
+        slice_for_tp_transfer = split
+
     @property
     def components(self) -> dict[str, KVCacheSpec]:
         # AttentionSpec follows the kernel block size, unlike a fixed state count.
@@ -932,7 +934,7 @@ def create_cache_component_views(
         )
         parts = spec.split(slots).values()
     else:  # v0.35 has no MultiComponentSpec.
-        parts = slots.split(widths, dim=-1)
+        parts = slots[..., :size].split(widths, dim=-1)
     views = []
     for part, shape, dtype in zip(parts, cache_shapes, cache_dtypes, strict=True):
         if part.storage_offset() % dtype.itemsize or part.stride(0) % dtype.itemsize:

@@ -390,7 +390,19 @@ def test_paired_indexer_and_mamba_writes_stay_in_their_pages(vllm_config, scale_
     torch.testing.assert_close(backing[end:], before[end:])
 
     mamba_name = "model.layers.2.linear_attn"
-    conv, ssm = specs[mamba_name].split_states(caches[mamba_name])
+    mamba = specs[mamba_name]
+    if hasattr(mamba, "split_states"):
+        conv, ssm = mamba.split_states(caches[mamba_name])
+    else:
+        from vllm.model_executor.layers.mamba.abstract import MambaBase
+
+        layer = SimpleNamespace(
+            get_state_shape=lambda: mamba.shapes,
+            get_state_dtype=lambda: mamba.dtypes,
+            state_alignment=mamba.state_alignment,
+        )
+        MambaBase.bind_kv_cache(layer, caches[mamba_name])
+        conv, ssm = layer.kv_cache
     before = backing.clone()
     conv[2].fill_(0.5)
     ssm[2].fill_(0.25)
