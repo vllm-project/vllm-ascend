@@ -59,11 +59,16 @@ def test_loaded_group_ids_returns_transfer_groups() -> None:
     # prefix-cacheable ones.
     connector = make_facade()
     connector._kv_cache_config = SimpleNamespace(transfer_group_ids=(0, 2))  # type: ignore[attr-defined]
-    assert connector.get_loaded_kv_cache_group_ids(MagicMock()) == (0, 2)
+    request = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
+    assert connector.get_loaded_kv_cache_group_ids(request) == (0, 2)
+    request.kv_transfer_params["do_virtual"] = True
+    assert connector.get_loaded_kv_cache_group_ids(request) == ()
+    request.kv_transfer_params["do_virtual"] = False
+    assert connector.get_loaded_kv_cache_group_ids(request) == (0, 2)
 
 
 def test_required_layout_is_hnd_for_regular_attention_and_none_for_mla() -> None:
-    config = SimpleNamespace(model_config=SimpleNamespace(use_mla=False))
+    config = SimpleNamespace(model_config=SimpleNamespace(use_mla=False), kv_transfer_config=None)
     assert MooncakeBaseConnector.get_required_kvcache_layout(config) == "HND"  # type: ignore[arg-type]
 
     config.model_config.use_mla = True
@@ -71,6 +76,30 @@ def test_required_layout_is_hnd_for_regular_attention_and_none_for_mla() -> None
 
     config.model_config = None
     assert MooncakeBaseConnector.get_required_kvcache_layout(config) is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "local_tp,prefill_tp,decode_tp,expected",
+    [
+        (1, 1, 1, None),
+        (1, 1, 2, "HND"),
+        (1, 2, 1, "HND"),
+        (2, 2, 2, "HND"),
+        (1, None, None, "HND"),
+    ],
+)
+def test_required_layout_keeps_backend_default_only_for_declared_tp1_peers(local_tp, prefill_tp, decode_tp, expected):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(use_mla=False),
+        parallel_config=SimpleNamespace(tensor_parallel_size=local_tp),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector_extra_config={
+                "prefill": {"tp_size": prefill_tp},
+                "decode": {"tp_size": decode_tp},
+            }
+        ),
+    )
+    assert MooncakeBaseConnector.get_required_kvcache_layout(config) == expected
 
 
 def test_facade_delegates_scheduler_methods() -> None:

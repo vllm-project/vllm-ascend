@@ -333,6 +333,48 @@ def test_schedule_does_not_preempt_when_blocks_cannot_be_reused(policy, pending_
     assert not output.recomputed_reqs
 
 
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Connector preemption veto is a vLLM main scheduler hook")
+@pytest.mark.parametrize("policy", [SchedulingPolicy.FCFS, SchedulingPolicy.PRIORITY])
+def test_schedule_does_not_preempt_when_connector_vetoes_in_flight_send(policy):
+    scheduler = _make_schedule_test_scheduler()
+    requests = [create_request(request_id=i) for i in (1, 2)]
+    for request in requests:
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, create_model_runner_output(requests))
+    scheduler.policy = policy
+    scheduler.defer_block_free = True
+    scheduler.processed_step_seq = 0
+    for request in requests:
+        request.last_sched_seq = 0
+    connector = MagicMock()
+    connector.has_pending_block_frees.return_value = False
+    connector.can_preempt.return_value = False
+    scheduler.connector = connector
+    original_running = list(scheduler.running)
+    original_blocks = [scheduler.kv_cache_manager.get_block_ids(r.request_id) for r in requests]
+    victim = (
+        max(scheduler.running, key=lambda r: (r.priority, r.arrival_time))
+        if policy == SchedulingPolicy.PRIORITY
+        else scheduler.running[-1]
+    )
+
+    with (
+        patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None),
+        patch.object(scheduler, "_preempt_or_recompute") as preempt,
+    ):
+        output = scheduler.schedule()
+
+    preempt.assert_not_called()
+    connector.update_state_before_preempt.assert_not_called()
+    connector.can_preempt.assert_called_once_with(victim.request_id)
+    assert scheduler.running == original_running
+    assert [scheduler.kv_cache_manager.get_block_ids(r.request_id) for r in requests] == original_blocks
+    assert all(r.status == RequestStatus.RUNNING for r in requests)
+    assert not output.num_scheduled_tokens
+    assert not output.recomputed_reqs
+
+
 @pytest.mark.parametrize("resume_with_retained_kv", [False, True])
 def test_schedule_waits_for_encoder_cache_on_running_and_resumed_requests(resume_with_retained_kv):
     scheduler = _make_schedule_test_scheduler()
@@ -450,7 +492,7 @@ def test_running_multimodal_duplicate_cache_tracking():
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs[request.request_id] == [1]
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         allocate.assert_called_once_with(request, [1], [2])
     else:
         allocate.assert_called_once_with(request, [1], [], [2], [])
@@ -474,7 +516,7 @@ def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
     # Isolate the planner's output so the allocation path sees local, loaded and duplicate inputs in one step.
     plan = ([0], 6, 30, [1], [2])
     evictions = [("old", 2)]
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         planner = patch.object(scheduler, "_try_schedule_encoder_inputs", return_value=plan)
     else:
         planner = patch.object(scheduler, "_plan_encoder_inputs", return_value=(*plan, evictions))
@@ -493,7 +535,7 @@ def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
     plan_inputs.assert_called_once()
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
     cache_hit.assert_called_once_with(request, 2)
-    if vllm_version_is("0.34.0"):
+    if vllm_version_is("0.35.0"):
         native_allocate.assert_called_once_with(request, [0, 1], [2])
         evict.assert_not_called()
         assert allocate.call_args_list == [call(request, 0), call(request, 1)]

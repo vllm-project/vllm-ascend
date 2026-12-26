@@ -7,6 +7,7 @@ history, and the group exchanges the packed int32 top-k rows in place."""
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
@@ -119,6 +120,27 @@ def test_row_shard_gate_rejects_unsupported_configurations():
     assert not _builder()._indexer_row_sharding_supported(rows, graph_capture=True)
     assert not _builder(cudagraph_mode=CUDAGraphMode.FULL)._indexer_row_sharding_supported(rows, graph_capture=False)
     assert not _builder()._indexer_row_sharding_supported(rows - 1, graph_capture=False)
+
+
+@pytest.mark.parametrize(
+    "adaptive,prefilling,expect_shard",
+    [
+        (True, [True, True, False], True),  # Ignore the padded third request.
+        (True, [True, False], False),
+        (True, [False, False], False),
+        (True, None, False),
+        (False, [True, False], True),
+    ],
+)
+def test_adaptive_row_sharding_requires_pure_prefill(adaptive, prefilling, expect_shard):
+    builder = _builder()
+    builder.vllm_config.speculative_config = SimpleNamespace(enable_adaptive_verification=adaptive)
+    # Keep the same above-threshold workload so only the phase mask changes.
+    common = _common_metadata([8192, 2], [32768, 4096])
+    common.is_prefilling = None if prefilling is None else torch.tensor(prefilling)
+    with patch(f"{MODULE}.get_tensor_model_parallel_rank", return_value=0):
+        shard = builder._build_indexer_row_shard(common, graph_capture=False)
+    assert (shard is not None) == expect_shard
 
 
 def test_row_shard_slices_tile_rows_and_rebase_requests():

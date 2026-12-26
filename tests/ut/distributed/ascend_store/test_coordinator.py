@@ -23,17 +23,15 @@ from weakref import ref
 # isort: off
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 import torch
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_block_hashes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import (
     AscendStoreCoordinator,
     ExternalCachedBlockPool,
-    _reachable_block_mask,
 )
-from vllm_ascend.utils import vllm_version_is
 # isort: on
 
 
@@ -41,23 +39,23 @@ def _hashes(num_blocks: int) -> list[bytes]:
     return [bytes([idx % 251]) * 32 for idx in range(num_blocks)]
 
 
-def _full_spec(block_size: int) -> FullAttentionSpec:
-    return FullAttentionSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+def _attn_spec(block_size: int) -> AttentionSpec:
+    return AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+
+
+def _full_group(name: str, block_size: int) -> KVCacheGroup:
+    return KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(_attn_spec(block_size))})
+
+
+def _swa_group(name: str, block_size: int, sliding_window: int) -> KVCacheGroup:
+    return KVCacheGroup.from_layers(
+        {name: SlidingWindowManager.layer_config(_attn_spec(block_size), sliding_window=sliding_window)}
     )
 
 
-def _sliding_spec(block_size: int, sliding_window: int) -> SlidingWindowSpec:
-    return SlidingWindowSpec(
-        block_size=block_size,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
-        sliding_window=sliding_window,
-    )
+def _mamba_group(name: str, block_size: int) -> KVCacheGroup:
+    spec = MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,))
+    return KVCacheGroup.from_layers({name: MambaManager.layer_config(spec, enable_prefix_caching=True)})
 
 
 class _FakeCompressedManager(FullAttentionManager):
@@ -92,35 +90,9 @@ class _FakeCompressedManager(FullAttentionManager):
         return computed, len(computed[0]) * logical_block_size
 
 
-class _FakePrefixManager:
-    """FA manager: contiguous prefix walk over externally cached blocks."""
-
-    @classmethod
-    def find_longest_cache_hit(
-        cls,
-        block_hashes,
-        max_length,
-        kv_cache_group_ids,
-        block_pool,
-        kv_cache_spec,
-        drop_eagle_block=False,
-        alignment_tokens=16,
-        **kwargs,
-    ):
-        computed: tuple[list[object], ...] = tuple([] for _ in kv_cache_group_ids)
-        max_blocks = max_length // kv_cache_spec.block_size
-        for block_hash in list(block_hashes)[:max_blocks]:
-            cached = block_pool.get_cached_block(block_hash, kv_cache_group_ids)
-            if not cached:
-                break
-            for blocks, block in zip(computed, cached):
-                blocks.append(block)
-        return computed, len(computed[0]) * kv_cache_spec.block_size
-
-
 class TestAscendStoreCoordinator(unittest.TestCase):
     def test_group_geometry_must_be_explicit(self):
-        groups = [KVCacheGroupSpec(["attention"], _full_spec(32))]
+        groups = [_full_group("attention", 32)]
         with self.assertRaises(TypeError):
             AscendStoreCoordinator(groups, 32, 16)
         with self.assertRaises(TypeError):
@@ -128,13 +100,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
 
     def test_partial_hash_hit_uses_existing_coordinator(self):
         """Hit arbitration changes alignment, not the physical cache page."""
-        groups = [
-            KVCacheGroupSpec(["attention"], _full_spec(32)),
-            KVCacheGroupSpec(
-                ["state"],
-                LegacyMambaSpec(block_size=32, shapes=((1, 1),), dtypes=(torch.float32,), mamba_cache_mode="align"),
-            ),
-        ]
+        groups = [_full_group("attention", 32), _mamba_group("state", 32)]
         hashes = _hashes(4)
         for partial, expected in ((False, 32), (True, 48)):
             with self.subTest(partial=partial):
@@ -154,13 +120,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
                 self.assertEqual(coord.load_mask(hashes, hit)[0], [True] * ((hit + 31) // 32))
 
     def test_partial_hash_hit_requires_every_group_boundary(self):
-        groups = [
-            KVCacheGroupSpec(["attention"], _full_spec(32)),
-            KVCacheGroupSpec(
-                ["state"],
-                LegacyMambaSpec(block_size=32, shapes=((1, 1),), dtypes=(torch.float32,), mamba_cache_mode="align"),
-            ),
-        ]
+        groups = [_full_group("attention", 32), _mamba_group("state", 32)]
         coord = AscendStoreCoordinator(
             groups,
             32,
@@ -177,11 +137,28 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         # boundary save: it is handled separately via Core's exact block ID.
         self.assertEqual(coord.store_mask(48)[1], [False])
 
+    def test_mla_prefix_is_checked_first_and_trimmed_to_the_state_hit(self):
+        mla = AscendMLAAttentionSpec(block_size=32, num_kv_heads=1, head_size=16, dtype=torch.float32)
+        coord = AscendStoreCoordinator(
+            [_mamba_group("state", 32), KVCacheGroup.from_layers({"mla": FullAttentionManager.layer_config(mla)})],
+            scheduler_block_size=32,
+            hash_block_size=32,
+            group_block_sizes=[32, 32],
+            group_cache_families=["default", "default"],
+        )
+        hashes = _hashes(2)
+        # Both MLA pages are available, but only the first recurrent checkpoint is stored.
+        pool = ExternalCachedBlockPool(32, {(0, hashes[0]), (1, hashes[0]), (1, hashes[1])})
+        masks, hit = coord.find_longest_cache_hit(hashes, 64, pool)
+        self.assertEqual(coord.attention_groups[0].group_ids, [1])
+        self.assertEqual(hit, 32)
+        self.assertEqual(masks[1], [True])
+
     def test_compressed_group_hits_on_effective_granularity(self):
         block_hashes = _hashes(128)
         grouped_hash = get_block_hashes(block_hashes, group_block_size=128 * 128, hash_block_size=128)[0]
         coord = AscendStoreCoordinator(
-            [KVCacheGroupSpec(["layer.0"], _full_spec(128 * 128))],
+            [_full_group("layer.0", 128 * 128)],
             scheduler_block_size=128 * 128,
             hash_block_size=128,
             group_block_sizes=[128 * 128],
@@ -206,42 +183,29 @@ class TestAscendStoreCoordinator(unittest.TestCase):
             dtype=torch.float32,
             tokens_per_state=128,
         )
-        if vllm_version_is("0.34.0"):
-            group = KVCacheGroupSpec(["layer.0"], spec)
-        else:
-            from vllm.v1.kv_cache_interface import KVCacheGroup
+        group = KVCacheGroup.from_layers({"layer.0": _FakeCompressedManager.layer_config(spec)})
+        coord = AscendStoreCoordinator(
+            [group],
+            scheduler_block_size=128 * 128,
+            hash_block_size=128,
+            group_block_sizes=[128 * 128],
+            group_cache_families=["c128"],
+        )
 
-            group = KVCacheGroup.from_layers({"layer.0": _FakeCompressedManager.layer_config(spec)})
+        _, hit_length = coord.find_longest_cache_hit(
+            block_hashes,
+            128 * 128,
+            ExternalCachedBlockPool(128, {(0, bytes(grouped_hash))}),
+        )
 
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-            return_value=_FakeCompressedManager,
-        ):
-            coord = AscendStoreCoordinator(
-                [group],
-                scheduler_block_size=128 * 128,
-                hash_block_size=128,
-                group_block_sizes=[128 * 128],
-                group_cache_families=["c128"],
-            )
-
-            _, hit_length = coord.find_longest_cache_hit(
-                block_hashes,
-                128 * 128,
-                ExternalCachedBlockPool(128, {(0, bytes(grouped_hash))}),
-            )
-
-        self.assertEqual(coord.group_effective_specs[0].tokens_per_state, 128)
+        self.assertEqual(coord.attention_groups[0].block_size, 128 * 128)
         self.assertEqual(hit_length, 128 * 128)
 
     def test_missing_required_group_returns_zero(self):
         block_hashes = _hashes(128)
         c1_exists = {(0, block_hash) for block_hash in block_hashes}
         coord = AscendStoreCoordinator(
-            [
-                KVCacheGroupSpec(["layer.0"], _full_spec(128)),
-                KVCacheGroupSpec(["layer.1"], _full_spec(128 * 128)),
-            ],
+            [_full_group("layer.0", 128), _full_group("layer.1", 128 * 128)],
             scheduler_block_size=128 * 128,
             hash_block_size=128,
             group_block_sizes=[128, 128 * 128],
@@ -264,15 +228,16 @@ class TestAscendStoreCoordinator(unittest.TestCase):
 
     def test_store_mask_uses_manager_reachability(self):
         coord = AscendStoreCoordinator(
-            [KVCacheGroupSpec(["layer.0"], _sliding_spec(block_size=128, sliding_window=256))],
+            [_swa_group("layer.0", block_size=128, sliding_window=256)],
             scheduler_block_size=512,
             hash_block_size=128,
             group_block_sizes=[128],
             group_cache_families=["c1"],
         )
 
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._reachable_block_mask",
+        with patch.object(
+            SlidingWindowManager,
+            "reachable_block_mask",
             return_value=[False, False, False, True],
         ):
             masks = coord.store_mask(512)
@@ -283,7 +248,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         # DeepSeek V4 layerwise: sparse retention, 128-token SWA and
         # 16K compressed pages. The scheduler, not the mask, drops the tail.
         coord = AscendStoreCoordinator(
-            [KVCacheGroupSpec(["layer.0"], _sliding_spec(128, 256))],
+            [_swa_group("layer.0", 128, 256)],
             scheduler_block_size=16384,
             hash_block_size=128,
             group_block_sizes=[128],
@@ -303,15 +268,16 @@ class TestAscendStoreCoordinator(unittest.TestCase):
 
     def test_lookup_mask_preserves_retention_and_lcm_boundaries(self):
         coord = AscendStoreCoordinator(
-            [KVCacheGroupSpec(["layer.0"], _sliding_spec(block_size=128, sliding_window=256))],
+            [_swa_group("layer.0", block_size=128, sliding_window=256)],
             scheduler_block_size=512,
             hash_block_size=128,
             group_block_sizes=[128],
             group_cache_families=["c1"],
             retention_interval=256,
         )
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._reachable_block_mask",
+        with patch.object(
+            SlidingWindowManager,
+            "reachable_block_mask",
             return_value=[False, False, False, True],
         ) as reachable:
             masks = coord.lookup_mask(512)
@@ -320,43 +286,13 @@ class TestAscendStoreCoordinator(unittest.TestCase):
         self.assertEqual(reachable.call_args.kwargs["retention_interval"], 256)
         self.assertEqual(list(reachable.call_args.kwargs["reachable_boundaries"]), [512])
 
-    def test_reachable_mask_preserves_optional_kwargs_for_flexible_signature(self):
-        class FlexibleManager:
-            @staticmethod
-            def reachable_block_mask(
-                start_block,
-                end_block,
-                alignment_tokens,
-                kv_cache_spec,
-                use_eagle,
-                retention_interval=None,
-                **kwargs,
-            ):
-                return [retention_interval, kwargs["num_prompt_tokens"]]
-
-        result = _reachable_block_mask(
-            FlexibleManager,
-            start_block=0,
-            end_block=8,
-            alignment_tokens=128,
-            kv_cache_spec=None,
-            use_eagle=False,
-            retention_interval=256,
-            num_prompt_tokens=1024,
-        )
-
-        self.assertEqual(result, [256, 1024])
-
     def test_mamba_replay_boundary_and_partial_prefix_lookup(self):
-        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-
         if "reachable_boundaries" not in inspect.signature(MambaManager.reachable_block_mask).parameters:
             self.skipTest("requires the reachable_boundaries vLLM API")
-        spec = LegacyMambaSpec(block_size=256, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         for interval in [0, 512, None]:
             with self.subTest(retention_interval=interval):
                 coord = AscendStoreCoordinator(
-                    [KVCacheGroupSpec(["attention"], _full_spec(256)), KVCacheGroupSpec(["state"], spec)],
+                    [_full_group("attention", 256), _mamba_group("state", 256)],
                     scheduler_block_size=256,
                     hash_block_size=256,
                     group_block_sizes=[256, 256],
@@ -364,7 +300,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
                     retention_interval=interval,
                 )
                 coord.enable_partial_hash_hits = True
-                if interval == 512 and not vllm_version_is("0.34.0"):
+                if interval == 512 and not vllm_version_is("0.35.0"):
                     with self.assertRaisesRegex(ValueError, "must be 0 or None"):
                         coord.store_mask(1024, num_prompt_tokens=769)
                     continue
@@ -379,33 +315,6 @@ class TestAscendStoreCoordinator(unittest.TestCase):
 
                 self.assertEqual(coord.find_reachable_hit_tokens(hashes, 1024, query), 768)
 
-    def test_legacy_reachable_mask_ignores_new_boundary_argument(self):
-        class LegacyManager:
-            @staticmethod
-            def reachable_block_mask(
-                start_block,
-                end_block,
-                alignment_tokens,
-                kv_cache_spec,
-                use_eagle,
-                retention_interval=None,
-                num_prompt_tokens=None,
-            ):
-                return [retention_interval, num_prompt_tokens]
-
-        result = _reachable_block_mask(
-            LegacyManager,
-            start_block=0,
-            end_block=1,
-            alignment_tokens=128,
-            kv_cache_spec=None,
-            use_eagle=False,
-            retention_interval=0,
-            num_prompt_tokens=129,
-            reachable_boundaries=(128,),
-        )
-        self.assertEqual(result, [0, 129])
-
     def test_store_mask_propagates_eagle_to_same_spec_siblings(self):
         calls = []
 
@@ -413,11 +322,10 @@ class TestAscendStoreCoordinator(unittest.TestCase):
             calls.append((kwargs.get("use_eagle"), tuple(kwargs["reachable_boundaries"])))
             return [True, False, True, False]
 
-        shared_spec = _sliding_spec(block_size=128, sliding_window=256)
         coord = AscendStoreCoordinator(
             [
-                KVCacheGroupSpec(["layer.0"], shared_spec),
-                KVCacheGroupSpec(["layer.mtp"], shared_spec, is_eagle_group=True),
+                _swa_group("layer.0", block_size=128, sliding_window=256),
+                _swa_group("layer.mtp", block_size=128, sliding_window=256),
             ],
             scheduler_block_size=512,
             hash_block_size=128,
@@ -425,26 +333,28 @@ class TestAscendStoreCoordinator(unittest.TestCase):
             group_cache_families=["c1", "c1"],
         )
 
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._reachable_block_mask",
+        with patch.object(
+            SlidingWindowManager,
+            "reachable_block_mask",
             side_effect=fake_reachable_block_mask,
         ):
             masks = coord.store_mask(512)
 
-        expected_drop = True if vllm_version_is("0.34.0") else None
+        expected_drop = None
         self.assertEqual(calls, [(expected_drop, (512,)), (expected_drop, (512,))])
         self.assertEqual(masks, ([True, False, True, False], [True, False, True, False]))
 
     def test_reachable_mask_cache_preserves_inputs_and_caller_isolation(self):
         coord = AscendStoreCoordinator(
-            [KVCacheGroupSpec(["layer.0"], _sliding_spec(16, 32))],
+            [_swa_group("layer.0", 16, 32)],
             scheduler_block_size=16,
             hash_block_size=16,
             group_block_sizes=[16],
             group_cache_families=["c1"],
         )
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._reachable_block_mask",
+        with patch.object(
+            SlidingWindowManager,
+            "reachable_block_mask",
             side_effect=lambda *args, **kwargs: [True] + [False] * (kwargs["end_block"] - 1),
         ) as build_mask:
             coord.store_mask(32, 33)[0][0] = False
@@ -466,7 +376,7 @@ class TestAscendStoreCoordinator(unittest.TestCase):
 
     def test_compressed_masks_use_full_attention_reachability(self):
         coord = AscendStoreCoordinator(
-            [KVCacheGroupSpec(["layer.0"], _full_spec(block_size=512))],
+            [_full_group("layer.0", block_size=512)],
             scheduler_block_size=2048,
             hash_block_size=128,
             group_block_sizes=[512],
@@ -494,7 +404,7 @@ class TestFindReachableHitTokens(unittest.TestCase):
 
     def test_passes_mask_allowed_hashes_to_query_callback(self):
         coord = AscendStoreCoordinator(
-            [KVCacheGroupSpec(["layer.0"], _sliding_spec(block_size=128, sliding_window=256))],
+            [_swa_group("layer.0", block_size=128, sliding_window=256)],
             scheduler_block_size=256,
             hash_block_size=128,
             group_block_sizes=[128],
@@ -506,8 +416,9 @@ class TestFindReachableHitTokens(unittest.TestCase):
             calls.append((group_id, list(group_block_hashes), list(lookup_mask) if lookup_mask is not None else None))
             return []
 
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._reachable_block_mask",
+        with patch.object(
+            SlidingWindowManager,
+            "reachable_block_mask",
             return_value=[False, True],
         ):
             hit = coord.find_reachable_hit_tokens(_hashes(2), 256, query_group_hits)
@@ -517,7 +428,7 @@ class TestFindReachableHitTokens(unittest.TestCase):
 
     def test_hit_length_derived_from_callback_hits(self):
         coord = AscendStoreCoordinator(
-            [KVCacheGroupSpec(["layer.0"], _full_spec(128))],
+            [_full_group("layer.0", 128)],
             scheduler_block_size=256,
             hash_block_size=128,
             group_block_sizes=[128],
@@ -542,17 +453,13 @@ class TestFindReachableHitTokens(unittest.TestCase):
         self.assertFalse(derive.call_args.kwargs["apply_eagle"])
 
     def test_no_hits_returns_zero_without_deriving(self):
-        with patch(
-            "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator._get_manager_class",
-            return_value=_FakePrefixManager,
-        ):
-            coord = AscendStoreCoordinator(
-                [KVCacheGroupSpec(["layer.0"], _full_spec(128))],
-                scheduler_block_size=256,
-                hash_block_size=128,
-                group_block_sizes=[128],
-                group_cache_families=["c4"],
-            )
+        coord = AscendStoreCoordinator(
+            [_full_group("layer.0", 128)],
+            scheduler_block_size=256,
+            hash_block_size=128,
+            group_block_sizes=[128],
+            group_cache_families=["c4"],
+        )
 
         with patch.object(coord, "find_longest_cache_hit") as derive:
             hit = coord.find_reachable_hit_tokens(_hashes(2), 256, lambda *args: [])

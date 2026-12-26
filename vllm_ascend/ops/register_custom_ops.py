@@ -191,6 +191,14 @@ def _maybe_all_reduce_tensor_model_parallel_impl(
     """Reduce routed output in place only if dispatch has not already reduced it."""
     if _routed_output_is_reduced(layer_name):
         return
+    runner = get_forward_context().no_compile_layers[layer_name]
+    if getattr(runner, "_shared_gate_add_returns_reduced_output", False):
+        # Shared-DP shard fusion reduced routed output inside _forward_impl.
+        # Evaluate inside the opaque op, not while tracing the outer FX graph.
+        # ACL capture records the selected collectives; ACL replay does not
+        # re-run this Python branch. Its captured per-layer communication route
+        # and static shared-fusion policy must therefore remain unchanged.
+        return
     _tensor_model_parallel_all_reduce_inplace(states)
 
 

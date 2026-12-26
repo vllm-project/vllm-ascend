@@ -40,7 +40,6 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     register_all_kvcache_specs,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
     record_attention_load_kv,
@@ -129,7 +128,7 @@ class MemoryStore:
 def aligned_tensor(shape):
     alignment = 2 * 1024 * 1024
     size = int(np.prod(shape)) * 4
-    backing = np.zeros(size + alignment, dtype=np.uint8)
+    backing: np.ndarray = np.zeros(size + alignment, dtype=np.uint8)
     offset = -backing.ctypes.data % alignment
     return torch.from_numpy(backing[offset : offset + size]).view(torch.float32).view(shape)
 
@@ -149,7 +148,7 @@ def wait_until(predicate, pool):
 
 
 @pytest.fixture
-def memory_store(monkeypatch, tmp_path):
+def memory_store(monkeypatch, tmp_path, single_rank_pool_worker):
     store = MemoryStore()
     monkeypatch.setitem(
         sys.modules,
@@ -163,11 +162,6 @@ def memory_store(monkeypatch, tmp_path):
     monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(config_path))
     monkeypatch.setenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0")
     monkeypatch.setenv("ASCEND_GLOBAL_RESOURCE_CONFIG", "{}")
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_rank", lambda: 0)
-    monkeypatch.setattr(pool_worker, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(pool_worker, "get_decode_context_model_parallel_rank", lambda: 0)
     register_all_kvcache_specs(None)
     init_none_hash(sha256)
     return store
@@ -304,6 +298,9 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                 load_meta = next((item for item in meta.requests if item.load_spec and item.load_spec.can_load), None)
                 if load_meta is not None and len(starts) == 1:
                     assert load_meta.load_spec.kvpool_cached_tokens == expected_hit
+                    if req_id == "complete-hit":
+                        # Sparse groups may still need to publish earlier recomputed pages.
+                        assert load_meta.load_spec.clamp_save_start(0, hash_size) == 0
                     loaded = True
                 for layer in range(4):
                     name = f"model.layers.{layer}.attn"
@@ -315,9 +312,9 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
                     record_attention_load_kv()
                     # Validate restored bytes BEFORE simulating the next model operation.
                     if load_meta is not None:
-                        stored_prefix = load_meta.load_spec.kvpool_store_skip_tokens or start
+                        restored_prefix = load_meta.load_spec.kvpool_cached_tokens
                         for index, bid in enumerate(blocks[group_id]):
-                            if bid and (index + 1) * spec.block_size <= stored_prefix:
+                            if bid and (index + 1) * spec.block_size <= restored_prefix:
                                 for plane, cache in enumerate(caches[name]):
                                     assert torch.all(
                                         cache[bid] == payload(tokens, (index + 1) * spec.block_size, layer, plane)
@@ -377,8 +374,11 @@ def test_raw_tokens_hybrid_roundtrip(memory_store, recurrent_type, wrapped):
             cache.fill_(-1)
     assert run_request("warm", producer + [128], 128) == 128
     assert scheduler.reset_prefix_cache()
-    # Preserve main's complete-hit policy: reserve the final token for replay.
-    assert run_request("complete-hit", producer, 127) == 127
+    # A 127-token upper bound can resume only at the last joint 32-token boundary.
+    for values in caches.values():
+        for cache in values:
+            cache.fill_(-1)
+    assert run_request("complete-hit", producer, 96) == 96
     assert scheduler.reset_prefix_cache()
     assert run_request("boundary", producer[:-1], 96) == 96
     assert scheduler.reset_prefix_cache()

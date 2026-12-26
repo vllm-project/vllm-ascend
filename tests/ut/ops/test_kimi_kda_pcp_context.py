@@ -53,6 +53,11 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
         else:
             metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
 
+    def masked_select(input_, indices, valid):
+        return input_.index_select(0, indices).masked_fill(~valid[:, None], 0)
+
+    monkeypatch.setattr(recurrent_pcp, "pcp_index_mask", masked_select)
+
     gathered = torch.tensor([[r, r + 8 if r < 7 else -1] for r in range(8)]).float().reshape(-1, 1)
     group.all_gather = lambda x, dim: gathered
     forward = SimpleNamespace(attn_metadata={"kda": metadata})

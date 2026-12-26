@@ -5,6 +5,9 @@
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
+from vllm_ascend.ops.triton.qwen4_exp.qsa import _qsa_indexer_div
+from vllm_ascend.ops.triton.triton_utils import insert_slice
+
 # QSA ratio-4 keys use a NeoX rotary prefix and an unrotated suffix.
 _COMPRESS_RATIO = 4
 _HEAD_DIM = 128
@@ -32,6 +35,21 @@ def _rotary_row(cache, position, rows: tl.constexpr, stride: tl.constexpr, HALF_
     row = cache + position * stride
     offsets = tl.arange(0, HALF_ROPE)
     return tl.load(row + offsets).to(tl.float32), tl.load(row + HALF_ROPE + offsets).to(tl.float32)
+
+
+@triton.jit
+def _quantize_compressed_segments(lo, hi, tail):
+    """Match the Indexer per-token/head E4M3 quantizer after BF16 MRoPE rounding."""
+    lo = lo.to(tl.float32)
+    hi = hi.to(tl.float32)
+    tail = tail.to(tl.float32)
+    absmax = tl.maximum(tl.maximum(tl.max(tl.abs(lo), 0), tl.max(tl.abs(hi), 0)), tl.max(tl.abs(tail), 0))
+    scale = _qsa_indexer_div(absmax, 448.0)
+    scale = tl.where(scale == 0.0, 1.0, scale)
+    lo = _qsa_indexer_div(lo, scale).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    hi = _qsa_indexer_div(hi, scale).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    tail = _qsa_indexer_div(tail, scale).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    return lo, hi, tail, scale
 
 
 @triton.jit
@@ -68,6 +86,10 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     norm_weight_ptr,
     rotary_cache_ptr,
     compressed_cache_ptr,
+    compressed_scale_ptr,
+    QUANTIZE_INDEXER: tl.constexpr,
+    scale_stride_block: tl.constexpr,
+    scale_stride_token: tl.constexpr,
     rotary_cache_rows: tl.constexpr,
     rotary_cache_stride: tl.constexpr,
     compressed_stride_block: tl.constexpr,
@@ -137,8 +159,16 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
             pooled_lo = (accumulator_lo / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
             pooled_hi = (accumulator_hi / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
             pooled_tail = (accumulator_tail / COMPRESS_RATIO).to(tl.bfloat16).to(tl.float32)
-            sum_sq = tl.sum(pooled_lo * pooled_lo, 0) + tl.sum(pooled_hi * pooled_hi, 0)
-            sum_sq += tl.sum(pooled_tail * pooled_tail, 0)
+            # Match the reference RMSNorm reduction rank and axis for BF16 rounding on A5.
+            pooled = tl.full((1, HEAD_DIM), 0.0, tl.float32)
+            pooled = insert_slice(pooled, pooled_lo[None, :], offsets=(0, 0), sizes=(1, HALF_ROPE), strides=(1, 1))
+            pooled = insert_slice(
+                pooled, pooled_hi[None, :], offsets=(0, HALF_ROPE), sizes=(1, HALF_ROPE), strides=(1, 1)
+            )
+            pooled = insert_slice(
+                pooled, pooled_tail[None, :], offsets=(0, ROPE_DIM), sizes=(1, TAIL_DIM), strides=(1, 1)
+            )
+            sum_sq = tl.sum(pooled * pooled, axis=1)
             scale = tl.rsqrt(sum_sq / HEAD_DIM + norm_eps)
             w_lo, w_hi, w_tail = _load_segments(norm_weight_ptr, 1, HALF_ROPE, TAIL_DIM)
             n_lo = (pooled_lo * scale * (1.0 + w_lo)).to(tl.bfloat16).to(tl.float32)
@@ -205,6 +235,12 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
             + slot64 // compressed_page_size * compressed_stride_block
             + slot64 % compressed_page_size * compressed_stride_token
         )
+        if QUANTIZE_INDEXER:
+            lo, hi, tail, scale = _quantize_compressed_segments(lo, hi, tail)
+            scale_offset = (
+                slot64 // compressed_page_size * scale_stride_block + slot64 % compressed_page_size * scale_stride_token
+            )
+            tl.store(compressed_scale_ptr + scale_offset, scale)
         half = tl.arange(0, HALF_ROPE)
         tl.store(destination + half * compressed_stride_dim, lo)
         tl.store(destination + (half + HALF_ROPE) * compressed_stride_dim, hi)
@@ -228,8 +264,9 @@ def try_qsa_compress_groups_norm_rope_store(
     norm_eps: float,
     source_row_map: torch.Tensor | None = None,
     packed_payload: torch.Tensor | None = None,
+    compressed_scale_cache: torch.Tensor | None = None,
 ) -> bool:
-    """Launch the fused BF16 ratio-four layout, returning False for fallback."""
+    """Launch ratio-four compression with BF16 or FP8 cache storage, returning False for fallback."""
     rows = token_to_req.numel()
     if not HAS_TRITON or raw_keys.device.type != "npu" or compress_ratio != _COMPRESS_RATIO or not rows:
         return False
@@ -250,7 +287,23 @@ def try_qsa_compress_groups_norm_rope_store(
     elif raw_keys.shape[1:] != (1, _HEAD_DIM) or raw_keys.dtype != torch.bfloat16 or raw_keys.stride(-1) != 1:
         return False
 
-    for tensor in (compressor_state_cache, compressed_cache, norm_weight, rotary_cache):
+    quantized = compressed_scale_cache is not None
+    expected_dtype = torch.float8_e4m3fn if quantized else torch.bfloat16
+    if (
+        compressed_cache.dtype != expected_dtype
+        or compressed_cache.ndim != 4
+        or compressed_cache.device != raw_keys.device
+        or compressed_cache.stride(-1) != 1
+    ):
+        return False
+    if compressed_scale_cache is not None and (
+        compressed_scale_cache.shape != compressed_cache.shape[:3]
+        or compressed_scale_cache.dtype != torch.float32
+        or compressed_scale_cache.device != raw_keys.device
+        or compressed_scale_cache.stride(2) != 1
+    ):
+        return False
+    for tensor in (compressor_state_cache, norm_weight, rotary_cache):
         if (
             not tensor.ndim
             or tensor.dtype != torch.bfloat16
@@ -359,7 +412,11 @@ def try_qsa_compress_groups_norm_rope_store(
         RAW_POSITION_OFFSET=position_offset,
         norm_weight_ptr=norm_weight,
         rotary_cache_ptr=rotary_cache,
-        compressed_cache_ptr=compressed_cache,
+        compressed_cache_ptr=compressed_cache.view(torch.uint8) if quantized else compressed_cache,
+        compressed_scale_ptr=compressed_scale_cache if quantized else compressed_cache,
+        QUANTIZE_INDEXER=quantized,
+        scale_stride_block=compressed_scale_cache.stride(0) if compressed_scale_cache is not None else 0,
+        scale_stride_token=compressed_scale_cache.stride(1) if compressed_scale_cache is not None else 0,
         rotary_cache_rows=rotary_cache.shape[0],
         rotary_cache_stride=rotary_cache.stride(0),
         compressed_stride_block=compressed_cache.stride(0),

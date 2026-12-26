@@ -10,8 +10,11 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import vllm.v1.kv_cache_interface as kvi
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec, qfa_int8_paged_cache_views
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
@@ -20,9 +23,9 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
-from vllm_ascend.models.qwen4_exp.c8_formats import QSAMXFP8Spec
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
 from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -231,6 +234,76 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
     transfer_engine.register_buffer.assert_called_once()
 
 
+@pytest.mark.parametrize("qsa", [False, True])
+@pytest.mark.parametrize("layout", ["BLNHC", "BLHNC"])
+@pytest.mark.parametrize("heads", [2, 128])
+def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
+    # Use allocator-produced pages, including the ambiguous heads == tokens case.
+    spec = replace(make_full_spec(block_size=128, num_kv_heads=heads), head_size=64, head_size_v=64)
+    spec = (
+        QSAInt8C8Spec(
+            block_size=spec.block_size,
+            num_kv_heads=heads,
+            head_size=spec.head_size,
+            head_size_v=spec.head_size_v,
+            dtype=torch.int8,
+        )
+        if qsa
+        else qfa_int8_cache_spec(spec)
+    )
+    num_blocks = 2
+    raw = torch.empty(num_blocks * spec.page_size_bytes, dtype=torch.int8)
+    if qsa:
+        # QSA INT8 C8 pages hold K, V and the FP32 K-scale bank. The per-page
+        # view builder moved into the unified allocation path (#23115), so the
+        # physical layout is described here explicitly: one 128-token kernel
+        # page per manager block, K/V in the layout's order, then K scales.
+        page_shape = (
+            (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
+            if layout == "BLHNC"
+            else (num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
+        )
+        caches = create_cache_component_views(
+            raw,
+            (page_shape, page_shape, (num_blocks, spec.num_kv_heads, spec.block_size, 1)),
+            (torch.int8, torch.int8, torch.float32),
+            spec.page_size_bytes,
+        )
+    else:
+        caches = qfa_int8_paged_cache_views(raw, num_blocks, heads, spec.head_size, spec.block_size)
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank = worker.tp_rank = 0
+    worker.tp_size = worker.dcp_size = 1
+    worker.engine_id, worker.te_rpc_port = "int8-components", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = spec.block_size, "127.0.0.1", 5000
+    worker.kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_layout=layout,
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                size=raw.nbytes,
+                layers=["attention"],
+                layer_stride=raw.nbytes,
+                block_stride=spec.page_size_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(["attention"], spec)],
+    )
+    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+    worker.register_kv_caches({"attention": caches})
+    metadata = worker.xfer_handshake_metadata
+    assert metadata.block_shapes == [[tuple(cache.shape[1:]) for cache in caches]]
+    assert metadata.block_lens == [[cache[0].numel() * cache.element_size() for cache in caches]]
+    assert metadata.nhd_layers == (("attention",) if qsa and layout == "BLNHC" else ())
+    scale = next(cache for cache in caches if cache.dtype == torch.float32)
+    assert MooncakeBaseConnectorWorker._get_transfer_block_layout(spec, scale, layout, tp_size=1) == (
+        (heads, spec.block_size, 1),
+        False,
+    )
+
+
 def test_register_qsa_mxfp8_two_head_hnd_v_scale(monkeypatch) -> None:
     spec = QSAMXFP8Spec(block_size=256, num_kv_heads=2, head_size=256, head_size_v=256, dtype=torch.float8_e4m3fn)
     # One manager block holds two kernel pages with interleaved K/V and separate scale banks.
@@ -281,9 +354,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     )
     specs = {"layer.0": spec, "layer.1": spec, "layer.0.indexer": indexer_spec}
     if group_type == "native":
-        if vllm_version_is("0.34.0"):
-            pytest.skip("Native KVCacheGroup is only available on vLLM main")
-        group = kvi.KVCacheGroup(specs, attn_utils.FullAttentionManager.config(), spec.block_size)
+        group = kvi.KVCacheGroup(specs, FullAttentionManager.config(), spec.block_size)
     else:
         group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))
     block_stride = sum(s.page_size_bytes for s in specs.values())
@@ -315,7 +386,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
             "layer.0.indexer": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
         },
     )
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128])
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
@@ -354,6 +425,26 @@ def test_transfer_block_shape_rejects_unsupported_cache(heads, shape, step, erro
     cache = torch.empty(shape, dtype=torch.float16)[..., ::step]
     with pytest.raises(ValueError, match=error):
         MooncakeBaseConnectorWorker._get_transfer_block_shape(make_full_spec(num_kv_heads=heads), cache)
+
+
+@pytest.mark.parametrize("heads", [2, 7])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.uint8])
+def test_multi_head_nhd_keeps_physical_pages_and_requires_equal_tp1(heads, dtype):
+    spec = make_full_spec(num_kv_heads=heads)
+    cache = torch.empty((2, spec.block_size, heads, 8), dtype=dtype)
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.tp_size = 1
+    worker.nhd_layers = ("attention",)
+    for layout in ("BLNHC", "LBNHC", "NHD"):
+        assert worker._get_transfer_block_shape(spec, cache, layout, tp_size=1) == tuple(cache.shape[1:])
+        with pytest.raises(ValueError, match="requires TP=1"):
+            worker._get_transfer_block_shape(spec, cache, layout, tp_size=heads)
+    peer = SimpleNamespace(nhd_layers=("attention",))
+    assert worker._validate_nhd_tp("attention", peer, 1)
+    with pytest.raises(ValueError, match="unequal TP requires HND"):
+        worker._validate_nhd_tp("attention", peer, heads)
+    worker.nhd_layers = ()
+    assert not worker._validate_nhd_tp("attention", SimpleNamespace(nhd_layers=()), heads)
 
 
 @pytest.mark.parametrize(
@@ -859,6 +950,8 @@ def patch_worker_runtime(
     monkeypatch: pytest.MonkeyPatch,
     *,
     pcp_size: int = 1,
+    tp_rank: int = 2,
+    dcp_size: int = 1,
 ) -> tuple[MagicMock, object]:
     monkeypatch.setenv("ASCEND_TRANSFER_TIMEOUT", "original")
     tp_group = object()
@@ -870,12 +963,11 @@ def patch_worker_runtime(
         "init_ascend_config": MagicMock(),
         "get_ascend_config": MagicMock(return_value=object()),
         "get_transfer_timeout_value": MagicMock(return_value=30),
-        "get_tensor_model_parallel_rank": MagicMock(return_value=2),
+        "get_tensor_model_parallel_rank": MagicMock(return_value=tp_rank),
         "get_tp_group": MagicMock(return_value=tp_group),
         "get_pp_group": MagicMock(return_value=SimpleNamespace(rank_in_group=1)),
         "get_pcp_group": MagicMock(return_value=SimpleNamespace(rank_in_group=0, world_size=pcp_size)),
-        "get_decode_context_model_parallel_world_size": MagicMock(return_value=2),
-        "get_decode_context_model_parallel_rank": MagicMock(return_value=1),
+        "get_dcp_group": MagicMock(return_value=SimpleNamespace(world_size=dcp_size, rank_in_group=tp_rank % dcp_size)),
         "get_ip": MagicMock(return_value="10.0.0.2"),
         "global_te": global_te,
     }
@@ -926,9 +1018,7 @@ def test_dp_workers_publish_distinct_handshake_ports(monkeypatch, independent_dp
 
 @pytest.mark.parametrize("tp", [2, 4])
 def test_indexer_cp_keeps_connector_dcp_rank_and_size_ordinary(monkeypatch, tp):
-    patch_worker_runtime(monkeypatch)
-    monkeypatch.setattr(base_worker, "get_decode_context_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(base_worker, "get_tensor_model_parallel_rank", lambda: tp - 1)
+    patch_worker_runtime(monkeypatch, tp_rank=tp - 1)
     config = make_worker_config()
     config.parallel_config.tensor_parallel_size = tp
     spec = AscendSFAIndexerCacheSpec(
@@ -946,14 +1036,14 @@ def test_base_worker_initializes_parallel_ranks_and_handshake_port(
 ) -> None:
     config = make_worker_config()
     kv_cache_config = SimpleNamespace(num_blocks=32)
-    global_te, tp_group = patch_worker_runtime(monkeypatch)
+    global_te, tp_group = patch_worker_runtime(monkeypatch, tp_rank=3, dcp_size=2)
 
     worker = MooncakeBaseConnectorWorker(config, "engine-d", kv_cache_config)  # type: ignore[arg-type]
 
     assert worker.engine_id == "engine-d"
     assert worker.block_size == 16
     assert worker.num_blocks == 32
-    assert worker.tp_rank == 2
+    assert worker.tp_rank == 3
     assert worker.tp_size == 4
     assert worker.tp_group is tp_group
     assert worker.pp_rank == 1
@@ -967,7 +1057,7 @@ def test_base_worker_initializes_parallel_ranks_and_handshake_port(
     assert worker.max_device_id == 24
     assert worker.side_channel_host == "10.0.0.2"
     assert worker.side_channel_port == 6016
-    assert worker.handshake_port == 6022
+    assert worker.handshake_port == 6023
     assert worker.te_rpc_port == 9000
     assert worker.xfer_handshake_metadata is None
     assert worker.xfer_stats.is_empty()

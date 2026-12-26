@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm_ascend.cpu_binding import register_pinned_host_memory
 from vllm_ascend.utils import vllm_version_is
 
-if vllm_version_is("0.34.0"):
+if vllm_version_is("0.35.0"):
     from vllm.v1.kv_offload.cpu.gpu_worker import (
         compute_sub_block_ptrs as compute_release_sub_block_ptrs,
     )
@@ -47,7 +47,19 @@ DIRECTION_D2H = 1
 
 def _unlink_created_region_files(mmap_region: SharedOffloadRegion | None) -> None:
     """Detach creator-owned names on abort/shutdown without unmapping pins."""
-    if mmap_region is None or not getattr(mmap_region, "_creator", False):
+    if mmap_region is None:
+        return
+    if not vllm_version_is("0.35.0"):
+        if mmap_region._created_for_peers:
+            # Use upstream's inode check without closing a still-pinned mapping.
+            try:
+                mmap_region._unlink()
+            except OSError:
+                logger.warning("Failed to unlink shared offload files", exc_info=True)
+            else:
+                mmap_region._created_for_peers = False
+        return
+    if not getattr(mmap_region, "_creator", False):
         return
     segments = getattr(mmap_region, "_segments", None)
     paths = [entry[0] for entry in segments] if segments is not None else [mmap_region.mmap_path]
@@ -285,7 +297,7 @@ class SingleDirectionNPUOffloadingHandler:
             for ref in refs:
                 end = op_offset + group_size
                 tensor = (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx]
-                if vllm_version_is("0.34.0"):
+                if vllm_version_is("0.35.0"):
                     compute_release_sub_block_ptrs(
                         group_blocks, blocks_per_chunk, cpu_out[op_offset:end], tensor, skip_count=skip
                     )
@@ -339,6 +351,18 @@ class SingleDirectionNPUOffloadingHandler:
             # Only step-synchronous loads are waited on before model execution.
             if transfer.failed and not self.npu_to_cpu:
                 raise RuntimeError(f"KV offload sync load job {job_id} failed")
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        # Transfers in one direction are chained, including stream fences
+        # used when recording a completion event failed.
+        for transfer in reversed(self._transfers):
+            if transfer.job_id in job_ids:
+                compute = torch.npu.current_stream()
+                if transfer.use_stream_fence:
+                    compute.wait_stream(transfer.stream)
+                else:
+                    compute.wait_event(transfer.end_event)
+                return
 
     def shutdown(self) -> None:
         while self._transfers:
@@ -551,6 +575,10 @@ class NPUOffloadingWorker(OffloadingWorker):
     def wait(self, job_ids: set[int]) -> None:
         self._store_handler.wait(job_ids)
         self._load_handler.wait(job_ids)
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self._store_handler.make_compute_wait(job_ids)
+        self._load_handler.make_compute_wait(job_ids)
 
     def shutdown(self) -> None:
         # No new scheduler/worker attachment is needed during shutdown.

@@ -20,6 +20,7 @@
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.triton_utils import tl, triton
@@ -29,7 +30,6 @@ from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.models.deepseek_v41.decoder_replay_state import DecoderReplayInputs, DecoderReplayState
-from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.default import AscendModelState, ReplayAttnMetadata
 
@@ -88,7 +88,7 @@ class EngramModelState(AscendModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self._replay_start_np: npt.NDArray[np.int32] = np.zeros(self.max_num_reqs, dtype=np.int32)
         # PCP represents each prefill's front/back chunks as separate local
         # requests. Only the gathered replay metadata uses that local layout.
         max_num_local_reqs = self.max_num_reqs
@@ -119,9 +119,12 @@ class EngramModelState(AscendModelState):
         self._replay_start_np[req_index] = int(getattr(new_req_data, "replay_start", 0))
         if self.decoder_replay_state is not None:
             params = new_req_data.sampling_params
-            self.decoder_replay_state.keeps_rows[req_index] = params is not None and (
-                params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None
-            )
+            aux_output_config = getattr(getattr(self, "vllm_config", None), "aux_output_config", None)
+            self.decoder_replay_state.keeps_rows[req_index] = (
+                params is not None
+                and (params.prompt_logprobs is not None or params.prompt_logprob_token_ids is not None)
+            ) or bool(getattr(aux_output_config, "enable_return_routed_experts", False))
+            self.decoder_replay_state.has_mm_req[req_index] = bool(getattr(new_req_data, "mm_features", None))
 
     def finish_execution(self, *, failed: bool) -> None:
         # Engram owns its lookup buffers and events. Keep their retirement
@@ -150,15 +153,11 @@ class EngramModelState(AscendModelState):
         # this step is only known here; engram overlap dispatch keys off it.
         self._cg_mode = cudagraph_mode
         if self._replay_groups is None:
-            from vllm_ascend.core.kv_cache_compat import get_group_layout
-            from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-            specs = [get_group_layout(group) for group in kv_cache_config.kv_cache_groups]
-            windows = [int(getattr(spec, "prefix_replay_tokens", getattr(spec, "sliding_window", 0))) for spec in specs]
+            groups = kv_cache_config.kv_cache_groups
             self._replay_groups = (
-                max(windows, default=0),
+                max((group.prefix_replay_tokens for group in groups), default=0),
                 torch.tensor(
-                    [i for i, spec in enumerate(specs) if is_prefix_cacheable(spec)],
+                    [i for i, group in enumerate(groups) if group.prefix_cacheable],
                     dtype=torch.int32,
                     device=self.device,
                 ),
@@ -174,10 +173,16 @@ class EngramModelState(AscendModelState):
             self._replay_start_np[input_batch.idx_mapping_np[:num_reqs]],
             0,
         ).astype(np.int32)
-        self._replay_start.np[:metadata_num_reqs].fill(0)
-        self._replay_start.np[:num_reqs] = replay_np
-        self._replay_start.copy_to_gpu(metadata_num_reqs)
-        replay_start = self._replay_start.gpu[:metadata_num_reqs]
+        has_replay = bool(replay_np.any())
+        needs_decoder_replay_upload = self.decoder_replay_state is not None and (
+            self.decoder_replay_state.slots is None or (cudagraph_mode == CUDAGraphMode.NONE and not for_capture)
+        )
+        replay_start = None
+        if has_replay or needs_decoder_replay_upload:
+            self._replay_start.np[:metadata_num_reqs].fill(0)
+            self._replay_start.np[:num_reqs] = replay_np
+            self._replay_start.copy_to_gpu(metadata_num_reqs)
+            replay_start = self._replay_start.gpu[:metadata_num_reqs]
         pcp_context = None
         if self.pcp_manager is not None and not input_batch.is_dummy:
             pcp_context = self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
@@ -206,7 +211,8 @@ class EngramModelState(AscendModelState):
                     BLOCK=1024,
                 )
                 self.pcp_manager.refresh_gathered_slot_mappings(slot_mappings)
-        elif replay_window > 0 and replay_np.any() and cacheable_groups.numel() > 0:
+        elif replay_window > 0 and has_replay and cacheable_groups.numel() > 0:
+            assert replay_start is not None
             _pad_v2_replayed_slots_kernel[(num_reqs,)](
                 slot_mappings,
                 slot_mappings.stride(0),
@@ -224,7 +230,8 @@ class EngramModelState(AscendModelState):
         # the optional ori_topk_length input changes the graph attention path
         # even when every boundary is zero. Real replay steps still carry the
         # padded, graph-shaped buffer above.
-        if model_specific_attn_metadata is None and replay_np.any():
+        if model_specific_attn_metadata is None and has_replay:
+            assert replay_start is not None
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
         attn_metadata = super().prepare_attn(
             input_batch,
@@ -238,13 +245,14 @@ class EngramModelState(AscendModelState):
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
         if self.decoder_replay_state is not None:
+            encoder_replay_start = replay_start if replay_start is not None else self._replay_start.gpu
             self.decoder_replay_state.prepare(
                 DecoderReplayInputs(
                     input_batch,
                     block_tables,
                     slot_mappings,
                     attn_groups,
-                    replay_start,
+                    encoder_replay_start,
                     self.pcp_context,
                     metadata_producer_stream=(
                         self.device_metadata.executor.stream if self.device_metadata is not None else None
@@ -260,7 +268,7 @@ class EngramModelState(AscendModelState):
         window = self.lookback_token_ids
         if window is None:
             return model_inputs
-        dummy = input_batch.is_dummy or self.kvpp_is_dummy_run or ring_state_update_skipped()
+        dummy = input_batch.is_dummy or self.kvpp_is_dummy_run
         batch = input_batch
         token_indices = None
         if self.pcp_context is not None and not dummy:

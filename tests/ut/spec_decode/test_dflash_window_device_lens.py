@@ -15,6 +15,7 @@ branch.
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -22,6 +23,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_speculator_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -67,11 +69,11 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, erro
     states = {name: object() for name in layers}
     spec.attn_groups = [
         [
-            SimpleNamespace(
-                layer_names=[name], get_metadata_builder=lambda _, state=state: SimpleNamespace(flashmla_state=state)
+            AttentionGroup(
+                AscendMLABackend, [name], MagicMock(), i, metadata_builders=[SimpleNamespace(flashmla_state=state)]
             )
         ]
-        for name, state in states.items()
+        for i, (name, state) in enumerate(states.items())
     ]
     monkeypatch.setattr(
         dflash_speculator_module,
