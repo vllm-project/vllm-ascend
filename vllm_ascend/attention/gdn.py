@@ -89,42 +89,40 @@ def _can_prequant_pcp_gdn_projections(
     in_proj_qkvz: nn.Module, in_proj_ba: nn.Module, hidden_states: torch.Tensor
 ) -> bool:
     """Whether both GDN input projections can share one pre-AllGather dynamic quantization."""
-    if hidden_states.ndim != 2 or hidden_states.numel() == 0:
+    dtype = hidden_states.dtype
+    if hidden_states.ndim != 2 or hidden_states.numel() == 0 or dtype not in (torch.bfloat16, torch.float16):
         return False
 
     from vllm_ascend.ops.head_parallel import HeadParallelColumnLinear
     from vllm_ascend.quantization import methods as qm
     from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 
-    layers = (in_proj_qkvz, in_proj_ba)
-    if any(
-        not isinstance(layer, HeadParallelColumnLinear)
-        or layer.gather_output
-        or layer.bias is not None
-        or getattr(layer, "custom_op", None) is not None
-        or not layer.return_bias
-        for layer in layers
-    ):
-        return False
+    def quant_key(layer: nn.Module) -> tuple | None:
+        if (
+            not isinstance(layer, HeadParallelColumnLinear)
+            or layer.gather_output
+            or layer.bias is not None
+            or getattr(layer, "custom_op", None) is not None
+            or not layer.return_bias
+        ):
+            return None
+        adapter = getattr(layer, "quant_method", None)
+        if type(adapter) is not AscendLinearMethod:
+            return None
+        # Subclasses may require a different activation format.
+        scheme = adapter.quant_method
+        if type(scheme) is qm.AscendW8A8DynamicLinearMethod or type(scheme) is qm.AscendW4A8DynamicLinearMethod:
+            return "int", scheme.act_quant_type
+        if (
+            type(scheme) is qm.AscendW8A8MXFP8DynamicLinearMethod
+            or type(scheme) is qm.AscendW4A8MXFPDynamicLinearMethod
+        ):
+            if dtype == torch.bfloat16 and tuple(vars(layer).get("mxfp8_tp_padding", (0, 0))) == (0, 0):
+                return "mx", scheme.group_size, getattr(scheme, "dynamic_mx_quant_scale_alg", 0)
+        return None
 
-    adapter_qkvz, adapter_ba = getattr(in_proj_qkvz, "quant_method", None), getattr(in_proj_ba, "quant_method", None)
-    if type(adapter_qkvz) is not AscendLinearMethod or type(adapter_ba) is not AscendLinearMethod:
-        return False
-
-    s0, s1 = adapter_qkvz.quant_method, adapter_ba.quant_method
-    int_schemes = (qm.AscendW8A8DynamicLinearMethod, qm.AscendW4A8DynamicLinearMethod)
-    if type(s0) in int_schemes and type(s1) in int_schemes:
-        return hidden_states.dtype in (torch.bfloat16, torch.float16) and s0.act_quant_type == s1.act_quant_type
-
-    mx_schemes = (qm.AscendW8A8MXFP8DynamicLinearMethod, qm.AscendW4A8MXFPDynamicLinearMethod)
-    return (
-        type(s0) in mx_schemes
-        and type(s1) in mx_schemes
-        and hidden_states.dtype == torch.bfloat16
-        and all(tuple(vars(layer).get("mxfp8_tp_padding", (0, 0))) == (0, 0) for layer in layers)
-        and s0.group_size == s1.group_size
-        and getattr(s0, "dynamic_mx_quant_scale_alg", 0) == getattr(s1, "dynamic_mx_quant_scale_alg", 0)
-    )
+    key = quant_key(in_proj_qkvz)
+    return key is not None and key == quant_key(in_proj_ba)
 
 
 def _pcp_all_gather_tensor(tensor: torch.Tensor, pcp_group: GroupCoordinator) -> torch.Tensor:
@@ -1661,7 +1659,7 @@ def qwen_gdn_packed_attention_core_norm_with_output(
     metadata = (context.attn_metadata or {}).get(layer_name) if use_dynamic_pcp else None
     if metadata is not None:
         restore_idx = metadata.pcp_restore_idx
-        if can_scatter_pcp_rows(metadata, core_attn_out.shape[0]):
+        if can_scatter_pcp_rows(metadata, core_attn_out.shape[0], graph_mode=context.cudagraph_runtime_mode):
             # Graph replay writes the scatter result into the existing output buffer.
             _run_packed_gdn_core(
                 layer,

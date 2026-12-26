@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from torch import nn
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     qwen_gdn_attention_core,
@@ -553,6 +554,15 @@ def test_pcp_prequant_all_gather_shares_prepared_input(monkeypatch):
     assert _can_prequant_pcp_gdn_projections(qkvz, ba, local_hidden)
     assert _can_prequant_pcp_gdn_projections(mx_qkvz, mx_ba, local_hidden)
     assert not _can_prequant_pcp_gdn_projections(qkvz, mx_ba, local_hidden)
+    with patch.object(int8_ba, "act_quant_type", torch.uint8):
+        assert not _can_prequant_pcp_gdn_projections(qkvz, ba, local_hidden)
+    with patch.object(mx_b, "group_size", 64):
+        assert not _can_prequant_pcp_gdn_projections(mx_qkvz, mx_ba, local_hidden)
+
+    class OtherIntScheme(AscendW8A8DynamicLinearMethod):
+        """A derived scheme is not covered by the shared-input contract."""
+
+    assert not _can_prequant_pcp_gdn_projections(qkvz, make_proj(OtherIntScheme(), 2), local_hidden)
     mx_qkvz.mxfp8_tp_padding = (0, 16)
     assert not _can_prequant_pcp_gdn_projections(mx_qkvz, mx_ba, local_hidden)
     del mx_qkvz.mxfp8_tp_padding
@@ -605,7 +615,8 @@ def test_pcp_prequant_all_gather_shares_prepared_input(monkeypatch):
 
 
 @pytest.mark.parametrize("layout", ["unique", "replicated", "missing-mask", "short-indices"])
-def test_compiled_dynamic_pcp_scatter_dispatches_at_runtime(layout, monkeypatch):
+@pytest.mark.parametrize("graph_mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
+def test_compiled_dynamic_pcp_scatter_dispatches_at_runtime(layout, graph_mode, monkeypatch):
     pcp = SimpleNamespace(
         world_size=2,
         all_gather=Mock(side_effect=lambda t, dim=0: torch.cat([t, t], dim=0)),
@@ -640,7 +651,8 @@ def test_compiled_dynamic_pcp_scatter_dispatches_at_runtime(layout, monkeypatch)
     assert core_mock.call_args.args[-2:] == (None, True)
     rs_mock.assert_called_once()
 
-    # Replay both custom ops. A disagreement on row order would give rank 0 token 1 instead of token 2.
+    # PIECEWISE must keep the same collective for a replicated dummy and a unique real batch.
+    # A disagreement on row order would give rank 0 token 1 instead of token 2.
     monkeypatch.setattr(recurrent_pcp, "pcp_index_mask", lambda v, idx, _m: v.index_select(0, idx))
     attn.key_dim = attn.value_dim = 4
     rows = torch.arange(8.0).reshape(4, 2)
@@ -651,7 +663,12 @@ def test_compiled_dynamic_pcp_scatter_dispatches_at_runtime(layout, monkeypatch)
         out.copy_(qkv.view_as(out))
 
     monkeypatch.setattr(attn, "_forward_core", norm)
-    ctx = ForwardContext(no_compile_layers={attn.prefix: attn}, attn_metadata={attn.prefix: metadata}, slot_mapping={})
+    ctx = ForwardContext(
+        no_compile_layers={attn.prefix: attn},
+        attn_metadata={attn.prefix: metadata},
+        slot_mapping={},
+        cudagraph_runtime_mode=graph_mode,
+    )
     with (
         override_forward_context(ctx),
         patch("vllm_ascend.attention.gdn.fused_gdn_prepare", return_value=(rows, None, None, None, None)),
@@ -661,7 +678,7 @@ def test_compiled_dynamic_pcp_scatter_dispatches_at_runtime(layout, monkeypatch)
         projected, _ = attn.out_proj(core_args[2].flatten(1), skip_reduce=True)
         res = recurrent_pcp.pcp_reduce_scatter_or_select(projected, 2, attn.prefix)
     torch.testing.assert_close(res, 2 * rows[[0, 2]])
-    if layout == "unique":
+    if layout == "unique" and graph_mode == CUDAGraphMode.NONE:
         pcp.reduce_scatter.assert_called_once()
         pcp.all_reduce.assert_not_called()
     else:

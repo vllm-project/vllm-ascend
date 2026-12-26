@@ -6,6 +6,7 @@ from copy import copy
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -47,8 +48,12 @@ def _has_unique_pcp_rows(context, local_tokens: int) -> bool:
     return True
 
 
-def can_scatter_pcp_rows(metadata, num_rows: int) -> bool:
+def can_scatter_pcp_rows(metadata, num_rows: int, *, graph_mode: CUDAGraphMode = CUDAGraphMode.NONE) -> bool:
     """Use the same rank-major layout for GDN normalization and PCP reduction."""
+    # In dynamic PIECEWISE graphs the core runs eagerly but the output
+    # collective is captured. Keep both in logical order across batches.
+    if graph_mode == CUDAGraphMode.PIECEWISE:
+        return False
     indices = getattr(metadata, "pcp_scatter_idx", None)
     mask = getattr(metadata, "pcp_scatter_mask", None)
     return (
@@ -170,11 +175,12 @@ def pcp_scatter_tokens_fake(output: torch.Tensor, pcp_size: int, layer_name: str
 
 def pcp_reduce_scatter_or_select(output: torch.Tensor, pcp_size: int, layer_name: str) -> torch.Tensor:
     """Finish a TP=1 projection using the layout selected by the packed GDN core."""
-    metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
+    context = get_forward_context()
+    metadata = (context.attn_metadata or {}).get(layer_name)
     if metadata is None:
         return output[: output.shape[0] // pcp_size].clone()
     pcp_group = get_pcp_group()
-    if can_scatter_pcp_rows(metadata, output.shape[0]):
+    if can_scatter_pcp_rows(metadata, output.shape[0], graph_mode=context.cudagraph_runtime_mode):
         return pcp_group.reduce_scatter(output.contiguous(), dim=0)
     return pcp_index_mask(pcp_group.all_reduce(output), metadata.pcp_local_idx, metadata.pcp_local_mask)
 
