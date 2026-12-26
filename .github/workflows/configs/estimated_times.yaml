@@ -9,6 +9,7 @@
 # do not trigger the full CI suite.
 
 estimated_times:
+  tests/e2e/pull_request/one_card/test_fasteep_memory.py: 20
   tests/e2e/pull_request/one_card/test_tilelang_integration.py: 180
   tests/e2e/pull_request/one_card/test_dsv41_adaptive_graph.py: 60
   tests/e2e/pull_request/one_card/test_glm5next_adaptive_graph.py: 60
@@ -28,6 +29,11 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_hisparse_integration.py: 40
   tests/e2e/pull_request/one_card/test_hisparse_prefill_staging.py: 30
   tests/e2e/pull_request/one_card/test_packed_clone_order.py: 50
+  tests/e2e/pull_request/four_card/test_eep_group_lifecycle.py: 40
+  tests/e2e/pull_request/four_card/test_fasteep_expert_recovery.py: 90
+  tests/e2e/pull_request/four_card/test_fasteep_hccl.py: 60
+  tests/e2e/pull_request/four_card/test_fasteep_memory.py: 60
+  tests/e2e/pull_request/four_card/test_fasteep_serving.py: 600
   tests/e2e/pull_request/four_card/model_runner_v2/test_kvpp_pp.py: 300
   tests/e2e/pull_request/four_card/test_kvpp_pd.py: 170
   tests/e2e/pull_request/two_card/test_kvpp.py: 300

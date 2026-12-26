@@ -17,6 +17,7 @@
 # CANN-mem-based pytorch pluggable allocator to implement sleep mode.
 #
 import atexit
+import gc
 import mmap
 import os
 from collections.abc import Collection
@@ -24,7 +25,7 @@ from contextlib import contextmanager
 
 import torch
 from acl.rt import memcpy  # type: ignore # noqa: F401
-from vllm.device_allocator import AllocationData, HandleType  # noqa: F401
+from vllm.device_allocator import DEFERRABLE_TAGS, AllocationData, HandleType  # noqa: F401
 from vllm.device_allocator.cumem import CuMemAllocator
 from vllm.logger import logger
 from vllm.utils.system_utils import find_loaded_library
@@ -86,6 +87,7 @@ class CaMemAllocator(CuMemAllocator):
 
     instance = None
     default_tag: str = "default"
+    graphs_tag: str = "graphs"
 
     @staticmethod
     def get_instance() -> "CaMemAllocator":
@@ -180,6 +182,105 @@ class CaMemAllocator(CuMemAllocator):
         # avoids rtMemcpy errors observed when releasing the mappings too early.
         torch.npu.synchronize()
         super().sleep(offload_tags, discardable)
+
+    def get_graph_pool_handle(self) -> tuple[int, int]:
+        """Own a pluggable graph pool without entering use_mem_pool.
+
+        NPUGraph capture enters the pool itself. Nesting use_mem_pool around
+        it leaves an allocator capture active during graph-entry empty_cache.
+        """
+        pools = self.allocator_and_pools.setdefault(self.graphs_tag, [])
+        if not pools:
+            allocator = self._get_pluggable_allocator()
+            pool = torch.npu.memory.MemPool(allocator._allocator)
+            # Older torch-npu versions bind the custom allocator on first use.
+            # Register it before capture, whose entry clears the default cache.
+            with torch.npu.memory.use_mem_pool(pool):
+                pass
+            pools.append((pool, allocator))
+        return pools[0][0].id
+
+    @contextmanager
+    def use_graph_memory(self):
+        """Allocate persistent inputs in the existing graph pool before capture."""
+        self.get_graph_pool_handle()
+        previous = self.current_tag
+        self.current_tag = self.graphs_tag
+        try:
+            with torch.npu.memory.use_mem_pool(self.allocator_and_pools[self.graphs_tag][0][0]):
+                yield
+        finally:
+            self.current_tag = previous
+
+    @contextmanager
+    def capture_graph_memory(self):
+        """Tag graph-capture allocations while preserving the previous tag."""
+        pool = self.get_graph_pool_handle()
+        previous = self.current_tag
+        self.current_tag = self.graphs_tag
+        # torch-npu versions with TLS-based pluggable allocation also need
+        # the pool context alive during capture, without starting a second
+        # allocation scope for the same graph pool.
+        context = torch.npu.memory.MemPoolContext(self.allocator_and_pools[self.graphs_tag][0][0])
+        try:
+            yield pool
+        finally:
+            del context
+            self.current_tag = previous
+
+    def offload(self, tags: tuple[str, ...] | str) -> int:
+        """Back up and unmap selected pools without disturbing other tags.
+
+        Captured graphs retain their virtual addresses and Python objects.
+        Their live allocation contents must survive sleep, unlike discarded
+        weight/KV pools. A failed copy must never release the source mapping.
+        """
+        if isinstance(tags, str):
+            tags = (tags,)
+        selected = [(ptr, data) for ptr, data in self.pointer_to_data.items() if data.tag in tags]
+        for _, data in selected:
+            if data.is_asleep and data.cpu_backup_tensor is None:
+                raise RuntimeError("Cannot offload an allocation whose contents were discarded.")
+        for device in {data.handle[0] for _, data in selected if not data.is_asleep}:
+            torch.npu.synchronize(device)
+        released = 0
+        for ptr, data in selected:
+            if data.is_asleep:
+                continue
+            size = data.handle[1]
+            backup = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
+            result = memcpy(backup.data_ptr(), size, ptr, size, ACL_MEMCPY_DEVICE_TO_HOST)
+            if result != 0:
+                raise RuntimeError(f"CANN pool backup failed with error {result}.")
+            data.cpu_backup_tensor = backup
+            self._unmap_and_release(data.handle)
+            data.is_asleep = True
+            released += size
+        return released
+
+    def wake_up(self, tags: list[str] | None = None) -> None:
+        """Keep captured graph pools asleep until they are explicitly requested."""
+        gc.collect()
+        torch.accelerator.empty_cache()
+        for ptr, data in self.pointer_to_data.items():
+            if not data.is_asleep:
+                continue
+            if tags is not None and data.tag not in tags and data.tag in (*DEFERRABLE_TAGS, self.graphs_tag):
+                continue
+            self._create_and_map(data.handle)
+            backup = data.cpu_backup_tensor
+            if backup is not None:
+                size = data.handle[1]
+                if data.tag == self.graphs_tag:
+                    result = memcpy(ptr, size, backup.data_ptr(), size, ACL_MEMCPY_HOST_TO_DEVICE)
+                    if result != 0:
+                        self._unmap_and_release(data.handle)
+                        raise RuntimeError(f"CANN pool restore failed with error {result}.")
+                    self._release_cpu_backup(backup)
+                    data.cpu_backup_tensor = None
+                else:
+                    self._copy(backup.data_ptr(), ptr, size)
+            data.is_asleep = False
 
     @contextmanager
     def use_memory_pool(self, tag: str | None = None):

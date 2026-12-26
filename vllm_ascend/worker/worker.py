@@ -64,7 +64,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
 )
-from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
@@ -95,6 +95,7 @@ from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+from vllm_ascend.distributed.fasteep.policy import is_fasteep, validate_config
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import DEVICE_BUFFER_ALIGNMENT
@@ -283,6 +284,16 @@ class NPUWorker(GPUWorker):
         # Ascend's worker still owns the HCCL pipeline sends and their handles.
         self._pp_send_work: list[Handle] = []
 
+        # Mount the elastic EP scaling executor (mirrors
+        # vllm/v1/worker/gpu_worker.py Worker.__init__). Standby-group
+        # creation is NPU-specific via
+        # NPUPlatform.stateless_init_device_torch_dist_pg.
+        from vllm.distributed.elastic_ep.elastic_execute import (
+            ElasticEPScalingExecutor,
+        )
+
+        self.elastic_ep_executor = ElasticEPScalingExecutor(self)
+
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
         else:
@@ -351,9 +362,6 @@ class NPUWorker(GPUWorker):
 
     def save_tensorized_model(self, tensorizer_config: "TensorizerConfig") -> None:
         raise NotImplementedError("GPUWorker.save_tensorized_model is not validated on Ascend.")
-
-    def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
-        raise NotImplementedError("GPUWorker.elastic_ep_execute is not validated on Ascend.")
 
     def uninstall_static_kernel(self):
         import fcntl
@@ -514,6 +522,8 @@ class NPUWorker(GPUWorker):
                 close_engram()
             except Exception as exc:
                 engram_error = exc
+        if runtime := getattr(self, "_fasteep_runtime", None):
+            runtime.close()
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
@@ -614,6 +624,14 @@ class NPUWorker(GPUWorker):
             # while keeping fp32 inputs (no hf32 downcast).
             torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.KEEP_DTYPE
             logger.info_once("A5: forcing fp32/ND matmul to the cube path (KEEP_DTYPE).")
+
+        # Must precede every HCCL comm creation in this process (the local
+        # ws=1 torch world below is the first one): the default adapter
+        # socket port is a single host-wide port and collides across the
+        # Ray-scheduled elastic-EP workers.
+        from vllm_ascend.platform import ensure_hccl_socket_port_range
+
+        ensure_hccl_socket_port_range()
 
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
@@ -895,6 +913,11 @@ class NPUWorker(GPUWorker):
         self,
         scheduler_output: "SchedulerOutput",
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        runtime = getattr(self, "_fasteep_runtime", None)
+        if runtime is not None and runtime.inactive:
+            if scheduler_output.total_num_scheduled_tokens:
+                raise RuntimeError("Inactive FastEEP rank received scheduled tokens.")
+            return EMPTY_MODEL_RUNNER_OUTPUT
         self.log_memory_stats()
         # enable msMonitor to monitor the performance of vllm-ascend
         if get_ascend_config().msmonitor_use_daemon:
@@ -950,6 +973,9 @@ class NPUWorker(GPUWorker):
     @torch.inference_mode()
     @fault_barrier_wrapper
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        runtime = getattr(self, "_fasteep_runtime", None)
+        if runtime is not None and runtime.inactive:
+            return EMPTY_MODEL_RUNNER_OUTPUT
         output = self.model_runner.sample_tokens(grammar_output)
         # Only the async (MRV2) path returns an AsyncOutput; re-class it so
         # get_output is guarded by the fault barrier.
@@ -957,7 +983,10 @@ class NPUWorker(GPUWorker):
             output.__class__ = AscendAsyncOutput
         return output
 
-    def load_model(self) -> None:
+    def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        if is_fasteep(self.vllm_config):
+            validate_config(self.vllm_config)
+            self.vllm_config.__dict__["_ascend_fasteep_moe_layer"] = 0
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()
             context = allocator.use_memory_pool(tag="weights")
@@ -975,16 +1004,19 @@ class NPUWorker(GPUWorker):
         else:
             empty_cache_context = nullcontext()
 
+        # Elastic EP standby workers receive real weights over the standby groups after loading.
+        load_kwargs = {"load_dummy_weights": True} if load_dummy_weights else {}
         with empty_cache_context, set_current_vllm_config(self.vllm_config):
             if self.vllm_config.model_config.enable_sleep_mode and not vllm_version_is("0.35.0"):
                 # Runtime state must survive a weights-only reload.
                 self.model_runner.load_model(
                     weights_allocation_context=context,
                     runtime_allocation_context=allocator.use_memory_pool(tag="runtime"),
+                    **load_kwargs,
                 )
             else:
                 with context:
-                    self.model_runner.load_model()
+                    self.model_runner.load_model(**load_kwargs)
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -1486,6 +1518,9 @@ class NPUWorker(GPUWorker):
     @runtime_guard_idle_step
     @fault_barrier_wrapper
     def execute_dummy_batch(self) -> None:
+        runtime = getattr(self, "_fasteep_runtime", None)
+        if runtime is not None and runtime.inactive:
+            return
         self.log_memory_stats()
         num_tokens = self.model_runner.decode_query_len
         # Idle DP worker RPCs also need the current config for replay metadata.
@@ -1594,6 +1629,14 @@ class NPUWorker(GPUWorker):
         except Exception as e:
             logger.error("query NPU card %s for rank %s fail: %s", card_id, self.local_rank, e)
         return
+
+    def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
+        # Elastic EP state machine entry point: ElasticEPScalingState drives
+        # the worker through model_executor.collective_rpc("elastic_ep_execute",
+        # ...) (see vllm/distributed/elastic_ep/elastic_state.py). Mirrors
+        # vllm/v1/worker/gpu_worker.py Worker.elastic_ep_execute; the
+        # executor itself is mounted in __init__.
+        return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)
 
 
 def resolve_card_id_for_health(visible_device_id: int) -> tuple[int | None, str | None]:

@@ -1113,10 +1113,14 @@ class TestNPUWorker(TestBase):
             # In external_launcher mode, it doesn't enter middle processing logic, returns result directly
             self.assertEqual(result, mock_model_output)
 
-    @patch("vllm_ascend.worker.worker.CaMemAllocator")
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
-    def test_load_model_with_sleep_mode(self, _mock_shared_tp, mock_allocator_class):
-        """Test load_model method - with sleep mode enabled"""
+    def test_load_model_with_sleep_mode(self, _mock_shared_tp):
+        for load_kwargs in ({}, {"load_dummy_weights": True}):
+            with self.subTest(**load_kwargs):
+                self._check_sleep_mode_load(**load_kwargs)
+
+    @patch("vllm_ascend.worker.worker.CaMemAllocator")
+    def _check_sleep_mode_load(self, mock_allocator_class, **load_kwargs):
         from vllm_ascend.worker.worker import NPUWorker
 
         # Create worker mock
@@ -1139,19 +1143,19 @@ class TestNPUWorker(TestBase):
             mock_allocator_class.get_instance.return_value = mock_allocator
 
             # Test load_model
-            worker.load_model()
+            worker.load_model(**load_kwargs)
 
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
             if vllm_version_is("0.35.0"):
                 mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
                 mock_context.__enter__.assert_called_once()
-                worker.model_runner.load_model.assert_called_once_with()
+                worker.model_runner.load_model.assert_called_once_with(**load_kwargs)
             else:
                 assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
                 mock_context.__enter__.assert_not_called()
                 worker.model_runner.load_model.assert_called_once_with(
-                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context, **load_kwargs
                 )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
