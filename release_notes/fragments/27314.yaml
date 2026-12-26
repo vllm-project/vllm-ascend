@@ -1,0 +1,8 @@
+pr: 27314
+entries:
+  - category: feature
+    text: >-
+      With vLLM 0.35.0 and Model Runner V2, users can run Qwen4-35B-A3B
+      with a DFlash2 draft across multiple pipeline stages. Both `hc_mean`
+      and `hc_mix` states reach the final stage in layer order.
+    model: Qwen4-35B-A3B

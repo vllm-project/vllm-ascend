@@ -14,6 +14,7 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
+from bisect import bisect_left
 from collections.abc import Callable, Iterable
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -26,7 +27,7 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
 from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
-from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.model_executor.models.utils import PPMissingLayer, spec_decode_needs_target_embed
 from vllm.models.qwen4_exp.amd import hyperconnection as upstream_hc
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
@@ -159,10 +160,41 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+def _dflash2_aux_source(vllm_config: VllmConfig) -> str | None:
+    spec = getattr(vllm_config, "speculative_config", None)
+    if getattr(spec, "method", None) != "dflash":
+        return None
+    draft = getattr(spec, "draft_model_config", None)
+    if "DFlash2DraftModel" not in (getattr(draft, "architectures", None) or ()):
+        return None
+    hf_config = getattr(draft, "hf_config", None)
+    source = getattr(hf_config, "aux_hidden_state", None)
+    if source == "block_input":
+        raise ValueError("Invalid DFlash2 aux_hidden_state: block_input. Use hc_mix or hc_mean.")
+    artifact = getattr(hf_config, "specforge_artifact", None)
+    if source == "hc_mix" or (
+        source in (None, "") and isinstance(artifact, dict) and artifact.get("format") == "sglang"
+    ):
+        return "hc_mix"
+    return "hc_mean"
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
+    embed_tokens: VocabParallelEmbedding | PPMissingLayer
+    _use_local_aux_capture = False
+    _use_dflash2_hc_mix = False
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        self._use_local_aux_capture = vllm_version_is("0.35.0")
+        source = _dflash2_aux_source(vllm_config) if self._use_local_aux_capture else None
+        self._use_dflash2_hc_mix = source == "hc_mix"
+        if source is not None:
+            # The upstream class default is shared, but support depends on the draft.
+            self.supports_aux_hidden_states_over_pp = True  # type: ignore[misc]
+        self._hc_mix_handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._hc_mix_inputs: list[torch.Tensor] | None = None
         parallel = vllm_config.parallel_config
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
@@ -185,6 +217,15 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         self._share_qsa_topk_buffers = not use_pcp and not parallel.use_ubatching
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=vllm_config, prefix=prefix)
+        if (
+            source is not None
+            and parallel.pipeline_parallel_size > 1
+            and isinstance(self.embed_tokens, PPMissingLayer)
+            and spec_decode_needs_target_embed(vllm_config)
+        ):
+            self.embed_tokens = VocabParallelEmbedding(
+                self.vocab_size, self.config.hidden_size, prefix=f"{prefix}.embed_tokens"
+            )
         self._head_parallel_group = head_parallel_group
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
@@ -208,6 +249,40 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             self._dynamic_arg_dims = {
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
+
+    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        if not self._use_dflash2_hc_mix:
+            super()._set_aux_hidden_state_layers(layers)
+            return
+        if any(not 0 <= index <= self.config.num_hidden_layers for index in layers):
+            raise ValueError("Invalid Qwen4 DFlash2 HC-mix layer index")
+        super()._set_aux_hidden_state_layers(layers)
+        # An attention input at the split belongs to the following rank.
+        self._aux_slot_base_cached = bisect_left(self.aux_hidden_state_layers, self.start_layer)
+        for handle in self._hc_mix_handles:
+            handle.remove()
+        self._hc_mix_handles.clear()
+        for index in self.aux_hidden_state_layers:
+            if not self.start_layer <= index < self.end_layer:
+                continue
+            layer = self.layers[index]
+            attention = layer.linear_attn if hasattr(layer, "linear_attn") else layer.self_attn
+            self._hc_mix_handles.append(attention.register_forward_pre_hook(self._capture_hc_mix, with_kwargs=True))
+
+    def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if not self._use_dflash2_hc_mix:
+            return super().aux_hidden_state_slot_keys()
+        base = self._aux_slot_base_cached
+        end = base if get_pp_group().is_last_rank else bisect_left(self.aux_hidden_state_layers, self.end_layer)
+        key = self.AUX_HIDDEN_STATE_KEY
+        return tuple(f"{key}{i}" for i in range(base)), tuple(f"{key}{i}" for i in range(base, end))
+
+    def _capture_hc_mix(self, module: object, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+        if self._hc_mix_inputs is not None:
+            # Both attention types receive the post-HC, full-token input on vLLM 0.35.0.
+            hidden_states = kwargs["hidden_states"]
+            assert isinstance(hidden_states, torch.Tensor)
+            self._hc_mix_inputs.append(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
@@ -262,8 +337,30 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers and vllm_version_is("0.35.0"):
-            # Main selects hc_mean or hc_mix and handles DeepStack in its own loop.
+        output: torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]
+        if self.aux_hidden_state_layers and self._use_dflash2_hc_mix:
+            captured: list[torch.Tensor] = []
+            self._hc_mix_inputs = captured
+            try:
+                output = super().forward(
+                    input_ids,
+                    positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **kwargs,
+                )
+            finally:
+                self._hc_mix_inputs = None
+            if len(captured) != len(self._hc_mix_handles):
+                raise RuntimeError(f"Expected {len(self._hc_mix_handles)} local HC-mix states, got {len(captured)}")
+            if pp_group.is_last_rank:
+                assert isinstance(output, torch.Tensor)
+                if self.config.num_hidden_layers in self.aux_hidden_state_layers:
+                    captured.append(output)
+                return output, captured
+            assert isinstance(output, IntermediateTensors)
+            output = IntermediateTensors({**output.tensors, **self.pack_local_aux_hidden_states(captured)})
+        elif self.aux_hidden_state_layers and self._use_local_aux_capture:
             output = self._forward_with_dflash2_aux(
                 input_ids,
                 positions,
@@ -316,6 +413,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         injection = None
         last_layer = None
         aux_hidden_states: list[torch.Tensor] = []
+        if get_pp_group().is_first_rank and 0 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(hidden_states.view(-1, self.config.hc_count, self.config.hidden_size).mean(dim=-2))
         for layer_idx, layer in islice(enumerate(self.layers), self.start_layer, self.end_layer):
             last_layer = layer
             hidden_states, block_output, injection = layer(
@@ -328,7 +427,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 ngram_context=ngram_context,
             )
             if layer_idx + 1 in self.aux_hidden_state_layers:
-                # This DFlash2 checkpoint consumes the mean of the completed
+                # The hc_mean path consumes the mean of the completed
                 # layer's HC streams. Reuse the materialized BF16 state in the
                 # backbone instead of combining the same pending output again.
                 combined = layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
@@ -358,7 +457,13 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if not get_pp_group().is_last_rank:
             if last_layer is not None and block_output is not None:
                 hidden_states = last_layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
-            return IntermediateTensors({"hidden_states": hidden_states})
+            # The runner forwards upstream slots and assembles the final list once.
+            if self.use_hc_sequence_parallel and aux_hidden_states:
+                gathered = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))[:full_num_tokens]
+                aux_hidden_states = [t.contiguous() for t in gathered.split(self.config.hidden_size, dim=-1)]
+            return IntermediateTensors(
+                {"hidden_states": hidden_states, **self.pack_local_aux_hidden_states(aux_hidden_states)}
+            )
 
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None
