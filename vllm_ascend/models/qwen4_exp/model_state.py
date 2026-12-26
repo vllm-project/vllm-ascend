@@ -158,9 +158,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             and not scheduled_encoder_inputs
             and input_batch.pcp is None
             and not getattr(input_batch, "is_dummy", False)
+            and not input_batch.has_prefill
             and input_batch.num_reqs > 0
-            and input_batch.num_tokens == 4 * input_batch.num_reqs
-            and int(input_batch.num_scheduled_tokens.max()) == 4
             and not torch.npu.is_current_stream_capturing()
         ):
             assert getattr(self, "_pending_history", None) is None
@@ -189,6 +188,17 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 return pending[2]
         return self._build_history(input_batch, req_states)
 
+    def finish_execution(self, *, failed: bool) -> None:
+        try:
+            if failed:
+                self._pending_history = None
+                stream = getattr(self, "_history_stream", None)
+                if stream is not None:
+                    # A failed step may reuse pinned token history on the CPU.
+                    stream.synchronize()
+        finally:
+            super().finish_execution(failed=failed)
+
     def _build_history(self, input_batch, req_states):
         use_pcp = input_batch.pcp is not None and not getattr(input_batch, "is_dummy", False)
         num_reqs = input_batch.num_reqs
@@ -214,7 +224,8 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
         # `ngram_context_offsets <= 0` keeps flattened indices within each row.
         flat_indices = requests.unsqueeze(1) * token_ids.shape[1] + indices.clamp_min(0)
         history = token_ids.view(-1).index_select(0, flat_indices.flatten()).view_as(indices)
-        context[:num_reqs].copy_(torch.where(indices >= 0, history, self.ngram_eos_token_id))
+        active_context = context[:num_reqs]
+        torch.where(indices >= 0, history, active_context, out=active_context)
         return context
 
     def initialize_spec_cpu_length_sync(self, runner: Any) -> None:
