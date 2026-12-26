@@ -37,7 +37,7 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackEncoder
@@ -48,6 +48,7 @@ from zmq.sugar.context import Context
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_sliding_group
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
     create_kv_pool_scheduler,
@@ -266,7 +267,7 @@ def test_prefix_lookup_rechecks_after_save_and_eviction(mode):
 def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp_layer_names(
     draft_first, non_causal, empty_pp_layers
 ):
-    target = MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    target = AscendMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
     # Ownership comes from is_draft, independently of the attention mask.
     target = replace(target, non_causal_multi_token_decode=non_causal)
     draft = replace(target, is_draft=True)
