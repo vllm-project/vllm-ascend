@@ -144,6 +144,37 @@ graph mode:
      --additional-config '{"dump_config_path": "/data/msprobe_config.json"}' &
    ```
 
+### 3.1 Capture weight statistics during startup and inference
+
+Enable `dump_startup` to capture the startup profile as the first
+msprobe step. Use eager mode and an L0 statistics dump to capture module
+parameter summaries. The following example uses an inference service that
+loads dummy weights and updates them before serving requests.
+
+```bash
+vllm serve Qwen/Qwen2.5-0.5B-Instruct \
+  --load-format dummy --enforce-eager \
+  --weight-transfer-config '{"backend": "hccl"}' \
+  --additional-config '{
+    "dump_startup": true,
+    "dump_config": {
+      "task": "statistics",
+      "level": "L0",
+      "dump_path": "/data/msprobe_weights",
+      "step": [0, 1]
+    }
+  }'
+```
+
+For a weight-update workflow, use the appropriate weight-transfer backend and
+complete the update before sending the first inference request. For regular
+serving with preloaded weights, omit `--load-format dummy` and
+`--weight-transfer-config`. Compare the `parameters` entries for the same module
+and rank in `step0` (startup) and `step1` (first eligible inference step).
+With the option enabled, msprobe step filters include the startup step.
+The dump covers modules executed in each forward and also collects activation
+statistics. Capture can increase startup time and the measured peak memory.
+
 ## 4. Send requests and collect dumps
 
 1. Send inference requests as usual, for example:

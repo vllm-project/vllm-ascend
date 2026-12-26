@@ -1,0 +1,6 @@
+pr: 23000
+entries:
+  - category: feature
+    text: >-
+      Set `dump_startup` in additional configuration to capture msprobe weight statistics
+      during startup profiling and compare them with the first eligible inference step in eager mode.
