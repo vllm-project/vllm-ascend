@@ -1,0 +1,4 @@
+pr: 23586
+entries:
+  - category: bugfix
+    text: Prevented custom NPU operators from inheriting another stream's core limits when stream resource limits are enabled, avoiding unintended throttling during multi-stream inference.
