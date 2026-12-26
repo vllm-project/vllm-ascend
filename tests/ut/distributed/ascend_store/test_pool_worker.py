@@ -2025,6 +2025,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         worker = cls.__new__(cls)
         worker.pp_size = 1
         worker.use_block_key_layerwise = False
+        worker.supports_attention_prefetch_gate = True
         worker._enable_early_tail_save = False
         worker.use_kvpp = False
         worker.current_layer = 0

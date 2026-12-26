@@ -62,6 +62,7 @@ class TestReusePublicationFence(unittest.TestCase):
                 ):
                     worker = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
                     worker.use_layerwise = True
+                    worker.supports_attention_prefetch_gate = True
                     worker.use_kvpp = False
                     worker.use_layerwise_transfer = transfer
                     worker.use_block_key_layerwise = not transfer
