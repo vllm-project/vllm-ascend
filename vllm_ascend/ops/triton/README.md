@@ -167,7 +167,6 @@ calls shared normalization, activation and attention-gate operators directly.
 | [lora_shrink.py](lora_shrink.py) | [LoRA BGMV and SGMV Shrink](docs/lora_shrink.md) |
 | [mamba/causal_conv1d.py](mamba/causal_conv1d.py) | Model state/attention |
 | [mamba/compact_conv_state.py](mamba/compact_conv_state.py) | [RecoverSSM convolution compaction](docs/compact_conv_state.md) |
-| [mamba/gdn_tree_qkv.py](mamba/gdn_tree_qkv.py) | [Tree QKV preparation](docs/prepare_tree_qkv.md) |
 | [mamba/lightning_attn.py](mamba/lightning_attn.py) | Model state/attention |
 | [mamba/prepare_commit_plan.py](mamba/prepare_commit_plan.py) | [RecoverSSM commit planning](docs/prepare_commit_plan.md) |
 | [mamba/state_index.py](mamba/state_index.py) | Model state/attention |

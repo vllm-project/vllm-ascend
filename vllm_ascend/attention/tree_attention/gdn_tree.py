@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from vllm.config import VllmConfig
-from vllm.third_party.flash_linear_attention.ops.l2norm import USE_DEFAULT_FLA_NORM, l2norm_fwd
+from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -177,21 +177,11 @@ class GdnTreeSpecDecodeMetadata(GDNSpecDecodeMetadata):
 
         state = layer.kv_cache[1]
         key_dim, value_dim = layer.key_dim // layer.tp_size, layer.value_dim // layer.tp_size
-        normalized = qkv.dtype == torch.bfloat16 and qkv.device.type == "npu" and not USE_DEFAULT_FLA_NORM
-        if normalized:
-            from vllm_ascend.ops.triton.mamba.gdn_tree_qkv import prepare_tree_qkv
-
-            query, key, value = prepare_tree_qkv(
-                qkv, key_dim // layer.head_k_dim, value_dim // layer.head_v_dim, layer.head_k_dim, layer.head_v_dim
-            )
-        else:
-            query, key, value = _rearrange_decode_qkv(
-                qkv, key_dim, value_dim, layer.head_k_dim, layer.head_v_dim, allow_strided=False
-            )
-
+        query, key, value = _rearrange_decode_qkv(
+            qkv, key_dim, value_dim, layer.head_k_dim, layer.head_v_dim, allow_strided=False
+        )
+        query, key = l2norm_fwd(query), l2norm_fwd(key)
         scale = key.shape[-1] ** -0.5
-        if not normalized:
-            query, key = l2norm_fwd(query), l2norm_fwd(key)
         if self.verify_plan is not None:
             return _verify_gdn_tree_indexed(
                 query,

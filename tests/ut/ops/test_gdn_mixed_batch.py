@@ -184,8 +184,9 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
                     side_effect=lambda x, *args: x,
                 )
             )
+            # A non-idempotent stand-in makes skipped or repeated Q/K normalization visible.
             stack.enter_context(
-                patch("vllm_ascend.attention.tree_attention.gdn_tree.l2norm_fwd", side_effect=lambda x: x)
+                patch("vllm_ascend.attention.tree_attention.gdn_tree.l2norm_fwd", side_effect=lambda x: x + 1)
             )
             tree_verify = stack.enter_context(
                 patch(
@@ -223,11 +224,17 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
     if is_tree:
         tree_conv.assert_called_once()
         tree_verify.assert_called_once()
+        q, k, v = packed[decode_tokens].unsqueeze(1).chunk(3, dim=-1)
+        verified = tree_verify.call_args.kwargs
+        torch.testing.assert_close(verified["query"], q + 1)
+        torch.testing.assert_close(verified["key"], k + 1)
+        torch.testing.assert_close(verified["value"], v)
+        assert verified["value"].is_contiguous()
         mocks["causal_conv1d_update"].assert_not_called()
         mocks["gdn_recoverssm_verify"].assert_not_called()
         mocks["recurrent_gated_delta_rule"].assert_not_called()
-        torch.testing.assert_close(tree_verify.call_args.kwargs["g"], expected_g[decode_tokens])
-        torch.testing.assert_close(tree_verify.call_args.kwargs["beta"], expected_beta[decode_tokens])
+        torch.testing.assert_close(verified["g"], expected_g[decode_tokens])
+        torch.testing.assert_close(verified["beta"], expected_beta[decode_tokens])
         mocks["wait_for_kv_layer_from_connector"].assert_called_once()
         mocks["maybe_save_kv_layer_to_connector"].assert_called_once()
     elif use_recovery:
