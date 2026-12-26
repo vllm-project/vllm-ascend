@@ -1,0 +1,7 @@
+pr: 26426
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a failure on the first streamed token for models using
+      `Qwen2Tokenizer` or `Qwen3_5Tokenizer` with `VLLM_USE_MODELSCOPE=True` and
+      `VLLM_USE_FASTOKENS=1`.
