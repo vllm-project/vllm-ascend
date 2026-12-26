@@ -99,6 +99,47 @@ def ple_gate(
     return gated, grouped_gemma_rmsnorm(gated, norm_conv_w, eps, streams)
 
 
+def _ple_conv_compute(sequence, weights, dilation, dtype, *, single_token=False):
+    """Channel-wise causal convolution on [T, C] or [B, T, C]."""
+    history_len = (weights.shape[1] - 1) * dilation
+    if single_token:
+        if weights.shape[1] == 4:
+            taps = torch.stack(tuple(sequence[:, i * dilation] for i in range(4)), dim=-1)
+        else:
+            taps = sequence[:, ::dilation, :].transpose(1, 2)
+    else:
+        taps = sequence.unfold(-2, history_len + 1, 1)[..., ::dilation]
+    conv = (taps.float() * weights.float()).sum(dim=-1).to(dtype)
+    return torch.nn.functional.silu(conv.float()).to(dtype)
+
+
+def _ple_conv_residual(activated, residual, outer_residual, rows):
+    if outer_residual is None:
+        return activated
+    return (residual[rows] + activated).to(residual.dtype) + outer_residual[rows]
+
+
+def _ple_host_metadata(mode, state_indices, query_start_loc, has_initial_states, num_accepted_tokens, spec_query_len):
+    count = state_indices.numel()
+    speculative = mode == "spec"
+    # Pack NPU metadata into one host transfer. CPU metadata is already local.
+    fields = [state_indices.reshape(-1)]
+    if mode != "decode":
+        fields.append(query_start_loc[: count + 1])
+    if has_initial_states is not None:
+        fields.append(has_initial_states[:count])
+    if speculative:
+        fields.append(num_accepted_tokens[:count])
+    if len(fields) > 1 and fields[0].device.type == "npu" and all(x.device == fields[0].device for x in fields):
+        fields = torch.cat([x.reshape(-1).to(torch.int64) for x in fields]).cpu().split([x.numel() for x in fields])
+    host = iter(x.cpu().tolist() for x in fields)
+    slots = next(host)
+    starts = list(range(count + 1)) if mode == "decode" else next(host)
+    initialized = next(host) if has_initial_states is not None else [True] * count
+    offsets = [min(max(n - 1, 0), spec_query_len - 1) for n in next(host)] if speculative else [0] * count
+    return slots, starts, initialized, offsets
+
+
 def ple_conv(
     *,
     inputs: torch.Tensor,
@@ -123,7 +164,6 @@ def ple_conv(
     speculative = mode == "spec"
     if speculative and state_indices.ndim == 2:
         state_indices = state_indices[:, 0]
-    count = state_indices.numel()
     if mode != "decode" and query_start_loc is None:
         raise ValueError("PLE prefill and spec decode require query boundaries")
     if mode == "prefill" and has_initial_states is None:
@@ -131,27 +171,15 @@ def ple_conv(
     if speculative and num_accepted_tokens is None:
         raise ValueError("PLE spec decode requires accepted lengths")
 
-    # Pack NPU metadata into one host transfer. CPU metadata is already local.
-    fields = [state_indices.reshape(-1)]
-    if mode != "decode":
-        fields.append(query_start_loc[: count + 1])
-    if has_initial_states is not None:
-        fields.append(has_initial_states[:count])
-    if speculative:
-        fields.append(num_accepted_tokens[:count])
-    if len(fields) > 1 and fields[0].device.type == "npu" and all(x.device == fields[0].device for x in fields):
-        fields = torch.cat([x.reshape(-1).to(torch.int64) for x in fields]).cpu().split([x.numel() for x in fields])
-    host = iter(x.cpu().tolist() for x in fields)
-    slots = next(host)
-    starts = list(range(count + 1)) if mode == "decode" else next(host)
-    initialized = next(host) if has_initial_states is not None else [True] * count
-    offsets = [min(max(n - 1, 0), spec_query_len - 1) for n in next(host)] if speculative else [0] * count
-
+    slots, starts, initialized, offsets = _ple_host_metadata(
+        mode, state_indices, query_start_loc, has_initial_states, num_accepted_tokens, spec_query_len
+    )
     channels, kernel = conv_weights.shape
     history_size = (kernel - 1) * dilation
     required_width = history_size + (spec_query_len - 1 if speculative else 0)
     if conv_state.shape[1] < required_width or conv_state.shape[2] != channels:
         raise ValueError("Unexpected 310P PLE convolution cache layout")
+
     for slot, start, end, has_history, offset in zip(
         slots,
         starts[:-1],
@@ -174,9 +202,7 @@ def ple_conv(
             else:
                 history = tokens.new_zeros((history_size, channels))
             sequence = torch.cat((history, tokens), dim=0)
-            windows = sequence.unfold(0, history_size + 1, 1)[..., ::dilation]
-            conv = (windows.float() * conv_weights.float()).sum(dim=-1).to(inputs.dtype)
-            activated = torch.nn.functional.silu(conv.float()).to(inputs.dtype)
+            activated = _ple_conv_compute(sequence, conv_weights, dilation, inputs.dtype)
             if slot != NULL_BLOCK_ID and history_size:
                 if speculative:
                     # Keep one rolling window per candidate acceptance length.
@@ -184,9 +210,7 @@ def ple_conv(
                     conv_state[slot, :width].copy_(sequence[1 : 1 + width])
                 else:
                     conv_state[slot, :history_size].copy_(sequence[-history_size:])
-        if outer_residual is not None:
-            activated = (residual[rows] + activated).to(residual.dtype) + outer_residual[rows]
-        residual[rows] = activated
+        residual[rows] = _ple_conv_residual(activated, residual, outer_residual, rows)
 
 
 def commit_decode_history(state, state_indices, offsets, history_len):
@@ -216,21 +240,12 @@ def ple_graph_decode(inputs, residual, outer_residual, state, weights, dilation,
         history = cached.gather(1, history_idx[..., None].expand(-1, -1, cached.shape[-1]))
     history = torch.where(initialized.view(-1, 1, 1), history, 0.0)
     sequence = torch.cat((history, tokens), dim=1)
-    if query_len == 1:
-        if weights.shape[1] == 4:
-            taps = torch.stack((history[:, 0], history[:, dilation], history[:, 2 * dilation], tokens[:, 0]), dim=-1)
-        else:
-            taps = sequence[:, ::dilation, :].transpose(1, 2)
-        conv = (taps.float() * weights.float()).sum(dim=-1).to(inputs.dtype)
-    else:
-        windows = sequence.unfold(1, history_len + 1, 1)[..., ::dilation]
-        conv = (windows.float() * weights.float()).sum(dim=-1).to(inputs.dtype)
-    activated = torch.nn.functional.silu(conv.float()).to(inputs.dtype).reshape_as(residual)
+    activated = _ple_conv_compute(sequence, weights, dilation, inputs.dtype, single_token=query_len == 1).reshape_as(
+        residual
+    )
     new_state = sequence[:, 1 : 1 + history_len + query_len - 1]
     state[:, : new_state.shape[1]].index_copy_(0, slots, new_state.contiguous())
-    if outer_residual is not None:
-        activated = (residual + activated).to(residual.dtype) + outer_residual
-    residual.copy_(activated)
+    residual.copy_(_ple_conv_residual(activated, residual, outer_residual, slice(None)))
 
 
 class _PLEMetadataIndexFill310(TorchDispatchMode):
