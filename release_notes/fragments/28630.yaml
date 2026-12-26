@@ -9,3 +9,7 @@ entries:
     text: >-
       Eligible BF16 GDN prefills with PCP now
       reuse chunk descriptors when request boundaries match.
+  - category: performance
+    text: >-
+      Qwen3.5 MoE can use FlashComm1 to shard tokens within each supported
+      pipeline stage while passing full tensors between stages.
