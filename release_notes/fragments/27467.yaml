@@ -1,0 +1,5 @@
+pr: 27467
+entries:
+  - category: performance
+    text: >-
+      DFlash full-graph verification can reuse corrected host sequence lengths to avoid repeated synchronization across attention groups.
