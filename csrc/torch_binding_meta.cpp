@@ -182,91 +182,29 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2_meta(
 }
 
 std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta(
-    const at::Tensor &x,
-    const at::TensorList &weight,
-    const at::TensorList &weight_scale,
-    const c10::optional<at::TensorList> weight_assist_matrix,
-    const c10::optional<at::Tensor> &bias,
-    const at::Tensor &x_scale,
-    const c10::optional<at::Tensor> &smooth_scale,
-    const at::Tensor &group_list,
-    c10::optional<int64_t> dequant_mode,
-    c10::optional<int64_t> dequant_dtype,
-    c10::optional<int64_t> quant_mode,
-    c10::optional<int64_t> quant_dtype,
-    int64_t group_list_type,
+    const at::Tensor &x, const at::TensorList &weight, const at::TensorList &weight_scale,
+    const c10::optional<at::TensorList> weight_assist_matrix, const c10::optional<at::Tensor> &bias,
+    const at::Tensor &x_scale, const c10::optional<at::Tensor> &smooth_scale,
+    const at::Tensor &group_list, c10::optional<int64_t> dequant_mode,
+    c10::optional<int64_t> dequant_dtype, c10::optional<int64_t> quant_mode,
+    c10::optional<int64_t> quant_dtype, int64_t group_list_type,
     c10::optional<at::IntArrayRef> tuning_config)
 {
-    (void)bias;
-    (void)smooth_scale;
-    (void)dequant_mode;
-    (void)dequant_dtype;
-    (void)quant_mode;
-    (void)quant_dtype;
-    (void)group_list_type;
-    (void)tuning_config;
-
-    TORCH_CHECK(x.dim() == 2,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 2D x [M, K], got dim=",
-                x.dim());
-    TORCH_CHECK(x_scale.dim() == 1,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 1D x_scale [M], got dim=",
-                x_scale.dim());
-    TORCH_CHECK(group_list.dim() == 1,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 1D group_list [E], got dim=",
-                group_list.dim());
-    const std::size_t weight_list_len = std::size(weight);
-    TORCH_CHECK(weight_list_len == 1,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects non-empty length-1 weight list, got len=",
-                weight_list_len);
-    const std::size_t weight_scale_list_len = std::size(weight_scale);
-    TORCH_CHECK(weight_scale_list_len == 1,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects non-empty length-1 weight_scale list, got len=",
-                weight_scale_list_len);
-    TORCH_CHECK(weight[0].dim() == 3,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 3D weight[0] [E, K, N/8], got dim=",
-                weight[0].dim());
-    TORCH_CHECK(weight_scale[0].dim() == 2,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 2D weight_scale[0] [E, N], got dim=",
-                weight_scale[0].dim());
-    TORCH_CHECK(weight_assist_matrix.has_value() && std::size(weight_assist_matrix.value()) == 1,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta requires non-empty length-1 weight_assist_matrix for A8W4 MSD");
-    const at::Tensor &assist = weight_assist_matrix.value()[0];
-    TORCH_CHECK(assist.defined(),
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects defined weight_assist_matrix[0]");
-    TORCH_CHECK(assist.scalar_type() == at::kFloat,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects FP32 weight_assist_matrix[0], got ",
-                assist.scalar_type());
-    TORCH_CHECK(assist.dim() == 2,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects 2D weight_assist_matrix[0] [E, N], got dim=",
-                assist.dim());
-
+    (void)bias; (void)smooth_scale; (void)dequant_mode; (void)dequant_dtype;
+    (void)quant_mode; (void)quant_dtype; (void)group_list_type; (void)tuning_config;
+    TORCH_CHECK(x.dim() == 2 && x_scale.dim() == 1 && group_list.dim() == 1 &&
+                std::size(weight) == 1 && std::size(weight_scale) == 1 &&
+                weight[0].dim() == 3 && weight_scale[0].dim() == 2,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects valid 2D x, 1D x_scale/group_list, and length-1 weight/scale");
+    TORCH_CHECK(weight_assist_matrix.has_value() && std::size(weight_assist_matrix.value()) == 1 &&
+                weight_assist_matrix.value()[0].defined() &&
+                weight_assist_matrix.value()[0].scalar_type() == at::kFloat &&
+                weight_assist_matrix.value()[0].dim() == 2,
+                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta requires length-1 FP32 2D weight_assist_matrix");
     auto m = x.sym_size(0);
-    auto k = x.sym_size(1);
-    auto e = group_list.sym_size(0);
     auto n = weight_scale[0].sym_size(1);
-
-    // Run all symbolic shape and packed K/N alignment checks unconditionally (including when M == 0).
-    TORCH_CHECK(e > c10::SymInt(0) && k > c10::SymInt(0) && n > c10::SymInt(0),
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta requires E > 0, K > 0, N > 0");
-    TORCH_CHECK(k % c10::SymInt(16) == c10::SymInt(0) && n % c10::SymInt(64) == c10::SymInt(0),
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta requires K % 16 == 0 and N % 64 == 0");
-    TORCH_CHECK(x_scale.sym_size(0) == m,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects x_scale dim 0 [M] to match x dim 0 [M]");
-    TORCH_CHECK(weight_scale[0].sym_size(0) == e,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight_scale[0] dim 0 [E] to match group_list dim 0 [E]");
-    TORCH_CHECK(weight[0].sym_size(0) == e &&
-                    weight[0].sym_size(1) == k &&
-                    weight[0].sym_size(2) * c10::SymInt(8) == n,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight[0] packed shape [E, K, N/8]");
-    TORCH_CHECK(assist.sym_size(0) == e && assist.sym_size(1) == n,
-                "grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta expects weight_assist_matrix[0] shape [E, N]");
-
-    c10::SymDimVector output_shape = {m, n / c10::SymInt(2)};
-    c10::SymDimVector scale_shape = {m};
-    at::Tensor output = at::empty_symint(output_shape, x.options().dtype(at::kChar));
-    at::Tensor output_scale = at::empty_symint(scale_shape, x.options().dtype(at::kFloat));
-
+    at::Tensor output = at::empty_symint(c10::SymDimVector{m, n / c10::SymInt(2)}, x.options().dtype(at::kChar));
+    at::Tensor output_scale = at::empty_symint(c10::SymDimVector{m}, x.options().dtype(at::kFloat));
     return std::tuple<at::Tensor, at::Tensor>(output, output_scale);
 }
 void dispatch_ffn_combine_meta(
@@ -1829,9 +1767,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_weight_nz_tensor_list", &vllm_ascend::meta::grouped_matmul_swiglu_quant_weight_nz_tensor_list_meta);
     // Grouped matmul swiglu quant v2
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
-    // Official CANN 17-param grouped matmul swiglu quant weight nz v2
-    ops.impl("grouped_matmul_swiglu_quant_weight_nz_v2_cann",
-             &vllm_ascend::meta::grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta);
+    ops.impl("grouped_matmul_swiglu_quant_weight_nz_v2_cann", &vllm_ascend::meta::grouped_matmul_swiglu_quant_weight_nz_v2_cann_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
     ops.impl("causal_conv1d_update_packed_qkv_beta",

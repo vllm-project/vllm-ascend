@@ -53,6 +53,8 @@ std::tuple<at::Tensor, at::Tensor> grouped_matmul_swiglu_quant_v2(
     auto smooth_scale_real = smooth_scale.value_or(at::Tensor());
     double swiglu_limit_f = static_cast<double>(swiglu_limit);
     auto ws=weight[0].sizes();
+    // TODO(gmm1-cann17): Keep the Custom prefix to avoid shadowing official
+    // CANN 17-param GroupedMatmulSwigluQuantV2 until callers drop swiglu_limit != 0.
     EXEC_NPU_CMD(
         aclnnCustomGroupedMatmulSwigluQuantWeightNzV2,
         x,
