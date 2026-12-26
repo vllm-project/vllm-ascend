@@ -24,6 +24,7 @@ from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
@@ -288,7 +289,7 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
             if text_bias is not None and text_bias.dtype != router_logits.dtype:
                 text_bias = text_bias.to(router_logits.dtype)
             expert_replica_routing_table = self._get_gating_map_table()
-            topk_weights, topk_ids, _ = torch.ops._C_ascend.moe_gating_top_k_hash(
+            hash_kwargs = dict(
                 x=router_logits,
                 k=self.top_k,
                 bias=text_bias,
@@ -303,6 +304,9 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
                 renorm=0,
                 norm_type=2,
                 out_flag=False,
+            )
+            topk_weights, topk_ids, _ = DeviceOperator.moe_gating_top_k_hash(
+                **hash_kwargs,
                 bias_vl=bias_vl,
                 image_sentinel_lo=self.image_sentinel_lo,
                 image_sentinel_count=DEEPSEEK_V4_IMAGE_SENTINEL_COUNT,

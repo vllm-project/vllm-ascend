@@ -11,6 +11,7 @@ moving cache or scheduler knowledge back into the model.
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -33,6 +34,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.dsa_v41_dcp import DCPReadLayout
+from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
     build_dspark_swa_indices,
@@ -53,6 +55,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
@@ -271,6 +274,18 @@ class DeepseekV41PreparedIndexer:
     dense_mqa_inputs: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
+def _skip_null_page_slots(slots: torch.Tensor, storage_block_size: int) -> torch.Tensor:
+    """Replace compressed slots in reserved physical block 0 with the skip marker.
+
+    ``storage_block_size`` is the number of compressed rows one scheduler block
+    stores, so physical block 0 owns compressed slots
+    ``[0, storage_block_size)``. Dummy or padded rows can still complete a
+    compression group inside that reserved page; drop those writes with the
+    same ``-1`` sentinel the cache scatter uses.
+    """
+    return slots.masked_fill((slots >= 0) & (slots < storage_block_size), -1)
+
+
 def compressed_slot_mapping(slot_mapping: torch.Tensor, ratio: int) -> torch.Tensor:
     """Convert original-token physical slots to completed compressed slots.
 
@@ -325,33 +340,61 @@ def _request_counts(common: Any, num_reqs: int):
     return num_decodes, num_decode_tokens, num_prefills, num_prefill_tokens
 
 
+@lru_cache(maxsize=1)
+def _sk_cache_store_supported() -> bool:
+    """Whether the custom ``npu_scatter_nd_update_sk`` store applies here."""
+    return get_current_hardware_profile().supports(HardwareCapability.SCATTER_ND_CACHE_STORE)
+
+
+# Cache dtypes whose rows are raw bytes. Both stores below copy them unchanged,
+# and the scatter kernel has no unsigned-byte build.
+_BYTE_CACHE_DTYPES = (torch.uint8, torch.int8, torch.float8_e4m3fn, torch.float8_e5m2)
+
+
 def scatter_cache_sk(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
     values: torch.Tensor,
 ) -> None:
-    """Store rows using builder-prepared coordinates and V4's Ascend op.
+    """Store rows using builder-prepared coordinates.
 
     V4.1 cache planes can be views into a larger layer-outermost slot, so the
     physical page stride is not necessarily the contiguous stride implied by
-    the plane shape. ``npu_scatter_nd_update_sk`` preserves that stride and
-    treats the builder's ``[-1, -1]`` coordinates as skipped rows, matching V4.
+    the plane shape. Both stores below preserve that stride and treat the
+    builder's ``[-1, -1]`` coordinates as skipped rows, matching V4.
     """
-    cache = cache.squeeze(-2)
     indices = slot_mapping[: values.shape[0]]
-    updates = values.to(cache.dtype).contiguous()
-    # A5 PP mirrors move packed bytes verbatim. The scatter operator accepts
-    # signed 8-bit elements, so use same-size views without converting data.
-    if cache.dtype == torch.uint8:
-        cache = cache.view(torch.int8)
-        updates = updates.view(torch.int8)
-    torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, indices, updates)
+    if values.dtype in _BYTE_CACHE_DTYPES and cache.dtype in _BYTE_CACHE_DTYPES:
+        # Byte planes must be reinterpreted, never numerically cast.
+        store = cache.view(torch.int8)
+        updates = values.view(torch.int8).contiguous()
+    else:
+        updates = values.to(cache.dtype).contiguous()
+        store = cache
+        if cache.dtype in _BYTE_CACHE_DTYPES:
+            store = cache.view(torch.int8)
+            updates = updates.view(torch.int8)
+    if not _sk_cache_store_supported():
+        # No scatter kernel on this stack: use the stride-aware writer that
+        # the DeepSeek-V4 cache path already runs here.
+        write_dsa_cache(store, updates, indices)
+        return
+    torch.ops._C_ascend.npu_scatter_nd_update_sk(store.squeeze(-2), indices, updates)
 
 
-def pad_sparse_indices(indices: torch.Tensor, topk: int) -> torch.Tensor:
-    """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk]."""
+def pad_sparse_indices(indices: torch.Tensor, topk: int, *, zero_sentinel: bool = False) -> torch.Tensor:
+    """Convert V4.1's compact [T, K] selection into SMLA [T, 1, topk].
+
+    Delivered readers dereference every entry of the list, so explicit-contract
+    callers pin invalid and padded slots to zero instead of the ``-1`` marker.
+    """
+    if zero_sentinel:
+        indices = indices.clamp_min(0)
+        pad_value = 0
+    else:
+        pad_value = -1
     if indices.shape[-1] < topk:
-        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=-1)
+        indices = F.pad(indices, (0, topk - indices.shape[-1]), value=pad_value)
     return indices.unsqueeze(1).contiguous().int()
 
 
@@ -880,7 +923,8 @@ class AscendDSAV41Impl:
                 softmax_scale=attn.softmax_scale,
             )
         has_compressed = self.role.compress_ratio in (1, 2)
-        ratio = self.role.compress_ratio if has_compressed else 0
+        explicit_contract = get_current_hardware_profile().smla_quant_mode != 1
+        ratio = self.role.compress_ratio if has_compressed else (1 if explicit_contract else 0)
         num_reqs = metadata.swa.num_reqs
         query_start_loc = metadata.swa.query_start_loc[: num_reqs + 1]
         seq_lens = metadata.swa.seq_lens[:num_reqs]
@@ -895,7 +939,7 @@ class AscendDSAV41Impl:
             cmp_seq_lens = metadata.attention.cache_seq_lens[:num_reqs]
             cmp_residual = metadata.attention.cmp_residual
             cmp_topk = self.topology.index_topk
-            cmp_indices = pad_sparse_indices(compressed_indices, cmp_topk)
+            cmp_indices = pad_sparse_indices(compressed_indices, cmp_topk, zero_sentinel=explicit_contract)
 
         operator_metadata = metadata.attention if has_compressed else metadata.swa
         op_metadata = operator_metadata.smla_metadata
@@ -1434,6 +1478,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 else:
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
+                        # The delivered explicit metadata contract reserves
+                        # physical block 0 as the scheduler's null page; keep
+                        # the default contract's block 0 writable.
+                        if get_current_hardware_profile().smla_quant_mode != 1:
+                            active_slots = _skip_null_page_slots(active_slots, req.storage_block_size)
                     # The common slot-mapping producer already marks padding as PAD.
                     valid = active_slots >= 0
                     if compressed and req.compress_ratio == 2:
@@ -1611,8 +1660,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         elif req.ori_topk_length is None and req.ori_sparse_indices is not None and noncausal:
             req.ori_topk_length = (req.ori_sparse_indices >= 0).sum(dim=-1, dtype=torch.int32)
         req.ori_mask_mode = 0 if noncausal else 4
-        req.ori_win_left = max(0, window_size - 1)
-        req.ori_win_right = 0
+        if noncausal and get_current_hardware_profile().smla_quant_mode != 1:
+            # The delivered metadata contract requires -1/-1 whenever
+            # mask_mode != 4; band visibility is carried by ori_topk_length.
+            req.ori_win_left = -1
+            req.ori_win_right = -1
+        else:
+            req.ori_win_left = max(0, window_size - 1)
+            req.ori_win_right = 0
         return max_ori_seq_len
 
 
@@ -1803,6 +1858,10 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             ratios = kwargs.get("smla_plan_ratios")
             if ratios is None:
                 ratios = tuple(dict.fromkeys((0, *(get_config_value(text_config, "compress_ratios", ()) or ()))))
+            ori_topk = (
+                int(req.ori_sparse_indices.shape[-1]) if req.ori_sparse_indices is not None else self._window_size
+            )
+            quant_mode = get_current_hardware_profile().smla_quant_mode
             noncausal = not bool(getattr(common, "causal", True))
             if noncausal:
                 ratios = (0,)  # DSpark uses noncausal SWA, no compressed KV.
@@ -1810,7 +1869,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                 raise ValueError("A5 shared MLA plans support compression ratios 0/1/2")
             candidate_blocks = int(get_config_value(text_config, "candidate_topk_blocks", 0))
             candidate_width = int(get_config_value(text_config, "candidate_block_size", 0))
-            if candidate_blocks and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk:
+            if (
+                DeviceOperator.supports_dsa_candidate_filter()
+                and candidate_blocks
+                and candidate_blocks * candidate_width - (candidate_width - 1) < index_topk
+            ):
                 raise ValueError("A5 shared MLA planning requires candidate coverage >= index_topk")
             req.a5_smla_plans = {}
             # Noncausal/replay masks may differ even at equal Q shapes.
@@ -1847,7 +1910,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     plan_cmp=plan_cmp,
                 ) -> None:
                     nonlocal visible, visible_submission
-                    if metadata_tokens == 0 or req.num_reqs == 0:
+                    if metadata_tokens == 0 or req.num_reqs == 0 or (quant_mode != 1 and req.positions is None):
                         plan_buffer.zero_()
                         return
                     positions = req.positions
@@ -1883,19 +1946,41 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     else:
                         cmp.zero_()
                     assert self._device_backend is not None
+                    call_kwargs: dict[str, Any] = {
+                        "cu_seqlens_q": common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
+                        "num_heads_q": 64,
+                        "num_heads_kv": 1,
+                        "head_dim": 512,
+                        "quant_mode": quant_mode,
+                        "layout_q": "TND",
+                        "layout_kv": "PA_BBND",
+                        "has_ori_kv": True,
+                        "has_cmp_kv": bool(plan_ratio),
+                    }
+                    if quant_mode != 1:
+                        # Mode-4 reads explicit sparse indices; the delivered
+                        # wrapper supplies mask modes 0 and no residual KV by
+                        # default, so the request geometry is passed explicitly.
+                        seqused_ori = req.replay_seq_lens if req.replay_seq_lens is not None else req.seq_lens
+                        seqused_cmp = torch.div(req.seq_lens, plan_ratio, rounding_mode="floor") if plan_ratio else None
+                        call_kwargs.update(
+                            seqused_ori_kv=seqused_ori,
+                            seqused_cmp_kv=seqused_cmp,
+                            batch_size=req.num_reqs,
+                            max_seqlen_q=int(getattr(common, "max_query_len", 0)),
+                            max_seqlen_ori_kv=max_ori_seq_len,
+                            max_seqlen_cmp_kv=(max(max_ori_seq_len // plan_ratio, 1) if plan_ratio else 0),
+                            ori_topk=ori_topk,
+                            cmp_topk=(index_topk if plan_ratio else 0),
+                            cmp_ratio=(plan_ratio if plan_ratio else 1),
+                        )
                     value = self._device_backend.mixed_quant_sparse_flash_mla_metadata(
                         ori,
                         cmp,
-                        cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
-                        num_heads_q=64,
-                        num_heads_kv=1,
-                        head_dim=512,
-                        quant_mode=1,
-                        layout_q="TND",
-                        layout_kv="PA_BBND",
-                        has_ori_kv=True,
-                        has_cmp_kv=bool(plan_ratio),
+                        **call_kwargs,
                     )
+                    if quant_mode != 1 and plan_buffer.numel() != value.numel():
+                        plan_buffer.resize_(value.numel())
                     plan_buffer.copy_(value)
 
                 req.a5_smla_plans[plan_ratio] = self._publish_task(
@@ -2027,6 +2112,7 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     def _build_qli_metadata(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         text_config = self.vllm_config.model_config.hf_text_config
         index_topk = int(get_config_value(text_config, "index_topk"))
+        quant_mode = get_current_hardware_profile().smla_quant_mode
         if self._supports_device_ops and req.cache_kind == "index_k":
             residual = req.cmp_residual
 
@@ -2034,7 +2120,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                 candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
                 ratios = get_config_value(text_config, "compress_ratios")
                 emits_candidates = (
-                    ratios is not None
+                    DeviceOperator.supports_dsa_candidate_filter()
+                    and ratios is not None
                     and 0 <= candidate_source < len(ratios)
                     and int(ratios[candidate_source]) == req.compress_ratio
                 )
@@ -2070,6 +2157,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         candidate_topk_blocks=candidate_blocks,
                         candidate_block_size=candidate_block_size,
                     )
+                    if quant_mode != 1 and self._qli_metadata.numel() != value.numel():
+                        self._qli_metadata.resize_(value.numel())
                     self._qli_metadata.copy_(value)
             else:
 
@@ -2091,6 +2180,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
                     )
+                    if quant_mode != 1 and self._qli_metadata.numel() != value.numel():
+                        self._qli_metadata.resize_(value.numel())
                     self._qli_metadata.copy_(value)
 
             req.qli_metadata = self._publish_task(

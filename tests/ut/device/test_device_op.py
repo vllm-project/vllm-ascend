@@ -1,5 +1,7 @@
 import math
-from types import SimpleNamespace
+import sys
+from dataclasses import replace
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -7,9 +9,10 @@ import torch
 import torch_npu
 
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
+from vllm_ascend.device import device_op
 from vllm_ascend.device.device_op import A5DeviceAdaptor, Ascend310PDeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
@@ -695,3 +698,224 @@ def test_c4_selector_metadata_config_uses_logical_head_dim(topk):
         spec, SimpleNamespace(index_n_heads=32, index_head_dim=128, index_topk=topk)
     )
     assert config == QLIMetadataConfig(32, 128, 5, topk=topk)
+
+
+def _profile_with_capabilities(*caps: HardwareCapability):
+    base = get_hardware_profile(AscendDeviceType.A5)
+    return replace(base, capabilities=base.capabilities | frozenset(caps))
+
+
+def test_delivered_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    residual = torch.randn(3, 4, 8)
+    fn, scale, base = torch.randn(24, 32), torch.randn(3), torch.randn(24)
+
+    delivered_pre = mock.MagicMock(
+        return_value=(torch.zeros(3, 8), torch.ones(3, 4), torch.zeros(3, 16), None, None, None, None, None)
+    )
+    delivered_post = mock.MagicMock(return_value=residual)
+    custom_pre = mock.MagicMock(return_value=(torch.zeros(3, 8), torch.ones(3, 4), torch.zeros(3, 4, 4)))
+    custom_post = mock.MagicMock(return_value=residual.unsqueeze(0))
+
+    monkeypatch.setattr(
+        BaseDeviceAdaptor,
+        "_load_cann_transformer_op",
+        staticmethod(lambda name, **_kw: delivered_pre if name == "mhc_pre_sinkhorn" else delivered_post),
+    )
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_pre_v2", custom_pre, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_hc_post", custom_post, raising=False)
+
+    mhc_profile = _profile_with_capabilities(HardwareCapability.MHC_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: mhc_profile)
+    hin, h_post, comb = BaseDeviceAdaptor.mhc_pre(residual, fn, scale, base, 4, 20, 1e-5, 1e-6)
+    assert delivered_pre.call_args.args[4:] == (4, 20, 1e-6, 1e-5, False, None)
+    assert (hin.shape, h_post.shape, comb.shape) == ((3, 8), (3, 4), (3, 4, 4))
+    assert BaseDeviceAdaptor.mhc_post(hin, residual, h_post, comb) is residual
+    delivered_post.assert_called_once_with(residual, comb, hin, h_post)
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    BaseDeviceAdaptor.mhc_pre(residual, fn, scale, base, 4, 20, 1e-5, 1e-6)
+    BaseDeviceAdaptor.mhc_post(hin, residual, h_post, comb)
+    custom_pre.assert_called_once()
+    custom_post.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("slots", "expected"),
+    [
+        ([5, 130], [-1, 130]),
+        ([[0, 7], [1, 3]], [[-1, -1], [1, 3]]),
+    ],
+)
+def test_delivered_dsa_compressor_null_block_masking(monkeypatch: pytest.MonkeyPatch, slots, expected) -> None:
+    out = torch.ones(2, 8)
+    monkeypatch.setattr(
+        BaseDeviceAdaptor,
+        "_load_cann_transformer_op",
+        staticmethod(lambda *_a, **_kw: mock.MagicMock(return_value=out)),
+    )
+    monkeypatch.setattr(torch_npu, "npu_rms_norm", lambda x, w, eps: (x, None), raising=False)
+    comp_profile = _profile_with_capabilities(HardwareCapability.COMPRESSOR_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: comp_profile)
+
+    _, masked = BaseDeviceAdaptor.dsa_compressor(
+        out,
+        out,
+        out,
+        out,
+        out,
+        torch.ones(8),
+        out,
+        out,
+        torch.tensor(slots, dtype=torch.int32),
+        state_block_table=torch.zeros((1, 2), dtype=torch.int32),
+        cu_seqlens=torch.tensor([0, 2], dtype=torch.int32),
+        start_pos=torch.tensor([0], dtype=torch.int32),
+        rope_head_dim=0,
+        compress_ratio=4,
+        coff=1,
+        norm_eps=1e-6,
+        storage_block_size=128,
+    )
+    assert masked.tolist() == expected
+
+
+@pytest.mark.parametrize(
+    ("bias_vl", "replica_table", "expect_pta"),
+    [
+        (None, None, True),
+        (torch.zeros(4), None, False),
+        (None, torch.zeros(4, dtype=torch.int32), False),
+    ],
+)
+def test_pta_moe_gating_top_k_hash_dispatch(
+    monkeypatch: pytest.MonkeyPatch, bias_vl, replica_table, expect_pta
+) -> None:
+    pta_op = mock.MagicMock(return_value=("w", "i", None))
+    custom_op = mock.MagicMock(return_value=("cw", "ci", None))
+    monkeypatch.setattr(torch_npu, "npu_moe_gating_top_k", pta_op, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "moe_gating_top_k_hash", custom_op, raising=False)
+    pta_profile = _profile_with_capabilities(HardwareCapability.MOE_GATING_TOP_K_HASH_PTA)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: pta_profile)
+
+    BaseDeviceAdaptor.moe_gating_top_k_hash(
+        x=torch.zeros(2, 4),
+        k=2,
+        bias_vl=bias_vl,
+        image_sentinel_lo=129257,
+        image_sentinel_count=5,
+        expert_replica_routing_table=replica_table,
+    )
+    assert pta_op.call_count == int(expect_pta)
+    assert custom_op.call_count == int(not expect_pta)
+
+
+def test_delivered_apply_partial_rotary_inplace_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    cann_op = mock.MagicMock()
+    fallback_op = mock.MagicMock(side_effect=lambda v, c, s, rotary_mode: v + 1)
+    monkeypatch.setattr(BaseDeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda *_a, **_kw: cann_op))
+    monkeypatch.setattr(torch_npu, "npu_rotary_mul", fallback_op, raising=False)
+    rope_profile = _profile_with_capabilities(HardwareCapability.INPLACE_PARTIAL_ROTARY_MUL_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: rope_profile)
+
+    empty = torch.empty(0, 1, 8)
+    assert BaseDeviceAdaptor.apply_partial_rotary_inplace(empty, empty, empty, start=4, end=8) is empty
+    cann_op.assert_not_called()
+
+    x = torch.zeros(2, 1, 8)
+    cos, sin = torch.ones(2, 1, 1, 4), torch.ones(2, 1, 1, 4)
+    BaseDeviceAdaptor.apply_partial_rotary_inplace(x, cos, sin, start=4, end=8)
+    cann_op.assert_called_once()
+
+    # Mixed dtype falls back to npu_rotary_mul and updates only the [start:end] slice in place.
+    x_bf16 = torch.zeros(2, 1, 8, dtype=torch.bfloat16)
+    BaseDeviceAdaptor.apply_partial_rotary_inplace(x_bf16, cos, sin, start=4, end=8)
+    fallback_op.assert_called_once()
+    assert torch.equal(x_bf16[..., :4], torch.zeros(2, 1, 4, dtype=torch.bfloat16))
+    assert torch.equal(x_bf16[..., 4:], torch.ones(2, 1, 4, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize(("delivered", "expected_size"), [(False, 1024), (True, 2048)])
+def test_delivered_qli_metadata_buffer_size(
+    monkeypatch: pytest.MonkeyPatch, delivered: bool, expected_size: int
+) -> None:
+    profile = (
+        _profile_with_capabilities(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED)
+        if delivered
+        else get_hardware_profile(AscendDeviceType.A5)
+    )
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(
+        torch.npu,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(cube_core_num=48, vector_core_num=96),
+        raising=False,
+    )
+    assert A5DeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu")) == expected_size
+
+
+def test_delivered_indexer_quant_scatter_and_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
+    indexer_quant_cache = mock.MagicMock()
+    fake_ops = ModuleType("cann_ops_transformer.ops")
+    fake_ops.indexer_quant_cache = indexer_quant_cache  # type: ignore[attr-defined]
+    fake_pkg = ModuleType("cann_ops_transformer")
+    fake_pkg.ops = fake_ops  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", fake_pkg)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", fake_ops)
+    profile = _profile_with_capabilities(HardwareCapability.INDEXER_QUANT_CACHE_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: profile)
+    A5DeviceAdaptor._load_indexer_quant_cache.cache_clear()
+
+    kv = torch.zeros((2, 128), dtype=torch.bfloat16)
+    k_cache = torch.zeros((1, 4, 1, 128), dtype=torch.float8_e4m3fn)
+    s_cache = torch.zeros((1, 4, 1, 1), dtype=torch.float32)
+    slots = torch.tensor([0, 1], dtype=torch.int32)
+
+    try:
+        out_kv, out_scale = A5DeviceAdaptor.indexer_quant_scatter_part1(kv, k_cache, None, slots, s_cache)
+        assert out_kv is kv and out_scale is None
+        indexer_quant_cache.assert_called_once()
+        assert indexer_quant_cache.call_args.kwargs == {"quant_mode": "fp8", "round_scale": False}
+
+        indexer_quant_cache.reset_mock()
+        A5DeviceAdaptor.warmup_indexer_quant_scatter(kv, slots)
+        indexer_quant_cache.assert_called_once()
+        assert indexer_quant_cache.call_args.args[3].tolist() == [-1, -1]
+    finally:
+        A5DeviceAdaptor._load_indexer_quant_cache.cache_clear()
+
+
+def test_v41_delivered_mhc_pre_and_post_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    x = torch.randn(3, 4, 8)
+    fn, scale, base = torch.randn(24, 32), torch.randn(3), torch.randn(24)
+    post, pre = torch.ones(3, 4), torch.ones(3, 4)
+    delivered_pre = mock.MagicMock(return_value=(torch.zeros(3, 8), post, torch.zeros(3, 16), pre, None))
+    delivered_post = mock.MagicMock(return_value=x + 1)
+    delivered_ops = {"mhc_pre_sinkhorn": delivered_pre, "mhc_post": delivered_post}
+    monkeypatch.setattr(
+        BaseDeviceAdaptor, "_load_cann_transformer_op", staticmethod(lambda name, **_kw: delivered_ops[name])
+    )
+    profile = _profile_with_capabilities(HardwareCapability.MHC_V41_DELIVERED)
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: profile)
+
+    y, actual_post, actual_comb, actual_pre = BaseDeviceAdaptor.mhc_pre_v41(x, fn, scale, base, 4, 20, 1e-6, 1e-5)
+    assert delivered_pre.call_args.args[4:] == (4, 20, 1e-5, 1e-6, True)
+    assert y.shape == (3, 8)
+    assert actual_post is post and actual_pre is pre
+    assert actual_comb.shape == (3, 4, 4)
+
+    residual = x
+    layer_out = torch.randn(3, 8)
+    result = BaseDeviceAdaptor.mhc_post_v41(layer_out, residual, post, actual_comb)
+    assert result is delivered_post.return_value
+    delivered_post.assert_called_once_with(residual, actual_comb, layer_out, post)
+
+    monkeypatch.setattr(device_op, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    with pytest.raises(RuntimeError, match="MHC_V41_DELIVERED"):
+        BaseDeviceAdaptor.mhc_pre_v41(x, fn, scale, base, 4, 20, 1e-6, 1e-5)
+    with pytest.raises(RuntimeError, match="MHC_V41_DELIVERED"):
+        BaseDeviceAdaptor.mhc_post_v41(layer_out, residual, post, actual_comb)
+
+
+def test_dsa_candidate_filter_contract() -> None:
+    assert BaseDeviceAdaptor.supports_dsa_candidate_filter() is True

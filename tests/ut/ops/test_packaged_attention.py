@@ -148,3 +148,226 @@ def test_attention_retires_eager_dsl_stream_uses(monkeypatch, capturing, return_
             ]
         )
     assert calls.mock_calls == expected
+
+
+def test_metadata_mode4_forwards_explicit_contract_by_keyword(monkeypatch):
+    calls = Mock(return_value=torch.ones(1024, dtype=torch.int32))
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (None, calls))
+    ori = torch.ones((7, 1), dtype=torch.int32)
+    cmp = torch.zeros((7, 1), dtype=torch.int32)
+
+    result = ops.mixed_quant_sparse_flash_mla_metadata(
+        ori,
+        cmp,
+        cu_seqlens_q=torch.tensor([0, 7], dtype=torch.int32),
+        seqused_ori_kv=torch.tensor([8], dtype=torch.int32),
+        batch_size=1,
+        max_seqlen_q=7,
+        max_seqlen_ori_kv=8,
+        max_seqlen_cmp_kv=4,
+        num_heads_q=64,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=4,
+        ori_topk=512,
+        cmp_topk=512,
+        cmp_ratio=2,
+    )
+
+    assert result.shape == (1024,)
+    assert calls.call_args.args == ()
+    kwargs = calls.call_args.kwargs
+    assert kwargs["ori_topk_length"] is ori
+    assert kwargs["cmp_topk_length"] is cmp
+    assert kwargs["quant_mode"] == 4
+    assert (kwargs["ori_topk"], kwargs["cmp_topk"], kwargs["cmp_ratio"]) == (512, 512, 2)
+    assert kwargs["seqused_ori_kv"].tolist() == [8]
+    assert kwargs["max_seqlen_cmp_kv"] == 4
+
+
+def test_metadata_a5_keeps_positional_lengths_and_omits_mode4_fields(monkeypatch):
+    calls = Mock(return_value=torch.ones(1024, dtype=torch.int32))
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (None, calls))
+    ori = torch.ones((7, 1), dtype=torch.int32)
+    cmp = torch.zeros((7, 1), dtype=torch.int32)
+
+    ops.mixed_quant_sparse_flash_mla_metadata(
+        ori,
+        cmp,
+        num_heads_q=64,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=1,
+        ori_topk=512,
+        cmp_topk=512,
+        cmp_ratio=2,
+    )
+
+    assert calls.call_args.args == (ori, cmp)
+    kwargs = calls.call_args.kwargs
+    assert not {"ori_topk", "cmp_topk", "cmp_ratio"} & set(kwargs)
+
+
+def test_attention_mode4_forwards_rope_and_retries_without_out(monkeypatch):
+    calls = []
+    attention_out = torch.empty((7, 64, 512), dtype=torch.bfloat16)
+    lse_out = torch.empty((0,), dtype=torch.float32)
+
+    def attention(q, **kwargs):
+        calls.append(kwargs)
+        if "out" in kwargs:
+            raise TypeError("unexpected keyword argument 'out'")
+        return attention_out, lse_out
+
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (attention, None))
+    monkeypatch.setattr(ops, "_retire_eager_temporaries", lambda *_: None)
+    monkeypatch.setattr(ops, "_DSL_ATTENTION_TAKES_OUT", [True])
+    q = torch.empty((7, 64, 512), dtype=torch.bfloat16)
+
+    output, lse = ops._mixed_quant_sparse_flash_mla_impl(
+        q,
+        quant_mode=4,
+        rope_head_dim=64,
+        cmp_ratio=2,
+        return_softmax_lse=False,
+    )
+
+    assert output is attention_out
+    assert lse is lse_out
+    assert len(calls) == 2
+    assert "out" in calls[0] and calls[0]["rope_head_dim"] == 64 and calls[0]["cmp_ratio"] == 2
+    assert "out" not in calls[1] and "lse" not in calls[1]
+    assert calls[1]["rope_head_dim"] == 64 and calls[1]["cmp_ratio"] == 2
+    assert ops._DSL_ATTENTION_TAKES_OUT[0] is False
+
+
+def test_attention_mode4_dispatches_out_and_lse_when_supported(monkeypatch):
+    calls = []
+
+    def attention(q, **kwargs):
+        calls.append(kwargs)
+        kwargs["out"].fill_(1)
+        kwargs["lse"].fill_(2)
+
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (attention, None))
+    monkeypatch.setattr(ops, "_retire_eager_temporaries", lambda *_: None)
+    monkeypatch.setattr(ops, "_DSL_ATTENTION_TAKES_OUT", [True])
+    q = torch.empty((7, 64, 512), dtype=torch.bfloat16)
+    kv = torch.empty((3, 128, 1, 584), dtype=torch.uint8)
+
+    output, lse = ops._mixed_quant_sparse_flash_mla_impl(
+        q,
+        ori_kv=kv,
+        quant_mode=4,
+        rope_head_dim=64,
+        return_softmax_lse=True,
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["rope_head_dim"] == 64
+    assert "cmp_ratio" not in calls[0]
+    assert output is calls[0]["out"] and lse is calls[0]["lse"]
+    assert torch.all(output == 1) and torch.all(lse == 2)
+
+
+def test_mode4_dsl_loader_prefers_colocated_metadata(monkeypatch):
+    compute_module = ModuleType("delivered_compute")
+    attention = object()
+    metadata = object()
+    compute_module.mixed_quant_sparse_flash_mla = attention  # type: ignore[attr-defined]
+    compute_module.mixed_quant_sparse_flash_mla_metadata = metadata  # type: ignore[attr-defined]
+    seen = []
+
+    def import_candidates(candidates, attr):
+        seen.extend(candidates)
+        assert attr == "mixed_quant_sparse_flash_mla"
+        return compute_module
+
+    monkeypatch.setattr(ops, "_smla_quant_mode", lambda: 4)
+    monkeypatch.setattr(ops, "_import_dsl_module", import_candidates)
+    ops._get_dsl_ops.cache_clear()
+    try:
+        assert ops._get_dsl_ops("mixed_quant_sparse_flash_mla") == (attention, metadata)
+    finally:
+        ops._get_dsl_ops.cache_clear()
+
+    assert "cann_ops_transformer.ops.attention.mixed_quant_sparse_flash_mla" in seen
+    assert "ops.mixed_quant_sparse_flash_mla" in seen
+
+
+def test_qli_loader_uses_delivered_pair_only_for_mode4(monkeypatch):
+    delivered = (object(), object())
+    cann = (object(), object())
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda name: delivered)
+    monkeypatch.setattr(ops, "_get_cann_qli_ops", lambda: cann)
+
+    monkeypatch.setattr(ops, "_smla_quant_mode", lambda: 1)
+    assert ops._get_qli_ops() == cann
+    monkeypatch.setattr(ops, "_smla_quant_mode", lambda: 4)
+    assert ops._get_qli_ops() == delivered
+
+
+def test_mode4_qli_metadata_uses_delivered_pair(monkeypatch):
+    seen: dict[str, object] = {}
+
+    def delivered_metadata(num_heads_q, quant_mode, cmp_ratio, **extra):
+        assert not extra
+        seen.update(num_heads_q=num_heads_q, quant_mode=quant_mode, cmp_ratio=cmp_ratio)
+        return torch.ones(2048, dtype=torch.int32)
+
+    monkeypatch.setattr(ops, "_get_qli_ops", lambda: (None, delivered_metadata))
+    monkeypatch.setattr(ops, "_DROPPED_WARNED", {})
+    monkeypatch.setattr(ops, "_smla_quant_mode", lambda: 4)
+
+    with pytest.warns(UserWarning, match="does not accept"):
+        result = ops.quant_lightning_indexer_metadata(
+            num_heads_q=64,
+            num_heads_k=1,
+            head_dim=128,
+            topk=512,
+            mask_mode=3,
+            cmp_ratio=2,
+            candidate_topk_blocks=-1,
+            candidate_block_size=-1,
+        )
+
+    assert result.shape == (2048,)
+    assert seen == {"num_heads_q": 64, "quant_mode": 5, "cmp_ratio": 2}
+
+
+def test_mode4_qsli_metadata_uses_keyword_delivered_pair(monkeypatch):
+    seen: dict[str, object] = {}
+
+    def delivered_metadata(num_heads_q, quant_mode, candidate_block_length, candidate_block_size, **extra):
+        assert not extra
+        seen.update(
+            num_heads_q=num_heads_q,
+            quant_mode=quant_mode,
+            candidate_block_length=candidate_block_length,
+            candidate_block_size=candidate_block_size,
+        )
+        return torch.ones(2048, dtype=torch.int32)
+
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda name: (None, delivered_metadata))
+    monkeypatch.setattr(ops, "_DROPPED_WARNED", {})
+    monkeypatch.setattr(ops, "_smla_quant_mode", lambda: 4)
+    lengths = torch.ones(4, dtype=torch.int32)
+
+    with pytest.warns(UserWarning, match="does not accept"):
+        result = ops.quant_sparse_lightning_indexer_metadata(
+            lengths,
+            num_heads_q=64,
+            num_heads_k=1,
+            head_dim=128,
+            topk=512,
+            quant_mode=5,
+            candidate_block_size=8,
+        )
+
+    assert result.shape == (2048,)
+    assert seen == {
+        "num_heads_q": 64,
+        "quant_mode": 5,
+        "candidate_block_length": lengths,
+        "candidate_block_size": 8,
+    }

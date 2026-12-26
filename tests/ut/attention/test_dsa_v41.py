@@ -377,6 +377,67 @@ def test_a5_qli_preserves_graph_mode_after_defer_scope(monkeypatch, in_graph, nu
     assert builder._qli_metadata is buffer
 
 
+def test_mode4_qli_metadata_disables_candidate_filter_and_resizes(monkeypatch):
+    builder_cls = dsa_v41.AscendDSAV41IndexerMetadataBuilder
+    builder = builder_cls.__new__(builder_cls)
+    builder._device_metadata_enabled = False
+    builder._device_metadata_in_graph = False
+    builder._device_metadata_tasks = ()
+    builder._supports_device_ops = True
+    builder._uses_a5_packed_cache = True
+    builder.common_v41_batch_metadata = {}
+    builder._qli_metadata = torch.full((8,), -1, dtype=torch.int32)
+    output = torch.arange(16, dtype=torch.int32)
+    metadata_op = Mock(return_value=output)
+    builder._device_backend = SimpleNamespace(quant_lightning_indexer_metadata=metadata_op)
+    monkeypatch.setattr(dsa_v41, "get_current_hardware_profile", lambda: SimpleNamespace(smla_quant_mode=4))
+    builder.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                index_topk=512,
+                index_n_heads=64,
+                index_head_dim=128,
+                compress_ratios=(2,),
+                candidate_source_layer_id=0,
+                candidate_topk_blocks=2048,
+                candidate_block_size=8,
+            )
+        )
+    )
+    monkeypatch.setattr(builder, "prepare_source_rope", lambda: None)
+    monkeypatch.setattr(
+        dsa_v41,
+        "DeviceOperator",
+        SimpleNamespace(supports_dsa_candidate_filter=lambda: False),
+    )
+    req = dsa_v41.AscendDSAV41Metadata(
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        slot_mapping=torch.full((2,), -1, dtype=torch.int64),
+        compress_ratio=2,
+        storage_block_size=16,
+        is_compressor_state=False,
+        cache_kind="index_k",
+        num_actual_tokens=2,
+        num_input_tokens=2,
+        num_reqs=1,
+        cache_seq_lens=torch.tensor([1], dtype=torch.int32),
+    )
+    with builder.defer_device_metadata(in_graph=True):
+        builder._build_qli_metadata(SimpleNamespace(query_start_loc=req.query_start_loc), req)
+        tasks = builder.take_device_metadata_tasks()
+        metadata_op.assert_not_called()
+
+    tasks[0].run()
+    metadata_op.assert_called_once()
+    call = metadata_op.call_args.kwargs
+    assert call["candidate_topk_blocks"] == -1
+    assert call["candidate_block_size"] == -1
+    assert builder._qli_metadata.numel() == 16
+    torch.testing.assert_close(req.qli_metadata, output)
+
+
 def _impl(role):
     impl = AscendDSAV41Impl.__new__(AscendDSAV41Impl)
     impl.use_deepselect_indexer = False
