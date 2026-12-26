@@ -150,6 +150,8 @@ class HardwareCapability(Enum):
     FUSED_SWIGLU_TUNING_ARGS = auto()
     # Select the compatibility GatedDeltaNet core and state-dtype implementation.
     GDN_COMPATIBILITY = auto()
+    # Run FlashInfer Mega GDN operators on supported devices.
+    FLASHINFER_MEGA_GDN = auto()
     # Register the FX graph rewrite that fuses a supported matmul/reduce-scatter pattern.
     GRAPH_MM_REDUCE_SCATTER_FUSION = auto()
     # Register the FX graph rewrite that fuses the supported muls-plus-add pattern.
@@ -519,6 +521,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES
             | {
+                # TODO: Enable FlashInfer Mega GDN on A5 once the A5 operators are adapted.
+                HardwareCapability.FLASHINFER_MEGA_GDN,
                 HardwareCapability.KIMI_DECODE_FUSED_OPS,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
