@@ -22,6 +22,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import PhysicalKProposerMixin
 
 
 @triton.jit
@@ -126,3 +127,7 @@ class AscendDFlash2Speculator(DFlash2Speculator, AscendDFlashSpeculator):
     # The model's compute_candidates aligns DP rows and exchanges TopK
     # candidates directly, without going through sample_draft.
     _lmhead_tp_sample_draft_supported = True
+
+
+class PhysicalKDFlash2Speculator(PhysicalKProposerMixin, AscendDFlash2Speculator):
+    """DFlash2 with runtime-selectable physical draft widths."""

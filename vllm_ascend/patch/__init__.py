@@ -1246,6 +1246,33 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+# ** File: platform/patch_dynamic_draft_slots.py **
+#   Target: Scheduler.schedule, _update_after_schedule, update_from_output
+#       and SpeculativeConfig.max_num_new_slots_for_drafting.
+#   Why: The scheduler must apply worker feedback to the next draft width
+#       and account for the planned width on releases reserving draft slots.
+#   How: Install the physical-K controller independently of the slot adapter.
+#       Scope the reservation to the current scheduler's dynamic plan.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/14409
+#   Future plan: Remove once upstream supports both hooks natively.
+#
+# ** File: worker/patch_adaptive_verification.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. Adaptive-verification budget assignment and H2D copies.
+#    Why:
+#       The upstream adaptive-verification draft-budget allocator is wrapped by
+#       `torch.compile`, whose compiled path is not supported on Ascend. Its
+#       non-blocking temporary H2D copies are not safely ordered before the
+#       dependent allocator/cumsum on the current NPU stack.
+#    How:
+#       Use the original eager allocator and synchronous copies while reusing
+#       the upstream `reallocate_drafts` implementation.
+#    Related PR (if no, explain why):
+#       https://github.com/vllm-project/vllm/pull/47808
+#    Future Plan:
+#       Remove this patch when both compiled allocation and ordered async H2D
+#       copies are supported on Ascend.
+#
 # ** File: platform/patch_qwen4_config.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.transformers_utils.config._CONFIG_REGISTRY` (`"qwen4_moe"`)

@@ -49,6 +49,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     install_ascend_dflash_input_preparation,
 )
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
+from vllm_ascend.worker.v2.spec_decode.hardware_aware import PhysicalKDSparkMixin
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
 
@@ -388,3 +389,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             is_profile=is_profile,
             num_speculative_tokens=num_speculative_tokens,
         )
+
+
+class PhysicalKDSparkSpeculator(PhysicalKDSparkMixin, AscendDSparkSpeculator):
+    """DSpark with runtime-selectable physical draft widths."""

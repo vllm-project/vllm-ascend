@@ -89,6 +89,29 @@ def test_init_speculator_ngram_requires_request_state():
         init_speculator(_make_config("ngram_gpu", NgramSpeculatorConfig.speculator_class), torch.device("cpu"))
 
 
+@pytest.mark.parametrize("physical_k", [False, True])
+@pytest.mark.parametrize("name", ["DSpark", "DFlash", "DFlash2", "LiLiCorr"])
+def test_init_block_speculator(monkeypatch, name, physical_k):
+    method = "dspark" if name == "DSpark" else "dflash"
+    qualname = f"vllm.v1.worker.gpu.spec_decode.{name.lower()}.speculator.{name}Speculator"
+    config = _make_config(method, qualname)
+    config.speculative_config.num_speculative_tokens = 5
+    if physical_k:
+        config.additional_config = {"dynamic_spec_config": {"method": method, "physical_k": {"min_k": 2}}}
+    path = f"vllm_ascend.worker.v2.spec_decode.{name.lower()}.speculator"
+    module = ModuleType(path)
+    native, variable = MagicMock(), MagicMock()
+    setattr(module, f"Ascend{name}Speculator", native)
+    setattr(module, f"PhysicalK{name}Speculator", variable)
+    monkeypatch.setitem(sys.modules, path, module)
+
+    device = torch.device("cpu")
+    selected, unused = (variable, native) if physical_k else (native, variable)
+    assert init_speculator(config, device) is selected.return_value
+    selected.assert_called_once_with(config, device)
+    unused.assert_not_called()
+
+
 def test_init_speculator_suffix_requires_request_state():
     with pytest.raises(ValueError, match="requires request states"):
         init_speculator(_make_config("suffix", SuffixSpeculatorConfig.speculator_class), torch.device("cpu"))
