@@ -1,0 +1,7 @@
+pr: 26558
+entries:
+  - category: bugfix
+    text: >-
+      Users can now serve DeepSeek-V4.1-Flash with `VLLM_USE_FASTOKENS=1` on
+      Ascend: startup no longer fails on decode nodes with an Engram
+      "Compressed vocab size mismatch" (built 99093, config expects 99092).

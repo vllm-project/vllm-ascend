@@ -232,6 +232,37 @@
 # RoutedScaleMode. Translate Ascend model callers before router construction
 # and forward native modes to both runners. Remove the boolean bridge when
 # the matched release also uses the enum.
+# ** File: platform/patch_fastokens_len_contract.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `transformers.tokenization_utils_base.TokenizersBackend.__len__`
+#    Why:
+#       With VLLM_USE_FASTOKENS=1, the fastokens shim replaces the Rust backend
+#       of every HF fast tokenizer loaded afterwards and reports a capacity
+#       number for len(): ids past the reachable space decode to "" with
+#       id_to_token() == None, and the released shim ignores with_added_tokens
+#       in get_vocab_size (both flags return the same capacity number,
+#       fastokens 0.3.6/0.3.7 _compat.py). Consumers iterating
+#       range(len(tokenizer)) -- notably the Engram compressed vocab map -- key
+#       those unreachable ids and fail the engram_compressed_vocab_size startup
+#       check ("built 99093 ... config expects 99092" on DeepSeek-V4.1-Flash,
+#       observed on a PD decode node where the shim activates before model
+#       construction).
+#    How:
+#       Patch TokenizersBackend.__len__ once per process: for fastokens-module
+#       backends, len() counts up to the highest id that id_to_token() can
+#       resolve (a downward scan from the reported size, cached per instance);
+#       native tokenizers backends are passed through untouched.
+#    Related PR (if no, explain why):
+#       None in vLLM -- the patched target lives in transformers, not vLLM. A
+#       companion defensive fix in vLLM main is at
+#       https://github.com/vllm-project/vllm/pull/74932 and the root cause may
+#       warrant a fix in fastokens itself.
+#    Future Plan:
+#       Remove this patch when the fastokens shim honors the transformers
+#       len() contract (a reachable-id count regardless of the
+#       with_added_tokens flag), or when the Engram compressed vocab map stops
+#       consuming len(tokenizer).
+#
 # ** 8. File: platform/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
