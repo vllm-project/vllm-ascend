@@ -19,10 +19,11 @@ from vllm.logger import logger
 from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepgemm_mega_moe_requested
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
+from vllm_ascend.third_party.deepgemm import get_npu_cube_core_num
 
 DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
-# The pinned kernel keeps its 32-block launch grid on both device variants.
-_SUPPORTED_DEEPGEMM_CUBE_COUNTS = (32, 36)
+# Support 28-, 32-, and 36-Cube Ascend 950 variants.
+_SUPPORTED_DEEPGEMM_CUBE_COUNTS = (28, 32, 36)
 _LOW_LATENCY_TOKEN_LIMIT = 4096
 
 
@@ -57,10 +58,7 @@ def deepgemm_device_supported(group):
     if supported is not None:
         return supported
 
-    try:
-        cores = getattr(torch.npu.get_device_properties(torch.npu.current_device()), "cube_core_num", None)
-    except (AttributeError, RuntimeError):
-        cores = None
+    cores = get_npu_cube_core_num()
     # All peers must select the same collective, including peers whose driver
     # does not expose the Cube count. Query only the device bound to this worker.
     counts = [None] * group.world_size
@@ -168,8 +166,8 @@ class DeepGemmExperts:
         if new_buffer:
             base = next(iter(buffers.values()), None)
             if self.use_activation_4bit and base is None:
-                # Match the existing 32-block DeepGEMM launch grid.
-                moe_runtime.set_num_sms(32)
+                # Match the device's Cube core grid (28-core Ascend 950PR vs 32-block default).
+                moe_runtime.set_num_sms(28 if get_npu_cube_core_num() == 28 else 32)
             options = {"input_dtype": torch.int8} if self.use_activation_4bit and base is None else {}
             buffer = moe_runtime.SymmBuffer(
                 group.device_group,

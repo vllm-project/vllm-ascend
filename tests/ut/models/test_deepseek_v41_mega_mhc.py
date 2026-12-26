@@ -126,7 +126,7 @@ def a5_npu():
         yield npu
 
 
-@pytest.mark.parametrize("cube_core_num", [32, 36])
+@pytest.mark.parametrize("cube_core_num", [28, 32, 36])
 def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache, a5_npu, cube_core_num):
     a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cube_core_num)
     module = SimpleNamespace(mega_mhc=MagicMock())
@@ -169,7 +169,10 @@ def test_megamhc_skips_incompatible_a5_before_import(clear_deepgemm_cache, a5_np
     ],
 )
 def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_npu, error):
-    with patch.object(deepgemm, "import_module", side_effect=error) as load:
+    with (
+        patch.object(deepgemm, "import_module", side_effect=error) as load,
+        patch.object(deepgemm, "supports_flashinfer_mega_mhc", return_value=False),
+    ):
         assert not deepgemm.supports_deepgemm_mega_mhc()
         with pytest.raises(RuntimeError, match="requires an installed DeepGEMM-Ascend package"):
             deepgemm.load_deepgemm()
@@ -177,5 +180,95 @@ def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_
 
 
 def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache, a5_npu):
-    with patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")):
+    with (
+        patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")),
+        patch.object(deepgemm, "supports_flashinfer_mega_mhc", return_value=False),
+    ):
         assert not deepgemm.supports_deepgemm_mega_mhc()
+
+
+@pytest.mark.parametrize("has_flashinfer", [False, True])
+def test_megamhc_28core_falls_back_to_flashinfer_when_deepgemm_is_32core_only(
+    clear_deepgemm_cache, a5_npu, has_flashinfer
+):
+    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=28)
+    module = SimpleNamespace(mega_mhc=MagicMock(), _C=SimpleNamespace(_mega_mhc_supported_ai_cores=(32,)))
+    with (
+        patch.object(deepgemm, "import_module", return_value=module),
+        patch.object(deepgemm, "supports_flashinfer_mega_mhc", return_value=has_flashinfer),
+    ):
+        assert deepgemm.supports_deepgemm_mega_mhc() is has_flashinfer
+
+
+@pytest.mark.parametrize(("rows", "expected_col_stride"), [(1, 4), (4, 4), (5, 8), (12, 12), (72, 72)])
+def test_new_qkv_inputs_uses_4_aligned_col_stride_and_row_scale(rows, expected_col_stride):
+    x = torch.empty((rows, 2048), dtype=torch.bfloat16)
+    activation, gemm_scale = adapter._new_qkv_inputs(x)
+    assert activation.shape == (rows, 2048)
+    assert gemm_scale.shape == (rows, 32)
+    assert gemm_scale.stride() == (1, expected_col_stride)
+
+    row_act, row_scale = adapter._new_qkv_inputs(x, row_scale=True)
+    assert row_act.shape == (rows, 2048)
+    assert row_scale.shape == (rows, 32)
+    assert row_scale.is_contiguous()
+
+
+@pytest.mark.parametrize(("rows", "expect_zero_copy"), [(12, True), (5, False)])
+def test_flashinfer_megamhc_zero_copy_col_sf_and_non_aligned_fallback(rows, expect_zero_copy):
+    hidden = 2048
+    args = (
+        torch.empty((rows, hidden), dtype=torch.bfloat16),
+        torch.empty((rows, 4, hidden), dtype=torch.bfloat16),
+        torch.empty((rows, 4)),
+        torch.empty((rows, 4)),
+        torch.empty((rows, 4, 4)),
+        torch.empty((24, 4 * hidden)),
+        torch.empty((3,)),
+        torch.empty((24,)),
+        torch.empty((hidden,), dtype=torch.bfloat16),
+        1e-6,
+        1e-6,
+        20,
+    )
+    activation, gemm_scale = adapter._new_qkv_inputs(args[0])
+    gemm_scale.zero_()
+    captured = {}
+
+    def fake_launch(*launch_args):
+        outputs = launch_args[-1]
+        sf_storage = outputs[-1]
+        captured["sf_layout"] = launch_args[-4]
+        captured["sf_storage"] = sf_storage
+        sf_storage.copy_(torch.arange(sf_storage.numel(), dtype=torch.int16).view_as(sf_storage))
+
+    ext = SimpleNamespace(launch=MagicMock(side_effect=fake_launch))
+    with (
+        patch.object(adapter, "supports_flashinfer_mega_mhc", return_value=True),
+        patch.object(adapter, "get_npu_cube_core_num", return_value=28),
+        patch.object(adapter, "_load_flashinfer_mega_mhc", return_value=ext),
+    ):
+        adapter.mega_mhc_into(*args, out_fp8=activation, out_gemm_scale=gemm_scale)
+
+    ext.launch.assert_called_once()
+    assert captured["sf_layout"] == "col"
+    sf_storage = captured["sf_storage"]
+    assert sf_storage.is_contiguous()
+    if expect_zero_copy:
+        assert sf_storage.data_ptr() == gemm_scale.data_ptr()
+    else:
+        assert sf_storage.data_ptr() != gemm_scale.data_ptr()
+    expected = sf_storage[:, :rows].transpose(0, 1)
+    assert torch.equal(gemm_scale, expected)
+
+
+def test_mega_mhc_qkv_row_scale_forwards_contiguous_out_scale():
+    args = inputs("cpu")
+    dependency = MagicMock()
+    with patch.object(adapter, "load_deepgemm", return_value=dependency):
+        *_, activation, scale = adapter.mega_mhc_qkv(*args, row_scale=True)
+    call = dependency.mega_mhc.call_args
+    assert call.kwargs["y_fp8"] is activation
+    assert call.kwargs["y_routed_sf"] is scale
+    assert call.kwargs["y_gemm_sf"] is None
+    assert scale.is_contiguous()

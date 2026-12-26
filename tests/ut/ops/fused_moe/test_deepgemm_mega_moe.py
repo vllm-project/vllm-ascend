@@ -303,6 +303,39 @@ def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context,
     assert adapter.mega_gate is original.bf16_mega_gate
 
 
+@pytest.mark.parametrize(("cube_cores", "expected_sms"), [(28, 28), (32, 32), (36, 32)])
+def test_deepgemm_pod_configures_num_sms_for_cube_cores(context, cube_cores, expected_sms):
+    backend, config, _, original = context
+    config.kernel_config.moe_backend = "deep_gemm_mega_moe_opt"
+    config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    item = layer()
+    pod = MagicMock()
+    pod._C.get_dry_run.return_value = False
+    allocate = original.SymmBuffer.side_effect
+
+    def pod_buffer(*args, input_dtype, **kwargs):
+        buffer = allocate(*args, **kwargs)
+        capacity, hidden = buffer.x.shape
+        buffer.x_A4 = torch.empty((capacity, hidden // 2), dtype=torch.int8)
+        scales = torch.empty_like(buffer.x_sf)
+        buffer.transform_weights = MagicMock(side_effect=lambda a, b: (a, b))
+        buffer.mhc_outputs = lambda n, use_a4: {
+            "y_fp8": buffer.x[:n],
+            "y_fp8_routed_sf": buffer.x_sf[:n],
+            "y_fp4": buffer.x_A4[:n],
+            "y_routed_sf": scales[:n],
+        }
+        return buffer
+
+    pod.SymmBuffer.side_effect = pod_buffer
+    with (
+        patch.dict(sys.modules, {"deep_gemm_pod": pod}),
+        patch.object(backend, "get_npu_cube_core_num", return_value=cube_cores),
+    ):
+        backend.DeepGemmExperts(item)
+    pod.set_num_sms.assert_called_once_with(expected_sms)
+
+
 def test_npu_platform_registers_optimized_deepgemm_moe_backend():
     from vllm_ascend.ascend_config import (
         is_deepgemm_mega_moe_requested,
@@ -426,6 +459,8 @@ def test_v41_quantization_declares_packed_weights(monkeypatch, model_type, group
 @pytest.mark.parametrize(
     ("counts", "rank", "fallback", "warning_prefix"),
     [
+        ([28, 28], 0, False, None),
+        ([28, 32], 0, False, None),
         ([32, 36], 0, False, None),
         ([32, None], 0, False, "Could not verify"),
         ([32, None], 1, False, None),

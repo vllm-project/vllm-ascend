@@ -65,3 +65,18 @@ def test_fused_wo_submits_all_rows_in_one_call(monkeypatch):
     assert x is values and sf is scale and out is output
     assert wa == (projector.wo_a.weight, projector.wo_a.weight_scale)
     assert wb == (projector.wo_b.weight, projector.wo_b.weight_scale)
+
+
+def test_prepare_wo_weight_records_row_major_scale_for_flashinfer_3op(monkeypatch):
+    layer = SimpleNamespace(
+        prefix="layer.wo_b",
+        bias=None,
+        weight=nn.Parameter(torch.empty((5120, 8192), dtype=torch.float8_e4m3fn), requires_grad=False),
+        weight_scale=nn.Parameter(torch.full((5120 // 32, 8192 // 32), 2.0), requires_grad=False),
+    )
+    monkeypatch.setattr(wo, "should_use_flashinfer_mla_3op", lambda **_: True)
+    wo.prepare_wo_weight(layer, 32)
+    assert hasattr(layer, "_fi3op_wo_scale")
+    assert layer._fi3op_wo_scale.shape == (5120, 8192 // 32)
+    assert layer._fi3op_wo_scale.dtype == torch.float8_e8m0fnu
+    assert layer._fi3op_wo_scale.is_contiguous()

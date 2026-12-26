@@ -87,6 +87,13 @@ def prepare_flashmla_input_projections(layers):
         else:
             attn.register_buffer("packed_qkv_weight", packed_weight, persistent=False)
             attn.register_buffer("packed_qkv_scale", packed_scale, persistent=False)
+        from vllm_ascend.models.deepseek_v41.flashinfer_mla_3op import (
+            prepare_qkv_weights,
+            should_use_flashinfer_mla_3op,
+        )
+
+        if getattr(getattr(attn, "v41_impl", None), "use_flashinfer_3op", False) or should_use_flashinfer_mla_3op():
+            prepare_qkv_weights(attn)
 
 
 def project_qkv(hidden_states, weight, weight_scale, *, prefill_quantize=None, packed_input=None):

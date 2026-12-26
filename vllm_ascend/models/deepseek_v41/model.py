@@ -1368,7 +1368,9 @@ class DeepseekV41DecoderLayer(nn.Module):
             norm=norm,
         )
         if self._can_emit_packed_attention_input(x):
-            residual, x, post, comb, pre, activation, scale = mega_mhc_qkv(*args)
+            uses_row_scale = getattr(self.self_attn.v41_impl, "_uses_row_major_qkv_scale", None)
+            row_scale = bool(uses_row_scale(self.self_attn)) if callable(uses_row_scale) else False
+            residual, x, post, comb, pre, activation, scale = mega_mhc_qkv(*args, row_scale=row_scale)
             mhc_state.attention_qkv = (activation, scale)
         else:
             residual, x, post, comb, pre = mega_mhc(*args)

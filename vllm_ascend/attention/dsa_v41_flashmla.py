@@ -21,6 +21,21 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.flashinfer_mla_3op import (
+    decode_attention as flashinfer_decode_attention,
+)
+from vllm_ascend.models.deepseek_v41.flashinfer_mla_3op import (
+    prepare_wo_scale as prepare_fi3op_wo_scale,
+)
+from vllm_ascend.models.deepseek_v41.flashinfer_mla_3op import (
+    project_decode_qkv as flashinfer_project_decode_qkv,
+)
+from vllm_ascend.models.deepseek_v41.flashinfer_mla_3op import (
+    project_wo as flashinfer_project_wo,
+)
+from vllm_ascend.models.deepseek_v41.flashinfer_mla_3op import (
+    should_use_flashinfer_mla_3op,
+)
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,
     build_swa_rows,
@@ -39,6 +54,7 @@ from vllm_ascend.ops.triton.dsv41_flashmla_prefill import (
 )
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DSDynamicLinearMethod
+from vllm_ascend.third_party.deepgemm import get_npu_cube_core_num
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     is_pd_decode_recompute_scheduler_enabled,
@@ -51,6 +67,24 @@ _WO_GROUP_IN = 4096
 _WO_GROUP_OUT = 1024
 _WO_HIDDEN = 5120
 _WO_MID = _WO_GROUPS * _WO_GROUP_OUT
+
+
+def _supports_deepgemm_fused_wo() -> bool:
+    cube_cores = get_npu_cube_core_num()
+    if cube_cores is None:
+        return True
+    try:
+        experimental = getattr(load_deepgemm(), "experimental", None)
+    except RuntimeError:
+        return False
+    if not callable(getattr(experimental, "v41f_wv_o_proj", None)):
+        return False
+    return cube_cores in getattr(experimental, "_wv_o_supported_ai_cores", (32,))
+
+
+def _supports_flashmla_fused_wo() -> bool:
+    deepgemm_supported = _supports_deepgemm_fused_wo()
+    return deepgemm_supported or should_use_flashinfer_mla_3op(deepgemm_fused_wo_supported=deepgemm_supported)
 
 
 def prepare_wo_weight(layer, block_size: int) -> None:
@@ -86,6 +120,8 @@ def prepare_wo_weight(layer, block_size: int) -> None:
     if is_wo_a:
         weight = weight.view(_WO_GROUPS, _WO_GROUP_OUT, _WO_GROUP_IN)
         scale = scale.reshape(_WO_GROUPS, _WO_GROUP_OUT, cols // MX_GROUP_SIZE)
+    if should_use_flashinfer_mla_3op(deepgemm_fused_wo_supported=_supports_deepgemm_fused_wo()):
+        prepare_fi3op_wo_scale(layer, scale, cols)
     scale = scale.contiguous().view(torch.int16).transpose(-1, -2).contiguous().transpose(-1, -2)
     layer.weight.data = weight
     layer.weight_scale.data = scale
@@ -199,12 +235,17 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         super().__init__(*args, **kwargs)
         from vllm_ascend.third_party import flashmla
 
-        if not flashmla.is_flashmla_available():
+        flashmla_available = flashmla.is_flashmla_available()
+        self.use_flashinfer_3op = should_use_flashinfer_mla_3op(
+            flashmla_available=flashmla_available,
+            deepgemm_fused_wo_supported=_supports_deepgemm_fused_wo(),
+        )
+        if not flashmla_available and not self.use_flashinfer_3op:
             raise RuntimeError(flashmla.UNAVAILABLE_REASON or "The external Ascend FlashMLA runtime is unavailable")
         # Check the writer dependencies during model setup, before KV is allocated.
         from vllm_ascend.models.deepseek_v41.flashmla_kv import cache
 
-        self.flashmla = flashmla
+        self.flashmla = flashmla if flashmla_available else None
         self.kv_ops = cache
         self.supports_fused_q_norm = get_current_hardware_profile().supports(
             HardwareCapability.DYNAMIC_MX_QUANT_FUSION
@@ -214,18 +255,39 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
     def _pure_decode(swa):
         return swa.num_prefills == 0 and swa.num_decodes >= (swa.num_actual_reqs or swa.num_reqs)
 
-    def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata, *, packed_input=None):
-        from vllm_ascend.models.deepseek_v41.input_projections import project_decode_qkv
+    def _can_use_flashinfer_3op_decode(self, attn) -> bool:
+        if not getattr(self, "use_flashinfer_3op", False) or getattr(attn, "is_native_flashmla_draft", False):
+            return False
+        projector = getattr(getattr(getattr(attn, "dsa_attn", None), "dsa_attn", None), "impl", None)
+        if projector is None or not getattr(getattr(projector, "wo_a", None), "_flashmla_fused_wo", False):
+            return False
+        return (
+            hasattr(attn, "_fi3op_wqa")
+            and hasattr(projector.wo_a, "_fi3op_wo_scale")
+            and hasattr(projector.wo_b, "_fi3op_wo_scale")
+        )
 
+    def _uses_row_major_qkv_scale(self, attn) -> bool:
+        return self._can_use_flashinfer_3op_decode(attn)
+
+    def _fused_qkv(self, attn, hidden_states, cos, sin, local_metadata, *, packed_input=None):
         if (
             hidden_states.shape[0] > 0
             and hidden_states.dtype == torch.bfloat16
-            and hasattr(attn, "packed_qkv_weight")
             and self._pure_decode(local_metadata.swa)
         ):
-            return project_decode_qkv(
-                self, attn, hidden_states, local_metadata.swa, local_metadata.positions, packed_input=packed_input
-            )
+            if self._can_use_flashinfer_3op_decode(attn) and cos is not None and sin is not None:
+                result = flashinfer_project_decode_qkv(
+                    self, attn, hidden_states, cos, sin, local_metadata.swa, packed_input=packed_input
+                )
+                if result is not None:
+                    return result
+            if hasattr(attn, "packed_qkv_weight"):
+                from vllm_ascend.models.deepseek_v41.input_projections import project_decode_qkv
+
+                return project_decode_qkv(
+                    self, attn, hidden_states, local_metadata.swa, local_metadata.positions, packed_input=packed_input
+                )
         return None
 
     def _project_prefill_qkv(self, attn, hidden_states, local_metadata):
@@ -324,7 +386,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             or projector.n_local_groups != 8
         ):
             raise ValueError("DeepSeek V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
-        if is_pd_decode_recompute_scheduler_enabled(vllm_config):
+        if is_pd_decode_recompute_scheduler_enabled(vllm_config) and _supports_flashmla_fused_wo():
             for layer in (projector.wo_a, projector.wo_b):
                 method = layer.quant_method
                 if not isinstance(method, AscendLinearMethod) or not isinstance(
@@ -588,6 +650,8 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         return values, scale
 
     def _decode(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths):
+        if self.flashmla is None:
+            raise RuntimeError("The external Ascend FlashMLA runtime is unavailable")
         swa = metadata.swa
         tokens = q.shape[0]
         long_topk = 0 if long_cache is None else selected.flatten(1).shape[1]
@@ -637,6 +701,8 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         )
 
     def _prefill(self, attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output):
+        if self.flashmla is None:
+            raise RuntimeError("The external Ascend FlashMLA runtime is unavailable")
         swa = metadata.swa
         requests = swa.num_actual_reqs or swa.num_reqs
         boundaries = swa.query_start_loc_cpu[: requests + 1].tolist()
@@ -803,12 +869,19 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             if native_draft and (swa.causal or swa.ori_sparse_indices is None):
                 raise RuntimeError("FlashMLA DSpark requires noncausal SWA indices")
             if decode:
-                values, scale = self._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths)
                 projected = output[:num_tokens]
-                if use_fused_wo:
-                    project_wo(projector, values, scale, projected)
+                if self._can_use_flashinfer_3op_decode(attn):
+                    cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
+                    attn_out = flashinfer_decode_attention(
+                        self, attn, q, metadata, swa_cache, long_cache, selected, lengths
+                    )
+                    flashinfer_project_wo(projector, attn_out, cos, sin, projected)
                 else:
-                    projected.copy_(project_wo_from_fp8(projector, values, scale))
+                    values, scale = self._decode(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths)
+                    if use_fused_wo:
+                        project_wo(projector, values, scale, projected)
+                    else:
+                        projected.copy_(project_wo_from_fp8(projector, values, scale))
             else:
                 self._prefill(attn, q, positions, metadata, swa_cache, long_cache, selected, lengths, projector, output)
             output[num_tokens:].zero_()
