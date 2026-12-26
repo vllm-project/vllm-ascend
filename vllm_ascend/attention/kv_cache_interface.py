@@ -409,19 +409,51 @@ def _has_cross_group_slot_overlap(config, layer_name: str | None) -> bool:
     return any(len(gids) > 1 for gids in slots.values())
 
 
+def resolve_connector_kv_caches(
+    kv_caches: dict[str, Any],
+    forward_context: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Map raw 4D manager pages to bound device component views for connectors.
+
+    Leaves the caller's ``kv_caches`` mapping unmodified and skips host-mirror
+    or offload bundles containing non-device / non-tensor entries.
+    """
+    if not forward_context:
+        return kv_caches
+    resolved = dict(kv_caches)
+    shared_targets = {
+        name: target
+        for name, layer in forward_context.items()
+        if (target := getattr(layer, "kv_sharing_target_layer_name", None))
+    }
+    for name, page in kv_caches.items():
+        if not (isinstance(page, torch.Tensor) and page.ndim == 4):
+            continue
+        layer = forward_context.get(name)
+        bound = getattr(layer, "kv_cache", None)
+        if isinstance(bound, tuple) and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound):
+            resolved[name] = bound
+    for reader, owner in shared_targets.items():
+        if reader in resolved and owner in resolved:
+            resolved[reader] = resolved[owner]
+    return resolved
+
+
 def bind_ascend_kv_caches(
     kv_caches: dict[str, Any],
     forward_context: dict[str, Any],
     kv_cache_config,
     vllm_config: VllmConfig | None = None,
+    *,
+    record_copy_views: dict[int, tuple[torch.Tensor, ...]] | None = None,
 ) -> dict[str, Any]:
     """Split Core 4D pages into backend component views once for layers and connectors.
 
     Updates ``layer.kv_cache`` and returns a new dict containing the split
-    component views without mutating ``kv_caches`` in place, so callers such as
-    upstream ``GPUModelRunner.initialize_kv_cache()`` can keep inspecting
-    ``cache.device`` on the original tensors while connectors register the
-    split views.
+    component views without mutating ``kv_caches`` in place. When
+    ``record_copy_views`` is provided, explicitly records device-resident
+    component-major views by ``id(raw_page)`` so block-copy code does not have
+    to infer cache layout from shape or stride later.
     """
     bound_kv_caches = dict(kv_caches)
     shared_targets = {
@@ -450,6 +482,18 @@ def bind_ascend_kv_caches(
                     spec = replace(spec, contiguous_cache_components=True)
             bind(layer, page, spec, kv_cache_config)
             bound = getattr(layer, "kv_cache", None)
+            if (
+                record_copy_views is not None
+                and isinstance(bound, tuple)
+                and len(bound) > 1
+                and not getattr(spec, "store_on_host", False)
+                and (
+                    getattr(spec, "contiguous_cache_components", False)
+                    or uses_contiguous_cache_components(backend, spec)
+                )
+                and all(isinstance(t, torch.Tensor) and t.device == page.device for t in bound)
+            ):
+                record_copy_views[id(page)] = bound
             if name in bound_kv_caches and bound is not None and bound is not page:
                 # Keep connector views aligned with layer views so connectors
                 # share the exact component tuples. Exclude host-mirror/topk

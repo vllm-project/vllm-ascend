@@ -529,12 +529,15 @@ def test_mrv2_block_copy_preserves_segmented_mamba_storage():
 def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_to_connector():
     from types import SimpleNamespace
 
-    from vllm_ascend.worker.kv_cache_placement import ascend_kv_cache_init
+    from vllm_ascend.attention.kv_cache_interface import bind_ascend_kv_caches, resolve_connector_kv_caches
+    from vllm_ascend.worker.kv_cache_placement import ascend_kv_cache_init, sync_contiguous_plane_copy_views
 
     page = torch.empty((2, 1, 4, 8), dtype=torch.bfloat16)
     split_views = (torch.empty((2, 4, 1, 4), dtype=torch.bfloat16), torch.empty((2, 4, 1, 4), dtype=torch.bfloat16))
 
     class _FakeBackend:
+        uses_contiguous_cache_components = True
+
         @staticmethod
         def bind_kv_cache(layer, _page, _spec, _cfg):
             layer.kv_cache = split_views
@@ -544,13 +547,11 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
     group = SimpleNamespace(kv_cache_specs={"layer.0": object()})
     kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
     vllm_config = SimpleNamespace(kv_transfer_config=None)
-    connector_seen: dict[str, object] = {}
 
     def _fake_init_kv_cache(*args, **kwargs):
         return {"layer.0": page}
 
-    def _fake_get_kv_connector(vcfg, cfg, caches, *args, **kwargs):
-        connector_seen.update(caches)
+    def _fake_get_kv_connector(*args, **kwargs):
         return "connector"
 
     fake_runner_mod = SimpleNamespace(
@@ -560,12 +561,23 @@ def test_ascend_kv_cache_init_preserves_runner_tensors_and_exposes_split_views_t
 
     with ascend_kv_cache_init(fake_runner_mod, vllm_config, kv_cache_config, page.device):
         runner_caches = fake_runner_mod.init_kv_cache(forward_context, kv_cache_config, page.device, [4], vllm_config)
+        # get_kv_connector must never be monkey-patched (v0.35.0 uses a 2-arg call).
+        assert fake_runner_mod.get_kv_connector is _fake_get_kv_connector
         # Matches upstream GPUModelRunner.initialize_kv_cache() device filtering.
         filtered = [cache for cache in runner_caches.values() if cache.device == page.device]
         assert filtered == [page]
-        assert layer.kv_cache is split_views
-        fake_runner_mod.get_kv_connector(vllm_config, kv_cache_config, runner_caches)
 
-    assert connector_seen["layer.0"] is split_views
+    # ModelState hook binds split views and explicitly records block-copy views.
+    copy_views: dict[int, tuple[torch.Tensor, ...]] = {}
+    bind_ascend_kv_caches({}, forward_context, kv_cache_config, record_copy_views=copy_views)
+    assert layer.kv_cache is split_views
+    assert copy_views == {id(page): split_views}
+
+    connector_caches = resolve_connector_kv_caches(runner_caches, forward_context)
+    assert connector_caches["layer.0"] is split_views
+    assert runner_caches["layer.0"] is page
+
+    runner = SimpleNamespace(kv_caches=filtered, model_state=SimpleNamespace(_block_copy_views=copy_views))
+    sync_contiguous_plane_copy_views(runner)
+    assert runner.kv_caches == list(split_views)
     assert fake_runner_mod.init_kv_cache is _fake_init_kv_cache
-    assert fake_runner_mod.get_kv_connector is _fake_get_kv_connector
