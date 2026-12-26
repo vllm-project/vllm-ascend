@@ -466,27 +466,23 @@ def get_hisparse_push_window_alignment(vllm_config, groups) -> int:
     return math.lcm(*sizes)
 
 
-def adapt_hisparse_window_retention(vllm_config: Any, groups: list[Any]) -> list[Any]:
-    """Extend Window retention across HiSparse's coarse prefix alignment."""
+def adapt_hisparse_window_retention(vllm_config: Any, groups: list[Any], window_group_ids: list[int]) -> list[Any]:
+    """Extend retention for builder-selected windows across HiSparse's coarse prefix alignment."""
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
     from vllm_ascend.core.single_type_kv_cache_manager import HiSparsePushWindowManager
-    from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec, is_glm54_model
 
-    if not (use_expanded_hisparse_indexer(vllm_config) and is_glm54_model(vllm_config)):
+    if not window_group_ids or not use_expanded_hisparse_indexer(vllm_config):
         return groups
     alignment = get_hisparse_push_window_alignment(vllm_config, groups)
     if not alignment:
         return groups
     lookahead = max(0, getattr(vllm_config, "num_hash_lookahead_tokens", 0) - 1)
-    result = []
-    for group in groups:
+    result = groups.copy()
+    for group_id in window_group_ids:
+        group = groups[group_id]
         layouts = get_group_layer_layouts(group)
-        if not all(isinstance(spec, Glm54WindowCacheSpec) for spec in layouts.values()):
-            result.append(group)
-            continue
         block_size = next(iter(layouts.values())).block_size
         if alignment <= block_size:
-            result.append(group)
             continue
         # Keep the last reusable Window across the possible distance to the
         # coarse boundary, including Core's existing lookahead allowance.
@@ -501,7 +497,7 @@ def adapt_hisparse_window_retention(vllm_config: Any, groups: list[Any]) -> list
                 manager_cls=HiSparsePushWindowManager,
                 params=replace(params, extra_retained_tokens=alignment + max(params.extra_retained_tokens, lookahead)),
             )
-            result.append(replace(group, kv_cache_specs=updated_layouts, manager_config=manager_config))
+            result[group_id] = replace(group, kv_cache_specs=updated_layouts, manager_config=manager_config)
         else:
             spec = group.kv_cache_spec
             if isinstance(spec, UniformTypeKVCacheSpecs):
@@ -509,5 +505,5 @@ def adapt_hisparse_window_retention(vllm_config: Any, groups: list[Any]) -> list
                 assert spec is not None
             else:
                 spec = next(iter(updated_layouts.values()))
-            result.append(replace(group, kv_cache_spec=spec))
+            result[group_id] = replace(group, kv_cache_spec=spec)
     return result

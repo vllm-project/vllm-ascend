@@ -514,6 +514,7 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
         if not group.host_resident and not is_window(group)
     )
     result = []
+    window_group_ids = []
     for group in groups:
         if not is_window(group):
             result.append(group)
@@ -522,8 +523,9 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
         size = max(device_bytes // next(iter(layouts.values())).page_size_bytes, 1)
         for start in range(0, len(group.layer_names), size):
             names = group.layer_names[start : start + size]
+            window_group_ids.append(len(result))
             result.append(replace(group, kv_cache_specs={name: group.kv_cache_specs[name] for name in names}))
-    return adapt_hisparse_window_retention(vllm_config, result)
+    return adapt_hisparse_window_retention(vllm_config, result, window_group_ids)
 
 
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):

@@ -595,19 +595,27 @@ def test_glm54_push_expands_window_retention_without_changing_page_layout(is_con
     expanded = FullAttentionSpec(block_size=1792, num_kv_heads=1, head_size=16, dtype=torch.bfloat16)
     role = KVCacheGroupRole.HISPARSE_INDEXER
     if legacy:
+        from vllm_ascend.hisparse.binding import adapt_hisparse_window_retention
+
         groups = [KVCacheGroupSpec(["indexer"], expanded, role=role), KVCacheGroupSpec(["window"], specs["window"])]
+        _, window = adapt_hisparse_window_retention(runtime, groups, window_group_ids=[1])
     else:
         from vllm.v1.kv_cache_interface import KVCacheGroup
 
+        # One layer beyond the device block budget forces a second window group.
+        capacity = expanded.page_size_bytes // specs["window"].page_size_bytes
+        windows = {f"window{i}": specs["window"] for i in range(capacity + 1)}
         groups = [
             KVCacheGroup.from_layers(make_layer_cache_configs({"indexer": expanded}), role=role),
-            KVCacheGroup.from_layers(make_layer_cache_configs({"window": specs["window"]})),
+            KVCacheGroup.from_layers(make_layer_cache_configs(windows)),
         ]
-
-    from vllm_ascend.hisparse.binding import adapt_hisparse_window_retention
-
-    _, window = adapt_hisparse_window_retention(runtime, groups)
-    layout = get_group_layer_layouts(window)["window"]
+        adapted = builder_module._adapt_hisparse_groups(runtime, groups, {"indexer": specs["indexer"], **windows})
+        window = adapted[1]
+        if is_consumer:
+            assert adapted[0] is groups[0]
+            assert len(adapted) == 3
+            assert adapted[2].manager_config.params.extra_retained_tokens == 1796
+    layout = get_group_layout(window)
     assert layout.sliding_window == layout.block_size == 128
     assert layout.page_size_bytes == specs["window"].page_size_bytes
     assert layout.extra_retained_tokens == (1796 if is_consumer else specs["window"].extra_retained_tokens)
