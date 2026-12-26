@@ -338,7 +338,17 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 # Keys of additional_config.eplb_config (and of its stair_config) that the
 # Model Runner V2 EPLB supports. Any other key is warned about and left out of
 # the typed config.
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {
+        "load_collection_phase",
+        "mode",
+        "expert_placement_path",
+        "stair_config",
+        # LPLB extension keys: from_additional_config strips non-whitelisted keys.
+        "enable_lplb",
+        "lplb_min_tokens",
+    }
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
@@ -389,12 +399,22 @@ class EplbConfig:
             eplb_config = fields
         return cls(**eplb_config)  # type: ignore[call-arg]
 
+    enable_lplb: bool = False
+    lplb_min_tokens: int = 2048
+
     @model_validator(mode="after")
     def _validate_config(self):
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
         if self.expert_placement_path is not None:
             self.expert_placement_path = validate_expert_placement_path(self.expert_placement_path)
+        if self.enable_lplb:
+            if not (self.mode == "dynamic" or self.expert_placement_path is not None):
+                raise ValueError(
+                    'enable_lplb requires redundant placement: set eplb_config.mode="dynamic" or expert_placement_path'
+                )
+            if self.lplb_min_tokens < 0:
+                raise ValueError(f"lplb_min_tokens must be non-negative; got {self.lplb_min_tokens}")
         return self
 
 
