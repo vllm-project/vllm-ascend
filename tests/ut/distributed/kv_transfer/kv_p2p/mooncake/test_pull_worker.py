@@ -182,7 +182,7 @@ def make_req_meta(
     return ReqMeta(
         local_block_ids=local,
         local_num_prompt_tokens=32,
-        num_external_tokens=16,
+        num_external_tokens=32,
         num_computed_tokens=0,
         remote_block_ids=remote,
         remote_host="10.0.0.1",
@@ -497,16 +497,17 @@ def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica(
         local_block_size=16,
         remote_block_size=16,
         local_group_block_ids=[10, 11],
-        local_full_group_block_ids=[10, 11],
+        local_full_group_block_ids=[9, 10, 11],
         remote_group_block_ids=[20, 21, 22],
-        local_num_prompt_tokens=32,
-        remote_num_prompt_tokens=32,
+        local_num_prompt_tokens=48,
+        remote_num_prompt_tokens=48,
         num_computed_tokens=16,
         local_block_size_scale=1,
         remote_block_size_scale=1,
         spec=make_full_spec(),
         selection_index=1,
         remote_interleave_size=16,
+        num_external_tokens=32,
     )
 
     assert result == [(3, [10, 11], [21, 22])]
@@ -780,7 +781,14 @@ def test_transfer_bucket_accepts_sfa_indexer_virtual_block_sizes() -> None:
         tp_rank_groups_by_layer={(0, 0): [[0]]},
         remote_pcp_size=1,
         remote_dcp_size=4,
-        requests={"request": make_req_meta()},
+        requests={
+            "request": replace(
+                make_req_meta(),
+                local_num_prompt_tokens=64,
+                remote_num_prompt_tokens=64,
+                num_external_tokens=64,
+            )
+        },
         transfer_block_ids_by_spec={},
     )
 
@@ -2267,7 +2275,7 @@ def test_compute_dcp_stops_when_remote_prompt_has_fewer_blocks() -> None:
         [10, 11],
         [10, 11],
         [20, 21, 22],
-        128,
+        48,
         47,
         0,
         1,
@@ -3238,7 +3246,23 @@ def test_request_completion_drains_reads(failure, monkeypatch):
     thread.executor.submit.side_effect = submit
     thread.request_queue = MagicMock()
     thread.request_queue.get.side_effect = [
-        ("engine-p", {"a": make_req_meta(local=([10],)), "b": make_req_meta(local=([20],))}),
+        (
+            "engine-p",
+            {
+                "a": replace(
+                    make_req_meta(local=([10],), remote=([20],)),
+                    local_num_prompt_tokens=16,
+                    remote_num_prompt_tokens=16,
+                    num_external_tokens=16,
+                ),
+                "b": replace(
+                    make_req_meta(local=([20],), remote=([21],)),
+                    local_num_prompt_tokens=16,
+                    remote_num_prompt_tokens=16,
+                    num_external_tokens=16,
+                ),
+            },
+        ),
         _StopWorkerLoop(),
     ]
     monkeypatch.setattr(torch.npu, "set_device", MagicMock())
@@ -3890,3 +3914,536 @@ def test_pull_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
                 p1_raw[p_blk * p_stride + p_off : p_blk * p_stride + p_off + p_len]
             )
     torch.testing.assert_close(d_raw, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("missing_side", ["remote", "local"])
+@pytest.mark.parametrize(
+    "spec", [make_full_spec(), MLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float16)]
+)
+def test_compute_full_attention_blocks_rejects_one_sided_shortage(
+    missing_side: str,
+    spec: KVCacheSpec,
+) -> None:
+    thread = make_thread()
+    local_blocks = [10] if missing_side == "local" else [10, 11]
+    remote_blocks = [20] if missing_side == "remote" else [20, 21]
+
+    with pytest.raises(ValueError, match="do not cover"):
+        thread._compute_group_block_ids(
+            request_id="req-short",
+            remote_tp_rank_groups=[[0]],
+            remote_dcp_size=1,
+            group_index=0,
+            local_block_size=16,
+            remote_block_size=16,
+            local_group_block_ids=local_blocks,
+            local_full_group_block_ids=local_blocks,
+            remote_group_block_ids=remote_blocks,
+            local_num_prompt_tokens=32,
+            remote_num_prompt_tokens=32,
+            num_computed_tokens=0,
+            local_block_size_scale=1,
+            remote_block_size_scale=1,
+            spec=spec,
+            selection_index=0,
+            remote_interleave_size=16,
+        )
+
+
+@pytest.mark.parametrize(
+    ("local_blocks", "local_full_blocks", "remote_blocks", "prompt_tokens", "num_computed_tokens"),
+    [
+        ([10], [10], [20], 32, 0),
+        ([10], [9, 10], [20, 21], 48, 16),
+    ],
+    ids=["no-prefix", "with-apc-prefix"],
+)
+def test_compute_full_attention_blocks_rejects_both_sided_equal_length_shortage(
+    local_blocks: list[int],
+    local_full_blocks: list[int],
+    remote_blocks: list[int],
+    prompt_tokens: int,
+    num_computed_tokens: int,
+) -> None:
+    thread = make_thread()
+
+    with pytest.raises(ValueError, match="do not cover"):
+        thread._compute_group_block_ids(
+            request_id="req-both-short",
+            remote_tp_rank_groups=[[0]],
+            remote_dcp_size=1,
+            group_index=0,
+            local_block_size=16,
+            remote_block_size=16,
+            local_group_block_ids=local_blocks,
+            local_full_group_block_ids=local_full_blocks,
+            remote_group_block_ids=remote_blocks,
+            local_num_prompt_tokens=prompt_tokens,
+            remote_num_prompt_tokens=prompt_tokens,
+            num_computed_tokens=num_computed_tokens,
+            local_block_size_scale=1,
+            remote_block_size_scale=1,
+            spec=make_full_spec(),
+            selection_index=0,
+            remote_interleave_size=16,
+            num_external_tokens=prompt_tokens - num_computed_tokens,
+        )
+
+
+@pytest.mark.parametrize(
+    ("local_prompt_tokens", "remote_prompt_tokens", "num_computed_tokens", "num_external_tokens"),
+    [
+        (48, 16, 0, 48),
+        (48, 16, 16, 32),
+        (32, 30, 0, 32),
+    ],
+    ids=["short-remote-no-apc", "short-remote-hits-apc-boundary", "short-remote-partial-tail"],
+)
+@pytest.mark.parametrize("pass_external_tokens", [True, False], ids=["explicit-ext", "implicit-ext"])
+def test_compute_full_attention_blocks_rejects_short_remote_prompt_tokens(
+    local_prompt_tokens: int,
+    remote_prompt_tokens: int,
+    num_computed_tokens: int,
+    num_external_tokens: int,
+    pass_external_tokens: bool,
+) -> None:
+    thread = make_thread()
+    num_local_full = cdiv(local_prompt_tokens, 16)
+    num_cached_pages = num_computed_tokens // 16
+    local_full = list(range(10, 10 + num_local_full))
+    local_unhashed = local_full[num_cached_pages:]
+    remote_blocks = list(range(20, 20 + cdiv(remote_prompt_tokens, 16)))
+
+    with pytest.raises(ValueError, match="do not cover"):
+        thread._compute_group_block_ids(
+            request_id="req-short-remote-prompt",
+            remote_tp_rank_groups=[[0]],
+            remote_dcp_size=1,
+            group_index=0,
+            local_block_size=16,
+            remote_block_size=16,
+            local_group_block_ids=local_unhashed,
+            local_full_group_block_ids=local_full,
+            remote_group_block_ids=remote_blocks,
+            local_num_prompt_tokens=local_prompt_tokens,
+            remote_num_prompt_tokens=remote_prompt_tokens,
+            num_computed_tokens=num_computed_tokens,
+            local_block_size_scale=1,
+            remote_block_size_scale=1,
+            spec=make_full_spec(),
+            selection_index=0,
+            remote_interleave_size=16,
+            num_external_tokens=num_external_tokens if pass_external_tokens else None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("block_size", "local_prompt_tokens", "remote_prompt_tokens", "local_blocks", "remote_blocks", "expected"),
+    [
+        (16, 33, 32, [10, 11, 12], [20, 21], ([10, 11], [20, 21])),
+        (2, 5, 4, [10, 11, 12], [20, 21], ([10, 11], [20, 21])),
+    ],
+    ids=["need-truncate-33-to-32", "hisparse-truncated-5-to-4"],
+)
+def test_compute_full_attention_blocks_accepts_legal_prefill_truncation(
+    block_size: int,
+    local_prompt_tokens: int,
+    remote_prompt_tokens: int,
+    local_blocks: list[int],
+    remote_blocks: list[int],
+    expected: tuple[list[int], list[int]],
+) -> None:
+    thread = make_thread()
+
+    for num_external_tokens in (remote_prompt_tokens, None):
+        result = thread._compute_group_block_ids(
+            request_id="req-truncated",
+            remote_tp_rank_groups=[[0]],
+            remote_dcp_size=1,
+            group_index=0,
+            local_block_size=block_size,
+            remote_block_size=block_size,
+            local_group_block_ids=local_blocks,
+            local_full_group_block_ids=local_blocks,
+            remote_group_block_ids=remote_blocks,
+            local_num_prompt_tokens=local_prompt_tokens,
+            remote_num_prompt_tokens=remote_prompt_tokens,
+            num_computed_tokens=0,
+            local_block_size_scale=1,
+            remote_block_size_scale=1,
+            spec=make_full_spec(block_size=block_size),
+            selection_index=0,
+            remote_interleave_size=block_size,
+            num_external_tokens=num_external_tokens,
+        )
+        assert result == [(0, *expected)]
+
+
+def test_compute_full_attention_blocks_maps_complete_pages_and_trims_redundant_tail() -> None:
+    thread = make_thread()
+
+    # Exact complete P/D mapping.
+    complete = thread._compute_group_block_ids(
+        request_id="req-complete",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        group_index=0,
+        local_block_size=16,
+        remote_block_size=16,
+        local_group_block_ids=[10, 11],
+        local_full_group_block_ids=[10, 11],
+        remote_group_block_ids=[20, 21],
+        local_num_prompt_tokens=32,
+        remote_num_prompt_tokens=32,
+        num_computed_tokens=0,
+        local_block_size_scale=1,
+        remote_block_size_scale=1,
+        spec=make_full_spec(),
+        selection_index=0,
+        remote_interleave_size=16,
+    )
+    assert complete == [(0, [10, 11], [20, 21])]
+
+    # 17 tokens with 2 physical sub-blocks per 16-token logical block (kernel=8):
+    # both sides expand to 4 sub-blocks, and the 4th unused trailing sub-block is trimmed.
+    trimmed_sub_blocks = thread._compute_group_block_ids(
+        request_id="req-subblocks",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        group_index=0,
+        local_block_size=16,
+        remote_block_size=16,
+        local_group_block_ids=[10, 11],
+        local_full_group_block_ids=[10, 11],
+        remote_group_block_ids=[20, 21],
+        local_num_prompt_tokens=17,
+        remote_num_prompt_tokens=17,
+        num_computed_tokens=0,
+        local_block_size_scale=2,
+        remote_block_size_scale=2,
+        spec=make_full_spec(),
+        selection_index=0,
+        remote_interleave_size=8,
+    )
+    assert trimmed_sub_blocks == [(0, [20, 21, 22], [40, 41, 42])]
+
+    # Unequal logical page sizes (D: 32/scale=2, P: 64/scale=4, kernel=16) for 48 tokens:
+    # trims the unused 4th kernel sub-block on both sides.
+    unequal_pages = thread._compute_group_block_ids(
+        request_id="req-unequal-pages",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        group_index=0,
+        local_block_size=32,
+        remote_block_size=64,
+        local_group_block_ids=[10, 11],
+        local_full_group_block_ids=[10, 11],
+        remote_group_block_ids=[20],
+        local_num_prompt_tokens=48,
+        remote_num_prompt_tokens=48,
+        num_computed_tokens=0,
+        local_block_size_scale=2,
+        remote_block_size_scale=4,
+        spec=make_full_spec(block_size=32),
+        selection_index=0,
+        remote_interleave_size=16,
+    )
+    assert unequal_pages == [(0, [20, 21, 22], [80, 81, 82])]
+
+    # Extra trailing lookahead page on D (e.g. P truncated last token) trims cleanly.
+    trimmed_lookahead = thread._compute_group_block_ids(
+        request_id="req-lookahead",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        group_index=0,
+        local_block_size=16,
+        remote_block_size=16,
+        local_group_block_ids=[10, 11, 12],
+        local_full_group_block_ids=[10, 11, 12],
+        remote_group_block_ids=[20, 21],
+        local_num_prompt_tokens=33,
+        remote_num_prompt_tokens=32,
+        num_computed_tokens=0,
+        local_block_size_scale=1,
+        remote_block_size_scale=1,
+        spec=make_full_spec(),
+        selection_index=0,
+        remote_interleave_size=16,
+    )
+    assert trimmed_lookahead == [(0, [10, 11], [20, 21])]
+
+
+def test_compute_full_attention_blocks_handles_apc_prefix_and_empty_transfer() -> None:
+    thread = make_thread()
+
+    # Mid-logical-page APC hit: local page=32 (scale=2, kernel=16), remote page=16 (scale=1),
+    # 16 tokens already computed -> skips local sub-block 0 and remote block 0.
+    mid_page_prefix = thread._compute_group_block_ids(
+        request_id="req-mid-apc",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        group_index=0,
+        local_block_size=32,
+        remote_block_size=16,
+        local_group_block_ids=[10, 11],
+        local_full_group_block_ids=[10, 11],
+        remote_group_block_ids=[30, 31, 32],
+        local_num_prompt_tokens=48,
+        remote_num_prompt_tokens=48,
+        num_computed_tokens=16,
+        local_block_size_scale=2,
+        remote_block_size_scale=1,
+        spec=make_full_spec(block_size=32),
+        selection_index=0,
+        remote_interleave_size=16,
+    )
+    assert mid_page_prefix == [(0, [21, 22], [31, 32])]
+
+    # Missing the second local logical page for that same mid-page APC transfer must raise.
+    with pytest.raises(ValueError, match="do not cover"):
+        thread._compute_group_block_ids(
+            request_id="req-mid-apc-short",
+            remote_tp_rank_groups=[[0]],
+            remote_dcp_size=1,
+            group_index=0,
+            local_block_size=32,
+            remote_block_size=16,
+            local_group_block_ids=[10],
+            local_full_group_block_ids=[10],
+            remote_group_block_ids=[30, 31, 32],
+            local_num_prompt_tokens=48,
+            remote_num_prompt_tokens=48,
+            num_computed_tokens=16,
+            local_block_size_scale=2,
+            remote_block_size_scale=1,
+            spec=make_full_spec(block_size=32),
+            selection_index=0,
+            remote_interleave_size=16,
+        )
+
+    # Full APC prefix hit -> empty transfer, no error even with empty block tables.
+    assert (
+        thread._compute_group_block_ids(
+            request_id="req-empty",
+            remote_tp_rank_groups=[[0]],
+            remote_dcp_size=1,
+            group_index=0,
+            local_block_size=16,
+            remote_block_size=16,
+            local_group_block_ids=[],
+            local_full_group_block_ids=[],
+            remote_group_block_ids=[],
+            local_num_prompt_tokens=32,
+            remote_num_prompt_tokens=32,
+            num_computed_tokens=32,
+            local_block_size_scale=1,
+            remote_block_size_scale=1,
+            spec=make_full_spec(),
+            selection_index=0,
+            remote_interleave_size=16,
+        )
+        == []
+    )
+
+
+def test_compute_sliding_window_unequal_pages_and_window_suffix_succeeds() -> None:
+    # Regression guard: SWA window-suffix publishing and unequal logical page sizes
+    # must remain accepted when P only retains the trailing window suffix.
+    unequal_spec = make_sliding_spec(16)
+    thread = make_thread(kv_cache_specs=[unequal_spec])
+    thread.kv_cache_config.kv_cache_groups = [
+        make_group(unequal_spec, SlidingWindowManager.config(sliding_window=unequal_spec.sliding_window))
+    ]
+
+    unequal_swa = thread._compute_group_block_ids(
+        request_id="req-swa-unequal",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        group_index=0,
+        local_block_size=16,
+        remote_block_size=8,
+        local_group_block_ids=[7, 13],
+        local_full_group_block_ids=[0, 7, 13],
+        remote_group_block_ids=[11, 0, 17, 23],
+        local_num_prompt_tokens=44,
+        remote_num_prompt_tokens=43,
+        num_computed_tokens=21,
+        local_block_size_scale=4,
+        remote_block_size_scale=2,
+        spec=unequal_spec,
+        selection_index=0,
+        remote_interleave_size=4,
+    )
+    assert unequal_swa == [(0, [29, 52, 53, 54], [23, 34, 35, 46])]
+
+    suffix_spec = replace(make_sliding_spec(16), sliding_window=16)
+    thread.kv_cache_config.kv_cache_groups = [make_group(suffix_spec, SlidingWindowManager.config(sliding_window=16))]
+    suffix_swa = thread._compute_group_block_ids(
+        request_id="req-swa-suffix",
+        remote_tp_rank_groups=[[0]],
+        remote_dcp_size=1,
+        group_index=0,
+        local_block_size=16,
+        remote_block_size=16,
+        local_group_block_ids=[10, 11, 12, 13, 14],
+        local_full_group_block_ids=[10, 11, 12, 13, 14],
+        remote_group_block_ids=[22, 23],
+        local_num_prompt_tokens=65,
+        remote_num_prompt_tokens=64,
+        num_computed_tokens=0,
+        local_block_size_scale=1,
+        remote_block_size_scale=1,
+        spec=suffix_spec,
+        selection_index=0,
+        remote_interleave_size=16,
+    )
+    assert suffix_swa == [(0, [12, 13], [22, 23])]
+
+
+@pytest.mark.parametrize(
+    ("local_prompt_tokens", "remote_prompt_tokens", "num_computed_tokens", "num_external_tokens"),
+    [
+        (48, 16, 16, 32),
+        (48, 16, 0, 48),
+        (32, 30, 0, 32),
+    ],
+    ids=["short-remote-hits-apc-boundary", "short-remote-no-apc", "short-remote-partial-tail"],
+)
+@pytest.mark.parametrize("pass_external_tokens", [True, False], ids=["explicit-ext", "implicit-ext"])
+@pytest.mark.parametrize("include_last_prompt_token", [False, True], ids=["replay-last", "include-last"])
+def test_compute_dcp_blocks_rejects_short_remote_prompt_tokens(
+    local_prompt_tokens: int,
+    remote_prompt_tokens: int,
+    num_computed_tokens: int,
+    num_external_tokens: int,
+    pass_external_tokens: bool,
+    include_last_prompt_token: bool,
+) -> None:
+    thread = make_thread(dcp_size=1, dcp_rank=0)
+    num_local_full = cdiv(local_prompt_tokens, 16)
+    num_cached_pages = num_computed_tokens // 16
+    local_full = list(range(10, 10 + num_local_full))
+    local_unhashed = local_full[num_cached_pages:]
+    remote_blocks = list(range(20, 20 + cdiv(remote_prompt_tokens, 32)))
+
+    with pytest.raises(ValueError, match="do not cover"):
+        thread._compute_group_block_ids(
+            request_id="req-dcp-short-remote",
+            remote_tp_rank_groups=[[0, 1]],
+            remote_dcp_size=2,
+            group_index=0,
+            local_block_size=16,
+            remote_block_size=16,
+            local_group_block_ids=local_unhashed,
+            local_full_group_block_ids=local_full,
+            remote_group_block_ids=remote_blocks,
+            local_num_prompt_tokens=local_prompt_tokens,
+            remote_num_prompt_tokens=remote_prompt_tokens,
+            num_computed_tokens=num_computed_tokens,
+            local_block_size_scale=1,
+            remote_block_size_scale=1,
+            spec=make_full_spec(),
+            selection_index=0,
+            remote_interleave_size=16,
+            include_last_prompt_token=include_last_prompt_token,
+            num_external_tokens=num_external_tokens if pass_external_tokens else None,
+        )
+
+
+def test_dcp_short_remote_prompt_reports_failed_recving_in_request_mode() -> None:
+    thread = make_thread(pull_transfer_mode="request", dcp_size=1, dcp_rank=0)
+    pp_meta = replace(
+        make_pp_metadata(tp_base_addrs={0: [[5000]], 1: [[6000]]}),
+        layer_dcp_sizes=[2],
+        cp_kv_cache_interleave_size=16,
+    )
+    remote = replace(make_metadata_groups(tp_size=2, pp_metadata=pp_meta), dcp_size=2)
+    thread._get_remote_metadata = MagicMock(return_value=remote)  # type: ignore[method-assign]
+    thread.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0, 1]]}}}
+    thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
+
+    submitted: list[str] = []
+
+    def submit(fn, pp, pcp, tp, *args, metadata_snapshot=None):
+        entries = args[-1][0][(0, 0)]
+        submitted.extend(req_id for req_id, _, _ in entries)
+        future: Future[None] = Future()
+        future.set_result(None)
+        return future
+
+    thread.executor = MagicMock()
+    thread.executor.submit.side_effect = submit
+    thread.add_requests(
+        "engine-p",
+        {
+            "bad-dcp": replace(
+                make_req_meta(local=([11, 12],), remote=([20],)),
+                local_full_block_ids=([10, 11, 12],),
+                local_num_prompt_tokens=48,
+                remote_num_prompt_tokens=16,
+                num_computed_tokens=16,
+                num_external_tokens=32,
+            ),
+            "good-dcp-truncated": replace(
+                make_req_meta(local=([14, 15, 16],), remote=([21],)),
+                local_full_block_ids=([14, 15, 16],),
+                local_num_prompt_tokens=33,
+                remote_num_prompt_tokens=32,
+                num_computed_tokens=0,
+                num_external_tokens=32,
+            ),
+        },
+    )
+
+    thread._process_next_request()
+
+    assert submitted == ["good-dcp-truncated", "good-dcp-truncated"]
+    results = thread.get_and_clear_finished_requests()
+    assert results == KVConnectorTransferResults(
+        finished_recving={"bad-dcp", "good-dcp-truncated"},
+        failed_recving={"bad-dcp"},
+    )
+    assert thread.get_and_clear_invalid_block_ids() == {11, 12}
+
+
+def test_incomplete_full_attention_blocks_report_failed_recving_in_request_mode() -> None:
+    thread = make_thread(pull_transfer_mode="request")
+    remote = make_metadata_groups(pp_metadata=make_pp_metadata())
+    thread._get_remote_metadata = MagicMock(return_value=remote)  # type: ignore[method-assign]
+    thread.remote_tp_rank_groups = {"engine-p": {0: {(0, 0): [[0]]}}}
+    thread.remote_layer_index_pairs = {"engine-p": {0: [(0, 0)]}}
+
+    submitted: list[str] = []
+
+    def submit(fn, pp, pcp, tp, *args, metadata_snapshot=None):
+        entries = args[-1][0][(0, 0)]
+        submitted.extend(req_id for req_id, _, _ in entries)
+        future: Future[None] = Future()
+        future.set_result(None)
+        return future
+
+    thread.executor = MagicMock()
+    thread.executor.submit.side_effect = submit
+    thread.add_requests(
+        "engine-p",
+        {
+            "bad-blocks": make_req_meta(local=([10, 11],), remote=([20],)),
+            "bad-remote-prompt": replace(
+                make_req_meta(local=([14, 15, 16],), remote=([24],)),
+                local_num_prompt_tokens=48,
+                remote_num_prompt_tokens=16,
+                num_external_tokens=48,
+            ),
+            "good": make_req_meta(local=([12, 13],), remote=([22, 23],)),
+        },
+    )
+
+    thread._process_next_request()
+
+    assert submitted == ["good"]
+    results = thread.get_and_clear_finished_requests()
+    assert results == KVConnectorTransferResults(
+        finished_recving={"bad-blocks", "bad-remote-prompt", "good"},
+        failed_recving={"bad-blocks", "bad-remote-prompt"},
+    )
+    assert thread.get_and_clear_invalid_block_ids() == {10, 11, 14, 15, 16}

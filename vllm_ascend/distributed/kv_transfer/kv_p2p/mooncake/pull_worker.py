@@ -864,6 +864,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         local_dcp_size,
                         remote_metadata.indexer_replication_sizes[remote_layer_index],
                         include_last_prompt_token=self.kv_cache_config.kv_cache_groups[group_index].host_resident,
+                        num_external_tokens=request_metadata.num_external_tokens,
                     )
                     request_block_ids_by_spec[cache_key] = transfer_block_ids
 
@@ -915,6 +916,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_indexer_replication_size: int = 1,
         *,
         include_last_prompt_token: bool = False,
+        num_external_tokens: int | None = None,
     ) -> list[tuple[int, list[int], list[int]]]:
         """Pair remote TP ranks with local and remote kernel block IDs."""
         group = self.kv_cache_config.kv_cache_groups[group_index]
@@ -965,6 +967,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 remote_kernel_block_ids = self._expand_block_ids(
                     remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
                 )
+                num_kernel_blocks = min(len(local_kernel_block_ids), len(remote_kernel_block_ids))
+                local_kernel_block_ids = local_kernel_block_ids[:num_kernel_blocks]
+                remote_kernel_block_ids = remote_kernel_block_ids[:num_kernel_blocks]
             else:
                 local_ids, remote_ids = align_swa_blocks(
                     local_group_block_ids,
@@ -980,16 +985,67 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 )
                 local_kernel_block_ids, remote_kernel_block_ids = local_ids.tolist(), remote_ids.tolist()
         elif full_attention:
-            if is_dcp_transfer:
-                local_kernel_block_size = local_block_size // local_block_size_scale
-                remote_kernel_block_size = remote_block_size // remote_block_size_scale
-                if local_kernel_block_size != remote_kernel_block_size:
-                    raise ValueError(
-                        "Mooncake DCP requires the same P/D kernel block size: "
-                        f"local={local_kernel_block_size}, remote={remote_kernel_block_size}"
-                    )
+            if num_computed_tokens < 0:
+                raise ValueError(
+                    "Mooncake transfer num_computed_tokens must be non-negative: "
+                    f"request={request_id!r}, num_computed_tokens={num_computed_tokens}"
+                )
+            if (
+                local_block_size_scale <= 0
+                or remote_block_size_scale <= 0
+                or local_block_size % local_block_size_scale != 0
+                or remote_block_size % remote_block_size_scale != 0
+            ):
+                raise ValueError(
+                    "Mooncake block size must be a positive multiple of block size scale: "
+                    f"request={request_id!r}, local=({local_block_size}, {local_block_size_scale}), "
+                    f"remote=({remote_block_size}, {remote_block_size_scale})"
+                )
+            local_kernel_block_size = local_block_size // local_block_size_scale
+            remote_kernel_block_size = remote_block_size // remote_block_size_scale
+            if local_kernel_block_size <= 0 or local_kernel_block_size != remote_kernel_block_size:
+                raise ValueError(
+                    "Mooncake requires the same P/D kernel block size: "
+                    f"local={local_kernel_block_size}, remote={remote_kernel_block_size}"
+                )
+            kernel_block_size = local_kernel_block_size
 
-                kernel_block_size = local_kernel_block_size
+            def resolve_end_token(*, skip_last_prompt_token: bool) -> int:
+                if num_external_tokens is not None:
+                    if num_external_tokens < 0:
+                        raise ValueError(
+                            "Mooncake transfer num_external_tokens must be non-negative: "
+                            f"request={request_id!r}, num_external_tokens={num_external_tokens}"
+                        )
+                    if num_external_tokens == 0:
+                        return num_computed_tokens
+                    required_end_token = num_computed_tokens + num_external_tokens
+                    if required_end_token > local_num_prompt_tokens or required_end_token > remote_num_prompt_tokens:
+                        raise ValueError(
+                            "Mooncake full-attention prompt token counts do not cover "
+                            "the requested transfer token range: "
+                            f"request={request_id!r}, token_range=[{num_computed_tokens}, {required_end_token}), "
+                            f"local_num_prompt_tokens={local_num_prompt_tokens}, "
+                            f"remote_num_prompt_tokens={remote_num_prompt_tokens}"
+                        )
+                    if skip_last_prompt_token:
+                        return min(local_num_prompt_tokens - 1, required_end_token)
+                    return required_end_token
+
+                # Without an explicit external token count, allow at most the
+                # 1-token prefill truncation used by stateful/SWA models.
+                min_required_end_token = max(1, local_num_prompt_tokens - 1) if local_num_prompt_tokens > 0 else 0
+                if min_required_end_token > num_computed_tokens and remote_num_prompt_tokens < min_required_end_token:
+                    raise ValueError(
+                        "Mooncake full-attention prompt token counts do not cover the requested transfer token range: "
+                        f"request={request_id!r}, token_range=[{num_computed_tokens}, {min_required_end_token}), "
+                        f"local_num_prompt_tokens={local_num_prompt_tokens}, "
+                        f"remote_num_prompt_tokens={remote_num_prompt_tokens}"
+                    )
+                local_end_token = local_num_prompt_tokens - 1 if skip_last_prompt_token else local_num_prompt_tokens
+                return min(local_end_token, remote_num_prompt_tokens)
+
+            if is_dcp_transfer:
                 # An effective-DCP1 cache is contiguous, regardless of the
                 # service's configured interleave (e.g. replicated KV heads).
                 local_interleave = (
@@ -1022,10 +1078,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 #    all remote tokens are required.
                 # 2) Decode consumers like HiSparse Host Source must restore all
                 #    blocks, including the tail block (include_last_prompt_token=True).
-                end_token = min(
-                    local_num_prompt_tokens if include_last_prompt_token else local_num_prompt_tokens - 1,
-                    remote_num_prompt_tokens,
-                )
+                end_token = resolve_end_token(skip_last_prompt_token=not include_last_prompt_token)
                 if end_token <= num_computed_tokens:
                     return []
                 start_token = num_computed_tokens // kernel_block_size * kernel_block_size
@@ -1081,20 +1134,44 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         for rank, (local_ids, remote_ids) in block_ids_by_remote_dcp_rank.items()
                     )
                 return transfer_block_ids
-            local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)
-            remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)
-            kernel_block_size = local_block_size // local_block_size_scale
+
+            end_token = resolve_end_token(skip_last_prompt_token=False)
+            if end_token <= num_computed_tokens:
+                return []
             remote_start_block_idx = num_computed_tokens // kernel_block_size
-            remote_kernel_block_ids = remote_kernel_block_ids[remote_start_block_idx:]
+            remote_stop_block_idx = cdiv(end_token, kernel_block_size)
+            num_required_blocks = remote_stop_block_idx - remote_start_block_idx
+            # Unhashed local blocks start at logical page num_computed_tokens // local_block_size;
+            # align to the first uncomputed kernel sub-block when the prefix lands mid-page.
+            local_start_offset = remote_start_block_idx % local_block_size_scale
+            local_available = len(local_group_block_ids) * local_block_size_scale - local_start_offset
+            remote_available = len(remote_group_block_ids) * remote_block_size_scale - remote_start_block_idx
+            if local_available < num_required_blocks or remote_available < num_required_blocks:
+                raise ValueError(
+                    "Mooncake full-attention block tables do not cover the requested transfer token range: "
+                    f"request={request_id!r}, token_range=[{num_computed_tokens}, {end_token}), "
+                    f"required_blocks={num_required_blocks}, "
+                    f"local_available={max(0, local_available)}, "
+                    f"remote_available={max(0, remote_available)}"
+                )
+            local_kernel_block_ids = self._expand_block_ids(local_group_block_ids, local_block_size_scale)[
+                local_start_offset : local_start_offset + num_required_blocks
+            ]
+            remote_kernel_block_ids = self._expand_block_ids(remote_group_block_ids, remote_block_size_scale)[
+                remote_start_block_idx:remote_stop_block_idx
+            ]
         elif isinstance(params, MambaManager.Params):
             local_kernel_block_ids = [local_group_block_ids[-params.num_speculative_blocks - 1]]
             remote_kernel_block_ids = [remote_group_block_ids[-1]]
         else:
             raise NotImplementedError(f"Mooncake block ID expansion does not support {group.manager_cls.__name__}")
 
-        num_kernel_blocks = min(len(local_kernel_block_ids), len(remote_kernel_block_ids))
-        local_kernel_block_ids = local_kernel_block_ids[:num_kernel_blocks]
-        remote_kernel_block_ids = remote_kernel_block_ids[:num_kernel_blocks]
+        if len(local_kernel_block_ids) != len(remote_kernel_block_ids):
+            raise ValueError(
+                "Mooncake block ID count mismatch: "
+                f"request={request_id!r}, local={len(local_kernel_block_ids)}, "
+                f"remote={len(remote_kernel_block_ids)}"
+            )
         return [
             (
                 candidate_tp_ranks[0]
