@@ -25,6 +25,7 @@ from vllm.model_executor.model_loader.utils import initialize_model, process_wei
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_ascend.model_loader.weight_state import decode_path_key, iter_module_weight_states
+from vllm_ascend.models.host_offload import HostOffloadOwner, track_host_offload_owners
 from vllm_ascend.quantization.nz import bf16_nz, fp4_packed_nz, mxfp8_nz
 from vllm_ascend.utils import is_internal_npu_format
 
@@ -51,6 +52,10 @@ ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 # 47GB model needed 47GB of free RAM on top of the weights. The write still
 # overlaps the D2H copies, so startup is not slowed down by disk latency.
 _SNAPSHOT_BUFFER_BYTES = 512 << 20
+# Blobs superseded by a newer manifest are deleted once they are this old, so
+# a reader that picked up the previous manifest just before it was replaced
+# still finds its blob.
+_STALE_SNAPSHOT_SECONDS = 600
 
 
 def _owns_host_offload(module: nn.Module) -> bool:
@@ -359,6 +364,11 @@ class BigTensorLoader(BigTensorDefaultLoader):
             "pp": pc.pipeline_parallel_size,
             "dp": getattr(pc, "data_parallel_size", 1),
             "ep": pc.enable_expert_parallel,
+            # Context parallelism changes how post-processed weights are
+            # sharded and switched, so a snapshot taken under one layout is
+            # unusable under another.
+            "pcp": getattr(pc, "prefill_context_parallel_size", 1),
+            "dcp": getattr(pc, "decode_context_parallel_size", 1),
             "world_size": torch.distributed.get_world_size(),
             "weight_nz_mode": weight_nz_mode,
             # P/D and target/draft loaders may share one rank and checkpoint
@@ -422,6 +432,8 @@ class BigTensorLoader(BigTensorDefaultLoader):
             descriptor = json.dumps(fingerprint, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
             namespace = hashlib.sha256(descriptor.encode("utf-8")).hexdigest()
             path = os.path.join(path, namespace)
+        # The blob name is only the fixed legacy name; new blobs are named
+        # after their content by _publish_snapshot.
         return os.path.join(path, f"{rank}.json"), os.path.join(path, f"{rank}.snapshot")
 
     def _all_ranks_have_snapshot(self, fingerprint: dict | None, target_device: torch.device) -> bool:
@@ -453,7 +465,11 @@ class BigTensorLoader(BigTensorDefaultLoader):
         """
         if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
             return local_ok
-        flag = torch.tensor(1 if local_ok else 0, dtype=torch.int32, device=target_device)
+        # The flag must live where the backend can reach it: a gloo group
+        # all-reduces on CPU, hccl and nccl on the accelerator.
+        backend = torch.distributed.get_backend()
+        device = torch.device("cpu") if "gloo" in backend else target_device
+        flag = torch.tensor(1 if local_ok else 0, dtype=torch.int32, device=device)
         torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
         return bool(flag.item())
 
@@ -478,8 +494,30 @@ class BigTensorLoader(BigTensorDefaultLoader):
     def _has_snapshot(self, fingerprint: dict | None = None) -> bool:
         if not self._config.checkpoint_path:
             return False
-        manifest, blob = self._snapshot_paths(fingerprint)
-        return os.path.exists(manifest) and os.path.exists(blob)
+        manifest_path, _ = self._snapshot_paths(fingerprint)
+        try:
+            with open(manifest_path) as f:
+                manifest = json.load(f)
+            return isinstance(manifest, dict) and os.path.exists(self._snapshot_blob_path(manifest_path, manifest))
+        except (OSError, ValueError):
+            # No manifest, or one that is unreadable or not JSON.
+            return False
+
+    @staticmethod
+    def _snapshot_blob_path(manifest_path: str, manifest: dict) -> str:
+        """Path of the blob a manifest describes.
+
+        Blob files are named after their content; manifests written before that
+        name the fixed ``<rank>.snapshot`` file.
+        """
+        stem = os.path.basename(manifest_path)[: -len(".json")]
+        name = manifest.get("blob") or f"{stem}.snapshot"
+        if os.path.basename(name) != name:
+            raise RuntimeError(
+                f"snapshot restore: manifest {manifest_path} names blob {name!r} outside its own directory; "
+                f"the snapshot is invalid and will be regenerated from a fresh load."
+            )
+        return os.path.join(os.path.dirname(manifest_path), name)
 
     @staticmethod
     def _is_packed_nz(t: torch.Tensor) -> bool:
@@ -655,6 +693,8 @@ class BigTensorLoader(BigTensorDefaultLoader):
         # Tied weights / re-referenced tensors are stored once and installed
         # as aliases at restore, so tying survives and the blob stays small.
         alias_primaries: dict[tuple, str] = {}
+        # (module, attr, path) of every attr slot already stored.
+        stored_slots: set[tuple] = set()
         n_aliases = 0
         # meta-device placeholders (e.g. engram host-shared tables: the param
         # carries shape metadata only while the bytes live in host shared
@@ -781,12 +821,21 @@ class BigTensorLoader(BigTensorDefaultLoader):
             if t.device.type == "meta":
                 skipped_meta_bytes += t.numel() * t.element_size()
                 continue  # metadata-only placeholder; bytes owned elsewhere
-            if rec.name in entries:
+            slot = (rec.module, rec.attr, json.dumps(rec.path))
+            if slot in stored_slots:
                 continue  # same slot reached twice (shared graph); already stored
+            # A dotted name stringifies every key on the path, so the keys 1
+            # and "1" of one dict give two different slots the same name.
+            name = rec.name
+            suffix = 0
+            while name in entries:
+                suffix += 1
+                name = f"{rec.name}#{suffix}"
+            stored_slots.add(slot)
             key = dedup_key(t)
             primary = alias_primaries.get(key)
             if primary is not None:
-                entries[rec.name] = {
+                entries[name] = {
                     "kind": "attr",
                     "alias_of": primary,
                     "module": rec.module,
@@ -800,7 +849,7 @@ class BigTensorLoader(BigTensorDefaultLoader):
                 }
                 n_aliases += 1
                 continue
-            entry, offset = self._append_tensor(t, blob_parts, offset, rec.name)
+            entry, offset = self._append_tensor(t, blob_parts, offset, name)
             entry.update(
                 {
                     "kind": "attr",
@@ -810,8 +859,8 @@ class BigTensorLoader(BigTensorDefaultLoader):
                     "device": t.device.type,
                 }
             )
-            entries[rec.name] = entry
-            alias_primaries[key] = rec.name
+            entries[name] = entry
+            alias_primaries[key] = name
 
         # (3) Attrs nulled by process (recorded for restore to replay)
         null_attrs = []
@@ -900,32 +949,35 @@ class BigTensorLoader(BigTensorDefaultLoader):
             raise
         return tmp_blob
 
-    def _publish_snapshot(self, blob_path: str, manifest_path: str, tmp_blob: str, manifest: dict) -> None:
-        """Install the blob and its manifest without ever pairing a new blob
-        with a stale manifest.
+    def _publish_snapshot(self, manifest_path: str, tmp_blob: str, manifest: dict) -> None:
+        """Install the blob and its manifest so a manifest always fits its blob.
 
-        The manifest is written completely to its temporary file first, so a
-        disk error cannot leave a half-written final manifest. The stale
-        manifest is then removed before the new blob is renamed into place:
-        from that point on, any failure or interruption leaves the directory
-        without a manifest, which the loader treats as "no usable snapshot"
-        and falls back to a fresh load. The reverse pairing (new blob
-        described by the old manifest's offsets) would silently corrupt
-        weights at the next restore.
+        Blob files are named after their content, so two engines saving the same
+        rank never overwrite each other's data: equal content lands on the same
+        name, different content on different ones. Both files are written and
+        fsynced under temporary names and then renamed. The manifest, the only
+        file a reader starts from, is replaced last in one atomic step, so a
+        failed or interrupted publish leaves either the previous pair or the
+        new one. Pairing a new blob with the offsets of a stale manifest would
+        silently corrupt weights at the next restore.
         """
         directory = os.path.dirname(manifest_path) or "."
+        stem = os.path.basename(manifest_path)[: -len(".json")]
+        manifest = {**manifest, "blob": f"{stem}.{manifest['sha256'][:16]}.snapshot"}
+        blob_path = os.path.join(directory, manifest["blob"])
         manifest_fd, tmp_manifest = tempfile.mkstemp(prefix=".bigtensor-", suffix=".json.tmp", dir=directory)
         try:
             with os.fdopen(manifest_fd, "w") as f:
                 json.dump(manifest, f)
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(manifest_path)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_blob, blob_path)
             os.replace(tmp_manifest, manifest_path)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.remove(tmp_manifest)
             raise
+        self._remove_stale_blobs(directory, stem, blob_path)
         logger.info(
             "save_snapshot disk write complete rank=%d tensors=%d sha256=%s",
             manifest["world_rank"],
@@ -933,11 +985,36 @@ class BigTensorLoader(BigTensorDefaultLoader):
             manifest["sha256"][:16],
         )
 
+    @staticmethod
+    def _remove_stale_blobs(directory: str, stem: str, keep: str) -> None:
+        """Delete this rank's blobs that the manifest no longer names.
+
+        A reader may still be restoring from the previous blob: it read the old
+        manifest just before this publish replaced it. Unlinking does not
+        disturb a file that is already open, and one that is not open yet is
+        at least this old, so a fresh file is never taken away from a reader.
+        """
+        cutoff = time.time() - _STALE_SNAPSHOT_SECONDS
+        keep_name = os.path.basename(keep)
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return
+        for name in names:
+            if name == keep_name or not (name.startswith(stem + ".") and name.endswith(".snapshot")):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                if os.path.getmtime(path) <= cutoff:
+                    os.remove(path)
+            except OSError:
+                logger.warning("snapshot writer: failed to remove stale blob %s", path)
+
     def _make_snapshot_writer(self, fingerprint: dict | None) -> _SnapshotBlobWriter:
-        manifest_path, blob_path = self._snapshot_paths(fingerprint)
+        manifest_path, legacy_blob_path = self._snapshot_paths(fingerprint)
         return _SnapshotBlobWriter(
-            write_blob=lambda chunks: self._write_snapshot_blob(blob_path, manifest_path, chunks),
-            publish=lambda tmp_blob, manifest: self._publish_snapshot(blob_path, manifest_path, tmp_blob, manifest),
+            write_blob=lambda chunks: self._write_snapshot_blob(legacy_blob_path, manifest_path, chunks),
+            publish=lambda tmp_blob, manifest: self._publish_snapshot(manifest_path, tmp_blob, manifest),
         )
 
     def _write_snapshot_async(self, blob_parts: list, manifest: dict):
@@ -1510,9 +1587,10 @@ class BigTensorLoader(BigTensorDefaultLoader):
         Raises on any integrity/staleness problem; the caller (load_model)
         catches and falls back to a fresh load without deleting shared files.
         """
-        manifest_path, blob_path = self._snapshot_paths(fingerprint)
+        manifest_path, _ = self._snapshot_paths(fingerprint)
         with open(manifest_path) as f:
             manifest = json.load(f)
+        blob_path = self._snapshot_blob_path(manifest_path, manifest)
         rank = torch.distributed.get_rank()
         schema = manifest.get("schema_version", 0)
         if schema != self._SCHEMA_VERSION:
@@ -1641,10 +1719,16 @@ class BigTensorLoader(BigTensorDefaultLoader):
                             n_nd += 1
                     else:
                         cpu_bytes = torch.frombuffer(mm, dtype=torch.uint8, count=e["nbytes"], offset=e["offset"])
-                        tensor = cpu_bytes.view(save_dtype).view(save_shape)
                         if e.get("device") == "cpu":
-                            tensor = tensor.clone()
+                            tensor = cpu_bytes.view(save_dtype).view(save_shape).clone()
                         else:
+                            # Copy through anonymous host memory like the bulk
+                            # path, instead of handing the mmap'd file pages to
+                            # the device copy.
+                            if host_stage is None or host_stage.numel() < e["nbytes"]:
+                                host_stage = torch.empty(e["nbytes"], dtype=torch.uint8)
+                            host_stage[: e["nbytes"]].copy_(cpu_bytes)
+                            tensor = host_stage[: e["nbytes"]].view(save_dtype).view(save_shape)
                             tensor = tensor.to(target_device)
                             if e["format"] not in (0, ACL_FORMAT_FRACTAL_ND):
                                 tensor = self._restore_saved_format(tensor, e)
@@ -1809,6 +1893,41 @@ class BigTensorLoader(BigTensorDefaultLoader):
             h2d_time,
         )
 
+    def _release_abandoned_model(
+        self,
+        vllm_config: VllmConfig,
+        model: nn.Module | None,
+        offload_owners: list[HostOffloadOwner],
+        context_baseline: dict | None,
+        target_device: torch.device,
+    ) -> None:
+        """Free a model the load path is about to abandon.
+
+        The abandoned model already registered its layers by prefix into the
+        compilation config; drop only those (new/owned) registrations so a
+        second initialize_model does not hit 'Duplicate layer name' -- and a
+        co-resident model's live registrations survive.
+
+        Host-offloaded tables (for example Engram, 200GiB per rank) are not
+        reachable from the state dict, so they are closed through their owners
+        as well; dropping the module alone leaves them allocated.
+        """
+        self._reset_forward_context(vllm_config, model, context_baseline)
+        modules = model.modules() if model is not None else ()
+        released: set[int] = set()
+        for owner in [*offload_owners, *modules]:
+            close = getattr(owner, "close_host_offload", None)
+            if id(owner) in released or not callable(close):
+                continue
+            released.add(id(owner))
+            try:
+                close()
+            except Exception:
+                logger.exception("bigtensorloader: failed to release host offload of an abandoned model")
+        gc.collect()
+        if target_device.type == "npu":
+            torch.npu.empty_cache()
+
     def load_model(
         self,
         vllm_config: VllmConfig,
@@ -1842,11 +1961,19 @@ class BigTensorLoader(BigTensorDefaultLoader):
                 )
                 self._config = dataclasses.replace(self._config, bulk_h2d=False)
             model = None
+            offload_owners: list[HostOffloadOwner] = []
             context_baseline = self._snapshot_forward_context(vllm_config)
             restored = False
             try:
-                with set_default_torch_dtype(model_config.dtype), target_device:
-                    model = initialize_model(vllm_config=vllm_config, model_config=model_config, prefix=prefix)
+                with (
+                    set_default_torch_dtype(model_config.dtype),
+                    target_device,
+                    track_host_offload_owners() as owners,
+                ):
+                    try:
+                        model = initialize_model(vllm_config=vllm_config, model_config=model_config, prefix=prefix)
+                    finally:
+                        offload_owners = owners
                 self.restore_snapshot(model, target_device, fingerprint)
                 self._reload_host_offload_tables(model)
                 restored = True
@@ -1860,26 +1987,26 @@ class BigTensorLoader(BigTensorDefaultLoader):
                 # about to open it. The fresh path atomically replaces it after
                 # serialization; a failed save leaves it for the next retry.
 
+            if not restored:
+                # Cleanup runs outside the except block (the exception
+                # traceback owns restore_snapshot's frame and its model
+                # reference) and before the agreement collective: the abandoned
+                # model still holds device memory, and a rank that failed on
+                # OOM would fail again when the agreement flag is allocated,
+                # leaving its peers inside the all-reduce.
+                self._release_abandoned_model(vllm_config, model, offload_owners, context_baseline, target_device)
+                model = None
+
             # Called even by the rank whose restore failed: a collective that
             # only the successful ranks enter would leave them waiting forever.
             if self._all_ranks_restored(restored, target_device):
                 assert model is not None
                 return model.eval()
 
-            # Cleanup must run after leaving the except block. The active
-            # exception traceback owns restore_snapshot's frame and its model
-            # reference, so freeing inside the handler leaves the abandoned
-            # model alive and the fresh copy can exhaust device memory.
-            # The abandoned model already registered its layers by prefix
-            # into the compilation config; drop only those (new/owned)
-            # registrations so the fresh initialize_model below does not
-            # hit 'Duplicate layer name' -- and a co-resident model's live
-            # registrations survive.
-            self._reset_forward_context(vllm_config, model, context_baseline)
+            # A peer failed, so this rank's restored model is abandoned too.
+            assert model is not None
+            self._release_abandoned_model(vllm_config, model, offload_owners, context_baseline, target_device)
             model = None
-            gc.collect()
-            if target_device.type == "npu":
-                torch.npu.empty_cache()
             # fall through to the fresh path below
 
         with set_default_torch_dtype(model_config.dtype):
