@@ -59,6 +59,112 @@ def test_fa3_scheduler_registration_completes_before_runtime(fa3, monkeypatch, d
     assert scheduler.call_count == 2 and sync.call_count == 4
 
 
+def test_fa3_warmup_initializes_tp_communicator_before_first_tiling(fa3, monkeypatch):
+    # #25395: the first AICPU tiling must not precede the TP HCCL
+    # communicator's physical initialization, or every later tiling fails
+    # as ComputeFAMetadataV3 AICPU error 0x2a on TP > 1.
+    device = NS(type="npu", index=0)
+    specs = {(32, 4, 128, torch.bfloat16, 0.1, 0.0, None)}
+    events = []
+
+    def scheduler_metadata(**kwargs):
+        events.append("tiling")
+        return torch.zeros(8, dtype=torch.uint8)
+
+    scheduler = Mock(side_effect=scheduler_metadata)
+    sync = Mock(side_effect=lambda *_: events.append("synchronize"))
+    barrier = Mock(side_effect=lambda *_a, **_k: events.append("barrier"))
+    fake_torch = NS(
+        int32=torch.int32,
+        arange=Mock(return_value=torch.tensor([0, 1], dtype=torch.int32)),
+        ones=Mock(return_value=torch.ones(1, dtype=torch.int32)),
+        npu=NS(synchronize=sync),
+    )
+    tp_group = NS(world_size=2, device_group="tp-device-group")
+    namespace = fa3._initialize_fa3_scheduler.__globals__
+    monkeypatch.setitem(namespace, "torch", fake_torch)
+    monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
+    monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
+    monkeypatch.setitem(
+        namespace,
+        "dist",
+        NS(is_available=lambda: True, is_initialized=lambda: True, barrier=barrier),
+    )
+    monkeypatch.setitem(namespace, "get_tp_group", Mock(return_value=tp_group))
+    monkeypatch.setitem(namespace, "model_parallel_is_initialized", lambda: True)
+
+    fa3._initialize_fa3_scheduler(device, specs, 128)
+
+    # The device-side barrier strictly precedes the warm-up tiling, and the
+    # barrier targets the TP device group on the warm-up device.
+    assert events == ["barrier", "synchronize", "tiling", "synchronize"]
+    barrier.assert_called_once_with(group="tp-device-group", device_ids=[0])
+    # The warm-up key suppresses both a second barrier and a second tiling.
+    fa3._initialize_fa3_scheduler(device, specs, 128)
+    assert barrier.call_count == 1 and scheduler.call_count == 1
+
+
+def test_fa3_warmup_skips_communicator_barrier_without_tensor_parallel(fa3, monkeypatch):
+    device = NS(type="npu", index=0)
+    specs = {(32, 4, 128, torch.bfloat16, 0.1, 0.0, None)}
+    scheduler = Mock(return_value=torch.zeros(8, dtype=torch.uint8))
+    fake_torch = NS(
+        int32=torch.int32,
+        arange=Mock(return_value=torch.tensor([0, 1], dtype=torch.int32)),
+        ones=Mock(return_value=torch.ones(1, dtype=torch.int32)),
+        npu=NS(synchronize=Mock()),
+    )
+    barrier = Mock()
+    namespace = fa3._initialize_fa3_scheduler.__globals__
+    monkeypatch.setitem(namespace, "torch", fake_torch)
+    monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
+    monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
+    monkeypatch.setitem(
+        namespace,
+        "dist",
+        NS(is_available=lambda: True, is_initialized=lambda: True, barrier=barrier),
+    )
+    monkeypatch.setitem(namespace, "get_tp_group", Mock(return_value=NS(world_size=1, device_group="tp-device-group")))
+    monkeypatch.setitem(namespace, "model_parallel_is_initialized", lambda: True)
+
+    fa3._initialize_fa3_scheduler(device, specs, 128)
+
+    # A single-rank process has no TP communicator to initialize.
+    barrier.assert_not_called()
+    assert scheduler.call_count == 1
+
+
+def test_fa3_warmup_skips_communicator_barrier_before_distributed_init(fa3, monkeypatch):
+    device = NS(type="npu", index=0)
+    specs = {(32, 4, 128, torch.bfloat16, 0.1, 0.0, None)}
+    scheduler = Mock(return_value=torch.zeros(8, dtype=torch.uint8))
+    fake_torch = NS(
+        int32=torch.int32,
+        arange=Mock(return_value=torch.tensor([0, 1], dtype=torch.int32)),
+        ones=Mock(return_value=torch.ones(1, dtype=torch.int32)),
+        npu=NS(synchronize=Mock()),
+    )
+    barrier = Mock()
+    namespace = fa3._initialize_fa3_scheduler.__globals__
+    monkeypatch.setitem(namespace, "torch", fake_torch)
+    monkeypatch.setitem(namespace, "get_scheduler_metadata", scheduler)
+    monkeypatch.setitem(namespace, "logger", NS(info=Mock()))
+    monkeypatch.setitem(
+        namespace,
+        "dist",
+        NS(is_available=lambda: True, is_initialized=lambda: False, barrier=barrier),
+    )
+    monkeypatch.setitem(namespace, "get_tp_group", Mock(return_value=NS(world_size=2, device_group="tp-device-group")))
+    monkeypatch.setitem(namespace, "model_parallel_is_initialized", lambda: True)
+
+    fa3._initialize_fa3_scheduler(device, specs, 128)
+
+    # torch.distributed (or model parallel) not yet initialized: query the
+    # group would raise, so the warm-up proceeds without the barrier.
+    barrier.assert_not_called()
+    assert scheduler.call_count == 1
+
+
 def test_fa3_initialization_failure_is_not_cached(fa3, monkeypatch):
     namespace = fa3._initialize_fa3_scheduler.__globals__
     sync = Mock(side_effect=[None, RuntimeError("registration failed"), None, None])
@@ -298,6 +404,11 @@ def fa3(monkeypatch):
         "split_decodes_and_prefills": Mock(return_value=(1, 1, 1, 2)),
         "get_pcp_num_replicated_tokens": lambda tokens, sharded: 0 if sharded else tokens,
         "_gather_prefill_cache_inputs": Mock(),
+        # Defaults keep the TP communicator barrier off: distributed must be
+        # up and the model-parallel groups initialized before it is issued.
+        "dist": NS(is_available=lambda: False, is_initialized=lambda: False, barrier=Mock()),
+        "get_tp_group": Mock(return_value=NS(world_size=1, device_group=None)),
+        "model_parallel_is_initialized": lambda: False,
     }
 
     @contextmanager
