@@ -1,0 +1,68 @@
+pr: 26057
+entries:
+  - category: bugfix
+    text: >-
+      BigTensorLoader (`--load-format bigtensorloader`) no longer corrupts
+      snapshots when instances or roles share one
+      `model-loader-extra-config checkpoint_path`: prefill and decode engines
+      and the speculative target and drafter models now keep separate
+      snapshot directories.
+  - category: bugfix
+    text: >-
+      A failed BigTensorLoader snapshot save no longer terminates the serving
+      process: the failure is logged and the service keeps running, and a
+      failed restore falls back to a fresh weight load instead of aborting
+      startup.
+  - category: bugfix
+    text: >-
+      BigTensorLoader snapshot restore on Ascend 950 now preserves quantized
+      weight layouts (NZ / FRACTAL_NZ_C0_16, transposed views, MXFP8 e8m0
+      scales), so restored weights match a freshly loaded model.
+  - category: config
+    text: >-
+      DeepSeek V4.1 runs with `--load-format bigtensorloader` and no explicit
+      `--engram-config` now resolve the same host-offload Engram default as
+      every other load format; explicit engram configurations are unchanged.
+  - category: bugfix
+    text: >-
+      BigTensorLoader snapshots now work for models whose weight containers
+      use keys that are not JSON-native (for example `torch.dtype` or enum
+      keys, as in DeepSeek V4.1 on Ascend 950); previously the snapshot could
+      not be written for such models. Keys that cannot be encoded are skipped
+      with a warning instead of failing the save.
+  - category: bugfix
+    text: >-
+      With DeepSeek V4.1 Engram tables in host-shared memory
+      (`dp_shared_memory`), the BigTensorLoader snapshot no longer contains
+      the Engram tables (about 206 GiB per rank on Ascend 950, which could
+      fill the snapshot storage). The tables are streamed from the checkpoint
+      on every start, including a start that restores from a snapshot.
+  - category: bugfix
+    text: >-
+      With `--load-format bigtensorloader`, all ranks of an engine now take
+      the same load path: when one rank has no usable snapshot or fails to
+      restore its snapshot, every rank loads and processes the weights from
+      the checkpoint. Previously a rank without a snapshot loaded from the
+      checkpoint while the other ranks restored theirs, and startup could
+      fail with a collective communication error, for example under
+      prefill context parallelism.
+  - category: bugfix
+    text: >-
+      With `--load-format bigtensorloader`, snapshots are now separated by
+      checkpoint revision. After the weights at the model path change (a new
+      revision or a re-export), the next start loads from the checkpoint and
+      saves a new snapshot instead of restoring the snapshot of the previous
+      revision, which silently served the old weights.
+  - category: bugfix
+    text: >-
+      With `--load-format bigtensorloader`, snapshots are now also separated
+      by the prefill and decode context-parallel sizes. Changing either size
+      now loads from the checkpoint and saves a new snapshot instead of
+      restoring a snapshot that was processed for another layout. Snapshots
+      saved by earlier versions are no longer restored and are regenerated on
+      the next start.
+  - category: bugfix
+    text: >-
+      BigTensorLoader now publishes a snapshot in one step, so engines that
+      save the same rank into one snapshot directory can no longer pair a
+      manifest with a snapshot written by another engine.
