@@ -615,6 +615,12 @@ class NPUWorker(GPUWorker):
             torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.KEEP_DTYPE
             logger.info_once("A5: forcing fp32/ND matmul to the cube path (KEEP_DTYPE).")
 
+        if get_ascend_config().enable_mega_gdn_decode:
+            from vllm_ascend.ops.mega_gdn_aot import preload_mega_gdn_packages
+
+            preload_mega_gdn_packages()
+            from vllm_ascend.ops import mega_gdn_custom_op  # noqa: F401
+
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
             torch.npu.current_stream()

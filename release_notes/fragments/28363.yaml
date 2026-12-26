@@ -1,0 +1,8 @@
+pr: 28363
+entries:
+  - category: feature
+    text: >-
+      Qwen3.6-35B users on Ascend A3 with TP1 and RecoverSSM can enable FlashInfer Mega GDN
+      for pure speculative decode. Install an A3 FlashInfer wheel that provides
+      `flashinfer.qwen.mega_gdn_decode` and set `enable_mega_gdn_decode` to true in the
+      additional configuration. The option is disabled by default.

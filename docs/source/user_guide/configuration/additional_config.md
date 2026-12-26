@@ -35,6 +35,7 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
+| `enable_mega_gdn_decode` | bool | `False` | Enable FlashInfer Mega GDN for pure speculative decode on A3 with Qwen3.6-35B TP1, RecoverSSM (`--use-replayssm`) and an A3 wheel providing `flashinfer.qwen.mega_gdn_decode` (#124). FULL_DECODE_ONLY consumes the returned tensor directly when no output buffer is supplied. Prefill, ordinary decode and mixed batches use native GDN. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
