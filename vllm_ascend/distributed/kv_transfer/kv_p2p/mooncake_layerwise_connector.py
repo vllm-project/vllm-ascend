@@ -344,11 +344,13 @@ class KVCacheSendingLayerThread(threading.Thread):
 
         if isinstance(layer_kv_cache_spec, MambaSpec):
             # only support one block transfer for mamba
-            if self.mamba_cache_mode == "align":
+            if self.mamba_cache_mode == "align" and len(local_block_ids) > 1:
                 local_transfer_idx = len(local_block_ids) - self.num_speculative_tokens - 1
             else:
                 local_transfer_idx = 0
-            remote_transfer_idx = len(remote_block_ids) - self.num_speculative_tokens - 1
+            remote_transfer_idx = (
+                0 if len(remote_block_ids) == 1 else len(remote_block_ids) - self.num_speculative_tokens - 1
+            )
             local_conv_addr, local_ssm_addr = local_layer_metadata.kv_caches_base_addr
             remote_conv_addr, remote_ssm_addr = remote_layer_metadata.kv_caches_base_addr
             local_conv_len, local_ssm_len = local_layer_metadata.block_len

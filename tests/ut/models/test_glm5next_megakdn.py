@@ -16,6 +16,7 @@ from vllm_ascend.models.glm5next.megakdn import (
     WatermarkPendingTracker,
     _extract_bf16_linear_weight,
     _extract_mxfp8_weight_and_scale,
+    can_use_megakdn_deferred_commit,
     can_use_watermark_lazy_commit,
     clamp_watermark,
     compute_may_cross_boundary,
@@ -469,6 +470,20 @@ def test_clamp_watermark_preconditions_and_boundary_check(monkeypatch):
     assert can_use_watermark_lazy_commit(_cfg(wm=12)) is True
     assert can_use_watermark_lazy_commit(_cfg(wm=15, prefix_caching=True)) is True  # standalone align supported!
     assert can_use_watermark_lazy_commit(_cfg(wm=1)) is False
+    assert can_use_megakdn_deferred_commit(_cfg(wm=1)) is True
+    assert can_use_megakdn_deferred_commit(_cfg(wm=15)) is True
+    assert (
+        can_use_megakdn_deferred_commit(
+            _cfg(wm=1, kv_transfer=SimpleNamespace(is_kv_producer=False, kv_role="kv_consumer"), prefix_caching=False)
+        )
+        is True
+    )
+    assert (
+        can_use_megakdn_deferred_commit(
+            _cfg(wm=1, kv_transfer=SimpleNamespace(is_kv_producer=False, kv_role="kv_consumer"), prefix_caching=True)
+        )
+        is False
+    )
     assert can_use_watermark_lazy_commit(_cfg(full_cg=False)) is False
     assert can_use_watermark_lazy_commit(_cfg(adaptive=True)) is False
     assert can_use_watermark_lazy_commit(_cfg(pcp=2)) is False
@@ -1084,3 +1099,220 @@ def test_megakdn_bf16_checkpoint_warmup_and_can_run(monkeypatch):
     legacy_binding = MegaKdnBinding.prepare(layer_bf16, comm_ctx=ctx, warmup=False)
     assert legacy_binding is not None
     assert legacy_binding.can_run(layer_bf16, hidden, meta_deferred) is False
+
+
+def test_one_shot_per_slot_staggered_watermark_and_restagger_on_reset_or_flush(monkeypatch):
+    """Verify 8-phase one-shot stagger breaks B=8 lockstep flush waves, upgrades to wm=15, and re-staggers on reset/flush."""
+    from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
+
+    tracker = WatermarkPendingTracker(max_records=8, device="cpu", commit_watermark=15, per_slot_watermark=True)
+    assert tracker.per_slot_watermark is True
+    assert tuple(tracker.commit_watermark.shape) == (8,)
+    wm_ptr = tracker.commit_watermark.data_ptr()
+    init_wm = tracker.commit_watermark.tolist()
+    # 8-phase stagger for wm=15: [15, 2, 4, 6, 8, 9, 11, 13]
+    assert init_wm == [15, 2, 4, 6, 8, 9, 11, 13]
+
+    recs = torch.arange(8, dtype=torch.int32)
+    pages = torch.arange(1, 9, dtype=torch.int32)
+    acc4 = torch.full((8,), 4, dtype=torch.int32)
+
+    # Simulate 6 decode steps starting from synchronized post-prefill pending=[0]*8 with constant accepted=4:
+    # Step 0: pending=[0]*8 -> 0/8 flushes; advance -> [4]*8
+    # Step 1..4: at most 2/8 slots flush per step (NEVER 8/8 lockstep!) and every flushed slot upgrades to 15!
+    flushes_per_step = []
+    for _ in range(6):
+        staged_recs, _ = tracker.prepare_step(recs, pages, padded_batch_size=8)
+        cur_p = tracker.pending.tolist()
+        cur_w = tracker.commit_watermark.tolist()
+        n_flush = sum(1 for bi in range(8) if cur_p[bi] >= cur_w[bi])
+        flushes_per_step.append(n_flush)
+        tracker.advance(staged_recs, acc4, pages)
+
+    assert max(flushes_per_step) <= 2
+    assert tracker.commit_watermark.tolist() == [15] * 8
+    assert tracker.commit_watermark.data_ptr() == wm_ptr
+
+    # reset_slots restores initial stagger ONLY for the reset slots while keeping address fixed.
+    tracker.reset_slots([1, 5])
+    assert tracker.commit_watermark.data_ptr() == wm_ptr
+    assert tracker.commit_watermark.tolist() == [15, 2, 15, 15, 15, 9, 15, 15]
+
+    # page_changed in prepare_step also restores initial stagger for a slot bound to a new page.
+    tracker.advance(recs, acc4, pages)  # upgrades slot 1 (4>=2) back to 15 after next advance
+    tracker.advance(recs, acc4, pages)
+    assert tracker.commit_watermark[1].item() == 15
+    new_pages = pages.clone()
+    new_pages[2] = 99
+    tracker.prepare_step(recs, new_pages, padded_batch_size=8)
+    assert tracker.commit_watermark[2].item() == 4
+    assert tracker.pending[2].item() == 0
+
+    # flush_active restores full 8-phase stagger across slots so post-fallback decode never re-locks!
+    fake_layer = _make_fake_layer(record_window=20)
+    tracker.flush_active((fake_layer,), live_slots=set(range(8)))
+    assert tracker.commit_watermark.tolist() == [15, 2, 4, 6, 8, 9, 11, 13]
+    assert tracker.commit_watermark.data_ptr() == wm_ptr
+
+    # Verify Glm5NextRecoverSSMMetadataBuilder auto-enables per_slot_watermark when op supports it.
+    op_with_per_slot = SimpleNamespace(supports_commit_watermark=True, supports_per_slot_watermark=True)
+    b = MegaKdnBinding(
+        op=op_with_per_slot,
+        comm_ctx=object(),
+        w_in_nz=torch.empty((1,), dtype=torch.uint8),
+        s_in=torch.empty((1,), dtype=torch.uint8),
+        w_fb=torch.empty((1,), dtype=torch.bfloat16),
+        w_gb=torch.empty((1,), dtype=torch.bfloat16),
+        w_o_nz=torch.empty((1,), dtype=torch.uint8),
+        s_o=torch.empty((1,), dtype=torch.uint8),
+        a_log=torch.empty((1,), dtype=torch.float32),
+        dt_bias=torch.empty((1,), dtype=torch.float32),
+        norm_weight=torch.empty((1,), dtype=torch.float32),
+        norm_eps=1e-6,
+        channel_first=False,
+        effective_commit_watermark=15,
+    )
+    assert b.supports_per_slot_watermark is True
+    fake_layer._megakdn = b
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    builder.layer_names = ["kda_0"]
+    builder.use_full_cuda_graph = True
+    builder.num_spec = 5
+    builder._capturing = True
+    builder.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"kda_0": fake_layer}))
+    builder._megakdn_tracker = WatermarkPendingTracker(max_records=8, device="cpu", commit_watermark=15)
+    assert builder._megakdn_tracker.per_slot_watermark is False
+    cap_md = builder._attach_megakdn_metadata(_make_metadata(num_spec_decodes=2))
+    assert builder._megakdn_tracker.per_slot_watermark is True
+    assert tuple(cap_md.commit_watermark.shape) == (8,)
+
+    # Legacy op without supports_per_slot_watermark rejects multi-element commit_watermark in can_run.
+    b_legacy = MegaKdnBinding(
+        op=SimpleNamespace(supports_commit_watermark=True),
+        comm_ctx=object(),
+        w_in_nz=torch.empty((1,), dtype=torch.uint8),
+        s_in=torch.empty((1,), dtype=torch.uint8),
+        w_fb=torch.empty((1,), dtype=torch.bfloat16),
+        w_gb=torch.empty((1,), dtype=torch.bfloat16),
+        w_o_nz=torch.empty((1,), dtype=torch.uint8),
+        s_o=torch.empty((1,), dtype=torch.uint8),
+        a_log=torch.empty((1,), dtype=torch.float32),
+        dt_bias=torch.empty((1,), dtype=torch.float32),
+        norm_weight=torch.empty((1,), dtype=torch.float32),
+        norm_eps=1e-6,
+        channel_first=False,
+        effective_commit_watermark=15,
+    )
+    monkeypatch.setattr(mega_mod._EXTRA_CTX, "capturing", True)
+    hidden = torch.randn((12, 7168), dtype=torch.bfloat16)
+    multi_wm_md = _make_kda_verify_metadata(commit_watermark=torch.tensor([15, 4, 8, 12], dtype=torch.int32))
+    assert b.can_run(fake_layer, hidden, multi_wm_md) is True
+    assert b_legacy.can_run(fake_layer, hidden, multi_wm_md) is False
+
+
+def test_wm1_in_kernel_deferred_commit_without_external_triton_commit():
+    """Verify wm=1 uses megakdn in-kernel Pre-Fold self-fold instead of external Triton commit."""
+    import numpy as np
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+
+    layer = _make_fake_layer(dim_first=False, record_window=6, commit_watermark=1)
+    layer.kv_cache[1].fill_(0.5)
+    layer.recoverssm_records.decay_cache.fill_(0.9)
+    layer.recoverssm_records.normalized_key_cache.fill_(0.125)
+    layer.recoverssm_records.correction.fill_(0.25)
+
+    b = MegaKdnBinding(
+        op=SimpleNamespace(supports_commit_watermark=True, supports_per_slot_watermark=True),
+        comm_ctx=object(),
+        w_in_nz=torch.empty((1,), dtype=torch.uint8),
+        s_in=torch.empty((1,), dtype=torch.uint8),
+        w_fb=torch.empty((1,), dtype=torch.bfloat16),
+        w_gb=torch.empty((1,), dtype=torch.bfloat16),
+        w_o_nz=torch.empty((1,), dtype=torch.uint8),
+        s_o=torch.empty((1,), dtype=torch.uint8),
+        a_log=torch.empty((1,), dtype=torch.float32),
+        dt_bias=torch.empty((1,), dtype=torch.float32),
+        norm_weight=torch.empty((1,), dtype=torch.float32),
+        norm_eps=1e-6,
+        channel_first=False,
+        effective_commit_watermark=1,
+    )
+    b._captured_shapes.add((2, 12))
+    layer._megakdn = b
+
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    builder.layer_names = ["kda_0"]
+    builder.use_full_cuda_graph = True
+    builder.num_spec = 5
+    builder._capturing = False
+    builder.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={"kda_0": layer}))
+    builder._megakdn_tracker = WatermarkPendingTracker(max_records=4, device="cpu", commit_watermark=1)
+
+    triton_commits = []
+    conv_meta = SimpleNamespace(num_accepted_tokens=torch.ones((2,), dtype=torch.int32))
+    md = builder._attach_megakdn_metadata(
+        SimpleNamespace(
+            num_spec_decodes=2,
+            num_prefills=0,
+            num_decodes=0,
+            spec_state_indices_tensor=torch.tensor([[1], [2]], dtype=torch.int32),
+            spec_query_start_loc=torch.tensor([0, 6, 12], dtype=torch.int32),
+            num_accepted_tokens=conv_meta.num_accepted_tokens,
+            spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv_meta),
+            recoverssm_commit=SimpleNamespace(align=None, request_indices=None),
+            recoverssm_context=None,
+            commit_recoverssm_state=lambda acc: triton_commits.append(acc.tolist()),
+        )
+    )
+    assert builder._megakdn_tracker.per_slot_watermark is False  # wm=1 < 4 keeps scalar [1]
+
+    ms = AscendMambaHybridModelState.__new__(AscendMambaHybridModelState)
+    ms.vllm_config = SimpleNamespace(max_concurrent_batches=1)
+    ms._megakdn_trackers = []
+    ms._megakdn_reset_slots = []
+    ms._active_megakdn_deferred = []
+    ms._active_megakdn_boundary_ctxs = []
+    ms._megakdn_req_id_to_index = {"r0": 0, "r1": 2}
+    ms._pending_bulk_copy = None
+    ms.attn_metadata = {"kda_0": md}
+
+    batch = SimpleNamespace(
+        is_dummy=False,
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        num_tokens=12,
+        num_tokens_after_padding=12,
+        idx_mapping=torch.tensor([0, 2], dtype=torch.int32),
+        seq_lens_np=np.array([32, 64], dtype=np.int32),
+    )
+    ms._prepare_megakdn_watermark(batch, CUDAGraphMode.FULL, None, for_capture=False)
+    assert md._megakdn_deferred_commit is True
+    md.commit_recoverssm_state(torch.tensor([4, 5], dtype=torch.int32))
+    assert triton_commits == []  # external Triton commit skipped!
+    assert builder._megakdn_tracker.pending.tolist() == [4, 0, 5, 0]
+
+    # Next step: since prev=[4, 5] >= wm=1, in-kernel Pre-Fold flushes both and advance resets to new [3, 2]!
+    ms._prepare_megakdn_watermark(batch, CUDAGraphMode.FULL, None, for_capture=False)
+    assert md.num_accepted_tokens.tolist() == [4, 5]
+    md.commit_recoverssm_state(torch.tensor([3, 2], dtype=torch.int32))
+    assert triton_commits == []
+    assert builder._megakdn_tracker.pending.tolist() == [3, 0, 2, 0]
+
+    # Fallback flush folds remaining 1-step pending records cleanly!
+    flushed = b.maybe_flush_before_fallback(layer, md)
+    assert flushed == 2
+    assert builder._megakdn_tracker.pending.tolist() == [0, 0, 0, 0]
+
+
+def test_pd_heterogeneous_prefill_align_decode_none_mamba_transfer():
+    """Verify Decode mamba_cache_mode='none' accepts 1-block normalized Mamba metadata from Prefill 'align'."""
+    from pathlib import Path
+
+    root = Path(mega_mod.__file__).resolve().parents[2] / "distributed" / "kv_transfer" / "kv_p2p"
+    for fname in ("mooncake_connector.py", "mooncake_d2rh_connector.py"):
+        src = (root / fname).read_text(encoding="utf-8")
+        assert "elif len(remote_group_block_ids) == 1:" in src
+    lw_src = (root / "mooncake_layerwise_connector.py").read_text(encoding="utf-8")
+    assert "0 if len(remote_block_ids) == 1 else" in lw_src

@@ -56,15 +56,15 @@ def clamp_watermark(
     return max(1, min(int(requested_wm), max(1, max_wm)))
 
 
-def can_use_watermark_lazy_commit(vllm_config: Any) -> bool:
-    """Return True when multi-step watermark lazy commit (wm > 1) is statically safe for this worker config."""
+def _check_megakdn_deferred_preconditions(vllm_config: Any, *, min_watermark: int) -> bool:
     try:
         ascend_cfg = get_ascend_config()
     except Exception:
         return False
     if not getattr(ascend_cfg, "enable_megakdn", False):
         return False
-    if int(getattr(ascend_cfg, "megakdn_commit_watermark", 1)) <= 1:
+    requested_wm = int(getattr(ascend_cfg, "megakdn_commit_watermark", 1))
+    if requested_wm < min_watermark:
         return False
 
     comp_cfg = getattr(vllm_config, "compilation_config", None)
@@ -107,7 +107,17 @@ def can_use_watermark_lazy_commit(vllm_config: Any) -> bool:
         if getattr(cache_cfg, "enable_prefix_caching", False):
             return False
 
-    return clamp_watermark(int(num_spec), int(getattr(ascend_cfg, "megakdn_commit_watermark", 1))) > 1
+    return clamp_watermark(int(num_spec), requested_wm) >= min_watermark
+
+
+def can_use_watermark_lazy_commit(vllm_config: Any) -> bool:
+    """Return True when multi-step watermark lazy commit (wm > 1) is statically safe for this worker config."""
+    return _check_megakdn_deferred_preconditions(vllm_config, min_watermark=2)
+
+
+def can_use_megakdn_deferred_commit(vllm_config: Any) -> bool:
+    """Return True when in-kernel megakdn Pre-Fold deferred commit (including wm >= 1 self-fold) is safe."""
+    return _check_megakdn_deferred_preconditions(vllm_config, min_watermark=1)
 
 
 def compute_may_cross_boundary(
@@ -307,12 +317,15 @@ def flush_lazy_records(
 class WatermarkPendingTracker:
     """ACLGraph-safe device-side tracker for per-request cumulative pending counts and conv offsets."""
 
+    _STAGGER_PHASES = 8
+
     def __init__(
         self,
         max_records: int,
         device: torch.device | str,
         *,
         commit_watermark: int = _DEFAULT_COMMIT_WATERMARK,
+        per_slot_watermark: bool = False,
     ) -> None:
         if not (1 <= int(commit_watermark) <= 16):
             raise ValueError(f"commit_watermark must be in [1, 16], got {commit_watermark}")
@@ -326,20 +339,64 @@ class WatermarkPendingTracker:
         self.last_accepted = self._last_accepted_buf[: self.max_records]
         self._slot_page_buf = torch.zeros((self.max_records + 1,), dtype=torch.int32, device=self.device)
         self.slot_page = self._slot_page_buf[: self.max_records]
-        self.commit_watermark = torch.tensor([self.watermark_value], dtype=torch.int32, device=self.device)
+        self._scalar_watermark = torch.tensor([self.watermark_value], dtype=torch.int32, device=self.device)
+        self._init_wm_template = torch.full(
+            (self.max_records + 1,), self.watermark_value, dtype=torch.int32, device=self.device
+        )
+        self._watermark_buf = torch.full(
+            (self.max_records + 1,), self.watermark_value, dtype=torch.int32, device=self.device
+        )
+        self._per_slot_watermark = False
+        self._rebuild_stagger_template()
+        if per_slot_watermark:
+            self.enable_per_slot_watermark()
+        else:
+            self.commit_watermark = self._scalar_watermark
         # Fixed-address per-step staging buffers for ACLGraph capture & replay (-1 sentinel = inactive row).
         self.step_record_rows = torch.full((self.max_records,), -1, dtype=torch.int32, device=self.device)
         self.step_conv_accepted = torch.ones((self.max_records,), dtype=torch.int32, device=self.device)
         self._has_unflushed = False
 
+    @property
+    def per_slot_watermark(self) -> bool:
+        return self._per_slot_watermark
+
+    def _rebuild_stagger_template(self) -> None:
+        """Build 8-phase one-shot initial watermark schedule [wm, wm/8, 2wm/8, ..., 7wm/8] across slots."""
+        wm = self.watermark_value
+        self._init_wm_template.fill_(wm)
+        if wm >= 4 and self.max_records > 0:
+            n_ph = self._STAGGER_PHASES
+            order = (n_ph, *range(1, n_ph))
+            phases = [max(1, min(wm, (k * wm + (n_ph // 2)) // n_ph)) for k in order]
+            vals = [phases[i % n_ph] for i in range(self.max_records)] + [wm]
+            self._init_wm_template.copy_(torch.tensor(vals, dtype=torch.int32, device=self.device))
+
+    def enable_per_slot_watermark(self) -> None:
+        """Switch to fixed-address per-slot one-shot staggered watermark tensor [max_records]."""
+        self._rebuild_stagger_template()
+        if not self._per_slot_watermark:
+            self._per_slot_watermark = True
+            self._watermark_buf.copy_(self._init_wm_template)
+        self.commit_watermark = self._watermark_buf[: self.max_records]
+
+    def disable_per_slot_watermark(self) -> None:
+        """Switch back to 1-element scalar watermark tensor [1]."""
+        self._per_slot_watermark = False
+        self._scalar_watermark.fill_(self.watermark_value)
+        self.commit_watermark = self._scalar_watermark
+
     def set_watermark(self, commit_watermark: int) -> None:
-        """Update the effective device-side watermark scalar in-place (preserving buffer address)."""
+        """Update the effective device-side watermark in-place (preserving buffer address)."""
         wm = max(1, min(16, int(commit_watermark)))
         self.watermark_value = wm
-        self.commit_watermark.fill_(wm)
+        self._scalar_watermark.fill_(wm)
+        self._rebuild_stagger_template()
+        if self._per_slot_watermark:
+            self._watermark_buf.copy_(self._init_wm_template)
 
     def reset_slots(self, record_rows: torch.Tensor | Sequence[int]) -> None:
-        """Zero cumulative pending counts and conv offsets for newly assigned, prefilled, or evicted slots."""
+        """Zero cumulative pending counts and conv offsets and restore initial stagger for reset slots."""
         if isinstance(record_rows, torch.Tensor):
             if record_rows.numel() == 0:
                 return
@@ -350,6 +407,8 @@ class WatermarkPendingTracker:
             self._pending_buf.index_fill_(0, safe_recs, 0)
             self._last_accepted_buf.index_fill_(0, safe_recs, 1)
             self._slot_page_buf.index_fill_(0, safe_recs, 0)
+            if self._per_slot_watermark:
+                self._watermark_buf.index_copy_(0, safe_recs, self._init_wm_template.index_select(0, safe_recs))
         else:
             rows = [int(r) for r in record_rows if 0 <= int(r) < self.max_records]
             if rows:
@@ -357,6 +416,8 @@ class WatermarkPendingTracker:
                 self._pending_buf.index_fill_(0, idx, 0)
                 self._last_accepted_buf.index_fill_(0, idx, 1)
                 self._slot_page_buf.index_fill_(0, idx, 0)
+                if self._per_slot_watermark:
+                    self._watermark_buf.index_copy_(0, idx, self._init_wm_template.index_select(0, idx))
 
     def prepare_capture(self, batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Stage fixed-address inactive (-1) record_rows & unit conv_num_accepted for capture/dummy replay."""
@@ -402,6 +463,10 @@ class WatermarkPendingTracker:
             self._pending_buf.index_copy_(0, safe_recs, new_pend)
             self._last_accepted_buf.index_copy_(0, safe_recs, new_acc)
             self._slot_page_buf.index_copy_(0, safe_recs, pages_i32)
+            if self._per_slot_watermark:
+                cur_wm = self._watermark_buf.index_select(0, safe_recs)
+                tpl_wm = self._init_wm_template.index_select(0, safe_recs)
+                self._watermark_buf.index_copy_(0, safe_recs, torch.where(page_changed, tpl_wm, cur_wm))
             minus_one = torch.full_like(recs_i32, -1)
             self.step_record_rows[:n_copy].copy_(torch.where(valid, recs_i32, minus_one))
             self.step_conv_accepted[:n_copy].copy_(torch.where(valid, new_acc, torch.ones_like(new_acc)))
@@ -456,8 +521,16 @@ class WatermarkPendingTracker:
         sink = torch.full_like(recs, self.max_records)
         safe_recs = torch.where(valid, recs, sink)
         prev = self._pending_buf.index_select(0, safe_recs)
-        wm = self.commit_watermark if watermark is None else watermark
-        base = torch.where(prev >= wm, torch.zeros_like(prev), prev)
+        if watermark is not None:
+            flushed = prev >= watermark
+        elif self._per_slot_watermark:
+            slot_wm = self._watermark_buf.index_select(0, safe_recs)
+            flushed = prev >= slot_wm
+            upgraded_wm = torch.where(flushed, torch.full_like(slot_wm, self.watermark_value), slot_wm)
+            self._watermark_buf.index_copy_(0, safe_recs, upgraded_wm)
+        else:
+            flushed = prev >= self._scalar_watermark
+        base = torch.where(flushed, torch.zeros_like(prev), prev)
         updated = base + acc
         clamped_acc = torch.clamp(acc, min=1)
         self._pending_buf.index_copy_(0, safe_recs, updated)
@@ -522,6 +595,8 @@ class WatermarkPendingTracker:
             idx = torch.tensor(clear_recs, dtype=torch.long, device=self.device)
             self._pending_buf.index_fill_(0, idx, 0)
             self._last_accepted_buf.index_fill_(0, idx, 1)
+            if self._per_slot_watermark:
+                self._watermark_buf.index_copy_(0, idx, self._init_wm_template.index_select(0, idx))
             if live_slots is not None:
                 dead = [r for r in clear_recs if r not in live_slots]
                 if dead:
@@ -541,6 +616,8 @@ class WatermarkPendingTracker:
         flushed = self.flush_all(layers, self.slot_page, all_recs, live_slots=live_slots)
         self._pending_buf.zero_()
         self._last_accepted_buf.fill_(1)
+        if self._per_slot_watermark:
+            self._watermark_buf.copy_(self._init_wm_template)
         if live_slots is not None:
             dead = [r for r in range(self.max_records) if r not in live_slots]
             if dead:
@@ -663,6 +740,10 @@ def _op_accepts_commit_watermark(op: Any) -> bool:
     return "commit_watermark" in sig.parameters or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
+
+
+def _op_supports_per_slot_watermark(op: Any) -> bool:
+    return bool(getattr(op, "supports_per_slot_watermark", False))
 
 
 def _op_supported_checkpoint_dtypes(op: Any) -> tuple[torch.dtype, ...]:
@@ -874,6 +955,7 @@ class MegaKdnBinding:
         self.channel_first = channel_first
         self.effective_commit_watermark = int(effective_commit_watermark)
         self._pass_commit_watermark = _op_accepts_commit_watermark(op)
+        self.supports_per_slot_watermark = _op_supports_per_slot_watermark(op)
         self._supported_checkpoint_dtypes = _op_supported_checkpoint_dtypes(op)
         device = w_fb.device
         self.commit_watermark = torch.tensor(
@@ -1047,7 +1129,7 @@ class MegaKdnBinding:
         attn_metadata: Any,
     ) -> int:
         """Fold any accumulated multi-step lazy records and conv offsets before standard KDA fallback."""
-        if attn_metadata is None or self.effective_commit_watermark <= 1:
+        if attn_metadata is None or self.effective_commit_watermark < 1:
             return 0
         if getattr(attn_metadata, "_megakdn_deferred_commit", False):
             attn_metadata._megakdn_deferred_commit = False
@@ -1170,7 +1252,14 @@ class MegaKdnBinding:
 
         md_wm = getattr(md, "commit_watermark", None)
         if md_wm is not None:
-            if not isinstance(md_wm, torch.Tensor) or md_wm.dtype != torch.int32 or md_wm.numel() < 1:
+            if (
+                not isinstance(md_wm, torch.Tensor)
+                or md_wm.dtype != torch.int32
+                or md_wm.ndim != 1
+                or md_wm.numel() < 1
+            ):
+                return False
+            if md_wm.numel() > 1 and not self.supports_per_slot_watermark:
                 return False
 
         records = getattr(layer, "recoverssm_records", None)

@@ -1535,6 +1535,10 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
                             f"local_block_count={len(local_group_block_ids)}."
                         )
                     remote_state_block_id = remote_group_block_ids[0]
+                elif len(remote_group_block_ids) == 1:
+                    # Producer normalized Mamba state blocks to the single terminal prefill block
+                    # (e.g. Prefill runs mamba_cache_mode="align" while Decode disables prefix caching).
+                    remote_state_block_id = remote_group_block_ids[0]
                 else:
                     transfer_block_idx = len(remote_group_block_ids) - self.num_speculative_tokens - 1
                     if transfer_block_idx < 0:

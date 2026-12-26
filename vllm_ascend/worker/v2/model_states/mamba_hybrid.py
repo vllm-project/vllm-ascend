@@ -674,7 +674,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             can_replay_megakdn = bool(
                 is_full_graph
                 and binding is not None
-                and eff_wm > 1
+                and eff_wm >= 1
                 and num_spec > 0
                 and num_prefills == 0
                 and num_decodes == 0

@@ -206,11 +206,11 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         self._megakdn_tracker = None
         from vllm_ascend.models.glm5next.megakdn import (
             WatermarkPendingTracker,
-            can_use_watermark_lazy_commit,
+            can_use_megakdn_deferred_commit,
             clamp_watermark,
         )
 
-        if can_use_watermark_lazy_commit(vllm_config):
+        if can_use_megakdn_deferred_commit(vllm_config):
             from vllm_ascend.ascend_config import get_ascend_config
 
             num_spec = int(vllm_config.speculative_config.num_speculative_tokens)
@@ -248,8 +248,14 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
             return layers, None, 1
         eff_wm = min(int(getattr(b, "effective_commit_watermark", 1)) for b in bindings)
         tracker = getattr(self, "_megakdn_tracker", None)
-        if tracker is not None and eff_wm >= 1 and tracker.watermark_value != eff_wm:
-            tracker.set_watermark(eff_wm)
+        if tracker is not None and eff_wm >= 1:
+            if tracker.watermark_value != eff_wm:
+                tracker.set_watermark(eff_wm)
+            want_per_slot = eff_wm >= 4 and all(getattr(b, "supports_per_slot_watermark", False) for b in bindings)
+            if want_per_slot and not tracker.per_slot_watermark:
+                tracker.enable_per_slot_watermark()
+            elif not want_per_slot and tracker.per_slot_watermark:
+                tracker.disable_per_slot_watermark()
         return layers, bindings[0], eff_wm
 
     def _attach_megakdn_metadata(self, metadata):
@@ -257,7 +263,7 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         if tracker is None:
             return metadata
         layers, binding, eff_wm = self._get_megakdn_group_state()
-        if binding is None or eff_wm <= 1:
+        if binding is None or eff_wm < 1:
             if tracker._has_unflushed and layers:
                 tracker.flush_active(layers)
             return metadata
