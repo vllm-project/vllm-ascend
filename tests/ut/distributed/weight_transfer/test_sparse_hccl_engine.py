@@ -160,3 +160,19 @@ def test_checkpoint_loader_view_rejects_unsupported_expert_storage(monkeypatch, 
         layer.w13_weight = layer.w2_weight = torch.nn.Parameter(torch.zeros(2, 3, 4))
     with pytest.raises(NotImplementedError), _checkpoint_weight_loader_view(layer):
         pytest.fail("unsupported layout entered")
+
+
+@pytest.mark.parametrize("rank_offset", [0, 2, True])
+def test_init_rejects_non_single_source_rank_offset(rank_offset):
+    engine = object.__new__(SparseHCCLWeightTransferEngine)
+    engine.parallel_config = SimpleNamespace(pipeline_parallel_size=1, enable_eplb=False)
+    engine.model_config = SimpleNamespace(quantization=None)
+    engine.model = torch.nn.Module()
+    with (
+        patch(
+            "vllm_ascend.distributed.weight_transfer.sparse_hccl_engine.HCCLWeightTransferEngine.init_transfer_engine"
+        ) as initialize,
+        pytest.raises(ValueError, match="rank_offset=1"),
+    ):
+        engine.init_transfer_engine(SimpleNamespace(rank_offset=rank_offset))
+    initialize.assert_not_called()

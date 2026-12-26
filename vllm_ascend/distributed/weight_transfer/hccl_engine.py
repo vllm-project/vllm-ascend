@@ -2,14 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HCCL adapters for upstream vLLM's dense NCCL weight-transfer engines.
 
-Reload lifecycle, multi-source broadcast planning (`trainer_init`,
+Reload lifecycle, multi-source broadcast planning (``trainer_init``,
 ``_broadcast_plan``, ``send_weights``, ``_send_update``), metadata checks and
 the worker init payload stay upstream. Only NPU operations, the HCCL rendezvous
 and the legacy per-update packed wire parameters are local. The packed
 producer/consumer and the layerwise cross-chunk behaviour are unchanged.
 """
 
-from contextlib import suppress
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -31,6 +31,7 @@ from vllm.distributed.weight_transfer.packed_tensor import (
 from vllm.distributed.weight_transfer.packed_tensor import (
     chunks as packed_chunks,
 )
+from vllm.logger import logger
 
 from vllm_ascend.distributed.weight_transfer import hccl_common
 from vllm_ascend.distributed.weight_transfer.hccl_common import (
@@ -56,6 +57,9 @@ class HCCLTrainerInitInfo(NCCLTrainerInitInfo):
 
     def __post_init__(self) -> None:
         _validate_packed_params(self)
+        # Temporary guard until PR #28174 adds dense HCCL use_load_plan support.
+        if self.use_load_plan:
+            raise NotImplementedError("HCCL weight transfer does not support use_load_plan")
 
 
 @dataclass
@@ -96,16 +100,27 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         from "left to the update", which is what legacy trainers rely on.
         """
         self.shutdown()
-        # v0.32 has no metadata cache in the parent; assign a fresh dict rather
-        # than calling clear() so SparseHCCLWeightTransferEngine can delegate
-        # here without having run NCCLWeightTransferEngine.__init__.
+        # Assign a fresh dict rather than calling clear() so
+        # SparseHCCLWeightTransferEngine can delegate here without having run
+        # NCCLWeightTransferEngine.__init__.
         self._last_update_info = {}
-        if init_info.rank_offset < 1:
-            raise ValueError(f"HCCL weight transfer requires rank_offset >= 1, got {init_info.rank_offset}")
-        if init_info.world_size <= init_info.rank_offset:
+        # Temporary guard until PR #28174 adds dense HCCL use_load_plan support.
+        if init_info.use_load_plan:
+            raise NotImplementedError("HCCL weight transfer does not support use_load_plan")
+        if (
+            isinstance(init_info.rank_offset, bool)
+            or not isinstance(init_info.rank_offset, int)
+            or init_info.rank_offset < 1
+        ):
+            raise ValueError(f"HCCL weight transfer requires integer rank_offset >= 1, got {init_info.rank_offset!r}")
+        if (
+            isinstance(init_info.world_size, bool)
+            or not isinstance(init_info.world_size, int)
+            or init_info.world_size <= init_info.rank_offset
+        ):
             raise ValueError(
-                f"HCCL weight transfer world_size ({init_info.world_size}) must exceed "
-                f"rank_offset ({init_info.rank_offset}) so at least one worker joins"
+                f"HCCL weight transfer world_size ({init_info.world_size!r}) must be an integer exceeding "
+                f"rank_offset ({init_info.rank_offset!r}) so at least one worker joins"
             )
         self._init_info = init_info
         self.rank_offset = init_info.rank_offset
@@ -191,6 +206,9 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
                     weight = torch.empty(shape, dtype=getattr(torch, dtype), device=self.device)
                     self.model_update_group.broadcast(weight, src=src, stream=torch.npu.current_stream())
                     self.model.load_weights([(name, weight)])
+                    # Allocation, broadcast, load_weights, and release stay on current_stream
+                    # (FIFO stream order), matching upstream NCCLWeightTransferEngine without
+                    # per-tensor host sync while releasing each buffer before the next empty().
                     del weight
 
     def update_weights(self, update_info: dict[str, Any]) -> None:
@@ -261,8 +279,7 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             super().send_weights()
         except BaseException:
             self._state = "failed"
-            with suppress(Exception):
-                self._release_group()
+            self._release_group()
             raise
 
     def _broadcast(self, meta: list[ParamMeta], src: int) -> None:
@@ -342,8 +359,15 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         # HCCL counterpart of NCCLTrainerWeightTransferEngine.shutdown: close
         # the communicator explicitly before dropping the reference.
         group, self.model_update_group = getattr(self, "model_update_group", None), None
-        if group is not None:
+        if group is None:
+            return
+        in_exception = sys.exc_info()[0] is not None
+        try:
             group.close()
+        except Exception:
+            if not in_exception:
+                raise
+            logger.warning("Failed to close HCCL communicator during error cleanup", exc_info=True)
 
     def shutdown(self) -> None:
         self._state = "closed"

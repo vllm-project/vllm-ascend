@@ -449,7 +449,9 @@ def test_worker_metadata_is_per_model_and_cleared_on_reinit():
     "rank_offset,world_size,match",
     [
         (0, 2, "rank_offset >= 1"),
-        (2, 2, "must exceed rank_offset"),
+        (True, 2, "rank_offset >= 1"),
+        (2, 2, "exceeding rank_offset"),
+        (1, True, "exceeding rank_offset"),
     ],
 )
 def test_worker_init_validates_rank_offset_and_world_size(rank_offset, world_size, match):
@@ -681,3 +683,88 @@ def test_trainer_discard_packed_reuses_single_buffer_and_skips_empty_chunks():
         engine._discard([ParamMeta("only_empty", torch.float32, (0,), owners=(0,))], src=0)
     assert recorded == []
     stream.synchronize.assert_not_called()
+
+
+def test_trainer_discard_requires_group_and_syncs_each_unpacked_param():
+    engine = _trainer(sender=False)
+    engine.device = torch.device("cpu")
+    meta = [
+        ParamMeta("a", torch.float32, (2,), owners=(0,)),
+        ParamMeta("b", torch.float32, (3,), owners=(0,)),
+    ]
+    with pytest.raises(RuntimeError, match="not initialized"):
+        engine._discard(meta, src=0)
+
+    engine.model_update_group = MagicMock(rank=1)
+    engine.packed = False
+    stream = MagicMock()
+    npu_stub = SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda: stream)
+    with patch.object(torch, "npu", npu_stub, create=True):
+        engine._discard(meta, src=0)
+    assert [c.kwargs["src"] for c in engine.model_update_group.broadcast.call_args_list] == [0, 0]
+    assert all(c.kwargs["stream"] is stream for c in engine.model_update_group.broadcast.call_args_list)
+    assert stream.synchronize.call_count == 2
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+def test_trainer_send_weights_multi_source_round_trip(rank):
+    source = MagicMock()
+    source.metadata = _two_stage_meta()
+    source.iter_full.return_value = (
+        [("stage0.weight", torch.ones(2))] if rank == 0 else [("stage1.weight", torch.ones(3))]
+    )
+    engine = HCCLTrainerWeightTransferEngine(
+        client=MagicMock(),
+        source=source,
+        is_sender=(rank == 0),
+        rank=rank,
+        device=torch.device("cpu"),
+        packed=False,
+    )
+    engine.model_update_group = MagicMock(rank=0 if rank == 0 else 1)
+    engine.client.is_paused.return_value = True
+    stream = MagicMock()
+    npu_stub = SimpleNamespace(
+        device=lambda _: nullcontext(),
+        current_stream=lambda: stream,
+        is_available=lambda: False,
+    )
+    with patch.object(torch, "npu", npu_stub, create=True):
+        engine.send_weights()
+
+    assert [c.kwargs["src"] for c in engine.model_update_group.broadcast.call_args_list] == [0, 1]
+    if rank == 0:
+        payloads = [c.args[0] for c in engine.client.update_weights.call_args_list]
+        assert len(payloads) == 2
+        assert payloads[0]["names"] == ["stage0.weight"]
+        assert "src" not in payloads[0]
+        assert payloads[1]["names"] == ["stage1.weight"]
+        assert payloads[1]["src"] == 1
+    else:
+        engine.client.update_weights.assert_not_called()
+
+
+def test_release_group_preserves_original_error_but_raises_on_direct_shutdown():
+    engine = _trainer()
+    group = MagicMock()
+    group.close.side_effect = RuntimeError("close boom")
+    engine.model_update_group = group
+    with pytest.raises(RuntimeError, match="close boom"):
+        engine.shutdown()
+    assert engine.model_update_group is None
+
+    source = MagicMock()
+    source.implements_iter_full.return_value = True
+    source.metadata = [ParamMeta("w", torch.float32, (1,), owners=(0,))]
+    client = MagicMock()
+    client.is_paused.return_value = True
+    client.init_weight_transfer_engine.side_effect = RuntimeError("worker refused")
+    init_group = MagicMock()
+    init_group.close.side_effect = RuntimeError("close boom")
+    info = HCCLTrainerInitInfo(rank=0, master_address="host", master_port=1234, world_size=2)
+    with (
+        patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init", return_value=init_group),
+        pytest.raises(RuntimeError, match="worker refused"),
+    ):
+        HCCLTrainerWeightTransferEngine.trainer_init(info, client=client, source=source)
+    init_group.close.assert_called_once_with()
