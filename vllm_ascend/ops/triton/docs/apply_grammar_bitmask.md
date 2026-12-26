@@ -10,7 +10,8 @@
 - `bitmask` 使用 INT32 压缩存储，每个 INT32 表示连续 32 个 token 的允许/禁止状态。
 
 - `logits_indices` 用于建立 grammar bitmask 行与实际 logits 行之间的映射：
-  `logits_indices[i]` 表示第 `i` 行 bitmask 应作用到哪一行 logits。
+  `req, pos = divmod(logits_indices[i], MASK_STRIDE)`，目标行是 `cu_num_logits[req] + pos`。
+  当目标行超出该请求的有效范围时跳过。
 
 - 计算公式：
 
@@ -30,22 +31,21 @@
   \right]
   $$
 
-  最终：
+  设 $j$ 为第 $r$ 行 bitmask 对应的有效 logits 行。
 
   $$
-  logits_{logits\_indices[r],v}
+  logits_{j,v}
   =
   \begin{cases}
-  logits_{logits\_indices[r],v}, & allowed_{r,v}=1 \\
+  logits_{j,v}, & allowed_{r,v}=1 \\
   -\infty, & allowed_{r,v}=0
   \end{cases}
   $$
 
 - 算法流程：
 
-  1. **Logical task 划分**：upstream 按
-     `(num_masks, ceil(vocab_size / BLOCK_SIZE))` 构造 logical grid，每个 logical
-     task 负责一行 bitmask 中一个 `BLOCK_SIZE` 宽度的 vocab block。
+  1. Ascend 启动端根据选定的 `BLOCK_SIZE` 重新计算每行的块数
+     `ceil(vocab_size / BLOCK_SIZE)`。每个任务处理一行 bitmask 的一个词表块。
 
   2. **VectorCore 均分任务**：Ascend NPU 上根据可用 VectorCore 数量确定实际 launch
      grid，并将所有 logical task 尽可能平均分配到各 Triton program，每个 program
@@ -54,28 +54,29 @@
   3. **Bitmask 解包**：每次加载对应 vocab block 的 packed INT32 bitmask，通过按位与
      判断每个 token 对应 bit 是否为 0。
 
-  4. **应用掩码**：仅对 bit 为 0 的 token 写入 `-inf`；bit 为 1 的位置不写回，保持
-     原始 logits 不变。
+  4. **应用掩码**：对有效位置，按 bit 选择原始 logit 或 `-inf` 并写回。
 
 ## 参数说明
 
 | 参数名 | 输入/输出/属性 | 描述 | 数据类型 | 数据格式 |
 |:--------|:----------------|:------|:---------|:---------|
-| logits | 输入/输出 | 二维 `[num_logits, vocab_size]` logits 张量。根据 grammar bitmask 原地将禁止 token 对应位置写为 `-inf`。 | BFLOAT16 | ND |
-| logits_indices | 输入 | 一维 `[num_masks]` 映射表。`logits_indices[i]` 指定第 `i` 行 bitmask 对应的 logits 行。 | INT32 | ND |
+| logits | 输入/输出 | 二维 `[num_logits, vocab_size]` logits 张量。根据 grammar bitmask 原地将禁止 token 对应位置写为 `-inf`。 | BFLOAT16、FLOAT16、FLOAT32 | ND |
+| logits_indices | 输入 | 一维 `[num_masks]` 映射表。每个元素编码请求编号和位置。 | INT32 | ND |
+| cu_num_logits | 输入 | 每个请求的 logits 行起始偏移，末项是总行数。 | INT32 | ND |
+| MASK_STRIDE | 属性 | 每个请求对应的掩码位置数。 | INT | - |
 | bitmask | 输入 | 二维 `[num_masks, ceil(vocab_size / 32)]` packed grammar bitmask，每个 INT32 保存连续 32 个 token 的允许/禁止状态。 | INT32 | ND |
 | vocab_size | 属性 | 实际词表大小，用于限制最后一个 vocab block 的有效范围。 | INT | - |
-| BLOCK_SIZE | 属性 | 每个 logical task 负责的 vocab block 大小。当前 A2/A3 验证配置为 `8192`。 | INT | - |
+| BLOCK_SIZE | 属性 | 词表分块宽度。默认值 `8192` 允许自动加宽，其他值保持不变。 | INT | - |
 
 ## 约束说明
 
-- `logits` 必须为二维张量，当前业务验证数据类型为 BFLOAT16。
+- `logits` 必须为二维张量，最后一维为词表。
 
 - `logits` 最后一维 vocab 维度必须连续，即 `stride(1) == 1`。
 
 - `logits_indices` 必须为一维 INT32 tensor，长度等于 `bitmask.shape[0]`。
 
-- `logits_indices[i]` 必须为合法的 logits 行下标。
+- `MASK_STRIDE` 必须为正，`logits_indices[i] // MASK_STRIDE` 必须为合法的请求下标。
 
 - `bitmask` 必须为二维 INT32 tensor，其第二维至少满足：
 
@@ -96,8 +97,8 @@
 
 - 最后一个 vocab block 不足 `BLOCK_SIZE` 时，通过 `block_offset < vocab_size` 做越界保护。
 
-- 当前 A2/A3 验证配置中 `BLOCK_SIZE=8192`，每个 logical task 直接处理完整 8192-token
-  vocab block，不再额外使用 `BLOCK_SIZE_SUB` 二次切分。
+- 默认分块按 UB 容量估算可选宽度，向下对齐到 32 字节的压缩掩码。仅当最忙的 program
+  迭代次数减少时才加宽。
 
 - Ascend NPU 上实际 launch grid 根据 VectorCore 数量确定：
 
@@ -109,8 +110,8 @@
 
 - 当前实现使用 `multibuffer=False`。
 
-- 当前 PR 的功能与性能验证范围为 Ascend A2 / A3；Ascend 950PR&950DT 系列产品的进一步 grid / tile 优化不在
-  当前 PR 范围内。
+- `vocab_size` 和 `total_tasks` 是运行时参数。每行块数、`BLOCK_SIZE` 和 `MASK_STRIDE`
+  为编译期常量，网格大小通过 `tl.num_programs(0)` 读取。
 
 - 当前重点业务 shape：
 
@@ -123,10 +124,15 @@
   cu_num_logits.dtype  = INT32
   bitmask.shape        = [64, 4748]
   bitmask.dtype        = INT32
-  BLOCK_SIZE           = 8192
+  BLOCK_SIZE           = 8192  # requested default
   ```
 
-- 图模式支持情况：待补充。
+## JIT 预热
+
+当 `kernel_config.enable_jit_warmup` 开启时，使用 Triton 的 MRV2 结构化输出 worker 在图捕获前
+按请求数 `1..max_num_seqs` 和 `MASK_STRIDE` 计算可达的块宽，每个宽度只预热一次。
+预热使用模型配置的 `head_dtype` 和词表长度，与运行时共用分块逻辑。
+关闭预热、改变数据类型或显式传入非默认块宽时，首次调用可能触发编译。
 
 ## 调用示例
 
@@ -142,7 +148,7 @@ num_reqs = 16
 logits_per_req = 4
 vocab_size = 151936
 block_size = 8192
-mask_stride = 8  # must exceed the largest packed position
+mask_stride = logits_per_req
 bitmask_words = (vocab_size + 31) // 32
 
 logits = torch.randn(
