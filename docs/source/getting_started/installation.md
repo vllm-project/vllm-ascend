@@ -186,7 +186,7 @@ COMPILE_CUSTOM_KERNELS=0 SOC_VERSION=ascend910b1 \
 ```
 
 - `COMPILE_CUSTOM_KERNELS=0` skips building the native extensions and custom operators. These components are enabled by default for a normal NPU installation.
-- `SOC_VERSION` supplies the package's target hardware without querying `npu-smi`. Use `ascend910b1` for A2, `ascend910_9391` for A3, `ascend310p1` for Atlas 300I Duo / Atlas 200I Pro, or `ascend950dt_9582` for 950DT Products. This selects build metadata; it does not emulate an NPU.
+- `SOC_VERSION` supplies the package's target hardware without querying `npu-smi`. Use `ascend910b1` for A2, `ascend910_9391` for A3, `ascend310p1` for Atlas 300I Duo / Atlas 200I Pro, or `ascend950dt_9582` for 950DT Products. This selects build metadata; it does not emulate an NPU. If it is unset and `npu-smi` is unavailable, a build with `COMPILE_CUSTOM_KERNELS=0` logs a warning and records the default `ascend910b1` (A2) instead of failing, so set it explicitly when you want the package metadata to name a different target.
 - `--no-build-isolation` uses the packaging tools installed in this virtual environment instead of installing the full `pyproject.toml` build requirements.
 - `--no-deps` skips runtime dependencies from `requirements.txt`. Do not install those dependencies for this packaging-only check.
 
