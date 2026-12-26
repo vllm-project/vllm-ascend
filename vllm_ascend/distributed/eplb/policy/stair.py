@@ -20,6 +20,7 @@ import numpy.typing as npt
 import torch
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
+from vllm.logger import logger
 
 from vllm_ascend import ascend_config
 from vllm_ascend.ascend_config import StairConfig
@@ -256,7 +257,14 @@ class StairEplbPolicy(AbstractEplbPolicy):
         if config is None:
             active = ascend_config._ASCEND_CONFIG
             stair_cfg = getattr(getattr(active, "eplb_config", None), "stair_config", None)
-            config = stair_cfg if stair_cfg is not None else StairConfig()
+            if stair_cfg is None:
+                logger.debug(
+                    "Active ascend_config has no stair_config (initialized=%s); falling back to default StairConfig().",
+                    active is not None,
+                )
+                config = StairConfig()
+            else:
+                config = stair_cfg
         self.config = config
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None

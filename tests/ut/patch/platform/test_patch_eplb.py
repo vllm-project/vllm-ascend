@@ -1256,7 +1256,11 @@ def test_static_weight_loading_patches_filter_mapping_and_loader():
 
 
 def test_upstream_eplb_state_creates_default_stair_policy(monkeypatch):
+    from vllm_ascend.distributed.eplb.policy import stair as stair_module
+
     monkeypatch.setattr(eplb_state_module, "CpuGpuEvent", MagicMock)
+    debug_mock = MagicMock()
+    monkeypatch.setattr(stair_module.logger, "debug", debug_mock)
     with _npu_parallel_config_platform():
         parallel_config = ParallelConfig(
             tensor_parallel_size=2,
@@ -1272,11 +1276,13 @@ def test_upstream_eplb_state_creates_default_stair_policy(monkeypatch):
     default_state = EplbState(parallel_config, torch.device("cpu"))
     assert isinstance(default_state.policy, StairEplbPolicy)
     assert default_state.policy.config == StairConfig()
+    assert debug_mock.call_count == 1
 
     monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", SimpleNamespace(eplb_config=None))
     partial_stub_state = EplbState(parallel_config, torch.device("cpu"))
     assert isinstance(partial_stub_state.policy, StairEplbPolicy)
     assert partial_stub_state.policy.config == StairConfig()
+    assert debug_mock.call_count == 2
 
     custom_stair = StairConfig(load_window_bins=32)
     monkeypatch.setattr(
@@ -1287,3 +1293,4 @@ def test_upstream_eplb_state_creates_default_stair_policy(monkeypatch):
     configured_state = EplbState(parallel_config, torch.device("cpu"))
     assert isinstance(configured_state.policy, StairEplbPolicy)
     assert configured_state.policy.config is custom_stair
+    assert debug_mock.call_count == 2

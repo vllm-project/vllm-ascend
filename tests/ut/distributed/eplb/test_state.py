@@ -92,6 +92,7 @@ def test_result_readiness_defers_incomplete_transfer(monkeypatch):
 
 
 def test_configured_policy_keeps_upstream_registry_unchanged():
+    # "stair" may already be registered in EPLB_POLICIES by patch_eplb.
     before = dict(upstream_eplb_state.EPLB_POLICIES)
     policy = StairEplbPolicy(StairConfig())
     state = AscendEplbState.__new__(AscendEplbState)
