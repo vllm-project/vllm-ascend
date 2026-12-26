@@ -3,10 +3,32 @@
 from __future__ import annotations
 
 import sys
+from functools import wraps
 from math import lcm
 
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
+from vllm.v1.core.sched.scheduler import Scheduler
+
+_native_scheduler_init = Scheduler.__init__
+
+
+@wraps(_native_scheduler_init)
+def _init_scheduler(self, *args, **kwargs):
+    _native_scheduler_init(self, *args, **kwargs)
+    if not getattr(self, "mamba_partial_cache_hit", False) or self.cache_config.prefix_match_unit is not None:
+        return
+
+    from vllm_ascend.models.qwen4_exp.cache_config import preserve_qsa_prefill_boundaries
+
+    if preserve_qsa_prefill_boundaries(self.vllm_config, self.kv_cache_config):
+        # Keep the cache managers' fine-grained lookup and copy-on-write.
+        # Only the scheduler's extra Mamba stops are layout-induced here.
+        self.mamba_partial_cache_hit = False
+        self.mamba_shared_prefix_checkpoint = False
+
+
+Scheduler.__init__ = _init_scheduler
 
 
 class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):

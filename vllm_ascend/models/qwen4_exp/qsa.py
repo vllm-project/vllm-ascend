@@ -124,7 +124,7 @@ from .c8_formats import (
     uses_qsa_int8_c8_target_layers,
     validate_qsa_format_hardware_support,
 )
-from .cache_config import is_qsa_hisparse_enabled
+from .cache_config import is_qsa_hisparse_enabled, use_qsa_group_alignment
 from .capabilities import use_qsa_hotpath
 from .gbsa import (
     C8_PROBABILITY_QUANT_SCALE,
@@ -2147,6 +2147,7 @@ class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompre
             not getattr(vllm_config.cache_config, "user_specified_block_size", False)
             and getattr(parallel, "decode_context_parallel_size", 1) == 1
         )
+        self.align_qsa_group = use_qsa_group_alignment(vllm_config)
         self._aligned_block_size: int | None = None
         super().__init__(vllm_config=vllm_config, **kwargs)
 
@@ -2154,9 +2155,11 @@ class AscendQSACompressedKeyCache(_QSAIndexerCacheBinding, qsa_indexer.QSACompre
         return _align_compressed_key_kv_cache_config(self, super().get_kv_cache_config(vllm_config), vllm_config)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
-        # The indexer sets its final dtype after cache construction. Require
-        # the same alignment on both PD roles before hybrid cache sizing.
+        # The indexer sets its final dtype after cache construction. With
+        # prefix caching, defer alignment until after GDN block negotiation.
         if self.auto_page128 and self.dtype == torch.int8 and self.compress_ratio == GBSA_COMPRESS_RATIO:
+            if self.align_qsa_group:
+                return AscendQSACompressedKeyBackend
             return AscendQSAInt8Page128Backend
         block_size = self._aligned_block_size or self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:

@@ -590,3 +590,38 @@ def test_hybrid_coordinator_truncates_every_full_attention_group() -> None:
 
     assert hit_length == 6
     assert [len(blocks) for blocks in hit_blocks] == [2, 1, 2]
+
+
+@pytest.mark.parametrize(("match_unit", "expected_tail"), [(None, 895), (384, 768)])
+def test_qsa_page_alignment_keeps_gdn_tail(monkeypatch, match_unit, expected_tail):
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    from vllm_ascend.patch.platform import patch_kv_cache_coordinator as patch
+
+    cache = SimpleNamespace(
+        enable_prefix_caching=True, user_specified_block_size=False, block_size=1152, prefix_match_unit=match_unit
+    )
+    compressed = MLAAttentionSpec(block_size=1536, num_kv_heads=1, head_size=132, dtype=torch.int8, tokens_per_state=4)
+    groups = [
+        KVCacheGroup.from_layers({"a.indexer.compressed_key_cache": FullAttentionManager.layer_config(compressed)}),
+        KVCacheGroup.from_layers(
+            {"state": MambaManager.layer_config(replace(MAMBA_SPEC, block_size=1152), enable_prefix_caching=True)}
+        ),
+    ]
+    scheduler = SimpleNamespace(
+        vllm_config=SimpleNamespace(cache_config=cache),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        cache_config=cache,
+        mamba_partial_cache_hit=True,
+        mamba_shared_prefix_checkpoint=True,
+        mamba_has_prefill_checkpoint_blocks=False,
+        num_hash_lookahead_tokens=1,
+        block_size=4608,
+        hash_block_size=384,
+    )
+    monkeypatch.setattr(patch, "_native_scheduler_init", lambda self: None)
+    patch._init_scheduler(scheduler)
+    request = SimpleNamespace(
+        num_computed_tokens=130176, num_prompt_tokens=131071, num_tokens=131071, shared_prefix_boundary=0
+    )
+    assert Scheduler._mamba_block_aligned_split(scheduler, request, 895) == expected_tail

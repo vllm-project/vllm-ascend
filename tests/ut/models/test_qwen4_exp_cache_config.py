@@ -1306,6 +1306,50 @@ def test_int8_indexer_page_negotiation(role, explicit_size, dcp_size, keys_per_p
     assert kernel_size // cache.compress_ratio == keys_per_page
 
 
+@pytest.mark.parametrize(
+    ("role", "explicit", "dtype", "expected_size"),
+    [
+        ("kv_producer", False, torch.int8, 1536),
+        ("kv_consumer", False, torch.int8, 1536),
+        ("kv_producer", True, torch.int8, 1152),
+        ("kv_consumer", False, torch.bfloat16, 1152),
+    ],
+)
+def test_qsa_prefix_cache_group_alignment(role, explicit, dtype, expected_size):
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_ascend.models.qwen4_exp import qsa
+
+    transfer = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role)
+    groups, config = _qsa_page_test_config(1152, user_specified_block_size=explicit, kv_transfer_config=transfer)
+    config.cache_config.enable_prefix_caching = True
+    specs = {name: group.kv_cache_spec for group in groups for name in group.layer_names}
+    for name in groups[2].layer_names:
+        specs[name] = replace(specs[name], dtype=dtype, head_size=132)
+    cache = qsa.AscendQSACompressedKeyCache(
+        head_size=132,
+        dtype=dtype,
+        prefix=groups[2].layer_names[0],
+        cache_config=config.cache_config,
+        compress_ratio=4,
+        vllm_config=config,
+    )
+    backend = cache.get_attn_backend()
+    assert backend.supports_block_size(1152)
+
+    def group_layers(_, layers):
+        return [KVCacheGroupSpec([name], spec) for name, spec in layers.items()]
+
+    planned = get_qwen4_exp_kv_cache_groups(config, specs, group_layers)
+    assert planned is not None
+    layouts = {name: group.kv_cache_spec.block_size for group in planned for name in group.layer_names}
+    assert config.cache_config.block_size == layouts[groups[3].layer_names[0]] == 1152
+    assert layouts[groups[1].layer_names[0]] == 8
+    assert {layouts[name] for group in (groups[0], groups[2]) for name in group.layer_names} == {expected_size}
+    assert specs[groups[2].layer_names[0]].block_size == 1152
+    assert select_common_block_size(expected_size, [backend]) // 4 == (128 if expected_size == 1536 else 32)
+
+
 def test_large_page_gate_accepts_config_without_kv_transfer_field() -> None:
     # Upstream UT fixtures build SimpleNamespace configs that only carry
     # cache_config and compilation_config; a missing kv_transfer_config must

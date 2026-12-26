@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Final
 
 import regex as re
+import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -30,7 +31,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
-from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
+from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_COMPRESS_RATIO, GBSA_PAGE_SIZE
 
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
 QSA_MAIN: Final = "qsa_main"
@@ -481,6 +482,38 @@ def get_qwen4_exp_pool_bytes_per_block(
     return sum(round_up(page_size, _CACHE_BANK_ALIGNMENT) for page_size, _ in slots) or None
 
 
+def use_qsa_group_alignment(vllm_config: VllmConfig) -> bool:
+    cache = getattr(vllm_config, "cache_config", None)
+    parallel = getattr(vllm_config, "parallel_config", None)
+    return (
+        getattr(cache, "enable_prefix_caching", False)
+        and not getattr(cache, "user_specified_block_size", False)
+        and getattr(parallel, "decode_context_parallel_size", 1) == 1
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+        and getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is None
+    )
+
+
+def preserve_qsa_prefill_boundaries(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> bool:
+    """Ignore sub-block stops only when QSA alone lowered the default hash stride."""
+    if not use_qsa_group_alignment(vllm_config):
+        return False
+    block_size = vllm_config.cache_config.block_size
+    aligned = False
+    for group in kv_cache_config.kv_cache_groups:
+        if not group.prefix_cacheable or group.block_size == block_size:
+            continue
+        if not any(
+            name.endswith(_QSA_ROLE_SUFFIXES[QSA_COMPRESSED])
+            and spec.dtype == torch.int8
+            and get_kv_cache_compression_ratio(spec) == GBSA_COMPRESS_RATIO
+            for name, spec in group.kv_cache_specs.items()
+        ):
+            return False
+        aligned = True
+    return aligned
+
+
 def get_qwen4_exp_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
@@ -546,6 +579,21 @@ def get_qwen4_exp_kv_cache_groups(
                 compact = compact_specs.get(group.layer_names[0], spec)
                 unpadded_groups.append(replace(group, kv_cache_spec=compact))
         groups = unpadded_groups
+    # Main KV and compressed keys share one block table. Round only that
+    # composite group's blocks to a whole number of 128-key indexer pages.
+    # Leave cache_config.block_size and GDN checkpoint boundaries unchanged.
+    main, compressed, _ = owners
+    if use_qsa_group_alignment(vllm_config) and all(
+        compact_specs[name].dtype == torch.int8
+        and get_kv_cache_compression_ratio(compact_specs[name]) == GBSA_COMPRESS_RATIO
+        for name in compressed
+    ):
+        page_tokens = math.lcm(
+            GBSA_PAGE_SIZE * GBSA_COMPRESS_RATIO, getattr(vllm_config.cache_config, "prefix_match_unit", None) or 1
+        )
+        for name in main | compressed:
+            spec = compact_specs[name]
+            compact_specs[name] = replace(spec, block_size=round_up(spec.block_size, page_tokens))
     groups = _merge_qsa_composite_groups(groups, compact_specs, *owners)
     groups = _merge_mamba_state_groups(groups, len(owners[0]))
     logger.info(

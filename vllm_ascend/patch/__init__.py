@@ -280,6 +280,9 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
+#   Preserve GDN prefill boundaries when only the QSA indexer changes the
+#   hash stride. Remove the Scheduler hook once the upstream scheduler
+#   accepts checkpoint alignment independently of cache hash granularity.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
