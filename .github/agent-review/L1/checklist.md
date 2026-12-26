@@ -131,4 +131,11 @@ IDs (`L1#slug`) so agent findings can cite them.
   (5) pure wiring tests whose only substance is `mock.assert_called_once_with(...)`
   instead of asserting observable behavior;
   (6) test volume disproportionate to a small change (e.g. a separate test
-  class per attribute, config field, or review round).
+  class per attribute, config field, or review round);
+  (7) degenerate or redundant parameterized matrices where distinct cases
+  collapse to identical inputs, vary parameters the code does not branch on,
+  or duplicate assertions already covered after a rebase.
+  Also flag production signature widenings or compatibility fallbacks (for
+  example, adding `| None = None`) introduced solely to satisfy loose or
+  outdated unit tests when upstream and runtime callers guarantee the value —
+  update or prune obsolete tests instead.
