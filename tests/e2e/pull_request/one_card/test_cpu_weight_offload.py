@@ -111,8 +111,8 @@ def test_prefetch_offload_nd_accuracy():
 def test_prefetch_offload_nz_graph_accuracy():
     """MRv2 graph prefetch with NZ weight mode matches the eager baseline.
 
-    MRv2 uses upstream prefetch buffers in graph mode. Prefetch into Ascend
-    NZ static buffers requires an ND-to-NZ conversion that ACL graphs cannot capture.
+    NZ weights are prefetched as raw FRACTAL_NZ bytes via pointer-level H2D
+    memcpy, so the prefetch can be captured in an ACL graph.
     """
     baseline_outputs = _generate_eager_baseline(nz_mode=2)
     _assert_offload_matches_baseline(
