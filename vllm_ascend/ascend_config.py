@@ -850,7 +850,6 @@ class AscendConfig:
         )
     )
     enable_prefill_mc2: bool = False
-    ple_cpu_resident: bool = Field(default=True, strict=True)
     enable_native_sparse_attention: bool = False
     native_sparse_prefill: Literal["off", "standard", "union"] = "off"
     enable_native_gated_residual: bool | None = None

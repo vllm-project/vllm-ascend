@@ -5,7 +5,7 @@ import ctypes
 import json
 from collections.abc import Callable
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -49,7 +49,7 @@ def test_checkpoint_supports_both_index_names(checkpoint, index_name):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.int8])
-def test_310p_ple_rejects_non_bf16_before_mmap_lookup(checkpoint, dtype):
+def test_310p_ple_rejects_non_bf16_before_loading(checkpoint, dtype):
     from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
 
     root, data = checkpoint
@@ -59,9 +59,18 @@ def test_310p_ple_rejects_non_bf16_before_mmap_lookup(checkpoint, dtype):
         PLECheckpoint310(root)
 
 
+@pytest.fixture
+def resident_rows(monkeypatch):
+    from vllm_ascend._310p.models.qwen4_exp import ple_embedding as local
+
+    # CI workers may not have permission to lock memory.
+    monkeypatch.setattr(local, "_locked_rows", lambda rows, width, dtype: torch.empty((rows, width), dtype=dtype))
+    return lambda: patch.object(local, "safe_open", side_effect=AssertionError("unexpected checkpoint read"))
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("rows_count", [2, 224, 225])
-def test_native_decode_ple_batched_shard_views(checkpoint, dtype, rows_count):
+@pytest.mark.parametrize("rows_count", [2, 225])
+def test_310p_ple_resident_lookup(checkpoint, dtype, rows_count, resident_rows):
     root, data = checkpoint
     from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
 
@@ -72,32 +81,30 @@ def test_native_decode_ple_batched_shard_views(checkpoint, dtype, rows_count):
         owned = (ids >= start) & (ids < end) & (ids >= 0) & (ids < len(data))
         rows = torch.zeros((*ids.shape, table.width), dtype=dtype)
         rows[owned] = data[ids[owned]].to(dtype)
-        actual = table.lookup_cpu(ids, start, end, dtype)
+        table.load_local(start, end)
+        with resident_rows():
+            actual = table.lookup_cpu(ids, dtype)
+        table.close()
         torch.testing.assert_close(actual, rows, rtol=0, atol=0)
-    assert len(table._native_views) == 2
 
 
-@pytest.mark.parametrize("lock_error", [False, True])
-def test_310p_ple_resident_local_rows_and_fallback(checkpoint, monkeypatch, lock_error):
+@pytest.mark.parametrize(
+    "available,lock_rc,error,match",
+    [(0, 0, MemoryError, "requires 960 bytes"), (4096, -1, OSError, "Cannot lock 960 bytes")],
+)
+def test_310p_ple_requires_locked_memory(checkpoint, monkeypatch, available, lock_rc, error, match):
     from vllm_ascend._310p.models.qwen4_exp import ple_embedding as local
 
     root, data = checkpoint
     table = local.PLECheckpoint310(root)
     libc = Mock()
-    libc.mlock.return_value = -1 if lock_error else 0
+    libc.mlock.return_value = lock_rc
     monkeypatch.setattr(local.ctypes, "CDLL", lambda *args, **kwargs: libc)
-    table.load_local(1, 4)
-    assert libc.mlock.call_args.args[1].value == 3 * data.stride(0) * data.element_size()
-    if not lock_error:
-        monkeypatch.setattr(local, "safe_open", Mock(side_effect=AssertionError("unexpected lookup I/O")))
-    ids = torch.tensor([[3, 1, 0, 4, -1, 2]])
-    expected = torch.zeros((1, 6, data.shape[1]), dtype=torch.bfloat16)
-    expected[0, [0, 1, 5]] = data[[3, 1, 2]]
-    assert torch.equal(table.lookup_cpu(ids, 1, 4, data.dtype), expected)
-    assert bool(table._native_views) == lock_error
-    table.close()
-    table.close()
-    assert table._resident is None and not table._cpu_shard_files
+    monkeypatch.setattr(local, "get_available_memory", lambda: available)
+    with pytest.raises(error, match=match):
+        table.load_local(1, 4)
+    with pytest.raises(RuntimeError, match="not loaded"):
+        table.lookup_cpu(torch.tensor([1]), data.dtype)
 
 
 def test_checkpoint_inference_and_padded_bm_publication(checkpoint, monkeypatch):
@@ -518,7 +525,7 @@ def test_shared_quantized_ple_rejected_before_registering_owner(monkeypatch):
     register.assert_not_called()
 
 
-def test_310p_ple_local_tables_are_isolated_by_layer(checkpoint):
+def test_310p_ple_local_tables_are_isolated_by_layer(checkpoint, resident_rows):
     from vllm_ascend._310p.models.qwen4_exp.ple_embedding import PLECheckpoint310
 
     root, data = checkpoint
@@ -541,7 +548,8 @@ def test_310p_ple_local_tables_are_isolated_by_layer(checkpoint):
     assert first.identity != second.identity
     ids = torch.tensor([4, 0, 3, 1])
     for table, expected in [(first, data), (second, other)]:
-        assert torch.equal(table.lookup_cpu(ids, 0, 5, data.dtype), expected[ids])
+        table.load_local(0, 5)
+        assert torch.equal(table.lookup_cpu(ids, data.dtype), expected[ids])
     (root / "config.json").write_text(json.dumps({"ple_layer_ids": [2], "split_ngram_parts": 2}))
     with pytest.raises(ValueError, match="one-based"):
         PLECheckpoint310(root, prefix="layers.11.ple.ple_embedding.ngram_embedding")
@@ -549,7 +557,7 @@ def test_310p_ple_local_tables_are_isolated_by_layer(checkpoint):
 
 @pytest.mark.parametrize("mxfp8", [False, True])
 @pytest.mark.parametrize("defect", ["none", "missing", "dtype", "shape"])
-def test_310p_ple_quantized_shards(tmp_path, mxfp8, defect, monkeypatch):
+def test_310p_ple_quantized_shards(tmp_path, mxfp8, defect, monkeypatch, resident_rows):
     from vllm_ascend._310p.models.qwen4_exp.ple_embedding import QuantizedPLECheckpoint310
     from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMethod
 
@@ -587,7 +595,10 @@ def test_310p_ple_quantized_shards(tmp_path, mxfp8, defect, monkeypatch):
         expected = torch.zeros(2, 4, 64)
         live = (ids >= start) & (ids < end)
         expected[live] = reference[ids[live]]
-        actual = reader.lookup_cpu(ids, start, end, torch.float16)
+        reader.load_local(start, end)
+        with resident_rows():
+            actual = reader.lookup_cpu(ids, torch.float16)
+        reader.close()
         torch.testing.assert_close(actual, expected.half(), rtol=0, atol=0)
 
     from vllm.models.qwen4_exp.common import ngram_embedding
@@ -598,8 +609,6 @@ def test_310p_ple_quantized_shards(tmp_path, mxfp8, defect, monkeypatch):
     group = SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(ngram_embedding, "get_etp_group", lambda: group)
     monkeypatch.setattr(ngram_embedding, "get_tp_group", lambda: group)
-    monkeypatch.setattr(local, "get_ascend_config", lambda: SimpleNamespace(ple_cpu_resident=True))
-    monkeypatch.setattr(local, "_locked_rows", lambda rows, width, dtype: torch.empty((rows, width), dtype=dtype))
     config = SimpleNamespace(model_config=SimpleNamespace(model=str(tmp_path)), additional_config={})
     monkeypatch.setattr(local, "get_current_vllm_config", lambda: config)
     layer = local.Ascend310PPLEHostEmbedding(
