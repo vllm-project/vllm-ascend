@@ -145,7 +145,7 @@ def _run_mxfp8_prefill(layer, metadata, cache, launch, padded_tokens: int) -> to
     wait_for_kv_layer_from_connector(layer.layer_name)
     q, scales, gate = launch()
     notify_kv_cache_written()
-    attn = layer.impl._forward_mxfp8_attention(q, scales, cache, metadata, output=None)
+    attn = layer.impl.compute_mxfp8_attention(q, scales, cache, metadata)
     maybe_save_kv_layer_to_connector(layer.layer_name, cache)
     # The projection consumes padded rows too. Never feed it uninitialized values.
     out = attn.new_empty((padded_tokens, *attn.shape[1:]))

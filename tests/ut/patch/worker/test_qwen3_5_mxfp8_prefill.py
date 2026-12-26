@@ -125,13 +125,15 @@ def test_prefill_dispatch_and_padding(prefill, monkeypatch):
         p.events.append("prepare")
         return gate, gate, gate
 
-    def qfa(q, scales, cache, metadata, output):
-        assert output is None and metadata is p.meta and cache is p.layer.kv_cache
+    native = torch.empty_like(gate).view(n, 4, 256)
+
+    def qfa(q, scales, cache, metadata):
+        assert metadata is p.meta and cache is p.layer.kv_cache
         p.events.append("qfa")
-        return gate.view(n, 4, 256)
+        return native
 
     def finish(attn, g, out):
-        assert g is gate
+        assert attn is native and g is gate
         p.events.append("gate")
         out[:n].fill_(3)
         return out
@@ -139,7 +141,7 @@ def test_prefill_dispatch_and_padding(prefill, monkeypatch):
     plan = MagicMock(return_value=launch)
     monkeypatch.setattr(op, "plan_mxfp8_prefill", plan)
     monkeypatch.setattr(op, "triton_qfa_sigmoid_mul", finish)
-    p.impl._forward_mxfp8_attention.side_effect = qfa
+    p.impl.compute_mxfp8_attention.side_effect = qfa
     actual = p.run()
     assert plan.call_args.args[0].shape[0] == n
     assert p.events == [
@@ -159,7 +161,7 @@ def test_prefill_dispatch_and_padding(prefill, monkeypatch):
 
 def test_no_retry_after_cache_write(prefill, monkeypatch):
     monkeypatch.setattr(op, "plan_mxfp8_prefill", lambda *a, **kw: lambda: (None, None, None))
-    prefill.impl._forward_mxfp8_attention.side_effect = RuntimeError("attention failed")
+    prefill.impl.compute_mxfp8_attention.side_effect = RuntimeError("attention failed")
     with pytest.raises(RuntimeError, match="attention failed"):
         prefill.run()
     prefill.layer.assert_not_called()

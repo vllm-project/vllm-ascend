@@ -70,16 +70,16 @@ class TestC8TransferConnector(TestBase):
         metadata = SimpleNamespace(slot_mapping=torch.tensor([0]), block_tables=torch.tensor([[0]]))
         token = torch.empty(1, 1, 256, dtype=torch.float8_e4m3fn)
         scale = torch.empty(1, 1, 4, 2, dtype=torch.uint8)
-        output = torch.empty_like(token, dtype=torch.bfloat16)
+        native = torch.empty_like(token, dtype=torch.bfloat16)
         ops = MagicMock()
-        ops.quant_flash_attn.return_value = output
+        ops.quant_flash_attn.return_value = (native, torch.empty(0))
         with (
             patch("vllm_ascend.attention.attention_c8_mxfp.scatter_mxfp_pa_nz_kv_cache") as scatter_kv,
             patch("vllm_ascend.attention.attention_c8_mxfp.scatter_mxfp_k_scale_cache") as scatter_scale,
             patch.dict("sys.modules", {"cann_ops_transformer.ops": ops}),
         ):
             impl.reshape_and_cache(token, token, scale, cache, metadata)
-            impl._run_qfa(
+            result = impl._run_qfa(
                 token,
                 scale,
                 cache,
@@ -91,8 +91,8 @@ class TestC8TransferConnector(TestBase):
                 mask_mode=0,
                 layout_q_descale="TND",
                 num_tokens=1,
-                output=output,
             )
+        self.assertEqual(result.data_ptr(), native.data_ptr())
         self.assertIs(scatter_kv.call_args.args[2], k)
         self.assertIs(scatter_kv.call_args.args[3], v)
         self.assertIs(scatter_scale.call_args.args[1], ks)
@@ -184,6 +184,27 @@ class TestC8MXFPQfaQueryPlan(TestBase):
         self.impl.num_heads = self.NUM_HEADS
         self.impl.num_kv_heads = self.NUM_KV_HEADS
 
+    def test_empty_batch_returns_untouched_buffer(self):
+        output = torch.full((2, self.NUM_HEADS, 8), 7.0)
+        with patch.object(self.impl, "compute_mxfp8_attention") as compute:
+            result = self.impl._forward_mxfp8_attention(
+                output[:0], torch.empty(0), (), SimpleNamespace(causal=True), output
+            )
+        compute.assert_not_called()
+        self.assertIs(result, output)
+        self.assertTrue(torch.all(output == 7))
+
+    def test_buffered_attention_only_writes_live_rows(self):
+        output = torch.full((3, self.NUM_HEADS, 8), 7.0)
+        native = torch.ones_like(output[:2])
+        with patch.object(self.impl, "compute_mxfp8_attention", return_value=native):
+            result = self.impl._forward_mxfp8_attention(
+                torch.zeros_like(native), torch.empty(0), (), SimpleNamespace(causal=True), output
+            )
+        self.assertIs(result, output)
+        self.assertTrue(torch.equal(output[:2], native))
+        self.assertTrue(torch.all(output[2] == 7))
+
     def _forward(self, query_start_loc, max_query_len):
         """Run one step and report what each operator was handed."""
         num_tokens = int(query_start_loc[-1])
@@ -219,14 +240,13 @@ class TestC8MXFPQfaQueryPlan(TestBase):
             max_seqlen_q,
             mask_mode,
             layout_q_descale,
-            output,
             **kwargs,
         ):
             seen["max_seqlen_q"] = max_seqlen_q
             seen["mask_mode"] = mask_mode
             seen["layout"] = layout_q_descale
             seen["scale"] = query_scale
-            return output
+            return torch.zeros_like(_query, dtype=torch.float32)
 
         with (
             patch.object(AscendC8MXFPAttentionBackendImpl, "_get_qfa_metadata", fake_metadata),
