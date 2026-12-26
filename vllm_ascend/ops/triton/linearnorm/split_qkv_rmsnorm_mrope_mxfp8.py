@@ -2,10 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen3.5 packed prefill on Ascend 950. One launch on each side of QFA."""
 
+from collections.abc import Callable
+
 import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import extract_slice, get_vectorcore_num, insert_slice
+
+# Use the existing split path for small prefill batches and decode.
+MIN_PREFILL_TOKENS = 1024
 
 # PA_NZ payloads use 32-channel fragments. A K-scale tile holds 16 rows of
 # adjacent scale pairs, one scale per fragment. All packet elements are bytes.
@@ -267,14 +272,18 @@ def _valid_packet(cache, hk, device):
         return False
     if not all(isinstance(t, torch.Tensor) and t.device == device for t in cache):
         return False
-    kc, ks, vc, _ = cache
+    kc, ks, vc, vs = cache
     pages = kc.shape[0] if kc.ndim else 0
     payload_bytes = _PAGE_ROWS * _HEAD_DIM
     scale_bytes = _PAGE_ROWS * _GROUPS
+    v_scale_shape = (pages, hk, _HEAD_DIM // _SCALE_ROWS, _PAGE_ROWS // (2 * _MX_GROUP), _SCALE_ROWS, 2)
     return (
         0 < pages * _PAGE_ROWS < _INT32_LIMIT
         and kc.shape == vc.shape == (pages, hk, _GROUPS, _PAGE_ROWS, _MX_GROUP)
         and ks.shape == (pages, hk, _PAGE_ROWS // _SCALE_ROWS, _SCALE_PAIRS, _SCALE_ROWS, 2)
+        and vs.shape == v_scale_shape
+        and vs.dtype == torch.uint8
+        and vs.stride(0) == kc.stride(0)
         and kc.dtype == vc.dtype == torch.float8_e4m3fn
         and ks.dtype == torch.uint8
         and kc.stride() == vc.stride()
@@ -336,13 +345,23 @@ def triton_split_qkv_rmsnorm_mrope_mxfp8(
     Optional caller-owned buffers may have extra rows. Only the live prefix is
     returned and written. Unsupported layouts decline before any mutation.
     """
+    launch = plan_mxfp8_prefill(
+        x, qw, kw, positions, table, inv, slots, cache, hq=hq, hk=hk, eps=eps, sections=sections, out=out
+    )
+    return None if launch is None else launch()
+
+
+def plan_mxfp8_prefill(
+    x, qw, kw, positions, table, inv, slots, cache, *, hq, hk, eps, sections, out=None
+) -> Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None:
+    """Validate before entering a KV transfer boundary. Only the returned call writes cache."""
     if x.ndim != 2 or (hq, hk) not in _HEAD_LAYOUTS:
         return None
     if not _valid_packet(cache, hk, x.device):
         return None
     n = x.shape[0]
     if not (
-        n >= 1024
+        n >= MIN_PREFILL_TOKENS
         and x.numel() < _INT32_LIMIT
         and x.shape[1] == (hq + hk) * 2 * _HEAD_DIM
         and qw.shape == kw.shape == (_HEAD_DIM,)
@@ -367,41 +386,45 @@ def triton_split_qkv_rmsnorm_mrope_mxfp8(
     outputs = _prepare_outputs(out, n, hq, x.device, (x, qw, kw, positions, table, inv, slots, *cache))
     if outputs is None:
         return None
-    q, qs, gate = outputs
-    kc, ks, vc, _ = cache
-    _split_qkv_rmsnorm_mrope_mxfp8_kernel[(get_vectorcore_num(),)](
-        projection=x,
-        q_weight=qw,
-        k_weight=kw,
-        rotary_table=table,
-        v_reciprocal=inv,
-        slots=slots,
-        positions=positions,
-        stride=positions.stride(0) if positions.ndim == 2 else 0,
-        limit=table.shape[0],
-        HEIGHT=sections[1],
-        WIDTH=sections[2],
-        q_out=q.view(torch.uint8),
-        scale_out=qs,
-        gate_out=gate,
-        k_cache=kc.view(torch.uint8),
-        v_cache=vc.view(torch.uint8),
-        k_scale_cache=ks,
-        n=n,
-        pages=kc.shape[0],
-        pitch=kc.stride(0),
-        EPS=eps,
-        HQ=hq,
-        HK=hk,
-        D=_HEAD_DIM,
-        R=_ROTARY_DIM,
-        # Keep the Q tile at 32 heads in total to bound local scratch space.
-        Q_TILE=32 // hq,
-        KV_TILE=_SCALE_ROWS,
-        GROUP=_MX_GROUP,
-        PAGE=_PAGE_ROWS,
-    )
-    return outputs
+
+    def launch():
+        q, qs, gate = outputs
+        kc, ks, vc, _ = cache
+        _split_qkv_rmsnorm_mrope_mxfp8_kernel[(get_vectorcore_num(),)](
+            projection=x,
+            q_weight=qw,
+            k_weight=kw,
+            rotary_table=table,
+            v_reciprocal=inv,
+            slots=slots,
+            positions=positions,
+            stride=positions.stride(0) if positions.ndim == 2 else 0,
+            limit=table.shape[0],
+            HEIGHT=sections[1],
+            WIDTH=sections[2],
+            q_out=q.view(torch.uint8),
+            scale_out=qs,
+            gate_out=gate,
+            k_cache=kc.view(torch.uint8),
+            v_cache=vc.view(torch.uint8),
+            k_scale_cache=ks,
+            n=n,
+            pages=kc.shape[0],
+            pitch=kc.stride(0),
+            EPS=eps,
+            HQ=hq,
+            HK=hk,
+            D=_HEAD_DIM,
+            R=_ROTARY_DIM,
+            # Keep the Q tile at 32 heads in total to bound local scratch space.
+            Q_TILE=32 // hq,
+            KV_TILE=_SCALE_ROWS,
+            GROUP=_MX_GROUP,
+            PAGE=_PAGE_ROWS,
+        )
+        return outputs
+
+    return launch
 
 
 def triton_qfa_sigmoid_mul(x, gate, out):

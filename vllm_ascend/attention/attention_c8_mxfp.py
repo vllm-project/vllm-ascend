@@ -682,7 +682,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         mask_mode: int,
         layout_q_descale: str,
         num_tokens: int,
-        output: torch.Tensor,
+        output: torch.Tensor | None,
     ) -> torch.Tensor:
         key, key_scale, value, value_scale = kv_cache
         # The K/V caches are already the packet-packed PA_NZ 5-D strided
@@ -735,6 +735,9 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # cann_ops flavor; tolerate both tuple and single-tensor returns.
         attn_output = result[0] if isinstance(result, tuple) else result
         attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
+        # A fused output gate can consume the native TND result without a copy.
+        if output is None:
+            return attn_output
         output[:num_tokens] = attn_output
         return output
 
@@ -744,7 +747,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         query_scale: torch.Tensor,
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: AscendMetadata,
-        output: torch.Tensor,
+        output: torch.Tensor | None,
     ) -> torch.Tensor:
         """One QFA call per step for the whole batch (decode + prefill alike).
 
@@ -771,6 +774,8 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         # may carry stale tail entries (padded batches).
         num_tokens = quant_query.shape[0]
         if num_tokens <= 0:
+            if output is None:
+                raise ValueError("An output buffer is required for an empty QFA batch")
             return output
 
         qsl_gpu = attn_metadata.query_start_loc_gpu

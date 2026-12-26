@@ -57,6 +57,13 @@
 #   Related PR: No upstream platform-specific ReplaySSM selector exists yet.
 #   Future plan: Remove when upstream supports the Ascend KDA configuration contract.
 # --------------------------------
+# * worker/patch_qwen3_5.py (MXFP8 prefill):
+#   Target: Qwen3NextAttention.forward in Qwen3.5.
+#   Why: The packed projection and output gate are visible together only at the model boundary.
+#   How: Validate eager prefill before writing KV, reuse C8 QFA and retain normal attention on decline.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/28504
+#   Future plan: Move dispatch to upstream when attention accepts packed projections and an output gate.
+# --------------------------------
 # * worker/patch_qwen3_5.py (RecoverSSM):
 #   Target: QwenGatedDeltaNetAttention descriptors/forward and Qwen3.5/Qwen3-Next text model descriptors.
 #   Why: Qwen GDN has scalar gates and grouped Q/K heads, unlike KDA.

@@ -24,6 +24,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
@@ -132,12 +133,115 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
 
 
+def _run_mxfp8_prefill(layer, metadata, cache, launch, padded_tokens: int) -> torch.Tensor:
+    """Keep load, cache-ready notification and save in the usual attention order."""
+    from vllm_ascend.attention.utils import (
+        maybe_save_kv_layer_to_connector,
+        notify_kv_cache_written,
+        wait_for_kv_layer_from_connector,
+    )
+    from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope_mxfp8 import triton_qfa_sigmoid_mul
+
+    wait_for_kv_layer_from_connector(layer.layer_name)
+    q, scales, gate = launch()
+    notify_kv_cache_written()
+    attn = layer.impl._forward_mxfp8_attention(q, scales, cache, metadata, output=None)
+    maybe_save_kv_layer_to_connector(layer.layer_name, cache)
+    # The projection consumes padded rows too. Never feed it uninitialized values.
+    out = attn.new_empty((padded_tokens, *attn.shape[1:]))
+    if padded_tokens > attn.shape[0]:
+        out[attn.shape[0] :].zero_()
+    return triton_qfa_sigmoid_mul(attn, gate, out).flatten(1)
+
+
+def _try_mxfp8_prefill(attention, qkv: torch.Tensor, positions: torch.Tensor) -> torch.Tensor | None:
+    """Decline unsupported steps before a connector wait or any cache write."""
+    from vllm_ascend.attention.attention_c8_mxfp import (
+        QFA_QSCALE_N2TGD_MAX_G_TIMES_QS,
+        AscendC8MXFPAttentionBackendImpl,
+    )
+    from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope_mxfp8 import MIN_PREFILL_TOKENS, plan_mxfp8_prefill
+
+    layer = attention.attn
+    impl = layer.impl
+    if (
+        qkv.shape[0] < MIN_PREFILL_TOKENS
+        or not isinstance(impl, AscendC8MXFPAttentionBackendImpl)
+        or not impl.vllm_config.model_config.enforce_eager
+        or not attention.attn_output_gate
+        or not attention.rotary_emb.mrope_interleaved
+        or attention.head_dim != 256
+        or attention.rotary_emb.rotary_dim != 64
+        or "mtp" in layer.layer_name.split(".")
+        or impl.kv_sharing_target_layer_name is not None
+        or impl.sliding_window is not None
+        or impl.enable_hamming_sparse
+        or not is_forward_context_available()
+    ):
+        return None
+    transfer = impl.vllm_config.kv_transfer_config
+    if transfer is not None and not (
+        transfer.kv_role == "kv_producer" and transfer.kv_connector == "MooncakeConnectorV2"
+    ):
+        return None
+
+    context = get_forward_context()
+    if not isinstance(context.attn_metadata, dict) or context.no_compile_layers.get(layer.layer_name) is not layer:
+        return None
+    metadata = context.attn_metadata.get(layer.layer_name)
+    if metadata is None or not metadata.causal or not metadata.num_prefills:
+        return None
+    n = metadata.num_actual_tokens
+    # Keep decode and MTP verification on the backend's N2TGD scale layout.
+    if (
+        not MIN_PREFILL_TOKENS <= n <= qkv.shape[0]
+        or attention.num_heads * (metadata.max_query_len or n)
+        <= QFA_QSCALE_N2TGD_MAX_G_TIMES_QS * attention.num_kv_heads
+        or metadata.query_start_loc_gpu is None
+        or metadata.seq_lens_gpu is None
+        or metadata.slot_mapping is None
+    ):
+        return None
+
+    cache = layer.kv_cache
+    launch = plan_mxfp8_prefill(
+        qkv[:n],
+        attention.q_norm.weight,
+        attention.k_norm.weight,
+        positions[..., :n],
+        attention.rotary_emb.cos_sin_cache,
+        layer.v_cache_scale_float_reciprocal,
+        metadata.slot_mapping[:n],
+        cache,
+        hq=attention.num_heads,
+        hk=attention.num_kv_heads,
+        eps=attention.config.rms_norm_eps,
+        sections=attention.rotary_emb.mrope_section,
+    )
+    if launch is None:
+        return None
+    # No fallback after this point. Replaying attention would update KV twice.
+    return _run_mxfp8_prefill(layer, metadata, cache, launch, qkv.shape[0])
+
+
+def _project_attention_output(attention, attn_output: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor:
+    out, _ = attention.o_proj(attn_output)
+    if output is not None:
+        output[:] = out
+    return out
+
+
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
     ):
         qkv, _ = self.qkv_proj(hidden_states)
         if _uses_multimodal_rope(self):
+            if not torch.compiler.is_compiling() and hasattr(self.attn, "v_cache_scale_float_reciprocal"):
+                packed = _try_mxfp8_prefill(self, qkv, positions)
+                if packed is not None:
+                    return _project_attention_output(self, packed, output)
+
             # MRV2 MTP uses 1D text positions; the fused kernel reads three planes.
             if positions.ndim == 1:
                 positions = positions.unsqueeze(0).expand(3, -1)
@@ -183,10 +287,7 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
             gate = torch.sigmoid(gate)
             attn_output = attn_output * gate
 
-        out, _ = self.o_proj(attn_output)
-        if output is not None:
-            output[:] = out
-        return out
+        return _project_attention_output(self, attn_output, output)
 
 
 def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:

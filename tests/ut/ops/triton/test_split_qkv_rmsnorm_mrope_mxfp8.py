@@ -43,7 +43,7 @@ class TestPackedPrefill(unittest.TestCase):
             view((1, 8, 512, 32), torch.float8_e4m3fn),
             view((1, 32, 4, 16, 2), torch.uint8),
             view((1, 8, 512, 32), torch.float8_e4m3fn),
-            view((1, 32, 4, 16, 2), torch.uint8),
+            view((1, 16, 8, 16, 2), torch.uint8),
         )
 
     def prepare(self, out=None):

@@ -18,6 +18,24 @@
 - **Supported mode** — Ascend 950 eager MXFP8 prefill. The caller runs QFA,
   populates static V scales and owns KV transfer synchronization.
 
+## Qwen3.5 dispatch
+
+`AscendQwen3NextAttention.forward` in [the Qwen3.5 worker patch](../../../patch/worker/patch_qwen3_5.py)
+checks the projected QKV before gathering rotary rows. The fast path requires
+eager causal MXFP8 prefill, an owned cache, interleaved MRoPE and an output
+gate. It supports a local cache or a MooncakeConnectorV2 producer. The model
+uses the backend's TND prefill threshold and passes only live rows to
+`plan_mxfp8_prefill`. This wrapper validates the inputs and returns a callable
+that runs the same kernel as `triton_split_qkv_rmsnorm_mrope_mxfp8`.
+
+A rejected plan leaves the connector and cache untouched. The existing
+attention path handles short inputs, decode, MTP, graph execution, shared KV,
+unsupported transfer configurations and incompatible layouts. After successful
+validation the caller waits for KV, launches preparation, notifies the connector,
+runs QFA and saves the layer. The gate consumes QFA's native result. The model
+zeros the padded tail before output projection. Failures after a cache write
+propagate without retrying the step.
+
 ## Parameters
 
 T is the live token count, H the local query head count and K the local KV head count.
@@ -72,6 +90,7 @@ cache against split QKV, native quantization and cache scatter. The BF16 gate
 uses `rtol=0.008` and `atol=1e-5`. Padding must be unchanged.
 
 ```bash
+pytest -q tests/ut/patch/worker/test_qwen3_5_mxfp8_prefill.py
 pytest -q tests/ut/ops/triton/test_split_qkv_rmsnorm_mrope_mxfp8.py
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope_mxfp8.py
 ```
