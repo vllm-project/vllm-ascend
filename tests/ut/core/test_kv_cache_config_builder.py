@@ -677,6 +677,52 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     assert {tensor.size for tensor in replanned.kv_cache_tensors} == {3 * p}
 
 
+def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    builder = AscendKVCacheConfigBuilder()
+    config = make_runtime()
+    config.cache_config = SimpleNamespace(
+        num_gpu_blocks_override=None,
+        prefix_cache_retention_interval=None,
+        enable_extensible_kv_cache=False,
+        kv_cache_layout=KVCacheLayout.LBNHC,
+        get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+    )
+    config.model_config.original_max_model_len = config.model_config.max_model_len = 16
+    config.max_in_flight_tokens = config.model_config.max_model_len
+    config.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=2
+    )
+    attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
+    mamba = MambaSpec(block_size=16, shapes=((2, 16),), dtypes=(torch.float32,))
+    first = make_layer_cache_configs({"attn": attention})
+    second = make_layer_cache_configs({"linear": mamba})
+    groups = [KVCacheGroup.from_layers(first), KVCacheGroup.from_layers(second)]
+    assert not groups[0].has_mamba_layers and groups[1].has_mamba_layers
+    monkeypatch.setattr(upstream_builder_module, "get_kv_cache_config_builder", lambda _: builder)
+    if hasattr(kv_cache_planning, "get_kv_cache_config_builder"):
+        monkeypatch.setattr(kv_cache_planning, "get_kv_cache_config_builder", lambda _: builder)
+    # Stub placement and memory accounting so the test only asserts the flag
+    # planning resolves from every stage's projected groups.
+    monkeypatch.setattr(builder, "_get_pool_bytes_per_block", lambda *args, **kwargs: 16)
+    monkeypatch.setattr(kv_cache_planning, "_max_memory_usage_bytes_from_groups", lambda *args, **kwargs: 0)
+
+    def stage_config(_vllm_config, stage_groups, num_blocks):
+        return KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=list(stage_groups))
+
+    monkeypatch.setattr(builder, "get_kv_cache_config_from_groups", stage_config)
+    scheduler, workers = kv_cache_planning.plan_kv_cache(
+        config,
+        [first, second],
+        [64 * 16, 64 * 16],
+        groups,
+    )
+    # Only the second PP stage holds a Mamba layer; planning owns the flag.
+    assert scheduler.needs_kv_cache_zeroing
+    assert [worker.needs_kv_cache_zeroing for worker in workers] == [True, True]
+
+
 def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
     from vllm.v1.kv_cache_interface import KVCacheGroup
 

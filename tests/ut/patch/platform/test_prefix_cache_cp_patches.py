@@ -27,7 +27,6 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
-    ascend_kv_cache_config,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_config_builder import (
@@ -924,7 +923,7 @@ def test_kimi_k3_dspark_uses_four_mixed_kv_groups(block_size, page_size, draft_u
 
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("group_kind", ["empty", "attention", "mamba", "mixed"])
-def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
+def test_native_mamba_detection(wrapped, group_kind) -> None:
     attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
     mamba = LegacyMambaSpec(block_size=16, shapes=((2, 3),), dtypes=(torch.float32,))
     groups = []
@@ -938,12 +937,10 @@ def test_native_mamba_detection_and_zeroing(wrapped, group_kind) -> None:
         group_spec = UniformTypeKVCacheSpecs.from_specs(specs) if wrapped else spec
         assert group_spec is not None
         groups.append(KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=group_spec))
-    config = ascend_kv_cache_config(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=groups)
+    config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=groups)
 
     assert KVCacheConfig.has_mamba_layers.fget.__module__ == "vllm.v1.kv_cache_interface"
     assert config.has_mamba_layers is (group_kind in ("mamba", "mixed"))
-    # ascend_kv_cache_config derives the flag at the Ascend construction site.
-    assert config.needs_kv_cache_zeroing is config.has_mamba_layers
 
 
 @pytest.mark.parametrize("dcp", [1, 4])

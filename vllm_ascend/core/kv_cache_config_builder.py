@@ -42,7 +42,6 @@ from vllm_ascend.core.kv_cache_compat import (
     LegacyMambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
-    ascend_kv_cache_config,
     get_group_layer_layouts,
     legacy_group_view,
 )
@@ -376,7 +375,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 replace(tensor, size=size, offset=offset + tensor.offset) for tensor in config.kv_cache_tensors
             )
             offset += pool_size
-        return ascend_kv_cache_config(
+        return KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=tensors,
             kv_cache_groups=groups,
@@ -609,7 +608,7 @@ def _get_kv_cache_config_deepseek_v4_main(
         layout = get_deepseek_v4_cache_layout(kv_cache_groups)
         tensors = materialize_deepseek_v4_tensors(layout, num_blocks)
 
-    return ascend_kv_cache_config(
+    return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=kv_cache_groups,
@@ -660,7 +659,7 @@ def get_ascend_kv_cache_config_from_groups(
                 for tensor in pool_config.kv_cache_tensors
             )
             offset += pool_size
-        kv_cache_config = ascend_kv_cache_config(
+        kv_cache_config = KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=kv_cache_tensors,
             kv_cache_groups=kv_cache_groups,
@@ -758,7 +757,7 @@ def _place_deepseek_v4_cache(vllm_config, groups, layouts, num_blocks: int) -> K
             )
             for idx, name in enumerate(draft_names)
         )
-    return ascend_kv_cache_config(
+    return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
