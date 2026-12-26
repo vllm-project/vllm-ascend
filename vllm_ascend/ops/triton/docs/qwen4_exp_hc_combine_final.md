@@ -10,7 +10,7 @@
   1. On NPU, the wrapper checks the residual width, block-output and injection shapes, inner strides, and common device; it allocates an output matching the residual.
   2. The wrapper selects the bounded row-pair/channel-reuse path described below, or the general path whose grid assigns programs to token rows, HC streams, and hidden-dimension tiles of 1024 elements.
   3. Each program loads residual and block values, promotes them to FP32, optionally multiplies the block by its final stream weight, adds the residual, and stores in the residual dtype.
-  4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path uses the registered `PrivateUse1` custom op.
+  4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path calls the Triton wrapper directly.
 - **Device dispatch and validation**: The row-pair selector enables A2/A3/A5. The current main-based operator and integrated-model evidence reported in this PR is from A3; this does not establish current A2/A5 device coverage.
 
 ### Row-pair and fused-norm variants
@@ -34,7 +34,7 @@
 - Inputs must be rank 2, with `residual.shape == [M, C * H]`, `block_output.shape == [B, H]` for `0 <= B <= M`, and, when present, `injection.shape == [M, C]`. Partial block-output rows select the general path, which masks the missing block-output loads to zero.
 - `hc_count` must be positive and divide the residual width. `residual`, `block_output`, and optional `injection` must have unit inner stride.
 - The result is out-of-place and has the residual dtype. Arithmetic is performed in FP32 before the final store.
-- The model path is inference-only. The registered fake implementation supplies output metadata for graph tracing. No Triton warmup registration is used.
+- The model path is inference-only. The wrapper allocates and returns the output tensor directly without custom-op registration or fake metadata. No Triton warmup registration is used.
 - `GROUP_DIM`, `HC_COUNT`, `HAS_INJECTION`, and `BLOCK_SIZE` are compile-time parameters. Qwen4Exp fixes `C=4` and `H=2560`, so these do not vary with token count. `M` controls the launch grid and does not enter a `constexpr`; `injection=None` versus a tensor creates a separate specialization. Input pointer dtypes and compiler/device settings can also affect Triton cache reuse. The operator does not use autotuning.
 
 ## Origin and Differences

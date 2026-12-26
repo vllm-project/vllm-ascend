@@ -21,7 +21,7 @@
   unsupported model configurations retain the existing QSA model path.
 - **Production caller**: `AscendQwen4ExpQSAAttention.forward` in
   `vllm_ascend/models/qwen4_exp/qsa.py`, between attention and `o_proj`. It calls
-  `torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_`. The caller passes the
+  `qsa_sigmoid_mul_` directly. The caller passes the
   **physical row count**, because attention already zeros graph-padding output
   and projection writes the gate for every physical row. Reading live attention
   metadata during Dynamo profiling can incorrectly specialize this count to zero.
@@ -35,8 +35,8 @@
 | `num_actual_tokens` | Attribute | Length of the live row prefix; production uses `rows` | Python int | Scalar |
 
 There is no return value, allocation or synchronization in the wrapper. The
-custom-op schema declares `output` mutable; its fake implementation returns
-`None` without running device code.
+wrapper launches Triton directly and mutates `output` in place, without a
+custom-op schema or fake implementation.
 
 ## Constraints
 
@@ -94,8 +94,8 @@ Padding zeros, unmodified gate and row-padding storage are compared exactly.
 Cases use Qwen3.8-Flash-Next's 24 query heads and head dimension 256: widths
 768/1536/3072/6144 for TP8/4/2/1. Rows cover single-token decode, MTP3 verification,
 graph padding and chunked prefill, including empty inputs, partial/all/zero live
-rows, extreme gate logits, independent row strides, graph replay and the real
-registered custom op under fullgraph Dynamo tracing.
+rows, extreme gate logits, independent row strides, graph replay and the direct
+call under fullgraph Dynamo tracing.
 
 ```bash
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py

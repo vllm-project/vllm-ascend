@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
 from torch import nn
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.vllm import get_current_vllm_config_or_none
 from vllm.distributed import (
@@ -42,13 +43,11 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 # this submodule is imported directly, independently of lazy package exports.
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
-from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
     _resolve_layer_name,
     canonicalize_singleton_dim_strides,
-    direct_register_custom_op,
     get_dtype_size,
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
@@ -68,6 +67,8 @@ from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
+from vllm_ascend.ops.triton.qwen4_exp.gate import qsa_sigmoid_mul_
+from vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
 
 try:
     _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope")
@@ -670,7 +671,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         else:
             safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
             cos_sin = cache[safe_positions]
-        return torch.ops.vllm.triton_qsa_rmsnorm_mrope(
+        return triton_qsa_rmsnorm_mrope(
             tensor=tensor,
             weight=norm.weight,
             cos_sin=cos_sin,
@@ -2526,13 +2527,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         output = hidden_states.new_empty((rows, self.num_heads, self.head_dim))
         gate = torch.empty_like(output)
         layer_name = _encode_layer_name(self.layer_name)
-        if current_platform.opaque_attention_op():
-            torch.ops.vllm.ascend_qsa_shared_dynamic_quant(hidden_states, positions, output, gate, layer_name)
-        else:
-            _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
+        _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
         flat_output = output.view(rows, -1)
         if use_qsa_hotpath():
-            torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
+            qsa_sigmoid_mul_(
                 flat_output,
                 gate.view(rows, -1),
                 # Shape is available during Dynamo tracing. Reading runtime
@@ -2862,6 +2860,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         result, _ = self.o_proj(flat)
         return result
 
+    @eager_break_during_capture
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -3167,25 +3166,6 @@ def _qsa_shared_dynamic_quant_with_output(
         assert projected_gate is not None
         gate.copy_(projected_gate.view_as(gate))
         layer._run_qsa(hidden_states, positions, query, key, value, output, prepared_input=prepared)
-
-
-def _qsa_shared_dynamic_quant_fake(
-    hidden_states: torch.Tensor,
-    positions: torch.Tensor,
-    output: torch.Tensor,
-    gate: torch.Tensor,
-    layer_name: LayerNameType,
-) -> None:
-    # The schema already describes writes to the caller-provided buffers.
-    return None
-
-
-direct_register_custom_op(
-    op_name="ascend_qsa_shared_dynamic_quant",
-    op_func=_qsa_shared_dynamic_quant_with_output,
-    fake_impl=_qsa_shared_dynamic_quant_fake,
-    mutates_args=["output", "gate"],
-)
 
 
 __all__ = ["AscendQSAIndexer", "AscendQwen4ExpQSAAttention"]

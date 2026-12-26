@@ -6,9 +6,6 @@ existing callers on main do not need the QSA runtime integration PR in order
 to import or register the operator.
 """
 
-from vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope import (
-    triton_qsa_rmsnorm_mrope,
-    triton_qsa_rmsnorm_mrope_fake,
-)
+from vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope import triton_qsa_rmsnorm_mrope
 
-__all__ = ["triton_qsa_rmsnorm_mrope", "triton_qsa_rmsnorm_mrope_fake"]
+__all__ = ["triton_qsa_rmsnorm_mrope"]

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""QSA gate on real devices, including the public custom-op graph boundary."""
+"""QSA gate on real devices, including graph capture and compilation."""
 
 import pytest
 import torch
@@ -86,9 +86,9 @@ def test_qsa_sigmoid_mul_graph_replay(rows):
     gate = torch.zeros_like(output)
 
     def apply():
-        torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(output, gate, rows)
+        qsa_sigmoid_mul_(output, gate, rows)
 
-    # Compile before capture; exercise the same registered op used by QSA.
+    # Warm up before capture; exercise the same direct call used by QSA.
     apply()
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
@@ -105,9 +105,9 @@ def test_qsa_sigmoid_mul_graph_replay(rows):
         assert torch.count_nonzero(output[-1]).item() == 0
 
 
-def test_qsa_sigmoid_mul_compiled_custom_op():
+def test_qsa_sigmoid_mul_compiled():
     def apply(output, gate):
-        torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(output, gate, output.shape[0])
+        qsa_sigmoid_mul_(output, gate, output.shape[0])
         return output
 
     compiled = torch.compile(apply, backend="eager", fullgraph=True, dynamic=True)

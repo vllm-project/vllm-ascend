@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import torch
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
 
 _PREFILL_MIN_ROWS = 128
 _MAX_TILE_ELEMENTS = 8192
@@ -84,17 +83,5 @@ def qsa_sigmoid_mul_(output: torch.Tensor, gate: torch.Tensor, num_actual_tokens
         num_warps=8,
     )
 
-
-def _qsa_sigmoid_mul_fake(output: torch.Tensor, gate: torch.Tensor, num_actual_tokens: int) -> None:
-    return None
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_ascend_qsa_sigmoid_mul_",
-    op_func=qsa_sigmoid_mul_,
-    fake_impl=_qsa_sigmoid_mul_fake,
-    mutates_args=["output"],
-    dispatch_key="PrivateUse1",
-)
 
 __all__ = ["qsa_sigmoid_mul_"]

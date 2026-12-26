@@ -14,7 +14,6 @@ from functools import lru_cache
 import torch
 import torch.nn.functional as F
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -693,25 +692,6 @@ def _hc_combine_final(
     return output
 
 
-def _hc_combine_final_fake(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection: torch.Tensor | None,
-    hc_count: int,
-) -> torch.Tensor:
-    del block_output, injection, hc_count
-    return residual.new_empty(residual.shape)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_ascend_hc_combine_final",
-    op_func=_hc_combine_final,
-    fake_impl=_hc_combine_final_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-
-
 def _fallback_hc_combine_final(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -735,7 +715,7 @@ def combine_final(
     """Write back final injection weights without applying another sigmoid."""
     if residual.device.type != "npu":
         return _fallback_hc_combine_final(residual, block_output, injection, hc_count)
-    return torch.ops.vllm.qwen4_exp_ascend_hc_combine_final(residual, block_output, injection, hc_count)
+    return _hc_combine_final(residual, block_output, injection, hc_count)
 
 
 _HC_INJECTION_SIGMOID_SCALE = tl.constexpr(2.0)
@@ -1134,78 +1114,6 @@ def _hc_combine_final_norm_segmented(
     )
 
 
-def _same_shape_fake(x: torch.Tensor, *args) -> torch.Tensor:
-    return x.new_empty(x.shape)
-
-
-def _hc_gate_mix_fake(
-    x: torch.Tensor,
-    gate: torch.Tensor,
-    hc_count: int,
-) -> torch.Tensor:
-    del gate
-    return x.new_empty((x.shape[0], x.shape[1] // hc_count))
-
-
-def _hc_combine_fake(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection_logits: torch.Tensor | None,
-    hc_count: int,
-) -> torch.Tensor:
-    del block_output, injection_logits, hc_count
-    return residual.new_empty(residual.shape)
-
-
-def _hc_combine_norm_fake(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection_logits: torch.Tensor | None,
-    norm_weight: torch.Tensor,
-    eps: float,
-    hc_count: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    del block_output, injection_logits, norm_weight, eps, hc_count
-    return residual.new_empty(residual.shape), residual.new_empty(residual.shape)
-
-
-direct_register_custom_op(
-    op_name="qwen4_exp_ascend_grouped_gemma_rmsnorm",
-    op_func=_grouped_gemma_rmsnorm,
-    fake_impl=_same_shape_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-direct_register_custom_op(
-    op_name="qwen4_exp_ascend_hc_silu",
-    op_func=_hc_silu,
-    fake_impl=_same_shape_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-direct_register_custom_op(
-    op_name="qwen4_exp_ascend_hc_gate_mix",
-    op_func=_hc_gate_mix,
-    fake_impl=_hc_gate_mix_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-direct_register_custom_op(
-    op_name="qwen4_exp_ascend_hc_combine",
-    op_func=_hc_combine,
-    fake_impl=_hc_combine_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-direct_register_custom_op(
-    op_name="qwen4_exp_ascend_hc_combine_norm",
-    op_func=_hc_combine_norm,
-    fake_impl=_hc_combine_norm_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)
-
-
 def _fallback_grouped_gemma_rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -1262,13 +1170,13 @@ def grouped_gemma_rmsnorm(
 ) -> torch.Tensor:
     if x.device.type != "npu":
         return _fallback_grouped_gemma_rmsnorm(x, weight, eps, num_groups)
-    return torch.ops.vllm.qwen4_exp_ascend_grouped_gemma_rmsnorm(x, weight, eps, num_groups)
+    return _grouped_gemma_rmsnorm(x, weight, eps, num_groups)
 
 
 def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
     if x.device.type != "npu":
         return F.silu(x.float() / hc_count).to(x.dtype)
-    return torch.ops.vllm.qwen4_exp_ascend_hc_silu(x, hc_count)
+    return _hc_silu(x, hc_count)
 
 
 def hc_gate_mix(
@@ -1278,7 +1186,7 @@ def hc_gate_mix(
 ) -> torch.Tensor:
     if x.device.type != "npu":
         return _fallback_hc_gate_mix(x, gate, hc_count)
-    return torch.ops.vllm.qwen4_exp_ascend_hc_gate_mix(x, gate, hc_count)
+    return _hc_gate_mix(x, gate, hc_count)
 
 
 def hc_combine(
@@ -1289,7 +1197,7 @@ def hc_combine(
 ) -> torch.Tensor:
     if residual.device.type != "npu":
         return _fallback_hc_combine(residual, block_output, injection_logits, hc_count)
-    return torch.ops.vllm.qwen4_exp_ascend_hc_combine(residual, block_output, injection_logits, hc_count)
+    return _hc_combine(residual, block_output, injection_logits, hc_count)
 
 
 def hc_combine_norm(
@@ -1304,7 +1212,7 @@ def hc_combine_norm(
         combined = _fallback_hc_combine(residual, block_output, injection_logits, hc_count)
         normalized = _fallback_grouped_gemma_rmsnorm(combined, norm_weight, eps, hc_count)
         return combined, normalized
-    return torch.ops.vllm.qwen4_exp_ascend_hc_combine_norm(
+    return _hc_combine_norm(
         residual,
         block_output,
         injection_logits,

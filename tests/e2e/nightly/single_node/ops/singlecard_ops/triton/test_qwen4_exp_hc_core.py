@@ -27,7 +27,7 @@ LOWRANK_SIZE = 320
 DTYPE = torch.bfloat16
 
 
-def test_qwen4_exp_hc_model_binding_and_custom_op_registration() -> None:
+def test_qwen4_exp_hc_model_binding() -> None:
     functions = {
         "grouped_gemma_rmsnorm": grouped_gemma_rmsnorm,
         "hc_silu": hc_silu,
@@ -38,17 +38,6 @@ def test_qwen4_exp_hc_model_binding_and_custom_op_registration() -> None:
     for name, function in functions.items():
         if getattr(upstream_hc, name) is not function:
             raise AssertionError(f"Qwen4Exp model did not bind Ascend {name}")
-
-    op_names = (
-        "qwen4_exp_ascend_grouped_gemma_rmsnorm",
-        "qwen4_exp_ascend_hc_silu",
-        "qwen4_exp_ascend_hc_gate_mix",
-        "qwen4_exp_ascend_hc_combine",
-        "qwen4_exp_ascend_hc_combine_norm",
-    )
-    for op_name in op_names:
-        if not hasattr(torch.ops.vllm, op_name):
-            raise AssertionError(f"missing custom op vllm::{op_name}")
 
 
 def reference_grouped_norm(x: torch.Tensor, weight: torch.Tensor, eps: float, groups: int) -> torch.Tensor:
@@ -184,7 +173,7 @@ def test_qwen4_exp_hc_kernels_match_references(rows: int, padded_input: bool) ->
 
 
 @torch.inference_mode()
-def test_qwen4_exp_hc_fullgraph_captures_all_custom_ops() -> None:
+def test_qwen4_exp_hc_fullgraph_compiles_directly() -> None:
     torch.manual_seed(20261010)
     rows = 2
     residual = make_input(rows, HYPER_HIDDEN_SIZE)
@@ -236,14 +225,3 @@ def test_qwen4_exp_hc_fullgraph_captures_all_custom_ops() -> None:
     torch.npu.synchronize()
     for compiled_output, eager_output in zip(actual, expected):
         torch.testing.assert_close(compiled_output, eager_output, atol=0, rtol=0)
-
-    expected_targets = {
-        "vllm.qwen4_exp_ascend_grouped_gemma_rmsnorm",
-        "vllm.qwen4_exp_ascend_hc_silu",
-        "vllm.qwen4_exp_ascend_hc_gate_mix",
-        "vllm.qwen4_exp_ascend_hc_combine",
-        "vllm.qwen4_exp_ascend_hc_combine_norm",
-    }
-    captured = {target for target in captured_targets if "qwen4_exp_ascend" in target}
-    if not expected_targets.issubset(captured):
-        raise AssertionError(f"fullgraph is missing custom ops: {expected_targets - captured}")
