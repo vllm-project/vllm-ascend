@@ -436,7 +436,6 @@ class ServerCommandBuilder:
             "LOCAL_RANK": str(rank.local_rank),
             "TP_SIZE": str(rank.tp_size),
             "CP_SIZE": str(rank.cp_size),
-            "PCP_SIZE": str(rank.pcp_size),
             "SP_SIZE": str(rank.sp_size),
             "PP_SIZE": str(rank.pp_size),
             "DP_ADDRESS": rank.dp_address,
