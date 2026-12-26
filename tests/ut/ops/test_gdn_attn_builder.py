@@ -1904,6 +1904,50 @@ def test_gdn_verification_width_on_prefill_only_node():
     assert width == (4 if vllm_version_is("0.35.0") else 1)
 
 
+def test_fused_mixed_layout_and_rebound_states_follow_current_partition():
+    """Equal-width prefill and MTP rows can swap roles without changing any tensor shape."""
+    device = torch.device("cpu")
+    source, target = (
+        _make_builder(
+            device=device,
+            num_heads=32,
+            num_speculative_tokens=1,
+            num_speculative_blocks=1,
+            builder_cls=AscendGDNHostMetadataBuilder,
+            mamba_cache_mode="align",
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        )
+        for _ in range(2)
+    )
+    for builder in (source, target):
+        builder.compilation_config.static_forward_context["layer0"] = SimpleNamespace(use_contiguous_conv_indices=True)
+    accepted = torch.ones(4, dtype=torch.int32)
+    # Each layout row holds the signed group position and the token offset within that group.
+    for drafts, expected_layout, spec_rows, prefill_rows in [
+        ([1, -1, 1, -1], [[0, 0], [-1, 0], [1, 2], [-2, 5]], [0, 2], [1, 3]),
+        ([-1, -1, 1, 1], [[-1, 0], [-2, 2], [0, 0], [1, 2]], [2, 3], [0, 1]),
+    ]:
+        common = create_common_attn_metadata(BatchSpec([10, 13, 10, 10], [2, 5, 2, 2]), 16, device)
+        common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(4, 2)
+        draft_counts = torch.tensor(drafts, dtype=torch.int32)
+        common.is_prefilling = draft_counts < 0
+        with patch.object(ascend_gdn_attn_builder, "prepare_gdn") as prepare:
+            metadata = source.build(0, common, accepted, draft_counts, num_actual_reqs=4)
+        layout = prepare.call_args.args[4]
+        assert layout.tolist() == expected_layout
+
+        # A second cache group reuses the request partition but owns different state blocks.
+        other_table = common.block_table_tensor + 100
+        rebound = target.update_block_table(metadata, other_table, common.slot_mapping)
+        torch.testing.assert_close(rebound.spec_state_indices_tensor, other_table[spec_rows])
+        torch.testing.assert_close(rebound.prefill_state_indices, other_table[prefill_rows, 0])
+        spec_conv = rebound.spec_decode_metadata.spec_causal_conv1d.cache_indices
+        prefill_conv = rebound.non_spec_prefill_metadata.causal_conv1d.cache_indices
+        assert spec_conv.is_contiguous() and prefill_conv.is_contiguous()
+        torch.testing.assert_close(spec_conv, other_table[spec_rows, 0])
+        torch.testing.assert_close(prefill_conv, other_table[prefill_rows, 0])
+
+
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
     builder = AscendGDNHostMetadataBuilder.__new__(AscendGDNHostMetadataBuilder)
     builder._spec_conv_indices = torch.empty(3, dtype=torch.int32)
