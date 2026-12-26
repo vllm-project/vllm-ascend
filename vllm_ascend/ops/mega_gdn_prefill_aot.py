@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Load the FlashInfer Mega GDN prefill package before the first custom call."""
+"""Initialize FlashInfer attention operators before model compilation."""
 
 import json
 from typing import TYPE_CHECKING
+
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -11,7 +13,15 @@ if TYPE_CHECKING:
 _PREFILL_KERNEL_ID = "ascendc/qwen/mega_gdn_prefill/catlass/Ascend910C"
 
 
-def preload_mega_gdn_prefill_package(config: "VllmConfig") -> bool:
+def initialize_flashinfer_attention(config: "VllmConfig") -> None:
+    """Activate supported AOT packages before registering their vLLM operators."""
+    if not get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
+        return
+    if _preload_mega_gdn_prefill_package(config):
+        from vllm_ascend.ops import mega_gdn_prefill_custom_op  # noqa: F401
+
+
+def _preload_mega_gdn_prefill_package(config: "VllmConfig") -> bool:
     from vllm_ascend.models.qwen_gdn_recoverssm import _uses_gdn_recoverssm
 
     if (

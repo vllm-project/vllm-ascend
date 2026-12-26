@@ -112,6 +112,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
+from vllm_ascend.ops.mega_gdn_prefill_aot import initialize_flashinfer_attention
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
@@ -603,11 +604,7 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
-        if get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
-            from vllm_ascend.ops.mega_gdn_prefill_aot import preload_mega_gdn_prefill_package
-
-            if preload_mega_gdn_prefill_package(self.vllm_config):
-                from vllm_ascend.ops import mega_gdn_prefill_custom_op  # noqa: F401
+        initialize_flashinfer_attention(self.vllm_config)
 
         # TODO: remove once the Step-3.7-Flash performance regression caused by
         # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
