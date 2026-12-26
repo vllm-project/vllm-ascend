@@ -53,7 +53,7 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/GLM-4.7-W8A8-floatmtp
     precision: int8
-    label: W8A8 MTP float (ASCEND)
+    label: W8A8 (Ascend)
     vram_minimum_gb: 454
     supported_hardware:
       - ascend_910c
@@ -122,9 +122,8 @@ variants:
           pip: false
           docker: true
     description: >-
-      ModelSlim W8A8 quantization with float MTP heads (ModelScope:
-      Eco-Tech/GLM-4.7-W8A8-floatmtp) — one Atlas 800 A3 (64 GB x 16) node,
-      DP2 x TP8 with MTP speculative decoding, per tutorial section 5.1.
+      ModelSlim W8A8 checkpoint with float MTP heads for 910C and 910B.
+      https://www.modelscope.cn/models/Eco-Tech/GLM-4.7-W8A8-floatmtp
 
 strategy_hardware:
   single_node_tp:
@@ -223,7 +222,7 @@ strategy_min_gpus:
 
 presets:
   a3_w8a8_floatmtp_single_node:
-    label: W8A8 MTP float single node (A3)
+    label: 1 node Colocated 130K
     hardware: ascend_910c
     strategy: single_node_tp
     variants: [ascend_w8a8_floatmtp]
@@ -233,13 +232,25 @@ presets:
       - '--data-parallel-size'
       - '2'
     description: >-
-      DP2 x TP8 with 3-token MTP speculative decoding on one Atlas 800 A3
-      node, per tutorial section 5.1. The checkpoint requires the minimal
-      config.json rewrite described in the hardware note.
+      One 910C host (64GB × 16 NPUs), DP2 × TP8 colocated Prefill and Decode with 3-token MTP speculative decoding;
+      the checkpoint needs the minimal config.json rewrite.
     select:
       frontend: python
+    runbook: |
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
+
+      ## Deployment
+
+      One 910C host (64GB × 16 NPUs) runs DP2 × TP8 with `vllm serve`; the API listens on the default port 8000. The checkpoint `Eco-Tech/GLM-4.7-W8A8-floatmtp` needs the minimal `config.json` rewrite described in the hardware note: its `quantization_config` lacks `quant_method`, so current engines reject the original file; weight shards stay byte-identical. The variant args pin `--max-model-len 133000`, `--max-num-seqs 16`, `--gpu-memory-utilization 0.9` and `mtp` with 3 speculative tokens. Wait for the HTTP health check on port 8000 before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share one 910C host (64GB × 16 NPUs), topo TP8 × DP2: two TP8 ranks fill the host, so no cross-host KV transfer is needed. `--speculative-config` uses `mtp` with 3 speculative tokens and `--quantization ascend` runs the W8A8 float-MTP checkpoint. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 133000.
   a2_w8a8_floatmtp_two_node:
-    label: W8A8 MTP float two-node (A2)
+    label: 2 nodes Colocated 137K
+    description: >-
+      Two 910B hosts (64GB × 8 NPUs each), one TP8 engine per host with internal data-parallel load balancing (global
+      DP2) and MTP3 speculative decoding.
     hardware: ascend_910b
     strategy: multi_node_tp_dp
     variants: [ascend_w8a8_floatmtp]
@@ -301,7 +312,13 @@ presets:
       VLLM_ASCEND_BALANCE_SCHEDULING: '1'
       VLLM_ASCEND_ENABLE_TOPK_OPTIMIZE: '1'
     runbook: |
-      ## Evidence and versions
+      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.23.0.post1`
+
+      ## Deployment
+
+      Two 910B hosts (64GB × 8 NPUs each) each run one TP8 engine with `--data-parallel-rpc-port 13389` and internal data-parallel load balancing (global DP2). Node 0 serves HTTP on `--host 0.0.0.0` port 8004; node 1 adds `--headless` and `--data-parallel-start-rank 1`. Set `$NODE_IP`, `$HEAD_IP` and `$IFACE_NAME` per host, wait for port 8004, then send requests.
+
+      ### Evidence and versions
 
       - Source: tutorial section 5.2 (v0.23.0 docs), transcribed value-by-value.
         Not validated first-party; rendering verified against the official
@@ -309,7 +326,7 @@ presets:
       - Image pinned by this preset: quay.io/ascend/vllm-ascend:v0.23.0.post1
         (the tutorial's Atlas 800 A2 image). It has not been run first-party.
 
-      ## Rendering notes
+      ### Rendering notes
 
       - Node 0 carries the rendezvous address and pool sizes; node 1 adds
         --headless and --data-parallel-start-rank 1 (data_parallel_lb:
@@ -324,8 +341,15 @@ presets:
         the tutorial writes as the local IP on node 0 and as $node0_ip on
         node 1) and $IFACE_NAME is the NIC that owns the local IP; set them
         per host before launching.
+
+      ## Config rationale
+
+      Prefill and decode are colocated on two 910B hosts (64GB × 8 NPUs each), topo TP8 × DP1 per host with global DP2 and internal data-parallel load balancing, so node 0 serves HTTP on port 8004 and node 1 runs headless. `--max-model-len` is 140000 with `--served-model-name glm47`, and the tool and reasoning parsers are `glm47` and `glm45`. `--kv-cache-dtype` is the model default and `kv_offload` is off.
   a3_w8a8_floatmtp_pd:
-    label: W8A8 MTP float PD (2P2D)
+    label: 4 nodes PD 130K
+    description: >-
+      Prefill: 2 hosts, topo TP8 × DP2; Decode: 2 hosts, topo TP4 × DP8 (four per host). 910C hosts (64GB × 16 NPUs
+      each); MooncakeConnectorV1, MTP1 Prefill and MTP3 Decode.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8_floatmtp]
@@ -352,7 +376,13 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
       model_revision: master
     runbook: |
-      ## Evidence and versions
+      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
+
+      ## Deployment
+
+      Two 910C hosts (P0/P1) run one TP8 Prefill engine each (external DP2, KV port 30000) on port 8001, and two 910C hosts (D0/D1) run four TP4 Decode engines each (external DP8, KV port 30200) on port 8002, where only the first Decode rank per host serves HTTP and the other three run headless (rank start 1, HTTP port unused); the router listens on 8000. The checkpoint needs the minimal `config.json` rewrite described in the hardware note. Set `$PREFILL_NODE_1`, `$PREFILL_NODE_2`, `$DECODE_NODE_1`, `$DECODE_NODE_2`, `$IFACE_NAME` and the `$PREFILL_DP_RPC_PORT` / `$DECODE_DP_RPC_PORT` placeholders per host. Wait for all engine ports, then run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host before starting the router on port 8000.
+
+      ### Evidence and versions
 
       - Source: tutorial section 5.3 (v0.23.0 docs), transcribed value-by-value.
       - First-party run 2026-12-06 on four Atlas 800 A3 nodes (two prefill and
@@ -366,7 +396,7 @@ presets:
         rewrite described in the hardware note (weight shards stay
         byte-identical).
 
-      ## Rendering notes
+      ### Rendering notes
 
       - The builder renders one merged prefill pool (DP4 total at TP8, so the
         KV metadata's prefill dp_size resolves to 4) where the tutorial runs
@@ -403,6 +433,10 @@ presets:
         $IFACE_NAME is the NIC that owns the local IP. The Ascend router in
         front of the pools is the same load-balance proxy the tutorial
         starts on the prefill master node.
+
+      ## Config rationale
+
+      Prefill: 2 hosts (P0/P1), topo TP8 × DP2 (one TP8 engine per host, external data-parallel load balancing); Decode: 2 hosts (D0/D1), topo TP4 × DP8 (four TP4 engines per host, external data-parallel load balancing). Prefill runs 1 speculative token with `--max-model-len 133000` and Decode 3 speculative tokens with `--max-num-batched-tokens 128` for 4 sequences. `--kv-cache-dtype` is the model default and `kv_offload` is off; KV moves over MooncakeConnectorV1 with `kv_port` 30000 on Prefill and 30200 on Decode.
     roles:
       prefill:
         nodes: 1
