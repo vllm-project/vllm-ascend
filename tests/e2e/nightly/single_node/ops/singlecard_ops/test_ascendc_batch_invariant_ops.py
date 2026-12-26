@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from itertools import accumulate
 from unittest.mock import patch
 
 import torch
@@ -8,6 +9,7 @@ import torch_npu
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm_ascend import batch_invariant as bi
+from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
 
@@ -116,7 +118,7 @@ def _check_matmuls(_rank):
         _check_matmul_case(torch.matmul, matmul, (8, 16, 256), dtype, generator)
 
 
-def _fia_kwargs(inputs):
+def _bnsd_kwargs(inputs):
     query, key, _ = inputs
     batch, heads, query_len, head_dim = query.shape
     return {
@@ -144,6 +146,109 @@ def _run_fia_with_workspace(inputs, kwargs, result, lse):
     return out.cpu()
 
 
+def _check_fia_batches(pack, expected, output_sizes):
+    """Rebuild the layout-specific inputs for each request order, keeping the same logical tokens."""
+    inputs, kwargs = pack([0, 1])
+    result, lse = torch_npu.npu_fused_infer_attention_score(*inputs, **kwargs)
+    assert result.dtype == inputs[0].dtype
+    batched = result.cpu()
+    case = f"FIA {kwargs['input_layout']} {result.dtype} query={tuple(inputs[0].shape)}"
+    # Short causal prefixes expose BF16 rounding near zero. Batch and workspace comparisons stay exact.
+    atol = 0.005 if result.dtype == torch.bfloat16 else 0.001
+    torch.testing.assert_close(
+        batched.float(),
+        expected,
+        rtol=0.01,
+        atol=atol,
+        msg=lambda msg: f"{case}: {msg}",
+    )
+    _assert_exact(_run_fia_with_workspace(inputs, kwargs, result, lse), batched)
+
+    # Only TND prefill has multiple output rows per request.
+    parts = batched.split(output_sizes)
+    for order in ([0], [1], [1, 0]):
+        inputs, kwargs = pack(order)
+        actual, _ = torch_npu.npu_fused_infer_attention_score(*inputs, **kwargs)
+        _assert_exact(actual.cpu(), torch.cat([parts[i] for i in order]))
+    print(f"{case} max_abs_error={(batched.float() - expected).abs().max():.6f} workspace and batch checks passed")
+
+
+def _check_bnsd_fia(dtype, query_len, generator):
+    q, k, v = [torch.randn((2, 8, length, 128), generator=generator).to(dtype) for length in (query_len, 512, 512)]
+    expected = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float())
+
+    def pack(order):
+        inputs = tuple(x[order].npu() for x in (q, k, v))
+        return inputs, _bnsd_kwargs(inputs)
+
+    _check_fia_batches(pack, expected, output_sizes=(1, 1))
+
+
+def _tnd_reference(q, k, v, *, causal):
+    # Compute each request independently so attention across request boundaries is detectable.
+    inputs = (x.transpose(0, 1).float() for x in (q, k, v))
+    return torch.nn.functional.scaled_dot_product_attention(*inputs, is_causal=causal).transpose(0, 1)
+
+
+def _check_tnd_prefill(dtype, generator):
+    lengths = (17, 65)
+    heads, dim = 8, 128
+    requests = [
+        tuple(torch.randn((length, heads, dim), generator=generator).to(dtype) for _ in range(3)) for length in lengths
+    ]
+    expected = torch.cat([_tnd_reference(*request, causal=True) for request in requests])
+    mask = AttentionMaskBuilder(torch.device("npu")).get_splitfuse_attn_mask()
+
+    def pack(order):
+        batch = [requests[i] for i in order]
+        # With contiguous KV, both length lists contain cumulative token offsets.
+        ends = list(accumulate(len(q) for q, _, _ in batch))
+        inputs = tuple(torch.cat(parts).npu() for parts in zip(*batch))
+        kwargs = dict(
+            input_layout="TND",
+            num_heads=heads,
+            num_key_value_heads=heads,
+            scale=dim**-0.5,
+            actual_seq_lengths=ends,
+            actual_seq_lengths_kv=ends,
+            atten_mask=mask,
+            sparse_mode=3,
+        )
+        return inputs, kwargs
+
+    _check_fia_batches(pack, expected, output_sizes=lengths)
+
+
+def _check_tnd_decode(dtype, generator):
+    lengths = (129, 201)
+    heads, dim, block_size = 8, 128, 128
+    q = torch.randn((2, heads, dim), generator=generator).to(dtype)
+    k, v = [torch.randn((2, 2 * block_size, heads, dim), generator=generator).to(dtype) for _ in range(2)]
+    expected = torch.cat(
+        [_tnd_reference(q[i : i + 1], k[i, :length], v[i, :length], causal=False) for i, length in enumerate(lengths)]
+    )
+    cache = tuple(x.view(-1, block_size, heads * dim).npu() for x in (k, v))
+    blocks = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+
+    def pack(order):
+        # Paged decode keeps KV lengths per request and reorders the block table, not the cache.
+        inputs = (q[order].npu(), *cache)
+        kwargs = dict(
+            input_layout="TND",
+            num_heads=heads,
+            num_key_value_heads=heads,
+            scale=dim**-0.5,
+            actual_seq_lengths=list(range(1, len(order) + 1)),
+            actual_seq_lengths_kv=[lengths[i] for i in order],
+            block_table=blocks[order].npu(),
+            block_size=block_size,
+            sparse_mode=0,
+        )
+        return inputs, kwargs
+
+    _check_fia_batches(pack, expected, output_sizes=(1, 1))
+
+
 def _check_fia(_rank):
     _require_ascendc_ops()
     bi.enable_batch_invariant_mode()
@@ -151,27 +256,11 @@ def _check_fia(_rank):
     assert fia is torch.ops.batch_invariant_ops.npu_fused_infer_attention_score_batch_invariant
 
     generator = torch.Generator().manual_seed(42)
-    for query_len in (1, 64):
-        q, k, v = [torch.randn((2, 8, length, 128), generator=generator).half() for length in (query_len, 512, 512)]
-        expected = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float())
-        inputs = (q.npu(), k.npu(), v.npu())
-        kwargs = _fia_kwargs(inputs)
-        result, lse = fia(*inputs, **kwargs)
-        batched = result.cpu()
-        torch.testing.assert_close(
-            batched.float(),
-            expected,
-            rtol=0.01,
-            atol=0.001,
-            msg=lambda msg, length=query_len: f"FIA query_len={length}: {msg}",
-        )
-        _assert_exact(_run_fia_with_workspace(inputs, kwargs, result, lse), batched)
-
-        single_inputs = tuple(x[:1] for x in inputs)
-        single, _ = fia(*single_inputs, **_fia_kwargs(single_inputs))
-        reordered, _ = fia(q.flip(0).npu(), k.flip(0).npu(), v.flip(0).npu(), **kwargs)
-        _assert_exact(single.cpu(), batched[:1])
-        _assert_exact(reordered.cpu(), batched.flip(0))
+    for dtype in (torch.float16, torch.bfloat16):
+        for query_len in (1, 64):
+            _check_bnsd_fia(dtype, query_len, generator)
+        _check_tnd_prefill(dtype, generator)
+        _check_tnd_decode(dtype, generator)
 
 
 # Registration changes process-wide torch functions and NPU dispatch tables.
