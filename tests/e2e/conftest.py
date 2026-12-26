@@ -1626,6 +1626,39 @@ def cleanup_model_cache():
     model_cache.clear()
 
 
+CONTAINER_KEYWORDS = ("kubepods", "containerd", "docker", "crio", "lxc")
+DOCKERENV_FILE = Path("/.dockerenv")
+
+
+def running_in_container() -> bool:
+    """Tell whether the current process runs inside a container."""
+    with contextlib.suppress(OSError):
+        cgroup = Path("/proc/1/cgroup").read_text()
+        if any(keyword in cgroup for keyword in CONTAINER_KEYWORDS):
+            return True
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text().splitlines()
+        root_mount = next(line.split() for line in mountinfo if line.split()[4] == "/")
+    except (OSError, StopIteration):
+        return False
+    return root_mount[root_mount.index("-") + 1] == "overlay"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ensure_dockerenv_file():
+    """Create ``/.dockerenv`` in containers that were not started by Docker.
+
+    HIXL loads DCMI to auto-generate LocalCommRes, and DCMI checks whether it
+    runs in a container during its initialization. Without ``/.dockerenv``,
+    DCMI forks a helper process instead, which deadlocks inside multi-threaded
+    vLLM workers. Containers created by containerd or Kubernetes do not have
+    this file. Remove this fixture once the CI image includes the fix for
+    https://github.com/vllm-project/vllm-ascend/issues/27342.
+    """
+    if not DOCKERENV_FILE.exists() and running_in_container():
+        DOCKERENV_FILE.touch()
+
+
 @pytest.fixture(scope="function")
 def vllm_runner(request):
     """Obtain or create a model instance based on the model configuration.
@@ -1902,6 +1935,15 @@ class DPVllmRunner(VllmRunner):
             with contextlib.suppress(Exception):
                 conn.send({"command": "shutdown"})
 
+        # EngineCore runs in child processes of each DP worker. A worker that
+        # never started cannot read the shutdown command, and killing it alone
+        # leaves those children retrying the pool service until the job-level
+        # timeout. Collect the tree before the parents are reparented or gone.
+        children: list[psutil.Process] = []
+        for proc in self._dp_processes:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                children.extend(psutil.Process(proc.pid).children(recursive=True))
+
         for proc in self._dp_processes:
             if not proc.is_alive():
                 proc.join(timeout=1)
@@ -1912,6 +1954,11 @@ class DPVllmRunner(VllmRunner):
         with contextlib.suppress(Exception):
             self._echo_rank_logs_once()
         self._stop_log_echo()
+
+        _, still_alive = psutil.wait_procs(children, timeout=10)
+        for child in still_alive:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                child.kill()
 
         for conn in self._dp_parent_conns:
             with contextlib.suppress(Exception):

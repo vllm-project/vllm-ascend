@@ -191,7 +191,7 @@ class SingleNodeMooncakeManager(SingleNodeKVPoolManager):
             "--metrics_port",
             str(self.mooncake_config.metrics_port),
             "--eviction_high_watermark_ratio",
-            str(MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO),
+            str(self.mooncake_config.eviction_high_watermark_ratio or MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO),
             "--eviction_ratio",
             str(MOONCAKE_EVICTION_RATIO),
             "--default_kv_lease_ttl",
