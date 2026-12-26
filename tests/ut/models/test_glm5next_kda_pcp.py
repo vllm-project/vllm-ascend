@@ -239,9 +239,22 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
 
     monkeypatch.setattr(model_kda.GatedDeltaNetAttention, "__init__", init_base)
     monkeypatch.setattr(model_kda, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr("vllm_ascend.utils.register_ascend_fla_customop", lambda: None)
+
+    class _OutCapableNorm(torch.nn.Module):
+        supports_out = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.last_out: torch.Tensor | None = None
+
+        def forward(self, x, gate, *, out=None):
+            self.last_out = out
+            return torch.mul(x, gate, out=out)
+
+    monkeypatch.setattr("vllm_ascend.utils.register_ascend_fla_customop", lambda: _OutCapableNorm)
     monkeypatch.setattr(
-        "vllm.third_party.flash_linear_attention.ops.kda.FusedRMSNormGated", lambda *args, **kwargs: torch.nn.Identity()
+        "vllm.third_party.flash_linear_attention.ops.kda.FusedRMSNormGated",
+        lambda *args, **kwargs: _OutCapableNorm(),
     )
     if static_output_bias:
         row_init = model_kda.RowParallelLinear.__init__
@@ -262,6 +275,19 @@ def test_kda_projection_and_state_sharding_follow_tp_times_pcp(
     layer = model_kda.Glm5NextLinearAttention(config, vllm_config, prefix="model.layers.0.linear_attn")
     assert layer.use_recoverssm is recover
     assert layer._needs_output_buffer is needs_output_buffer
+    assert layer._reuse_norm_output is (not needs_output_buffer)
+    if pcp_size == 1 and input_proj_tp_size == 1:
+        with monkeypatch.context() as m, torch.inference_mode():
+            gate = torch.full((2, layer.local_num_heads, layer.head_dim), 2.0, dtype=torch.bfloat16)
+            core_states = torch.ones((2, layer.local_num_heads * layer.head_dim), dtype=torch.bfloat16)
+            m.setattr(layer, "_input_projection", lambda _: (core_states, None, None, gate))
+            core_mock = Mock(side_effect=lambda qkv, g1, beta, out: out.copy_(qkv.view_as(out)))
+            m.setattr(layer, "_forward_core", core_mock)
+            m.setattr(layer.o_proj, "forward", lambda x: (x, None))
+            out = layer._forward_regular_tp(torch.ones((2, config.hidden_size), dtype=torch.bfloat16))
+            core_buf = core_mock.call_args.args[3]
+            assert (layer.o_norm.last_out is core_buf) is (not needs_output_buffer)
+            assert (out.data_ptr() == core_buf.data_ptr()) is (not needs_output_buffer)
     assert layer.pcp_group is parallel_groups
     assert layer.pcp_size == pcp_size
     assert layer.pcp_rank == pcp_size - 1

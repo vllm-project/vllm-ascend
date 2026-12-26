@@ -343,22 +343,6 @@ def _fused_qkv_conv1d(
     return conv1d
 
 
-def _supports_gated_norm_out(norm: torch.nn.Module, ascend_norm_cls: type | None) -> bool:
-    # Native FLA and subclass overrides need not accept the Ascend out= argument.
-    if not isinstance(ascend_norm_cls, type) or not isinstance(norm, ascend_norm_cls):
-        return False
-    method = getattr(norm, "_forward_method", None)
-    forward_oot = vars(ascend_norm_cls).get("forward_oot")
-    forward = getattr(ascend_norm_cls, "forward", None)
-    return (
-        forward_oot is not None
-        and getattr(method, "__self__", None) is norm
-        and getattr(method, "__func__", None) is forward_oot
-        and forward is not None
-        and getattr(type(norm), "forward", None) is forward
-    )
-
-
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # The cache planner sizes the physical pages shared by KDA and MLA.
     use_contiguous_conv_indices = True
@@ -553,7 +537,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Triton Ascend versions make these queries safe before device selection.
         from vllm_ascend.utils import register_ascend_fla_customop
 
-        ascend_norm_cls = register_ascend_fla_customop()
+        register_ascend_fla_customop()
         from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
         self.o_norm = FusedRMSNormGated(self.head_dim, activation="sigmoid")
@@ -579,9 +563,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._conv_state_dim_first = is_conv_state_dim_first()
         # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
-        self._reuse_norm_output = not self._needs_output_buffer and _supports_gated_norm_out(
-            self.o_norm, ascend_norm_cls
-        )
+        self._reuse_norm_output = not self._needs_output_buffer and bool(getattr(self.o_norm, "supports_out", False))
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:

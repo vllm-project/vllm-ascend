@@ -10,32 +10,28 @@ import torch
 import vllm_ascend.models.glm5next.kda as model_kda
 
 
-@pytest.mark.parametrize("mode", ["inference", "native", "missing", "override", "wrapper", "grad", "compiling"])
+@pytest.mark.parametrize("mode", ["inference", "piecewise", "native", "missing", "grad", "compiling"])
 def test_regular_tp_norm_reuses_only_the_private_inference_buffer(monkeypatch, mode):
-    class AscendNorm(torch.nn.Module):
-        def forward_oot(self, x, gate, *, out=None):
-            return torch.mul(x, gate, out=out)
-
-        def forward_native(self, x, gate):
+    class PlainNorm(torch.nn.Module):
+        def forward(self, x, gate):
             return x * gate
 
-        def forward(self, x, gate, **kwargs):
-            return getattr(self, "_forward_method", self.forward_native)(x, gate, **kwargs)
+    class OutCapableNorm(torch.nn.Module):
+        def __init__(self, supports_out: bool):
+            super().__init__()
+            self.supports_out = supports_out
 
-    class Override(AscendNorm):
-        forward_oot = AscendNorm.forward_native
-
-    class Wrapper(AscendNorm):
-        forward = AscendNorm.forward_native
+        def forward(self, x, gate, *, out=None):
+            if not self.supports_out and out is not None:
+                raise TypeError("unexpected out=")
+            return torch.mul(x, gate, out=out)
 
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
     layer.local_num_heads, layer.head_dim = 1, 4
-    norm = {"override": Override, "wrapper": Wrapper}.get(mode, AscendNorm)()
-    if mode != "missing":
-        norm._forward_method = norm.forward_native if mode == "native" else norm.forward_oot
-    layer.o_norm = norm
-    layer._reuse_norm_output = model_kda._supports_gated_norm_out(norm, AscendNorm)
+    layer._needs_output_buffer = mode == "piecewise"
+    layer.o_norm = PlainNorm() if mode == "missing" else OutCapableNorm(supports_out=mode != "native")
+    layer._reuse_norm_output = not layer._needs_output_buffer and bool(getattr(layer.o_norm, "supports_out", False))
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: mode == "compiling")
     hidden = torch.arange(12, dtype=torch.float32).view(3, 4)
     gate = torch.full((3, 1, 4), 2.0)
