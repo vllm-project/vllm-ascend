@@ -2635,6 +2635,7 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
         scale_dim=scale_dim,
         scale_dtype=scale_dtype,
         sfa_dcp_replicated_indexer_size=dcp_size,
+        contiguous_cache_components=not hybrid_backing,
     )
     num_blocks = 2
     kv_cache_config = KVCacheConfig(
@@ -2737,9 +2738,19 @@ def test_indexer_scale_alignment_preserves_logical_page_size(monkeypatch):
     runtime = SimpleNamespace(kv_transfer_config=None, model_config=SimpleNamespace(hf_config=SimpleNamespace()))
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: runtime)
     raw = worker_utils.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC)["indexer"]
-    key, scale = spec.split(raw, 1)
-    assert key.nbytes + scale.nbytes == spec.page_size_bytes == 9
-    assert scale.data_ptr() - key.data_ptr() == 8
+    # Core allocates exactly nine bytes. Rounding the scale offset up to
+    # eight would let a four-byte write run past the end of this allocation.
+    assert raw.nbytes == spec.page_size_bytes == 9
+    with pytest.raises(ValueError, match="not aligned"):
+        cache_storage.bind_cache(SFACacheBackendMixin, spec, raw, layout=KVCacheLayout.LBNHC)
+
+    # Four packed pages align the scale plane without changing the page size.
+    config.num_blocks = 4
+    config.kv_cache_tensors = [_make_kv_cache_tensor(4 * spec.page_size_bytes, ["indexer"], spec.page_size_bytes)]
+    raw = worker_utils.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC)["indexer"]
+    key, scale = cache_storage.bind_cache(SFACacheBackendMixin, spec, raw, layout=KVCacheLayout.LBNHC)
+    assert key.nbytes + scale.nbytes == raw.nbytes == 36
+    assert scale.data_ptr() - key.data_ptr() == 20
     assert scale.data_ptr() % scale.element_size() == 0
     scale.fill_(1)
     assert not key.any()
@@ -2781,7 +2792,9 @@ def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
 
     raw = worker_utils.allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
-    indexer_k, indexer_scale = spec.split(raw[layer_name], spec.block_size)
+    indexer_k, indexer_scale = cache_storage.bind_cache(
+        SFACacheBackendMixin, spec, raw[layer_name], layout=KVCacheLayout.LBNHC
+    )
     # indexer k: (num_blocks, block_size, 1, head_size)
     assert indexer_k.shape == (num_blocks, spec.block_size, 1, index_head_dim // 2)
     assert indexer_k.dtype == torch.uint8
