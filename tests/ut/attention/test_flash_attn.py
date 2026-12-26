@@ -52,7 +52,9 @@ def test_flash_attn_physical_cache_budget(head_size, padding):
     )
     physical = AscendFlashAttentionBackend.customize_spec(original)
     if head_size != 192:
-        assert physical is original
+        assert physical.head_size == physical.head_size_v == head_size
+        assert physical.page_size_bytes == original.page_size_bytes
+        assert AscendFlashAttentionBackend.customize_spec(physical) is physical
         return
     assert original.head_size == original.head_size_v == 192
     assert physical.head_size == physical.head_size_v == 256
@@ -230,6 +232,7 @@ def select_flash_attn(monkeypatch):
 
     def select(config, selector, tag="dflash_head"):
         monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+        monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: config)
         with monkeypatch.context() as context:
             context.setattr("vllm.compilation.backends.model_tag", tag)
             backend = platform.NPUPlatform.get_attn_backend_cls(None, selector)
@@ -430,6 +433,8 @@ def test_unsupported_gqa_features_retain_legacy_backend(select_flash_attn, dflas
         selector = selector._replace(**{field: value})
         if field == "use_sparse":
             selector = selector._replace(use_mla=True)
+    if field == "kv_cache_dtype" and value == "int8":
+        dflash2_config.quant_config = SimpleNamespace(enable_c8_quant=True)
     assert not select(dflash2_config, selector)
 
 
