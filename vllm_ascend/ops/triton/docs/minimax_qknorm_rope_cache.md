@@ -124,7 +124,7 @@ pytest -sv tests/e2e/pull_request/ops/test_minimax_qknorm_rope_cache_performance
   -o junit_family=legacy --junitxml=/tmp/minimax-qk-performance.xml
 ```
 
-The nightly test compares runtime `NUM_SLOTS` with a generated constexpr
+The performance test compares runtime `NUM_SLOTS` with a generated constexpr
 reference that uses exactly the same kernel body. It checks bit-exact outputs
 and cache writes, then alternates timing order across five samples. Measurements
 use 20 captured calls and 10 replays with NPU Events, excluding compilation.
