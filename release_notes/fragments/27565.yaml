@@ -1,0 +1,8 @@
+pr: 27565
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue where rebalancing stacked BF16 or FP16 NZ expert
+      weights with `--enable-eplb` could overwrite the weights of experts
+      that remained in place. During speculative decoding, this could
+      reduce the draft token acceptance rate.

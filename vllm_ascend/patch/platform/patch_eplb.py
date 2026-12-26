@@ -20,6 +20,7 @@ from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb import async_worker as _async_worker
 from vllm.distributed.eplb import eplb_communicator as _eplb_communicator
 from vllm.distributed.eplb import eplb_state as _eplb_state
+from vllm.distributed.eplb import rebalance_execute as _rebalance_execute
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import routed_experts as _routed_experts
 from vllm.model_executor.model_loader import base_loader as _base_loader
@@ -39,6 +40,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbState,
     refresh_model_routing_tables,
 )
+from vllm_ascend.distributed.eplb.expert_copy import copy_nz_expert_rows, is_stacked_nz
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
@@ -998,6 +1000,31 @@ def _patch_static_weight_loading() -> None:
         _default_loader.compute_eplb_local_expert_ids = _compute_eplb_local_expert_ids
 
 
+def _patch_copy_rows() -> None:
+    original = getattr(_rebalance_execute, "copy_rows", None)
+    if original is None or getattr(original, _PATCH_MARKER, False):
+        return
+
+    @wraps(original)
+    def _copy_rows(dst, dst_rows, src, src_rows):
+        # Only two zero-offset views can trigger the full-storage NZ memcpy.
+        # Keep vLLM's row plan, including duplicate reads from a primary slot.
+        if not any(d == s == 0 for d, s in zip(dst_rows, src_rows, strict=True)):
+            return original(dst, dst_rows, src, src_rows)
+        pairs = list(zip(dst, src, strict=True))
+        nz = [is_stacked_nz(d) and is_stacked_nz(s) and d.data_ptr() != s.data_ptr() for d, s in pairs]
+        if not any(nz):
+            return original(dst, dst_rows, src, src_rows)
+        for (d, s), use_slot_copy in zip(pairs, nz, strict=True):
+            if use_slot_copy:
+                copy_nz_expert_rows(d, dst_rows, s, src_rows)
+            else:
+                original([d], dst_rows, [s], src_rows)
+
+    setattr(_copy_rows, _PATCH_MARKER, True)
+    _rebalance_execute.copy_rows = _copy_rows
+
+
 def _patch_async_move_to_workspace() -> None:
     base_state = _eplb_state.EplbState.model_state_cls
     if getattr(base_state._move_to_workspace, _PATCH_MARKER, False):
@@ -1014,5 +1041,6 @@ _patch_initial_expert_layout()
 _patch_communicator_factory()
 _patch_explicit_transfer_execution()
 _patch_changed_layer_transfer()
+_patch_copy_rows()
 _patch_async_move_to_workspace()
 _patch_static_weight_loading()

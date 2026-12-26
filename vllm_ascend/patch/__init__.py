@@ -210,7 +210,10 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.current_platform`
 #   2. `vllm.distributed.eplb.eplb_state._move_to_workspace`
+#   3. `vllm.distributed.eplb.rebalance_execute.copy_rows`
 #    Why:
+#       Writing slot zero from a stacked NZ buffer with copy_ can overwrite
+#       unmodified experts. Bound these copies to one expert per row pair.
 #       Upstream EPLB owns the Model Runner V2 control plane, but its platform
 #       capability check excludes NPU. Its async workspace move also has no
 #       downstream callback after a per-layer map commit.
@@ -224,6 +227,8 @@
 #    Related RFC:
 #       https://github.com/vllm-project/vllm/issues/49702
 #    Future Plan:
+#       Drop the row adapter when supported torch-npu versions bound NZ
+#       slice copies to the view length (vllm-ascend PR #27565).
 #       Remove this patch once the upstream `EplbPlatformBackend` interface is
 #       available in the supported vLLM version. Retain only the NPU backend,
 #       operator, communicator, load normalization, and weight views.
