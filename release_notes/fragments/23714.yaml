@@ -1,0 +1,4 @@
+pr: 23714
+entries:
+  - category: documentation
+    text: Added reproducible GLM-5.2 DCP functional and GSM8K accuracy validation guidance on main.
