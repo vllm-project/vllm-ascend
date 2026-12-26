@@ -1360,34 +1360,51 @@ class MooncakeLayerwiseConnectorWorker:
                 raise RuntimeError(f"Mooncake failed to transfer physical KV slot {slot_id}: {error}")
 
     def create_kv_buffer(self, first_kv_cache_tuple):
+        if not (self.pd_head_ratio > 1 or self.enable_kv_quant or self.enable_c8_quant):
+            return
         alignment = 2 * 1024 * 1024
         first_k_cache = first_kv_cache_tuple[0]
         first_v_cache = first_kv_cache_tuple[1]
-        if self.pd_head_ratio > 1 or self.enable_kv_quant or self.enable_c8_quant:
-            # regesit kv buffer
-            if self.enable_kv_quant:
-                k_dtype = torch.int8
-                v_dtype = first_v_cache.dtype
-            elif self.enable_c8_quant:
-                k_dtype = torch.int8
-                v_dtype = torch.int8
-            else:
-                k_dtype = first_k_cache.dtype
-                v_dtype = first_v_cache.dtype
-            self.k_buffer = torch.zeros(first_k_cache.numel() + alignment, dtype=k_dtype, device=first_k_cache.device)
-            self.k_buffer = align_memory(self.k_buffer, alignment)[: first_k_cache.numel()].view(
-                -1, first_k_cache.shape[-1]
-            )
-            self.v_buffer = torch.zeros(first_v_cache.numel() + alignment, dtype=v_dtype, device=first_k_cache.device)
-            self.v_buffer = align_memory(self.v_buffer, alignment)[: first_v_cache.numel()].view(
-                -1, first_v_cache.shape[-1]
-            )
-        for tensor in (self.k_buffer, self.v_buffer):
-            assert tensor.data_ptr() % alignment == 0, "The address of the registered kv cache should be aligned to 2M"
-            ret_value = self.engine.register_memory(tensor.data_ptr(), tensor.numel() * tensor.element_size())
-            logger.info("Register memory buffer for transfer, buffer size:%s", tensor.numel() * tensor.element_size())
-            if ret_value != 0:
-                raise RuntimeError("Mooncake memory registration failed. ")
+        # regesit kv buffer
+        if self.enable_kv_quant:
+            k_dtype = torch.int8
+            v_dtype = first_v_cache.dtype
+        elif self.enable_c8_quant:
+            k_dtype = torch.int8
+            v_dtype = torch.int8
+        else:
+            k_dtype = first_k_cache.dtype
+            v_dtype = first_v_cache.dtype
+        self.k_buffer = torch.zeros(first_k_cache.numel() + alignment, dtype=k_dtype, device=first_k_cache.device)
+        self.k_buffer = align_memory(self.k_buffer, alignment)[: first_k_cache.numel()].view(
+            -1, first_k_cache.shape[-1]
+        )
+        self.v_buffer = torch.zeros(first_v_cache.numel() + alignment, dtype=v_dtype, device=first_k_cache.device)
+        self.v_buffer = align_memory(self.v_buffer, alignment)[: first_v_cache.numel()].view(
+            -1, first_v_cache.shape[-1]
+        )
+        registered_ptrs: list[int] = []
+        try:
+            for tensor in (self.k_buffer, self.v_buffer):
+                assert tensor.data_ptr() % alignment == 0, (
+                    "The address of the registered kv cache should be aligned to 2M"
+                )
+                ptr = tensor.data_ptr()
+                size = tensor.numel() * tensor.element_size()
+                ret_value = self.engine.register_memory(ptr, size)
+                logger.info("Register memory buffer for transfer, buffer size:%s", size)
+                if ret_value != 0:
+                    raise RuntimeError("Mooncake memory registration failed. ")
+                registered_ptrs.append(ptr)
+        except BaseException:
+            for ptr in reversed(registered_ptrs):
+                try:
+                    self.engine.unregister_memory(ptr)
+                except Exception:
+                    logger.warning("Failed to rollback Mooncake memory registration for ptr %s", ptr, exc_info=True)
+            self.k_buffer = None
+            self.v_buffer = None
+            raise
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
