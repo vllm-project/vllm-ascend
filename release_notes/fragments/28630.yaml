@@ -1,0 +1,13 @@
+pr: 28630
+entries:
+  - category: feature
+    text: >-
+      Qwen3.5 MoE can now combine prefill context parallelism (PCP) with
+      tensor parallelism (TP) for GDN and INT8 GQA on A2 and A3.
+      Keep decode context parallelism at 1 and choose a PCP × TP size
+      that divides both the GDN key and value head counts.
+  - category: performance
+    text: >-
+      Recurrent layers with the same token layout now share reordering
+      indices during eager PCP prefill. Eligible BF16 GDN prefills also
+      reuse chunk descriptors when request boundaries match.
