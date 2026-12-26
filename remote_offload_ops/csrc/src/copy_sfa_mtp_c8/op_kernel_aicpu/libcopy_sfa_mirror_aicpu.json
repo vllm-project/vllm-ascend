@@ -1,0 +1,9 @@
+{
+    "CopySfaMirrorAicpu": {
+        "opInfo": {
+            "opKernelLib": "AICPUKernel",
+            "kernelSo": "libcopy_sfa_mirror_aicpu.so",
+            "functionName": "CopySfaMirrorAicpu"
+        }
+    }
+}
