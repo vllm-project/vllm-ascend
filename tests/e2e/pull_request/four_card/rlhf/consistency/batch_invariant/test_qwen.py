@@ -19,8 +19,8 @@ SMALL_QWEN3_OVERRIDES = {
 # Qwen3.5-35B-A3B is a hybrid MoE: 30 gated-delta-net layers plus 10
 # full-attention layers, 256 experts top-8. It adds the GDN kernels and the
 # linear/full interleave to what the Qwen3 case covers; the real checkpoint is
-# already cached on the four-card runners. Limit the KV cache budget to
-# leave room for graph capture on A5.
+# already cached on the four-card runners. Reserve enough memory for the
+# fixture to evict Qwen3 while leaving headroom for graph capture on A5.
 QWEN35_MODEL = "Qwen/Qwen3.5-35B-A3B"
 
 
@@ -50,7 +50,7 @@ def test_qwen3_moe_logprobs_bitwise_batch_invariance_bs1_vs_bsN(vllm_runner):
     quantization="BF16",
     graph_mode="full_and_piecewise",
 )
-@pytest.mark.model(**model_kwargs(QWEN35_MODEL, utilization=0.50))
+@pytest.mark.model(**model_kwargs(QWEN35_MODEL, utilization=0.70))
 def test_qwen35_moe_logprobs_bitwise_batch_invariance_bs1_vs_bsN(vllm_runner):
     """Same bitwise check as above, for the hybrid linear/full attention MoE model."""
     assert_bitwise_batch_invariance(vllm_runner)
