@@ -90,8 +90,10 @@ def make_groups(config, specs):
 @pytest.mark.parametrize(
     "requested,expected", [(None, KVCacheLayout.LBNHC), ("LBHNC", KVCacheLayout.LBHNC), ("BLHNC", None)]
 )
-def test_init_cache_with_source_layout(monkeypatch, requested, expected):
+@pytest.mark.parametrize("dcp_size", [1, 4])
+def test_init_cache_with_source_layout(monkeypatch, requested, expected, dcp_size):
     config = make_config()
+    config.parallel_config.decode_context_parallel_size = dcp_size
     assert type(make_builder(config)) is AscendKVCacheConfigBuilder
     config.kv_transfer_config = None
     config.cache_config.kv_cache_layout = None
@@ -100,13 +102,15 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
     config.max_in_flight_tokens = 256
     config.model_config.original_max_model_len = config.model_config.max_model_len
     config.parallel_config.pipeline_parallel_size = 1
-    config.parallel_config.tensor_parallel_size = 1
+    config.parallel_config.tensor_parallel_size = dcp_size
     monkeypatch.setattr(
         current_platform, "get_kv_cache_config_builder_cls", NPUPlatform.get_kv_cache_config_builder_cls
     )
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", requested)
 
     specs = make_specs(layers=1, loop_layers=())
+    indexer = "model.layers.0.indexer"
+    specs[indexer] = replace(specs[indexer], sfa_dcp_replicated_indexer_size=dcp_size)
     main = specs["model.layers.0.attn"]
     source = SimpleNamespace(
         layer_name="model.layers.0.attn",
@@ -118,7 +122,12 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
     window = LoopKVCache(source, "model.layers.1.attn", 128, config)
     layers = make_layer_configs(specs)
     layers[window.layer_name] = window.get_kv_cache_config(config)
-    assert layers[window.layer_name].spec is main
+    window_spec = layers[window.layer_name].spec
+    if dcp_size == 1:
+        assert window_spec is main
+    else:
+        assert main.dcp_sharded and window_spec == replace(main, dcp_sharded=False)
+    assert window_spec.page_size_bytes == main.page_size_bytes == 128 * 576 * 2
     backends = config.model_config.hf_text_config.get_ascend_mla_backends()
     layouts = [[layout.name for layout in get_supported_kv_cache_layouts(backends)]]
     if expected is None:
@@ -127,16 +136,54 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
         return
     assert resolve_kv_cache_layout(config, layouts, layers.values()) is expected
 
-    groups = kv_cache_planning.get_global_kv_cache_groups(config, [layers])
+    workers = [layers.copy() for _ in range(dcp_size)]
+    groups = kv_cache_planning.get_global_kv_cache_groups(config, workers)
     cost = sum(spec.page_size_bytes for spec in specs.values())
-    _, (plan,) = kv_cache_planning.plan_kv_cache(config, [layers], [16 * cost], groups)
+    _, plans = kv_cache_planning.plan_kv_cache(config, workers, [16 * cost] * dcp_size, groups)
+    assert len(plans) == dcp_size
+    plan = plans[0]
     full, sliding = plan.kv_cache_groups
-    assert full.dcp_sharded == sliding.dcp_sharded == main.dcp_sharded
+    assert full.dcp_sharded
+    assert sliding.dcp_sharded == (dcp_size == 1)
     assert sliding.manager_cls is SlidingWindowManager
     assert sliding.source_layers == {window.layer_name: source.layer_name}
     assert plan.kv_cache_layout == expected.name
     assert plan.num_blocks == 16
-    assert plan.kv_cache_tensors[0].layers == [source.layer_name, window.layer_name]
+    if dcp_size == 1:
+        assert plan.kv_cache_tensors[0].layers == [source.layer_name, window.layer_name]
+        return
+
+    # Check the final placements published to Core, including the native
+    # positive layer strides of the replicated window and sharded history.
+    placements: dict[str, tuple[int, int, int]] = {}
+    layer_spans = type(plan).layer_spans
+
+    def capture_placements(self, layout):
+        for tensor in self.kv_cache_tensors:
+            for i, name in enumerate(tensor.layers):
+                placements[name] = (
+                    tensor.offset + i * tensor.layer_stride,
+                    tensor.block_stride,
+                    tensor.layer_stride,
+                )
+        return layer_spans(self, layout)
+
+    monkeypatch.setattr(type(plan), "layer_spans", capture_placements)
+    page = main.page_size_bytes
+    for worker_plan in plans:
+        placements.clear()
+        caches = allocate_plan(monkeypatch, config, worker_plan, expected)
+        assert (
+            placements[source.layer_name] == placements[window.layer_name] == (0, page, worker_plan.num_blocks * page)
+        )
+        assert placements[indexer][0] == worker_plan.num_blocks * page
+        assert caches.memory.layer_spans[source.layer_name] == caches.memory.layer_spans[window.layer_name]
+        for history, swa in zip(caches[source.layer_name], caches[window.layer_name], strict=True):
+            assert history.data_ptr() == swa.data_ptr()
+            history[1].fill_(3)
+            swa[2].fill_(7)
+            assert torch.all(history[1] == 3)
+            assert torch.all(swa[2] == 7)
 
 
 @pytest.mark.skipif(
@@ -145,6 +192,7 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected):
 )
 def test_replicated_draft_keeps_default_layout_restrictions():
     config = make_config()
+    config.parallel_config.decode_context_parallel_size = 4
     specs = make_specs(layers=1, loop_layers=())
     specs["model.layers.1.attn"] = replace(specs["model.layers.0.attn"], dcp_sharded=False, is_draft=True)
     layers = tuple(make_layer_configs(specs).values())
@@ -307,15 +355,22 @@ def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.L
     builder = make_builder(config)
     groups = builder.get_kv_cache_groups(config, make_layer_configs(specs))
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=num_blocks)
+    return allocate_plan(monkeypatch, config, plan, layout)
+
+
+def allocate_plan(monkeypatch, config, plan, layout):
+    specs = {name: spec for group in plan.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
     layers = {}
     sfa_backend, indexer_backend = config.model_config.hf_text_config.get_ascend_mla_backends()
     for name, spec in specs.items():
         backend = indexer_backend if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa_backend
-        layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
+        layers[name] = config.compilation_config.static_forward_context.get(
+            name, SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
+        )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
-    return attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), layout, [128] * len(groups))
+    return attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), layout, [128] * len(plan.kv_cache_groups))
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])

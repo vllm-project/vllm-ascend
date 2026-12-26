@@ -398,7 +398,9 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 # Keys of additional_config.eplb_config (and of its stair_config) that the
 # Model Runner V2 EPLB supports. Any other key is warned about and left out of
 # the typed config.
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {"load_collection_phase", "mode", "expert_placement_path", "skip_first_loop_pass", "stair_config"}
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
@@ -412,6 +414,10 @@ class EplbConfig:
     mode: Literal["dynamic", "static"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
+    # Excludes the loop block's first forward pass from the Ascend EPLB load
+    # window. Only load statistics change; model output is unaffected. Requires
+    # --enable-eplb and a model with a loop block (for example GLM-5.4).
+    skip_first_loop_pass: bool = False
 
     @classmethod
     def from_additional_config(cls, eplb_config: Any) -> EplbConfig:
@@ -425,6 +431,9 @@ class EplbConfig:
         """
         if not isinstance(eplb_config, dict):
             raise TypeError("additional_config.eplb_config must be a dictionary.")
+        validate_additional_config_bool(
+            eplb_config.get("skip_first_loop_pass", False), "additional_config.eplb_config.skip_first_loop_pass"
+        )
         unsupported_fields = sorted(set(eplb_config) - _V2_EPLB_CONFIG_FIELDS)
         stair_config = eplb_config.get("stair_config")
         unsupported_stair_fields = (
@@ -1365,6 +1374,8 @@ class AscendConfig:
             # collect EPLB load. Keep target validation strict.
             if self.eplb_config.mode == "static":
                 raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
+            if self.eplb_config.skip_first_loop_pass:
+                raise ValueError("additional_config.eplb_config.skip_first_loop_pass requires --enable-eplb.")
             if self.eplb_config.load_collection_phase != "all":
                 raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
             if self.eplb_config.expert_placement_path is not None:

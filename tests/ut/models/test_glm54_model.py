@@ -113,17 +113,11 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "eagle", "pd"])
+@pytest.mark.parametrize("mode", ["hisparse", "eagle", "pd"])
 def test_text_model_rejects_unsupported_runtime_modes(mode):
     value = config()
     if mode == "hisparse":
         value.attention_config = SimpleNamespace(hisparse_config=object())
-    elif mode == "pcp":
-        value.parallel_config.prefill_context_parallel_size = 2
-    elif mode == "dcp":
-        value.parallel_config.decode_context_parallel_size = 2
-    elif mode == "eplb":
-        value.parallel_config.enable_eplb = True
     elif mode == "eagle":
         value.speculative_config = SimpleNamespace(method="eagle")
     else:
@@ -151,14 +145,31 @@ def test_model_rejects_moe_sequence_parallelism_after_platform_setup():
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
-def test_supported_config(tp_size, dp_size):
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_supported_config(tp_size, dp_size, enable_eplb):
     value = config()
     value.parallel_config.tensor_parallel_size = tp_size
     value.parallel_config.data_parallel_size = dp_size
     value.parallel_config.enable_expert_parallel = True
-    value.parallel_config.enable_eplb = False
+    value.parallel_config.enable_eplb = enable_eplb
     value.cache_config.enable_prefix_caching = True
     value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
+
+
+@pytest.mark.parametrize("dp_size", [1, 2])
+@pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_decode_graph_with_mtp_and_c8_cache_is_accepted(dp_size, cache_dtype, enable_eplb):
+    value = config()
+    value.parallel_config.tensor_parallel_size = 4
+    value.parallel_config.data_parallel_size = dp_size
+    value.parallel_config.enable_expert_parallel = True
+    value.parallel_config.enable_eplb = enable_eplb
+    value.model_config.enforce_eager = False
+    value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    value.cache_config.cache_dtype = cache_dtype
+    value.speculative_config = SimpleNamespace(method="mtp")
     assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
 
 
@@ -204,7 +215,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity(packe
 
     source = Source()
     source.impl.use_index_cache = False
-    value = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    value = config()
     cache = LoopKVCache(source, "model.layers.2.loop_kv", 128, value)
     assert not source.impl.use_index_cache
     assert list(cache.parameters()) == []
@@ -263,6 +274,9 @@ def test_sfa_and_indexer_use_the_same_rotary_source(monkeypatch, model_rope):
     value.parallel_config.pcp_shard_decode_requests = False
     value.scheduler_config = SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16)
     value.compilation_config.static_forward_context = {"layer": SimpleNamespace(qk_rope_head_dim=64)}
+    monkeypatch.setattr(
+        sfa_v1.AscendSFABackend, "get_builder_cls", staticmethod(lambda: sfa_v1.AscendSFAMetadataBuilder)
+    )
     monkeypatch.setattr(sfa_v1, "AttentionMaskBuilder", Mock())
     monkeypatch.setattr(indexer_module, "enable_sfa_dcp_sharded_indexer", lambda _: False)
     monkeypatch.setattr(indexer_module, "enable_sfa_dcp_replicated_indexer", lambda _: False)
@@ -275,6 +289,7 @@ def test_sfa_and_indexer_use_the_same_rotary_source(monkeypatch, model_rope):
 @pytest.fixture
 def loop_sfa():
     impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+    impl.is_pcp_decode_sharded = False
     impl.enable_sparse_sfa_turboquant = impl.is_kv_consumer = False
     impl.enable_sparse_sfa_c8 = impl.has_indexer = True
     impl.q_lora_rank, impl.kv_lora_rank, impl.qk_rope_head_dim = 4, 2, 2
@@ -302,7 +317,9 @@ def test_window_reuses_first_pass_prolog(loop_sfa, method_cls, has_indexer):
 
     hidden = torch.zeros(2, 4)
     cache = (torch.empty(1),)
-    metadata = SimpleNamespace(slot_mapping=torch.arange(3), cos=torch.ones(3, 2), sin=torch.zeros(3, 2))
+    metadata = SimpleNamespace(
+        pcp_partitioned=False, slot_mapping=torch.arange(3), cos=torch.ones(3, 2), sin=torch.zeros(3, 2)
+    )
     latent, rope = torch.ones(2, 2), torch.zeros(2, 2)
     impl._sfa_preprocess_prolog_v3 = Mock(return_value=(hidden, latent, rope, hidden if has_indexer else None))
     query, rotary = impl._preprocess_window(hidden, cache, metadata)
@@ -331,7 +348,9 @@ def test_window_keeps_first_pass_native_fallback(loop_sfa, fallback):
     impl.preprocess_type = impl._resolve_preprocess_type(torch.bfloat16)
     assert impl.preprocess_type == PreprocessType.NATIVE
 
-    metadata = SimpleNamespace(slot_mapping=torch.arange(2), cos=torch.ones(2, 2), sin=torch.zeros(2, 2))
+    metadata = SimpleNamespace(
+        pcp_partitioned=False, slot_mapping=torch.arange(2), cos=torch.ones(2, 2), sin=torch.zeros(2, 2)
+    )
     cache = (torch.empty(1),)
     impl.exec_kv = Mock(return_value=(qkv, qkv))
     impl._store_packed_kv_cache = Mock()
@@ -355,6 +374,7 @@ def attention_update(lse, outputs, mode):
 def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monkeypatch, dtype):
     packed = dtype != torch.bfloat16
     impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+    impl.is_pcp_decode_sharded = False
     impl.qk_rope_head_dim, impl.scale = 2, 1.0
     impl.enable_sparse_sfa_c8, impl.enable_sparse_sfa_turboquant = packed, False
     impl.is_kimi_k31 = False
@@ -379,9 +399,14 @@ def test_loop_dispatch_uses_distinct_page_tables_and_combines_softmax_mass(monke
     window = cache()
     layer.mla_attn.bind_kv_cache(window)
     main = SimpleNamespace(
-        block_table=torch.tensor([[1], [2]]), cum_query_lens=torch.tensor([1, 3]), seq_lens=torch.tensor([5, 2])
+        num_actual_tokens=3,
+        pcp_partitioned=False,
+        block_table=torch.tensor([[1], [2]]),
+        cum_query_lens=torch.tensor([1, 3]),
+        seq_lens=torch.tensor([5, 2]),
     )
     local = SimpleNamespace(
+        pcp_partitioned=False,
         block_table=torch.tensor([[3], [4]]),
         cum_query_lens=main.cum_query_lens,
         seq_lens=main.seq_lens,

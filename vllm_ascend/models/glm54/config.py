@@ -278,10 +278,6 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
     if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
         raise ValueError("GLM-5.4 text generation does not support HiSparse")
-    if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
-        raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
-    if getattr(parallel, "enable_eplb", False):
-        raise ValueError("GLM-5.4 text generation does not support dynamic EPLB")
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:

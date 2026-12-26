@@ -123,6 +123,31 @@ vllm serve <mtp-capable-mla-model> \
     --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
 ```
 
+##### GLM-5.4 with PCP and MTP
+
+GLM-5.4 can combine PCP with MTP and `FULL_DECODE_ONLY` on Ascend 950.
+For a 16-device deployment, use TP1, PCP8, DP2 and expert parallelism.
+Add these model options to the multi-node launch on both nodes:
+
+```bash
+--tensor-parallel-size 1 \
+--prefill-context-parallel-size 8 \
+--pipeline-parallel-size 1 \
+--data-parallel-size 2 \
+--enable-expert-parallel \
+--dtype bfloat16 --kv-cache-dtype auto \
+--enable-chunked-prefill --no-enable-prefix-caching \
+--speculative-config '{"method":"mtp","num_speculative_tokens":5,"enforce_eager":false}' \
+--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+Keep PP and DCP at 1. The deployment configuration uses native FP8 weights,
+BF16 KV caches, a 32K context limit and up to 16 concurrent requests.
+PCP partitions prefill tokens and assigns decode requests to individual
+PCP ranks, so concurrency affects utilization. It also uses more memory
+per device than TP8/DP2; measure memory and throughput for the intended workload.
+This configuration does not require an explicit compilation `cache_dir`.
+
 ##### Eagle3 with GQA
 
 ```bash

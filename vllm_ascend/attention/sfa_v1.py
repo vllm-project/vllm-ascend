@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypeVar
 
@@ -2172,11 +2173,19 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert output is not None, "Output tensor must be provided."
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
-        pcp_partitioned = attn_metadata is not None and attn_metadata.pcp_partitioned
-        has_prefill = pcp_partitioned and self._has_pcp_prefill_for_o_proj(attn_metadata)
-        needs_global_metadata = pcp_partitioned and (has_prefill or self.is_pcp_decode_sharded)
-        with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
+        with self._o_proj_batch(attn_metadata):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
+
+    def _o_proj_batch(self, attn_metadata: M | None):
+        """Use the same projection mode on every PCP rank, including ranks with no local queries."""
+        if self._parallel_o_proj is None:
+            return nullcontext()
+        has_prefill = False
+        needs_global_metadata = False
+        if attn_metadata is not None and attn_metadata.pcp_partitioned:
+            has_prefill = self._has_pcp_prefill_for_o_proj(attn_metadata)
+            needs_global_metadata = has_prefill or self.is_pcp_decode_sharded
+        return self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill)
 
     def _forward_impl(
         self,

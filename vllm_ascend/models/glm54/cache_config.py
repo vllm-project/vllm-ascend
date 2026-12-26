@@ -42,6 +42,7 @@ class Glm54WindowLayerConfig(KVCacheLayerConfig):
     """Keep the prefix read dependency separate from the shared MLA layout."""
 
     ascend_layout_policy = Glm54CacheLayoutPolicy
+    inherits_owner_layout = True
     source_layer_name: str
 
 
@@ -86,7 +87,10 @@ def get_glm54_kv_cache_groups(
         if not isinstance(layer, Glm54WindowLayerConfig) or layer.source_layer_name not in main:
             raise ValueError(f"Loop cache has no physical attention owner: {name}")
         owner = layer.source_layer_name
-        if specs[name] != specs[owner] or not specs[owner].contiguous_cache_components:
+        expected = specs[owner]
+        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+            expected = replace(expected, dcp_sharded=False)
+        if specs[name] != expected or not expected.contiguous_cache_components:
             raise ValueError("GLM-5.4 shared cache layers require matching component layouts")
         params = layer.manager_config.params
         assert isinstance(params, SlidingWindowManager.Params)

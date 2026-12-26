@@ -263,6 +263,13 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
 class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     """Build Ascend cache layouts with vLLM's cross-worker planning flow."""
 
+    def filter_kv_cache_layouts(self, vllm_config, candidates, layer_configs):
+        if vllm_config.parallel_config.decode_context_parallel_size > 1:
+            # A replicated Loop window uses its owner's pages. Keep the upstream
+            # mixed-page restriction for independent replicated drafts.
+            layer_configs = [layer for layer in layer_configs if not getattr(layer, "inherits_owner_layout", False)]
+        return super().filter_kv_cache_layouts(vllm_config, candidates, layer_configs)
+
     def get_kv_cache_groups(
         self,
         vllm_config: VllmConfig,
