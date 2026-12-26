@@ -114,6 +114,58 @@ def test_config_accepts_prefix_caching() -> None:
     NPUModelRunner310V2._validate_config(config)
 
 
+@pytest.mark.parametrize(
+    "num_blocks, enable_prefix_caching, tp, sizes, extra, expected",
+    [
+        (72, False, 2, [4], {}, [2]),
+        (112, False, 2, [4], {}, [4]),
+        (72, True, 1, [4], {}, [4]),
+        (72, False, 1, [4], {}, [1, 2]),
+        (112, False, 1, [4], {}, [1, 2, 3, 4]),
+        (112, False, 1, [2, 4], {}, [2, 4]),
+        (112, False, 1, [4], {"dflash_capture_tail_batches": False}, [4]),
+    ],
+)
+def test_dflash_full_graph_sizes_respect_hybrid_cache_capacity(
+    num_blocks, enable_prefix_caching, tp, sizes, extra, expected
+):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+
+    state = MambaSpec(block_size=4, shapes=((16,),), dtypes=(torch.float32,))
+    attention = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=torch.float16)
+    groups = [
+        SimpleNamespace(
+            host_resident=False,
+            layer_names=[f"layer{i}"],
+            kv_cache_specs={f"layer{i}": spec},
+            manager_config=SimpleNamespace(params=SimpleNamespace(num_speculative_blocks=7)),
+        )
+        for i, spec in enumerate((state, state, state, attention, attention))
+    ]
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dflash"),
+        cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
+        vllm_config=_make_vllm_config(additional_config=extra),
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=sizes,
+            cudagraph_capture_sizes=[n * 8 for n in sizes],
+            max_cudagraph_capture_size=max(sizes) * 8,
+        ),
+        decode_query_len=8,
+        max_num_reqs=4,
+    )
+    runner.vllm_config.parallel_config.tensor_parallel_size = tp
+    cache_config = SimpleNamespace(num_blocks=num_blocks, kv_cache_groups=groups)
+    NPUModelRunner310V2._limit_dflash_decode_graph_sizes(runner, cache_config, CUDAGraphMode.FULL_DECODE_ONLY)
+
+    assert runner.compilation_config.decode_cudagraph_capture_request_sizes == expected
+    assert runner.compilation_config.cudagraph_capture_sizes == [n * 8 for n in expected]
+    assert runner.compilation_config.max_cudagraph_capture_size == max(expected) * 8
+
+
 def test_config_accepts_tensor_parallelism() -> None:
     NPUModelRunner310V2._validate_config(_make_vllm_config())
 
@@ -431,6 +483,10 @@ def test_promote_mtp_spec_decoding_keeps_uniform_mtp_on_full_graph() -> None:
         return_value=AscendAttentionState.ChunkedPrefill,
     ):
         assert runner._scheduler_output_needs_spec_eager(scheduler_output) is False
+        runner.req_states.num_computed_tokens_np[0] = 4095
+        assert runner._scheduler_output_needs_spec_eager(scheduler_output) is True
+        runner.req_states.num_computed_tokens_np[0] = 4096
+        assert runner._scheduler_output_needs_spec_eager(scheduler_output) is False
 
 
 def test_post_update_cpu_matches_upstream_bookkeeping() -> None:
@@ -688,7 +744,53 @@ def test_runner_rejects_positive_mtp_draft_temperature_scale(scale):
         NPUModelRunner310V2(_make_vllm_config(speculative_config=spec), torch.device("cpu"))
 
 
-def test_config_rejects_non_mtp() -> None:
+def test_config_dflash_fill_in_only():
+    from unittest.mock import patch
+
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+
+    config = object.__new__(DFlashSpeculatorConfig)
+    spec = SimpleNamespace(
+        method="dflash",
+        draft_temperature_scale=None,
+        draft_sample_method="greedy",
+        speculator_config=config,
+        target_model_config=SimpleNamespace(hf_text_config=SimpleNamespace(layer_types=["linear_attention"])),
+        num_speculative_tokens=7,
+    )
+    with patch.object(DFlashSpeculatorConfig, "sample_from_anchor", False):
+        NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
+        spec.prefill_context_kv_only = True
+        with pytest.raises(NotImplementedError, match="full draft"):
+            NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
+        spec.prefill_context_kv_only = False
+        spec.num_speculative_tokens = 8
+        with pytest.raises(NotImplementedError, match="GDN verification"):
+            NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
+        spec.target_model_config.hf_text_config.layer_types = ["full_attention"]
+        NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
+    with (
+        patch.object(DFlashSpeculatorConfig, "sample_from_anchor", True),
+        pytest.raises(NotImplementedError, match="fill-in"),
+    ):
+        NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=spec))
+
+
+def test_dflash_mirror_expires_on_sampling_error(monkeypatch):
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.execute_model_state = None
+    runner.speculator = SimpleNamespace(uses_dflash_host_meta=True, _host_meta={})
+
+    def fail(*args):
+        raise RuntimeError("sampling failed")
+
+    monkeypatch.setattr(NPUModelRunner, "sample_tokens", fail)
+    with pytest.raises(RuntimeError, match="sampling failed"):
+        NPUModelRunner310V2.sample_tokens(runner, None)
+    assert runner.speculator._host_meta is None
+
+
+def test_config_rejects_other_methods() -> None:
     with pytest.raises(NotImplementedError, match="only supported via MTP"):
         NPUModelRunner310V2._validate_config(_make_vllm_config(speculative_config=SimpleNamespace(method="eagle")))
 
@@ -962,3 +1064,28 @@ def test_adjust_kernel_block_sizes_respects_physical_blocks(block_sizes, head_si
 def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
     with pytest.raises(NotImplementedError, match="divides every attention cache block size"):
         _adjust_kernel_block_sizes([96], [128])
+
+
+@pytest.mark.parametrize(
+    ("method", "captured_rows", "replays"),
+    [("dflash", 2, False), ("dflash", 1, True), ("mtp", 2, True)],
+)
+def test_310p_dflash_target_graph_requires_exact_shape(method, captured_rows, replays):
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    runner = object.__new__(NPUModelRunner310V2)
+    runner.speculative_config = SimpleNamespace(method=method)
+    runner._force_eager_pc_batch = False
+    runner._force_eager_spec_batch = False
+    capture = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=8 * captured_rows, num_reqs=captured_rows, num_active_loras=0
+    )
+    runner.cudagraph_manager = SimpleNamespace(dispatch=lambda *args: capture)
+    runner._install_pc_eager_cudagraph_dispatch()
+    desc = runner.cudagraph_manager.dispatch(1, 8, 8, 0)
+    if replays:
+        assert desc is capture
+    else:
+        assert desc.cg_mode == CUDAGraphMode.NONE
+        assert (desc.num_reqs, desc.num_tokens) == (1, 8)

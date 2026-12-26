@@ -293,6 +293,7 @@ def prepare_mrope_cos_sin_slices_from_runner(runner: Any, positions: torch.Tenso
 
 class AscendRotaryEmbedding310(AscendRotaryEmbedding):
     _is_drafting_update_enabled: bool = False
+    _use_dflash_positions: bool = False
 
     @classmethod
     def set_rope_position_flag_310p(cls, state: bool):
@@ -312,4 +313,16 @@ class AscendRotaryEmbedding310(AscendRotaryEmbedding):
         is_neox_style = self.is_neox_style
         if is_neox_style_override is not None:
             is_neox_style = is_neox_style_override
+        if key is None or self._use_dflash_positions:
+            if offsets is not None:
+                raise NotImplementedError("Batched rotary embedding is currently not supported on NPU.")
+            return self.forward_static(
+                positions,
+                query,
+                key,
+                self.head_size,
+                self.rotary_dim,
+                self._match_cos_sin_cache_dtype(query),
+                is_neox_style,
+            )
         return _rope_forward_oot(self, positions, query, key, is_neox_style, offsets)

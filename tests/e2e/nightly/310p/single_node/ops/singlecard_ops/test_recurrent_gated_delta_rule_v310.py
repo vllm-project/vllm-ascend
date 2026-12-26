@@ -117,8 +117,9 @@ def golden(query, key, value, state, beta, scale, seq_lens, indices, g, nat):
                 x = (s * ki.unsqueeze(-2)).sum(dim=-1)
                 y = (vi - x) * beta_f[t][head]
                 s = s + y[:, None] * ki[None, :]
-                S[indices[t]][head] = s
+                S[indices[t]][head] = s.to(state.dtype).float()
                 o[t][head] = (s * qi.unsqueeze(-2)).sum(dim=-1)
+                s = s.to(state.dtype).float()
         seq_start += seq_lens[i]
     return o, S
 
@@ -176,3 +177,45 @@ def test_recurrent_gated_delta_rule_v310(batch_size, mtp, nk, nv, dk, dv, num_sl
         atol=2e-3,
         equal_nan=True,
     )
+
+
+@pytest.mark.parametrize("accepted", [1, 4, 8])
+def test_recurrent_verification_matches_single_token_decode(accepted):
+    torch.manual_seed(123)
+    tokens, nk, nv, dim = 8, 8, 16, 128
+    device = "npu"
+    q = torch.nn.functional.normalize(torch.randn(tokens, nk, dim), dim=-1).half().to(device)
+    k = torch.nn.functional.normalize(torch.randn(tokens, nk, dim), dim=-1).half().to(device)
+    v = torch.randn(tokens, nv, dim, dtype=torch.float16, device=device)
+    beta = torch.rand(tokens, nv, dtype=torch.float16, device=device)
+    g = -torch.rand(tokens, nv, device=device)
+    initial = torch.randn(tokens, nv, dim, dim, dtype=torch.float16, device=device)
+    slots = torch.arange(tokens, dtype=torch.int32, device=device)
+    lengths = torch.tensor([tokens], dtype=torch.int32, device=device)
+    multi = initial.clone()
+    out = call_v310(
+        q, k, v, beta, multi, lengths, slots, g, torch.tensor([accepted], dtype=torch.int32, device=device), dim**-0.5
+    )
+    single = initial.clone()
+    single[0].copy_(initial[accepted - 1])
+    step_length = torch.ones(1, dtype=torch.int32, device=device)
+    pieces = []
+    for t in range(tokens):
+        if t:
+            single[t].copy_(single[t - 1])
+        pieces.append(
+            call_v310(
+                q[t : t + 1],
+                k[t : t + 1],
+                v[t : t + 1],
+                beta[t : t + 1],
+                single,
+                step_length,
+                slots[t : t + 1],
+                g[t : t + 1],
+                None,
+                dim**-0.5,
+            )
+        )
+    torch.testing.assert_close(out, torch.cat(pieces), atol=0, rtol=0)
+    torch.testing.assert_close(multi, single, atol=0, rtol=0)

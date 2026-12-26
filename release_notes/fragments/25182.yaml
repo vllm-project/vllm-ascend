@@ -1,0 +1,6 @@
+pr: 25182
+entries:
+  - category: feature
+    text: >
+      Ascend 310P Model Runner V2 supports text-only DFlash v1 speculative decoding
+      with greedy drafting and full-attention or sliding-window draft layers.

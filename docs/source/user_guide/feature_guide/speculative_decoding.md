@@ -335,6 +335,17 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
 The checkpoint's architecture selects the DFlash variant.
 
+On Ascend 310P, use Model Runner V2 with a text-only DFlash v1 draft
+(`DFlashDraftModel`), fill-in sampling (`sample_from_anchor=false`),
+greedy drafting, and tensor parallelism. The draft can
+contain full-attention and sliding-window layers. Full-attention draft layers
+require a runtime with Paged Attention SplitFuse v2. For `FULL_DECODE_ONLY`,
+capture a size equal to the desired batch size times
+`(num_speculative_tokens + 1)`. Draft batches without an exact graph shape
+run eagerly. For targets with GDN linear attention, set
+`num_speculative_tokens` to at most 7. The 310P recurrent kernel handles
+up to eight verification tokens including the bonus token.
+
 ##### DFlash2
 
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,

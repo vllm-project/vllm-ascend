@@ -27,7 +27,7 @@ from vllm.utils.torch_utils import set_random_seed  # noqa: E402
 # KV-cache planning lives in kv_cache_planning on both supported versions.
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
-from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots
+from vllm_ascend._310p.kv_cache_sharing import get_310p_shared_cache_slots, get_dflash_cache_pools
 from vllm_ascend.utils import is_rc_device
 from vllm_ascend.worker.worker import NPUWorker, init_workspace_manager
 
@@ -36,11 +36,21 @@ class NPUWorker310(NPUWorker):
     def _scale_kv_cache_memory_for_multi_group(self, available_memory: int) -> int:
         layers = self.get_kv_cache_layer_configs()
         groups = get_kv_cache_groups(self.vllm_config, layers) if layers else []
-        share_slots = (
-            get_310p_shared_cache_slots(groups, self.vllm_config.cache_config.get_resolved_kv_cache_layout())
-            if groups
-            else {}
-        )
+        share_slots = {}
+        if groups:
+            layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
+            pools, planner_page, physical_page = get_dflash_cache_pools(groups, layout, self.vllm_config)
+            if pools:
+                budget = available_memory * planner_page // physical_page
+                logger.info(
+                    "310P DFlash KV pools: %d layers, %d pools, %d physical bytes/block, %d planner bytes",
+                    len(pools),
+                    len(set(pools.values())),
+                    physical_page,
+                    budget,
+                )
+                return budget
+            share_slots = get_310p_shared_cache_slots(groups, layout)
         if share_slots:
             # Both 310P runners alias compatible Mamba groups at each slot,
             # matching the v0.28 shared_by allocation.

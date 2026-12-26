@@ -23,8 +23,10 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend._310p.attention.attention_mask import (
+    COMPRESSED_MASK_SEQ_LEN,
     AttentionMaskBuilder310,
     is_compressed_mask_supported,
+    make_chunk_causal_mask,
 )
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
@@ -32,6 +34,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 
 QUERY_LENS_CPU_ATTR = "query_lens_cpu"
 
@@ -78,6 +81,7 @@ class AscendAttentionMetadataBuilder310(AscendAttentionMetadataBuilder):
 
         # Override the mask builder with the 310P-specific version
         max_model_len = vllm_config.model_config.max_model_len
+        self._max_model_len = max_model_len
         self.attn_mask_builder: Any = AttentionMaskBuilder310(self.device, max_model_len)
 
         self._query_lens_cpu_buffer: torch.Tensor | None = None
@@ -112,9 +116,45 @@ class AscendAttentionMetadataBuilder310(AscendAttentionMetadataBuilder):
         fast_build: bool = False,
         is_drafting: bool = False,
     ) -> AscendMetadata:
+        common = common_attn_metadata
+        if (
+            getattr(self.kv_cache_spec, "is_draft", False)
+            and self.speculative_config is not None
+            and self.speculative_config.method == "dflash"
+            and common.attn_state == AscendAttentionState.ChunkedPrefill
+        ):
+            num_reqs = common.num_reqs
+            query_offsets = common.query_start_loc[: num_reqs + 1]
+            offsets_cpu = common.query_start_loc_cpu[: num_reqs + 1]
+            seq_lens = common.seq_lens[:num_reqs]
+            metadata = self.metadata_cls(
+                attn_state=common.attn_state,
+                num_actual_tokens=common.num_actual_tokens,
+                query_start_loc=query_offsets,
+                query_start_loc_gpu=query_offsets,
+                seq_lens=seq_lens,
+                seq_lens_gpu=seq_lens,
+                seq_lens_cpu=common.seq_lens_cpu[:num_reqs],
+                max_query_len=common.max_query_len,
+                block_tables=common.block_table_tensor,
+                slot_mapping=common.slot_mapping[: common.num_actual_tokens],
+                causal=common.causal,
+            )
+            metadata.is_dflash_draft = True
+            if isinstance(self.kv_cache_spec, SlidingWindowSpec):
+                metadata.dflash_window = self.kv_cache_spec.sliding_window
+            elif common.causal and self._max_model_len > COMPRESSED_MASK_SEQ_LEN:
+                # Avoid compressed causal mask boundary errors on long drafts.
+                metadata.dflash_window = self._max_model_len
+            set_query_lens_cpu(metadata, self._fill_query_lens_cpu(num_reqs, offsets_cpu, is_drafting=True))
+            return metadata
         attn_metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
 
         num_reqs = common_attn_metadata.num_reqs
+        if attn_metadata.attn_state == AscendAttentionState.PrefillNoCache:
+            lengths = common_attn_metadata.seq_lens_cpu
+            if lengths is not None:
+                attn_metadata.seq_lens = lengths[:num_reqs]
 
         splitfuse_states = (
             AscendAttentionState.SpecDecoding,
@@ -144,6 +184,15 @@ class AscendAttentionMetadataBuilder310(AscendAttentionMetadataBuilder):
 
         if is_compressed_mask_supported():
             attn_metadata.attn_mask = AttentionMaskBuilder310.get_compressed_splitfuse_mask(self.device)
+            if not is_drafting and common.max_query_len > 1 and attn_metadata.causal:
+                # MRV2 populates the host mirror before copying lengths to the NPU.
+                # Build at most one mask for all layers sharing this metadata.
+                lengths = common.seq_lens_cpu
+                if lengths is None:
+                    lengths = attn_metadata.seq_lens
+                attn_metadata.chunk_causal_mask = make_chunk_causal_mask(
+                    attn_metadata.query_lens_cpu.tolist(), lengths[:num_reqs].tolist(), self.device
+                )
 
         return attn_metadata
 
