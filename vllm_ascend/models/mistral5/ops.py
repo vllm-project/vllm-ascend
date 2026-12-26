@@ -3,9 +3,11 @@
 
 import torch
 import torch.nn.functional as F
+import torch_npu
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import dequantize_mxfp4_e8m0
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 from vllm_ascend.ops.triton.kda.fused_recurrent_kda import fused_recurrent_gated_delta_rule_fwd_kernel
 
@@ -160,6 +162,31 @@ def dequantize_expert_shard(weight, scale):
 
 def route_tokens(x, ids, num_experts):
     """Sort token/expert pairs into contiguous groups for both grouped matmuls."""
+    if (
+        x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and x.ndim == 2
+        and x.shape[0] >= 64
+        and ids.dtype == torch.int32
+        and ids.shape == (x.shape[0], 10)
+        and num_experts == 512
+        and is_950()
+    ):
+        # row_idx_type=1 maps each grouped row to its flattened token/expert pair.
+        # Keep padded pairs in expert zero, as their routing weights are zero.
+        grouped, order, ends, _ = torch_npu.npu_moe_init_routing_v2(
+            x,
+            ids.clamp_min(0),
+            active_num=ids.numel(),
+            expert_num=num_experts,
+            expert_tokens_num_type=0,
+            expert_tokens_num_flag=True,
+            active_expert_range=[0, num_experts],
+            quant_mode=-1,
+            row_idx_type=1,
+        )
+        return grouped, order.long(), ends
+
     top_k = ids.size(1)
     # Upstream marks padding with -1 and zero routing weights. Give those
     # rows a valid group so that the scatter and inverse permutation stay total.
